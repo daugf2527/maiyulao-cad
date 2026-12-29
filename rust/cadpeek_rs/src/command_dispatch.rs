@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
-    check_frame_cad_failures, inspect_directory_rs, split_frames_export_rs,
-    split_frames_export_with_opts, validate_cad_dir_path, write_frame_cad_files,
+    check_frame_cad_failures, inspect_directory_rs, split_frames_export_with_opts,
+    split_frames_export_with_shx_rs, validate_cad_dir_path, write_frame_cad_files,
     BatchCatalogOutcome, FramesOutput, SplitFramesExportOpts, SplitFramesOutcome,
 };
 use crate::dimensions_scale::StatsOutput;
@@ -1057,7 +1057,7 @@ pub fn audit_all_layouts<'a>(
             );
         }
         metrics.merge_from(&prepared.metrics);
-        areas.push_layout(layout, prepared.metrics.total_net_area_cad, None);
+        areas.push_space(res.paper_space_breakdown.is_none(), prepared.metrics.total_net_area_cad, None);
         signals.get_or_insert(prepared.signals);
     }
     // Same rule as `measure --layout all`: model and paper areas use different coordinate
@@ -2324,7 +2324,7 @@ impl<'a> PdfRenderRequest<'a> {
 pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
-        let res = split_frames_export_rs(
+        let res = split_frames_export_with_shx_rs(
             req.file,
             req.out,
             req.layout,
@@ -2336,6 +2336,7 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
             req.ctb,
             req.font,
             req.grid,
+            req.shx_dir,
         )?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
@@ -3161,7 +3162,7 @@ impl MultiLayoutMeasureAggregator {
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
-            self.push_layout(layout, res.total_net_area, None);
+            self.push_space(res.paper.is_none(), res.total_net_area, None);
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
@@ -3169,7 +3170,7 @@ impl MultiLayoutMeasureAggregator {
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
-            self.push_layout(layout, res.total_net_area, Some(res.total_linear_length));
+            self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3185,14 +3186,24 @@ impl MultiLayoutMeasureAggregator {
         }
     }
 
+    /// Compatibility entry point for callers with canonical space labels only.
     pub fn push_layout(
         &mut self,
         layout_name: &str,
         net_area: Option<f64>,
         linear_length: Option<f64>,
     ) {
+        self.push_space(layout_name.eq_ignore_ascii_case("Model"), net_area, linear_length);
+    }
+
+    fn push_space(
+        &mut self,
+        is_model: bool,
+        net_area: Option<f64>,
+        linear_length: Option<f64>,
+    ) {
         self.layout_count += 1;
-        if layout_name.eq_ignore_ascii_case("Model") {
+        if is_model {
             self.has_model = true;
         } else {
             self.has_paper = true;

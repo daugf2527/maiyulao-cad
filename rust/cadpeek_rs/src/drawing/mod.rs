@@ -1,7 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
-pub(crate) use attributes::derived_attribute;
+pub(crate) use attributes::{created_mirror_text, derived_attribute};
 mod batch;
 mod blocked;
 mod block_ops;
@@ -51,7 +51,7 @@ use std::{io::Read, path::Path};
 pub use suggestions::suggest_links;
 pub use dependencies::dependencies;
 pub(crate) use curves::accepts_hatch_boundary;
-pub(crate) use properties::accepts_hatch_gradient;
+pub(crate) use properties::accepts_hatch_style;
 pub(crate) use parameters::APP as PARAM_APP;
 pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed};
 

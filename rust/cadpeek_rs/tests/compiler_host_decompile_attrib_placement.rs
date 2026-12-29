@@ -172,3 +172,77 @@ fn mirrored_readable_attributes_are_reported_lossy() {
     assert_eq!(kept(src.as_slice()), kept(copy.as_slice()));
     assert!(kept(src.as_slice()).is_some());
 }
+
+/// INSERTs reflected by negative scales, one axis or both, down to 1e-2 and up
+/// to 1e3 at 1e5 coordinates. `attach` reflects each ATTRIB in the block frame
+/// under MIRRTEXT, so replay derives them the same way.
+const MIRRORED_SOURCE: &str = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("B", (b) => {
+  b.line(2, 3, 12, 3);
+  b.attdef("T", 5, 4, { height: 2.5, default: "x", rotation_deg: 15 });
+  b.attdef("U", -1, -2, { height: 1 });
+}, { base_point: [2, 3] });
+d.insert("B", 40, 40, { scale_x: -1.5, scale_y: 0.75, rotation_deg: 20, attrs: { T: "mx", U: "m" } });
+d.insert("B", -40, 40, { scale_x: 1, scale_y: -2, attrs: { T: "my", U: "n" } });
+d.insert("B", 60, -40, { scale_x: -1, scale_y: -1, rotation_deg: 33, attrs: { T: "mxy", U: "o" } });
+d.insert("B", 2e5, -3e5, { scale_x: -1e3, scale_y: 1e-2, rotation_deg: 271, attrs: { T: "mext", U: "e" } });
+d.save("source.dxf");
+"#;
+
+/// Equal up to the round trip through DXF text and degrees, with angles
+/// compared on the circle.
+fn same_rows(src: &[(String, [f64; 4])], copy: &[(String, [f64; 4])]) {
+    assert_eq!(src.len(), copy.len(), "{src:?} != {copy:?}");
+    for (a, b) in src.iter().zip(copy) {
+        assert_eq!(a.0, b.0);
+        for i in 0..4 {
+            let (p, q) = (a.1[i], b.1[i]);
+            let d = if i == 2 { ((p - q).rem_euclid(360.)).min((q - p).rem_euclid(360.)) } else { (p - q).abs() };
+            assert!(d <= 1e-9 * p.abs().max(q.abs()).max(1.), "{a:?} != {b:?}");
+        }
+    }
+}
+
+#[test]
+fn negative_scale_attributes_replay_without_loss() {
+    let ws = workspace();
+    eval(ws.path(), MIRRORED_SOURCE);
+    let dec = decompile(ws.path());
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], false, "{report}");
+    assert!(report["skipped_by_type"].get(LOSS).is_none(), "{report}");
+    assert!(report["skipped_by_type"].get("Insert(attributes)").is_none(), "{report}");
+    replay(ws.path(), &dec);
+    let (src, copy) = (attribs(ws.path(), "source.dxf"), attribs(ws.path(), "copy.dxf"));
+    assert_eq!(src.len(), 8);
+    same_rows(&src, &copy);
+}
+
+#[test]
+fn negative_scale_attributes_placed_apart_are_reported_lossy() {
+    let ws = workspace();
+    eval(ws.path(), MIRRORED_SOURCE);
+    // A 1e-3 grip move near the origin and at 1e5 coordinates, and a half turn
+    // that reads the reflected text the other way up.
+    edit_attrib(ws.path(), "m", |c, v| if c == "10" { v + 1e-3 } else { v });
+    edit_attrib(ws.path(), "e", |c, v| if c == "20" { v + 1e-3 } else { v });
+    edit_attrib(ws.path(), "o", |c, v| if c == "50" { v + 180. } else { v });
+    let dec = decompile(ws.path());
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], true, "{report}");
+    assert_eq!(report["skipped_by_type"][LOSS], 3, "{report}");
+    assert_eq!(report["replayable"], true, "{report}");
+    let code = dec["code"].as_str().unwrap();
+    for value in ["\"U\":\"m\"", "\"U\":\"e\"", "\"U\":\"o\"", "\"U\":\"n\""] {
+        assert!(code.contains(value), "missing {value} in {code}");
+    }
+    replay(ws.path(), &dec);
+    let (src, copy) = (attribs(ws.path(), "source.dxf"), attribs(ws.path(), "copy.dxf"));
+    // The untouched reflected INSERT still replays in place.
+    let untouched = |rows: &[(String, [f64; 4])]| -> Vec<(String, [f64; 4])> {
+        rows.iter().filter(|r| r.0 == "my" || r.0 == "n").cloned().collect()
+    };
+    assert_eq!(untouched(&src).len(), 2);
+    same_rows(&untouched(&src), &untouched(&copy));
+}
