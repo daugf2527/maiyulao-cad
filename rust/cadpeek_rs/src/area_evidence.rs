@@ -1,0 +1,135 @@
+//! Snapshot-bound inputs for replaying a planar difference independently of extraction.
+use crate::scene_ir::{polygon_difference_components, BooleanPolygonsResult, OverlayPolygon};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedBoundary {
+    WallPair,
+    VirtualBridge,
+}
+
+/// Inputs in normalized scene XY. Subtract the union of the three clip
+/// groups once. Shared or overlapping boundaries are not independent holes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomAreaEvidence {
+    pub subject: Vec<[f64; 2]>,
+    pub children: Vec<Vec<[f64; 2]>>,
+    pub wall_strips: Vec<Vec<[f64; 2]>>,
+    pub islands: Vec<Vec<[f64; 2]>>,
+    pub origin: [f64; 2],
+    pub layout: String,
+    pub ucs_deg: f64,
+    pub unit_to_mm: Option<f64>,
+    pub doc_id: Option<String>,
+    /// Each list is aligned with the corresponding input rings above.
+    pub subject_sources: RingSources,
+    pub child_sources: Vec<RingSources>,
+    pub wall_sources: Vec<RingSources>,
+    pub island_sources: Vec<RingSources>,
+    pub instances: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RingSources {
+    pub scene_rows: BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edges: Vec<RoomEdgeSource>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generated: Option<GeneratedBoundary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded_handle: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomEdgeSource {
+    pub edge: usize,
+    pub scene_row: Option<usize>,
+    pub input: [[f64; 2]; 2],
+    pub interval: [f64; 2],
+    pub virtual_bridge: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded: Option<(String, String)>,
+}
+
+impl RoomAreaEvidence {
+    fn source_rows(&self) -> BTreeSet<usize> {
+        std::iter::once(&self.subject_sources)
+            .chain(&self.child_sources)
+            .chain(&self.wall_sources)
+            .chain(&self.island_sources)
+            .flat_map(|r| r.scene_rows.iter().copied())
+            .collect()
+    }
+
+    /// Projected rows must carry both transforms. Generated boundaries
+    /// without a scene row require no fabricated entity or placement.
+    pub(crate) fn instances_complete(&self) -> bool {
+        let rows = self.source_rows();
+        let matrix = |m: &serde_json::Value| {
+            m.as_array().is_some_and(|values| {
+                values.len() == 16 && values.iter().all(serde_json::Value::is_number)
+            })
+        };
+        rows.len() == self.instances.len()
+            && rows.into_iter().zip(&self.instances).all(|(id, row)| {
+                row["scene_row"] == id
+                    && row["insert_handle_path"].is_array()
+                    && row["source_ref"].as_str().is_some_and(|s| !s.is_empty())
+                    && match row.get("viewport") {
+                        Some(v) => {
+                            matrix(&v["model_to_paper"])
+                                && matrix(&row["model"]["placement"])
+                                && row["model"]["source_ref"].is_string()
+                        }
+                        None => matrix(&row["placement"]),
+                    }
+            })
+    }
+
+    #[cfg(feature = "domain-packs")]
+    pub(crate) fn bind_instances(&mut self, scene: &crate::scene_ir::NormalizedScene) {
+        let rows = self.source_rows();
+        self.instances = rows
+            .into_iter()
+            .filter_map(|row| crate::scene_ir::source::instance_evidence(scene, row))
+            .collect();
+    }
+
+    pub fn replay(&self) -> BooleanPolygonsResult {
+        let clips: Vec<_> = self
+            .children
+            .iter()
+            .chain(&self.wall_strips)
+            .chain(&self.islands)
+            .map(Vec::as_slice)
+            .collect();
+        polygon_difference_components(&self.subject, &clips, self.origin)
+    }
+}
+
+/// Use the same component order for the wire report and persisted identities.
+pub(crate) fn hatch_entities(
+    id: usize,
+    polygons: &[OverlayPolygon],
+    layer: &str,
+    scale: f64,
+) -> Vec<serde_json::Value> {
+    let map = |ring: &Vec<[f64; 2]>| {
+        ring.iter()
+            .map(|[x, y]| [x * scale, y * scale])
+            .collect::<Vec<_>>()
+    };
+    polygons
+        .iter()
+        .enumerate()
+        .map(|(index, p)| {
+            serde_json::json!({
+                "type": "hatch", "pattern": "SOLID", "layer": layer,
+                "id": format!("room_{id}_part_{index}"),
+                "points": map(&p.exterior), "holes": p.holes.iter().map(map).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}

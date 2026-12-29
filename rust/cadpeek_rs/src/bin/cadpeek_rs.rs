@@ -448,6 +448,17 @@ struct MeasureArgs {
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
     #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     rooms: bool,
+    /// Create a new DWG/DXF in millimeters with replayable net areas and source instances.
+    #[arg(long, requires_all = ["rooms", "json"], conflicts_with_all = ["no_vertices", "save_context"])]
+    net_drawing: Option<String>,
+    /// Recompute embedded net areas and verify all recorded output identities and geometry.
+    #[arg(long, requires = "json", conflicts_with_all = [
+        "rooms", "source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only",
+        "layer", "block", "bbox", "norm", "unit", "scale", "csv_dir", "xlsx", "no_vertices",
+        "layout", "offset", "limit", "context", "save_context", "no_rotate", "gap_tol", "min_area",
+        "include_occluded", "include_nonplot_layers"
+    ])]
+    replay_areas: bool,
     /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
@@ -2771,6 +2782,8 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 no_rotate,
                 block,
                 loops,
+                net_drawing,
+                replay_areas,
                 rooms,
                 symbols,
                 line_faces,
@@ -2792,6 +2805,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 save_context,
                 json,
             } = *boxed;
+            if replay_areas {
+                return print_json_pretty(&_rust_core::drawing::replay_areas(&file)?).map_err(CadError::from);
+            }
+            if net_drawing.is_some() && layout.eq_ignore_ascii_case("all") {
+                return Err(CadError::invalid_args("--net-drawing requires one layout"));
+            }
             let flags = MeasureFlagSpec {
                 layout: &layout,
                 only: only.as_deref(),
@@ -2878,6 +2897,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
             let (active, reason) = command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
             let bb = bounds(&active)?;
+            if let Some(out) = net_drawing {
+                let report = request.rooms(bb)?;
+                let receipt = _rust_core::drawing::export_net_drawing(&file, &report, &out)?;
+                return print_json_pretty(&receipt).map_err(CadError::from);
+            }
             let region = command_dispatch::measure::MeasureRegion {
                 layout: &active, reason: reason.as_deref(), bbox: bb,
             };

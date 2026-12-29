@@ -67,48 +67,8 @@ pub struct VirtualRoom {
     pub source_layers: Vec<String>,
 }
 
-/// Inputs in normalized scene XY. Subtract the union of the three clip
-/// groups once. Shared or overlapping boundaries are not independent holes.
-#[derive(Debug, Clone, Serialize)]
-pub struct RoomAreaEvidence {
-    pub subject: Vec<[f64; 2]>,
-    pub children: Vec<Vec<[f64; 2]>>,
-    pub wall_strips: Vec<Vec<[f64; 2]>>,
-    pub islands: Vec<Vec<[f64; 2]>>,
-    pub origin: [f64; 2],
-    pub layout: String,
-    pub ucs_deg: f64,
-    pub unit_to_mm: Option<f64>,
-    pub doc_id: Option<String>,
-    /// Each list is aligned with the corresponding input rings above.
-    pub subject_sources: RingSources,
-    pub child_sources: Vec<RingSources>,
-    pub wall_sources: Vec<RingSources>,
-    pub island_sources: Vec<RingSources>,
-    pub instances: Vec<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct RingSources {
-    pub scene_rows: BTreeSet<usize>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub edges: Vec<RoomEdgeSource>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub generated: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decoded_handle: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct RoomEdgeSource {
-    pub edge: usize,
-    pub scene_row: Option<usize>,
-    pub input: [[f64; 2]; 2],
-    pub interval: [f64; 2],
-    pub virtual_bridge: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub decoded: Option<(String, String)>,
-}
+pub use crate::area_evidence::{RoomAreaEvidence, RoomEdgeSource, RingSources};
+use crate::area_evidence::GeneratedBoundary;
 
 impl RingSources {
     fn entity(row: usize) -> Self {
@@ -118,27 +78,9 @@ impl RingSources {
     fn strip(strip: &WallStrip) -> Self {
         Self {
             scene_rows: strip.source_pair.into_iter().flatten().flatten().collect(),
-            generated: Some(if strip.source_pair.is_some() { "wall_pair" } else { "virtual_bridge" }),
+            generated: Some(if strip.source_pair.is_some() { GeneratedBoundary::WallPair } else { GeneratedBoundary::VirtualBridge }),
             ..Self::default()
         }
-    }
-}
-
-impl RoomAreaEvidence {
-    fn bind_instances(&mut self, scene: &NormalizedScene) {
-        let rows: BTreeSet<_> = std::iter::once(&self.subject_sources)
-            .chain(&self.child_sources)
-            .chain(&self.wall_sources)
-            .chain(&self.island_sources)
-            .flat_map(|r| r.scene_rows.iter().copied()).collect();
-        self.instances = rows.into_iter()
-            .filter_map(|row| crate::scene_ir::source::instance_evidence(scene, row)).collect();
-    }
-
-    pub fn replay(&self) -> BooleanPolygonsResult {
-        let clips: Vec<_> = self.children.iter().chain(&self.wall_strips)
-            .chain(&self.islands).map(Vec::as_slice).collect();
-        polygon_difference_components(&self.subject, &clips, self.origin)
     }
 }
 
@@ -151,13 +93,7 @@ impl VirtualRoom {
     /// A drawing batch returns these IDs alongside the verified output handles.
     /// The identifiers are local to this report and ordered like net_polygons.
     pub fn hatch_entities(&self, layer: &str) -> Vec<serde_json::Value> {
-        self.net_polygons.iter().enumerate().map(|(index, p)| {
-            serde_json::json!({
-                "type": "hatch", "pattern": "SOLID", "layer": layer,
-                "id": format!("room_{}_part_{index}", self.id),
-                "points": p.exterior, "holes": p.holes,
-            })
-        }).collect()
+        crate::area_evidence::hatch_entities(self.id, &self.net_polygons, layer, 1.)
     }
 
     pub(super) fn contains(&self, pt: [f64; 2]) -> bool {

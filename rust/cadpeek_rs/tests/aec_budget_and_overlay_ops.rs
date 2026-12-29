@@ -568,3 +568,95 @@ fn window_around_room_sample_does_not_count_the_whole_room() {
     assert_eq!(selected["rooms"], serde_json::json!([]));
     assert!(selected["rooms_total_area_m2"].is_null());
 }
+
+fn area_cli(dir: &Path, args: &[&str], success: bool) -> Value {
+    let out = Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        success,
+        "{args:?}: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn replay_area_after_removing_inputs_and_reject_changed_output() {
+    for output in ["net.dwg", "net.dxf"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let input = dir.join("rooms.dxf");
+        let doc = build_multi_room_doc(2, 1, 1e7, 1e7);
+        acadrust::DxfWriter::new(&doc)
+            .write_to_file(&input)
+            .unwrap();
+        area_cli(
+            dir,
+            &[
+                "measure",
+                "rooms.dxf",
+                "--rooms",
+                "--limit",
+                "1",
+                "--net-drawing",
+                output,
+            ],
+            false,
+        );
+        assert!(!dir.join(output).exists());
+        let no_record = area_cli(dir, &["measure", "rooms.dxf", "--replay-areas"], false);
+        assert_eq!(no_record["error_code"], "INVALID_ARGS");
+        let before = area_cli(dir, &["measure", "rooms.dxf", "--rooms"], true);
+        let written = area_cli(
+            dir,
+            &["measure", "rooms.dxf", "--rooms", "--net-drawing", output],
+            true,
+        );
+        assert_eq!(written["readback_verified"], true);
+        assert_eq!(written["source_doc_id"], before["doc_id"]);
+        std::fs::remove_file(input).unwrap();
+        let isolated = tempfile::tempdir().unwrap();
+        let copied = isolated.path();
+        std::fs::copy(dir.join(output), copied.join(output)).unwrap();
+        let after = area_cli(copied, &["measure", output, "--replay-areas"], true);
+        assert_eq!(after["source_doc_id"], before["doc_id"]);
+        assert_eq!(after["components_verified"], 2);
+        for i in 0..2 {
+            let area = &after["areas"][i];
+            assert_eq!(area["net_polygons"], before["rooms"][i]["net_polygons"]);
+            assert_eq!(area["area_evidence"], before["rooms"][i]["area_evidence"]);
+            assert_eq!(
+                area["components"][0]["lineage_id"],
+                written["areas"][i]["lineage_ids"][0]
+            );
+            assert_eq!(
+                area["components"][0]["handle_hex"],
+                written["entities"][i]["handle_hex"]
+            );
+            assert_eq!(area["area_mm2"].as_f64().unwrap().round(), 11750000.);
+        }
+        let diff = area_cli(copied, &["diff", output, output], true);
+        assert_eq!(diff["total_changes"], 0);
+        assert_eq!(diff["unchanged"], 2);
+        for (op, delta) in [("move", Some([0,25])), ("delete", None)] {
+            let mut operation = serde_json::json!({
+                "op":op,"etype":"HATCH","handle_hex":written["entities"][0]["handle_hex"]
+            });
+            if let Some(d) = delta { operation["delta"] = serde_json::json!(d); }
+            let change = serde_json::json!({
+                "snapshot_version":written["snapshot_version"], "operations":[operation]
+            });
+            std::fs::write(copied.join("op.json"), change.to_string()).unwrap();
+            let modified = output.replace("net", op);
+            area_cli(copied, &["annotate", output, "--edit", "op.json", "-o", &modified], true);
+            let stale = area_cli(copied, &["measure", &modified, "--replay-areas"], false);
+            assert_eq!(stale["error_code"], "STALE_SOURCE");
+        }
+    }
+}

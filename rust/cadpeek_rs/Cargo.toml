@@ -116,6 +116,7 @@ cad-web = { path = "../crates/cad-web", optional = true }
 ezpz = { version = "0.2.29", optional = true }
 petgraph = { version = "0.8", optional = true }
 base64 = "0.23.1"
+flate2 = "1"
 calamine = { version = "0.41.0", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
@@ -150,7 +151,6 @@ rust_xlsxwriter = { version = "0.107.0", default-features = false }
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
 curvo = { version = "=0.5.2", default-features = false }
-flate2 = "1"
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "3.7.3", default-features = false, features = ["extended"] }
