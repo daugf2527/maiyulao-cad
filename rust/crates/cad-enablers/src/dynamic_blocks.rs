@@ -37,21 +37,34 @@ fn param_value_from_eval(value: &BlockEvalValue) -> DynamicParamValue {
 
 /// Extract full dynamic block metadata, parameters, visibility state, evaluated
 /// lookup/properties-table rows, and merged attributes for an `INSERT`.
+///
+/// Builds the document's owner-to-dictionary index for this one INSERT; to extract
+/// several INSERTs of a document, use [`extract_dynamic_block_instance_in`] with
+/// `CadDocument::owned_dictionaries()` built once.
 pub fn extract_dynamic_block_instance(
     doc: &CadDocument,
     insert: &Insert,
 ) -> DynamicBlockInstanceInfo {
+    extract_dynamic_block_instance_in(doc, insert, &doc.owned_dictionaries())
+}
+
+/// [`extract_dynamic_block_instance`] answering every extension-dictionary lookup
+/// from `owned`, this document's `CadDocument::owned_dictionaries()`, instead of
+/// walking every object of the document once per lookup.
+pub fn extract_dynamic_block_instance_in(
+    doc: &CadDocument,
+    insert: &Insert,
+    owned: &HashMap<Handle, Handle>,
+) -> DynamicBlockInstanceInfo {
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
-    let definition = cad_kernel::resolve_dynamic_definition(doc, insert, None);
-    let def_handle = definition
-        .or_else(|| cad_kernel::resolve_insert_block(doc, insert))
-        .map(|r| r.handle);
+    let resolved = cad_kernel::resolve_dynamic_insert(doc, insert, owned);
+    let (definition, graph) = (resolved.definition, resolved.graph);
+    let def_handle = resolved.record.map(|r| r.handle);
     let canonical_block_name = definition
         .map(|r| r.name.clone())
         .unwrap_or_else(|| insert.block_name.clone());
 
-    let has_purge_preventer = detect_purge_preventer(doc, insert, def_handle);
-    let graph = def_handle.and_then(|h| cad_kernel::dynamic_evaluation_graph(doc, h, None));
+    let has_purge_preventer = detect_purge_preventer(doc, insert, def_handle, owned);
     let is_dynamic = definition.is_some() || graph.is_some() || has_purge_preventer;
 
     let mut parameters: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
@@ -195,6 +208,7 @@ pub fn extract_dynamic_block_instance(
         if let Some((_, vis_param)) = doc.dynamic_visibility_for_insert(insert.common.handle) {
             apply_side_visibility(
                 doc,
+                owned,
                 insert.common.handle,
                 vis_param,
                 &mut visibility_state,
@@ -210,7 +224,7 @@ pub fn extract_dynamic_block_instance(
     //    (fixes acadrust #1134 where uncached instances fall back to "Custom").
     for (param_handle, lp) in &lookup_params {
         let nid = lp.parameter.parameter.element.eval.node_id;
-        let cached = saved_parameter_xrecord(doc, insert.common.handle, nid).and_then(xrecord_text);
+        let cached = saved_parameter_xrecord(doc, owned, insert.common.handle, nid).and_then(xrecord_text);
         if let Some(action) = lookup_actions.get(&lp.index) {
             if let Some(matched) = evaluate_lookup_action_for_param(
                 lp,
@@ -273,11 +287,17 @@ pub fn extract_dynamic_blocks_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBlockInstanceInfo> {
-    entities
-        .into_iter()
-        .filter_map(|e| cad_kernel::as_insert(e).map(|ins| extract_dynamic_block_instance(doc, ins)))
-        .filter(|info| info.is_dynamic)
-        .collect()
+    // Built on the first INSERT, so a drawing without INSERTs walks no objects.
+    let mut owned: Option<HashMap<Handle, Handle>> = None;
+    let mut out = Vec::new();
+    for insert in entities.into_iter().filter_map(cad_kernel::as_insert) {
+        let owned = owned.get_or_insert_with(|| doc.owned_dictionaries());
+        let info = extract_dynamic_block_instance_in(doc, insert, owned);
+        if info.is_dynamic {
+            out.push(info);
+        }
+    }
+    out
 }
 
 /// Extract dynamic block info for every `INSERT` entity in model space.
@@ -623,6 +643,7 @@ fn detect_purge_preventer(
     doc: &CadDocument,
     insert: &Insert,
     def_handle: Option<Handle>,
+    owned: &HashMap<Handle, Handle>,
 ) -> bool {
     if insert
         .common
@@ -673,7 +694,7 @@ fn detect_purge_preventer(
         }
     }
     if let Some(def_h) = def_handle {
-        if let Some(xdict) = doc.extension_dictionary_handle(def_h) {
+        if let Some(xdict) = doc.extension_dictionary_handle_in(def_h, owned) {
             if check_dict(xdict) {
                 return true;
             }
@@ -682,11 +703,16 @@ fn detect_purge_preventer(
     false
 }
 
-fn saved_parameter_xrecord(doc: &CadDocument, insert: Handle, node_id: i32) -> Option<&XRecord> {
+fn saved_parameter_xrecord<'a>(
+    doc: &'a CadDocument,
+    owned: &HashMap<Handle, Handle>,
+    insert: Handle,
+    node_id: i32,
+) -> Option<&'a XRecord> {
     let mut dict_handle = doc
         .get_entity(insert)
         .and_then(|e| e.common().xdictionary_handle)
-        .or_else(|| doc.extension_dictionary_handle(insert))?;
+        .or_else(|| doc.extension_dictionary_handle_in(insert, owned))?;
 
     for key in [
         "AcDbBlockRepresentation",
@@ -719,6 +745,7 @@ fn xrecord_text(record: &XRecord) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn apply_side_visibility(
     doc: &CadDocument,
+    owned: &HashMap<Handle, Handle>,
     insert_handle: Handle,
     v: &BlockVisibilityParameter,
     visibility_state: &mut Option<String>,
@@ -730,7 +757,7 @@ fn apply_side_visibility(
     if available_states.is_empty() {
         *available_states = v.states.iter().map(|s| s.name.clone()).collect();
     }
-    let state = saved_parameter_xrecord(doc, insert_handle, v.eval_node_id)
+    let state = saved_parameter_xrecord(doc, owned, insert_handle, v.eval_node_id)
         .and_then(xrecord_text)
         .or_else(|| match &v.eval_value {
             BlockEvalValue::Text(s) if !s.is_empty() => Some(s.clone()),

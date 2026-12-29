@@ -8,7 +8,7 @@ use acadrust::tables::BlockRecord;
 use acadrust::types::{DxfVersion, Handle, Vector3};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::CadDocument;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 fn attach_representation(doc: &mut CadDocument, owner: Handle, block: Handle) {
     // Leave block_representations empty so only the nested object links the parent.
@@ -207,13 +207,24 @@ fn definition_graph_decides_direct_references_in_every_track() {
                 let definition = cad_kernel::resolve_dynamic_definition(doc, insert, index);
                 assert_eq!(definition.map(|r| r.name.as_str()), canonical, "{raw}");
             }
+            assert_resolution_reuses_graph(doc, insert, &owned);
             assert_eq!(
                 cad_scene_ir::resolve_effective_block_name_rs(doc, insert),
                 (name.to_owned(), dynamic),
                 "{raw}"
             );
+            assert_eq!(
+                cad_scene_ir::resolve_effective_block_name_in(doc, insert, &owned),
+                (name.to_owned(), dynamic),
+                "{raw}"
+            );
             let info = cad_enablers::extract_dynamic_block_instance(doc, insert);
             assert_eq!((info.canonical_block_name.as_str(), info.is_dynamic), (name, dynamic));
+            assert_eq!(
+                cad_enablers::extract_dynamic_block_instance_in(doc, insert, &owned),
+                info,
+                "{raw}"
+            );
             let row = scene
                 .block_instances
                 .iter()
@@ -223,6 +234,16 @@ fn definition_graph_decides_direct_references_in_every_track() {
             assert_eq!(row.canonical_block.as_deref(), canonical, "{raw}");
             assert_eq!(row.is_dynamic_block, dynamic, "{raw}");
         }
+        // The batch path builds one index for the drawing and keeps only dynamic INSERTs.
+        let batch: Vec<_> = cad_enablers::extract_all_dynamic_blocks(doc)
+            .into_iter()
+            .map(|info| (info.raw_block_name, info.canonical_block_name))
+            .collect();
+        let dynamic_rows: Vec<_> = expected
+            .iter()
+            .filter_map(|&(raw, canonical)| Some((raw.to_owned(), canonical?.to_owned())))
+            .collect();
+        assert_eq!(batch, dynamic_rows);
 
         let scope = QuantityScope {
             effective_layout: "Model",
@@ -283,4 +304,127 @@ fn definition_graph_decides_direct_references_in_every_track() {
         }
         assert_tracks_agree(&doc, &[("Record", None), ("Dangling", None), ("Plain", None)]);
     }
+}
+
+/// The combined resolution names the same record as the separate lookups and hands
+/// back the very graph `dynamic_evaluation_graph` finds for it, so callers need not
+/// look the graph up again.
+fn assert_resolution_reuses_graph(
+    doc: &CadDocument,
+    insert: &Insert,
+    owned: &HashMap<Handle, Handle>,
+) {
+    let resolved = cad_kernel::resolve_dynamic_insert(doc, insert, owned);
+    let definition = cad_kernel::resolve_dynamic_definition(doc, insert, None);
+    assert_eq!(resolved.definition.map(|r| r.handle), definition.map(|r| r.handle));
+    let record = definition.or_else(|| cad_kernel::resolve_insert_block(doc, insert));
+    assert_eq!(resolved.record.map(|r| r.handle), record.map(|r| r.handle));
+    let graph = record.and_then(|r| cad_kernel::dynamic_evaluation_graph(doc, r.handle, None));
+    assert_eq!(
+        resolved.graph.map(std::ptr::from_ref),
+        graph.map(std::ptr::from_ref),
+        "{}",
+        insert.block_name
+    );
+}
+
+#[test]
+fn owner_index_answers_every_lookup_without_walking_objects() {
+    // A DWG definition whose dictionary is reachable only through its owner, and a
+    // static INSERT without an extension dictionary: the two lookups that walked
+    // every object once per INSERT before the index was threaded through.
+    let mut doc = CadDocument::new();
+    doc.dwg_source_version = Some(DxfVersion::AC1032);
+    let mut parent = BlockRecord::new("Parent");
+    parent.handle = doc.allocate_handle();
+    let definition = parent.handle;
+    doc.block_records.add(parent).unwrap();
+    let mut bench = BlockRecord::new("Bench");
+    bench.handle = doc.allocate_handle();
+    doc.block_records.add(bench).unwrap();
+    let root = doc.allocate_handle();
+    let node = doc.allocate_handle();
+    let mut dict = Dictionary::new();
+    dict.handle = root;
+    dict.owner = definition;
+    dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+    doc.objects.insert(root, ObjectType::Dictionary(dict));
+    doc.objects.insert(
+        node,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: node,
+            owner: root,
+            data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+            ..Default::default()
+        }),
+    );
+    let dynamic = Insert::new("Parent", Vector3::ZERO);
+    let fixed = Insert::new("Bench", Vector3::new(10.0, 0.0, 0.0));
+    let owned = doc.owned_dictionaries();
+    assert_eq!(owned.get(&definition), Some(&root));
+
+    // Positive: the index finds the owner-only dictionary, as the walk does.
+    let resolved = cad_kernel::resolve_dynamic_insert(&doc, &dynamic, &owned);
+    assert_eq!(resolved.definition.map(|r| r.name.as_str()), Some("Parent"));
+    assert!(resolved.graph.is_some());
+    assert!(cad_kernel::dynamic_evaluation_graph(&doc, definition, None).is_some());
+    let info = cad_enablers::extract_dynamic_block_instance_in(&doc, &dynamic, &owned);
+    assert!(info.is_dynamic);
+    assert_eq!(info.canonical_block_name, "Parent");
+    assert_eq!(info.definition_handle, Some(format!("{:X}", definition.value())));
+
+    // Negative: an index without the owner proves the lookup asks only the index.
+    // A fallback walk over every object would still find the graph here.
+    let empty = HashMap::new();
+    let blind = cad_kernel::resolve_dynamic_insert(&doc, &dynamic, &empty);
+    assert!(blind.definition.is_none());
+    assert!(blind.graph.is_none());
+    assert_eq!(blind.record.map(|r| r.handle), Some(definition));
+    assert!(cad_kernel::dynamic_evaluation_graph(&doc, definition, Some(&empty)).is_none());
+    assert_eq!(
+        cad_scene_ir::resolve_effective_block_name_in(&doc, &dynamic, &empty),
+        ("Parent".to_owned(), false)
+    );
+    assert!(!cad_enablers::extract_dynamic_block_instance_in(&doc, &dynamic, &empty).is_dynamic);
+
+    // A static INSERT stays static with the index and without it.
+    for index in [&owned, &empty] {
+        let resolved = cad_kernel::resolve_dynamic_insert(&doc, &fixed, index);
+        assert!(resolved.definition.is_none() && resolved.graph.is_none());
+        assert_eq!(resolved.record.map(|r| r.name.as_str()), Some("Bench"));
+        let info = cad_enablers::extract_dynamic_block_instance_in(&doc, &fixed, index);
+        assert!(!info.is_dynamic);
+        assert_eq!(info.canonical_block_name, "Bench");
+    }
+}
+
+#[test]
+fn unresolvable_inserts_resolve_to_nothing_in_every_entry_point() {
+    let mut doc = CadDocument::new();
+    let owned = doc.owned_dictionaries();
+    // An INSERT naming no block record, with a null handle in its tag.
+    let mut orphan = Insert::new("Missing", Vector3::ZERO);
+    let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+    tag.add_value(XDataValue::Handle(Handle::NULL));
+    orphan.common.extended_data.add_record(tag);
+    let resolved = cad_kernel::resolve_dynamic_insert(&doc, &orphan, &owned);
+    assert!(resolved.definition.is_none());
+    assert!(resolved.record.is_none());
+    assert!(resolved.graph.is_none());
+    for index in [None, Some(&owned)] {
+        assert!(cad_kernel::resolve_dynamic_definition(&doc, &orphan, index).is_none());
+        assert!(cad_kernel::dynamic_evaluation_graph(&doc, Handle::NULL, index).is_none());
+    }
+    let info = cad_enablers::extract_dynamic_block_instance_in(&doc, &orphan, &owned);
+    assert!(!info.is_dynamic);
+    assert_eq!(info.definition_handle, None);
+    assert_eq!(info.canonical_block_name, "Missing");
+    assert_eq!(
+        cad_scene_ir::resolve_effective_block_name_in(&doc, &orphan, &owned),
+        ("Missing".to_owned(), false)
+    );
+    // A drawing with no INSERT extracts nothing.
+    assert!(cad_enablers::extract_dynamic_blocks_from_entities(&doc, std::iter::empty()).is_empty());
+    doc.add_entity(EntityType::Insert(orphan)).unwrap();
+    assert!(cad_enablers::extract_all_dynamic_blocks(&doc).is_empty());
 }

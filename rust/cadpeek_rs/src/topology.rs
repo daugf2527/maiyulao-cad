@@ -2767,6 +2767,8 @@ struct BlockDigests {
     hashes: HashMap<(String, String), CachedBlockDigest>,
     unresolved_curves: usize,
     step_budget: usize,
+    /// The hashed document's `CadDocument::owned_dictionaries()`, built on first use.
+    owned_dictionaries: std::cell::OnceCell<HashMap<acadrust::Handle, acadrust::Handle>>,
 }
 
 impl Default for BlockDigests {
@@ -2775,6 +2777,7 @@ impl Default for BlockDigests {
             hashes: HashMap::new(),
             unresolved_curves: 0,
             step_budget: 65_536,
+            owned_dictionaries: std::cell::OnceCell::new(),
         }
     }
 }
@@ -2784,6 +2787,17 @@ impl BlockDigests {
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    /// Resolve an INSERT's effective block name with one owner-to-dictionary index
+    /// per document, instead of walking every object for each INSERT.
+    fn effective_block_name(
+        &self,
+        doc: &CadDocument,
+        ins: &acadrust::entities::Insert,
+    ) -> (String, bool) {
+        let owned = self.owned_dictionaries.get_or_init(|| doc.owned_dictionaries());
+        crate::resolve_effective_block_name_in(doc, ins, owned)
     }
 }
 
@@ -2986,7 +3000,7 @@ fn hash_entity_local_content(
                 *incomplete |= sub_inc;
                 let (_att_sum, att_h) =
                     hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
-                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                let (eff_block, _) = cache.effective_block_name(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
                 hash_bytes(&mut h, &sub_h.to_le_bytes());
@@ -3451,7 +3465,7 @@ fn extract_diff_entities_aligned(
                         .unwrap_or(0);
                     let (_att_s, att_h) =
                         hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
-                    let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                    let (eff_block, _) = blk_hashes.effective_block_name(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
                     cont_geom = DiffGeom::Block {

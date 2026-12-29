@@ -1933,7 +1933,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             .entry(self.ctx.source_document_id)
             .or_insert_with(|| visit.doc.owned_dictionaries());
         let (block_name, is_dynamic_block) =
-            crate::text_decode::effective_block_name(visit.doc, ins, Some(owned));
+            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, owned);
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),
