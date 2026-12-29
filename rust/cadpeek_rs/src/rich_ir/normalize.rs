@@ -4973,7 +4973,8 @@ impl<'a> RichBuildCtx<'a> {
         }
         let rotation = super::text_layout::mtext_rotation(m);
         let (sr, cr) = rotation.sin_cos();
-        let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
+        // Use the same WCS baseline and parent transform as the run anchors below.
+        let mrot = effective_text_rot(rotation, 1.0, &mat);
         let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);

@@ -1474,7 +1474,8 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                     }
                     EntityType::MText(m) => {
                         let s = self.decode_ctx.strip_mtext(&m.value, "");
-                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, m.rotation, &s);
+                        let angle = cad_scene_ir::mtext_layout::mtext_rotation(m);
+                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, angle, &s);
                     }
                     EntityType::MultiLeader(ml) => {
                         let s = self.decode_ctx.strip_mtext(&ml.context.text_string, "");

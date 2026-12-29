@@ -396,7 +396,12 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, m.normal, m.rotation);
+        // MTEXT group 11 is a WCS vector. The reader also resolves group 50 to WCS.
+        let rot_rad = effective_text_rotation_wcs_rad(
+            &leaf.mat,
+            acadrust::Vector3::UNIT_Z,
+            crate::mtext_layout::mtext_rotation(m),
+        );
         let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = bounds

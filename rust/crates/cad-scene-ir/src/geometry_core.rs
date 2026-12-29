@@ -479,7 +479,7 @@ pub fn detect_ucs_deg(
                 push_world_text_rot(&parent_mat, t.normal, t.rotation, vis_rots);
             }
             EntityType::MText(m) => {
-                push_world_text_rot(&parent_mat, m.normal, m.rotation, vis_rots);
+                push_world_text_rot(&parent_mat, acadrust::Vector3::UNIT_Z, mtext_rotation(m), vis_rots);
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
