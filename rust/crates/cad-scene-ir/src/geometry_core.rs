@@ -688,12 +688,15 @@ pub fn text_visual_corners_2d_with_font(
         }
     };
     let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
+    // Reversing the projected baseline for readability also swaps its ends.
+    // Keep the same physical anchor for left, center and right alignment.
+    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal).is_mirrored_2d();
+    let align_x = if mirrored { 1.0 - align_x } else { align_x };
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (ux, uy) =
         cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
     let ulen = ux.hypot(uy);
@@ -3241,6 +3244,35 @@ mod leaf_bbox_tests {
         ];
         let res_tiny = compute_smart_bbox_with_stats_and_kinds(&tiny, None).expect("tiny bbox");
         assert_eq!(res_tiny.excluded_outlier_clusters, 0);
+    }
+
+    #[test]
+    fn mirrored_text_keeps_its_ocs_anchor_and_baseline_extent() {
+        use acadrust::types::Vector3;
+        use TextHorizontalAlignment::{Aligned, Center, Fit, Left, Middle, Right};
+
+        let decode = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+        let mut text = acadrust::entities::Text::new();
+        text.value = "ABC123".into();
+        text.height = 2.;
+        text.insertion_point = Vector3::new(50., 10., 0.);
+        for angle in [0., std::f64::consts::FRAC_PI_6] {
+            text.rotation = angle;
+            text.alignment_point = Some(Vector3::new(50. + 12. * angle.cos(), 10. + 12. * angle.sin(), 0.));
+            for align in [Left, Center, Middle, Right, Fit, Aligned] {
+                text.horizontal_alignment = align;
+                text.normal = Vector3::new(0., 0., 1.);
+                let forward = text_visual_corners_2d(&text, &decode).unwrap();
+                text.normal.z = -1.;
+                let reflected = text_visual_corners_2d(&text, &decode).unwrap();
+                // Reflection swaps the two ends of each readable baseline.
+                for (i, (x, y)) in forward.into_iter().enumerate() {
+                    let (rx, ry) = reflected[i ^ 1];
+                    let tolerance = 32. * f64::EPSILON * x.hypot(y);
+                    assert!((rx + x).hypot(ry - y) <= tolerance, "{align:?} {angle}: {reflected:?}");
+                }
+            }
+        }
     }
 
     #[test]

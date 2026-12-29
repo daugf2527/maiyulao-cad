@@ -519,11 +519,18 @@ fn effective_text_rot_wcs(
     entity_normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> f64 {
-    let mir = if Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d() {
-        -1.0
-    } else {
-        1.0
-    };
+    readable_text_rotation(local_rot, entity_normal, mat).0
+}
+
+/// Also report whether the entity OCS reversed the baseline for readability.
+/// A parent INSERT already acts on the rotated baseline and the anchor together.
+fn readable_text_rotation(
+    local_rot: f64,
+    entity_normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (f64, bool) {
+    let mirrored = Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d();
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (raw_ux, raw_uy) = cad_kernel::transform::ocs_to_wcs_2d(
         entity_normal,
         local_rot.cos(),
@@ -536,7 +543,7 @@ fn effective_text_rot_wcs(
     } else {
         uy.atan2(ux)
     };
-    effective_text_rot(projected_ocs_rot, 1.0, mat)
+    (effective_text_rot(projected_ocs_rot, 1.0, mat), mirrored)
 }
 
 #[inline]
@@ -4851,7 +4858,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let trot = effective_text_rot_wcs(t.rotation, t.normal, &mat);
+                    let (trot, mirrored) = readable_text_rotation(t.rotation, t.normal, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -4859,7 +4866,7 @@ impl<'a> RichBuildCtx<'a> {
                         height_world: eff_h_final * mat_scale,
                         width_factor: wf,
                         rotation_rad: trot,
-                        align_x,
+                        align_x: if mirrored { 1.0 - align_x } else { align_x },
                         align_y,
                         underlined,
                         primary_font: pf,
