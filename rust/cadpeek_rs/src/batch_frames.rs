@@ -6608,36 +6608,112 @@ mod tests {
         assert!(fr.frames[0].width > 3.0 * 4200.0 - 1.0, "{:?}", fr.frames[0].bbox);
     }
 
-    #[test]
-    fn test_issue_917_empty_touching_slot_near_neighbor_text_is_not_rescued() {
+    /// Two touching A1 slots in a row (or stacked in a column) at scale `s` and offset
+    /// `o`, holding `labels` as `(text, x, y, height)` in unscaled sheet units.
+    fn detect_touching_pair(vertical: bool, labels: &[(&str, f64, f64, f64)], s: f64, o: f64) -> FramesOutput {
         use acadrust::entities::{LwPolyline, LwVertex, Text};
         use acadrust::Vector3;
 
         let mut doc = CadDocument::new();
         doc.header.insertion_units = 4;
         for i in 0..2 {
-            let x = i as f64 * 841.0;
+            let (dx, dy) = if vertical { (0.0, i as f64 * 594.0) } else { (i as f64 * 841.0, 0.0) };
+            let (x, y) = (o + dx * s, o + dy * s);
             let mut frame = LwPolyline::new();
             frame.is_closed = true;
             frame.vertices = vec![
-                LwVertex::from_coords(x, 0.0),
-                LwVertex::from_coords(x + 841.0, 0.0),
-                LwVertex::from_coords(x + 841.0, 594.0),
-                LwVertex::from_coords(x, 594.0),
+                LwVertex::from_coords(x, y),
+                LwVertex::from_coords(x + 841.0 * s, y),
+                LwVertex::from_coords(x + 841.0 * s, y + 594.0 * s),
+                LwVertex::from_coords(x, y + 594.0 * s),
             ];
             doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
         }
-        // Populate only the left sheet, placing one short label within 1% of the shared edge.
-        for (j, x) in [(0, 120.0), (1, 400.0), (2, 838.0)] {
+        for &(t, x, y, h) in labels {
             doc.add_entity(EntityType::Text(
-                Text::with_value(format!("LEFT-{j}"), Vector3::new(x, 300.0, 0.0)).with_height(10.0),
+                Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s),
             ))
             .unwrap();
         }
-        let ins = inspect_doc_rs("touching_empty.dxf", &doc, crate::ProbeInfo::default(), "Model", false).unwrap();
-        let fr = detect_frames_from_loaded("touching_empty.dxf", &doc, &ins, "Model", false).unwrap();
-        assert_eq!(fr.frame_count, 1, "empty touching slot must stay rejected: {:?}", fr.frames);
-        assert!(fr.frames[0].bbox[2] <= 841.5, "{:?}", fr.frames[0].bbox);
+        let ins = inspect_doc_rs("pair.dxf", &doc, crate::ProbeInfo::default(), "Model", false).unwrap();
+        detect_frames_from_loaded("pair.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    fn frame_bboxes(fr: &FramesOutput) -> Vec<([f64; 4], &str)> {
+        fr.frames.iter().map(|f| (f.bbox, f.source.as_str())).collect()
+    }
+
+    #[test]
+    fn test_issue_917_empty_touching_slot_near_neighbor_text_is_not_rescued() {
+        // Only the first sheet is populated. Its last label is short enough that its whole
+        // glyph box stays inside that sheet, yet its centre falls in the empty neighbour's 1%
+        // search padding: padded ownership would credit it to the empty slot and rescue it.
+        let row = [("LEFT-0", 120.0, 300.0, 10.0), ("LEFT-1", 400.0, 300.0, 10.0), ("2", 834.0, 300.0, 10.0)];
+        let col = [("LOW-0", 120.0, 100.0, 10.0), ("LOW-1", 400.0, 300.0, 10.0), ("2", 400.0, 587.0, 5.0)];
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            for (vertical, labels) in [(false, &row), (true, &col)] {
+                let ctx = format!("vertical={vertical} s={s} o={o}");
+                let fr = detect_touching_pair(vertical, labels, s, o);
+                assert_eq!(fr.frame_count, 1, "{ctx}: empty touching slot must stay rejected: {:?}", frame_bboxes(&fr));
+                let kept = fr.frames[0].bbox;
+                let tol = 1e-6 * (841.0 * s).max(o.abs());
+                assert!((kept[0] - o).abs() <= tol && (kept[1] - o).abs() <= tol, "{ctx}: {kept:?}");
+                assert!((kept[2] - (o + 841.0 * s)).abs() <= tol, "{ctx}: {kept:?}");
+                assert!((kept[3] - (o + 594.0 * s)).abs() <= tol, "{ctx}: {kept:?}");
+                assert_eq!(fr.frames[0].text_count, 3, "{ctx}: the edge label belongs to the populated sheet");
+                // The empty slot is reported for review, never silently dropped.
+                let review = &fr.frame_review_candidates;
+                assert_eq!(review.len(), 1, "{ctx}: {review:?}");
+                let (ex, ey) = if vertical { (o, o + 594.0 * s) } else { (o + 841.0 * s, o) };
+                assert!((review[0].bbox[0] - ex).abs() <= tol && (review[0].bbox[1] - ey).abs() <= tol, "{ctx}: {review:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_issue_917_sparse_slot_with_own_label_at_shared_edge_is_still_rescued() {
+        // Positive control: the second slot's single label lies inside its own sheet just past
+        // the shared edge, so it is genuine evidence and the sparse slot is still split out.
+        let labels = [
+            ("LEFT-0", 120.0, 300.0, 10.0),
+            ("LEFT-1", 400.0, 300.0, 10.0),
+            ("LEFT-2", 600.0, 300.0, 10.0),
+            ("R", 845.0, 300.0, 10.0),
+        ];
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            let fr = detect_touching_pair(false, &labels, s, o);
+            let ctx = format!("s={s} o={o}");
+            assert_eq!(fr.frame_count, 2, "{ctx}: {:?}", frame_bboxes(&fr));
+            assert!(fr.frame_review_candidates.is_empty(), "{ctx}: {:?}", fr.frame_review_candidates);
+            let tol = 1e-6 * (841.0 * s).max(o.abs());
+            let mut xs: Vec<f64> = fr.frames.iter().map(|f| f.bbox[0]).collect();
+            xs.sort_by(f64::total_cmp);
+            assert!((xs[0] - o).abs() <= tol && (xs[1] - (o + 841.0 * s)).abs() <= tol, "{ctx}: {xs:?}");
+        }
+    }
+
+    #[test]
+    fn test_inner_text_count_owns_only_text_centres_strictly_inside() {
+        for (s, o) in [(1.0, 0.0), (1000.0, 0.0), (1.0, 1.0e6)] {
+            let sheet = (o + 841.0 * s, o, o + 1682.0 * s, o + 594.0 * s);
+            let at = |x: f64, y: f64| text_at(o + x * s, o + y * s, 10.0 * s);
+            let cases = [
+                (at(836.9, 300.0), 0, "centre in the neighbour, inside the 1% pad"),
+                (at(841.0, 300.0), 0, "centre exactly on the shared edge"),
+                (at(1682.0, 300.0), 0, "centre exactly on the outer edge"),
+                (at(1200.0, 0.0), 0, "centre exactly on the bottom edge"),
+                (at(1690.0, 300.0), 0, "centre in the outer 1% pad"),
+                (at(845.0, 300.0), 1, "centre just inside"),
+                (at(1200.0, 300.0), 1, "interior"),
+            ];
+            for (t, want, what) in cases {
+                assert_eq!(inner_text_count(std::slice::from_ref(&t), sheet), want, "{what} s={s} o={o}");
+            }
+        }
+        assert_eq!(inner_text_count(&[], (0.0, 0.0, 10.0, 10.0)), 0);
+        // Degenerate and NaN sheets own nothing.
+        assert_eq!(inner_text_count(&[text_at(5.0, 5.0, 1.0)], (5.0, 0.0, 5.0, 10.0)), 0);
+        assert_eq!(inner_text_count(&[text_at(5.0, 5.0, 1.0)], (f64::NAN, 0.0, 10.0, 10.0)), 0);
     }
 
     #[test]
