@@ -674,7 +674,8 @@ fn presentation_detail(
             }),
             acadrust::EntityType::MText(t) => json!({
                 "value":t.value, "normal":point(t.normal), "height":t.height,
-                "insertion_wcs":point(t.insertion_point), "rotation_rad":t.rotation,
+                "insertion_wcs":point(t.insertion_point),
+                "rotation_rad":crate::mtext_layout::mtext_rotation(t),
             }),
             acadrust::EntityType::Dimension(d) => json!({
                 "text_override":d.base().text, "normal":point(d.base().normal),
@@ -847,7 +848,9 @@ fn viewport_action(
     match action {
         Action::Query { .. } => {
             presentation_detail(file, scene.doc_id().ok_or(stale)?, e, &mut result)?;
-            let model = load_or_build_scene_with_rotate(file, "Model", false)?;
+            let (cached, _, snapshot) = crate::doc_loader::load_versioned_doc(file, None)?;
+            let name = crate::model_layout_name(&cached.doc).ok_or(stale)?;
+            let model = super::load_scene_snapshot(file, &name, false, Some((&cached, snapshot)))?;
             let version = scene.doc_id().ok_or(stale)?;
             if model.doc_id() != Some(version) {
                 return Err("InputChanged: viewport and model use different snapshots".into());
@@ -865,7 +868,7 @@ fn viewport_action(
             if !model.xref_issues.is_empty() {
                 result["model_xref_issues"] = json!(model.xref_issues);
             }
-            result["model_layout"] = json!("Model");
+            result["model_layout"] = json!(model.active_layout);
             result["model_no_rotate"] = json!(true);
             result["model_entity"] = Value::Null;
             match (matches.next(), matches.next()) {
@@ -1047,7 +1050,7 @@ fn entity_action(
     mut result: Value,
 ) -> Result<Value, crate::CadError> {
     let version = scene.doc_id().ok_or("InputChanged: missing drawing snapshot")?;
-    let model = scene.active_layout.eq_ignore_ascii_case("Model");
+    let model = scene.is_model_space;
     if matches!(action, Action::Query { .. }) {
         use super::spatial::Representation::*;
         if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
@@ -1477,7 +1480,7 @@ impl<'a> ModelClipTotals<'a> {
         scene: &'a NormalizedScene,
         policy: super::length::LengthPolicy,
     ) -> Option<Self> {
-        if scene.model_clips.is_empty() || !scene.active_layout.eq_ignore_ascii_case("Model") {
+        if scene.model_clips.is_empty() || !scene.is_model_space {
             return None;
         }
         Some(Self {

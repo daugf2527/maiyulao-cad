@@ -5,10 +5,44 @@
 //! polylines, positioned/rotated text anchors, and world-space shape stroke polylines.
 
 use acadrust::tables::{LineType, LineTypeComplexContent};
+use acadrust::Handle;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::path::{Path, PathBuf};
 
 /// Maximum pattern repetitions emitted per polyline to prevent DoS on huge entities.
 const MAX_REPS: usize = 4096;
+const DOT_THRESHOLD: f64 = 1e-9;
+
+/// Source entities, not repeated draws in INSERTs, viewports, or PDF pages.
+/// Handles are local to a drawing, including when an XREF reuses a host handle.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RepLimitHits(HashMap<PathBuf, HashSet<Handle>>);
+
+impl RepLimitHits {
+    pub(crate) fn record(&mut self, drawing: &Path, handle: Handle) {
+        if let Some(handles) = self.0.get_mut(drawing) {
+            handles.insert(handle);
+        } else {
+            self.0.insert(drawing.to_owned(), HashSet::from([handle]));
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (drawing, handles) in &other.0 {
+            self.0.entry(drawing.clone()).or_default().extend(handles);
+        }
+    }
+
+    pub(crate) fn append_reason(&self, reasons: &mut Vec<String>) {
+        let count: usize = self.0.values().map(HashSet::len).sum();
+        if count != 0 {
+            reasons.push(format!(
+                "resource_limit_exceeded(complex_linetype_rep_limit={count})"
+            ));
+        }
+    }
+}
 
 /// Embedded text element emitted along a complex linetype path.
 #[derive(Debug, Clone)]
@@ -20,8 +54,10 @@ pub struct ComplexLinetypeText {
 }
 
 /// Output of expanding a complex linetype along a polyline.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ComplexLinetypeOutput {
+    /// The full path replaces the pattern when it cannot fit the repetition budget.
+    pub rep_limited: bool,
     /// Solid dash polylines emitted along the path.
     pub dashes: Vec<Vec<[f64; 2]>>,
     /// Embedded text elements (e.g. `---GAS---`, `---煤---`).
@@ -53,8 +89,7 @@ pub fn expand_complex_linetype(
             } else {
                 vec![pts.to_vec()]
             },
-            texts: Vec::new(),
-            shape_strokes: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -68,8 +103,7 @@ pub fn expand_complex_linetype(
             } else {
                 Vec::new()
             },
-            texts: Vec::new(),
-            shape_strokes: Vec::new(),
+            ..Default::default()
         };
     }
 
@@ -79,6 +113,7 @@ pub fn expand_complex_linetype(
         1.0
     };
 
+    // Dot elements do not advance the cursor and cannot cover any of the path.
     let pattern_len: f64 = lt
         .elements
         .iter()
@@ -89,29 +124,27 @@ pub fn expand_complex_linetype(
                 0.0
             }
         })
+        .filter(|&step| step > DOT_THRESHOLD)
         .sum();
 
-    if !pattern_len.is_finite() || pattern_len <= 1e-9 {
+    if !pattern_len.is_finite() || pattern_len <= DOT_THRESHOLD {
         return ComplexLinetypeOutput {
             dashes: vec![path],
-            texts: Vec::new(),
-            shape_strokes: Vec::new(),
+            ..Default::default()
         };
     }
 
-    let raw_reps = (total_len / pattern_len).ceil();
-    let reps = if !raw_reps.is_finite() || raw_reps >= MAX_REPS as f64 {
-        MAX_REPS
-    } else {
-        (raw_reps as usize).max(1)
-    };
+    // Decide before allocating any marks. Exactly MAX_REPS complete cycles fit.
+    if total_len > pattern_len * MAX_REPS as f64 {
+        return ComplexLinetypeOutput {
+            dashes: vec![path],
+            rep_limited: true,
+            ..Default::default()
+        };
+    }
 
-    let mut out = ComplexLinetypeOutput {
-        dashes: Vec::new(),
-        texts: Vec::new(),
-        shape_strokes: Vec::new(),
-    };
-
+    let reps = (total_len / pattern_len).ceil() as usize;
+    let mut out = ComplexLinetypeOutput::default();
     let mut cursor = 0.0f64;
 
     'outer: for _ in 0..reps {
@@ -216,7 +249,7 @@ pub fn expand_complex_linetype(
                 0.0
             };
 
-            if seg_len > 1e-9 {
+            if seg_len > DOT_THRESHOLD {
                 let end_s = (cursor + seg_len).min(total_len);
                 if end_s > cursor + 1e-9 {
                     let sub = extract_polyline_interval(&path, &cum_len, cursor, end_s);
@@ -225,7 +258,7 @@ pub fn expand_complex_linetype(
                     }
                 }
                 cursor += seg_len;
-            } else if seg_len.abs() <= 1e-9 {
+            } else if seg_len.abs() <= DOT_THRESHOLD {
                 // Zero-length element: emit a tiny dot segment unless it only carries a complex mark.
                 if elem.complex.is_none() {
                     if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
@@ -499,10 +532,53 @@ mod tests {
         assert!(out_simple.texts.is_empty());
 
         let lt = make_gas_linetype(true, false, 0.0);
+        let at_limit = [[0.0, 0.0], [MAX_REPS as f64 * lt.pattern_length, 0.0]];
+        let exact = expand_complex_linetype(&at_limit, false, &lt, 1.0, None);
+        assert!(!exact.rep_limited);
+        assert_eq!(exact.texts.len(), MAX_REPS);
+        assert_eq!(exact.dashes.len(), MAX_REPS);
+
         let huge = [[0.0, 0.0], [1e8, 0.0]];
-        let out_huge = expand_complex_linetype(&huge, false, &lt, 1.0, None);
-        assert!(out_huge.dashes.len() <= MAX_REPS);
-        assert!(out_huge.texts.len() <= MAX_REPS);
-        assert_eq!(out_huge.texts.len(), MAX_REPS);
+        let fallback = expand_complex_linetype(&huge, false, &lt, 1.0, None);
+        assert!(fallback.rep_limited);
+        assert_eq!(fallback.dashes, [huge]);
+        assert!(fallback.texts.is_empty());
+
+        let over = [at_limit[0], at_limit[1], [at_limit[1][0], 1.0]];
+        let solid = expand_complex_linetype(&over, false, &lt, 1.0, None);
+        assert!(solid.rep_limited);
+        assert_eq!(solid.dashes, [over]);
+        assert!(solid.texts.is_empty());
+        assert!(!expand_complex_linetype(&over, false, &lt, 2.0, None).rep_limited);
+
+        // The closing edge alone puts this shape pattern over budget.
+        let shape = make_shape_linetype(131);
+        let triangle = [[0.0, 0.0], [3000.0, 0.0], [3000.0, 4000.0]];
+        let closed = expand_complex_linetype(&triangle, true, &shape, 1.0, None);
+        assert!(closed.rep_limited);
+        assert_eq!(
+            closed.dashes,
+            [[triangle[0], triangle[1], triangle[2], triangle[0]]]
+        );
+        assert!(closed.shape_strokes.is_empty());
+    }
+
+    #[test]
+    fn rep_limit_counts_sources_once_across_pages() {
+        let mut hits = RepLimitHits::default();
+        let main = Path::new("host.dxf");
+        let handle = Handle::new(12);
+        hits.record(main, handle);
+        hits.record(main, handle);
+        let mut page = RepLimitHits::default();
+        page.record(main, handle);
+        page.record(Path::new("child.dxf"), handle);
+        hits.merge(&page);
+        let mut reasons = Vec::new();
+        hits.append_reason(&mut reasons);
+        assert_eq!(
+            reasons,
+            ["resource_limit_exceeded(complex_linetype_rep_limit=2)"]
+        );
     }
 }

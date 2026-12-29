@@ -812,6 +812,34 @@ mod tests {
         assert_eq!(top.project(3.0, 4.0, 99.0), (3.0, 4.0));
     }
 
+    /// Review of #1004: a side view projects a spline's vertical risers to
+    /// visible edges, so the 3D samples must keep every riser vertex.
+    #[test]
+    fn side_view_spline_keeps_vertical_riser_vertices() {
+        let controls = vec![
+            Vector3::new(2.0, 5.0, 0.0),
+            Vector3::new(2.0, 5.0, 10.0),
+            Vector3::new(12.0, 5.0, 10.0),
+            Vector3::new(12.0, 5.0, 0.0),
+        ];
+        let mut sp = Spline::from_control_points(1, controls.clone());
+        sp.knots = vec![0.0, 0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0, 1.0];
+        let parts = sample_spline_3d_parts(&sp);
+        assert_eq!(parts, [controls.clone()]);
+
+        let mut vp = Viewport::new();
+        vp.view_direction = Vector3::new(0.0, -1.0, 0.0);
+        let cam = OrthoCamera3D::from_viewport(&vp);
+        assert!(!cam.is_top_down);
+        let projected: Vec<_> = parts[0].iter().filter_map(|&p| project_vec3(&cam, p)).collect();
+        let expected: Vec<_> = controls.iter().filter_map(|&p| project_vec3(&cam, p)).collect();
+        assert_eq!(projected, expected);
+        // Front view: the risers are vertical edges of the projected outline.
+        let height = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+        assert!((height(projected[0], projected[1]) - 10.0).abs() < 1e-9);
+        assert!((height(projected[2], projected[3]) - 10.0).abs() < 1e-9);
+    }
+
     #[test]
     fn damaged_solid_must_not_emit_a_partial_edge_set() {
         let mut sat = build_box([0.0, 0.0, 0.0], 3.0, 4.0, 5.0);

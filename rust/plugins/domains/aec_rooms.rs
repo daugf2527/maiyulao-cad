@@ -1690,6 +1690,16 @@ fn extract_rooms_on_layers_with_budget(
 
         if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
+        // Use the scene ring once. Stitching its chords via col_segs can duplicate the obstacle.
+        if role == EntityRole::ColumnObstacle && e.closed
+            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
+        {
+            let area = poly_signed_area(&e.points).abs();
+            if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
+                island_polys.push((e.points.clone(), true));
+            }
+            continue;
+        }
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";
         let is_poly = matches!(
@@ -4960,6 +4970,73 @@ mod tests {
         let reference = extract(false);
         let crowded = extract(true);
         assert!(!reference.virtual_rooms.is_empty());
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), reference.virtual_rooms.len());
+        for (a, b) in crowded.virtual_rooms.iter().zip(&reference.virtual_rooms) {
+            assert_eq!(a.area_cad, b.area_cad);
+            assert_eq!(a.subtracted_islands, b.subtracted_islands);
+        }
+    }
+
+    #[test]
+    fn island_cull_keeps_boundary_contacts_at_large_offsets() {
+        for offset in [0., 1e9] {
+            let s = |x: f64, y: f64| [offset + x, offset + y];
+            let b = |x0: f64, y0: f64, x1: f64, y1: f64| [offset + x0, offset + y0, offset + x1, offset + y1];
+            let face = [s(0., 0.), s(10., 0.), s(10., 10.), s(0., 10.)];
+            // Strictly outside: culled.
+            assert!(island_outside_net_room(&face, &[], s(11., 5.), b(11., 5., 12., 6.)));
+            // A vertex on the face edge, or a bbox touching only a face corner, is a contact the
+            // overlay must decide.
+            assert!(!island_outside_net_room(&face, &[], s(10., 5.), b(10., 5., 11., 6.)));
+            assert!(!island_outside_net_room(&face, &[], s(10.5, 10.5), b(10., 10., 11., 11.)));
+            // Child interior is proven only while the bbox stays clear of the child boundary.
+            let child = [s(2., 2.), s(6., 2.), s(6., 6.), s(2., 6.)];
+            assert!(island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 4., 4.)));
+            assert!(!island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 6., 4.)));
+            assert!(!island_outside_net_room(&face, &[&child], s(7., 7.), b(7., 7., 8., 8.)));
+        }
+    }
+
+    #[test]
+    fn exterior_curved_columns_in_corridor_notch_do_not_consume_overlay_budget() {
+        fn extract(with_columns: bool) -> VirtualRoomsReport {
+            use acadrust::entities::Circle;
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            for d in [0., 200.] {
+                let u = [
+                    (-d, -d), (30000. + d, -d), (30000. + d, 30000. + d),
+                    (25000. - d, 30000. + d), (25000. - d, 5000. + d),
+                    (5000. + d, 5000. + d), (5000. + d, 30000. + d), (-d, 30000. + d),
+                ];
+                add_poly(&mut doc, &u, true, "WALL");
+            }
+            // Control: an interior CIRCLE column in the corridor's left leg is still subtracted.
+            let mut inner = Circle::from_coords(2500., 15000., 0., 300.);
+            inner.common.layer = "S-COLUMN".into();
+            doc.add_entity(EntityType::Circle(inner)).unwrap();
+            if with_columns {
+                // Closed CIRCLE columns enter as sampled scene rings, far denser than a square.
+                for i in 0..300 {
+                    let x = 6300. + (i % 15) as f64 * 1200.;
+                    let y = 6300. + (i / 15) as f64 * 1100.;
+                    let mut column = Circle::from_coords(x, y, 0., 300.);
+                    column.common.layer = "S-COLUMN".into();
+                    doc.add_entity(EntityType::Circle(column)).unwrap();
+                }
+            }
+            // Covers the control's final overlay (1 + clips + vertices / 4) for any ring under
+            // ~2,000 samples, yet charging the 300 exterior rings (each at least 3 + 1 vertex
+            // unit) would exceed it.
+            let budget = AecRoomsBudget { max_overlay_work: 600, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(&doc, "corridor.dxf", "Model", false, budget)
+                .unwrap()
+        }
+        let reference = extract(false);
+        let crowded = extract(true);
+        assert!(!reference.virtual_rooms.is_empty());
+        assert_eq!(reference.virtual_rooms.iter().map(|r| r.subtracted_islands).sum::<usize>(), 1);
         assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
         assert_eq!(crowded.virtual_rooms.len(), reference.virtual_rooms.len());
         for (a, b) in crowded.virtual_rooms.iter().zip(&reference.virtual_rooms) {
