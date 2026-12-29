@@ -2561,12 +2561,24 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
 
         let ents = res["entities"].as_array().expect("entities");
         let ent = |v: &str| ents.iter().find(|e| e["value"] == json!(v)).unwrap_or_else(|| panic!("no {v} in {ents:?}"));
-        assert_eq!(ent("NEG")["at"], json!([-5.0, 30.0]));
+        // The records reach Rust through the script VM, which hands JS numbers
+        // back as JSON integers when they are integral (`-5`, not `-5.0`), so
+        // coordinates are compared by value rather than by JSON representation.
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        assert_eq!(nums(&ent("NEG")["at"]), [-5.0, 30.0]);
+        assert_eq!(nums(&ent("RIGHT")["at"]), [-1e6, -2e6], "a -Z anchor far from the origin keeps its plan-view x");
+        assert_eq!(nums(&ent("UP")["at"]), [1e-6, 2e-6], "a +Z anchor near the origin is written as stored");
         assert!(close(ent("NEG")["rotation_deg"].as_f64().expect("deg"), 170.0) && ent("NEG")["upside_down"] == json!(true));
         assert!(ent("NEG").get("normal").is_none() && ent("NEG").get("backward").is_none());
         assert!(ent("FLIP")["backward"] == json!(true) && ent("FLIP").get("upside_down").is_none());
         assert!(close(ent("UP")["rotation_deg"].as_f64().expect("deg"), 30.0) && ent("UP").get("upside_down").is_none());
-        assert_eq!(ent("TILT")["normal"], json!([0.6, 0.0, 0.8]));
+        assert_eq!(nums(&ent("TILT")["normal"]), [0.6, 0.0, 0.8]);
         assert!(close(ent("TILT")["rotation_deg"].as_f64().expect("deg"), 10.0));
 
         // Replay the code: every text keeps the plan-view angle the scene reported for the source.
