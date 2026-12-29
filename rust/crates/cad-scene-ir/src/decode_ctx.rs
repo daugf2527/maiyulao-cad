@@ -223,15 +223,27 @@ impl DocDecodeCtx {
     /// honoring this document's SHX registry (glyph-first rebar), `$DWGCODEPAGE` `%%nnn`,
     /// `\M+1..5` & `\U+XXXX` (including UTF-16 surrogates via `acadrust`), and C0/C1 stripping.
     pub fn decode_text(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::Decode)
+    }
+
+    /// [`Self::decode_text`] for one span of a parsed MTEXT, whose `\U+` / `\M+` escapes the MTEXT
+    /// tokenizer has already decoded: a backslash left in the span is a literal (`\\`) and the
+    /// text after it must not be decoded a second time (#1032).
+    pub fn decode_mtext_span(&self, raw: &str, font_name: &str) -> String {
+        self.decode_text_stages(raw, font_name, LegacyEscapes::AlreadyDecoded)
+    }
+
+    fn decode_text_stages(&self, raw: &str, font_name: &str, escapes: LegacyEscapes) -> String {
         if raw.is_empty() {
             return String::new();
         }
-        let (decoded, undecodable, rebar_inferred) = decode_cad_text_with_registry(
+        let (decoded, undecodable, rebar_inferred) = decode_cad_text_stages(
             raw,
             font_name,
             &self.code_page_name,
             self.legacy_encoding,
             Some(&self.shx_registry),
+            escapes,
         );
         if undecodable > 0 {
             self.undecodable_percent_codes
@@ -281,7 +293,7 @@ impl DocDecodeCtx {
             font_name,
             Some(self.legacy_encoding),
             mappers,
-            |piece, eff_font| self.decode_text(piece, eff_font),
+            |piece, eff_font| self.decode_mtext_span(piece, eff_font),
         )
     }
 
@@ -451,7 +463,18 @@ fn decode_mif_and_unicode_escapes(s: &str, legacy_encoding: LegacyEncoding) -> S
     cad_kernel::mtext::decode_mif_and_unicode_escapes(s, legacy_encoding)
 }
 
+/// Whether the `\U+XXXX` / `\M+nXXXX` escapes of a text are still to be decoded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegacyEscapes {
+    /// A plain string (TEXT, ATTRIB value): it has no escaped backslash, every `\U+` is an escape.
+    Decode,
+    /// A span of a parsed MTEXT: the MTEXT tokenizer decoded its escapes once, honoring `\\`.
+    AlreadyDecoded,
+}
+
 /// Full explicit decoder using a supplied `ShxFontRegistry` and `$DWGCODEPAGE` (zero TLS).
+///
+/// For plain strings. A span of a parsed MTEXT goes through [`decode_mtext_span_with_registry`].
 pub fn decode_cad_text_with_registry(
     raw: &str,
     font_name: &str,
@@ -459,12 +482,54 @@ pub fn decode_cad_text_with_registry(
     legacy_encoding: LegacyEncoding,
     shx_registry: Option<&ShxFontRegistry>,
 ) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::Decode,
+    )
+}
+
+/// [`decode_cad_text_with_registry`] for one span of a parsed MTEXT
+/// (`cad_kernel::mtext::parse_mtext_spans_with_mappers`): the MTEXT tokenizer already decoded its
+/// `\U+` / `\M+` escapes, so a backslash left in the span is a literal and `C:\\U+0041` stays
+/// `C:\U+0041` instead of being decoded again to `C:A` (#1032).
+pub fn decode_mtext_span_with_registry(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+) -> (String, usize, bool) {
+    decode_cad_text_stages(
+        raw,
+        font_name,
+        code_page,
+        legacy_encoding,
+        shx_registry,
+        LegacyEscapes::AlreadyDecoded,
+    )
+}
+
+fn decode_cad_text_stages(
+    raw: &str,
+    font_name: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    shx_registry: Option<&ShxFontRegistry>,
+    escapes: LegacyEscapes,
+) -> (String, usize, bool) {
     if raw.is_empty() {
         return (String::new(), 0, false);
     }
     let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
     let (after_pct, undecodable) = crate::decode_dxf_percent_codepoints_cp(&s, code_page);
-    let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
+    let after_esc = match escapes {
+        LegacyEscapes::Decode => decode_mif_and_unicode_escapes(&after_pct, legacy_encoding),
+        LegacyEscapes::AlreadyDecoded => after_pct,
+    };
     let cleaned = crate::strip_control_chars_c0_c1(after_esc);
     (cleaned, undecodable, rebar_inferred)
 }

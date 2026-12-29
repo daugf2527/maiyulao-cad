@@ -271,23 +271,44 @@ fn parse_u_plus_at(bytes: &[u8], idx: usize) -> Option<(u16, usize)> {
 }
 
 /// Convert `MTEXT` raw text to editable plain text if it has no inline styling codes.
+///
+/// `\U+XXXX` is read as a token of the MTEXT, in the same scan as `\\`: the character it stands
+/// for is text (`\U+005CP` is a backslash and a `P`), and the `U+XXXX` after an escaped backslash
+/// is text too (`C:\\U+0041` is `C:\U+0041`, #1032).
 pub fn plain_editable_mtext(raw: &str) -> Option<String> {
-    let decoded = decode_u_plus_escapes(raw);
-    let (mut out, mut chars) = (String::with_capacity(decoded.len()), decoded.chars().peekable());
-    while let Some(ch) = chars.next() {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        i += 1;
         match ch {
-            '\\' => match chars.next() {
-                Some('P') => out.push('\n'),
-                Some('~') => out.push('\u{00A0}'),
-                Some(c @ ('\\' | '{' | '}')) => out.push(c),
-                _ => return None,
-            },
+            '\\' => {
+                let escape = cad_kernel::mtext::decode_mtext_unicode_escape_at(&chars[i - 1..]);
+                if let Some((decoded, used)) = escape {
+                    match decoded {
+                        '\r' => {}
+                        '\t' => out.push(' '),
+                        c if c.is_control() && c != '\n' => return None,
+                        c => out.push(c),
+                    }
+                    i += used - 1;
+                    continue;
+                }
+                match chars.get(i).copied() {
+                    Some('P') => out.push('\n'),
+                    Some('~') => out.push('\u{00A0}'),
+                    Some(c @ ('\\' | '{' | '}')) => out.push(c),
+                    _ => return None,
+                }
+                i += 1;
+            }
             '{' | '}' => return None,
-            '^' => match chars.peek().copied() {
-                Some('J') => { chars.next(); out.push('\n'); }
-                Some('M') => { chars.next(); }
-                Some('I') => { chars.next(); out.push(' '); }
-                Some(' ') => { chars.next(); out.push('^'); }
+            '^' => match chars.get(i).copied() {
+                Some('J') => { i += 1; out.push('\n'); }
+                Some('M') => { i += 1; }
+                Some('I') => { i += 1; out.push(' '); }
+                Some(' ') => { i += 1; out.push('^'); }
                 _ => out.push('^'),
             },
             '\r' => {}
@@ -850,6 +871,20 @@ mod tests {
         assert_eq!(plain_editable_mtext("{\\fArial;Hello}"), None);
         assert_eq!(plain_editable_mtext("a\\S1/2;"), None);
         assert_eq!(plain_editable_mtext("bad\x07ctrl"), None);
+        // #1032: `\\` is a literal backslash, the `U+XXXX` after it is text, and a decoded
+        // character never becomes a code.
+        assert_eq!(plain_editable_mtext(r"C:\\U+0041B"), Some(r"C:\U+0041B".to_owned()));
+        assert_eq!(plain_editable_mtext(r"X\\u+0042Y"), Some(r"X\u+0042Y".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\\\\U+0041"), Some(r"\\U+0041".to_owned()));
+        assert_eq!(plain_editable_mtext(r"50\\\U+00B0"), Some("50\\\u{00B0}".to_owned()));
+        assert_eq!(plain_editable_mtext(r"a\U+005CPb"), Some(r"a\Pb".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+007Bx\U+007D"), Some("{x}".to_owned()));
+        assert_eq!(plain_editable_mtext(r"x\u+d83d\u+de00y"), Some("x\u{1F600}y".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+0041"), Some("A".to_owned()));
+        assert_eq!(plain_editable_mtext(r"\U+0007"), None);
+        assert_eq!(plain_editable_mtext(r"\U+00G1"), None);
+        let many = r"\\U+0041".repeat(2048);
+        assert_eq!(plain_editable_mtext(&many), Some(r"\U+0041".repeat(2048)));
     }
 
     #[test]
