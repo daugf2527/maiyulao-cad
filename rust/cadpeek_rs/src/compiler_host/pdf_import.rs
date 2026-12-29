@@ -84,13 +84,13 @@ fn parse_image_mode(opts: Option<&Map<String, Value>>) -> Result<PdfImageMode, S
     }
 }
 
-fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
-    opts.and_then(|o| {
-        o.get("allowPartialHybrid")
-            .or_else(|| o.get("allow_partial_hybrid"))
-    })
-    .and_then(Value::as_bool)
-    .unwrap_or(false)
+fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> Result<bool, crate::CadError> {
+    // The canonical key takes precedence over the alias, even when explicitly null.
+    if opts.is_some_and(|o| o.contains_key("allowPartialHybrid")) {
+        import_flag(opts, "allowPartialHybrid")
+    } else {
+        import_flag(opts, "allow_partial_hybrid")
+    }
 }
 
 /// `allowEmptyPage: true` keeps a blank source page as an explicitly reported empty drawing
@@ -286,7 +286,7 @@ pub fn import_pdf_in_process(
     let curve_mode = parse_curve_mode(opts)?;
     let recover = parse_recover_mode(opts)?;
     let image_mode = parse_image_mode(opts)?;
-    let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_partial = parse_allow_partial_hybrid(opts)?;
     let allow_empty_page = parse_allow_empty_page(opts)?;
 
     let materialization = materialization_options(opts, image_mode, recover)?;
@@ -422,7 +422,7 @@ pub(super) fn save_doc_as_in_process(
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_partial = parse_allow_partial_hybrid(opts)?;
     let allow_empty_page = parse_allow_empty_page(opts)?;
     if is_pdf && cached.probe.pdf_is_raster_only && !allow_partial {
         return Err(coach_error(
@@ -521,4 +521,71 @@ pub(super) fn save_doc_as_in_process(
         "insertion_units": doc.header.insertion_units,
         "entity_count": doc.entities().count(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    use crate::pdf_ingest::tests::build_book_pdf;
+    use serde_json::json;
+
+    #[test]
+    fn allow_partial_hybrid_is_checked_before_import_and_save_as() {
+        let dir = tempfile::tempdir().unwrap();
+        let stream = "q 300 0 0 200 0 0 cm /Im0 Do Q 1 w 10 10 20 10 re S";
+        let pdf = build_book_pdf(&[(300.0, 200.0, stream)], true);
+        std::fs::write(dir.path().join("hybrid.pdf"), pdf).unwrap();
+        let opts = CompilerEvalOpts {
+            workspace: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let script = r#"
+const doc = cad.open("hybrid.pdf");
+const errors = [];
+for (const opts of [{ allowPartialHybrid: "true" }, { allowPartialHybrid: 1 },
+                    { allow_partial_hybrid: "yes" },
+                    { allowPartialHybrid: [], allow_partial_hybrid: true }]) {
+  for (const run of [path => cad.importPdf("hybrid.pdf", path, opts),
+                     path => doc.saveAs(path, opts)]) {
+    const key = Object.keys(opts)[0];
+    try { run("invalid-" + errors.length + ".dxf"); errors.push({ key, message: "accepted" }); }
+    catch (e) { errors.push({ key, message: e.message }); }
+  }
+}
+const saved = doc.saveAs("valid.dxf", { allowPartialHybrid: true });
+doc.close();
+const imported = cad.importPdf("hybrid.pdf", "alias.dxf", { allow_partial_hybrid: true });
+return { errors, saved: saved.ok, imported: imported.ok };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap();
+        let result = &out["result"];
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 8);
+        for (i, error) in errors.iter().enumerate() {
+            let key = error["key"].as_str().unwrap();
+            let message = format!("InvalidArgs: {key} must be a boolean");
+            assert!(error["message"].as_str().unwrap().contains(&message), "{i}: {error}");
+            assert!(!dir.path().join(format!("invalid-{i}.dxf")).exists());
+        }
+        assert_eq!(result["saved"], true);
+        assert_eq!(result["imported"], true);
+        for name in ["valid.dxf", "alias.dxf"] {
+            let path = dir.path().join(name);
+            let doc = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+            assert!(doc.entities().next().is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn allow_partial_hybrid_defaults_and_alias_precedence() {
+        for opts in [
+            json!({}),
+            json!({ "allowPartialHybrid": null }),
+            json!({ "allow_partial_hybrid": null }),
+            json!({ "allowPartialHybrid": false, "allow_partial_hybrid": true }),
+            json!({ "allowPartialHybrid": null, "allow_partial_hybrid": true }),
+        ] {
+            assert!(!super::parse_allow_partial_hybrid(opts.as_object()).unwrap());
+        }
+    }
 }
