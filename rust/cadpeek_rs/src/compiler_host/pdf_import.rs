@@ -338,6 +338,9 @@ pub fn import_pdf_in_process(
         .saturating_add(image_report.skipped_images);
 
     finalize_pdf_export_doc(&mut outcome.doc, recovery)?;
+    // `doc` is moved out of `outcome` below, after which `&outcome` methods no longer borrow-check
+    // (E0382); every later page-class query reads this `Copy` of the class instead.
+    let page_content = outcome.page_content;
     let doc = outcome.doc;
     publish_document_checked(
         target,
@@ -352,7 +355,7 @@ pub fn import_pdf_in_process(
         &super::pdf_ai_handoff::PdfHandoffCtx {
             out_path: &out_str,
             scale_source: &outcome.scale_source,
-            is_raster_only: outcome.is_raster_only(),
+            is_raster_only: page_content.is_raster_only(),
             has_raster_underlay: outcome.has_raster_underlay,
             raster_images: outcome.raster_images,
             raster_coverage_ratio: outcome.raster_coverage_ratio,
@@ -398,7 +401,7 @@ pub fn import_pdf_in_process(
         "recover_report": recover_report,
         "ai_handoff": ai_handoff,
         "mode": if recover { "recover" } else { "visual" },
-        "page_content": outcome.page_content.as_str(),
+        "page_content": page_content.as_str(),
         "empty_output": empty_output,
         "handoff_to_vlm": handoff,
         "truncated_entities": outcome.truncated_entities,

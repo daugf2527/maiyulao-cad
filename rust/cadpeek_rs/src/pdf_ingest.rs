@@ -121,6 +121,13 @@ impl PdfPageContent {
         }
     }
 
+    /// Scanned sheet with raster imagery only. The single definition every `is_raster_only`
+    /// flag derives from; `Copy`, so it stays readable after the decoded document has been moved
+    /// out of its outcome.
+    pub(crate) const fn is_raster_only(self) -> bool {
+        matches!(self, Self::RasterOnly)
+    }
+
     /// Stable wire name reported as `page_content` by `cad.importPdf`.
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
@@ -184,7 +191,7 @@ impl PdfExportOutcome {
     /// Scanned sheet with raster imagery only; derived from [`Self::page_content`] so the two
     /// can never disagree.
     pub(crate) fn is_raster_only(&self) -> bool {
-        self.page_content == PdfPageContent::RasterOnly
+        self.page_content.is_raster_only()
     }
 }
 
@@ -2912,7 +2919,8 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         fold.total_rasters,
         0,
         fold.truncated_entities,
-    ) == PdfPageContent::RasterOnly;
+    )
+    .is_raster_only();
     let has_raster_underlay = fold.max_raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
@@ -3123,7 +3131,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
             }
         }
     };
-    let is_raster_only = page_content == PdfPageContent::RasterOnly;
+    let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
         is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
@@ -5062,6 +5070,29 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(names, ["drawing", "raster_only", "unmaterialized", "blank"]);
     }
 
+    /// `is_raster_only` is derived from the page class alone: exactly one class answers `true`,
+    /// whatever the counters behind it, so no caller can re-derive a conflicting verdict.
+    #[test]
+    fn raster_only_verdict_is_derived_from_the_page_class_alone() {
+        use PdfPageContent::*;
+        for class in [Drawing, RasterOnly, Unmaterialized, Blank] {
+            assert_eq!(class.is_raster_only(), class == RasterOnly, "{class:?}");
+        }
+        let max = usize::MAX;
+        for (v, t, r, u, trunc) in [
+            (0, 0, 1, 0, false),
+            (0, 0, max, max, true),
+            (0, 0, 0, max, true),
+            (1, 0, max, 0, false),
+            (0, max, max, max, true),
+            (0, 0, 0, 0, false),
+        ] {
+            let class = PdfPageContent::classify(v, t, r, u, trunc);
+            let by_counts = v == 0 && t == 0 && r > 0;
+            assert_eq!(class.is_raster_only(), by_counts, "{:?}", (v, t, r, u, trunc));
+        }
+    }
+
     #[test]
     fn blank_pages_classify_as_blank_at_every_page_scale_and_nesting_depth() {
         for (w, h) in PAGE_SIZES_PT {
@@ -5193,6 +5224,62 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         let bad = json!({ "page": 2, "allowEmptyPage": "yes" });
         let err = import_err(&pdf, &dir.path().join("bad.dwg"), Some(bad));
         assert!(err["raw"].as_str().unwrap_or("").contains("allowEmptyPage must be a boolean"), "{err}");
+    }
+
+    /// The success path reads the page class after the decoded document has been moved into the
+    /// writer: a scan kept with `allowPartialHybrid` still reports itself as raster-only to the
+    /// AI handoff at every page scale and image mode, while a drawn page never does (#919).
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_reports_raster_only_after_writing_kept_scans_at_every_page_scale() {
+        use crate::compiler_host::pdf_import::import_pdf_in_process;
+        use serde_json::json;
+        let raster_tasks = |ok: &serde_json::Value| -> Vec<serde_json::Value> {
+            ok["ai_handoff"]["tasks"]
+                .as_array()
+                .map(|tasks| {
+                    tasks.iter().filter(|t| t["kind"] == "trace_raster_underlay").cloned().collect()
+                })
+                .unwrap_or_default()
+        };
+        let read_back = |path: &Path| {
+            acadrust::DxfReader::from_file(path).unwrap().read().unwrap().entities().count()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, (w, h)) in PAGE_SIZES_PT.into_iter().enumerate() {
+            let scan_stream = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let scan = dir.path().join(format!("scan{idx}.pdf"));
+            std::fs::write(&scan, build_book_pdf(&[(w, h, scan_stream.as_str())], true)).unwrap();
+            for images in ["sidecar", "skip"] {
+                let what = format!("{w}x{h} pt scan, images={images}");
+                let out = dir.path().join(format!("scan{idx}-{images}.dxf"));
+                let opts = json!({ "allowPartialHybrid": true, "images": images });
+                let ok = import_pdf_in_process(&scan, &out, opts.as_object())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(ok["ok"], true, "{what}: {ok}");
+                assert_eq!(ok["page_content"], "raster_only", "{what}: {ok}");
+                assert_eq!(ok["handoff_to_vlm"], true, "{what}: {ok}");
+                let tasks = raster_tasks(&ok);
+                assert_eq!(tasks.len(), 1, "{what}: {ok}");
+                assert_eq!(tasks[0]["is_raster_only"], true, "{what}: {ok}");
+                assert!(out.exists(), "{what}");
+                assert_eq!(ok["empty_output"], json!(read_back(&out) == 0), "{what}: {ok}");
+            }
+
+            // Control: the same page drawn with a nested stroke is never raster-only.
+            let line = format!("q q 0 0 0 RG 0.1 w 0 0 m {w} {h} l S Q Q");
+            let drawn = dir.path().join(format!("drawn{idx}.pdf"));
+            std::fs::write(&drawn, build_book_pdf(&[(w, h, line.as_str())], false)).unwrap();
+            let out = dir.path().join(format!("drawn{idx}.dxf"));
+            let opts = json!({ "allowPartialHybrid": true });
+            let ok = import_pdf_in_process(&drawn, &out, opts.as_object())
+                .unwrap_or_else(|e| panic!("{w}x{h} drawn: {e}"));
+            assert_eq!(ok["page_content"], "drawing", "{w}x{h}: {ok}");
+            assert_eq!(ok["handoff_to_vlm"], false, "{w}x{h}: {ok}");
+            assert!(raster_tasks(&ok).is_empty(), "{w}x{h}: {ok}");
+            assert_eq!(ok["empty_output"], false, "{w}x{h}: {ok}");
+            assert!(read_back(&out) > 0, "{w}x{h}: {ok}");
+        }
     }
 
     #[cfg(feature = "agent-compiler")]
