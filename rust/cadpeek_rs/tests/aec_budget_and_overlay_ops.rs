@@ -333,6 +333,63 @@ fn bulged_column_replays_native_vertices_after_source_removal() {
 }
 
 #[test]
+fn overlapping_viewports_preserve_physical_area_and_separate_budgets() {
+    use acadrust::{entities::Viewport, objects::{Layout, ObjectType}, tables::BlockRecord};
+    let mut doc = build_multi_room_doc(1, 1, 0., 0.);
+    let paper = "*Paper_Space";
+    if doc.block_records.get(paper).is_none() {
+        let mut block = BlockRecord::new(paper);
+        block.handle = doc.allocate_handle();
+        doc.block_records.add(block).unwrap();
+    }
+    let mut layout = Layout::new("Views");
+    layout.handle = doc.allocate_handle();
+    layout.block_record = doc.block_records.get(paper).unwrap().handle;
+    doc.objects.insert(layout.handle, ObjectType::Layout(Box::new(layout)));
+    for (id, denominator) in [(3, 100.), (2, 50.)] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.center = Vector3::new(100., 100., 0.);
+        vp.width = 5000. / denominator;
+        vp.height = 4000. / denominator;
+        vp.view_height = 4000.;
+        vp.view_target = Vector3::new(2000., 1500., 0.);
+        vp.view_center = Vector3::ZERO;
+        vp.view_direction = Vector3::UNIT_Z;
+        vp.status.is_off = false;
+        vp.off_screen = false;
+        vp.dxf_status = Some(1);
+        let handle = doc.add_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+        doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|h| *h != handle);
+        doc.block_records.get_mut(paper).unwrap().entity_handles.push(handle);
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    acadrust::DxfWriter::new(&doc).write_to_file(dir.join("scaled.dxf")).unwrap();
+    let args = ["measure", "scaled.dxf", "--rooms", "--layout", "Views", "--unit", "mm"];
+    let report = area_cli_threads(dir, &args, true, "1");
+    assert_eq!(report, area_cli_threads(dir, &args, true, "8"));
+    assert_eq!(report["rooms_count"], 2, "{report}");
+    assert_eq!(report["rooms_meta"]["area_m2_unavailable_reason"], "multiple_room_spaces");
+    assert!(report["rooms_total_area_m2"].is_null());
+    let mut export = args.to_vec();
+    export.extend(["--net-drawing", "scaled.dwg"]);
+    area_cli(dir, &export, true);
+    std::fs::remove_file(dir.join("scaled.dxf")).unwrap();
+    let replay = area_cli(dir, &["measure", "scaled.dwg", "--replay-areas"], true);
+    assert_eq!(replay["areas"].as_array().unwrap().len(), 2);
+    for (i, scale) in [50., 100.].into_iter().enumerate() {
+        let room = &report["rooms"][i];
+        assert_eq!(room["space"], format!("Views:VP{}", i+2));
+        assert_eq!(room["area_m2"], 11.75);
+        let area = &replay["areas"][i];
+        assert_eq!(area["area_evidence"]["unit_to_mm"], scale);
+        assert_eq!(area["area_mm2"], 11750000.);
+        assert!(area["viewport_paths_verified"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
 fn viewport_instances_keep_model_identity_and_distinct_clips() {
     use acadrust::{entities::Viewport, objects::{Layout, ObjectType}, tables::BlockRecord};
     let mut doc = build_multi_room_doc(1, 1, 0., 0.);

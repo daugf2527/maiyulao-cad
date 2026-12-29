@@ -1463,6 +1463,7 @@ mod tests {
 
     fn make_vroom(id: usize, name: Option<&str>, labels: &[&str], area_m2: f64, bb: [f64; 4]) -> VirtualRoom {
         VirtualRoom {
+            space: None,
             id,
             name: name.map(str::to_string),
             labels: labels.iter().map(|s| s.to_string()).collect(),

@@ -40,6 +40,8 @@ use std::sync::Arc;
 pub struct VirtualRoom {
     pub id: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub labels: Vec<String>,
     pub area_cad: f64,
@@ -108,6 +110,8 @@ impl VirtualRoom {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DoorOpeningItem {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     pub clear_width_mm: f64,
     pub source: &'static str,
     pub xy: [f64; 2],
@@ -606,6 +610,7 @@ fn angle_bucket_neighbors(b: i32) -> [i32; 3] {
 }
 
 mod obstacles;
+mod spaces;
 
 /// Optional context for [`extract_rooms_on_layers_with_context`].
 pub(crate) struct RoomExtractContext<'a> {
@@ -640,7 +645,7 @@ pub fn extract_virtual_rooms_from_doc_with_budget(
     budget: AecRoomsBudget,
 ) -> Result<VirtualRoomsReport, String> {
     let empty = std::collections::HashSet::new();
-    extract_rooms_on_layers_with_budget(
+    extract_room_spaces(
         doc,
         file_str,
         layout_arg,
@@ -692,7 +697,7 @@ pub(crate) fn extract_rooms_on_layers_with_context(
     auto_rotate: bool,
     ctx: &RoomExtractContext<'_>,
 ) -> Result<VirtualRoomsReport, String> {
-    extract_rooms_on_layers_with_budget(
+    extract_room_spaces(
         doc,
         file_str,
         layout_arg,
@@ -1127,6 +1132,7 @@ fn build_tarch_space_room(
         vec![sp.layer.clone()]
     };
     VirtualRoom {
+        space: None,
         id: 0,
         name,
         labels,
@@ -1301,6 +1307,11 @@ fn compute_rooms_total_m2(
     rooms: &[VirtualRoom],
     unit_inferred: bool,
 ) -> (Option<f64>, Option<&'static str>) {
+    if let Some(first) = rooms.first() {
+        if rooms.iter().any(|r| r.space != first.space) {
+            return (None, Some("multiple_room_spaces"));
+        }
+    }
     let all_have_area_m2 = !rooms.is_empty() && rooms.iter().all(|r| r.area_m2.is_some());
     let total_m2 = if rooms.is_empty() || (unit_inferred && !all_have_area_m2) {
         None
@@ -1332,6 +1343,7 @@ fn collect_door_openings(
         let w_mm = da.radius * ctx.unit_to_mm;
         if w_mm.is_finite() && (ctx.door_min_mm..=ctx.door_max_mm).contains(&w_mm) {
             door_openings.push(DoorOpeningItem {
+                space: None,
                 clear_width_mm: r2(w_mm),
                 source: "door_arc",
                 xy: [r2(da.center[0]), r2(da.center[1])],
@@ -1365,6 +1377,7 @@ fn collect_door_openings(
                     });
                 if !near_arc {
                     bridge_openings.push(DoorOpeningItem {
+                        space: None,
                         clear_width_mm: r2(w_mm),
                         source: "virtual_bridge",
                         xy: [r2(mid[0]), r2(mid[1])],
@@ -1437,7 +1450,7 @@ fn push_solid_hatch_wall_segs(
     }
 }
 
-fn extract_rooms_on_layers_with_budget(
+fn extract_room_spaces(
     doc: &CadDocument,
     file_str: &str,
     layout_arg: &str,
@@ -1446,19 +1459,10 @@ fn extract_rooms_on_layers_with_budget(
     budget: AecRoomsBudget,
 ) -> Result<VirtualRoomsReport, String> {
     crate::cache_version::check_cancelled()?;
-    let RoomExtractContext {
-        scene,
-        axis_grid,
-        excluded_table_bboxes,
-        selected,
-        predecoded_tarch,
-        pack, units,
-    } = *ctx;
-
     // Single L2 geometry truth: consume caller's cached `NormalizedScene` or build once from `doc`
     // (automatically inheriting XREF, XCLIP, WIPEOUT, nonplot exclusion, and handle provenance).
     let owned_scene;
-    let scene_ref: &NormalizedScene = match scene {
+    let scene_ref: &NormalizedScene = match ctx.scene {
         Some(s) => s,
         None => {
             let parent_path = Path::new(file_str);
@@ -1474,12 +1478,23 @@ fn extract_rooms_on_layers_with_budget(
         }
     };
 
+    spaces::extract(doc, scene_ref, ctx, budget).map_err(String::from)
+}
+
+fn extract_rooms_on_layers_with_budget(
+    doc: &CadDocument,
+    scene_ref: &NormalizedScene,
+    ctx: &RoomExtractContext<'_>,
+    part: &spaces::Partition<'_>,
+    budget: AecRoomsBudget,
+) -> Result<VirtualRoomsReport, crate::CadError> {
+    let RoomExtractContext { axis_grid, excluded_table_bboxes, selected, predecoded_tarch, pack, .. } = *ctx;
     let ucs_deg = scene_ref.ucs_deg;
     let do_rot = ucs_deg.abs() > 1.0;
     let rad = -ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
-    let (unit_to_mm, unit_inferred) = resolve_scene_unit_to_mm(scene_ref, pack, units);
+    let (unit_to_mm, unit_inferred) = part.units;
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let area_to_m2 = (unit_to_mm / 1000.0).powi(2);
 
@@ -1512,7 +1527,8 @@ fn extract_rooms_on_layers_with_budget(
     //    bbox max side <= 1200mm) so furniture blocks like CHAIR_STD don't pollute single-line
     //    walls even when `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`.
     let mut block_name_counts: HashMap<String, usize> = HashMap::new();
-    for bi in &scene_ref.block_instances {
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
         let key = bi
             .canonical_block
             .as_deref()
@@ -1524,7 +1540,8 @@ fn extract_rooms_on_layers_with_budget(
     let repeated_fixture_max_side = (4500.0 * mm_to_unit).max(g_max * 1.5);
     let mut fixture_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
     let mut opening_insert_paths: HashSet<Arc<[String]>> = HashSet::new();
-    for bi in &scene_ref.block_instances {
+    for &index in &part.blocks {
+        let bi = &scene_ref.block_instances[index];
         let key = bi
             .canonical_block
             .as_deref()
@@ -1600,7 +1617,8 @@ fn extract_rooms_on_layers_with_budget(
         false
     };
 
-    for (ei, e) in scene_ref.entities.iter().enumerate() {
+    for &ei in &part.rows {
+        let e = &scene_ref.entities[ei];
         if ei.is_multiple_of(1024) {
             crate::cache_version::check_cancelled()?;
         }
@@ -1893,16 +1911,9 @@ fn extract_rooms_on_layers_with_budget(
     }
 
     // Tier 2: Incorporate native TArch walls/openings/spaces/sheet bboxes (reusing caller's predecoded report when provided)
-    let owned_tarch;
-    let tarch = match predecoded_tarch {
-        Some(t) => t,
-        None => {
-            owned_tarch = decode_tarch_entities(doc);
-            &owned_tarch
-        }
-    };
     let mut tarch_spaces: Vec<DecodedTarchSpace> = Vec::new();
     let mut sheet_table_bboxes: Vec<[f64; 4]> = Vec::new();
+    if let Some(tarch) = predecoded_tarch {
     collect_tarch_entities(
         tarch,
         &TarchIngestCtx {
@@ -1922,6 +1933,7 @@ fn extract_rooms_on_layers_with_budget(
             sheet_table_bboxes: &mut sheet_table_bboxes,
         },
     );
+    }
     if !sheet_table_bboxes.is_empty() {
         room_texts.retain(|rt| !is_segment_in_excluded_box(rt.xy, rt.xy, &sheet_table_bboxes));
         all_segs.retain(|s| {
@@ -3527,6 +3539,8 @@ fn extract_rooms_on_layers_with_budget(
     }
 
     let (raw_faces, face_abort) = extract_planar_minimal_faces(&graph_segs, snap_tol, min_seg_len)?;
+    crate::cad_trace!("rooms.faces", "space" => part.space, "graph" => graph_segs.len(),
+        "faces" => raw_faces.len(), "min_area" => min_room_area_cad, "snap" => snap_tol);
     if let Some(reason) = face_abort {
         degradation.push(format!("virtual_rooms_face_extraction_aborted({reason})"));
     }
@@ -4044,6 +4058,7 @@ fn extract_rooms_on_layers_with_budget(
         }
 
         virtual_rooms.push(VirtualRoom {
+            space: None,
             id: virtual_rooms.len() + 1,
             name,
             labels,
