@@ -1,0 +1,101 @@
+use super::*;
+use acadrust::entities::{polyline::Vertex2D, Polyline2D};
+use acadrust::tables::LineTypeElement;
+use acadrust::Vector2;
+
+#[cfg(test)]
+fn dashed_scene(mut entity: EntityType) -> RichSceneIR {
+    let mut doc = CadDocument::new();
+    let mut lt = LineType::new("TEST_DASH");
+    for length in [6.0, -4.0] {
+        lt.elements.push(LineTypeElement {
+            length,
+            complex: None,
+        });
+    }
+    doc.line_types.add(lt).unwrap();
+    entity.common_mut().linetype = "TEST_DASH".into();
+    entity.common_mut().linetype_scale = 2.0;
+    doc.add_entity(entity).unwrap();
+    build_rich_scene_ir(&doc, Path::new("wide.dxf"), "Model", false, None).unwrap()
+}
+
+#[test]
+fn equal_width_encodings_keep_the_same_dashed_stroke() {
+    let mut constant = LwPolyline::from_points(vec![Vector2::new(0., 0.), Vector2::new(40., 0.)]);
+    let mut per_vertex = constant.clone();
+    constant.constant_width = 5.;
+    per_vertex.vertices[0].start_width = 5.;
+    per_vertex.vertices[0].end_width = 5.;
+    let mut classic = Polyline2D::new();
+    for x in [0., 40.] {
+        classic.vertices.push(Vertex2D::new(Vector3::new(x, 0., 0.)));
+    }
+    classic.vertices[0].start_width = 5.;
+    classic.vertices[0].end_width = 5.;
+
+    for entity in [
+        EntityType::LwPolyline(constant),
+        EntityType::LwPolyline(per_vertex),
+        EntityType::Polyline2D(classic),
+    ] {
+        let ir = dashed_scene(entity);
+        let [RichPrimitive::StrokePolyline {
+            style,
+            force_solid,
+            explicit_dash_px,
+            constant_width_world,
+            ..
+        }] = ir.primitives.as_slice()
+        else {
+            panic!("expected a single dashed stroke, got {:?}", ir.primitives);
+        };
+        assert_eq!(*constant_width_world, 5.);
+        let dash = crate::render::resolve_ir_dash_vec(
+            &ir,
+            ir.styles.get(*style).unwrap(),
+            *force_solid,
+            *explicit_dash_px,
+            1.,
+            5.,
+        );
+        assert_eq!(dash, Some(vec![12., 8.]));
+    }
+}
+
+#[test]
+fn tapered_dashes_keep_phase_across_vertices_and_interpolate_at_each_cut() {
+    // The first 12-unit dash crosses a vertex. Width increases from 2 to 6 over 40 units.
+    let mut lp = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(7., 0.),
+        Vector2::new(40., 0.),
+    ]);
+    lp.vertices[0].start_width = 2.;
+    lp.vertices[0].end_width = 2.7;
+    lp.vertices[1].start_width = 2.7;
+    lp.vertices[1].end_width = 6.;
+    let ir = dashed_scene(EntityType::LwPolyline(lp));
+    let [RichPrimitive::FilledContours { contours, .. }] = ir.primitives.as_slice() else {
+        panic!("expected dashed outlines, got {:?}", ir.primitives);
+    };
+    assert_eq!(contours.len(), 2, "{contours:?}");
+    for start in [0., 20.] {
+        let ring = contours
+            .iter()
+            .find(|ring| {
+                ring.iter()
+                    .all(|p| p[0] >= start - 1e-6 && p[0] <= start + 12. + 1e-6)
+            })
+            .expect("each dash must leave the next eight units unpainted");
+        for x in [start, start + 12.] {
+            let half_width = 1. + 0.05 * x;
+            for y in [-half_width, half_width] {
+                assert!(
+                    ring.iter().any(|p| (p[0] - x).hypot(p[1] - y) < 1e-6),
+                    "missing edge at ({x}, {y}) in {ring:?}"
+                );
+            }
+        }
+    }
+}

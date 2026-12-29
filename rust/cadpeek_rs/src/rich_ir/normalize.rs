@@ -16,6 +16,8 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod wide_dash;
+
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
 use super::{
@@ -3802,18 +3804,18 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
+                let is_dashed = !lt_name.is_empty()
+                    && !lt_name.eq_ignore_ascii_case("continuous")
+                    && !lt_name.eq_ignore_ascii_case("bylayer");
+                let stroke_width = wide_dash::stroke_width(lp, is_dashed);
                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
-                    let is_dashed = !lt_name.is_empty()
-                        && !lt_name.eq_ignore_ascii_case("continuous")
-                        && !lt_name.eq_ignore_ascii_case("bylayer");
-                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
                     // An unevenly scaled line is outlined in its own plane, then both edges move.
                     let (path, edges, width_scale, px_scale) = match uneven_stretch(&spec.plane) {
                         Some(longest) => (Mat4::IDENTITY, spec.plane, 1.0, self.px_per_unit * longest),
                         None => (spec.plane, Mat4::IDENTITY, mat_scale, px_scale),
                     };
                     // `px_scale` already holds the scale of the block.
-                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
+                    if !(stroke_width > 0.0 && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &path, width_scale, px_scale);
                         if !is_dashed
@@ -3824,6 +3826,11 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             return;
                         }
+                        let wverts = if is_dashed {
+                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id).unwrap_or(wverts)
+                        } else {
+                            wverts
+                        };
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
                             let contours: Vec<Vec<[f64; 2]>> = quads
@@ -3845,16 +3852,11 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
-                    lp.constant_width.abs() * mat_scale
-                } else {
-                    0.0
-                };
                 self.emit_polyline_with_linetype(
                     world_pts,
                     lp.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
-                        .with_constant_width(cw_world),
+                        .with_constant_width(stroke_width * mat_scale),
                 );
             }
             EntityType::Polyline2D(p) => {
@@ -7671,6 +7673,9 @@ pub fn build_rich_scene_ir(
     let opts = RichBuildOptions::default();
     Ok(build_rich_scene_ir_prepared(doc, parent_path, &prepared, &opts))
 }
+
+#[cfg(test)]
+mod wide_dash_tests;
 
 #[cfg(test)]
 mod tests {
