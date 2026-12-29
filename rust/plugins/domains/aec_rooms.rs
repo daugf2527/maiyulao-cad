@@ -4129,9 +4129,16 @@ fn extract_rooms_on_layers_with_budget(
             },
         )
     };
+    // Keep a room-level contract failure observable without discarding the rest of the
+    // extraction.  The canonical geometry remains the only computation source.  A malformed
+    // projection is reported as degradation for this room and never becomes a global render
+    // failure or an empty-room result.
     for room in &virtual_rooms {
         if !room.validate_geometry_contract() {
-            return Err(format!("room {} canonical geometry contract failed", room.id).into());
+            degradation.push(format!(
+                "virtual_rooms_geometry_contract_invalid(room_id={})",
+                room.id
+            ));
         }
     }
     let (total_m2, area_m2_unavailable_reason) =

@@ -422,22 +422,25 @@ pub fn compute_audit_domain_payload(
                 })
                 .unwrap_or_default();
 
-            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_context(
-                doc,
-                file,
-                layout,
-                auto_rotate,
-                &aec_rooms::RoomExtractContext {
-                    scene: shared_scene,
-                    axis_grid: Some(&grid),
-                    excluded_table_bboxes: &excluded_table_bboxes,
-                    selected: &layer_set,
-                    predecoded_tarch: Some(&decoded_tarch),
-                    pack,
-                    units: Default::default(),
-                },
-            )
-            .ok();
+            let (mut vrooms_rep, room_extraction_failure) = match
+                aec_rooms::extract_rooms_on_layers_with_context(
+                    doc,
+                    file,
+                    layout,
+                    auto_rotate,
+                    &aec_rooms::RoomExtractContext {
+                        scene: shared_scene,
+                        axis_grid: Some(&grid),
+                        excluded_table_bboxes: &excluded_table_bboxes,
+                        selected: &layer_set,
+                        predecoded_tarch: Some(&decoded_tarch),
+                        pack,
+                        units: Default::default(),
+                    },
+                ) {
+                Ok(report) => (Some(report), None),
+                Err(error) => (None, Some(error)),
+            };
             if let (Some(vr), Some(window)) = (&mut vrooms_rep, norm_bbox) {
                 vr.retain_in_window(window);
             }
@@ -452,11 +455,16 @@ pub fn compute_audit_domain_payload(
                 });
             }
 
-            let extra_degraded_reasons = vrooms_rep
+            let mut extra_degraded_reasons = vrooms_rep
                 .as_ref()
                 .filter(|r| r.degradation.degraded)
                 .map(|r| r.degradation.degraded_reasons.clone())
                 .unwrap_or_default();
+            if let Some(error) = room_extraction_failure {
+                extra_degraded_reasons.push(format!(
+                    "virtual_rooms_extraction_failed({error})"
+                ));
+            }
             let virtual_rooms_meta = vrooms_rep.as_ref().map(VirtualRoomsMeta::from_report);
             let (door_openings_vec, vrooms_vec, vrooms_total_m2) = match vrooms_rep {
                 Some(r) => (
