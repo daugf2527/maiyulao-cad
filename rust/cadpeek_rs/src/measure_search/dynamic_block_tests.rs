@@ -672,3 +672,179 @@ fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
     names.sort_unstable();
     assert_eq!(names, [("*U7", "Parent"), ("Parent", "Parent")]);
 }
+
+#[test]
+fn block_record_tag_names_a_parent_found_only_by_its_owner() {
+    // Many evaluated copies of one definition, sharing one index: the scale at
+    // which a drawing full of *U records must still resolve each one.
+    const EVALUATED_COPIES: usize = 512;
+
+    fn add_record(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = anonymous;
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    /// `ACAD_ENHANCEDBLOCK` under `definition`'s dictionary, holding an evaluation
+    /// graph or (`graph: false`) an XRecord. `saved_link: false` leaves the dictionary
+    /// reachable only through its owner, as a DWG record can arrive.
+    fn enhanced_block(doc: &mut CadDocument, definition: Handle, graph: bool, saved_link: bool) {
+        let root = doc.allocate_handle();
+        let node = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = definition;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        if graph {
+            doc.objects.insert(
+                node,
+                ObjectType::DynamicBlock(DynamicBlockObject {
+                    handle: node,
+                    owner: root,
+                    data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                    ..Default::default()
+                }),
+            );
+        } else {
+            let mut record = XRecord::new();
+            record.handle = node;
+            record.owner = root;
+            doc.objects.insert(node, ObjectType::XRecord(record));
+        }
+        if saved_link {
+            doc.set_extension_dictionary(definition, root);
+        }
+    }
+
+    /// The block record's own `AcDbBlockRepBTag`, where a DWG read decodes its EED.
+    fn tag_record(doc: &mut CadDocument, record: Handle, values: &[XDataValue]) {
+        let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+        for value in values {
+            tag.add_value(value.clone());
+        }
+        doc.set_object_xdata_record(record, tag);
+    }
+
+    for dwg in [false, true] {
+        let mut doc = CadDocument::new();
+        if dwg {
+            doc.dwg_source_version = Some(DxfVersion::AC1032);
+        }
+        let parent = add_record(&mut doc, "Parent", false);
+        let bench = add_record(&mut doc, "Bench", false);
+        let not_graph = add_record(&mut doc, "NotGraph", false);
+        enhanced_block(&mut doc, parent, true, !dwg);
+        enhanced_block(&mut doc, not_graph, false, !dwg);
+        let dangling = doc.allocate_handle();
+        let one = XDataValue::Integer16(1);
+        let h = XDataValue::Handle;
+
+        // (record, tag values, expected definition name).
+        let u1 = add_record(&mut doc, "*U1", true);
+        let u8 = add_record(&mut doc, "*U8", true);
+        let cases: Vec<(Handle, Vec<XDataValue>, Option<&str>)> = vec![
+            // Positive: the payload AutoCAD writes, a flag then the definition.
+            (u1, vec![one.clone(), h(parent)], Some("Parent")),
+            // Positive: a static target before the definition is passed over.
+            (add_record(&mut doc, "*U2", true), vec![h(bench), h(parent)], Some("Parent")),
+            // Negative: a static block, a non-graph entry, a dangling and a null handle.
+            (add_record(&mut doc, "*U3", true), vec![one.clone(), h(bench)], None),
+            (add_record(&mut doc, "*U4", true), vec![h(not_graph)], None),
+            (add_record(&mut doc, "*U5", true), vec![h(dangling)], None),
+            (add_record(&mut doc, "*U6", true), vec![h(Handle::NULL)], None),
+            // Negative, nested: a tag names the definition itself, never another
+            // evaluated copy, so a tag naming *U1 is not followed through it.
+            (add_record(&mut doc, "*U7", true), vec![h(u1)], None),
+            // Extremes: a tag naming its own record, and a tag with no values.
+            (u8, vec![h(u8)], None),
+            (add_record(&mut doc, "*U9", true), vec![one.clone()], None),
+        ];
+        for (record, values, _) in &cases {
+            tag_record(&mut doc, *record, values);
+        }
+        // The native lookup misses the parent of a DWG record (the defect); the
+        // record-level tag reaches it everywhere else.
+        assert_eq!(doc.dynamic_block_definition(u1), (!dwg).then_some(parent));
+        assert!(cad_kernel::dynamic_evaluation_graph(&doc, parent, None).is_some());
+
+        for name in ["*U1", "*U2", "*U3", "*U4", "*U5", "*U6", "*U7", "*U8", "*U9"] {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO))).unwrap();
+        }
+
+        let shared = cad_kernel::DynamicBlockIndex::default();
+        let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+        assert_eq!(scene.block_instances.len(), cases.len());
+        for insert in doc.entities().filter_map(cad_kernel::as_insert) {
+            let raw = insert.block_name.as_str();
+            let record = cad_kernel::resolve_insert_block(&doc, insert).unwrap().handle;
+            let canonical = cases.iter().find(|(r, _, _)| *r == record).unwrap().2;
+            let dynamic = canonical.is_some();
+            let name = canonical.unwrap_or(raw);
+            for index in [None, Some(&shared)] {
+                let definition = cad_kernel::resolve_dynamic_definition(&doc, insert, index);
+                assert_eq!(definition.map(|r| r.name.as_str()), canonical, "{raw} dwg={dwg}");
+                assert_eq!(
+                    cad_scene_ir::resolve_effective_block_name_in(&doc, insert, index),
+                    (name.to_owned(), dynamic),
+                    "{raw}"
+                );
+                assert_resolution_reuses_graph(&doc, insert, index);
+            }
+            let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+            let extracted = (info.canonical_block_name.as_str(), info.is_dynamic);
+            assert_eq!(extracted, (name, dynamic), "{raw}");
+            let row = scene
+                .block_instances
+                .iter()
+                .find(|row| row.raw_block_name == raw)
+                .unwrap();
+            assert_eq!(row.canonical_block.as_deref(), canonical, "{raw} dwg={dwg}");
+            assert_eq!(row.is_dynamic_block, dynamic, "{raw}");
+        }
+
+        let scope = QuantityScope {
+            effective_layout: "Model",
+            layer_set: &HashSet::new(),
+            norm_region: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+        };
+        let rows = collect_quantities(&scene, &scope, None, Some("blocks"))
+            .unwrap()
+            .by_block;
+        let parent_row = rows.iter().find(|row| row.block == "Parent").unwrap();
+        assert_eq!(parent_row.canonical_block.as_deref(), Some("Parent"));
+        assert_eq!((parent_row.count, parent_row.dynamic_count), (2, 2));
+        for raw in ["*U3", "*U4", "*U5", "*U6", "*U7", "*U8", "*U9"] {
+            let row = rows.iter().find(|row| row.block == raw).unwrap();
+            assert_eq!(row.canonical_block, None, "{raw}");
+            assert_eq!((row.count, row.dynamic_count), (1, 0), "{raw}");
+        }
+
+        // Scale: every evaluated copy resolves through the one shared index, and
+        // the batch extraction agrees with the single one on each of them.
+        for i in 0..EVALUATED_COPIES {
+            let name = format!("*U{}", 100 + i);
+            let record = add_record(&mut doc, &name, true);
+            tag_record(&mut doc, record, &[one.clone(), h(parent)]);
+            doc.add_entity(EntityType::Insert(Insert::new(&name, Vector3::ZERO))).unwrap();
+        }
+        let index = cad_kernel::DynamicBlockIndex::default();
+        let resolved = doc
+            .entities()
+            .filter_map(cad_kernel::as_insert)
+            .filter(|insert| {
+                cad_kernel::resolve_dynamic_definition(&doc, insert, Some(&index))
+                    .is_some_and(|r| r.handle == parent)
+            })
+            .count();
+        assert_eq!(resolved, EVALUATED_COPIES + 2);
+        let batch = cad_enablers::extract_dynamic_blocks_from_entities(&doc, doc.entities());
+        assert_eq!(batch.len(), EVALUATED_COPIES + 2);
+        assert!(batch.iter().all(|info| info.canonical_block_name == "Parent"));
+    }
+}

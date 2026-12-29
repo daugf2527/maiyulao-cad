@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 ///
 /// Without it, each INSERT that carries no extension-dictionary handle makes
 /// `CadDocument::extension_dictionary_handle` walk every object, and on an
-/// in-memory or DXF document `CadDocument::dynamic_block_definition` walks every
+/// in-memory or DXF document the `CadDocument::dynamic_block_definition` step of
+/// [`block_record_definition`] walks every
 /// entity, so resolving all INSERTs grows with INSERTs times objects. The index
 /// answers both from tables gathered once, on first use.
 ///
@@ -43,13 +44,13 @@ impl DynamicBlockIndex {
         doc.extension_dictionary_handle_in(owner, owned)
     }
 
-    /// `CadDocument::dynamic_block_definition`, asked once per block record.
+    /// [`block_record_definition`], asked once per block record.
     fn linked_definition(&self, doc: &CadDocument, block: Handle) -> Option<Handle> {
         let known = self.linked.borrow().get(&block).copied();
         if let Some(definition) = known {
             return definition;
         }
-        let definition = doc.dynamic_block_definition(block);
+        let definition = block_record_definition(doc, block, Some(self));
         self.linked.borrow_mut().insert(block, definition);
         definition
     }
@@ -89,8 +90,40 @@ fn linked_definition(
 ) -> Option<Handle> {
     match index {
         Some(index) => index.linked_definition(doc, block),
-        None => doc.dynamic_block_definition(block),
+        None => block_record_definition(doc, block, None),
     }
+}
+
+/// The dynamic definition block record `block` stands for: `block` itself when it
+/// is one, else the definition its own `AcDbBlockRepBTag` names (an evaluated
+/// anonymous `*U` record), else what `CadDocument::dynamic_block_definition` links.
+///
+/// `CadDocument::dynamic_block_definition` accepts a tagged definition only when
+/// `CadDocument::is_dynamic_block` does, which for a DWG record reads the dictionary
+/// handle the record saved and misses one found only by its owner. Both the record
+/// and every tag target are therefore decided here by [`dynamic_evaluation_graph`],
+/// the test the direct-reference step and the enablers already use; the native
+/// lookup stays as the last step for what only it reaches (a tag held only as
+/// verbatim DWG EED, or the INSERT walk of an in-memory or DXF document).
+fn block_record_definition(
+    doc: &CadDocument,
+    block: Handle,
+    index: Option<&DynamicBlockIndex>,
+) -> Option<Handle> {
+    if dynamic_evaluation_graph(doc, block, index).is_some() {
+        return Some(block);
+    }
+    // A DWG read decodes a record's EED into `object_xdata`, as a DXF read does.
+    let tagged = doc
+        .object_xdata(block)
+        .and_then(|xdata| xdata.get_record("AcDbBlockRepBTag"))
+        .and_then(|tag| {
+            tag.values.iter().find_map(|value| match value {
+                XDataValue::Handle(h) => dynamic_evaluation_graph(doc, *h, index).map(|_| *h),
+                _ => None,
+            })
+        });
+    tagged.or_else(|| doc.dynamic_block_definition(block))
 }
 
 /// What one INSERT resolves to, gathered in one pass so no lookup runs twice.
