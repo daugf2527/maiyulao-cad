@@ -102,3 +102,45 @@ pub(super) fn measure(
         to_wire_value(&result).map_err(|e| CadError::runtime(e.to_string()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Options;
+    use serde_json::json;
+
+    /// `limit` is checked by `page_cursor` before these options are read, so they keep it as a
+    /// known field of any shape: a bad value is never reported as an unknown field, and an
+    /// absent one is no missing field.
+    #[test]
+    fn limit_is_a_known_option_whatever_its_value() {
+        let limits = [
+            json!(5),
+            json!(0),
+            json!(2.0),
+            json!(null),
+            json!(-1),
+            json!(1.5),
+            json!("2"),
+            json!([]),
+            json!({}),
+        ];
+        for limit in limits {
+            let args = json!({"rooms": true, "limit": limit.clone()});
+            assert!(serde_json::from_value::<Options>(args).is_ok(), "limit={limit}");
+        }
+        assert!(serde_json::from_value::<Options>(json!({"rooms": true})).is_ok(), "limit absent");
+    }
+
+    /// `deny_unknown_fields` still refuses what room mode does not apply, and names `limit`
+    /// among the fields it knows.
+    #[test]
+    fn options_room_mode_does_not_apply_stay_refused() {
+        for key in ["offset", "lmit", "max_files"] {
+            let args = json!({"rooms": true, (key): 1});
+            let err = serde_json::from_value::<Options>(args).err().map(|e| e.to_string());
+            let err = err.unwrap_or_else(|| panic!("{key} accepted in room mode"));
+            assert!(err.contains(&format!("unknown field `{key}`")), "{key}: {err}");
+            assert!(err.contains("`limit`"), "{key}: {err}");
+        }
+    }
+}

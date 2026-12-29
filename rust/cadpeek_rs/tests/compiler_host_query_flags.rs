@@ -316,3 +316,68 @@ fn uncaught_numeric_option_error_reports_the_key_and_repair() {
     assert_eq!(body["detail"]["option"], "offset");
     assert!(body["detail"]["how_to_fix"].as_str().unwrap().contains("offset"));
 }
+
+/// Room mode reads `limit` from the one shared count parser and nothing else: the page it
+/// returns is the query default, `DEFAULT_QUERY_LIMIT`, with null and absent alike, `0` is
+/// unlimited, and `limit` stays a field the room options know while `offset` stays refused.
+/// One room more than the default page shows the default actually truncates.
+#[test]
+fn room_limit_keeps_the_query_default_page_and_stays_a_known_option() {
+    use _rust_core::command_dispatch::DEFAULT_QUERY_LIMIT;
+    let rooms = DEFAULT_QUERY_LIMIT + 1;
+    let script = ROOM_LIMIT_SCRIPT
+        .replace("ROOMS", &rooms.to_string())
+        .replace("DEFAULT_LIMIT", &DEFAULT_QUERY_LIMIT.to_string());
+    let got = eval(&script).expect("room limits");
+    let page = |returned: usize| json!([rooms, returned, returned, returned < rooms]);
+    let on_every_entry = |returned: usize| json!([page(returned), page(returned), page(returned)]);
+    for (case, returned) in [
+        ("absent", DEFAULT_QUERY_LIMIT),
+        ("nulled", DEFAULT_QUERY_LIMIT),
+        ("explicit", DEFAULT_QUERY_LIMIT),
+        ("one", 1),
+        ("integral_float", 2),
+        ("unlimited", rooms),
+        ("widest", rooms),
+    ] {
+        assert_eq!(got[case], on_every_entry(returned), "{case}");
+    }
+    let misspelt = got["misspelt"].as_str().expect("a misspelt option is refused");
+    assert!(
+        misspelt.contains("unknown field `lmit`") && misspelt.contains("`limit`"),
+        "{misspelt}"
+    );
+    let offset = got["offset"].as_str().expect("room mode takes no offset");
+    assert!(offset.contains("unknown field `offset`"), "{offset}");
+}
+
+const ROOM_LIMIT_SCRIPT: &str = r#"
+const d = new cad.Drawing({ units: "mm" });
+for (let i = 0; i < ROOMS; i++) {
+  const x = (i % 16) * 5000, y = Math.floor(i / 16) * 5000;
+  d.polyline([[x, y], [x + 4000, y], [x + 4000, y + 4000], [x, y + 4000]], { closed: true, layer: "WALL" });
+}
+d.save("rooms.dxf");
+const doc = cad.open("rooms.dxf");
+const page = (r) => [r.total, r.returned, r.rooms.length, r.truncated];
+const entries = [
+  (o) => cad.measure("rooms.dxf", {...o, rooms: true}),
+  (o) => doc.measure({...o, rooms: true}),
+  (o) => doc._h.measure({...o, rooms: true}),
+];
+const pages = (o) => entries.map((run) => page(run(o)));
+function refused(o) {
+  try { doc.measure({...o, rooms: true}); return null; } catch (e) { return String(e.message); }
+}
+return {
+  absent: pages({}),
+  nulled: pages({limit: null}),
+  explicit: pages({limit: DEFAULT_LIMIT}),
+  one: pages({limit: 1}),
+  integral_float: pages({limit: 2.0}),
+  unlimited: pages({limit: 0}),
+  widest: pages({limit: Number.MAX_SAFE_INTEGER}),
+  misspelt: refused({lmit: 1}),
+  offset: refused({offset: 0}),
+};
+"#;
