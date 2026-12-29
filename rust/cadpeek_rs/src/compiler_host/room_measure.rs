@@ -2,7 +2,7 @@
 use super::{parse_bbox_opt, parse_string_list};
 use crate::command_dispatch::{
     execute_measure_rooms, finalize_measure_enrichments, MeasureFinalizeOpts, MeasureFlagSpec,
-    MeasureRoomsRequest, DEFAULT_QUERY_LIMIT,
+    MeasureRoomsRequest,
 };
 use crate::response_envelope::{to_wire_value, ResponseEnvelope};
 use crate::{request_doc_id_or_derive, rule_pack_ctx, CadError};
@@ -21,7 +21,10 @@ struct Options {
     bbox: Option<Value>,
     unit: Option<String>,
     scale: Option<f64>,
-    limit: Option<usize>,
+    /// Checked with the other counts by `count_options::page_cursor`, which hands the
+    /// result to `measure`: one parser, one error for every measure mode.
+    #[serde(rename = "limit")]
+    _limit: Option<serde::de::IgnoredAny>,
     no_vertices: Option<bool>,
     context: Option<Value>,
     #[serde(alias = "include_hidden_layers")]
@@ -33,7 +36,12 @@ struct Options {
     mixed_faces: Option<bool>,
 }
 
-pub(super) fn measure(path: &str, args: &Map<String, Value>) -> Result<Value, CadError> {
+/// `limit` is the validated page size from the caller's `page_cursor`.
+pub(super) fn measure(
+    path: &str,
+    args: &Map<String, Value>,
+    limit: usize,
+) -> Result<Value, CadError> {
     let opts: Options = serde_json::from_value(Value::Object(args.clone()))
         .map_err(|e| CadError::invalid_args(format!("measure rooms: {e}")))?;
     let layout = opts.layout.as_deref().unwrap_or("auto");
@@ -74,7 +82,7 @@ pub(super) fn measure(path: &str, args: &Map<String, Value>) -> Result<Value, Ca
             layers: &layers,
             bbox: bbox.map(Into::into),
             include_vertices: !opts.no_vertices.unwrap_or(false),
-            limit: opts.limit.unwrap_or(DEFAULT_QUERY_LIMIT),
+            limit,
             unit: flags.unit,
             scale,
             pack: &pack,

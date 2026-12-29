@@ -2419,8 +2419,10 @@ class EditTransaction {
 }
 
 // Counts and page bounds are checked here so a bad one is a CoachError naming the key.
-// Past Number.MAX_SAFE_INTEGER a number no longer names one integer, and the JSON host
-// bridge would hand the native side a float it rejects with a bare InvalidArgs.
+// Past Number.MAX_SAFE_INTEGER a number no longer names one integer. compiler_host/
+// count_options.rs holds the native side to the same rule and throws this same error, for
+// calls that reach a native entry without this wrapper; NaN and the infinities can only be
+// caught here, since the JSON host bridge refuses to carry them.
 function __countOptions(opts, keys) {
   if (!opts) return {};
   for (const key of keys) {

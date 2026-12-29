@@ -110,42 +110,157 @@ fn room_measurement_rejects_ignored_filters_and_mixed_modes() {
     }
 }
 
+/// Every invalid count the review names, as a JS expression list. `MAX_SAFE+1` is the first
+/// integer a JS number cannot name exactly; `-Number.MIN_VALUE` is negative and not integral.
+const INVALID_COUNTS: &str = "[-1, 1.5, \"2\", false, [], {}, NaN, Infinity, -Infinity, \
+Number.MAX_SAFE_INTEGER + 1, 1e20, Number.MAX_VALUE, -Number.MIN_VALUE]";
+
+/// One entry per public call that takes a count, and the same calls on the native handle
+/// (`doc._h`), which skip the JS wrapper. `run(o)` merges the bad count into the call's options.
+const COUNT_ENTRIES: &str = r#"
+const pageEntries = [
+  ["cad.query", (o) => cad.query("plan.dxf", o)],
+  ["cad.query.all", (o) => cad.query("plan.dxf", {...o, layout: "all"})],
+  ["cad.measure", (o) => cad.measure("plan.dxf", o)],
+  ["cad.loops", (o) => cad.measure("plan.dxf", {...o, loops: true})],
+  ["cad.all", (o) => cad.measure("plan.dxf", {...o, layout: "all", instances: true})],
+  ["cad.rooms", (o) => cad.measure("plan.dxf", {...o, rooms: true})],
+  ["doc.query", (o) => doc.query(o)],
+  ["doc.query.all", (o) => doc.query({...o, layout: "all"})],
+  ["doc.measure", (o) => doc.measure(o)],
+  ["doc.loops", (o) => doc.measure({...o, loops: true})],
+  ["doc.all", (o) => doc.measure({...o, layout: "all", instances: true})],
+  ["doc.rooms", (o) => doc.measure({...o, rooms: true})],
+  ["doc.entities", (o) => doc.entities(o)],
+  ["doc.raw", (o) => doc.entities({...o, expand_blocks: false})],
+  ["doc.rawEntities", (o) => doc.rawEntities(o)],
+  ["doc.texts", (o) => doc.texts(o)],
+];
+const fileEntries = [
+  ["cad.inspect", (o) => cad.inspect(".", o)],
+  ["cad.audit", (o) => cad.audit(".", o)],
+  ["cad.inspect.drawing", (o) => cad.inspect("plan.dxf", o)],
+  ["doc.inspect", (o) => doc.inspect(o)],
+  ["doc.audit", (o) => doc.audit(o)],
+];
+const nativePageEntries = [
+  ["_h.query", (o) => doc._h.query(o)],
+  ["_h.query.all", (o) => doc._h.query({...o, layout: "all"})],
+  ["_h.measure", (o) => doc._h.measure(o)],
+  ["_h.loops", (o) => doc._h.measure({...o, loops: true})],
+  ["_h.all", (o) => doc._h.measure({...o, layout: "all", instances: true})],
+  ["_h.rooms", (o) => doc._h.measure({...o, rooms: true})],
+  ["_h.entities", (o) => doc._h.entities(o)],
+  ["_h.raw", (o) => doc._h.entities({...o, expand_blocks: false})],
+  ["_h.rawEntities", (o) => doc._h.rawEntities(o)],
+  ["_h.texts", (o) => doc._h.texts(o)],
+];
+const nativeFileEntries = [
+  ["_h.inspect", (o) => doc._h.inspect(o)],
+  ["_h.audit", (o) => doc._h.audit(o)],
+];
+const HOW_TO_FIX = (key) =>
+  "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for " + key + ", or null or nothing for the default.";
+function caught(run) {
+  try { run(); return null; } catch (e) { return e; }
+}
+"#;
+
 #[test]
 fn invalid_numeric_options_never_fall_back_to_the_first_page_or_all_files() {
-    let failures = eval_plan(
-        r#"
+    let failures = eval_plan(&format!(
+        r#"{COUNT_ENTRIES}
 const failures = [];
-function check(name, key, value, run) {
-  try { run(); failures.push([name, key, value, "accepted"]); }
-  catch (e) {
-    if (e.code !== "COACH_INVALID_OPTIONS" || e.name !== "CoachError" ||
-        !e.message.includes(key) || e.detail.option !== key || !e.detail.how_to_fix.includes(key))
-      failures.push([name, key, value, e.message]);
-  }
-}
-const unsafe = Number.MAX_SAFE_INTEGER + 1;
-for (const bad of [-1, 1.5, "2", false, [], {}, NaN, Infinity, -Infinity, unsafe, 1e20, Number.MAX_VALUE, -Number.MIN_VALUE]) {
-  for (const key of ["offset", "limit"]) {
-    const opts = {};
-    opts[key] = bad;
-    check("query", key, bad, () => cad.query("plan.dxf", opts));
-    check("doc.query", key, bad, () => doc.query(opts));
-    check("measure", key, bad, () => cad.measure("plan.dxf", opts));
-    check("loops", key, bad, () => doc.measure({...opts, loops: true}));
-    check("all", key, bad, () => doc.measure({...opts, layout: "all", instances: true}));
-    check("entities", key, bad, () => doc.entities(opts));
-    check("raw", key, bad, () => doc.entities({...opts, expand_blocks: false}));
-    check("rawEntities", key, bad, () => doc.rawEntities(opts));
-    check("texts", key, bad, () => doc.texts(opts));
-  }
-  check("inspect", "max_files", bad, () => cad.inspect(".", {max_files: bad}));
-  check("audit", "max_files", bad, () => cad.audit(".", {max_files: bad}));
-}
-return failures;
-"#,
-    )
+function check(name, key, value, run) {{
+  const o = {{}};
+  o[key] = value;
+  const e = caught(() => run(o));
+  if (e === null) {{ failures.push([name, key, String(value), "accepted"]); return; }}
+  const want = "InvalidArgs: " + key + " must be a nonnegative integer";
+  if (e.code !== "COACH_INVALID_OPTIONS" || e.name !== "CoachError" || e.message !== want ||
+      !e.detail || e.detail.option !== key || e.detail.how_to_fix !== HOW_TO_FIX(key))
+    failures.push([name, key, String(value), String(e.code) + " " + e.message]);
+}}
+let checked = 0;
+for (const bad of {INVALID_COUNTS}) {{
+  for (const key of ["offset", "limit"])
+    for (const [name, run] of pageEntries) {{ check(name, key, bad, run); checked++; }}
+  for (const [name, run] of fileEntries) {{ check(name, "max_files", bad, run); checked++; }}
+}}
+return {{failures, checked}};
+"#
+    ))
     .expect("exercise invalid options");
-    assert_eq!(failures, json!([]));
+    assert_eq!(failures["failures"], json!([]));
+    // 13 values × (2 keys × 16 page entries + 5 file entries).
+    assert_eq!(failures["checked"], 13 * (2 * 16 + 5));
+}
+
+#[test]
+fn native_handle_entries_hold_the_same_count_contract_without_the_js_wrapper() {
+    let got = eval_plan(&format!(
+        r#"{COUNT_ENTRIES}
+const failures = [];
+let structured = 0, refusedByBridge = 0;
+function check(name, key, value, run) {{
+  const o = {{}};
+  o[key] = value;
+  const e = caught(() => run(o));
+  if (e === null) {{ failures.push([name, key, String(value), "accepted"]); return; }}
+  if (typeof value === "number" && !Number.isFinite(value)) {{
+    // JSON cannot hold NaN or the infinities: the VM refuses the call before the host runs.
+    if (!String(e.message).includes("non-finite number cannot cross the JSON host boundary"))
+      failures.push([name, key, String(value), String(e.code) + " " + e.message]);
+    else refusedByBridge++;
+    return;
+  }}
+  // The native error is the wrapper's own, field for field.
+  const viaWrapper = caught(() => wrapperError(key, value)) || {{detail: {{}}}};
+  if (e.code !== viaWrapper.code || e.name !== viaWrapper.name || e.message !== viaWrapper.message ||
+      !e.detail || e.detail.option !== key || e.detail.how_to_fix !== HOW_TO_FIX(key) ||
+      e.detail.how_to_fix !== viaWrapper.detail.how_to_fix)
+    failures.push([name, key, String(value), String(e.code) + " " + e.message + " " + JSON.stringify(e.detail)]);
+  else structured++;
+}}
+function wrapperError(key, value) {{
+  const o = {{}};
+  o[key] = value;
+  return key === "max_files" ? doc.inspect(o) : doc.query(o);
+}}
+for (const bad of {INVALID_COUNTS}) {{
+  for (const key of ["offset", "limit"])
+    for (const [name, run] of nativePageEntries) check(name, key, bad, run);
+  for (const [name, run] of nativeFileEntries) check(name, "max_files", bad, run);
+}}
+// Where both sides can see the value, they report the same actual.
+const same = [];
+for (const bad of [-1, 1.5, "2", false, [], {{}}, Number.MAX_SAFE_INTEGER + 1]) {{
+  const a = caught(() => doc.query({{offset: bad}})), b = caught(() => doc._h.query({{offset: bad}}));
+  const actual = (e) => (e && e.detail ? e.detail.actual : null);
+  same.push(actual(a) === actual(b) ? actual(a) : [actual(a), actual(b)]);
+}}
+return {{failures, structured, refusedByBridge, same}};
+"#
+    ))
+    .expect("exercise native entries");
+    assert_eq!(got["failures"], json!([]));
+    // 10 finite values × (2 keys × 10 page entries + 2 file entries); 3 non-finite likewise.
+    assert_eq!(got["structured"], 10 * (2 * 10 + 2));
+    assert_eq!(got["refusedByBridge"], 3 * (2 * 10 + 2));
+    assert_eq!(
+        got["same"],
+        json!(["-1", "1.5", "string", "boolean", "object", "object", "9007199254740992"])
+    );
+}
+
+#[test]
+fn uncaught_native_count_error_reports_the_key_and_repair() {
+    let err = eval_plan(r#"return doc._h.query({limit: Number.MAX_SAFE_INTEGER + 1});"#).unwrap_err();
+    let body: Value = serde_json::from_str(&err).unwrap();
+    assert_eq!(body["error_code"], "COACH_INVALID_OPTIONS");
+    assert_eq!(body["detail"]["option"], "limit");
+    assert_eq!(body["detail"]["actual"], "9007199254740992");
+    assert!(body["detail"]["how_to_fix"].as_str().unwrap().contains("limit"));
 }
 
 #[test]
@@ -164,12 +279,16 @@ return [
   doc.entities({expand_blocks: false, offset: 1, limit: 2}).length,
   doc.texts({offset: 1}).length,
   cad.inspect(".", {max_files: null}).files_count,
-  cad.inspect(".", {max_files: 0}).files_count
+  cad.inspect(".", {max_files: 0}).files_count,
+  doc._h.query({offset: Number.MAX_SAFE_INTEGER}).returned,
+  doc._h.entities({limit: Number.MAX_SAFE_INTEGER}).length,
+  doc.measure({rooms: true, limit: null}).ok,
+  doc._h.measure({rooms: true, limit: Number.MAX_SAFE_INTEGER}).ok
 ];
 "#,
     )
     .expect("valid options");
-    assert_eq!(result, json!([1, 2, 6, 6, 0, 6, 0, 5, 2, 0, 1, 0]));
+    assert_eq!(result, json!([1, 2, 6, 6, 0, 6, 0, 5, 2, 0, 1, 0, 0, 6, true, true]));
 }
 
 #[test]
