@@ -2915,6 +2915,7 @@ fn decode_single_pdf_page_fold(
             pdf,
             page,
             &PdfDecodeOpts {
+                preserve_area_vertices: false,
                 page_idx: target_idx,
                 page_entity_budget: entity_budget,
                 shared_budget: None,
