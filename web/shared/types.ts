@@ -29,7 +29,15 @@ export type Drawing = {
 }
 
 /** One visible piece of an object, in world units. A line has one piece, a block has many. */
-export type Part = { etype: string; layer: string; bbox: Box; points: Vec[]; closed: boolean }
+export type Part = {
+  etype: string
+  layer: string
+  bbox: Box
+  points: Vec[]
+  /** Packed world `[x0, y0, x1, y1, ...]` coordinates avoiding `Vec[]` allocations on large binary selections. */
+  flatPoints?: Float64Array
+  closed: boolean
+}
 
 /** Something that is selected and edited as a whole, as in AutoCAD: a line, a text, or a complete block. */
 export type Entity = {

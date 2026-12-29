@@ -16,8 +16,8 @@ use cad_kernel::request_ctx::request_cancelled;
 use cad_runtime::runtime_config::RuntimeConfig;
 use cad_scene_ir::cache_version::FileVersion;
 use cad_scene_ir::scene_ir::{
-    build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties, PageCursor,
-    QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
+    build_web_sheet_index, extract_web_layer_table, extract_web_sheet_properties_filtered,
+    PageCursor, QueryCountsOpts, QueryExecOpts, QueryPage, SceneQueryFilter, WebSheetIndex,
 };
 use cad_web::{
     start_server, ShutdownTrigger, WebBinaryFile, WebCadBackend, WebDrawingSvg, WebExportKind,
@@ -380,7 +380,7 @@ fn measure_in_request(
             layers: &[],
             layer_csv: None,
             min_area: 0.0,
-            include_vertices: true,
+            include_vertices: rooms,
             limit,
             unit: eff_unit,
             scale: eff_scale,
@@ -394,7 +394,7 @@ fn measure_in_request(
             active_layout: Some("all"),
             unit_name: None,
             region_bbox: None,
-            skip_block_enrichments: false,
+            skip_block_enrichments: true,
             unit_from_context,
             source_file: source_file.as_deref(),
             pack: &pack,
@@ -755,10 +755,19 @@ impl WebCadBackend for NativeWebBackend {
     }
 
     fn properties(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.properties_filtered(doc_path, layout, None)
+    }
+
+    fn properties_filtered(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        handles: Option<&[String]>,
+    ) -> Result<Value, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
         let (cached, _, _) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
-        serde_json::to_value(extract_web_sheet_properties(&cached, layout)?)
+        serde_json::to_value(extract_web_sheet_properties_filtered(&cached, layout, handles)?)
             .map_err(|e| CadError::runtime(format!("Failed serializing properties: {e}")))
     }
 
@@ -778,6 +787,11 @@ impl WebCadBackend for NativeWebBackend {
         })
     }
 
+    fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let val = self.rooms(doc_path, layout)?;
+        Ok(Some(crate::web_binary_panels::encode_rooms_binary_v1(&val)?))
+    }
+
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
@@ -791,6 +805,16 @@ impl WebCadBackend for NativeWebBackend {
         with_request_layout_snapshot(file, layout, || {
             measure_in_request(doc_path, layout, WebMeasureMode::Instances(block))
         })
+    }
+
+    fn instances_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        block: &str,
+    ) -> Result<Option<Vec<u8>>, CadError> {
+        let val = self.instances(doc_path, layout, block)?;
+        Ok(Some(crate::web_binary_panels::encode_instances_binary_v1(&val)?))
     }
 
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError> {
@@ -829,6 +853,11 @@ impl WebCadBackend for NativeWebBackend {
         let res = index.query_handles_ref(handles);
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
+    }
+
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let index = self.sheet_index(doc_path, layout)?;
+        Ok(Some(index.pick_binary()?.to_vec()))
     }
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {

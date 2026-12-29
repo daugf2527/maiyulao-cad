@@ -5,7 +5,10 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+#[path = "pick_binary.rs"]
+mod pick_binary;
 
 use acadrust::entities::AttributeEntity;
 use acadrust::types::{Color, LineWeight, Vector3};
@@ -164,6 +167,7 @@ pub struct WebSheetIndex {
     snap_edges: Vec<WebSnapEdge>,
     snap_ends: Vec<WebSnapEnd>,
     snap_binary: Vec<u8>,
+    pick_binary: OnceLock<Vec<u8>>,
 }
 
 impl WebSheetIndex {
@@ -173,6 +177,18 @@ impl WebSheetIndex {
     pub fn entities(&self) -> &[WebEntityDto] { &self.entities }
     /// Pre-encoded `SnapBinaryV1` little-endian payload.
     pub fn snap_binary(&self) -> &[u8] { &self.snap_binary }
+    /// Lazily encoded `PickBinaryV1` (`CPCK` v1) little-endian payload.
+    pub fn pick_binary(&self) -> Result<&[u8], CadError> {
+        if let Some(buf) = self.pick_binary.get() {
+            return Ok(buf.as_slice());
+        }
+        let encoded = pick_binary::encode_pick_binary_v1(&self.units, &self.entities)?;
+        let _ = self.pick_binary.set(encoded);
+        self.pick_binary
+            .get()
+            .map(Vec::as_slice)
+            .ok_or_else(|| CadError::runtime("pick_binary initialization race"))
+    }
     /// Build a JSON-serializable `/snap` snapshot sharing the exact same indexed edges and ends.
     pub fn to_snap_json(&self) -> WebSnapJson {
         WebSnapJson { layers: self.snap_layers.clone(), objects: self.snap_objects.clone(), edges: self.snap_edges.clone(), ends: self.snap_ends.clone() }
@@ -285,18 +301,44 @@ pub fn plain_editable_mtext(raw: &str) -> Option<String> {
 
 /// Extract sheet-wide properties and sparse entity overrides for the resolved `layout`.
 pub fn extract_web_sheet_properties(cached: &CachedCadDoc, layout: &str) -> Result<WebSheetProperties, CadError> {
-    let doc = cached.doc.as_ref();
-    let (_name, _br_h, ents, _summaries) =
-        crate::geometry_core::resolve_active_layout(doc, layout, cached.layer_states())
-            .map_err(|e| CadError::from_message(&e))?;
+    extract_web_sheet_properties_filtered(cached, layout, None)
+}
 
+/// Extract sheet-wide header metadata and optionally filter `own` overrides to `handles`.
+///
+/// Passing `Some(&[])` returns header metadata without scanning layout entities.
+pub fn extract_web_sheet_properties_filtered(
+    cached: &CachedCadDoc,
+    layout: &str,
+    handles: Option<&[String]>,
+) -> Result<WebSheetProperties, CadError> {
+    let doc = cached.doc.as_ref();
     let mut own = BTreeMap::new();
-    for entity in ents {
-        if matches!(entity, EntityType::Block(_) | EntityType::BlockEnd(_) | EntityType::Seqend(_) | EntityType::AttributeEntity(_)) {
-            continue;
-        }
-        if let Some(props) = extract_entity_own_properties(doc, entity) {
-            own.insert(format!("{:X}", entity.common().handle.value()), props);
+    let wanted: Option<FxHashSet<u64>> = handles.map(|list| {
+        list.iter()
+            .filter_map(|h| {
+                let s = h.trim();
+                let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                u64::from_str_radix(hex, 16).ok()
+            })
+            .collect()
+    });
+    let skip_scan = wanted.as_ref().is_some_and(FxHashSet::is_empty);
+    if !skip_scan {
+        let (_name, _br_h, ents, _summaries) =
+            crate::geometry_core::resolve_active_layout(doc, layout, cached.layer_states())
+                .map_err(|e| CadError::from_message(&e))?;
+        for entity in ents {
+            if matches!(entity, EntityType::Block(_) | EntityType::BlockEnd(_) | EntityType::Seqend(_) | EntityType::AttributeEntity(_)) {
+                continue;
+            }
+            let h_val = entity.common().handle.value();
+            if let Some(filter) = &wanted {
+                if !filter.contains(&h_val) { continue; }
+            }
+            if let Some(props) = extract_entity_own_properties(doc, entity) {
+                own.insert(format!("{h_val:X}"), props);
+            }
         }
     }
     Ok(WebSheetProperties {
@@ -462,6 +504,7 @@ pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetInde
         snap_edges: snap.edges,
         snap_ends: snap.ends,
         snap_binary: snap.binary,
+        pick_binary: OnceLock::new(),
     }))
 }
 
@@ -886,6 +929,26 @@ mod tests {
         assert!(!old_props.inch_patterns);
         assert!(serde_json::to_value(&old_props).unwrap().get("inchPatterns").is_none());
         assert_eq!(old_props.own[&format!("{:X}", h_old.value())].weight, None);
+    }
+
+    #[test]
+    fn extract_web_sheet_properties_filtered_skips_scan_and_filters_handles_per_layout() {
+        let mut doc = CadDocument::new();
+        let mut model_ln = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        model_ln.common.color = Color::Index(1);
+        let h_model = doc.add_entity(EntityType::Line(model_ln)).unwrap();
+        let mut model_ln2 = Line::from_coords(0.0, 1.0, 0.0, 10.0, 1.0, 0.0);
+        model_ln2.common.color = Color::Index(2);
+        let h_model2 = doc.add_entity(EntityType::Line(model_ln2)).unwrap();
+        let cached = make_cached(doc);
+
+        let meta_only = extract_web_sheet_properties_filtered(&cached, "Model", Some(&[])).unwrap();
+        assert!(meta_only.own.is_empty());
+
+        let one = extract_web_sheet_properties_filtered(&cached, "Model", Some(&[format!("{:X}", h_model.value())])).unwrap();
+        assert_eq!(one.own.len(), 1);
+        assert!(one.own.contains_key(&format!("{:X}", h_model.value())));
+        assert!(!one.own.contains_key(&format!("{:X}", h_model2.value())));
     }
 
     #[test]

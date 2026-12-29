@@ -61,9 +61,24 @@ export const queries = {
     }),
   /** An edit never adds or removes a layer, so the first version answers for all of them. */
   layerTable: (id: string) => queryOptions({ queryKey: ['layer-table', id], queryFn: ({ signal }) => api.layerTable(id, signal) }),
+  /** Document-level line types, dim styles, and display flags without scanning entities. */
+  propertiesMeta: (id: string) =>
+    queryOptions({ queryKey: ['properties-meta', id], queryFn: ({ signal }) => api.properties(id, 'Model', signal, []) }),
   /** What an edit sets is known at once, so the answer about an older version is good enough until this one is there. */
-  properties: (id: string) =>
-    queryOptions({ queryKey: ['properties', id], queryFn: ({ signal }) => api.properties(id, signal), placeholderData: keepPreviousData }),
+  properties: (id: string, layout = 'Model', handles?: string[]) =>
+    queryOptions({
+      queryKey: handles ? ['properties-sel', id, layout, handles.join(',')] : ['properties', id, layout],
+      queryFn: ({ signal }) => api.properties(id, layout, signal, handles),
+      placeholderData: keepPreviousData,
+    }),
+  /** Sheet-wide binary picking index loaded once into `pickWorker`. */
+  pick: (id: string, layout: string) =>
+    queryOptions({
+      queryKey: ['pick', id, layout],
+      queryFn: ({ signal }) => api.pick(id, layout, signal),
+      placeholderData: keepSheet(layout),
+      gcTime: HEAVY_MS,
+    }),
   // Old marks would be in the wrong place after an edit, so this one starts empty.
   instances: (id: string, layout: string, block: string) =>
     queryOptions({ queryKey: ['instances', id, layout, block], queryFn: ({ signal }) => api.instances(id, layout, block, signal) }),

@@ -79,6 +79,8 @@ pub mod elicitation_eval;
 pub mod native_enablers_bridge;
 pub use cad_kernel::transform;
 #[cfg(feature = "web")]
+pub mod web_binary_panels;
+#[cfg(feature = "web")]
 pub mod web_host;
 pub mod xlsx_export;
 

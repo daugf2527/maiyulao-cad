@@ -3,7 +3,7 @@ import type { Matrix } from '../../../../shared/matrix'
 import { overlaps } from '../../../../shared/box'
 import type { Box, Entity } from '../../../../shared/types'
 import { matrixOnScreen, sheetToWorld, type Sheet, type View } from '../canvas/view'
-import { outline } from './hitTest'
+import { isLineworkType, outline } from './hitTest'
 
 type Props = {
   entities: Entity[]
@@ -131,6 +131,17 @@ function paintSelection(
       const ph = Math.abs(y1 - y0)
       if (pw <= 3 && ph <= 3) {
         markTiny(0.5 * (x0 + x1), 0.5 * (y0 + y1))
+        continue
+      }
+      const fp = part.flatPoints
+      if (fp && fp.length >= 4 && isLineworkType(part.etype)) {
+        ctx.moveTo(fp[0]! * ax + bx, fp[1]! * ay + by)
+        for (let li = 2; li < fp.length; li += 2) {
+          ctx.lineTo(fp[li]! * ax + bx, fp[li + 1]! * ay + by)
+        }
+        if (part.closed || part.etype === 'CIRCLE') ctx.lineTo(fp[0]! * ax + bx, fp[1]! * ay + by)
+        verts += fp.length >> 1
+        if (verts >= FLUSH_VERTICES) flushLines()
         continue
       }
       const line = outline(part)

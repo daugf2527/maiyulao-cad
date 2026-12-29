@@ -12,6 +12,7 @@ import { shortName, type CommandId } from '../../lib/commands'
 import { aciColor, softenColor } from '../../lib/colors'
 import { changeKey } from '../../lib/format'
 import { queries } from '../../lib/queries'
+import { canBinaryPick } from '../../lib/pickClient'
 import { snapOf } from '../../lib/shapes'
 import type { AddTool, Doc, Notify, Side, Tab, Theme } from '../../lib/types'
 import { IconButton } from '../../ui/Buttons'
@@ -136,7 +137,18 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const asked = shownSide === 'after' ? selection : NONE
   const block = focus?.kind === 'block' ? focus.name : null
   const instances = useQuery({ ...queries.instances(sheet.detailsId, layout, block ?? ''), enabled: ready && block !== null })
-  const picking = usePicking({ docId: sheet.shownDoc.id, sheet: layout, hidden: layers.hidden, onFocus: setFocus, notify })
+  const pickIndex = useQuery({
+    ...queries.pick(sheet.shownDoc.id, layout),
+    enabled: ready && sheet.drawing !== undefined && canBinaryPick(),
+  })
+  const picking = usePicking({
+    docId: sheet.shownDoc.id,
+    sheet: layout,
+    hidden: layers.hidden,
+    pickScene: pickIndex.data ?? null,
+    onFocus: setFocus,
+    notify,
+  })
   const editing = useEditing({ edits, settling: sheet.settling, notify })
   /** What goes on a layer must be visible there. */
   const showLayer = (name: string) => layers.hidden.has(name) && layers.toggle(name)
@@ -147,6 +159,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   })
   const properties = useProperties({
     docId: sheet.detailsId,
+    layout,
     // The temporary DXF can be large. Wait for the render to release its space first.
     ready: sheet.drawing !== undefined && sheet.snap.data !== undefined,
     selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,

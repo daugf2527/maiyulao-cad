@@ -7,7 +7,7 @@ import type { Edit, Mode, Theme, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
 import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
-import { usePaint } from './canvas/usePaint'
+import { canOffscreenPaint, usePaint } from './canvas/usePaint'
 import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
 import { NotePins } from './notes/NotePins'
@@ -21,6 +21,7 @@ import { ChangePreview } from './selection/ChangePreview'
 import { CurvePick, PickedCurves, type PickRequest } from './selection/CurvePick'
 import type { Mark } from './selection/focus'
 import { Highlights } from './selection/Highlights'
+import { HighlightsCanvas } from './selection/HighlightsCanvas'
 import { writeSelectArea } from './selection/selectAreaDom'
 import { Objects } from './selection/Objects'
 
@@ -201,11 +202,14 @@ export function Viewer(props: Props) {
           {selection.length > 0 && (
             <Objects entities={selection} sheet={drawing} view={view} hidden={hidden} look={leaving ? 'faint' : undefined} />
           )}
+          {canOffscreenPaint() && (marks.length > 0 || room !== null) && (
+            <HighlightsCanvas marks={marks} room={room} sheet={drawing} view={view} />
+          )}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
             {pending.map(({ edit }, i) =>
               isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,
             )}
-            <Highlights marks={marks} room={room} place={place} />
+            {!canOffscreenPaint() && <Highlights marks={marks} room={room} place={place} />}
             {measured && <Measurement {...measured} units={units} place={place} />}
             <rect ref={areaRectRef} style={{ visibility: 'hidden' }} />
           </svg>

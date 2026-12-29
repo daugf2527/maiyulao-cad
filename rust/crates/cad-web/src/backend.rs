@@ -121,10 +121,32 @@ pub trait WebCadBackend: Send + Sync + 'static {
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn layer_table(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn properties(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn properties_filtered(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        handles: Option<&[String]>,
+    ) -> Result<Value, CadError> {
+        let _ = handles;
+        self.properties(doc_path, layout)
+    }
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let _ = (doc_path, layout);
+        Ok(None)
+    }
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError>;
+    fn instances_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        block: &str,
+    ) -> Result<Option<Vec<u8>>, CadError> {
+        let _ = (doc_path, layout, block);
+        Ok(None)
+    }
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError>;
     fn pick_at(
         &self,
@@ -142,6 +164,10 @@ pub trait WebCadBackend: Send + Sync + 'static {
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError>;
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let _ = (doc_path, layout);
+        Ok(None)
+    }
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError>;
     fn render_svg(

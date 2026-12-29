@@ -1,5 +1,6 @@
-import { useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
+import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
 import type { Box, Point } from '../../../../shared/types.ts'
+import { createRafThrottle, type RafThrottle } from '../../../lib/rafThrottle.ts'
 import { zoomAt, type View } from './view.ts'
 
 const CLICK_SLOP = 4
@@ -48,17 +49,48 @@ export function useGestures(options: Options) {
   /** True for a box that was started with a click. It follows the pointer until the next click. */
   const stretching = useRef(false)
   const lastWheelClick = useRef(0)
+  const setViewRef = useRef(setView)
+  const limitsRef = useRef(limits)
+  const panDeltaRef = useRef({ dx: 0, dy: 0 })
+  const pinchPendingRef = useRef<{ last: Point; at: Point; other: Point } | null>(null)
+  const viewThrottleRef = useRef<RafThrottle | null>(null)
+  useEffect(() => {
+    setViewRef.current = setView
+    limitsRef.current = limits
+  }, [setView, limits])
+  useEffect(() => {
+    const throttle = createRafThrottle(() => {
+      const pinchNext = pinchPendingRef.current
+      pinchPendingRef.current = null
+      const panNext = panDeltaRef.current
+      if (panNext.dx !== 0 || panNext.dy !== 0) {
+        const { dx, dy } = panNext
+        panDeltaRef.current = { dx: 0, dy: 0 }
+        setViewRef.current((v) => v && { ...v, x: v.x - dx / v.k, y: v.y - dy / v.k })
+      }
+      if (pinchNext) {
+        const { last, at, other } = pinchNext
+        const before = Math.hypot(last.x - other.x, last.y - other.y)
+        const after = Math.hypot(at.x - other.x, at.y - other.y)
+        const middle = { x: (at.x + other.x) / 2, y: (at.y + other.y) / 2 }
+        const shift = { x: (at.x - last.x) / 2, y: (at.y - last.y) / 2 }
+        setViewRef.current((v) => {
+          if (!v) return v
+          const zoomed = zoomAt(v, middle, after / Math.max(before, 1), limitsRef.current)
+          return { ...zoomed, x: zoomed.x - shift.x / zoomed.k, y: zoomed.y - shift.y / zoomed.k }
+        })
+      }
+    })
+    viewThrottleRef.current = throttle
+    return () => {
+      throttle.cancel()
+      viewThrottleRef.current = null
+    }
+  }, [])
 
   const pinch = (last: Point, at: Point, other: Point) => {
-    const before = Math.hypot(last.x - other.x, last.y - other.y)
-    const after = Math.hypot(at.x - other.x, at.y - other.y)
-    const middle = { x: (at.x + other.x) / 2, y: (at.y + other.y) / 2 }
-    const shift = { x: (at.x - last.x) / 2, y: (at.y - last.y) / 2 }
-    setView((v) => {
-      if (!v) return v
-      const zoomed = zoomAt(v, middle, after / Math.max(before, 1), limits)
-      return { ...zoomed, x: zoomed.x - shift.x / zoomed.k, y: zoomed.y - shift.y / zoomed.k }
-    })
+    pinchPendingRef.current = { last: pinchPendingRef.current?.last ?? last, at, other }
+    viewThrottleRef.current?.schedule()
   }
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
@@ -111,10 +143,13 @@ export function useGestures(options: Options) {
     }
     setDragging(true)
     pointers.current.set(event.pointerId, at)
-    setView((v) => v && { ...v, x: v.x - (at.x - last.x) / v.k, y: v.y - (at.y - last.y) / v.k })
+    panDeltaRef.current.dx += at.x - last.x
+    panDeltaRef.current.dy += at.y - last.y
+    viewThrottleRef.current?.schedule()
   }
 
   const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    viewThrottleRef.current?.flush()
     const released = event.type === 'pointerup'
     const clicked = released && press.current?.moved === false && event.button === 0
     const boxed = released && press.current?.selecting === true && (press.current.moved || stretching.current)

@@ -3,6 +3,8 @@ import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, Note
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
+import { decodeInstancesBinary, decodeRoomsBinary } from './panelBinary.ts'
+import { canBinaryPick, loadPickScene, type PickSceneHandle } from './pickClient.ts'
 import { decodeSnapOffThread } from './snapClient.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
 
@@ -232,12 +234,60 @@ export const api = {
   },
   layers: (id: string, layout: string, signal: AbortSignal) => get<Layers>(`/docs/${id}/layers`, { layout }, signal),
   layerTable: (id: string, signal: AbortSignal) => get<LayerInfo[]>(`/docs/${id}/layer-table`, {}, signal),
-  properties: (id: string, signal: AbortSignal) => get<Properties>(`/docs/${id}/properties`, {}, signal),
+  properties: (id: string, layout = 'Model', signal?: AbortSignal, handles?: string[]) =>
+    get<Properties>(
+      `/docs/${id}/properties`,
+      { layout, ...(handles !== undefined ? { handles: handles.join(',') } : {}) },
+      signal,
+    ),
   measure: (id: string, layout: string, signal: AbortSignal) => get<Measure>(`/docs/${id}/measure`, { layout }, signal),
-  rooms: (id: string, layout: string, signal: AbortSignal) => get<Rooms>(`/docs/${id}/rooms`, { layout }, signal),
+  rooms: async (id: string, layout: string, signal: AbortSignal): Promise<Rooms> => {
+    const query = new URLSearchParams({ layout }).toString()
+    if (canBinaryPick()) {
+      const response = await fetchPreferred(
+        `/docs/${id}/rooms.bin?${query}`,
+        `/docs/${id}/rooms?${query}`,
+        'application/octet-stream, application/json',
+        signal,
+      )
+      if ((response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        return decodeRoomsBinary(await response.arrayBuffer())
+      }
+      return (await response.json()) as Rooms
+    }
+    return get<Rooms>(`/docs/${id}/rooms`, { layout }, signal)
+  },
   audit: (id: string, layout: string, signal: AbortSignal) => get<Audit>(`/docs/${id}/audit`, { layout }, signal),
-  instances: (id: string, layout: string, block: string, signal: AbortSignal) =>
-    get<Instances>(`/docs/${id}/instances`, { layout, block }, signal),
+  instances: async (id: string, layout: string, block: string, signal: AbortSignal): Promise<Instances> => {
+    const query = new URLSearchParams({ layout, block }).toString()
+    if (canBinaryPick()) {
+      const response = await fetchPreferred(
+        `/docs/${id}/instances.bin?${query}`,
+        `/docs/${id}/instances?${query}`,
+        'application/octet-stream, application/json',
+        signal,
+      )
+      if ((response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        return decodeInstancesBinary(await response.arrayBuffer())
+      }
+      return (await response.json()) as Instances
+    }
+    return get<Instances>(`/docs/${id}/instances`, { layout, block }, signal)
+  },
+  pick: async (id: string, layout: string, signal: AbortSignal): Promise<PickSceneHandle | null> => {
+    if (!canBinaryPick()) return null
+    const query = new URLSearchParams({ layout }).toString()
+    const response = await fetchApi(`/docs/${id}/pick.bin?${query}`, {
+      signal,
+      headers: { accept: 'application/octet-stream' },
+    })
+    if (response.status === 404) return null
+    if (!response.ok) return throwApiError(response)
+    if (!(response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+      return null
+    }
+    return loadPickScene(id, layout, await response.arrayBuffer(), signal)
+  },
   snap: async (id: string, layout: string, signal: AbortSignal): Promise<SnapGeometry> => {
     const query = new URLSearchParams({ layout }).toString()
     const response = await fetchPreferred(
@@ -254,11 +304,12 @@ export const api = {
   },
   search: (id: string, layout: string, text: string, signal: AbortSignal) =>
     get<Search>(`/docs/${id}/search`, { layout, text }, signal),
-  at: (id: string, layout: string, box: Box) => get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),
-  objects: (id: string, layout: string, handles: string[]) =>
-    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }),
-  inside: (id: string, layout: string, box: Box, insideOnly = false) =>
-    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1', ...(insideOnly ? { inside: '1' } : {}) }),
+  at: (id: string, layout: string, box: Box, signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }, signal),
+  objects: (id: string, layout: string, handles: string[], signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }, signal),
+  inside: (id: string, layout: string, box: Box, insideOnly = false, signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1', ...(insideOnly ? { inside: '1' } : {}) }, signal),
   diff: (before: string, after: string, layout: string, signal: AbortSignal) =>
     get<Diff>('/diff', { before, after, layout }, signal),
   saveRedline: (before: string, after: string, layout: string) =>

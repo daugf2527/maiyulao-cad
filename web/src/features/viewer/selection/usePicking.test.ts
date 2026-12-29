@@ -82,3 +82,26 @@ test('a reference click reaches the object behind the selection', async () => {
   page.window.close()
   assert.equal(chosen, 'B2')
 })
+
+test('forget aborts the active HTTP signal immediately', async () => {
+  const page = new JSDOM('<div id="root"></div>')
+  Object.assign(globalThis, { window: page.window, document: page.window.document, IS_REACT_ACT_ENVIRONMENT: true })
+  let seenSignal: AbortSignal | undefined
+  globalThis.fetch = (_url, init) => {
+    seenSignal = init?.signal ?? undefined
+    return new Promise(() => {})
+  }
+  let picking!: ReturnType<typeof usePicking>
+  function Page() {
+    picking = usePicking({ docId: 'a', sheet: 'Model', hidden: new Set(), notify: () => {}, onFocus: () => {} })
+    return null
+  }
+  const root = createRoot(page.window.document.querySelector('#root')!)
+  act(() => root.render(createElement(I18nContext, { value: {} as I18n }, createElement(Page))))
+  act(() => { picking.pickArea([0, 0, 10, 10], true, { touch: false, shift: false }) })
+  assert.equal(seenSignal?.aborted, false)
+  act(() => { picking.forget() })
+  assert.equal(seenSignal?.aborted, true)
+  act(() => root.unmount())
+  page.window.close()
+})

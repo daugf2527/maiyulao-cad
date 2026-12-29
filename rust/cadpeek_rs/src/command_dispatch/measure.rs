@@ -203,7 +203,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.instances && !self.flags.loops {
             let page = self.instances(region)?;
             let result = page.instances()?;
-            let (native, context) = finish(&result.active_layout, Some(&result.units.name), false)?;
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), self.finalize.skip_block_enrichments)?;
             let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
                 region.reason,
                 o.unit_from_context,
@@ -217,7 +217,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.loops {
             let mut res = execute_loops(&self.loops(bbox))?;
             apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
-            let (a, b) = finish(&res.active_layout, Some(&res.units.name), false)?;
+            let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
             let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });

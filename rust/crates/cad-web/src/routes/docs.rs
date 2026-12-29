@@ -45,12 +45,7 @@ pub fn dispatch_sheet(
                 app.backend.layer_table(&doc.file, &l)
             }, layout)
         }
-        "properties" => {
-            let layout = layout_of(query)?;
-            run_json_job(&doc, "properties", cancel, |l| {
-                app.backend.properties(&doc.file, &l)
-            }, layout)
-        }
+        "properties" => get_properties(app, &doc, query, cancel),
         "measure" => {
             let layout = layout_of(query)?;
             run_json_job(&doc, &format!("measure:{layout}"), cancel, |l| {
@@ -63,6 +58,10 @@ pub fn dispatch_sheet(
                 app.backend.rooms(&doc.file, &l)
             }, layout)
         }
+        "rooms.bin" => get_optional_binary(app, &doc, cancel, format!("rooms.bin:{}", layout_of(query)?), {
+            let layout = layout_of(query)?;
+            move |a, d| a.backend.rooms_binary(&d.file, &layout)
+        }),
         "audit" => {
             let layout = layout_of(query)?;
             run_json_job(&doc, &format!("audit:{layout}"), cancel, |l| {
@@ -70,9 +69,24 @@ pub fn dispatch_sheet(
             }, layout)
         }
         "instances" => get_instances(app, &doc, query, cancel),
+        "instances.bin" => {
+            let layout = layout_of(query)?;
+            let block = name_of(query_opt(query, "block"))?;
+            let key = format!("instances.bin:{layout}:{block}");
+            get_optional_binary(app, &doc, cancel, key, move |a, d| {
+                a.backend.instances_binary(&d.file, &layout, &block)
+            })
+        }
         "search" => get_search(app, &doc, query, cancel),
         "at" => get_at(app, &doc, query, cancel),
         "objects" => get_objects(app, &doc, query, cancel),
+        "pick.bin" => {
+            let layout = layout_of(query)?;
+            let key = format!("pick.bin:{layout}");
+            get_optional_binary(app, &doc, cancel, key, move |a, d| {
+                a.backend.pick_binary(&d.file, &layout)
+            })
+        }
         "snap" => {
             let layout = layout_of(query)?;
             run_json_job(&doc, &format!("snap:{layout}"), cancel, |l| {
@@ -100,6 +114,65 @@ where
     let val = doc.jobs.share(key, cancel, || make(layout))?;
     remember_fingerprint(doc, &val);
     HttpResponse::json(200, &val)
+}
+
+fn get_properties(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    match query_opt(query, "handles") {
+        None => run_json_job(
+            doc,
+            &format!("properties:{layout}"),
+            cancel,
+            |l| app.backend.properties_filtered(&doc.file, &l, None),
+            layout,
+        ),
+        Some("") => run_json_job(
+            doc,
+            "properties:meta",
+            cancel,
+            |l| app.backend.properties_filtered(&doc.file, &l, Some(&[])),
+            layout,
+        ),
+        Some(raw) => {
+            let handles: Vec<String> = raw
+                .split(',')
+                .take(MAX_HANDLES)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let val = with_request(Some(cancel.flag()), || {
+                app.backend.properties_filtered(&doc.file, &layout, Some(&handles))
+            })?;
+            HttpResponse::json(200, &val)
+        }
+    }
+}
+
+fn get_optional_binary<F>(
+    app: &AppState,
+    doc: &StoredDoc,
+    cancel: &CancelToken,
+    key: String,
+    make: F,
+) -> Result<HttpResponse, WebError>
+where
+    F: FnOnce(&AppState, &StoredDoc) -> Result<Option<Vec<u8>>, CadError>,
+{
+    let opt = doc.jobs.share(&key, cancel, || make(app, doc))?;
+    let Some(bytes) = opt else {
+        return Err(WebError::not_found("Route not found."));
+    };
+    Ok(HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".to_string(), "application/octet-stream".to_string())],
+        body: bytes,
+        close_connection: false,
+    })
 }
 
 fn get_instances(
