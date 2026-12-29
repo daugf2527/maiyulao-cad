@@ -722,11 +722,21 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
     Some(lp)
 }
 
+/// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
+/// gets wider or thinner with its direction. `None` where one width fits all directions, and
+/// for a plane seen edge-on, which has no outline.
+fn uneven_stretch(plane: &Mat4) -> Option<f64> {
+    let mat = SceneMat2D::projected(*plane);
+    let longest = mat.a.hypot(mat.c).max(mat.b.hypot(mat.d));
+    let edge_on = mat.det().abs() <= 1e-9 * longest * longest;
+    (longest.is_finite() && !edge_on && !plane.is_conformal_xy()).then_some(longest)
+}
+
 /// Tessellate a wide `LWPOLYLINE` (including bulged arcs and per-segment tapered widths)
 /// into `(wx, wy, w_start, w_end)` tuples for `build_var_width_quads` (`i_overlay`).
 fn tessellate_wide_lwpolyline_world(
     lp: &LwPolyline,
-    spec: &cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    plane: &Mat4,
     mat_scale: f64,
     px_scale: f64,
 ) -> Vec<(f64, f64, f64, f64)> {
@@ -772,7 +782,7 @@ fn tessellate_wide_lwpolyline_world(
         let world_pts: Vec<[f64; 2]> = seg_local
             .iter()
             .map(|&[x, y]| {
-                let (wx, wy) = spec.plane.apply_xy(x, y);
+                let (wx, wy) = plane.apply_xy(x, y);
                 [wx, wy]
             })
             .collect();
@@ -802,7 +812,7 @@ fn tessellate_wide_lwpolyline_world(
     }
     if !lp.is_closed {
         let last = &verts[n - 1];
-        let (wx, wy) = spec.plane.apply_xy(last.location.x, last.location.y);
+        let (wx, wy) = plane.apply_xy(last.location.x, last.location.y);
         out.push((wx, wy, 0.0, 0.0));
     }
     out
@@ -3797,10 +3807,15 @@ impl<'a> RichBuildCtx<'a> {
                         && !lt_name.eq_ignore_ascii_case("continuous")
                         && !lt_name.eq_ignore_ascii_case("bylayer");
                     let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
-                    let max_w_px = max_w * mat_scale * px_scale;
-                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w_px >= 0.75) {
+                    // An unevenly scaled line is outlined in its own plane, then both edges move.
+                    let (path, edges, width_scale, px_scale) = match uneven_stretch(&spec.plane) {
+                        Some(longest) => (Mat4::IDENTITY, spec.plane, 1.0, self.px_per_unit * longest),
+                        None => (spec.plane, Mat4::IDENTITY, mat_scale, px_scale),
+                    };
+                    // `px_scale` already holds the scale of the block.
+                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
                         let wverts =
-                            tessellate_wide_lwpolyline_world(lp, &spec, mat_scale, px_scale);
+                            tessellate_wide_lwpolyline_world(lp, &path, width_scale, px_scale);
                         if !is_dashed
                             && self.pdf.is_some()
                             && mat.is_conformal()
@@ -3813,7 +3828,7 @@ impl<'a> RichBuildCtx<'a> {
                         if !quads.is_empty() {
                             let contours: Vec<Vec<[f64; 2]>> = quads
                                 .into_iter()
-                                .map(|q| q.into_iter().map(|(x, y)| [x, y]).collect())
+                                .map(|q| q.into_iter().map(|(x, y)| edges.apply_xy(x, y).into()).collect())
                                 .collect();
                             self.primitives.push(RichPrimitive::FilledContours {
                                 contours,
@@ -7949,6 +7964,82 @@ mod tests {
         assert_eq!(mpt, [10.0, 200.0]);
         assert_eq!(max, 0.0);
         assert!((mstep - 15.5).abs() < 1e-6);
+    }
+
+    /// Outline of a 40 long polyline, `widths` at its ends, inside blocks placed one in the
+    /// other: `(scale_x, scale_y, rotation in degrees)`, the outermost last. Also the corners
+    /// that the same placements give the outline.
+    fn wide_line_in_blocks(widths: [f64; 2], places: &[(f64, f64, f64)], px: f64) -> (Vec<Vec<[f64; 2]>>, Vec<[f64; 2]>) {
+        use acadrust::entities::Insert;
+        use acadrust::tables::BlockRecord;
+        use acadrust::types::Vector2;
+
+        let mut doc = CadDocument::new();
+        let mut lp = LwPolyline::from_points([(0.0, 0.0), (40.0, 0.0)].map(|(x, y)| Vector2::new(x, y)).to_vec());
+        (lp.vertices[0].start_width, lp.vertices[0].end_width) = (widths[0], widths[1]);
+        let mut corners = [(0.0, 0.5), (0.0, -0.5), (40.0, -0.5), (40.0, 0.5)]
+            .map(|(x, side)| [x, side * widths[usize::from(x > 0.0)]]);
+        let mut inner = EntityType::LwPolyline(lp);
+        for (i, &(sx, sy, deg)) in places.iter().enumerate() {
+            let mut block = BlockRecord::new(format!("B{i}"));
+            block.handle = doc.allocate_handle();
+            inner.common_mut().owner_handle = block.handle;
+            doc.block_records.add(block).unwrap();
+            doc.add_entity(inner).unwrap();
+            let mut ins = Insert::new(format!("B{i}"), Vector3::new(5.0, 7.0, 0.0));
+            ins.set_x_scale(sx);
+            ins.set_y_scale(sy);
+            ins.rotation = deg.to_radians();
+            inner = EntityType::Insert(ins);
+            let (sin, cos) = deg.to_radians().sin_cos();
+            corners = corners.map(|[x, y]| {
+                let (x, y) = (x * sx, y * sy);
+                [5.0 + x * cos - y * sin, 7.0 + x * sin + y * cos]
+            });
+        }
+        doc.add_entity(inner).unwrap();
+        let path = Path::new("wide.dxf");
+        let prepared = PreparedLayout::prepare(&doc, path, "Model", false, true).unwrap();
+        let opts = RichBuildOptions { px_per_unit: px, ..RichBuildOptions::default() };
+        let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
+        let outline = |p: &RichPrimitive| match p {
+            RichPrimitive::FilledContours { contours, .. } => Some(contours.clone()),
+            _ => None,
+        };
+        (ir.primitives.iter().find_map(outline).unwrap_or_default(), corners.to_vec())
+    }
+
+    #[test]
+    fn the_width_of_a_polyline_is_scaled_like_the_rest_of_its_block() {
+        let area = |ring: &[[f64; 2]]| {
+            let next = ring.iter().cycle().skip(1);
+            ring.iter().zip(next).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f64>().abs() / 2.0
+        };
+        let cases: [(&str, [f64; 2], &[(f64, f64, f64)]); 9] = [
+            ("even", [10.0, 10.0], &[(2.0, 2.0, 0.0)]),
+            ("longer", [10.0, 10.0], &[(2.0, 1.0, 0.0)]),
+            ("wider", [10.0, 10.0], &[(1.0, 2.0, 0.0)]),
+            ("turned", [10.0, 10.0], &[(3.0, 1.0, 90.0)]),
+            ("mirrored", [10.0, 10.0], &[(-2.0, 1.0, 30.0)]),
+            ("nested", [10.0, 10.0], &[(1.0, 1.0, 90.0), (2.0, 1.0, 0.0)]),
+            ("sheared", [10.0, 10.0], &[(1.0, 1.0, 45.0), (2.0, 1.0, 20.0)]),
+            ("tapered", [10.0, 4.0], &[(1.0, 3.0, 0.0)]),
+            // An arrowhead, 5 pixels wide on the sheet.
+            ("small arrow", [10.0, 0.0], &[(0.05, 0.05, 0.0)]),
+        ];
+        for (name, widths, places) in cases {
+            let (outline, corners) = wide_line_in_blocks(widths, places, 10.0);
+            assert_eq!(outline.len(), 1, "{name}: {outline:?}");
+            let (drawn, wanted) = (area(&outline[0]), area(&corners));
+            assert!((drawn - wanted).abs() < 1e-4 * wanted, "{name}: area {drawn}, not {wanted}");
+            for c in &corners {
+                let near = outline[0].iter().any(|p| (p[0] - c[0]).hypot(p[1] - c[1]) < 1e-3);
+                assert!(near, "{name}: no corner at {c:?} in {outline:?}");
+            }
+        }
+        // Seen edge-on, the block has no width to outline.
+        assert_eq!(uneven_stretch(&Mat4::scale(1.0, 0.0, 1.0)), None);
+        assert_eq!(uneven_stretch(&Mat4::scale(1.0, 4.0, 1.0)), Some(4.0));
     }
 
     #[test]

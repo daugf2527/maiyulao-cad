@@ -525,9 +525,327 @@ pub fn boolean_polygons_i_overlay(
     })
 }
 
+/// PDF path-painting fill rule (ISO 32000-2:2020 §8.5.3.3).
+///
+/// `NonZero` is selected by `f`/`F`/`B`/`b`/`W`; `EvenOdd` by `f*`/`B*`/`b*`/`W*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathFillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// Above this many ring edges the exact `O(E²)` parity-equivalence scan is skipped and the
+/// rings always go through the `O(E log E)` sweep of `i_overlay`.
+const FILL_RULE_EXACT_SCAN_MAX_EDGES: usize = 4096;
+
+/// Convert oriented closed rings painted under `rule` into rings whose **even-odd parity**
+/// region is exactly the painted region, so a DWG `HATCH` with `HatchStyleType::Normal`
+/// (odd-parity island detection) reproduces what a conforming PDF renderer paints.
+///
+/// Ring orientation is semantic under `NonZero` (two same-direction nested rings have winding
+/// number 2 in the inner ring and must stay filled), so input orientation is never normalized
+/// before the overlay. When the parity reading of the input already equals `rule` (a single
+/// simple ring, disjoint simple rings, or properly nested simple rings whose orientation
+/// alternates with depth under `NonZero`) the rings are returned unchanged. Otherwise the
+/// region is resolved by `i_overlay` (`OverlayRule::Subject` under the matching `FillRule`) and
+/// returned as non-overlapping polygons: each CCW exterior followed by its CW holes.
+pub fn resolve_fill_rule_rings(
+    rings: Vec<Vec<[f64; 2]>>,
+    rule: PathFillRule,
+) -> Vec<Vec<[f64; 2]>> {
+    if !fill_rule_resolution_required(&rings, rule) {
+        return rings;
+    }
+    if rings
+        .iter()
+        .any(|r| validate_ring_coords(r, "ring").is_err())
+    {
+        // Non-finite or out-of-range coordinates cannot be snapped onto the overlay grid;
+        // callers only pass finite page-space rings, so this keeps the input verbatim.
+        return rings;
+    }
+    let Some((origin, _)) = bbox_center_of_points(rings.iter().flatten()) else {
+        return rings;
+    };
+    let [ox, oy] = origin;
+    let local: Vec<Vec<[f64; 2]>> = rings
+        .iter()
+        .filter(|r| r.len() >= 3)
+        .map(|r| r.iter().map(|p| [p[0] - ox, p[1] - oy]).collect())
+        .collect();
+    // `i32` in the origin-shifted local frame: see `polygon_difference_net_and_largest_shell`.
+    let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
+        Default::default(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    overlay.reinit_with_subj(&local);
+    let fill = match rule {
+        PathFillRule::NonZero => FillRule::NonZero,
+        PathFillRule::EvenOdd => FillRule::EvenOdd,
+    };
+    let shapes = overlay.overlay(OverlayRule::Subject, fill);
+    let (polygons, _) = shapes_to_overlay_polygons(shapes, origin);
+    let mut out = Vec::with_capacity(polygons.iter().map(|p| 1 + p.holes.len()).sum());
+    for poly in polygons {
+        out.push(poly.exterior);
+        out.extend(poly.holes);
+    }
+    out
+}
+
+/// True when the even-odd parity reading of `rings` may differ from `rule`.
+fn fill_rule_resolution_required(rings: &[Vec<[f64; 2]>], rule: PathFillRule) -> bool {
+    if rings.is_empty() || (rings.len() == 1 && rule == PathFillRule::EvenOdd) {
+        return false;
+    }
+    if rings.iter().map(Vec::len).sum::<usize>() > FILL_RULE_EXACT_SCAN_MAX_EDGES {
+        return true;
+    }
+    let boxes: Vec<[f64; 4]> = rings.iter().map(|r| ring_bbox(r)).collect();
+    for (i, ring) in rings.iter().enumerate() {
+        if ring_self_touches(ring) {
+            return true;
+        }
+        for j in (i + 1)..rings.len() {
+            if bboxes_overlap(boxes[i], boxes[j]) && rings_touch(ring, &rings[j]) {
+                return true;
+            }
+        }
+    }
+    // Pairwise boundary-disjoint simple rings form a nesting forest: parity equals even-odd,
+    // and equals non-zero iff every ring winds opposite to its immediate container.
+    rule == PathFillRule::NonZero && !nested_orientation_alternates(rings, &boxes)
+}
+
+fn ring_bbox(ring: &[[f64; 2]]) -> [f64; 4] {
+    ring.iter().fold(
+        [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+        |b, p| [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])],
+    )
+}
+
+fn bboxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+
+fn bbox_contains(outer: [f64; 4], inner: [f64; 4]) -> bool {
+    outer[0] <= inner[0] && outer[1] <= inner[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+#[inline]
+fn orient2d(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+#[inline]
+fn within_segment_box(a: [f64; 2], b: [f64; 2], p: [f64; 2]) -> bool {
+    a[0].min(b[0]) <= p[0] && p[0] <= a[0].max(b[0]) && a[1].min(b[1]) <= p[1] && p[1] <= a[1].max(b[1])
+}
+
+/// Closed-segment intersection test (proper crossings and every kind of touching).
+fn segments_touch(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
+    let (o1, o2) = (orient2d(a, b, c), orient2d(a, b, d));
+    let (o3, o4) = (orient2d(c, d, a), orient2d(c, d, b));
+    if o1 * o2 < 0.0 && o3 * o4 < 0.0 {
+        return true;
+    }
+    (o1 == 0.0 && within_segment_box(a, b, c))
+        || (o2 == 0.0 && within_segment_box(a, b, d))
+        || (o3 == 0.0 && within_segment_box(c, d, a))
+        || (o4 == 0.0 && within_segment_box(c, d, b))
+}
+
+fn ring_edges(ring: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    (0..ring.len()).map(move |i| (ring[i], ring[(i + 1) % ring.len()]))
+}
+
+/// True when two non-adjacent edges of one closed ring touch or cross.
+fn ring_self_touches(ring: &[[f64; 2]]) -> bool {
+    let n = ring.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segments_touch(a, b, ring[j], ring[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rings_touch(a: &[[f64; 2]], b: &[[f64; 2]]) -> bool {
+    ring_edges(a).any(|(p, q)| ring_edges(b).any(|(r, s)| segments_touch(p, q, r, s)))
+}
+
+/// Crossing-number point-in-ring test (the point is known not to lie on the boundary).
+fn point_in_ring(p: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    for (a, b) in ring_edges(ring) {
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x = a[0] + (p[1] - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if p[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// For boundary-disjoint simple rings: every ring with a container winds opposite to its
+/// immediate (smallest-area) container.
+fn nested_orientation_alternates(rings: &[Vec<[f64; 2]>], boxes: &[[f64; 4]]) -> bool {
+    let areas: Vec<f64> = rings.iter().map(|r| contour_signed_area(r)).collect();
+    for (i, ring) in rings.iter().enumerate() {
+        let Some(&probe) = ring.first() else {
+            continue;
+        };
+        let parent = (0..rings.len())
+            .filter(|&j| {
+                j != i
+                    && areas[j].abs() > areas[i].abs()
+                    && bbox_contains(boxes[j], boxes[i])
+                    && point_in_ring(probe, &rings[j])
+            })
+            .min_by(|&x, &y| areas[x].abs().total_cmp(&areas[y].abs()));
+        if parent.is_some_and(|j| areas[j].signum() == areas[i].signum()) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rect_ccw(x0: f64, y0: f64, w: f64, h: f64) -> Vec<[f64; 2]> {
+        vec![[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]
+    }
+
+    fn rect_cw(x0: f64, y0: f64, w: f64, h: f64) -> Vec<[f64; 2]> {
+        let mut r = rect_ccw(x0, y0, w, h);
+        r.reverse();
+        r
+    }
+
+    /// Even-odd (HATCH `Normal`) area of rings with integer-aligned edges, counted exactly on
+    /// the half-integer lattice (no lattice point can sit on such a boundary).
+    fn parity_area(rings: &[Vec<[f64; 2]>]) -> f64 {
+        let b = rings.iter().fold(
+            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            |b, r| {
+                let rb = ring_bbox(r);
+                [b[0].min(rb[0]), b[1].min(rb[1]), b[2].max(rb[2]), b[3].max(rb[3])]
+            },
+        );
+        let (x0, y0) = (b[0].floor() as i64, b[1].floor() as i64);
+        let (x1, y1) = (b[2].ceil() as i64, b[3].ceil() as i64);
+        let mut hits = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if parity_hit(rings, [x as f64 + 0.5, y as f64 + 0.5]) {
+                    hits += 1;
+                }
+            }
+        }
+        hits as f64
+    }
+
+    fn parity_hit(rings: &[Vec<[f64; 2]>], p: [f64; 2]) -> bool {
+        rings.iter().filter(|r| point_in_ring(p, r)).count() % 2 == 1
+    }
+
+    #[test]
+    fn fill_rule_same_direction_nested_rings_union_under_nonzero_issue_897() {
+        // `36 36 216 108 re 108 54 72 72 re f` — both rings CCW, winding 2 inside the inner one.
+        for mirror in [false, true] {
+            let (outer, inner) = if mirror {
+                (rect_cw(36.0, 36.0, 216.0, 108.0), rect_cw(108.0, 54.0, 72.0, 72.0))
+            } else {
+                (rect_ccw(36.0, 36.0, 216.0, 108.0), rect_ccw(108.0, 54.0, 72.0, 72.0))
+            };
+            let nz = resolve_fill_rule_rings(vec![outer.clone(), inner.clone()], PathFillRule::NonZero);
+            assert_eq!(nz.len(), 1, "mirror={mirror}: inner ring must be absorbed: {nz:?}");
+            assert!((parity_area(&nz) - 23328.0).abs() < 1e-6, "mirror={mirror}");
+            assert!(parity_hit(&nz, [144.0, 90.0]), "inner ring must stay filled");
+
+            let eo = resolve_fill_rule_rings(vec![outer.clone(), inner.clone()], PathFillRule::EvenOdd);
+            assert_eq!(eo, vec![outer, inner], "even-odd nesting is already parity-exact");
+            assert!((parity_area(&eo) - (23328.0 - 5184.0)).abs() < 1e-6);
+            assert!(!parity_hit(&eo, [144.0, 90.0]));
+        }
+    }
+
+    #[test]
+    fn fill_rule_opposite_direction_nested_rings_keep_hole_for_both_rules() {
+        let outer = rect_ccw(36.0, 36.0, 216.0, 108.0);
+        let inner = rect_cw(108.0, 54.0, 72.0, 72.0);
+        for rule in [PathFillRule::NonZero, PathFillRule::EvenOdd] {
+            let out = resolve_fill_rule_rings(vec![outer.clone(), inner.clone()], rule);
+            assert_eq!(out, vec![outer.clone(), inner.clone()], "{rule:?} must keep the input verbatim");
+            assert!((parity_area(&out) - 18144.0).abs() < 1e-6);
+            assert!(!parity_hit(&out, [144.0, 90.0]));
+            assert!(parity_hit(&out, [50.0, 50.0]));
+        }
+        // Three levels, alternating: island inside the hole stays filled under both rules.
+        let island = rect_ccw(126.0, 72.0, 36.0, 36.0);
+        let rings = vec![outer, inner, island];
+        for rule in [PathFillRule::NonZero, PathFillRule::EvenOdd] {
+            assert_eq!(resolve_fill_rule_rings(rings.clone(), rule), rings);
+        }
+    }
+
+    #[test]
+    fn fill_rule_crossing_rings_resolve_to_union_or_xor() {
+        // Overlap 72 x 72 = 5184 between 144x108 and 144x72 rectangles.
+        let a = rect_ccw(36.0, 36.0, 144.0, 108.0);
+        let b = rect_ccw(108.0, 54.0, 144.0, 72.0);
+        let nz = resolve_fill_rule_rings(vec![a.clone(), b.clone()], PathFillRule::NonZero);
+        assert!((parity_area(&nz) - 20736.0).abs() < 1e-6, "union area {}", parity_area(&nz));
+        assert!(parity_hit(&nz, [144.0, 90.0]));
+        let eo = resolve_fill_rule_rings(vec![a.clone(), b.clone()], PathFillRule::EvenOdd);
+        assert!((parity_area(&eo) - 15552.0).abs() < 1e-6, "xor area {}", parity_area(&eo));
+        assert!(!parity_hit(&eo, [144.0, 90.0]));
+        assert!(parity_hit(&eo, [50.0, 50.0]) && parity_hit(&eo, [240.0, 90.0]));
+        // Opposite directions: winding 0 in the overlap, so NonZero also leaves it empty.
+        let mut b_cw = b;
+        b_cw.reverse();
+        let nz_rev = resolve_fill_rule_rings(vec![a, b_cw], PathFillRule::NonZero);
+        assert!((parity_area(&nz_rev) - 15552.0).abs() < 1e-6);
+        assert!(!parity_hit(&nz_rev, [144.0, 90.0]));
+    }
+
+    #[test]
+    fn fill_rule_self_intersecting_single_ring_and_disjoint_rings() {
+        // Pentagram drawn as one ring: NonZero fills the pentagon core, EvenOdd leaves it empty.
+        let star: Vec<[f64; 2]> = (0..5)
+            .map(|k| {
+                let t = std::f64::consts::FRAC_PI_2 + (k as f64) * 4.0 * std::f64::consts::PI / 5.0;
+                [100.0 * t.cos(), 100.0 * t.sin()]
+            })
+            .collect();
+        let eo = resolve_fill_rule_rings(vec![star.clone()], PathFillRule::EvenOdd);
+        assert_eq!(eo, vec![star.clone()], "single ring parity equals even-odd");
+        let nz = resolve_fill_rule_rings(vec![star], PathFillRule::NonZero);
+        assert_eq!(nz.len(), 1, "NonZero pentagram is one simple decagon: {nz:?}");
+        assert!(parity_hit(&nz, [0.0, 0.0]), "core must be filled under NonZero");
+
+        // Disjoint rings with mixed orientation are parity-exact under both rules.
+        let rings = vec![rect_ccw(0.0, 0.0, 10.0, 10.0), rect_cw(20.0, 0.0, 10.0, 10.0)];
+        for rule in [PathFillRule::NonZero, PathFillRule::EvenOdd] {
+            assert_eq!(resolve_fill_rule_rings(rings.clone(), rule), rings);
+        }
+        // A simple concave single ring is untouched (no vertex re-ordering or snapping).
+        let l_shape = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [5.0, 5.0], [5.0, 20.0], [0.0, 20.0]];
+        assert_eq!(resolve_fill_rule_rings(vec![l_shape.clone()], PathFillRule::NonZero), vec![l_shape]);
+    }
 
     #[test]
     fn difference_net_area_and_shell_preserve_large_origin_precision() {

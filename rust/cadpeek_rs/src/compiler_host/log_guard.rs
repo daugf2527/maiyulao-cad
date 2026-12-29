@@ -28,11 +28,71 @@ pub(super) struct CompressedLogs {
     pub any_truncated: bool,
 }
 
+/// One run of adjacent console records that are byte-identical in their raw
+/// form (the VM's `[warn] ` / `[error] ` level prefix included).
+///
+/// Identity is decided on the raw record *before* any display transformation;
+/// `preview` is only the bounded, single-line rendering of that record. Two
+/// different records may share a preview (long-line head/tail elision, newline
+/// normalization), so a preview is never used as a fold key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogRun {
+    preview: String,
+    count: usize,
+}
+
+impl LogRun {
+    fn render(&self) -> String {
+        Self::with_count(self.preview.clone(), self.count)
+    }
+
+    /// Shrink only the preview; the repeat marker is part of the record's
+    /// accounting and must survive any display truncation.
+    fn render_truncated(&self, max_preview_chars: usize) -> String {
+        Self::with_count(truncate_chars(&self.preview, max_preview_chars), self.count)
+    }
+
+    fn with_count(preview: String, count: usize) -> String {
+        if count > 1 {
+            format!("{preview} [x{count}]")
+        } else {
+            preview
+        }
+    }
+}
+
+/// Fold adjacent raw records by exact equality, then build a preview once per run.
+///
+/// Only the previous raw record is kept, as a borrow of `raw_logs`; no second
+/// copy of the original text is held.
+fn fold_raw_log_runs(raw_logs: &[String]) -> (Vec<LogRun>, bool) {
+    let mut runs: Vec<LogRun> = Vec::new();
+    let mut prev_raw: Option<&str> = None;
+    let mut any_truncated = false;
+    for raw in raw_logs {
+        let raw = raw.as_str();
+        if prev_raw == Some(raw) {
+            if let Some(run) = runs.last_mut() {
+                run.count = run.count.saturating_add(1);
+                continue;
+            }
+        }
+        let (preview, truncated) = compress_log_line(raw);
+        any_truncated |= truncated;
+        runs.push(LogRun { preview, count: 1 });
+        prev_raw = Some(raw);
+    }
+    (runs, any_truncated)
+}
+
 /// Compress, deduplicate, and bound `console.log`/`warn`/`error` lines.
 ///
 /// Guarantees:
-/// - Per-line char length compression is UTF-8 char-boundary safe (`.chars()`).
-/// - Consecutive identical lines fold into `"{line} [x{count}]"`.
+/// - Only adjacent records that are byte-identical in raw form (level prefix
+///   included) fold into `"{preview} [x{count}]"`. Distinct records whose
+///   previews happen to coincide stay separate entries without a repeat marker.
+/// - Per-line char length compression is UTF-8 char-boundary safe (`.chars()`)
+///   and happens after folding, purely for display.
 /// - Total entries capped at `<= 16` (12 head + omission marker + 3 tail).
 /// - Serialized JSON byte size capped at `<= 2048` bytes.
 pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
@@ -46,59 +106,39 @@ pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
         };
     }
 
-    let mut any_truncated = false;
-    let mut folded_pairs: Vec<(String, usize)> = Vec::new();
-    for raw in raw_logs {
-        let (line, truncated) = compress_log_line(raw);
-        any_truncated |= truncated;
-        if let Some(last) = folded_pairs.last_mut() {
-            if last.0 == line {
-                last.1 += 1;
-                continue;
-            }
+    let (runs, mut any_truncated) = fold_raw_log_runs(raw_logs);
+
+    if runs.len() <= MAX_LOG_ENTRIES {
+        let rendered: Vec<String> = runs.iter().map(LogRun::render).collect();
+        if serialized_json_bytes(&rendered) <= MAX_LOG_TOTAL_BYTES {
+            return CompressedLogs {
+                logs: rendered,
+                raw_total,
+                omitted_entries: 0,
+                any_truncated,
+            };
         }
-        folded_pairs.push((line, 1));
     }
 
-    let folded: Vec<String> = folded_pairs
-        .into_iter()
-        .map(|(line, count)| {
-            if count > 1 {
-                format!("{line} [x{count}]")
-            } else {
-                line
-            }
-        })
-        .collect();
-
-    if folded.len() <= MAX_LOG_ENTRIES && serialized_json_bytes(&folded) <= MAX_LOG_TOTAL_BYTES {
-        return CompressedLogs {
-            logs: folded,
-            raw_total,
-            omitted_entries: 0,
-            any_truncated,
-        };
-    }
-
-    let (mut head, mut tail, mut omitted) = if folded.len() > MAX_LOG_ENTRIES {
-        let h = folded[..HEAD_LOG_ENTRIES].to_vec();
-        let t = folded[folded.len().saturating_sub(TAIL_LOG_ENTRIES)..].to_vec();
-        let om = folded.len().saturating_sub(HEAD_LOG_ENTRIES + TAIL_LOG_ENTRIES);
+    let (mut head, mut tail, mut omitted) = if runs.len() > MAX_LOG_ENTRIES {
+        let h = runs[..HEAD_LOG_ENTRIES].to_vec();
+        let t = runs[runs.len().saturating_sub(TAIL_LOG_ENTRIES)..].to_vec();
+        let om = runs.len().saturating_sub(HEAD_LOG_ENTRIES + TAIL_LOG_ENTRIES);
         (h, t, om)
     } else {
-        let split_tail = if folded.len() >= 4 {
+        let split_tail = if runs.len() >= 4 {
             TAIL_LOG_ENTRIES
-        } else if folded.len() >= 2 {
+        } else if runs.len() >= 2 {
             1
         } else {
             0
         };
-        let head_len = folded.len().saturating_sub(split_tail);
-        (folded[..head_len].to_vec(), folded[head_len..].to_vec(), 0)
+        let head_len = runs.len().saturating_sub(split_tail);
+        (runs[..head_len].to_vec(), runs[head_len..].to_vec(), 0)
     };
 
     loop {
-        let candidate = assemble_log_entries(&head, &tail, omitted, raw_total);
+        let candidate = assemble_log_entries(&head, &tail, omitted, raw_total, None);
         if serialized_json_bytes(&candidate) <= MAX_LOG_TOTAL_BYTES {
             return CompressedLogs {
                 logs: candidate,
@@ -120,11 +160,8 @@ pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
             tail.remove(0);
             omitted += 1;
         } else {
-            if let Some(first) = head.first_mut() {
-                *first = truncate_chars(first, 120);
-                any_truncated = true;
-            }
-            let final_entries = assemble_log_entries(&head, &tail, omitted, raw_total);
+            any_truncated |= !head.is_empty();
+            let final_entries = assemble_log_entries(&head, &tail, omitted, raw_total, Some(120));
             return CompressedLogs {
                 logs: final_entries,
                 raw_total,
@@ -135,21 +172,29 @@ pub(super) fn compress_console_logs(raw_logs: &[String]) -> CompressedLogs {
     }
 }
 
+/// Render kept runs around the omission marker. `first_preview_cap` shrinks the
+/// first run's preview (never its repeat marker) as the last-resort byte guard.
 fn assemble_log_entries(
-    head: &[String],
-    tail: &[String],
+    head: &[LogRun],
+    tail: &[LogRun],
     omitted: usize,
     raw_total: usize,
+    first_preview_cap: Option<usize>,
 ) -> Vec<String> {
     let cap = head.len() + tail.len() + usize::from(omitted > 0);
     let mut out = Vec::with_capacity(cap);
-    out.extend(head.iter().cloned());
+    for (idx, run) in head.iter().enumerate() {
+        match first_preview_cap {
+            Some(max_chars) if idx == 0 => out.push(run.render_truncated(max_chars)),
+            _ => out.push(run.render()),
+        }
+    }
     if omitted > 0 {
         out.push(format!(
             "... ({omitted} log entries omitted, {raw_total} total) ..."
         ));
     }
-    out.extend(tail.iter().cloned());
+    out.extend(tail.iter().map(LogRun::render));
     out
 }
 
@@ -1469,6 +1514,145 @@ mod tests {
         assert!(serialized_json_bytes(&res.logs) <= MAX_LOG_TOTAL_BYTES);
         assert!(res.logs[0].chars().count() <= 260);
         assert!(res.logs[0].contains("...(+"));
+    }
+
+    /// Issue #887 reproduction: a long line whose only difference sits in the
+    /// elided middle (180 head chars + id + 120 tail chars, 91 chars elided).
+    fn long_line_with_middle(id: &str) -> String {
+        format!("{}{id}{}", "x".repeat(180), "y".repeat(120))
+    }
+
+    fn kept_entries(out: &CompressedLogs) -> Vec<&String> {
+        out.logs
+            .iter()
+            .filter(|line| !(line.starts_with("... (") && line.contains("log entries omitted")))
+            .collect()
+    }
+
+    #[test]
+    fn distinct_long_lines_sharing_a_preview_are_not_folded() {
+        let out = compress_console_logs(&[long_line_with_middle("A"), long_line_with_middle("B")]);
+        assert_eq!(out.logs.len(), 2, "logs={:?}", out.logs);
+        assert_eq!(out.raw_total, 2);
+        assert_eq!(out.omitted_entries, 0);
+        assert!(out.any_truncated);
+        for line in &out.logs {
+            assert!(line.contains("...(+91 chars)..."), "line={line}");
+            assert!(!line.contains("[x"), "distinct records got a repeat marker: {line}");
+        }
+        // Both previews are byte-identical; they stay independent entries.
+        assert_eq!(out.logs[0], out.logs[1]);
+    }
+
+    #[test]
+    fn identical_long_lines_fold_with_repeat_count() {
+        let out = compress_console_logs(&[long_line_with_middle("A"), long_line_with_middle("A")]);
+        let (preview, truncated) = compress_log_line(&long_line_with_middle("A"));
+        assert!(truncated);
+        assert_eq!(out.logs, vec![format!("{preview} [x2]")]);
+        assert_eq!(out.raw_total, 2);
+        assert_eq!(out.omitted_entries, 0);
+
+        // A/B and A/A must no longer produce the same payload.
+        let ab = compress_console_logs(&[long_line_with_middle("A"), long_line_with_middle("B")]);
+        assert_ne!(ab.logs, out.logs);
+    }
+
+    #[test]
+    fn long_cjk_lines_fold_only_on_exact_raw_equality() {
+        let head = "\u{4E2D}\u{6587}\u{6BB5}\u{843D}".repeat(60);
+        let tail = "\u{6D4B}\u{8BD5}".repeat(60);
+        let make = |mid: char| format!("{head}{mid}{tail}");
+        let distinct = compress_console_logs(&[make('\u{7532}'), make('\u{4E59}')]);
+        assert_eq!(distinct.logs.len(), 2, "logs={:?}", distinct.logs);
+        assert!(distinct.logs.iter().all(|l| !l.contains("[x") && l.contains("...(+")));
+        assert_eq!(distinct.logs[0], distinct.logs[1]);
+
+        let same = compress_console_logs(&[make('\u{7532}'), make('\u{7532}'), make('\u{7532}')]);
+        assert_eq!(same.logs.len(), 1);
+        assert!(same.logs[0].ends_with(" [x3]"), "line={}", same.logs[0]);
+        assert!(same.logs[0].starts_with("\u{4E2D}\u{6587}\u{6BB5}\u{843D}"));
+        assert_eq!(same.raw_total, 3);
+    }
+
+    #[test]
+    fn newline_normalization_collisions_stay_separate() {
+        let raws: Vec<String> = ["a\nb", "a\r\nb", "a b", "a\n\nb"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let out = compress_console_logs(&raws);
+        assert_eq!(out.logs, vec!["a b".to_owned(); 4]);
+        assert_eq!(out.raw_total, 4);
+        assert_eq!(out.omitted_entries, 0);
+
+        let repeated = compress_console_logs(&["a\nb".to_owned(), "a\nb".to_owned()]);
+        assert_eq!(repeated.logs, vec!["a b [x2]".to_owned()]);
+    }
+
+    #[test]
+    fn level_prefix_is_part_of_raw_identity() {
+        let raws: Vec<String> = ["[warn] same", "same", "[error] same", "[error] same"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let out = compress_console_logs(&raws);
+        assert_eq!(
+            out.logs,
+            vec!["[warn] same".to_owned(), "same".to_owned(), "[error] same [x2]".to_owned()]
+        );
+    }
+
+    #[test]
+    fn short_distinct_and_non_adjacent_duplicates_are_kept() {
+        let raws: Vec<String> = ["A", "B", "A"].iter().map(|s| (*s).to_owned()).collect();
+        let out = compress_console_logs(&raws);
+        assert_eq!(out.logs, raws);
+    }
+
+    #[test]
+    fn over_budget_colliding_previews_never_gain_repeat_markers() {
+        let raws: Vec<String> = (0..40)
+            .map(|i| long_line_with_middle(&format!("{i:03}")))
+            .collect();
+        let out = compress_console_logs(&raws);
+        assert_eq!(out.raw_total, 40);
+        assert!(out.omitted_entries > 0);
+        assert!(out.logs.len() <= MAX_LOG_ENTRIES);
+        assert!(serialized_json_bytes(&out.logs) <= MAX_LOG_TOTAL_BYTES);
+        let kept = kept_entries(&out);
+        assert_eq!(kept.len() + out.omitted_entries, 40, "kept + omitted must cover every run");
+        assert!(kept.iter().all(|l| !l.contains("[x")), "logs={:?}", out.logs);
+        let marker = format!("... ({} log entries omitted, 40 total) ...", out.omitted_entries);
+        assert!(out.logs.contains(&marker), "logs={:?}", out.logs);
+    }
+
+    #[test]
+    fn over_budget_genuine_duplicates_keep_their_counts() {
+        let mut raws = Vec::new();
+        for i in 0..30 {
+            let line = long_line_with_middle(&format!("{i:03}"));
+            raws.push(line.clone());
+            raws.push(line);
+        }
+        let out = compress_console_logs(&raws);
+        assert_eq!(out.raw_total, 60);
+        assert!(out.logs.len() <= MAX_LOG_ENTRIES);
+        assert!(serialized_json_bytes(&out.logs) <= MAX_LOG_TOTAL_BYTES);
+        let kept = kept_entries(&out);
+        assert_eq!(kept.len() + out.omitted_entries, 30);
+        assert!(kept.iter().all(|l| l.ends_with(" [x2]")), "logs={:?}", out.logs);
+    }
+
+    #[test]
+    fn last_resort_truncation_keeps_repeat_marker() {
+        let run = LogRun { preview: "z".repeat(300), count: 7 };
+        let rendered = run.render_truncated(120);
+        assert!(rendered.ends_with("... [x7]"), "rendered={rendered}");
+        assert_eq!(rendered.chars().count(), 120 + " [x7]".len());
+        let single = LogRun { preview: "z".repeat(300), count: 1 };
+        assert_eq!(single.render_truncated(120).chars().count(), 120);
+        assert!(!single.render_truncated(120).contains("[x"));
     }
 
     #[test]

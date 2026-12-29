@@ -18,7 +18,9 @@ if (args[0] === 'auth') {
   process.exit(0)
 }
 if (args[0] === 'purge') {
-  log({ purge: args.at(-1) })
+  // The real one takes a moment, and the helper may have stopped by then.
+  if (process.env.STAND_IN_SLOW_PURGE === '1') await wait(300)
+  log({ purge: args.at(-1), pid: process.pid })
   process.exit(0)
 }
 
@@ -48,6 +50,11 @@ const known = existsSync(sessions) ? readFileSync(sessions, 'utf8').split('\n') 
 log({ args, question, content: content.slice(0, -1), cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), keyMode: statSync(after('--mcp-config')).mode & 0o777, attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
 
 if (question.includes('STUBBORN')) process.on('SIGTERM', () => {})
+// Like the real one, which still saves the chat when it is asked to end.
+if (question.includes('LATE')) process.on('SIGTERM', () => setTimeout(() => {
+  log({ late: process.pid })
+  process.exit(0)
+}, 300))
 const fail = (result, more = {}) => {
   say({ type: 'result', subtype: 'success', is_error: true, result, session_id: id, ...more })
   process.exit(1)

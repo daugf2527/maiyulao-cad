@@ -143,6 +143,25 @@ fn cad_eval_export_xlsx_end_to_end_and_workspace_sandbox() {
     assert_eq!(summary.get((2, 1)), Some(&Data::Float(46.2)));
 }
 
+fn cell_f64(cell: Option<&Data>) -> f64 {
+    match cell {
+        Some(Data::Float(f)) => *f,
+        Some(Data::Int(i)) => *i as f64,
+        other => panic!("expected a numeric cell, got {other:?}"),
+    }
+}
+
+/// Sum of `col` over a measure detail sheet's data rows (title, subtitle and header occupy rows
+/// 1-3) plus the cached value of its `Total` footer row.
+fn detail_sum_and_footer(sheet: &calamine::Range<Data>, col: usize) -> (f64, f64) {
+    let total_row = sheet
+        .rows()
+        .position(|row| row.first() == Some(&Data::String("Total".to_owned())))
+        .expect("detail sheet has a Total footer row");
+    let rows_sum = (3..total_row).map(|r| cell_f64(sheet.get((r, col)))).sum();
+    (rows_sum, cell_f64(sheet.get((total_row, col))))
+}
+
 #[test]
 fn cli_measure_xlsx_exports_multisheet_workbook_with_live_formulas() {
     let ws = temp_ws();
@@ -207,6 +226,19 @@ fn cli_measure_xlsx_exports_multisheet_workbook_with_live_formulas() {
 
     let layers_xml = read_zip_text(&xlsx_path, "xl/worksheets/sheet2.xml");
     assert!(layers_xml.contains("<f>SUM(B4:B"), "{layers_xml}");
+
+    // #876: the live footer totals and the Summary cross-sheet totals must also cache the value
+    // their formula evaluates to, so readers that never recalculate (openpyxl `data_only`,
+    // calamine, viewers) see the same number as Summary instead of rust_xlsxwriter's default 0.
+    let blocks_sheet = wb.worksheet_range("Blocks").unwrap();
+    let (layer_rows_sum, layer_total) = detail_sum_and_footer(&layers_sheet, 1);
+    let (block_rows_sum, block_total) = detail_sum_and_footer(&blocks_sheet, 1);
+    assert!(layer_rows_sum > 0.0, "sample drawing has visible entities");
+    assert!(block_rows_sum > 0.0, "sample drawing has a block insert");
+    assert_eq!(layer_total, layer_rows_sum, "Layers entity total cache");
+    assert_eq!(block_total, block_rows_sum, "Blocks count total cache");
+    assert_eq!(cell_f64(summary_sheet.get((3, 1))), layer_rows_sum, "Summary entities cache");
+    assert_eq!(cell_f64(summary_sheet.get((4, 1))), block_rows_sum, "Summary inserts cache");
 
     // `--loops` must reject `--xlsx` with structured INVALID_ARGS exit code 2.
     let bad = Command::new(BIN)
