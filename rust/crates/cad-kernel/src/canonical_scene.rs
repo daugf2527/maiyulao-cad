@@ -88,43 +88,42 @@ pub fn canonical_fill_rings(geometry: &CanonicalGeometry) -> Vec<Vec<[f64; 2]>> 
 
 /// Classify resolved rings into shells, holes, and disconnected components using the
 /// kernel's existing nesting rules. Invalid rings are omitted without shifting source indices.
+///
+/// The nesting rules are exact for boundary-disjoint rings. Crossing rings can classify a hole
+/// whose probe lies only inside another hole (#1030); such a ring stays a hole of the shell at
+/// the root of its parent chain, so no drawable ring is dropped, but the net area is then not
+/// the even-odd area of the source rings, which needs a fill-rule overlay.
 pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPolygon> {
     let loops = crate::entity_geom::hatch::derived_boundary_loops(rings);
-    // A crossing pair can be classified as two holes when only one probe is
-    // inside the outer loop. Follow strictly larger parents to the nearest
-    // shell. Memoize the result so even a deep chain is walked only once.
-    let mut owners = vec![None; rings.len()];
-    let mut parents = vec![None; rings.len()];
-    let mut polygons = Vec::new();
-    for lp in &loops {
-        parents[lp.index] = lp.parent_index;
-        if matches!(lp.role, "outer" | "disjoint" | "island") {
-            owners[lp.index] = Some(polygons.len());
-            polygons.push(CanonicalPolygon {
-                exterior: lp.points.clone(),
-                holes: Vec::new(),
-            });
-        }
+    // `loop_nesting` only accepts a parent of strictly larger area, so visiting loops by
+    // descending area settles every parent before its children: each ring takes its shell in
+    // one lookup, however deep the chain. A ring that is not a hole of a settled shell is a
+    // shell itself, which covers outer, disjoint, and island loops alike.
+    let mut by_area: Vec<_> = loops.iter().collect();
+    by_area.sort_by(|a, b| b.area.total_cmp(&a.area));
+    let mut shell_of = vec![None::<usize>; rings.len()];
+    for lp in by_area {
+        let inherited = match lp.role {
+            "hole" => lp.parent_index.and_then(|parent| shell_of[parent]),
+            _ => None,
+        };
+        shell_of[lp.index] = Some(inherited.unwrap_or(lp.index));
     }
-    let mut path = Vec::new();
-    for lp in loops.iter().filter(|lp| lp.role == "hole") {
-        let mut cursor = lp.index;
-        while owners[cursor].is_none() {
-            let Some(parent) = parents[cursor] else { break };
-            path.push(cursor);
-            cursor = parent;
-        }
-        if let Some(owner) = owners[cursor] {
-            polygons[owner].holes.push(lp.points.clone());
-            for index in path.drain(..) {
-                owners[index] = Some(owner);
-            }
-        } else {
-            // Preserve the source winding even if a future classifier returns
-            // a parentless hole. Fill consumers must still see every ring.
-            path.clear();
-            owners[lp.index] = Some(polygons.len());
-            polygons.push(CanonicalPolygon { exterior: lp.points.clone(), holes: Vec::new() });
+    let mut polygon_of = vec![None::<usize>; rings.len()];
+    let mut polygons = Vec::new();
+    for lp in loops.iter().filter(|lp| shell_of[lp.index] == Some(lp.index)) {
+        polygon_of[lp.index] = Some(polygons.len());
+        polygons.push(CanonicalPolygon {
+            exterior: lp.points.clone(),
+            holes: Vec::new(),
+        });
+    }
+    for lp in &loops {
+        let owner = shell_of[lp.index]
+            .filter(|&shell| shell != lp.index)
+            .and_then(|shell| polygon_of[shell]);
+        if let Some(polygon) = owner {
+            polygons[polygon].holes.push(lp.points.clone());
         }
     }
     polygons
@@ -386,6 +385,68 @@ impl CanonicalScene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn square(x: f64, y: f64, s: f64) -> Vec<[f64; 2]> {
+        vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]]
+    }
+
+    /// The rings of #1030: P crosses the notch of A, and C lies in the part of P outside A,
+    /// so C nests only in P and both P and C are classified as holes.
+    fn crossing_notch_rings() -> [Vec<[f64; 2]>; 3] {
+        [
+            vec![[0., 0.], [10., 0.], [10., 6.], [4., 6.], [4., 10.], [0., 10.]],
+            vec![[5., 1.], [9., 1.], [9., 9.], [5., 9.]],
+            vec![[6., 7.], [8., 7.], [8., 8.], [6., 8.]],
+        ]
+    }
+
+    #[test]
+    fn canonical_metrics_pin_crossing_hole_chain() {
+        let source = crossing_notch_rings();
+        // Every order, including children listed before their parents.
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let rings: Vec<_> = order.iter().map(|&i| source[i].clone()).collect();
+            let polygons = canonical_polygons_from_rings(&rings);
+            assert_eq!(polygons.len(), 1, "{order:?}");
+            assert_eq!(polygons[0].exterior, source[0], "{order:?}");
+            let mut holes = polygons[0].holes.clone();
+            holes.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
+            assert_eq!(holes, [source[1].clone(), source[2].clone()], "{order:?}");
+            let (perimeter, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
+            assert_eq!(perimeter, 40. + 24. + 6., "{order:?}");
+            // Nesting alone gives 76 - 32 - 2. The even-odd area of these rings is
+            // 76 - 20 + 12 - 2 = 66 and needs a fill-rule overlay (debt of #1030). The value is
+            // pinned so that any change to the classifier shows up here instead of drifting.
+            assert_eq!(area, 42., "{order:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_metrics_of_disjoint_nesting_are_exact_and_order_free() {
+        // Outer 100 with a hole 36, an island 4 inside the hole, and a separate piece 9:
+        // 100 - 36 + 4 + 9 = 77, which is also the even-odd area.
+        let rings = [square(0., 0., 10.), square(2., 2., 6.), square(4., 4., 2.), square(20., 0., 3.)];
+        let polygons = canonical_polygons_from_rings(&rings);
+        assert_eq!(polygons.len(), 3);
+        assert_eq!(polygons[0].exterior, rings[0]);
+        assert_eq!(polygons[0].holes, [rings[1].clone()]);
+        assert_eq!(polygons[1].exterior, rings[2]);
+        assert_eq!(polygons[2].exterior, rings[3]);
+        assert!(polygons[1].holes.is_empty() && polygons[2].holes.is_empty());
+        let (_, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
+        assert_eq!(area, 77.);
+        let mut reversed = rings.to_vec();
+        reversed.reverse();
+        let polygons = canonical_polygons_from_rings(&reversed);
+        assert_eq!(polygons.len(), 3);
+        let (_, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
+        assert_eq!(area, 77.);
+        // Negative controls: no rings give no polygons, and rings without a finite box are
+        // left out without turning into shells or shifting the rings after them.
+        assert!(canonical_polygons_from_rings(&[]).is_empty());
+        let sparse = canonical_polygons_from_rings(&[vec![[f64::NAN, 0.]], Vec::new(), square(0., 0., 1.)]);
+        assert_eq!(sparse, [CanonicalPolygon { exterior: square(0., 0., 1.), holes: Vec::new() }]);
+    }
 
     #[test]
     fn test_canonical_scene_rtree_query_and_extents_conservation() {
