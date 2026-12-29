@@ -11,16 +11,23 @@
 # so repeated launches never leave servers running in the background.
 #
 # Usage:
-#   ./install-desktop-entry.sh               # binary next to this script
-#   ./install-desktop-entry.sh --exe PATH    # explicit maiyulao-cad binary
+#   ./install-desktop-entry.sh               # binary next to this script, install shortcut & open viewer
+#   ./install-desktop-entry.sh --exe PATH    # explicit maiyulao-cad binary (non-interactive)
+#   ./install-desktop-entry.sh --desktop     # also copy trusted launcher onto Desktop
+#   ./install-desktop-entry.sh --no-desktop  # install into app menu only
+#   ./install-desktop-entry.sh --launch      # open the web viewer after installing
+#   ./install-desktop-entry.sh --no-launch   # install shortcut(s) without launching
 #   ./install-desktop-entry.sh --print       # print the entry, write nothing
-#   ./install-desktop-entry.sh --uninstall   # remove the entry and its icon
+#   ./install-desktop-entry.sh --uninstall   # remove the menu and desktop entries and icon
 set -eu
 
 APP_ID="maiyulao-cad-web"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 exe=""
+explicit_exe=0
 mode="install"
+want_desktop="auto"
+want_launch="auto"
 
 usage() {
   sed -n '2,/^set -eu$/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
@@ -31,9 +38,17 @@ while [ "$#" -gt 0 ]; do
     --exe)
       [ "$#" -ge 2 ] || { echo "install-desktop-entry: --exe needs a path" >&2; exit 2; }
       exe="$2"
+      explicit_exe=1
       shift
       ;;
-    --exe=*) exe="${1#--exe=}" ;;
+    --exe=*)
+      exe="${1#--exe=}"
+      explicit_exe=1
+      ;;
+    --desktop) want_desktop="yes" ;;
+    --no-desktop) want_desktop="no" ;;
+    --launch) want_launch="yes" ;;
+    --no-launch) want_launch="no" ;;
     --print) mode="print" ;;
     --uninstall) mode="uninstall" ;;
     -h|--help) usage; exit 0 ;;
@@ -58,8 +73,29 @@ refresh_menus() {
   fi
 }
 
+resolve_desktop_dir() {
+  dir=""
+  if command -v xdg-user-dir >/dev/null 2>&1; then
+    dir=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+  fi
+  if [ -n "$dir" ] && [ -d "$dir" ] && [ "$dir" != "$HOME" ]; then
+    printf '%s\n' "$dir"
+    return 0
+  fi
+  for candidate in "$HOME/Desktop" "$HOME/桌面"; do
+    if [ -d "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [ "$mode" = "uninstall" ]; then
   rm -f "$entry" "$icon"
+  if desktop_dir=$(resolve_desktop_dir); then
+    rm -f "$desktop_dir/$APP_ID.desktop"
+  fi
   rmdir "$icon_dir" 2>/dev/null || true
   refresh_menus
   echo "Removed $entry"
@@ -132,9 +168,54 @@ chmod 0644 "$tmp"
 mv -f "$tmp" "$entry"
 refresh_menus
 
+desktop_entry=""
+if [ "$want_desktop" = "auto" ]; then
+  if [ "$explicit_exe" = "0" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    want_desktop="yes"
+  else
+    want_desktop="no"
+  fi
+fi
+if [ "$want_desktop" = "yes" ]; then
+  if desktop_dir=$(resolve_desktop_dir) && [ "$desktop_dir" != "$apps_dir" ]; then
+    desktop_entry="$desktop_dir/$APP_ID.desktop"
+    desktop_tmp="$desktop_entry.tmp.$$"
+    cp "$entry" "$desktop_tmp"
+    chmod 0755 "$desktop_tmp"
+    mv -f "$desktop_tmp" "$desktop_entry"
+    if command -v gio >/dev/null 2>&1; then
+      gio set "$desktop_entry" metadata::trusted true >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 message="Added \"Maiyulao CAD Web Viewer\" to the application menu and to Open With for .dwg/.dxf."
 echo "$message"
 echo "Desktop entry: $entry"
+if [ -n "$desktop_entry" ]; then
+  echo "Desktop shortcut: $desktop_entry"
+fi
 if [ ! -t 1 ] && command -v notify-send >/dev/null 2>&1; then
   notify-send "Maiyulao CAD" "$message" >/dev/null 2>&1 || true
+fi
+
+if [ "$want_launch" = "auto" ]; then
+  if [ "$explicit_exe" = "0" ] && [ "${MAIYULAO_NO_LAUNCH:-0}" != "1" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    want_launch="yes"
+  else
+    want_launch="no"
+  fi
+fi
+if [ "$want_launch" = "yes" ]; then
+  if [ -t 1 ]; then
+    exec "$exe" web --open
+  elif command -v xdg-terminal-exec >/dev/null 2>&1; then
+    xdg-terminal-exec "$exe" web --open >/dev/null 2>&1 &
+  elif command -v gio >/dev/null 2>&1; then
+    gio launch "$entry" >/dev/null 2>&1 &
+  elif command -v gtk-launch >/dev/null 2>&1; then
+    gtk-launch "$APP_ID" >/dev/null 2>&1 &
+  else
+    "$exe" web --open >/dev/null 2>&1 &
+  fi
 fi
