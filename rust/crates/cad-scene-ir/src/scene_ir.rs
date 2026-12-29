@@ -61,6 +61,7 @@ mod wipeout;
 mod query_engine;
 mod planar_cycles;
 mod overlay_ops;
+pub mod placement;
 mod arc_metric;
 mod contour_identity;
 pub mod shallow;
@@ -629,7 +630,8 @@ impl<'a> BuildCtx<'a> {
     ) -> Option<[f64; 4]> {
         let base = d.base();
         let mat = &leaf.mat;
-        let eff = crate::effective_dim(self.doc, d, mat.scale_est());
+        let scale = crate::dimension_insert_scale(d, mat);
+        let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
         let raw_pts = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
@@ -642,7 +644,7 @@ impl<'a> BuildCtx<'a> {
             .collect();
         let bbox = bbox_from_points(&pts)?;
         if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
-            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, mat.scale_est()) {
+            if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
         }
@@ -1325,15 +1327,9 @@ fn build_scene_with_diagnostics(
     let canonical_layer_states = crate::build_layer_states(doc);
     let mut layers = LayerTable::from_layer_states(&canonical_layer_states);
     let xclip = build_xclip_index(doc);
-    let missing_shx_fonts = if shx_dirs.is_empty() {
-        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &decode_ctx.shx_registry)
-    } else {
-        let mut all_dirs: Vec<PathBuf> = shx_dirs.to_vec();
-        if let Some(ref d) = decode_ctx.doc_dir {
-            all_dirs.push(d.clone());
-        }
-        collect_missing_shx_fonts(doc, &all_dirs)
-    };
+    let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_dirs(
+        doc, &decode_ctx.shx_registry, shx_dirs,
+    );
     let style_fonts = build_style_font_map(doc);
     // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.

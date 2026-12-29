@@ -2955,8 +2955,9 @@ fn hash_entity_local_content(
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
             hash_i64(&mut h, q(m.height));
-            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
-            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
+            let rotation = cad_scene_ir::mtext_layout::mtext_rotation(m);
+            hash_i64(&mut h, (rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -3415,11 +3416,7 @@ fn extract_diff_entities_aligned(
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::MText(t) => {
-                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
-                    &crate::scene_ir::SceneMat2D::identity(),
-                    t.normal,
-                    t.rotation,
-                );
+                let rotation = cad_scene_ir::mtext_layout::mtext_rotation(t);
                 cont_geom = DiffGeom::Text {
                     height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
                 };

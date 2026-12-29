@@ -16,6 +16,9 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod wide_dash;
+pub(crate) use wide_dash::WideDashFallbacks;
+
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
 use super::{
@@ -519,11 +522,18 @@ fn effective_text_rot_wcs(
     entity_normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> f64 {
-    let mir = if Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d() {
-        -1.0
-    } else {
-        1.0
-    };
+    readable_text_rotation(local_rot, entity_normal, mat).0
+}
+
+/// Also report whether the entity OCS reversed the baseline for readability.
+/// A parent INSERT already acts on the rotated baseline and the anchor together.
+fn readable_text_rotation(
+    local_rot: f64,
+    entity_normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (f64, bool) {
+    let mirrored = Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d();
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (raw_ux, raw_uy) = cad_kernel::transform::ocs_to_wcs_2d(
         entity_normal,
         local_rot.cos(),
@@ -536,7 +546,7 @@ fn effective_text_rot_wcs(
     } else {
         uy.atan2(ux)
     };
-    effective_text_rot(projected_ocs_rot, 1.0, mat)
+    (effective_text_rot(projected_ocs_rot, 1.0, mat), mirrored)
 }
 
 #[inline]
@@ -1574,9 +1584,12 @@ struct RichBuildCtx<'a> {
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
+    wide_dash_fallbacks: WideDashFallbacks,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
     complex_linetype_texts: usize,
+    linetype_rep_limits: linetype::RepLimitHits,
+    linetype_source: Handle,
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
@@ -1594,6 +1607,7 @@ struct RichBuildCtx<'a> {
 
 #[derive(Clone)]
 struct ProtoStroke {
+    handle: Handle,
     pts: Vec<[f64; 3]>,
     closed: bool,
     layer: String,
@@ -1953,6 +1967,25 @@ impl<'a> RichBuildCtx<'a> {
                         eff_scale,
                         self.shx_reg.as_deref(),
                     );
+                    if expanded.rep_limited {
+                        self.linetype_rep_limits.record(self.parent_path, self.linetype_source);
+                        // Preserve joins, closure and width, excluding non-finite samples
+                        // just as the stepper does when building its arc-length table.
+                        let mut pts = pts;
+                        pts.retain(|p| p[0].is_finite() && p[1].is_finite());
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts,
+                            closed,
+                            style: style_id,
+                            width_mul,
+                            constant_width_world,
+                            force_solid: true,
+                            explicit_dash_px: None,
+                            bezier_cubics: None,
+                            clip_id,
+                        });
+                        return;
+                    }
                     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
                         expanded.dashes.len() + expanded.shape_strokes.len(),
                     );
@@ -3410,7 +3443,14 @@ impl<'a> RichBuildCtx<'a> {
         };
 
         let start = self.primitives.len();
+        // Exploded children can have null handles. Keep their source entity for
+        // the budget count, then restore the caller when leaving a nested visit.
+        let previous = self.linetype_source;
+        if !c.handle.is_null() {
+            self.linetype_source = c.handle;
+        }
         self.dispatch_emit_ctx(&ctx, stack);
+        self.linetype_source = previous;
         if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
             self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
         }
@@ -3778,18 +3818,16 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
+                let is_dashed = !crate::render::is_solid_linetype_name(lt_name);
+                let stroke_width = wide_dash::stroke_width(lp, is_dashed);
                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
-                    let is_dashed = !lt_name.is_empty()
-                        && !lt_name.eq_ignore_ascii_case("continuous")
-                        && !lt_name.eq_ignore_ascii_case("bylayer");
-                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
                     // An unevenly scaled line is outlined in its own plane, then both edges move.
                     let (path, edges, width_scale, px_scale) = match uneven_stretch(&spec.plane) {
                         Some(longest) => (Mat4::IDENTITY, spec.plane, 1.0, self.px_per_unit * longest),
                         None => (spec.plane, Mat4::IDENTITY, mat_scale, px_scale),
                     };
                     // `px_scale` already holds the scale of the block.
-                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
+                    if !(stroke_width > 0.0 && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &path, width_scale, px_scale);
                         if !is_dashed
@@ -3800,8 +3838,21 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             return;
                         }
+                        let dashes = if is_dashed {
+                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id)
+                        } else {
+                            Ok(None)
+                        };
+                        let (wverts, fallback) = match dashes {
+                            Ok(Some(cut)) => (cut, None),
+                            Ok(None) => (wverts, None),
+                            Err(reason) => (wverts, Some(reason)),
+                        };
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
+                            if let Some(reason) = fallback {
+                                self.wide_dash_fallbacks.record(reason);
+                            }
                             let contours: Vec<Vec<[f64; 2]>> = quads
                                 .into_iter()
                                 .map(|q| q.into_iter().map(|(x, y)| edges.apply_xy(x, y).into()).collect())
@@ -3821,16 +3872,11 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
-                    lp.constant_width.abs() * mat_scale
-                } else {
-                    0.0
-                };
                 self.emit_polyline_with_linetype(
                     world_pts,
                     lp.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
-                        .with_constant_width(cw_world),
+                        .with_constant_width(stroke_width * mat_scale),
                 );
             }
             EntityType::Polyline2D(p) => {
@@ -4589,7 +4635,8 @@ impl<'a> RichBuildCtx<'a> {
                             );
                         }
                     } else {
-                        let eff = crate::effective_dim(self.doc, d, mat_scale);
+                        let scale = cad_scene_ir::dimension_insert_scale(d, &mat);
+                        let eff = crate::effective_dim(self.doc, d, scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
                             if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {
@@ -4827,7 +4874,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let trot = effective_text_rot_wcs(t.rotation, t.normal, &mat);
+                    let (trot, mirrored) = readable_text_rotation(t.rotation, t.normal, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -4835,7 +4882,7 @@ impl<'a> RichBuildCtx<'a> {
                         height_world: eff_h_final * mat_scale,
                         width_factor: wf,
                         rotation_rad: trot,
-                        align_x,
+                        align_x: if mirrored { 1.0 - align_x } else { align_x },
                         align_y,
                         underlined,
                         primary_font: pf,
@@ -4949,7 +4996,8 @@ impl<'a> RichBuildCtx<'a> {
         }
         let rotation = super::text_layout::mtext_rotation(m);
         let (sr, cr) = rotation.sin_cos();
-        let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
+        // Use the same WCS baseline and parent transform as the run anchors below.
+        let mrot = effective_text_rot(rotation, 1.0, &mat);
         let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
@@ -6120,9 +6168,12 @@ fn normalize_layout<'a>(
         }),
         next_label_group: 0,
         viewport_rendered: false,
+        wide_dash_fallbacks: WideDashFallbacks::default(),
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
         complex_linetype_texts: 0,
+        linetype_rep_limits: Default::default(),
+        linetype_source: Handle::NULL,
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
@@ -6212,10 +6263,12 @@ fn normalize_layout<'a>(
         has_image: prepared.has_image,
         has_underlay: prepared.has_underlay,
         viewport_rendered: ctx.viewport_rendered,
+        wide_dash_fallbacks: ctx.wide_dash_fallbacks,
         unsupported_count: ctx.unsupported_count,
         unsupported_kinds: ctx.unsupported_kinds,
         used_draworder,
         complex_linetype_texts: ctx.complex_linetype_texts,
+        linetype_rep_limits: ctx.linetype_rep_limits,
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
@@ -6335,6 +6388,7 @@ fn compile_block_proto(
             1.0
         };
         strokes.push(ProtoStroke {
+            handle: c.handle,
             pts,
             closed,
             layer: c.layer.clone(),
@@ -7327,11 +7381,14 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 wpts.push([wx, wy]);
             }
             if finite && wpts.len() >= 2 {
+                // Cached block strokes bypass the normal entity visit.
+                let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
                 self.ctx.emit_polyline_with_linetype(
                     wpts,
                     st.closed,
                     PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id),
                 );
+                self.ctx.linetype_source = previous;
             }
         }
         true
@@ -7649,6 +7706,9 @@ pub fn build_rich_scene_ir(
 }
 
 #[cfg(test)]
+mod wide_dash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -7728,9 +7788,12 @@ mod tests {
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
+            wide_dash_fallbacks: WideDashFallbacks::default(),
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
             complex_linetype_texts: 0,
+            linetype_rep_limits: Default::default(),
+            linetype_source: Handle::NULL,
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,

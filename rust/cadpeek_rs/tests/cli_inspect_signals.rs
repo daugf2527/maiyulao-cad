@@ -12,7 +12,15 @@ use std::path::Path;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 fn run(args: &[&str]) -> Value {
-    let out = hermetic_cmd()
+    run_with_shx(args, None)
+}
+
+fn run_with_shx(args: &[&str], fonts: Option<(&str, &Path)>) -> Value {
+    let mut cmd = hermetic_cmd();
+    if let Some((key, dir)) = fonts {
+        cmd.env(key, dir);
+    }
+    let out = cmd
         .args(args)
         .output()
         .expect("spawn maiyulao-cad");
@@ -367,6 +375,11 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
         ("linetype_on_hatch", true),
     ] {
         let doc = drawing_with_symbol_style(case);
+        // The inventory API still includes unused styles. Query reports scene dependencies.
+        let inventory = cad_shx::find_missing_shx_fonts_with_registry(
+            &doc, &cad_shx::ShxFontRegistry::default(),
+        );
+        assert!(inventory.iter().any(|name| name == SYMBOL_FONT), "{case}: {inventory:?}");
         for ext in ["dwg", "dxf"] {
             let dir = ws.path().join(format!("{case}_{ext}"));
             std::fs::create_dir(&dir).unwrap();
@@ -376,11 +389,6 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
             } else {
                 DxfWriter::new(&doc).write_to_file(&path).unwrap();
             }
-            let inventory = run(&["query", path_str(&path), "--json"])["missing_shx_fonts"].take();
-            assert!(
-                inventory.as_array().unwrap().contains(&json!(SYMBOL_FONT)),
-                "{case}.{ext}: {inventory}"
-            );
             let png = dir.join("out.png");
             for font_present in [false, true] {
                 if font_present {
@@ -393,7 +401,13 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
                     vec![]
                 };
                 let rendered = run(&["render", path_str(&path), "-o", path_str(&png), "--json"]);
-                for (command, out) in [("inspect", inspect(&path)), ("render", rendered)] {
+                let inspected = inspect(&path);
+                let queried = run(&["query", path_str(&path), "--json"]);
+                assert_eq!(
+                    queried["missing_shx_fonts"], inspected["missing_shx_fonts"],
+                    "{case}.{ext}, font present: {font_present}"
+                );
+                for (command, out) in [("inspect", inspected), ("render", rendered)] {
                     let clean = needs_font || out["degraded"] == false;
                     if missing_font_reasons(&out) != expected || !clean {
                         let reasons = &out["degraded_reasons"];
@@ -406,6 +420,32 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn query_and_inspect_resolve_configured_and_bundled_shx_fonts() {
+    let ws = hermetic_tempdir();
+    let path = ws.path().join("text.dxf");
+    let doc = drawing_with_symbol_style("text");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+
+    let check = |fonts: Option<(&str, &Path)>, expected: Value| {
+        let inspect = run_with_shx(&["inspect", path_str(&path), "--json"], fonts);
+        let query = run_with_shx(&["query", path_str(&path), "--json"], fonts);
+        assert_eq!(inspect["inspect"]["missing_shx_fonts"], expected, "{fonts:?}");
+        assert_eq!(query["missing_shx_fonts"], expected, "{fonts:?}");
+    };
+    let external = hermetic_tempdir();
+    let font = acadrust::render::acadrust_shx();
+    std::fs::write(external.path().join(SYMBOL_FONT), font).unwrap();
+    check(None, json!([SYMBOL_FONT]));
+    for key in ["MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR"] {
+        check(Some((key, external.path())), json!([]));
+    }
+    let local = ws.path().join("shx");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::write(local.join(SYMBOL_FONT), font).unwrap();
+    check(None, json!([]));
 }
 
 /// `linetype_counts` shows what each object is drawn with, like `aci_counts` for color (#741).
