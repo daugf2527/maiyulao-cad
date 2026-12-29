@@ -2423,6 +2423,62 @@ mod tests {
     }
 
     #[test]
+    fn unaligned_overlay_returns_nulls_and_zero_clashes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cad_aec_unaligned_overlay_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base_p = dir.join("ov_base.dxf");
+        let other_p = dir.join("ov_other.dxf");
+
+        let mut base = CadDocument::new();
+        base.header.insertion_units = 4;
+        add_axis_grid(&mut base, 0.0, 0.0, 1.0);
+        DxfWriter::new(&base).write_to_file(&base_p).unwrap();
+
+        let mut other = CadDocument::new();
+        other.header.insertion_units = 4;
+        other
+            .add_entity(EntityType::Line(Line::from_coords(0.0, -50.0, 0.0, 0.0, 50.0, 0.0)))
+            .unwrap();
+        other
+            .add_entity(EntityType::Line(Line::from_coords(
+                -200.0, -200.0, 0.0, 200.0, -200.0, 0.0,
+            )))
+            .unwrap();
+        DxfWriter::new(&other).write_to_file(&other_p).unwrap();
+
+        let ov = overlay_check_rs(
+            &[
+                base_p.to_str().unwrap().to_string(),
+                other_p.to_str().unwrap().to_string(),
+            ],
+            "Model",
+            false,
+            &[],
+            &[],
+            0.0,
+            100,
+        )
+        .unwrap();
+        assert_eq!(ov.total_clashes, 0);
+        assert!(ov.degradation.degraded);
+        let al = &ov.alignments[0];
+        assert!(!al.aligned);
+        assert!(al.scale.is_none());
+        assert!(al.rotation_deg.is_none());
+        assert!(al.translation.is_none());
+        assert!(al.rms_error.is_none());
+        assert_eq!(
+            al.alignment_unavailable_reason.as_deref(),
+            Some("insufficient_shared_axis_intersections")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cross_check_shares_request_scoped_inspect() {
         // cross_check reuses / records the request-level inspect cache.
         let ts = std::time::SystemTime::now()

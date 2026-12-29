@@ -63,7 +63,7 @@ fn text_query_preview_discloses_display_cap_without_changing_the_page() {
     for (verb, args, data) in [
         ("query", &["--type", "LINE"][..], "entities"),
         ("query", &["--instances"][..], "instances"),
-        ("search", &["MATCH"][..], "hits"),
+        ("query", &["--type", "ANY_TEXT"][..], "entities"),
     ] {
         for limit in [49, 50, 51, 60] {
             let limit_flag = limit.to_string();

@@ -46,7 +46,7 @@ def _run(binary, *args, stdin=None):
                           text=True, timeout=30, check=False)
 
 
-@pytest.mark.parametrize("verb,crop", [("pdf", "bbox"), ("render", "bbox"), ("render", "norm")])
+@pytest.mark.parametrize("verb,crop", [("render", "bbox"), ("render", "norm")])
 def test_cli_split_pdf_rejects_explicit_crop(binary, drawing, verb, crop):
     out = drawing.parent / "frames-out"
     value = ",".join(map(str, BBOX if crop == "bbox" else NORM))
@@ -70,7 +70,7 @@ def _pdf_sheet_labels(path):
     return sorted(labels)
 
 
-@pytest.mark.parametrize("entry", ["pdf", "render"])
+@pytest.mark.parametrize("entry", ["render"])
 def test_split_without_crop_and_unsplit_with_crop_still_work(binary, drawing, entry):
     frame_dir = drawing.parent / "frames-out"
     crop_pdf = drawing.parent / "crop.pdf"

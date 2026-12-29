@@ -76,7 +76,7 @@ def test_roughness_units(tmp_path, scale, units):
     for x, y, s in [(29.5, 55.5, "1.6"), (10, 70, "NOTES"), (10, 75, "PART")]:
         space.add_text(s, height=2.8 * scale).set_placement((x * scale, y * scale))
     doc.saveas(path := tmp_path / "rough.dxf")
-    result = cli("pmi", path, "--no-rotate")
+    result = cli("audit", path, "--domain", "mcad", "--no-rotate")["mcad"]["pmi"]
     assert result["roughness_count"] == 1, result
 
 
@@ -92,7 +92,7 @@ def test_sheet_name_needs_border(tmp_path):
             b.add_line((0, i * 20), (60, i * 20))
         m.add_blockref(name, (900, 100))
         doc.saveas(path := tmp_path / f"{name}.dxf")
-        assert cli("frames", path)["frame_count"] == 1
+        assert cli("inspect", path)["inspect"]["frames"]["frame_count"] == 1
 
 
 def grid(space, xs, ys):
