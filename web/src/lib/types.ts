@@ -32,20 +32,20 @@ export type Layers = { groups: LayerGroup[] }
 export type Measure = {
   units: Units
   total_visible_entities: number
-  total_linear_length: number
-  total_net_area: number
+  total_linear_length: number | null
+  total_net_area: number | null
   loops_incomplete: boolean
   degraded: boolean
   scale_source: string
   by_block: { block: string; count: number }[]
-  by_layer: { layer: string; total_length: number; closed_area: number }[]
+  by_layer: { layer: string; total_length: number | null; closed_area: number | null }[]
 }
 
 export type Room = {
   id: number
   name: string | null
   area_m2: number | null
-  area_cad: number
+  area_cad: number | null
   bbox: Box
   vertices: Vec[]
 }
@@ -71,7 +71,7 @@ export type DimIssue = {
   y: number
   shown: string
   measured_cad: number
-  parsed_shown?: number
+  parsed_shown?: number | null
   kind: string
 }
 export type Audit = {
