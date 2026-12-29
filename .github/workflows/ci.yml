@@ -92,6 +92,7 @@ jobs:
         working-directory: rust/cadpeek_rs
         run: |
           cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli
+          cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli,vello-experimental -E 'test(vello)'
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
 
   wasm-probe-budget:

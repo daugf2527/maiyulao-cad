@@ -297,22 +297,57 @@ fn negative_falsification_unitless_paperspace_and_conflicting_multi_vp_stay_unca
 
 #[test]
 fn pruned_3d_zbuf_and_vello_src_over_compositing_match_tiny_skia() {
-    // 1) Verify Vello native `SrcOver` compositing on a clean multi-entity drawing (zero fallback)
     let td = tempfile::tempdir().expect("tempdir");
-    let sample = repo_root().join("examples/apartment.json");
-    let apt_dwg = td.path().join("apt.dwg");
-    let cp = Command::new(bin())
-        .args([
-            "annotate",
-            "--create",
-            &sample.to_string_lossy(),
-            "-o",
-            &apt_dwg.to_string_lossy(),
-            "--json",
-        ])
-        .output()
-        .expect("create apt.dwg");
-    assert!(cp.status.success());
+    #[cfg(feature = "vello-experimental")]
+    {
+        // 1) Verify Vello native `SrcOver` compositing on a clean multi-entity drawing (zero fallback)
+        let sample = repo_root().join("examples/apartment.json");
+        let apt_dwg = td.path().join("apt.dwg");
+        let cp = Command::new(bin())
+            .args([
+                "annotate",
+                "--create",
+                &sample.to_string_lossy(),
+                "-o",
+                &apt_dwg.to_string_lossy(),
+                "--json",
+            ])
+            .output()
+            .expect("create apt.dwg");
+        assert!(cp.status.success());
+
+        let run_apt_render = |dwg: &Path, backend: &str, out: &Path| -> Value {
+            let cp = Command::new(bin())
+                .args([
+                    "render",
+                    &dwg.to_string_lossy(),
+                    "-o",
+                    &out.to_string_lossy(),
+                    "--renderer",
+                    backend,
+                    "--json",
+                ])
+                .output()
+                .expect("run render");
+            assert!(
+                cp.status.success(),
+                "render {backend} failed: {}",
+                String::from_utf8_lossy(&cp.stderr)
+            );
+            serde_json::from_slice(&cp.stdout).expect("parse render json")
+        };
+
+        let sk_apt = run_apt_render(&apt_dwg, "tiny-skia", &td.path().join("apt_skia.png"));
+        let ve_apt = run_apt_render(&apt_dwg, "vello", &td.path().join("apt_vello.png"));
+        assert_eq!(sk_apt["render_backend"], "tiny-skia");
+        assert_eq!(ve_apt["render_backend"], "vello");
+        assert!(
+            ve_apt["render_backend_fallback"].is_null(),
+            "expected native vello render, got fallback: {:?}",
+            ve_apt["render_backend_fallback"]
+        );
+        assert_eq!(sk_apt["drawn_primitives"], ve_apt["drawn_primitives"]);
+    }
 
     let run_render = |dwg: &Path, backend: &str, out: &Path| -> Value {
         let cp = Command::new(bin())
@@ -334,17 +369,6 @@ fn pruned_3d_zbuf_and_vello_src_over_compositing_match_tiny_skia() {
         );
         serde_json::from_slice(&cp.stdout).expect("parse render json")
     };
-
-    let sk_apt = run_render(&apt_dwg, "tiny-skia", &td.path().join("apt_skia.png"));
-    let ve_apt = run_render(&apt_dwg, "vello", &td.path().join("apt_vello.png"));
-    assert_eq!(sk_apt["render_backend"], "tiny-skia");
-    assert_eq!(ve_apt["render_backend"], "vello");
-    assert!(
-        ve_apt["render_backend_fallback"].is_null(),
-        "expected native vello render, got fallback: {:?}",
-        ve_apt["render_backend_fallback"]
-    );
-    assert_eq!(sk_apt["drawn_primitives"], ve_apt["drawn_primitives"]);
 
     // 2) Verify pruned 3D ACIS solid document compilation on `canteen.dwg` (204 embedded 3DSOLIDs)
     let canteen = repo_root().join("tests/fixtures/public_dwgs/canteen.dwg");
