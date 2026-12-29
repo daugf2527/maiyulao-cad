@@ -1703,7 +1703,6 @@ pub(super) struct SceneIrWalkSink<'a, 'b> {
     clip_depth: &'b std::cell::Cell<usize>,
     clips: Vec<ActiveClip>,
     root_block_path: Arc<[String]>,
-    dynamic_blocks: HashMap<usize, cad_kernel::DynamicBlockIndex>,
     insert_frames: Vec<ActiveInsertFrame>,
     cell_frames: Vec<ActiveCellFrame>,
     xref_stack: Vec<SavedXrefCtx<'a>>,
@@ -1727,7 +1726,6 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             clip_depth,
             clips: Vec::new(),
             root_block_path: Arc::default(),
-            dynamic_blocks: HashMap::new(),
             insert_frames: Vec::new(),
             cell_frames: Vec::new(),
             xref_stack: Vec::new(),
@@ -1927,10 +1925,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             Arc::new(attribs_map)
         };
         let handle = ins.common.handle.value();
-        // Handles are local to each drawing, including when entering an XREF.
-        let index = self.dynamic_blocks.entry(self.ctx.source_document_id).or_default();
+        // Handles are local to each drawing, including when entering an XREF; the
+        // build's index of that drawing serves every sink of the build.
+        let document = self.ctx.source_document_id;
         let (block_name, is_dynamic_block) =
-            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, Some(index));
+            self.ctx.definitions.effective_block(document, visit.doc, ins);
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),

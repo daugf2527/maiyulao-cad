@@ -1,6 +1,6 @@
 //! Dynamic INSERT metadata. Geometry still expands the referenced block record.
 
-use crate::resolve_insert_block;
+use crate::{as_insert, resolve_insert_block};
 use acadrust::entities::Insert;
 use acadrust::objects::{BlockEvaluationGraph, DynamicBlockData, DynamicBlockObject, ObjectType};
 use acadrust::tables::BlockRecord;
@@ -17,6 +17,11 @@ use std::collections::{HashMap, HashSet};
 /// entity, so resolving all INSERTs grows with INSERTs times objects. The index
 /// answers both from tables gathered once, on first use.
 ///
+/// A scene walk visits the INSERTs inside a block definition once per placement
+/// of that block, so the same INSERT entity is asked about many times; the index
+/// keeps what each of the document's own INSERTs resolved to and answers every
+/// later visit from that.
+///
 /// It is filled from the document passed to the first call that needs it: use
 /// one index per document, and only while that document is unchanged.
 #[derive(Default)]
@@ -24,6 +29,8 @@ pub struct DynamicBlockIndex {
     owned: OnceCell<HashMap<Handle, Handle>>,
     records: OnceCell<HashMap<Handle, String>>,
     linked: RefCell<HashMap<Handle, Option<Handle>>>,
+    /// The dynamic definition each of the document's own INSERTs resolved to.
+    resolved: RefCell<HashMap<Handle, Option<Handle>>>,
 }
 
 impl DynamicBlockIndex {
@@ -51,6 +58,30 @@ impl DynamicBlockIndex {
         }
         let definition = doc.dynamic_block_definition(block);
         self.linked.borrow_mut().insert(block, definition);
+        definition
+    }
+
+    /// [`resolve_dynamic_definition`] of `insert`, resolved once per INSERT entity.
+    ///
+    /// Only the document's own INSERT stored under its handle is remembered; an
+    /// INSERT without a handle, or one that is not that very entity (a detached
+    /// copy, an entity of another document), is resolved afresh each time.
+    fn definition<'a>(&self, doc: &'a CadDocument, insert: &Insert) -> Option<&'a BlockRecord> {
+        let handle = insert.common.handle;
+        let own = !handle.is_null()
+            && doc
+                .get_entity(handle)
+                .and_then(as_insert)
+                .is_some_and(|stored| std::ptr::eq(stored, insert));
+        if !own {
+            return resolve(doc, insert, Some(self)).definition;
+        }
+        let known = self.resolved.borrow().get(&handle).copied();
+        if let Some(definition) = known {
+            return definition.and_then(|h| record_by_handle(doc, h, Some(self)));
+        }
+        let definition = resolve(doc, insert, Some(self)).definition;
+        self.resolved.borrow_mut().insert(handle, definition.map(|r| r.handle));
         definition
     }
 
@@ -106,13 +137,17 @@ pub struct DynamicInsert<'a> {
 }
 
 /// Resolve the dynamic definition of this INSERT, returning None for a static block.
-/// For repeated lookups over one document, pass one [`DynamicBlockIndex`] for all of them.
+/// For repeated lookups over one document, pass one [`DynamicBlockIndex`] for all of
+/// them: each of the document's own INSERTs is then resolved once, however often asked.
 pub fn resolve_dynamic_definition<'a>(
     doc: &'a CadDocument,
     insert: &Insert,
     index: Option<&DynamicBlockIndex>,
 ) -> Option<&'a BlockRecord> {
-    resolve(doc, insert, index).definition
+    match index {
+        Some(index) => index.definition(doc, insert),
+        None => resolve(doc, insert, None).definition,
+    }
 }
 
 /// [`resolve_dynamic_definition`] together with the record parameters are read from

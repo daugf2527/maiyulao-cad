@@ -246,9 +246,26 @@ pub(super) struct Definitions {
     pub(super) curves: crate::curve_cache::CurveCache,
     splines: HashMap<*const acadrust::entities::Spline, Arc<NativeSpline>>,
     leaves: HashMap<*const EntityType, Arc<Geometry>>,
+    /// One dynamic-block index per source document (INSERT handles are local to
+    /// each drawing, XREFs included). It lives as long as the build, so every walk
+    /// sink of a layout (one per viewport and per run of paper-space entities)
+    /// shares the tables it gathered instead of gathering them again.
+    dynamic_blocks: HashMap<usize, cad_kernel::DynamicBlockIndex>,
 }
 
 impl Definitions {
+    /// The effective block name of `ins` in source document `document`, and whether
+    /// the INSERT is dynamic, through that document's index for this build.
+    pub(super) fn effective_block(
+        &mut self,
+        document: usize,
+        doc: &acadrust::CadDocument,
+        ins: &acadrust::entities::Insert,
+    ) -> (String, bool) {
+        let index = self.dynamic_blocks.entry(document).or_default();
+        crate::text_decode::resolve_effective_block_name_in(doc, ins, Some(index))
+    }
+
     fn spline(&mut self, a: &acadrust::entities::Spline) -> Arc<NativeSpline> {
         let raw = self.splines.entry(std::ptr::from_ref(a)).or_insert_with(|| {
             let points = |v: &[Vector3]| v.iter().copied().map(xyz).collect();

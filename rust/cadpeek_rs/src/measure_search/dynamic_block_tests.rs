@@ -672,3 +672,207 @@ fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
     names.sort_unstable();
     assert_eq!(names, [("*U7", "Parent"), ("Parent", "Parent")]);
 }
+
+#[test]
+fn index_resolves_each_own_insert_once_and_any_other_afresh() {
+    fn own(doc: &CadDocument, handle: Handle) -> &Insert {
+        doc.get_entity(handle).and_then(cad_kernel::as_insert).unwrap()
+    }
+
+    fn name_of(
+        doc: &CadDocument,
+        insert: &Insert,
+        index: Option<&cad_kernel::DynamicBlockIndex>,
+    ) -> Option<String> {
+        cad_kernel::resolve_dynamic_definition(doc, insert, index).map(|r| r.name.clone())
+    }
+
+    let mut doc = CadDocument::new();
+    doc.dwg_source_version = Some(DxfVersion::AC1032);
+    let mut parent = BlockRecord::new("Parent");
+    parent.handle = doc.allocate_handle();
+    let definition = parent.handle;
+    doc.block_records.add(parent).unwrap();
+    let mut bench = BlockRecord::new("Bench");
+    bench.handle = doc.allocate_handle();
+    doc.block_records.add(bench).unwrap();
+    // An evaluation graph reachable only through its owner.
+    let root = doc.allocate_handle();
+    let node = doc.allocate_handle();
+    let mut dict = Dictionary::new();
+    dict.handle = root;
+    dict.owner = definition;
+    dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+    doc.objects.insert(root, ObjectType::Dictionary(dict));
+    doc.objects.insert(
+        node,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: node,
+            owner: root,
+            data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+            ..Default::default()
+        }),
+    );
+    let direct = doc
+        .add_entity(EntityType::Insert(Insert::new("Parent", Vector3::ZERO)))
+        .unwrap();
+    let fixed = doc
+        .add_entity(EntityType::Insert(Insert::new("Bench", Vector3::new(10.0, 0.0, 0.0))))
+        .unwrap();
+
+    // Positive and negative: the document's own INSERTs answer as without the index,
+    // on the first visit and on every later one.
+    let index = cad_kernel::DynamicBlockIndex::default();
+    for _ in 0..3 {
+        for (handle, expected) in [(direct, Some("Parent")), (fixed, None)] {
+            let insert = own(&doc, handle);
+            assert_eq!(name_of(&doc, insert, None).as_deref(), expected);
+            assert_eq!(name_of(&doc, insert, Some(&index)).as_deref(), expected);
+            let dynamic = expected.is_some();
+            let name = expected.unwrap_or(insert.block_name.as_str()).to_owned();
+            assert_eq!(
+                cad_scene_ir::resolve_effective_block_name_in(&doc, insert, Some(&index)),
+                (name, dynamic)
+            );
+        }
+    }
+
+    // The graph entry stops being a graph, so a fresh resolution calls Parent static.
+    let mut replaced = XRecord::new();
+    replaced.handle = node;
+    replaced.owner = root;
+    doc.objects.insert(node, ObjectType::XRecord(replaced));
+    assert!(cad_kernel::dynamic_evaluation_graph(&doc, definition, None).is_none());
+    assert_eq!(name_of(&doc, own(&doc, direct), None), None);
+    let fresh = cad_kernel::DynamicBlockIndex::default();
+    assert_eq!(name_of(&doc, own(&doc, direct), Some(&fresh)), None);
+
+    // The index resolved each of its own INSERTs once and answers from that.
+    assert_eq!(name_of(&doc, own(&doc, direct), Some(&index)).as_deref(), Some("Parent"));
+    assert_eq!(name_of(&doc, own(&doc, fixed), Some(&index)), None);
+
+    // Extremes: an INSERT that is not the document's entity under its handle, and
+    // one with no handle at all, are never answered from what the index stored.
+    let copy = own(&doc, direct).clone();
+    assert_eq!(copy.common.handle, direct);
+    assert_eq!(name_of(&doc, &copy, Some(&index)), None);
+    let detached = Insert::new("Parent", Vector3::ZERO);
+    assert!(detached.common.handle.is_null());
+    assert_eq!(name_of(&doc, &detached, Some(&index)), None);
+}
+
+#[test]
+fn one_build_index_serves_every_sink_and_every_placement() {
+    use acadrust::entities::Viewport;
+
+    // A block placed this many times has its INSERTs visited once per placement.
+    const PLACEMENTS: usize = 64;
+
+    fn add_record(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = anonymous;
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    /// A direct reference, a tagged evaluated block, and a static reference.
+    fn references(definition: Handle) -> Vec<Insert> {
+        [("Parent", false), ("*U4", true), ("Bench", false)]
+            .into_iter()
+            .map(|(name, tagged)| {
+                let mut insert = Insert::new(name, Vector3::ZERO);
+                if tagged {
+                    let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+                    tag.add_value(XDataValue::Handle(definition));
+                    insert.common.extended_data.add_record(tag);
+                }
+                insert
+            })
+            .collect()
+    }
+
+    /// Every row of a dynamic reference names Parent; every other row is static.
+    fn assert_rows(scene: &scene_ir::NormalizedScene, layout: &str) -> Vec<String> {
+        let mut seen = Vec::new();
+        for row in &scene.block_instances {
+            let raw = row.raw_block_name.as_str();
+            let dynamic = matches!(raw, "Parent" | "*U4");
+            let name = if dynamic { "Parent" } else { raw };
+            assert_eq!(row.block_name, name, "{layout}: {raw}");
+            assert_eq!(row.canonical_block.as_deref(), dynamic.then_some("Parent"), "{layout}");
+            assert_eq!(row.is_dynamic_block, dynamic, "{layout}: {raw}");
+            seen.push(raw.to_owned());
+        }
+        seen
+    }
+
+    let mut doc = CadDocument::new();
+    doc.dwg_source_version = Some(DxfVersion::AC1032);
+    let parent = add_record(&mut doc, "Parent", false);
+    add_record(&mut doc, "*U4", true);
+    add_record(&mut doc, "Bench", false);
+    let host = add_record(&mut doc, "Host", false);
+    let root = doc.allocate_handle();
+    let node = doc.allocate_handle();
+    let mut dict = Dictionary::new();
+    dict.handle = root;
+    dict.owner = parent;
+    dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+    doc.objects.insert(root, ObjectType::Dictionary(dict));
+    doc.objects.insert(
+        node,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: node,
+            owner: root,
+            data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+            ..Default::default()
+        }),
+    );
+    for mut insert in references(parent) {
+        insert.common.owner_handle = host;
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+    }
+    for i in 0..PLACEMENTS {
+        let at = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
+        doc.add_entity(EntityType::Insert(Insert::new("Host", at))).unwrap();
+    }
+    // Paper space: each viewport ends one run of entities, so each reference below
+    // is walked by a sink of its own.
+    for insert in references(parent) {
+        doc.add_entity_to_layout(EntityType::Insert(insert), "Layout1").unwrap();
+        doc.add_entity_to_layout(EntityType::Viewport(Viewport::new()), "Layout1")
+            .unwrap();
+    }
+
+    let model = scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let seen = assert_rows(&model, "Model");
+    for raw in ["Host", "Parent", "*U4", "Bench"] {
+        let count = seen.iter().filter(|s| s.as_str() == raw).count();
+        assert_eq!(count, PLACEMENTS, "{raw}");
+    }
+    let scope = QuantityScope {
+        effective_layout: "Model",
+        layer_set: &HashSet::new(),
+        norm_region: None,
+        include_nonplot_layers: false,
+        include_occluded: false,
+    };
+    let rows = collect_quantities(&model, &scope, None, Some("blocks"))
+        .unwrap()
+        .by_block;
+    // The direct and the evaluated references count as one dynamic definition.
+    let parent_row = rows.iter().find(|row| row.block == "Parent").unwrap();
+    assert_eq!(parent_row.canonical_block.as_deref(), Some("Parent"));
+    assert_eq!((parent_row.count, parent_row.dynamic_count), (2 * PLACEMENTS, 2 * PLACEMENTS));
+    let bench_row = rows.iter().find(|row| row.block == "Bench").unwrap();
+    assert_eq!(bench_row.canonical_block, None);
+    assert_eq!((bench_row.count, bench_row.dynamic_count), (PLACEMENTS, 0));
+
+    let paper = scene_ir::build_normalized_scene(&doc, "Layout1", &[]).unwrap();
+    let seen = assert_rows(&paper, "Layout1");
+    for raw in ["Parent", "*U4", "Bench"] {
+        assert!(seen.iter().any(|s| s == raw), "Layout1: {raw}");
+    }
+}
