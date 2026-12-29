@@ -79,20 +79,40 @@ impl ProbeInfo {
     /// describes Model, so use the selected sheet before reporting scale or degradation.
     pub fn for_layout(&self, layout: &str) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
+        match self.sheet_scale(layout) {
+            Some(scale) => {
+                let mut probe = self.clone();
+                probe.apply_sheet_scale(scale);
+                Cow::Owned(probe)
+            }
+            None => Cow::Borrowed(self),
+        }
+    }
+
+    /// [`Self::for_layout`] for a probe the caller already owns, such as the clone
+    /// `load_cached_doc` hands out. Rewrites the selected sheet's scale in place, so a DWG/DXF or
+    /// single-sheet probe is left untouched and a PDF book never pays for a second clone.
+    pub fn project_layout(&mut self, layout: &str) {
+        if let Some(scale) = self.sheet_scale(layout) {
+            self.apply_sheet_scale(scale);
+        }
+    }
+
+    /// The later sheet `layout` addresses in a book loaded with all of its pages, if any.
+    fn sheet_scale(&self, layout: &str) -> Option<crate::scale_consensus::PdfScaleResolution> {
         if self.pdf_layout_scales.is_empty() {
-            return Cow::Borrowed(self);
+            return None;
         }
         let PdfLoadScope::SinglePage(index) = PdfLoadScope::from_layout_arg(layout) else {
-            return Cow::Borrowed(self);
+            return None;
         };
-        let Some(scale) = index.checked_sub(1).and_then(|i| self.pdf_layout_scales.get(i)) else {
-            return Cow::Borrowed(self);
-        };
-        let mut probe = self.clone();
-        probe.pdf_scale_ratio = scale.ratio;
-        probe.pdf_scale_source = Some(scale.source);
-        probe.pdf_is_nts = scale.is_nts;
-        Cow::Owned(probe)
+        index.checked_sub(1).and_then(|i| self.pdf_layout_scales.get(i)).cloned()
+    }
+
+    fn apply_sheet_scale(&mut self, scale: crate::scale_consensus::PdfScaleResolution) {
+        self.pdf_scale_ratio = scale.ratio;
+        self.pdf_scale_source = Some(scale.source);
+        self.pdf_is_nts = scale.is_nts;
     }
 
     pub fn attach_extra(&mut self, extra: ProbeExtra) {

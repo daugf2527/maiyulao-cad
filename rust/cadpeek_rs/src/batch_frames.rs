@@ -4649,6 +4649,9 @@ fn process_single_catalog_file(
             return Err("InputChanged: drawing changed during request".into());
         }
         let project_probe = with_graph.then(|| probe.clone());
+        // The project graph keeps the book-level probe; the catalog row reports its own sheet.
+        let mut probe = probe;
+        probe.project_layout(layout_arg);
         let (catalog, project) = crate::doc_loader::with_request_version(&file_str, version, || {
             let catalog = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate);
             let project = project_probe

@@ -2335,7 +2335,7 @@ fn build_pdf_document_with_scale(
     let auto_rotate = opts.auto_rotate && !opts.physical;
     let layer_filter = parse_layer_filter(opts.layers);
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let plot = opts
         .physical
         .then(|| Plot::new(&doc, opts.ctb_path, opts.stb_layers))
@@ -2395,6 +2395,9 @@ fn build_pdf_document_with_scale(
             auto_rotate,
             opts.bbox_opt.is_none(),
         )?;
+        // One sheet: report its own scale even when an all-pages cache entry served it.
+        // `all` keeps the book-level probe, which `for_layout("all")` leaves untouched too.
+        probe.project_layout(&prepared.raw_layout);
         if opts.physical {
             hide_unplottable(&mut prepared.layer_states);
         }
@@ -2631,7 +2634,7 @@ pub(crate) fn export_pdf_frame_crops(
     opts: &PdfFrameCropsOpts<'_>,
 ) -> Result<PdfExportOutcome, crate::CadError> {
     let path = Path::new(opts.path_str);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let _pdf_frames_budget = crate::memory_budget::reserve_typed(
         "PDF frames stream",
         doc.entities()
@@ -2655,6 +2658,7 @@ pub(crate) fn export_pdf_frame_crops(
         opts.auto_rotate,
         false,
     )?;
+    probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme_str);
     let ctb = load_pdf_ctb(opts.ctb_path, &mut degraded_reasons);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
@@ -2729,10 +2733,11 @@ fn build_diff_redline_pdf(
     opts: &RedlinePdfMemOpts<'_>,
 ) -> Result<BuiltDiffRedlinePdf, crate::CadError> {
     let path = Path::new(opts.path_b);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let prepared = PreparedLayout::prepare(&doc, path, opts.layout, opts.auto_rotate, true)?;
+    probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
     if let Some(w) = font_warn {

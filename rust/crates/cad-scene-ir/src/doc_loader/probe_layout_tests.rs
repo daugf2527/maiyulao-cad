@@ -129,3 +129,54 @@ fn book_projects_each_sheet_scale_and_shares_the_page_table() {
     assert_eq!(probe.pdf_scale_source, Some(MODEL_SOURCE));
     assert!(!probe.pdf_is_nts);
 }
+
+#[test]
+fn in_place_projection_matches_the_borrowing_projection() {
+    let book = book_probe();
+    let dwg = ProbeInfo {
+        file_size_bytes: 40 << 20,
+        ..ProbeInfo::default()
+    };
+    let layouts = NON_SHEET_LAYOUTS
+        .iter()
+        .chain(&["Page 2", " PAGE_2 ", "page-3", "3", "Page 4", "Page 5", "Page 999"]);
+    for layout in layouts {
+        for probe in [&book, &dwg] {
+            let expected = probe.for_layout(layout).into_owned();
+            let mut owned = probe.clone();
+            owned.project_layout(layout);
+            assert_eq!(owned.pdf_scale_ratio, expected.pdf_scale_ratio, "{layout:?}");
+            assert_eq!(owned.pdf_scale_source, expected.pdf_scale_source, "{layout:?}");
+            assert_eq!(owned.pdf_is_nts, expected.pdf_is_nts, "{layout:?}");
+            assert!(Arc::ptr_eq(&owned.pdf_layout_scales, &probe.pdf_layout_scales));
+            // Projecting the same sheet again changes nothing.
+            owned.project_layout(layout);
+            assert_eq!(owned.pdf_scale_ratio, expected.pdf_scale_ratio, "{layout:?}");
+            assert_eq!(owned.pdf_scale_source, expected.pdf_scale_source, "{layout:?}");
+            assert_eq!(owned.pdf_is_nts, expected.pdf_is_nts, "{layout:?}");
+        }
+    }
+}
+
+#[test]
+fn in_place_projection_leaves_dwg_and_book_level_requests_untouched() {
+    let dwg = ProbeInfo {
+        file_size_bytes: 40 << 20,
+        pdf_scale_ratio: None,
+        ..ProbeInfo::default()
+    };
+    let mut projected = dwg.clone();
+    for layout in ["Page 2", "Layout1", "all"] {
+        projected.project_layout(layout);
+        assert_eq!(projected.pdf_scale_ratio, None, "{layout}");
+        assert_eq!(projected.pdf_scale_source, None, "{layout}");
+        assert!(!projected.pdf_is_nts, "{layout}");
+    }
+    let mut book = book_probe();
+    for layout in ["all", "*", "Model", "auto", "Page 5"] {
+        book.project_layout(layout);
+        assert_eq!(book.pdf_scale_ratio, Some(100.0), "{layout}");
+        assert_eq!(book.pdf_scale_source, Some(MODEL_SOURCE), "{layout}");
+        assert!(!book.pdf_is_nts, "{layout}");
+    }
+}

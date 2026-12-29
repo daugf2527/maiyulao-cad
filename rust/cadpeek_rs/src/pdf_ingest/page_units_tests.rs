@@ -126,3 +126,156 @@ fn cached_book_does_not_calibrate_an_nts_sheet_from_model() {
         assert!(report.probe.pdf_scale_ratio.is_none());
     });
 }
+
+/// Keep the scale degradation tags only, so the comparison ignores unrelated render notes.
+fn pdf_scale_tags(reasons: &[String]) -> Vec<&str> {
+    let mut tags: Vec<&str> = reasons
+        .iter()
+        .map(String::as_str)
+        .filter(|r| matches!(*r, "pdf_uncalibrated_scale" | "pdf_nts_abstained"))
+        .collect();
+    tags.sort_unstable();
+    tags
+}
+
+/// A long-lived host (MCP, web viewer, PyO3) may already hold the whole book when a single
+/// sheet is requested. Every entry that reports scale degradation must then read the requested
+/// sheet's own evidence, exactly as a cold single-page load does, and never page one's.
+#[test]
+fn every_sheet_entry_after_opening_the_book_reports_that_sheet_scale() {
+    crate::ensure_domain_hooks_registered();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("all-first.pdf");
+    std::fs::write(&path, book()).unwrap();
+    let path = path.to_str().unwrap();
+    let all = crate::doc_loader::load_cad_doc_for_layout_cached(path, "all").unwrap();
+    assert_eq!(all.probe.pdf_scale_ratio, Some(100.));
+    assert_eq!(all.probe.pdf_layout_scales.len(), 4);
+    let pack = cad_plugin_api::RulePack::default();
+    let no_layers: &[String] = &[];
+    for (layout, ratio, want) in [
+        // Negative controls: Model keeps page one's calibration and reports nothing.
+        ("Model", Some(100.), &[][..]),
+        ("Page 3", Some(50.), &[][..]),
+        ("Page 4", None, &["pdf_uncalibrated_scale"][..]),
+        ("Page 5", None, &["pdf_nts_abstained"][..]),
+    ] {
+        // The all-pages entry must be the one serving this sheet, or the test proves nothing.
+        let served = crate::doc_loader::load_cad_doc_for_layout_cached(path, layout).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&served, &all), "{layout}");
+
+        let (json, _) =
+            crate::command_dispatch::pyo3_inspect_json(path, layout, false, false).unwrap();
+        let inspect: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(inspect["probe"]["pdf_scale_ratio"].as_f64(), ratio, "pyo3 {layout}");
+        let reasons: Vec<String> =
+            serde_json::from_value(inspect["degraded_reasons"].clone()).unwrap();
+        assert_eq!(pdf_scale_tags(&reasons), want, "pyo3 inspect {layout}");
+
+        let (svg, _) = crate::svg_labels::export_svg_to_vec(&crate::svg_labels::SvgExportMemOpts {
+            path,
+            layout,
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 400,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(pdf_scale_tags(&svg.degraded_reasons), want, "svg {layout}");
+
+        let (png, _) = crate::render::render_scene_to_png_bytes(&crate::render::RenderMemOpts {
+            path,
+            layout,
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 400,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            renderer: crate::render::RenderBackend::TinySkia,
+        })
+        .unwrap();
+        assert_eq!(pdf_scale_tags(&png.degraded_reasons), want, "render {layout}");
+
+        let (pdf, _) = crate::pdf_export::export_pdf_to_vec(&crate::pdf_export::PdfExportMemOpts {
+            path,
+            layout,
+            auto_rotate: false,
+            theme: "color",
+            bbox_opt: None,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            layers: None,
+            physical: false,
+            stb_layers: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(pdf_scale_tags(&pdf.degraded_reasons), want, "pdf export {layout}");
+
+        let symbols = crate::command_dispatch::execute_measure_symbols(
+            &crate::command_dispatch::MeasureSymbolsRequest {
+                file: path,
+                layout,
+                auto_rotate: false,
+                layers: no_layers,
+                bbox: None,
+                limit: 0,
+                unit: None,
+                scale: None,
+                pack: &pack,
+            },
+        )
+        .unwrap();
+        assert_eq!(pdf_scale_tags(&symbols.degraded_reasons), want, "symbols {layout}");
+
+        #[cfg(feature = "domain-packs")]
+        {
+            let rooms = crate::command_dispatch::execute_measure_rooms(
+                &crate::command_dispatch::MeasureRoomsRequest {
+                    file: path,
+                    layout,
+                    auto_rotate: false,
+                    layers: no_layers,
+                    bbox: None,
+                    include_vertices: false,
+                    limit: 0,
+                    unit: None,
+                    scale: None,
+                    pack: &pack,
+                },
+            )
+            .unwrap();
+            assert_eq!(pdf_scale_tags(&rooms.degraded_reasons), want, "rooms {layout}");
+        }
+    }
+    // Exporting the whole book keeps the book-level probe: `all` addresses no single sheet.
+    let (book_pdf, _) = crate::pdf_export::export_pdf_to_vec(&crate::pdf_export::PdfExportMemOpts {
+        path,
+        layout: "all",
+        auto_rotate: false,
+        theme: "color",
+        bbox_opt: None,
+        font_path: None,
+        ctb_path: None,
+        coord_grid: false,
+        layers: None,
+        physical: false,
+        stb_layers: None,
+        shx_dir: None,
+    })
+    .unwrap();
+    assert!(pdf_scale_tags(&book_pdf.degraded_reasons).is_empty());
+    // The cached book itself was never rewritten by any of the projections above.
+    assert_eq!(all.probe.pdf_scale_ratio, Some(100.));
+    assert!(!all.probe.pdf_is_nts);
+}
