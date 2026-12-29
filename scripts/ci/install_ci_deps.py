@@ -64,6 +64,14 @@ RETRY_BACKOFF_S = 10.0
 TAIL_LINES = 40
 # 进程快照、sudo kill 等辅助命令自身的超时。
 AUX_CMD_TIMEOUT_S = 10.0
+# 进程树快照命令。procps-ng ps(1) 的输出宽度随环境而变：stdout 是终端时取终端列数，
+# 设置了 COLUMNS 时按其截断（CI 下即在约 80 列处把 ARGS 截成 "/home/runner/work/"）。
+# 快照的价值就在完整命令行，因此按 ps(1) 的规定用 ``-ww``（"Use this option twice for
+# unlimited width"）取消宽度限制；ps 只在 procps 内部行缓冲（128 KiB）处才截断。
+PS_SNAPSHOT_ARGV: Tuple[str, ...] = ("ps", "-ww", "-e", "-o", "pid=,ppid=,etimes=,stat=,wchan:32=,args=")
+# 影响终端尺寸判定的环境变量。``-ww`` 已与之无关，但过小的值（如 COLUMNS=1）仍会让 ps
+# 在 stderr 报 "screen size is bogus"，故快照命令不继承它们。
+TERMINAL_SIZE_ENV = ("COLUMNS", "LINES")
 
 # apt 官方配置项：
 # * Acquire::Retries / Acquire::http(s)::Timeout —— 单个下载的重试次数与连接超时；
@@ -231,13 +239,24 @@ class Log:
         self._annotate("error", title, msg)
 
 
+def _aux_env() -> Dict[str, str]:
+    """辅助命令（ps 快照、sudo kill、dpkg-query）的环境：去掉终端尺寸变量，
+    使其输出不随调用者的终端/COLUMNS 变化；这些命令同时以 stdin=DEVNULL 运行。"""
+    return {k: v for k, v in os.environ.items() if k not in TERMINAL_SIZE_ENV}
+
+
 def _ps_table() -> Optional[List[Tuple[int, int, str]]]:
-    """返回 (pid, ppid, 描述行)；ps 不可用时返回 None。"""
+    """返回 (pid, ppid, 描述行)；ps 不可用时返回 None。
+
+    描述行保留完整命令行（不受终端宽度或 COLUMNS 截断），作为停顿现场证据。
+    """
     try:
         out = subprocess.run(
-            ["ps", "-e", "-o", "pid=,ppid=,etimes=,stat=,wchan:32=,args="],
+            list(PS_SNAPSHOT_ARGV),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            env=_aux_env(),
             timeout=AUX_CMD_TIMEOUT_S,
             check=False,
         ).stdout
@@ -311,7 +330,9 @@ def _signal_pids(pids: Sequence[int], sig: int, log: Log) -> None:
         try:
             subprocess.run(
                 ["sudo", "-n", "kill", "-s", name, *[str(p) for p in denied]],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_aux_env(),
                 timeout=AUX_CMD_TIMEOUT_S,
                 check=False,
             )
@@ -733,7 +754,8 @@ def dpkg_missing(packages: Sequence[str]) -> List[str]:
         try:
             res = subprocess.run(
                 ["dpkg-query", "-W", "-f=${db:Status-Status}", pkg],
-                capture_output=True, text=True, timeout=AUX_CMD_TIMEOUT_S, check=False,
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, env=_aux_env(),
+                timeout=AUX_CMD_TIMEOUT_S, check=False,
             )
             if res.returncode != 0 or res.stdout.strip() != "installed":
                 missing.append(pkg)

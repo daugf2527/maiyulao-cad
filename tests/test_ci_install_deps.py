@@ -12,13 +12,16 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "scripts" / "ci"))
@@ -334,6 +337,112 @@ class PlanExecutionTests(unittest.TestCase):
         self.assertIn("- D1", summary)
         self.assertIn("进程树快照", summary)
         self.assertIn("tick", summary)
+
+
+def _snapshot_row(snapshot: str, pid: int) -> str:
+    for line in snapshot.splitlines()[1:]:
+        if line.split(None, 1)[0] == str(pid):
+            return line
+    raise AssertionError(f"快照中没有 pid {pid}：\n{snapshot[:2000]}")
+
+
+def _procps_ps() -> bool:
+    ps = shutil.which("ps")
+    if not ps or not sys.platform.startswith("linux"):
+        return False
+    try:
+        out = subprocess.run([ps, "--version"], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "procps" in out
+
+
+PROCPS = _procps_ps()
+# 远超任何终端宽度、但低于 procps 内部 128 KiB 行缓冲的“极大”参数长度。
+HUGE_ARG = 100_000
+
+
+@unittest.skipUnless(PROCPS, "进程树快照依赖 Linux procps-ng ps")
+class ProcessSnapshotWidthTests(unittest.TestCase):
+    """回归 #916：CI 中 COLUMNS/终端宽度让 ps 把 ARGS 截在约 80 列，快照丢掉了停顿命令本身。"""
+
+    def _spawn(self, *extra: str) -> subprocess.Popen:
+        proc = subprocess.Popen([PY, "-c", "import time; time.sleep(60)", *extra])
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        return proc
+
+    def test_full_command_line_regardless_of_columns_and_argument_scale(self) -> None:
+        marker = "END-OF-ARGV-MARKER"
+        for pad in (0, 1, 200, 4096, HUGE_ARG):  # 极小 → 极大参数长度
+            proc = self._spawn("x" * pad, marker)
+            for columns in (None, "1", "20", "80", "200", "1000000"):  # 未设置/极小/典型/极大宽度
+                with self.subTest(pad=pad, columns=columns):
+                    env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "LINES")}
+                    if columns is not None:
+                        env["COLUMNS"] = columns
+                    with mock.patch.dict(os.environ, env, clear=True):
+                        snapshot, pids = deps.process_snapshot(proc.pid)
+                    self.assertEqual(pids, [proc.pid])
+                    row = _snapshot_row(snapshot, proc.pid)
+                    self.assertTrue(row.endswith(marker), row[-200:])
+                    self.assertIn("time.sleep(60)", row)
+                    self.assertIn("x" * pad + " " + marker, row)
+
+    def test_control_plain_ps_truncates_under_columns_which_snapshot_must_not(self) -> None:
+        # 对照组：不带 -ww 的原写法在 COLUMNS=80 下确实截断，证明上一测试能捕获回归。
+        proc = self._spawn("y" * 300, "CONTROL-MARKER")
+        env = dict(os.environ, COLUMNS="80")
+        plain = subprocess.run(["ps", "-e", "-o", "pid=,ppid=,etimes=,stat=,wchan:32=,args="],
+                               capture_output=True, text=True, env=env, timeout=10, check=False).stdout
+        self.assertNotIn("CONTROL-MARKER", _snapshot_row("HEADER\n" + plain, proc.pid))
+        with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
+            snapshot, _ = deps.process_snapshot(proc.pid)
+        self.assertIn("CONTROL-MARKER", _snapshot_row(snapshot, proc.pid))
+
+    def test_snapshot_command_is_width_independent_and_non_interactive(self) -> None:
+        argv = deps.PS_SNAPSHOT_ARGV
+        self.assertEqual(argv[0], "ps")
+        self.assertIn("-ww", argv)
+        self.assertTrue(argv[-1].endswith("args="), "ARGS 必须是最后一列，长命令行才不会挤压其他列")
+        with mock.patch.dict(os.environ, {"COLUMNS": "1", "LINES": "1"}):
+            env = deps._aux_env()
+        self.assertNotIn("COLUMNS", env)
+        self.assertNotIn("LINES", env)
+        self.assertIn("PATH", env)
+
+    def test_nested_long_command_lines_survive_stall_snapshot_under_narrow_columns(self) -> None:
+        # 嵌套：阶段进程 → 子进程，两层都带超长参数，阶段停顿超时后快照须完整保留两层命令行。
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "child.pid"
+            code = (
+                "import subprocess, sys, time\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)', "
+                f"'c' * {HUGE_ARG}, 'CHILD-TAIL'])\n"
+                f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+                "time.sleep(120)\n"
+            )
+            log, _ = _log()
+            phase = deps.Phase(name="nested-long", argv=(*_py(code), "p" * 5000, "PARENT-TAIL"), timeout_s=2.0)
+            with mock.patch.dict(os.environ, {"COLUMNS": "80"}):
+                report = deps.run_plan("unit", [phase], log, budget_s=60, **FAST)
+            child = int(_wait_for_file(pid_file))
+            attempt = report.phases[0].attempts[0]
+            self.assertEqual(attempt.status, deps.STATUS_TIMEOUT)
+            snapshot = attempt.process_snapshot or ""
+            self.assertTrue(_snapshot_row(snapshot, child).endswith("CHILD-TAIL"))
+            parent_rows = [ln for ln in snapshot.splitlines() if ln.endswith("PARENT-TAIL")]
+            self.assertEqual(len(parent_rows), 1, snapshot[:500])
+            deadline = time.monotonic() + 5
+            while _pid_alive(child) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertFalse(_pid_alive(child), "超时后子进程必须一并终止")
+
+    def test_missing_ps_degrades_to_root_pid_only(self) -> None:
+        proc = self._spawn()
+        with mock.patch.object(deps, "PS_SNAPSHOT_ARGV", ("ps-definitely-not-installed-916", "-ww")):
+            snapshot, pids = deps.process_snapshot(proc.pid)
+        self.assertEqual(pids, [proc.pid])
+        self.assertIn("ps 不可用", snapshot)
 
 
 class ValidationTests(unittest.TestCase):
