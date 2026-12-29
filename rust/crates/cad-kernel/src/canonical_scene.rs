@@ -448,6 +448,53 @@ mod tests {
         assert_eq!(sparse, [CanonicalPolygon { exterior: square(0., 0., 1.), holes: Vec::new() }]);
     }
 
+    /// Every ring with a finite point leaves the projection exactly once, as a shell or a hole,
+    /// so a fill painted from `canonical_fill_rings` never loses a ring the source would draw.
+    #[test]
+    fn canonical_fill_rings_keep_every_ring_with_a_finite_point() {
+        fn bits(ring: &[[f64; 2]]) -> Vec<[u64; 2]> {
+            ring.iter().map(|p| [p[0].to_bits(), p[1].to_bits()]).collect()
+        }
+        let [a, p, c] = crossing_notch_rings();
+        let cases: Vec<Vec<Vec<[f64; 2]>>> = vec![
+            vec![a.clone(), p.clone(), c.clone()],
+            vec![c, p, a],
+            // Coincident duplicates never parent each other.
+            vec![square(0., 0., 4.), square(0., 0., 4.)],
+            // Zero-area, two-point and partly non-finite rings keep their place beside a real one.
+            vec![
+                square(0., 0., 4.),
+                vec![[0., 0.], [1., 0.], [2., 0.]],
+                vec![[1., 1.], [2., 2.]],
+                vec![[f64::NAN, 0.], [1., 0.], [1., 1.], [0., 1.]],
+            ],
+            // A deep chain of nested squares that alternates hole and island.
+            (0..8_u8).map(|k| square(f64::from(k), f64::from(k), 20. - 2. * f64::from(k))).collect(),
+        ];
+        for rings in cases {
+            let polygons = canonical_polygons_from_rings(&rings);
+            let mut kept: Vec<_> = canonical_fill_rings(&CanonicalGeometry::Polygons { polygons })
+                .iter()
+                .map(|ring| bits(ring.as_slice()))
+                .collect();
+            let mut expected: Vec<_> = rings
+                .iter()
+                .filter(|ring| crate::entity_geom::hatch::loop_bbox(ring).is_some())
+                .map(|ring| bits(ring.as_slice()))
+                .collect();
+            kept.sort();
+            expected.sort();
+            assert_eq!(kept, expected, "{rings:?}");
+        }
+        // Rings without a single finite point are the only ones left out.
+        let polygons = canonical_polygons_from_rings(&[
+            Vec::new(),
+            vec![[f64::NAN, f64::INFINITY]],
+            square(0., 0., 1.),
+        ]);
+        assert_eq!(canonical_fill_rings(&CanonicalGeometry::Polygons { polygons }), [square(0., 0., 1.)]);
+    }
+
     #[test]
     fn test_canonical_scene_rtree_query_and_extents_conservation() {
         let entities = vec![
