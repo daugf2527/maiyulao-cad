@@ -55,6 +55,22 @@ fn resolve_wipeout_scene(
         {
             return Some(sc);
         }
+        if !opts.path_str.is_empty() && Path::new(opts.path_str).is_file() {
+            if let Ok(arc) = scene_ir::load_or_build_scene_with_rotate(
+                opts.path_str,
+                opts.raw_layout,
+                opts.auto_rotate,
+            ) {
+                crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
+                crate::doc_loader::record_request_scene(
+                    opts.path_str,
+                    opts.raw_layout,
+                    opts.auto_rotate,
+                    &arc,
+                );
+                return Some(arc);
+            }
+        }
     }
     let sc = scene_ir::build_normalized_scene_tracked(
         ctx.doc,
@@ -250,6 +266,8 @@ pub(crate) struct LayoutSemanticResult {
 /// PSLG extraction and OLE probing when none of the requested fields consume them.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct LayoutFieldNeeds {
+    pub dims: bool,
+    pub wipeout_texts: bool,
     pub text_rows: bool,
     pub vertical_labels: bool,
     pub grid_tables: bool,
@@ -261,6 +279,8 @@ pub(crate) struct LayoutFieldNeeds {
 
 impl LayoutFieldNeeds {
     pub const ALL: Self = Self {
+        dims: true,
+        wipeout_texts: true,
         text_rows: true,
         vertical_labels: true,
         grid_tables: true,

@@ -34,10 +34,17 @@ type Hidden = ReadonlySet<string>
 
 /** True when a visible piece of the object is in the box, even a little. */
 export const touches = (box: Box, entity: Entity, hidden: Hidden) =>
-  entity.parts.some((part) => !hidden.has(part.layer) && partTouches(box, part))
+  overlaps(box, entity.bbox) && entity.parts.some((part) => !hidden.has(part.layer) && partTouches(box, part))
 
 /** True when everything you can see of the object is in the box. */
 export function isInside(box: Box, entity: Entity, hidden: Hidden) {
-  const shown = entity.parts.filter((part) => !hidden.has(part.layer))
-  return shown.length > 0 && shown.every((part) => contains(box, part.bbox))
+  if (!overlaps(box, entity.bbox)) return false
+  let seen = false
+  for (let i = 0; i < entity.parts.length; i += 1) {
+    const part = entity.parts[i]!
+    if (hidden.has(part.layer)) continue
+    if (!contains(box, part.bbox)) return false
+    seen = true
+  }
+  return seen
 }

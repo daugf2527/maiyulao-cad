@@ -2,6 +2,7 @@ import type { Box, Edge, SnapGeometry } from '../../shared/types.ts'
 import { boxAround } from '../../shared/box.ts'
 import { indexBoxes } from './boxIndex.ts'
 import { boxOf, toPoint } from './edges.ts'
+import { PACKED_EDGE_INDEX, type PackedEdgeIndex } from './snapPacked.ts'
 
 export type IndexedEdge = SnapGeometry['edges'][number] & { box: Box }
 type End = SnapGeometry['ends'][number] & { box: Box }
@@ -41,6 +42,8 @@ export function indexEdges({ layers, objects, edges, ends }: SnapGeometry): Edge
 const indexes = new WeakMap<SnapGeometry, EdgeIndex>()
 /** Prepares a sheet the first time it is needed, and remembers it for the next command. */
 export function edgeIndexOf(geometry: SnapGeometry): EdgeIndex {
+  const packed = (geometry as SnapGeometry & { [PACKED_EDGE_INDEX]?: PackedEdgeIndex })[PACKED_EDGE_INDEX]
+  if (packed) return packed
   const index = indexes.get(geometry) ?? indexEdges(geometry)
   indexes.set(geometry, index)
   return index

@@ -3,7 +3,7 @@ import type { AddAction, Box, DimStyle, Drawing, Entity, Point, Vec } from '../.
 import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
 import type { Curve } from '../../lib/curves'
-import type { Edit, Mode, Units } from '../../lib/types'
+import type { Edit, Mode, Theme, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
 import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
@@ -20,7 +20,8 @@ import { TextEntry, type Writing } from './points/TextEntry'
 import { ChangePreview } from './selection/ChangePreview'
 import { CurvePick, PickedCurves, type PickRequest } from './selection/CurvePick'
 import type { Mark } from './selection/focus'
-import { Highlights, SelectArea } from './selection/Highlights'
+import { Highlights } from './selection/Highlights'
+import { writeSelectArea } from './selection/selectAreaDom'
 import { Objects } from './selection/Objects'
 
 export type ViewerHandle = {
@@ -40,7 +41,10 @@ export type ViewerHandle = {
 type Props = {
   ref?: Ref<ViewerHandle>
   drawing: Drawing
-  svg: SVGSVGElement
+  svg: SVGSVGElement | null
+  rawSvg?: string | null
+  drawBin?: ArrayBuffer | null
+  theme: Theme
   hidden: ReadonlySet<string>
   mode: Mode
   units?: Units
@@ -85,11 +89,12 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
+  const { ref, drawing, svg, rawSvg = null, drawBin = null, theme, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
   const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing, units)
-  const hostRef = usePaint({ svg, elements: drawing.elements, view, way, screen, hidden })
+  const hostRef = usePaint({ svg, rawSvg, drawBin, theme, showWeights: points.aids.has('lineWeights'), elements: drawing.elements, view, way, screen, hidden })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
+  const areaRectRef = useRef<SVGRectElement>(null)
   const pointRef = useRef<PointHandle>(null)
   /** Where the pointer is now, or null when it is not over the drawing. */
   const pointer = useRef<{ world: Point; reach: number; shift: boolean } | null>(null)
@@ -108,11 +113,12 @@ export function Viewer(props: Props) {
     if (hit || press.touch || performance.now() - asked > LATE_MS) return
     startArea(world, pointer.current?.world ?? world)
   }
-  const { dragging, area, startArea, dropArea, handlers } = useGestures({
+  const { dragging, areaRef, startArea, dropArea, handlers } = useGestures({
     selects: mode === 'select' || mode === 'zoom',
     strokes: mode === 'pick' && picks.fence !== null,
     onStroke: (world, { shift }) => pointRef.current?.drag?.over(world, shift),
     onStrokeEnd: ({ shift }, done) => pointRef.current?.drag?.end(shift, done),
+    onArea: (next) => writeSelectArea(areaRectRef.current, next, place),
     limits,
     setView,
     toWorld,
@@ -159,6 +165,9 @@ export function Viewer(props: Props) {
   useLayoutEffect(() => {
     if (asks && pointer.current) pointRef.current?.move(pointer.current.world, pointer.current.reach, pointer.current.shift)
   }, [asks, mode])
+  useLayoutEffect(() => {
+    writeSelectArea(areaRectRef.current, areaRef.current, place)
+  }, [place, areaRef])
 
   return (
     <div
@@ -198,7 +207,7 @@ export function Viewer(props: Props) {
             )}
             <Highlights marks={marks} room={room} place={place} />
             {measured && <Measurement {...measured} units={units} place={place} />}
-            {area && <SelectArea area={area} place={place} />}
+            <rect ref={areaRectRef} style={{ visibility: 'hidden' }} />
           </svg>
           {mode === 'point' && (
             <PointInput

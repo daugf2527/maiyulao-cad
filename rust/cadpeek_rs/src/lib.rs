@@ -24,6 +24,7 @@ pub use cad_scene_ir::decode_ctx;
 pub use cad_runtime::doc_identity;
 pub use cad_runtime::agent_hints;
 pub mod dim_audit;
+pub mod draw_binary;
 #[cfg(feature = "domain-packs")]
 #[path = "../../plugins/domains/mod.rs"]
 pub mod domains;

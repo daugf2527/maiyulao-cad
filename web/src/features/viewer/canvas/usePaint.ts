@@ -1,9 +1,13 @@
 import { useLayoutEffect, useRef } from 'react'
-import type { Glide } from './glide'
-import type { Size, View } from './view'
+import type { Theme } from '../../../lib/types.ts'
+import type { Glide } from './glide.ts'
+import { useWorkerCanvas } from './useWorkerCanvas.ts'
+import type { Size, View } from './view.ts'
 
-const HEAVY = 6000
+export const HEAVY = 6000
 const REST_MS = 140
+
+export const canOffscreenPaint = () => typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
 
 function show(svg: SVGSVGElement, screen: Size, { x, y, k }: View) {
   // A fixed size, so a panel that opens moves the finished picture and does not stretch it.
@@ -12,9 +16,13 @@ function show(svg: SVGSVGElement, screen: Size, { x, y, k }: View) {
   svg.setAttribute('viewBox', `${x} ${y} ${screen.width / k} ${screen.height / k}`)
 }
 
-/** Puts the drawing's SVG on the page and keeps it in step with the view and the hidden layers. */
+/** Puts the drawing on the page (worker canvas when large, live SVG otherwise) and keeps it in step with view and layers. */
 export function usePaint(options: {
-  svg: SVGSVGElement
+  svg: SVGSVGElement | null
+  rawSvg?: string | null
+  drawBin?: ArrayBuffer | null
+  theme: Theme
+  showWeights: boolean
   elements: number
   view: View | null
   /** The glide that brought the view here, also after its end. */
@@ -22,25 +30,35 @@ export function usePaint(options: {
   screen: Size
   hidden: ReadonlySet<string>
 }) {
-  const { svg, elements, view, way, screen, hidden } = options
+  const { svg, rawSvg = null, drawBin = null, theme, showWeights, elements, view, way, screen, hidden } = options
+  const workerActive = rawSvg !== null || drawBin !== null
   const hostRef = useRef<HTMLDivElement>(null)
   const painted = useRef<View | null>(null)
 
-  useLayoutEffect(() => {
-    painted.current = null
-    hostRef.current?.replaceChildren(svg)
-  }, [svg])
+  useWorkerCanvas({ hostRef, rawSvg, drawBin, theme, view, screen, hidden, showWeights })
 
   useLayoutEffect(() => {
+    if (workerActive || !svg) return
+    painted.current = null
+    const host = hostRef.current
+    if (host) {
+      host.style.transform = ''
+      host.style.willChange = ''
+      host.replaceChildren(svg)
+    }
+  }, [workerActive, svg])
+
+  useLayoutEffect(() => {
+    if (workerActive || !svg) return
     for (const group of svg.querySelectorAll<SVGGElement>('g[data-layer]')) {
       group.style.display = hidden.has(group.dataset.layer ?? '') ? 'none' : ''
     }
-  }, [svg, hidden])
+  }, [workerActive, svg, hidden])
 
   // Small drawings are redrawn on every move. Big ones are moved as a picture first, then redrawn once it stops.
   useLayoutEffect(() => {
     const host = hostRef.current
-    if (!view || !host || screen.width === 0) return
+    if (workerActive || !svg || !view || !host || screen.width === 0) return
     const paint = () => {
       show(svg, screen, view)
       host.style.transform = ''
@@ -64,7 +82,7 @@ export function usePaint(options: {
     if (way) return
     const timer = setTimeout(paint, REST_MS)
     return () => clearTimeout(timer)
-  }, [view, way, svg, screen, elements])
+  }, [workerActive, view, way, svg, screen, elements])
 
   return hostRef
 }

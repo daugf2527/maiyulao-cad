@@ -1,5 +1,6 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
+use crate::error_classify::CadError;
 
 /// An oblique view has no unique inverse without a source plane and depth.
 pub(super) fn viewport_model_clip(vp: &Viewport, paper: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
@@ -90,14 +91,25 @@ pub(super) struct PreparedModelRegionContours<C = AreaContour> {
     pub(super) empty_scene: bool,
 }
 
+pub(super) struct RegionPrepOpts<'a> {
+    pub(super) frozen_layers: &'a HashSet<String>,
+    pub(super) include_nonplot_layers: bool,
+    pub(super) gap_tol: Option<f64>,
+    pub(super) include_occluded: bool,
+}
+
 pub(super) fn prepare_model_region_contours(
     model_scene: &NormalizedScene,
     layers_filter: &[String],
-    frozen_layers: &HashSet<String>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
+    opts: &RegionPrepOpts<'_>,
+    candidate_indices: Option<Vec<usize>>,
 ) -> PreparedModelRegionContours {
+    let RegionPrepOpts {
+        frozen_layers,
+        include_nonplot_layers,
+        gap_tol,
+        include_occluded,
+    } = *opts;
     let input_degraded = collect_scene_input_degradations(model_scene);
     if !input_degraded.is_empty() {
         return PreparedModelRegionContours {
@@ -112,7 +124,7 @@ pub(super) fn prepare_model_region_contours(
 
     let CollectedSceneAreaInputs { mut by_space, omitted_regions, .. } = collect_scene_area_inputs(
         model_scene,
-        None,
+        candidate_indices,
         (
             &AreaCollectScope {
                 layers: layers_filter,
@@ -742,6 +754,226 @@ pub fn paperspace_measure_with_visibility(
     )
 }
 
+fn union_poly_list_bbox(polys: &[Vec<[f64; 2]>]) -> Option<[f64; 4]> {
+    polys.iter().filter_map(|p| bbox_from_points(p)).reduce(union_box)
+}
+
+/// Precompute model-space clip polygons for every viewport and, when viewports have
+/// heterogeneous `VPLAYER` frozen-layer sets, partition `model_scene` area candidates once
+/// into stitch-padded connected components so each frozen-layer set only collects and stitches
+#[derive(Clone, PartialEq, Eq)]
+struct PsBreakdownKey {
+    host: PathBuf,
+    version: FileVersion,
+    raw_layout: String,
+    include_nonplot: bool,
+    include_occluded: bool,
+    unit_arg: Option<String>,
+    scale_bits: Option<u64>,
+    gap_tol_bits: Option<u64>,
+}
+
+struct CachedPsBreakdown {
+    key: PsBreakdownKey,
+    value: (PaperSpaceMeasureBreakdown, LoopOverlaySummary),
+}
+
+static PS_BREAKDOWN_CACHE: OnceLock<Mutex<std::collections::VecDeque<CachedPsBreakdown>>> = OnceLock::new();
+const MAX_PS_BREAKDOWN_CACHE: usize = 2;
+
+pub(super) fn clear_ps_breakdown_cache() {
+    if let Some(m) = PS_BREAKDOWN_CACHE.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn ps_breakdown_key(
+    doc: &CadDocument,
+    raw_layout: &str,
+    scene_ps: &NormalizedScene,
+    opts: &PaperSpaceMeasureOpts<'_>,
+) -> Option<PsBreakdownKey> {
+    if !opts.layers_filter.is_empty() || opts.bbox_filter.is_some() || scene_ps.path.is_empty() {
+        return None;
+    }
+    if doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
+        return None;
+    }
+    let host = scene_host_path(Path::new(&scene_ps.path));
+    if !host.is_file() {
+        return None;
+    }
+    let version = FileVersion::read(&host, None).ok()?;
+    Some(PsBreakdownKey {
+        host,
+        version,
+        raw_layout: raw_layout.to_owned(),
+        include_nonplot: opts.include_nonplot_layers,
+        include_occluded: opts.include_occluded,
+        unit_arg: opts.unit_arg.map(str::to_owned),
+        scale_bits: opts.scale_arg.map(f64::to_bits),
+        gap_tol_bits: opts.gap_tol.map(f64::to_bits),
+    })
+}
+
+fn lookup_ps_breakdown(key: &PsBreakdownKey) -> Option<(PaperSpaceMeasureBreakdown, LoopOverlaySummary)> {
+    let m = PS_BREAKDOWN_CACHE.get()?;
+    let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = guard.iter().position(|e| e.key == *key)?;
+    let hit = guard.remove(pos)?;
+    let cloned = hit.value.clone();
+    guard.push_back(hit);
+    Some(cloned)
+}
+
+fn store_ps_breakdown(key: PsBreakdownKey, value: &(PaperSpaceMeasureBreakdown, LoopOverlaySummary)) {
+    let m = PS_BREAKDOWN_CACHE.get_or_init(|| Mutex::new(std::collections::VecDeque::with_capacity(MAX_PS_BREAKDOWN_CACHE)));
+    let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|e| e.key != key);
+    if guard.len() >= MAX_PS_BREAKDOWN_CACHE {
+        guard.pop_front();
+    }
+    guard.push_back(CachedPsBreakdown { key, value: value.clone() });
+}
+
+fn resolve_model_scene_for_ps(
+    doc: &CadDocument,
+    scene_ps: &NormalizedScene,
+) -> Result<Arc<NormalizedScene>, CadError> {
+    if let Some(sc) = try_cached_model_scene(doc, scene_ps) {
+        return Ok(sc);
+    }
+    let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
+    let model_xrefs = parent_path_opt
+        .map(|pp| crate::fidelity_ext::resolve_xrefs_rs(doc, pp, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH))
+        .unwrap_or_default();
+    Ok(Arc::new(
+        build_scene_with_references(
+            doc,
+            parent_path_opt,
+            "Model",
+            false,
+            &default_shx_dirs(),
+            &model_xrefs,
+        )
+        .map_err(|e| CadError::from_message(&e))?,
+    ))
+}
+
+fn try_cached_model_scene(doc: &CadDocument, scene_ps: &NormalizedScene) -> Option<Arc<NormalizedScene>> {
+    if scene_ps.path.is_empty() || doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
+        return None;
+    }
+    if !Path::new(&scene_ps.path).is_file() {
+        return None;
+    }
+    load_or_build_scene_with_rotate(&scene_ps.path, "Model", false).ok()
+}
+
+struct VpCullInput<'a> {
+    model_scene: &'a NormalizedScene,
+    active_vps_clipped: &'a [(&'a Viewport, Vec<Vec<[f64; 2]>>)],
+    vp_frozen_sets: &'a [(HashSet<String>, Vec<String>)],
+    gap_tol: Option<f64>,
+    include_nonplot_layers: bool,
+    include_occluded: bool,
+}
+
+/// Compute ModelSpace clip polygons and, when viewports have heterogeneous `VPLAYER` freezes,
+/// cull disjoint ModelSpace sheets separately per frozen-layer visibility set so frozen or
+/// non-plotting cross-sheet bridges never glue disjoint sheets into one stitching component.
+fn precompute_vp_clips_and_candidates(
+    input: &VpCullInput<'_>,
+) -> (Vec<Option<Vec<Vec<[f64; 2]>>>>, HashMap<Vec<String>, Vec<usize>>) {
+    let VpCullInput {
+        model_scene,
+        active_vps_clipped,
+        vp_frozen_sets,
+        gap_tol,
+        include_nonplot_layers,
+        include_occluded,
+    } = *input;
+    let vp_model_clips: Vec<Option<Vec<Vec<[f64; 2]>>>> = active_vps_clipped
+        .iter()
+        .map(|(vp, clip_paper_polys)| {
+            let is_non_plan = !cad_kernel::transform::OrthoCamera3D::from_viewport(vp).is_top_down;
+            if is_non_plan || vp.status.perspective {
+                None
+            } else {
+                clip_paper_polys
+                    .iter()
+                    .map(|poly| viewport_model_clip(vp, poly))
+                    .collect()
+            }
+        })
+        .collect();
+    let all_same_frozen = vp_frozen_sets.windows(2).all(|w| w[0].1 == w[1].1);
+    if all_same_frozen
+        || active_vps_clipped.len() <= 1
+        || !collect_scene_input_degradations(model_scene).is_empty()
+    {
+        return (vp_model_clips, HashMap::new());
+    }
+    let mut clips_by_key: HashMap<Vec<String>, (&HashSet<String>, Vec<[f64; 4]>)> = HashMap::new();
+    for (vp_idx, clips_opt) in vp_model_clips.iter().enumerate() {
+        if let Some(cb) = clips_opt.as_deref().and_then(union_poly_list_bbox) {
+            let (ref frozen_set, ref key) = vp_frozen_sets[vp_idx];
+            clips_by_key
+                .entry(key.clone())
+                .or_insert_with(|| (frozen_set, Vec::new()))
+                .1
+                .push(cb);
+        }
+    }
+    if clips_by_key.is_empty() {
+        return (vp_model_clips, HashMap::new());
+    }
+    let med_text_h_world = median_text_height_world(model_scene);
+    let base_rows: Vec<(usize, [f64; 4], String)> = model_scene
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, ent)| {
+            ent.area_candidate()
+                && ent.bbox.iter().all(|v| v.is_finite())
+                && (include_occluded || !ent.occluded_by_wipeout)
+                && (include_nonplot_layers
+                    || (!ent.nonplot_in_source && model_scene.layers.is_plottable(&ent.layer)))
+        })
+        .map(|(idx, ent)| {
+            let sc = model_scene.space_scale(&ent.space);
+            let pad = gap_tol
+                .filter(|gt| gt.is_finite() && *gt > 0.0)
+                .map_or(0.0, |gt| gt * sc)
+                .max(med_text_h_world * sc * 1e-2)
+                .max(1e-12);
+            let b = normalize_bbox(ent.bbox);
+            let padded = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+            let bb = if padded.iter().all(|v| v.is_finite()) { padded } else { b };
+            (idx, bb, ent.layer.to_ascii_lowercase())
+        })
+        .collect();
+    let mut candidates_by_key = HashMap::with_capacity(clips_by_key.len());
+    for (key, (frozen_set, clip_bbs)) in clips_by_key {
+        let vis_rows: Vec<(usize, [f64; 4])> = base_rows
+            .iter()
+            .filter(|(_, _, layer_lower)| !frozen_set.contains(layer_lower))
+            .map(|(idx, bb, _)| (*idx, *bb))
+            .collect();
+        let comps = partition_by_bounds(vis_rows.len(), 1e-4, |i| vis_rows[i].1);
+        let mut indices = Vec::new();
+        for comp in comps {
+            let comp_bb = comp.iter().fold(vis_rows[comp[0]].1, |acc, &ci| union_box(acc, vis_rows[ci].1));
+            if clip_bbs.iter().any(|&cb| boxes_intersect(comp_bb, cb)) {
+                indices.extend(comp.iter().map(|&ci| vis_rows[ci].0));
+            }
+        }
+        indices.sort_unstable();
+        candidates_by_key.insert(key, indices);
+    }
+    (vp_model_clips, candidates_by_key)
+}
+
 // The breakdown owns the rows and visibility diagnostics. Return the remaining
 // native overlay statistics alongside it so consumers never rebuild a mixed overlay.
 pub fn paperspace_measure_with_opts(
@@ -750,6 +982,12 @@ pub fn paperspace_measure_with_opts(
     scene_ps: &NormalizedScene,
     opts: &PaperSpaceMeasureOpts<'_>,
 ) -> Result<(PaperSpaceMeasureBreakdown, LoopOverlaySummary), String> {
+    let ps_cache_key = ps_breakdown_key(doc, raw_layout, scene_ps, opts);
+    if let Some(ref key) = ps_cache_key {
+        if let Some(hit) = lookup_ps_breakdown(key) {
+            return Ok(hit);
+        }
+    }
     let PaperSpaceMeasureOpts {
         layers_filter,
         bbox_filter,
@@ -844,18 +1082,7 @@ pub fn paperspace_measure_with_opts(
     };
 
     // 2. ModelSpace scene & W2 unit chain for real-world ModelSpace area inside viewports.
-    let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
-    let model_xrefs = parent_path_opt
-        .map(|pp| crate::fidelity_ext::resolve_xrefs_rs(doc, pp, crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH))
-        .unwrap_or_default();
-    let model_scene = build_scene_with_references(
-        doc,
-        parent_path_opt,
-        "Model",
-        false,
-        &default_shx_dirs(),
-        &model_xrefs,
-    )?;
+    let model_scene = resolve_model_scene_for_ps(doc, scene_ps).map_err(|e| e.to_string())?;
     let model_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         model_units.insunits_code,
         model_scene.unit_note_texts(include_occluded),
@@ -982,9 +1209,17 @@ pub fn paperspace_measure_with_opts(
     let mut preparations = 0usize;
     let mut peak_sets = 0usize;
     let workspace = model_scene.estimate_loops_pre_bytes();
+    let (vp_model_clips, mut candidates_by_key) = precompute_vp_clips_and_candidates(&VpCullInput {
+        model_scene: &model_scene,
+        active_vps_clipped: &active_vps_clipped,
+        vp_frozen_sets: &vp_frozen_sets,
+        gap_tol,
+        include_nonplot_layers,
+        include_occluded,
+    });
     let mut first_vp_raw: Option<(Option<f64>, Option<f64>, AreaCertainty)> = None;
 
-    for (vp_idx, (vp, clip_paper_polys)) in active_vps_clipped.iter().enumerate() {
+    for (vp_idx, (vp, _clip_paper_polys)) in active_vps_clipped.iter().enumerate() {
         let lambda = if vp.view_height.abs() > 1e-9 {
             (vp.height / vp.view_height).abs()
         } else {
@@ -1008,14 +1243,7 @@ pub fn paperspace_measure_with_opts(
         if is_perspective {
             vp_degraded.push("perspective_viewport".to_string());
         }
-        let clip_model_polys: Option<Vec<Vec<[f64; 2]>>> = if is_non_plan || is_perspective {
-            None
-        } else {
-            clip_paper_polys
-                .iter()
-                .map(|poly| viewport_model_clip(vp, poly))
-                .collect()
-        };
+        let clip_model_polys = vp_model_clips[vp_idx].clone();
         if clip_model_polys.as_ref().is_none_or(|v| v.is_empty()) {
             vp_degraded.push("viewport_model_clip_unavailable".to_string());
         }
@@ -1024,8 +1252,11 @@ pub fn paperspace_measure_with_opts(
             crate::cache_version::check_cancelled()?;
             if !prepared_cache.contains_key(frozen_key) {
                 let guard = crate::memory_budget::reserve("viewport contours", workspace)?;
+                let cands = candidates_by_key.remove(frozen_key);
                 let region = prepare_model_region_contours(
-                    &model_scene, layers_filter, vp_frozen, include_nonplot_layers, gap_tol, include_occluded,
+                    &model_scene, layers_filter,
+                    &RegionPrepOpts { frozen_layers: vp_frozen, include_nonplot_layers, gap_tol, include_occluded },
+                    cands,
                 );
                 prepared_cache.insert(frozen_key, (region, guard));
                 preparations += 1;
@@ -1231,7 +1462,7 @@ pub fn paperspace_measure_with_opts(
         combined_area_certainty = combined_area_certainty.combine(union_certainty);
     }
 
-    Ok((PaperSpaceMeasureBreakdown {
+    let out = (PaperSpaceMeasureBreakdown {
         paper: paper_block,
         viewports: viewport_entries,
         model_visible_union: ViewportModelArea {
@@ -1252,7 +1483,11 @@ pub fn paperspace_measure_with_opts(
         paper_degraded_reasons: combined_degraded_reasons,
         paper_excluded_nonplot_layers: std::mem::take(&mut paper_summary.excluded_nonplot_layers),
         combined_area_certainty,
-    }, paper_summary))
+    }, paper_summary);
+    if let Some(key) = ps_cache_key {
+        store_ps_breakdown(key, &out);
+    }
+    Ok(out)
 }
 
 /// Options bundle for [`extract_closed_loops_with_opts`].
@@ -1627,5 +1862,168 @@ pub fn extract_paperspace_viewports(
     let (active_layout, _, _, _) =
         crate::resolve_active_layout(doc, layout, &layer_states).map_err(crate::CadError::runtime)?;
     collect_layout_viewports(doc, &layer_states, &canon_layers, &active_layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{LwPolyline, LwVertex};
+    use acadrust::tables::Layer;
+
+    fn add_rect(doc: &mut CadDocument, layer: &str, x0: f64, y0: f64, w: f64, h: f64) {
+        let mut p = LwPolyline::new();
+        p.common.layer = layer.to_string();
+        p.is_closed = true;
+        p.vertices = vec![
+            LwVertex::from_coords(x0, y0),
+            LwVertex::from_coords(x0 + w, y0),
+            LwVertex::from_coords(x0 + w, y0 + h),
+            LwVertex::from_coords(x0, y0 + h),
+        ];
+        doc.add_entity(EntityType::LwPolyline(p)).unwrap();
+    }
+
+    fn ensure_layer(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
+        if let Some(l) = doc.layers.get(name) {
+            return l.handle;
+        }
+        let mut l = Layer::new(name);
+        l.handle = doc.allocate_handle();
+        let h = l.handle;
+        doc.layers.add(l).unwrap();
+        h
+    }
+
+    #[test]
+    fn heterogeneous_viewport_culling_matches_unculled_areas() {
+        let mut doc = CadDocument::new();
+        let la = ensure_layer(&mut doc, "A");
+        let lb = ensure_layer(&mut doc, "B");
+        let lc = ensure_layer(&mut doc, "C");
+
+        // Three disjoint model sheets, each with a visible square (100) and a frozen-in-its-own-VP decoy (400).
+        for (ox, main_l, decoy_l) in [(0.0, "A", "B"), (1000.0, "B", "C"), (2000.0, "C", "A")] {
+            add_rect(&mut doc, main_l, ox, 0.0, 10.0, 10.0);
+            add_rect(&mut doc, decoy_l, ox + 20.0, 0.0, 20.0, 20.0);
+        }
+
+        for (id, ox, frozen_h, px) in [(2, 20.0, lb, 50.0), (3, 1020.0, lc, 200.0), (4, 2020.0, la, 350.0)] {
+            let mut vp = Viewport::new();
+            vp.id = id;
+            vp.width = 60.0;
+            vp.height = 40.0;
+            vp.view_height = 40.0;
+            vp.center = acadrust::Vector3::new(px, 50.0, 0.0);
+            vp.view_center = acadrust::Vector3::new(ox, 10.0, 0.0);
+            vp.frozen_layers.push(frozen_h);
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+        }
+
+        let scene_ps = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let opts = PaperSpaceMeasureOpts {
+            layers_filter: &[],
+            bbox_filter: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+            unit_arg: None,
+            scale_arg: None,
+            gap_tol: None,
+        };
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Layout1", &scene_ps, &opts).unwrap();
+        assert_eq!(bd.viewports.len(), 3);
+        for vp in &bd.viewports {
+            let net = vp.model.total_net_area.unwrap();
+            assert!((net - 100.0).abs() < 1e-6, "vp {} net={net}, expected 100.0", vp.id);
+        }
+        let union_net = bd.model_visible_union.total_net_area.unwrap();
+        assert!((union_net - 300.0).abs() < 1e-6, "union net={union_net}, expected 300.0");
+
+        // Compare directly against unculled prepare_model_region_contours for each viewport.
+        let model_scene = build_scene_with_references(&doc, None, "Model", false, &[], &[]).unwrap();
+        let layer_states = crate::build_layer_states(&doc);
+        let (_, _, raw_ps_ents, _) = crate::resolve_active_layout(&doc, "Layout1", &layer_states).unwrap();
+        for (vp_ent, entry) in raw_ps_ents.iter().filter_map(|e| match e {
+            EntityType::Viewport(v) if is_renderable_ps_viewport(v) => Some(v.as_ref()),
+            _ => None,
+        }).zip(bd.viewports.iter()) {
+            let frozen = build_vp_frozen_set(&doc, vp_ent);
+            let unculled = prepare_model_region_contours(
+                &model_scene,
+                &[],
+                &RegionPrepOpts {
+                    frozen_layers: &frozen,
+                    include_nonplot_layers: false,
+                    gap_tol: None,
+                    include_occluded: false,
+                },
+                None,
+            );
+            let clip_paper = extract_vp_clip_polygon_paper(&doc, vp_ent).unwrap_or_else(|| {
+                let (x0, y0) = (vp_ent.center.x - 0.5 * vp_ent.width, vp_ent.center.y - 0.5 * vp_ent.height);
+                vec![[x0, y0], [x0 + vp_ent.width, y0], [x0 + vp_ent.width, y0 + vp_ent.height], [x0, y0 + vp_ent.height]]
+            });
+            let clip_model = viewport_model_clip(vp_ent, &clip_paper).unwrap();
+            let reg = evaluate_clipped_model_region(&unculled, &[clip_model], false);
+            assert!((reg.net_area.unwrap() - entry.model.total_net_area.unwrap()).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn frozen_cross_sheet_bridge_does_not_merge_disjoint_viewports() {
+        let mut doc = CadDocument::new();
+        let la = ensure_layer(&mut doc, "A");
+        let lb = ensure_layer(&mut doc, "B");
+        let lbridge = ensure_layer(&mut doc, "BRIDGE");
+        add_rect(&mut doc, "A", 0.0, 0.0, 10.0, 10.0);
+        add_rect(&mut doc, "B", 1000.0, 0.0, 10.0, 10.0);
+        // Giant frame on BRIDGE spans both sheets; frozen in VP2 so VP2 must only see sheet A.
+        add_rect(&mut doc, "BRIDGE", -50.0, -50.0, 1200.0, 120.0);
+        for (id, ox, frozen_h, px) in [(2, 5.0, lbridge, 50.0), (3, 1005.0, la, 200.0)] {
+            let mut vp = Viewport::new();
+            vp.id = id;
+            vp.width = 40.0;
+            vp.height = 40.0;
+            vp.view_height = 40.0;
+            vp.center = acadrust::Vector3::new(px, 50.0, 0.0);
+            vp.view_center = acadrust::Vector3::new(ox, 5.0, 0.0);
+            vp.frozen_layers.push(frozen_h);
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+        }
+        let model_scene = build_scene_with_references(&doc, None, "Model", false, &[], &[]).unwrap();
+        let layer_states = crate::build_layer_states(&doc);
+        let (_, _, raw_ps_ents, _) = crate::resolve_active_layout(&doc, "Layout1", &layer_states).unwrap();
+        let vps: Vec<(&Viewport, Vec<Vec<[f64; 2]>>)> = raw_ps_ents
+            .iter()
+            .filter_map(|e| match e {
+                EntityType::Viewport(v) if is_renderable_ps_viewport(v) => {
+                    let (x0, y0) = (v.center.x - 0.5 * v.width, v.center.y - 0.5 * v.height);
+                    Some((v.as_ref(), vec![vec![[x0, y0], [x0 + v.width, y0], [x0 + v.width, y0 + v.height], [x0, y0 + v.height]]]))
+                }
+                _ => None,
+            })
+            .collect();
+        let frozen_sets: Vec<(HashSet<String>, Vec<String>)> = vps
+            .iter()
+            .map(|(vp, _)| {
+                let set = build_vp_frozen_set(&doc, vp);
+                let mut key: Vec<String> = set.iter().cloned().collect();
+                key.sort();
+                (set, key)
+            })
+            .collect();
+        let (_, cands) = precompute_vp_clips_and_candidates(&VpCullInput {
+            model_scene: &model_scene,
+            active_vps_clipped: &vps,
+            vp_frozen_sets: &frozen_sets,
+            gap_tol: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+        });
+        let vp2_cands = &cands[&frozen_sets[0].1];
+        let vp3_cands = &cands[&frozen_sets[1].1];
+        assert_eq!(vp2_cands.len(), 1, "VP2 should exclude sheet B once BRIDGE is frozen");
+        assert!(vp3_cands.len() >= 2, "VP3 sees BRIDGE and sheet B");
+        let _ = lb;
+    }
 }
 

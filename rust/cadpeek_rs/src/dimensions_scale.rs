@@ -304,12 +304,40 @@ pub(crate) fn bind_dim_targets_rs(
     if dims.is_empty() || anchors.is_empty() {
         return;
     }
-    let (sw, sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
+    let (mut sw, mut sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
     let hs: Vec<f64> = texts.iter().map(|t| t.height.abs()).collect();
+    let base_ctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
+    let mut spans: Vec<f64> = dims
+        .iter()
+        .filter_map(|d| d.measured_cad)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let p90_span = if spans.is_empty() {
+        0.0
+    } else {
+        spans.sort_by(f64::total_cmp);
+        spans[(spans.len() * 9 / 10).min(spans.len() - 1)]
+    };
+    let text_synthesized = p90_span > 0.0
+        && base_ctx.sheet_diag > p90_span * 50.0
+        && (base_ctx.median_text_h - base_ctx.sheet_diag * 0.004).abs()
+            <= base_ctx.sheet_diag * 1e-9;
+    let text_cap = if text_synthesized {
+        0.0
+    } else {
+        base_ctx.median_text_h * 500.0
+    };
+    let feature_diag_cap = text_cap.max(p90_span * 12.0);
+    if feature_diag_cap.is_finite()
+        && feature_diag_cap > 0.0
+        && feature_diag_cap < base_ctx.sheet_diag
+    {
+        let ratio = feature_diag_cap / base_ctx.sheet_diag;
+        sw *= ratio;
+        sh *= ratio;
+    }
     let sctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
-    let snap_tol = (sctx.sheet_diag * 0.0025)
-        .max(sctx.median_text_h * 0.25)
-        .max(sctx.snap_tol());
+    let snap_tol = sctx.snap_tol().max(sctx.median_text_h * 0.25);
 
     let items: Vec<GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> = anchors
         .iter()

@@ -24,6 +24,8 @@ export type Drawing = {
   /** It looks empty, but there are objects that cannot be shown. */
   unseen?: true
   svg: string
+  /** Optional `DrawBinaryV1` (`CDRW`) payload replacing XML SVG for worker rendering. */
+  binary?: ArrayBuffer
 }
 
 /** One visible piece of an object, in world units. A line has one piece, a block has many. */
@@ -32,6 +34,8 @@ export type Part = { etype: string; layer: string; bbox: Box; points: Vec[]; clo
 /** Something that is selected and edited as a whole, as in AutoCAD: a line, a text, or a complete block. */
 export type Entity = {
   handle_hex: string
+  /** Viewport/space qualifier in multi-viewport PaperSpace so copies across viewports remain distinct. */
+  space?: string
   etype: string
   layer: string
   bbox: Box

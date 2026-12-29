@@ -3,7 +3,7 @@ import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, Note
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
-import { decodeSnapBinary } from './snapBinary.ts'
+import { decodeSnapOffThread } from './snapClient.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
 
 export class ApiError extends Error {
@@ -122,8 +122,7 @@ function decodeHeaderText(value: string | null): string | null {
   }
 }
 
-async function drawingFromSvg(response: Response, fallbackLayout: string): Promise<Drawing> {
-  const { headers } = response
+function drawingMetaOf(headers: Headers, fallbackLayout: string) {
   const width = positiveHeader(headers, 'x-cad-width')
   const height = positiveHeader(headers, 'x-cad-height')
   const bbox = parseBboxHeader(headers.get('x-cad-bbox'))
@@ -135,8 +134,12 @@ async function drawingFromSvg(response: Response, fallbackLayout: string): Promi
   const layout = decodeHeaderText(headers.get('x-cad-layout'))?.trim() || fallbackLayout
   const canOrder = headers.get('x-cad-can-order')?.trim() === '1'
   const unseen = headers.get('x-cad-unseen')?.trim() === '1' ? (true as const) : undefined
-  const svg = await response.text()
-  return { canOrder, layout, width, height, bbox, elements, ...(unseen && { unseen }), svg }
+  return { canOrder, layout, width, height, bbox, elements, ...(unseen && { unseen }) }
+}
+
+async function drawingFromSvg(response: Response, fallbackLayout: string): Promise<Drawing> {
+  const meta = drawingMetaOf(response.headers, fallbackLayout)
+  return { ...meta, svg: await response.text() }
 }
 
 async function get<T>(path: string, query: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
@@ -199,8 +202,22 @@ export const api = {
   newDrawing: (units: NewUnits) => post<Doc>(`/docs/new?${new URLSearchParams({ units })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
   inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
+  inspectInfo: (id: string, layout: string, signal: AbortSignal) =>
+    get<Inspect>(`/docs/${id}/inspect`, { layout, detail: 'info' }, signal),
   drawing: async (id: string, layout: string, theme: Theme, signal: AbortSignal): Promise<Drawing> => {
     const query = new URLSearchParams({ layout, theme }).toString()
+    const canBin = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
+    if (canBin) {
+      const binResp = await fetchApi(`/docs/${id}/drawing.bin?${query}`, {
+        signal,
+        headers: { accept: 'application/octet-stream' },
+      })
+      if (binResp.ok && (binResp.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        const meta = drawingMetaOf(binResp.headers, layout)
+        return { ...meta, svg: '', binary: await binResp.arrayBuffer() }
+      }
+      if (binResp.status !== 404) return throwApiError(binResp)
+    }
     const response = await fetchPreferred(
       `/docs/${id}/drawing.svg?${query}`,
       `/docs/${id}/drawing?${query}`,
@@ -231,7 +248,7 @@ export const api = {
     )
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
     if (contentType.includes('application/octet-stream')) {
-      return decodeSnapBinary(await response.arrayBuffer())
+      return decodeSnapOffThread(await response.arrayBuffer())
     }
     return (await response.json()) as SnapGeometry
   },
@@ -240,8 +257,8 @@ export const api = {
   at: (id: string, layout: string, box: Box) => get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),
   objects: (id: string, layout: string, handles: string[]) =>
     get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }),
-  inside: (id: string, layout: string, box: Box) =>
-    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1' }),
+  inside: (id: string, layout: string, box: Box, insideOnly = false) =>
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1', ...(insideOnly ? { inside: '1' } : {}) }),
   diff: (before: string, after: string, layout: string, signal: AbortSignal) =>
     get<Diff>('/diff', { before, after, layout }, signal),
   saveRedline: (before: string, after: string, layout: string) =>

@@ -97,10 +97,13 @@ pub struct WebLayerInfo { pub name: String, pub color: u8, pub hidden: bool }
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebPartDto { pub etype: String, pub layer: String, pub bbox: [f64; 4], pub points: Vec<[f64; 2]>, pub closed: bool }
 
-/// Top-level selectable Web UI object (`Entity`, grouping exploded block parts by root `INSERT`).
+/// Top-level selectable Web UI object (`Entity`, grouping exploded block parts by root `INSERT`
+/// within the same viewport/space so distinct PaperSpace viewports never merge into one box).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebEntityDto {
     pub handle_hex: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
     pub etype: String,
     pub layer: String,
     pub bbox: [f64; 4],
@@ -115,6 +118,14 @@ pub struct WebEntityDto {
 /// Response payload for `/at` and `/objects` queries.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WebObjectsResult { pub units: DrawingUnits, pub entities: Vec<WebEntityDto>, pub truncated: bool }
+
+/// Zero-clone borrowed response payload for HTTP `/at` and `/objects` serialization.
+#[derive(Debug, Serialize)]
+pub struct WebObjectsRefResult<'a> { pub units: &'a DrawingUnits, pub entities: Vec<&'a WebEntityDto>, pub truncated: bool }
+
+fn is_web_linework_etype(etype: &str) -> bool {
+    matches!(etype, "LINE" | "LWPOLYLINE" | "POLYLINE" | "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE")
+}
 
 /// Snap owner metadata aligned with `SnapGeometry['objects'][number]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -169,6 +180,16 @@ impl WebSheetIndex {
 
     /// Query grouped objects whose part bounding boxes intersect `bbox`, capping at `limit`.
     pub fn query_at(&self, bbox: [f64; 4], limit: usize) -> Result<WebObjectsResult, CadError> {
+        let r = self.query_at_ref(bbox, limit, false)?;
+        Ok(WebObjectsResult {
+            units: r.units.clone(),
+            entities: r.entities.into_iter().cloned().collect(),
+            truncated: r.truncated,
+        })
+    }
+
+    /// Zero-clone spatial pick supporting optional `inside_only` window filtering before `limit`.
+    pub fn query_at_ref(&self, bbox: [f64; 4], limit: usize, inside_only: bool) -> Result<WebObjectsRefResult<'_>, CadError> {
         if !bbox.iter().all(|v| v.is_finite()) {
             return Err(CadError::invalid_args("query bbox must contain finite coordinates"));
         }
@@ -177,18 +198,29 @@ impl WebSheetIndex {
         let (mut seen, mut hit_indices, mut truncated) = (FxHashSet::default(), Vec::new(), false);
         for entry in self.part_rtree.locate_in_envelope_intersecting(env) {
             if !seen.insert(entry.data) { continue; }
+            if inside_only {
+                let Some(dto) = self.entities.get(entry.data) else { continue; };
+                let any_in = dto.parts.iter().any(|p| p.bbox[0] >= n[0] && p.bbox[1] >= n[1] && p.bbox[2] <= n[2] && p.bbox[3] <= n[3]);
+                if !any_in { continue; }
+            }
             if hit_indices.len() == limit { truncated = true; break; }
             hit_indices.push(entry.data);
         }
         hit_indices.sort_unstable();
-        let entities = hit_indices.into_iter().filter_map(|i| self.entities.get(i).cloned()).collect();
-        Ok(WebObjectsResult { units: self.units.clone(), entities, truncated })
+        let entities = hit_indices.into_iter().filter_map(|i| self.entities.get(i)).collect();
+        Ok(WebObjectsRefResult { units: &self.units, entities, truncated })
     }
 
     /// Look up grouped objects by handle in requested order, skipping missing handles.
     pub fn query_handles(&self, handles: &[String]) -> WebObjectsResult {
-        let entities = handles.iter().filter_map(|h| self.handle_to_idx.get(h).and_then(|&i| self.entities.get(i))).cloned().collect();
-        WebObjectsResult { units: self.units.clone(), entities, truncated: false }
+        let r = self.query_handles_ref(handles);
+        WebObjectsResult { units: r.units.clone(), entities: r.entities.into_iter().cloned().collect(), truncated: false }
+    }
+
+    /// Zero-clone handle lookup in requested order, skipping missing handles.
+    pub fn query_handles_ref(&self, handles: &[String]) -> WebObjectsRefResult<'_> {
+        let entities = handles.iter().filter_map(|h| self.handle_to_idx.get(h).and_then(|&i| self.entities.get(i))).collect();
+        WebObjectsRefResult { units: &self.units, entities, truncated: false }
     }
 }
 
@@ -384,17 +416,23 @@ pub fn extract_web_layer_table(cached: &CachedCadDoc) -> Vec<WebLayerInfo> {
 pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetIndex>, CadError> {
     let top_blocks = index_top_blocks(&scene.block_instances);
     let (mut entities, mut obj_parts) = (Vec::<WebEntityDto>::new(), Vec::<Vec<usize>>::new());
-    let (mut handle_to_idx, mut rtree_entries): (FxHashMap<String, usize>, Vec<_>) = (FxHashMap::default(), Vec::new());
+    let (mut handle_to_idx, mut group_to_idx, mut rtree_entries) =
+        (FxHashMap::<String, usize>::default(), FxHashMap::<(String, String), usize>::default(), Vec::new());
 
     for (src_idx, ent) in scene.entities.iter().enumerate() {
         if ent.occluded_by_wipeout || !ent.bbox.iter().all(|v| v.is_finite()) { continue; }
         let bbox = cad_kernel::geom2d::normalize_bbox(ent.bbox);
         let part = WebPartDto {
-            etype: ent.etype.clone(), layer: ent.layer.clone(), bbox, points: ent.points.clone(), closed: ent.closed,
+            etype: ent.etype.clone(),
+            layer: ent.layer.clone(),
+            bbox,
+            points: if is_web_linework_etype(&ent.etype) { ent.points.clone() } else { Vec::new() },
+            closed: ent.closed,
         };
         let top = ent.insert_handle_path.first().map(String::as_str);
         let key = top.unwrap_or(&ent.handle_hex);
-        let obj_idx = if let Some(&idx) = handle_to_idx.get(key) {
+        let group_key = (ent.space.clone(), key.to_owned());
+        let obj_idx = if let Some(&idx) = group_to_idx.get(&group_key) {
             let existing: &mut WebEntityDto = &mut entities[idx];
             existing.bbox = cad_kernel::geom2d::union_box(existing.bbox, bbox);
             existing.parts.push(part);
@@ -404,7 +442,8 @@ pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetInde
         } else {
             let idx = entities.len();
             let blk = top.and_then(|t| top_blocks.get(t).copied());
-            handle_to_idx.insert(key.to_owned(), idx);
+            group_to_idx.insert(group_key, idx);
+            handle_to_idx.entry(key.to_owned()).or_insert(idx);
             entities.push(make_grouped_dto(ent, part, top, blk));
             obj_parts.push(vec![src_idx]);
             idx
@@ -427,9 +466,11 @@ pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetInde
 }
 
 fn make_grouped_dto(ent: &SceneEntity, part: WebPartDto, top: Option<&str>, blk: Option<&BlockInstanceRow>) -> WebEntityDto {
+    let space = (!ent.space.eq_ignore_ascii_case("Model")).then(|| ent.space.clone());
     if let Some(top_handle) = top {
         WebEntityDto {
             handle_hex: top_handle.to_owned(),
+            space,
             etype: "INSERT".to_owned(),
             layer: blk.map_or_else(|| ent.layer.clone(), |b| b.layer.clone()),
             bbox: part.bbox,
@@ -441,7 +482,7 @@ fn make_grouped_dto(ent: &SceneEntity, part: WebPartDto, top: Option<&str>, blk:
         }
     } else {
         WebEntityDto {
-            handle_hex: ent.handle_hex.clone(), etype: ent.etype.clone(), layer: ent.layer.clone(),
+            handle_hex: ent.handle_hex.clone(), space, etype: ent.etype.clone(), layer: ent.layer.clone(),
             bbox: part.bbox, text: ent.text.clone(), length: ent.length, area: ent.area, block: None, parts: vec![part],
         }
     }
@@ -973,5 +1014,35 @@ mod tests {
             (edges.iter().filter(|e| matches!(e, WebSnapEdge::Segment { .. })).cloned().collect(), edges.iter().filter(|e| matches!(e, WebSnapEdge::Arc { .. })).cloned().collect())
         };
         assert_eq!(split_edges(&decoded.edges), split_edges(&snap_json.edges));
+    }
+
+    #[test]
+    fn multi_viewport_paperspace_does_not_merge_entities_across_viewports() {
+        let mut doc = CadDocument::new();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.layer = "0".to_owned();
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        let mut vp_a = scene.entities[0].clone();
+        vp_a.handle_hex = "2DA".to_owned();
+        vp_a.space = "Layout1:VP2".to_owned();
+        vp_a.bbox = [0.0, 0.0, 10.0, 1.0];
+        vp_a.points = vec![[0.0, 0.0], [10.0, 0.0]];
+        let mut vp_b = vp_a.clone();
+        vp_b.space = "Layout1:VP3".to_owned();
+        vp_b.bbox = [100.0, 0.0, 110.0, 1.0];
+        vp_b.points = vec![[100.0, 0.0], [110.0, 0.0]];
+        scene.entities = vec![vp_a, vp_b];
+        let idx = build_web_sheet_index(&scene).unwrap();
+        assert_eq!(idx.entities().len(), 2);
+        assert_eq!(idx.entities()[0].parts.len(), 1);
+        assert_eq!(idx.entities()[1].parts.len(), 1);
+        assert_eq!(idx.entities()[0].space.as_deref(), Some("Layout1:VP2"));
+        assert_eq!(idx.entities()[1].space.as_deref(), Some("Layout1:VP3"));
+        let left = idx.query_at_ref([-5.0, -5.0, 20.0, 5.0], 10, true).unwrap();
+        assert_eq!(left.entities.len(), 1);
+        assert_eq!(left.entities[0].space.as_deref(), Some("Layout1:VP2"));
+        let partial = idx.query_at_ref([-5.0, -5.0, 5.0, 5.0], 10, true).unwrap();
+        assert!(partial.entities.is_empty());
     }
 }

@@ -17,7 +17,7 @@ pub const DEFAULT_WORKING_SET_MB: usize = 3072;
 /// Default raw file byte budget for JS `cad.open()` / `eval --max-open-bytes` (`256 MiB`, paired with `3 GiB` working set).
 pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DOC_CACHE_MB: usize = 192;
-pub const DEFAULT_SCENE_CACHE_MB: usize = 128;
+pub const DEFAULT_SCENE_CACHE_MB: usize = 512;
 pub const DEFAULT_SURFACE_CACHE_MB: usize = 16;
 pub const DEFAULT_FONT_CACHE_ENTRIES: usize = 4;
 pub const DEFAULT_FONT_CACHE_MB: usize = 64;

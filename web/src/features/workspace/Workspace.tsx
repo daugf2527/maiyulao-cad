@@ -50,6 +50,7 @@ import { marksFor, roomOf, selectionOf, type Focus } from '../viewer/selection/f
 import { EntityCard, GroupCard } from '../viewer/selection/SelectionCards'
 import { usePicking } from '../viewer/selection/usePicking'
 import { ToolStrip } from '../viewer/ToolStrip'
+import { createZoomStore, useZoomValue, type ZoomStore } from '../viewer/canvas/useZoomStore'
 import { ZoomBar } from '../viewer/ZoomBar'
 import { useAids } from '../viewer/useAids'
 import { Viewer, type ViewerHandle } from '../viewer/Viewer'
@@ -98,7 +99,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const viewer = useRef<ViewerHandle>(null)
   const [tab, setTab] = useState<Tab>('takeoff')
   const [side, setSide] = useState<Side>('after')
-  const [zoom, setZoom] = useState(100)
+  const zoomStore = useMemo(() => createZoomStore(100), [])
+  const setZoom = zoomStore.set
   const [focus, setFocus] = useState<Focus | null>(null)
   const [layersOpen, setLayersOpen] = useState(isWide)
   const [helpOpen, setHelpOpen] = useState(false)
@@ -119,7 +121,8 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const askShown = panelOpen && tab === 'ask'
   const sideOf = (tab: Tab) => tab === 'compare' && before ? side : 'after'
   const shownSide = sideOf(tab)
-  const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before' })
+  const needAudit = (panelOpen && tab === 'check') || focus?.kind === 'issue'
+  const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before', needAudit })
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
   const allLayers = useMemo(() => withEmpty(sheet.layers, layer.choices), [sheet.layers, layer.choices])
   const layers = useLayerVisibility(allLayers)
@@ -456,6 +459,10 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
   const choices = {
     layers: layer.choices.map(({ name }) => name), lineTypes: properties.lineTypes, theme, paint, paintLook: colorOf,
   }
+  const sharedLayer = useMemo(
+    () => (editable && selection.length > 0 ? shared(properties.looks, 'layer') : undefined),
+    [editable, selection.length, properties.looks],
+  )
   const rows = editable && selection.length > 0 && (
     <PropertyRows {...choices} looks={properties.looks} loading={properties.loading} onSet={change} />
   )
@@ -530,7 +537,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   {/* As in AutoCAD, it shows and changes the layer of the selected objects when there are any. */}
                   <LayerMenu
                     label={selection.length > 0 ? t.layers.ofSelection : t.layers.current(layer.name)}
-                    value={selection.length > 0 ? shared(properties.looks, 'layer') : layer.name}
+                    value={selection.length > 0 ? sharedLayer : layer.name}
                     choices={choices.layers}
                     paint={paint}
                     onChange={(name) => (selection.length > 0 ? change({ layer: name }) : setLayer(name))}
@@ -539,12 +546,15 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
-              {sheet.svg && sheet.drawing ? (
+              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing ? (
                 <Viewer
                   key={layout}
                   ref={viewer}
                   drawing={sheet.drawing}
                   svg={sheet.svg}
+                  rawSvg={sheet.rawSvg}
+                  drawBin={sheet.drawBin}
+                  theme={theme}
                   hidden={layers.hidden}
                   mode={command.mode}
                   units={sheet.units}
@@ -695,9 +705,9 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                 </div>
                 <div className="flex w-full flex-wrap items-end justify-between gap-2">
                   <div className="flex justify-start">
-                    <ZoomBar zoom={zoom} onZoom={(factor) => viewer.current?.zoomBy(factor)} onFit={() => viewer.current?.fit()}>
+                    <ConnectedZoomBar store={zoomStore} onZoom={(factor) => viewer.current?.zoomBy(factor)} onFit={() => viewer.current?.fit()}>
                       <div className="md:hidden"><HistoryButtons {...history} /></div>
-                    </ZoomBar>
+                    </ConnectedZoomBar>
                   </div>
                   <div className="flex justify-end"><AidsBar aids={aids} /></div>
                 </div>
@@ -715,6 +725,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   key={layout}
                   docId={sheet.detailsId}
                   layout={layout}
+                  ready={sheet.drawing !== undefined}
                   block={block}
                   room={focus?.kind === 'room' ? focus.room.id : null}
                   onBlock={(name) => setFocus(name ? { kind: 'block', name } : null)}
@@ -754,7 +765,7 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
                   onSave={() => before && save.mutate(() => api.saveRedline(before.id, doc.id, layout))}
                 />
               )}
-              {ready && tab === 'info' && sheet.info && <InfoPanel data={sheet.info} />}
+              {ready && tab === 'info' && <InfoPanel docId={sheet.detailsId} layout={layout} summary={sheet.info} />}
             </div>
           </DetailsPanel>
         </div>
@@ -762,4 +773,14 @@ export function Workspace({ doc, edits, before, theme, opening, notify, toast, .
       {helpOpen && <ShortcutsDialog onClose={() => setHelpOpen(false)} />}
     </div>
   )
+}
+
+function ConnectedZoomBar({ store, onZoom, onFit, children }: {
+  store: ZoomStore
+  onZoom: (factor: number) => void
+  onFit: () => void
+  children?: ReactNode
+}) {
+  const zoom = useZoomValue(store)
+  return <ZoomBar zoom={zoom} onZoom={onZoom} onFit={onFit}>{children}</ZoomBar>
 }

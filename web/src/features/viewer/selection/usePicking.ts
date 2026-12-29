@@ -65,7 +65,7 @@ export function usePicking({ docId, sheet, hidden, onFocus, notify }: Options) {
     /** Dragging right takes what is fully inside. Dragging left also takes what the box touches. */
     pickArea: (box: Box, crossing: boolean, { shift }: Press) => {
       const fits = crossing ? touches : isInside
-      void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => fits(box, entity, hidden)), shift ? 'remove' : 'add')
+      void ask(api.inside(docId, sheet, box, !crossing), (all) => all.filter((entity) => fits(box, entity, hidden)), shift ? 'remove' : 'add')
     },
     pickAll: (box: Box) =>
       void ask(api.inside(docId, sheet, box), (all) => all.filter((entity) => touches(box, entity, hidden)), 'replace'),

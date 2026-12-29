@@ -338,7 +338,7 @@ fn doctor_reports_default_runtime_fields() {
         ]
     );
     assert_eq!(budgets["doc_cache_mb"], 192);
-    assert_eq!(budgets["scene_cache_mb"], 128);
+    assert_eq!(budgets["scene_cache_mb"], 512);
     assert_eq!(budgets["working_set_mb"], 3072);
     let effective = budgets["working_set_effective_mb"].as_u64();
     assert!(effective.is_some_and(|mb| mb <= 3072), "working_set_effective_mb: {effective:?}");
@@ -549,7 +549,7 @@ fn doctor_text_output_uses_derived_versions() {
     }
     let caches = lines[10];
     assert!(
-        caches.starts_with("Caches      : doc 192 MiB, scene 128 MiB, working set 3072 MiB (effective ")
+        caches.starts_with("Caches      : doc 192 MiB, scene 512 MiB, working set 3072 MiB (effective ")
             && caches.ends_with(" MiB), XREF scene reuse on, measure disk cache off"),
         "line 10: {caches}"
     );

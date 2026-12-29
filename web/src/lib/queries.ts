@@ -30,6 +30,7 @@ export const queries = {
   assistant: () => queryOptions({ queryKey: ['assistant'], queryFn: api.assistant, staleTime: 0 }),
   samples: () => queryOptions({ queryKey: ['samples'], queryFn: api.samples }),
   inspect: aboutSheet('inspect', api.inspect),
+  inspectInfo: aboutSheet('inspect-info', api.inspectInfo),
   layers: aboutSheet('layers', api.layers),
   measure: aboutSheet('measure', api.measure),
   rooms: aboutSheet('rooms', api.rooms),
