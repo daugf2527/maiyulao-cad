@@ -2767,6 +2767,9 @@ struct BlockDigests {
     hashes: HashMap<(String, String), CachedBlockDigest>,
     unresolved_curves: usize,
     step_budget: usize,
+    /// The document's `owned_dictionaries()`, built at the first INSERT named and
+    /// shared by every later one, so naming an INSERT never walks every object.
+    owned_dictionaries: std::cell::OnceCell<HashMap<acadrust::Handle, acadrust::Handle>>,
 }
 
 impl Default for BlockDigests {
@@ -2775,6 +2778,7 @@ impl Default for BlockDigests {
             hashes: HashMap::new(),
             unresolved_curves: 0,
             step_budget: 65_536,
+            owned_dictionaries: std::cell::OnceCell::new(),
         }
     }
 }
@@ -2784,6 +2788,14 @@ impl BlockDigests {
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    /// The effective block name of `ins`, read from the shared dictionary index.
+    fn effective_block_name(&self, doc: &CadDocument, ins: &acadrust::entities::Insert) -> String {
+        let owned = self
+            .owned_dictionaries
+            .get_or_init(|| doc.owned_dictionaries());
+        crate::text_decode::effective_block_name(doc, ins, Some(owned)).0
     }
 }
 
@@ -2986,7 +2998,7 @@ fn hash_entity_local_content(
                 *incomplete |= sub_inc;
                 let (_att_sum, att_h) =
                     hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
-                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                let eff_block = cache.effective_block_name(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
                 hash_bytes(&mut h, &sub_h.to_le_bytes());
@@ -3451,7 +3463,7 @@ fn extract_diff_entities_aligned(
                         .unwrap_or(0);
                     let (_att_s, att_h) =
                         hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
-                    let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                    let eff_block = blk_hashes.effective_block_name(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
                     cont_geom = DiffGeom::Block {
@@ -5557,5 +5569,95 @@ mod tests {
         // Real measurable dimensions alongside parenthesized detail/grid callouts
         assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
         assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
+    }
+
+    /// A dynamic definition whose dictionary is reachable only through its owner,
+    /// as a DWG record can arrive without its extension-dictionary handle.
+    fn owner_only_dynamic_definition(doc: &mut CadDocument, definition: acadrust::Handle) {
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        let root = doc.allocate_handle();
+        let node = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = definition;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+    }
+
+    #[test]
+    fn block_digests_name_inserts_from_one_shared_dictionary_index() {
+        let mut doc = CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut handles = Vec::new();
+        for name in ["Parent", "Bench", "Outer"] {
+            let mut record = BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            handles.push(record.handle);
+            doc.block_records.add(record).unwrap();
+        }
+        owner_only_dynamic_definition(&mut doc, handles[0]);
+        // Children of Outer: a direct dynamic reference and a static one spelled
+        // differently from its record.
+        for (name, x) in [("Parent", 0.0), ("bench", 10.0)] {
+            let mut child = Insert::new(name, Vector3::new(x, 0.0, 0.0));
+            child.common.owner_handle = handles[2];
+            doc.add_entity(EntityType::Insert(child)).unwrap();
+        }
+        let outer = doc
+            .add_entity(EntityType::Insert(Insert::new("Outer", Vector3::ZERO)))
+            .unwrap();
+        let layer_states = build_layer_states(&doc);
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+
+        // Negative: no INSERT named, so the objects are never walked for the index.
+        let empty = compute_block_content_hashes_for_ents(&doc, &decode_ctx, &[], &layer_states, 1e3);
+        assert!(empty.owned_dictionaries.get().is_none());
+        assert!(empty.hashes.is_empty());
+
+        // Positive: naming the nested INSERTs builds the index once and every
+        // name matches the per-INSERT resolution without the index.
+        let outer_entity = doc.get_entity(outer).unwrap();
+        let digests = compute_block_content_hashes_for_ents(
+            &doc,
+            &decode_ctx,
+            &[outer_entity],
+            &layer_states,
+            1e3,
+        );
+        let index = digests
+            .owned_dictionaries
+            .get()
+            .expect("nested INSERTs were named through the shared index");
+        assert_eq!(index, &doc.owned_dictionaries());
+        let children: Vec<_> = doc
+            .block_records
+            .get("Outer")
+            .unwrap()
+            .entity_handles
+            .iter()
+            .filter_map(|h| doc.get_entity(*h).and_then(cad_kernel::as_insert))
+            .collect();
+        assert_eq!(children.len(), 2);
+        for ins in children {
+            let expected = if ins.block_name == "Parent" { "Parent" } else { "bench" };
+            assert_eq!(digests.effective_block_name(&doc, ins), expected);
+            assert_eq!(
+                crate::resolve_effective_block_name_rs(&doc, ins),
+                (expected.to_owned(), ins.block_name == "Parent")
+            );
+        }
+        // Naming again reuses the same index instead of building a new one.
+        assert!(std::ptr::eq(index, digests.owned_dictionaries.get().unwrap()));
     }
 }

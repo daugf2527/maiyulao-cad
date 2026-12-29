@@ -317,7 +317,10 @@ pub fn resolve_effective_block_name_rs(
     effective_block_name(doc, ins, None)
 }
 
-pub(crate) fn effective_block_name(
+/// [`resolve_effective_block_name_rs`] for a caller that names many INSERTs of one
+/// unchanged document: `owned` is that document's `CadDocument::owned_dictionaries()`,
+/// built once, so no lookup walks every object of the drawing.
+pub fn effective_block_name(
     doc: &CadDocument,
     ins: &acadrust::entities::Insert,
     owned: Option<&HashMap<Handle, Handle>>,

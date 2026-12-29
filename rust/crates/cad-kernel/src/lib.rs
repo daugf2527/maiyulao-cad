@@ -36,7 +36,10 @@ pub use canonical_scene::{
 };
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
-pub use dynamic_blocks::{dynamic_evaluation_graph, resolve_dynamic_definition};
+pub use dynamic_blocks::{
+    dynamic_evaluation_graph, extension_dictionary, resolve_dynamic_definition,
+    resolve_dynamic_insert, DynamicInsert,
+};
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
