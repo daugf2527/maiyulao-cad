@@ -497,7 +497,14 @@ class SyntheticTreeTest(unittest.TestCase):
             '[dependencies]\nv = { path = "../../vendor/v" }\nb = { path = "../crates/b" }\n'
         ),
         "rust/crates/b/Cargo.toml": '[package]\nname = "b"\nversion = "0.1.0"\n',
-        "rust/a/src/lib.rs": '#[path = "../../plugins/mod.rs"]\nmod plugins;\nconst P: &[u8] = include_bytes!("../assets/p.pack");\n',
+        "rust/a/src/lib.rs": (
+            '#[path = "../../plugins/mod.rs"]\nmod plugins;\nconst P: &[u8] = include_bytes!("../assets/p.pack");\n'
+            # 不含 / 或不以 ../ 开头的 include 实参同样相对源文件目录，而不是仓库根
+            'const S: &str = include_str!("stdlib.js");\nconst T: &[u8] = include_bytes! ( "tpl/t.html" );\n'
+        ),
+        "rust/a/src/stdlib.js": "",
+        "rust/a/src/tpl/t.html": "",
+        "rust/a/tpl/t.html": "",
         "rust/a/assets/p.pack": "",
         "rust/a/assets/unused.txt": "",
         "rust/plugins/mod.rs": "",
@@ -561,9 +568,12 @@ class SyntheticTreeTest(unittest.TestCase):
                 "rust/a/tests/t.rs",
                 "rust/plugins/mod.rs",
                 "rust/a/assets/p.pack",  # include_bytes! 引用的 rust/ 内资源
+                "rust/a/src/stdlib.js",  # include_str!("stdlib.js")
+                "rust/a/src/tpl/t.html",  # include_bytes!("tpl/t.html")
             },
         )
         self.assertNotIn("rust/a/assets/unused.txt", self.internal)
+        self.assertNotIn("rust/a/tpl/t.html", self.internal)
 
     def test_packaging_only_keys_are_separate(self):
         self.assertEqual(

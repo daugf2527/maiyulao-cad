@@ -83,6 +83,11 @@ ANCESTOR_CONFIG_FILES = (
 INTERNAL_BUILD_NAMES = frozenset({"Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml"})
 
 _STRING_LITERAL = re.compile(r'(?<![A-Za-z0-9_#])"((?:[^"\\\n]|\\.)*)"')
+# include_str!/include_bytes!/#[path] 的实参总是相对所在源文件目录解析，可以不含 ``/``
+# （如 ``include_str!("prelude.js")``）；含 ``/`` 时也不能按仓库根解析。
+_FILE_RELATIVE_LITERAL = re.compile(
+    r'(?:\binclude_(?:str|bytes)!\s*\(\s*|#\s*\[\s*path\s*=\s*)"((?:[^"\\\n]|\\.)*)"'
+)
 
 
 class FilterError(ValueError):
@@ -788,6 +793,12 @@ def _strip_format_tail(lit: str) -> str:
 def scan_rust_literals(rel_file: str, text: str, manifest_dir: PurePosixPath | None) -> list[str]:
     candidates: list[str] = []
     file_dir = PurePosixPath(rel_file).parent
+    for m in _FILE_RELATIVE_LITERAL.finditer(text):
+        lit = m.group(1).replace("\\\\", "\\")
+        if lit and "\\" not in lit and not lit.startswith("/"):
+            resolved = normalize(file_dir, lit)
+            if resolved is not None:
+                candidates.append(resolved)
     for m in _STRING_LITERAL.finditer(text):
         lit = _strip_format_tail(m.group(1).replace("\\\\", "\\"))
         if not lit or "\\" in lit or "://" in lit:
@@ -897,7 +908,7 @@ def collect_external_inputs(
         text = read_text(rel)
         mdir = manifest_dir_for(rel, manifests)
         for lineno, line in enumerate(text.splitlines(), 1):
-            if '"' not in line or "/" not in line:
+            if '"' not in line or ("/" not in line and "include_" not in line and "path" not in line):
                 continue
             for cand in scan_rust_literals(rel, line, mdir):
                 add(cand, f"{rel}:{lineno}", referrer=rel)
