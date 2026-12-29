@@ -13,7 +13,6 @@ pub(crate) mod block_attrib;
 pub(crate) mod blockify;
 pub(crate) mod dimensions;
 mod placed_blocks;
-pub(crate) mod shx_match;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
@@ -80,14 +79,12 @@ pub(crate) struct PdfRecoverReport {
 }
 
 /// Regroup verified placements first. Only ungrouped model entities enter these stages.
-/// 1. Match outlined SHX strokes back to native `TEXT` via `cad-shx`.
-/// 2. Re-run dimension consensus auto-scaling if SHX unlocked numeric dimension labels.
-/// 3. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
-/// 4. Merge collinear fragmented `DASHED` / `CENTER` lines and cluster repeated 2D symbols into
+/// 1. Reconstruct exploded `DIMENSION` entities before dashed-line merging or block clustering.
+/// 2. Merge collinear fragmented `DASHED` / `CENTER` lines and cluster repeated 2D symbols into
 ///    `BLOCK` + `INSERT` (recovering enclosed varying tags as `ATTDEF` / `ATTRIB`).
+/// Outlined/stroked text is preserved untouched for geometric ROI clustering and VLM recognition.
 pub(crate) fn run_full_pdf_recovery_for_export(
     outcome: &mut crate::pdf_ingest::PdfExportOutcome,
-    allow_auto_scale: bool,
     recovery: &mut Recovery,
 ) -> PdfRecoverReport {
     // Protect block members before any operation that can merge unrelated strokes.
@@ -97,49 +94,7 @@ pub(crate) fn run_full_pdf_recovery_for_export(
         placed_blocks::restore(&mut outcome.doc, &outcome.placement_paths, recovery);
     crate::cad_trace!("cad_recover.stage", "stage" => "placements",
         "expected" => expected, "blocks" => blocks, "inserts" => inserts);
-    let t_shx = std::time::Instant::now();
-    let shx_rep =
-        shx_match::recover_shx_stroked_text(&mut outcome.doc, outcome.scale_ratio.unwrap_or(1.0), recovery);
-    crate::cad_trace!(
-        "cad_recover.stage",
-        "stage" => "shx_match",
-        "ms" => t_shx.elapsed().as_millis() as u64,
-        "texts" => shx_rep.texts_recovered,
-        "strokes_removed" => shx_rep.strokes_removed
-    );
-    if shx_rep.texts_recovered > 0 {
-        outcome.text_entities = outcome.text_entities.saturating_add(shx_rep.texts_recovered);
-        if allow_auto_scale
-            && outcome.scale_ratio.is_none()
-            && !outcome.is_nts
-            && !outcome.is_raster_only
-        {
-            let t_scale = std::time::Instant::now();
-            let probe = dimensions::probe_dimension_consensus_scale(&outcome.doc);
-            crate::cad_trace!(
-                "cad_recover.stage",
-                "stage" => "scale_reprobe",
-                "ms" => t_scale.elapsed().as_millis() as u64,
-                "source" => probe.source,
-                "matched_dims" => probe.matched_dims
-            );
-            if let Some(r) = probe.ratio {
-                crate::pdf_ingest::rescale_model_entities_in_place(&mut outcome.doc, r);
-                outcome.scale_ratio = Some(r);
-                outcome.scale_source = probe.source;
-                outcome.coord_scale = r;
-                outcome.doc.header.insertion_units = 4;
-                crate::pdf_ingest::write_pdf_scale_provenance_xrecord(
-                    &mut outcome.doc,
-                    r,
-                    probe.source,
-                );
-            } else if probe.source == "multi_scale_pdf_uncalibrated" {
-                outcome.scale_source = probe.source;
-            }
-        }
-    }
-    let mut report = run_post_shx_recovery(&mut outcome.doc, shx_rep, recovery, expected == 0);
+    let mut report = run_structural_recovery(&mut outcome.doc, recovery, expected == 0);
     report.source_blocks_recovered = blocks;
     report.source_inserts_recovered = inserts;
     report.source_inserts_skipped = expected.saturating_sub(inserts);
@@ -148,9 +103,8 @@ pub(crate) fn run_full_pdf_recovery_for_export(
     report
 }
 
-fn run_post_shx_recovery(
+fn run_structural_recovery(
     doc: &mut CadDocument,
-    shx_rep: shx_match::ShxRecoverReport,
     recovery: &mut Recovery,
     infer_blocks: bool,
 ) -> PdfRecoverReport {
@@ -197,8 +151,8 @@ fn run_post_shx_recovery(
         lines_created: dash_rep.lines_created,
         dashed_count: dash_rep.dashed_count,
         center_count: dash_rep.center_count,
-        shx_texts_recovered: shx_rep.texts_recovered,
-        shx_strokes_removed: shx_rep.strokes_removed,
+        shx_texts_recovered: 0,
+        shx_strokes_removed: 0,
         dimensions_recovered: dim_rep.dimensions_recovered,
         dimension_primitives_removed: dim_rep.primitives_removed,
         blocks_recovered: blk_rep.blocks_recovered,
@@ -1005,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_stroked_shx_unlocks_scale_dims_and_valve_attribs() {
+    fn stroked_shx_is_preserved_for_vlm_rois_without_guessing_texts() {
         use acadrust::entities::{Circle, LwPolyline, Solid};
         use acadrust::types::Vector2;
 
@@ -1121,21 +1075,25 @@ mod tests {
             dimension_layer: None,
             entity_stream_order: Vec::new(),
         };
-        let rep = run_full_pdf_recovery_for_export(&mut outcome, true, &mut Recovery::default());
-        assert_eq!(rep.shx_texts_recovered, 6, "{rep:?}");
-        assert_eq!(outcome.scale_source, "dimension_consensus");
-        assert_eq!(outcome.doc.header.insertion_units, 4);
-        assert_eq!(rep.dimensions_recovered, 2, "{rep:?}");
+        let rep = run_full_pdf_recovery_for_export(&mut outcome, &mut Recovery::default());
+        let rois = cluster_stroked_text_rois(&outcome.doc, outcome.scale_ratio.unwrap_or(1.0));
+        assert_eq!(rep.shx_texts_recovered, 0, "{rep:?}");
+        assert_eq!(rep.shx_strokes_removed, 0, "{rep:?}");
+        assert_eq!(
+            outcome
+                .doc
+                .entities()
+                .filter(|e| matches!(e, EntityType::Text(_) | EntityType::MText(_)))
+                .count(),
+            0,
+            "stroked text must never be heuristically replaced with guessed TEXT/MTEXT"
+        );
+        assert!(!rois.is_empty(), "stroked text clusters must be preserved for VLM ROIs");
+        assert_eq!(rep.block_attributes_recovered, 0, "{rep:?}");
         assert_eq!(rep.blocks_recovered, 1, "{rep:?}");
-        assert_eq!(rep.inserts_recovered, 4, "{rep:?}");
-        assert_eq!(rep.block_attributes_recovered, 4, "{rep:?}");
-        let mut tags: Vec<String> = outcome
-            .doc
-            .entities()
-            .filter_map(|e| cad_kernel::as_insert(e))
-            .flat_map(|ins| ins.attributes.iter().map(|a| a.value.clone()))
-            .collect();
-        tags.sort();
-        assert_eq!(tags, vec!["V-01", "V-02", "V-03", "V-04"]);
+        // Without shx_match stripping enclosed glyph strokes into TEXT, only the two
+        // unencumbered valve symbols match cleanly as 3-entity blocks while differing
+        // stroked tags stay intact for VLM recognition.
+        assert_eq!(rep.inserts_recovered, 2, "{rep:?}");
     }
 }

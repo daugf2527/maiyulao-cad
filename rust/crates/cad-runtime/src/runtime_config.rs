@@ -81,7 +81,6 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_OVERLAY_POINT_BUDGET", legacy_alias: Some("CADPEEK_OVERLAY_POINT_BUDGET"), description: "Maximum overlay polygon vertex budget" },
     EnvVarSpec { primary: "MAIYULAO_POLYGONIZER", legacy_alias: Some("CADPEEK_POLYGONIZER"), description: "Select polygonizer engine (`legacy` enables fallback)" },
     EnvVarSpec { primary: "MAIYULAO_SHX_DIR", legacy_alias: Some("CADPEEK_SHX_DIR"), description: "Extra AutoCAD .shx font directories (platform path list) searched before the standard ones" },
-    EnvVarSpec { primary: "MAIYULAO_OCR_SIDECAR", legacy_alias: Some("CADPEEK_OCR_SIDECAR"), description: "Optional offline stroke-OCR sidecar executable path" },
     EnvVarSpec { primary: "MAIYULAO_DISABLE_DOMAIN_LEXICONS", legacy_alias: Some("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN"), description: "Turn off all domain lexicons when any of its names is 1/true/yes/on (ablation)" },
     EnvVarSpec { primary: "MAIYULAO_NO_TITLEBLOCK_LEXICON", legacy_alias: None, description: "Second legacy name of MAIYULAO_DISABLE_DOMAIN_LEXICONS" },
     EnvVarSpec { primary: "MAIYULAO_DISABLE_PROJECT_CONSISTENCY", legacy_alias: None, description: "Turn off the project consistency checks of directory and sheet-set audits when 1/true/yes/on" },
@@ -143,7 +142,6 @@ pub struct RuntimeConfig {
     pub polygonizer_legacy: bool,
     /// Variable that supplied the SHX search directories, and its raw path-list value.
     pub shx_dir: Option<(&'static str, OsString)>,
-    pub ocr_sidecar: Option<String>,
     pub domain_lexicons_disabled: bool,
     pub project_consistency_disabled: bool,
     pub web_host: Option<String>,
@@ -322,7 +320,6 @@ impl RuntimeConfig {
             overlay_point_budget: env.usize_opt("MAIYULAO_OVERLAY_POINT_BUDGET", Some("CADPEEK_OVERLAY_POINT_BUDGET")),
             polygonizer_legacy: env.text("MAIYULAO_POLYGONIZER", Some("CADPEEK_POLYGONIZER")).is_some_and(|v| v.trim() == "legacy"),
             shx_dir: env.shx_dir(),
-            ocr_sidecar: env.text("MAIYULAO_OCR_SIDECAR", Some("CADPEEK_OCR_SIDECAR")).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
             // Any of the three names turns the switch on, so a falsy one never masks another.
             domain_lexicons_disabled: ["MAIYULAO_DISABLE_DOMAIN_LEXICONS", "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN", "MAIYULAO_NO_TITLEBLOCK_LEXICON"]
                 .into_iter()
@@ -456,27 +453,19 @@ mod tests {
     }
 
     #[test]
-    fn shx_dir_and_ocr_sidecar_prefer_primary_and_keep_legacy_names() {
+    fn shx_dir_prefers_primary_and_keeps_legacy_name() {
         let legacy = RuntimeConfig::from_lookup(|k| match k {
             "CADPEEK_SHX_DIR" => Some("/old/shx"),
-            "CADPEEK_OCR_SIDECAR" => Some(" /old/ocr "),
             _ => None,
         });
         assert_eq!(legacy.shx_dir, Some(("CADPEEK_SHX_DIR", OsString::from("/old/shx"))));
-        assert_eq!(legacy.ocr_sidecar.as_deref(), Some("/old/ocr"));
 
         let primary = RuntimeConfig::from_lookup(|k| match k {
             "MAIYULAO_SHX_DIR" => Some("/new/shx"),
             "CADPEEK_SHX_DIR" => Some("/old/shx"),
-            "MAIYULAO_OCR_SIDECAR" => Some("/new/ocr"),
-            "CADPEEK_OCR_SIDECAR" => Some("/old/ocr"),
             _ => None,
         });
         assert_eq!(primary.shx_dir, Some(("MAIYULAO_SHX_DIR", OsString::from("/new/shx"))));
-        assert_eq!(primary.ocr_sidecar.as_deref(), Some("/new/ocr"));
-
-        let blank = RuntimeConfig::from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then_some("  "));
-        assert_eq!(blank.ocr_sidecar, None);
     }
 
     #[test]
@@ -541,7 +530,7 @@ mod tests {
         assert!(cfg.mcp_structured);
         assert!(!cfg.verify_content);
         assert!(!cfg.polygonizer_legacy);
-        assert_eq!((&cfg.shx_dir, &cfg.ocr_sidecar), (&None, &None));
+        assert_eq!(cfg.shx_dir, None);
         assert!(!cfg.domain_lexicons_disabled && !cfg.project_consistency_disabled);
         assert_eq!(cfg.web_host, None);
         assert_eq!(cfg.web_port, None);

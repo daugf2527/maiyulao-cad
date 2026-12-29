@@ -4,7 +4,7 @@
 //! 1. [`project_graph`]: Multi-sheet `ProjectIR` relational join across `.dwg`/`.dxf`/`.dst`
 //!    drawing sets with dangling detail-callout and cross-sheet contradiction detection.
 //! 2. [`stroke_ocr`]: Dirty-CAD `TEXT == 0` exploded stroke-text spatial detector (`rstar`)
-//!    and deterministic JSON-RPC stdio sidecar OCR client.
+//!    producing geometric candidate ROIs for VLM crop-and-read handoff.
 //! 3. [`accore_bridge`]: Safe sandboxed headless host bridge for Windows `.arx`/`.dbx`/`.dll`/`.vlx`
 //!    plugins via `accoreconsole.exe` or `ZWCAD.exe /b`.
 //! 4. [`lisp_probe`]: Zero-I/O, step-budgeted pure-Rust read-only AutoLISP DXF-group-code
@@ -24,14 +24,16 @@ pub use lisp_probe::{
     eval_autolisp, eval_autolisp_with_config, LispConfig, LispError, LispEvalReport, LispSandbox,
     LispValue,
 };
+pub use process_tree::with_cancellation;
+#[cfg(unix)]
+pub use process_tree::InterruptiblePipe;
 pub use project_graph::{
     normalize_sheet_no, register_project_lexicon_hooks, ContradictionKind,
     CrossSheetContradiction, DanglingCalloutRef, DetailCallout, DetailCalloutLink,
-    DrawingNoSource, EquipmentMention, GlobalDesignParam, ProjectGraph, ProjectGraphError,
+    DrawingNoSource, EquipmentMention, ProjectGraph, ProjectGraphError,
     ProjectLexiconHooks, ScheduleDefinition, SheetCircle, SheetFacts, SheetMeta, SheetRecord,
     SheetSummary, SheetText,
 };
 pub use stroke_ocr::{
-    detect_exploded_stroke_text, ExplodedStrokeDiagnosis, RecoveredVirtualText, StrokeOcrConfig,
-    StrokeOcrError, StrokeOcrSidecarClient, TextRoiBox,
+    detect_exploded_stroke_text, ExplodedStrokeDiagnosis, StrokeOcrConfig, TextRoiBox,
 };

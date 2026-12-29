@@ -1603,7 +1603,7 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-sidecar/src/accore_bridge.rs", "build_accore_invocation"): 185,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "call_by_name"): 541,
     ("rust/crates/cad-sidecar/src/lisp_probe.rs", "eval_inner"): 350,
-    ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 306,
+    ("rust/crates/cad-sidecar/src/stroke_ocr.rs", "detect_exploded_stroke_text"): 292,
     ("rust/crates/cad-standards/src/dws_importer.rs", "check_document_against_standards_with_metrics"): 342,
     ("rust/crates/cad-standards/src/dws_importer.rs", "evaluate_single_compliance_rule"): 183,
     ("rust/crates/cad-standards/src/las_layer_state.rs", "parse_las_str"): 158,
