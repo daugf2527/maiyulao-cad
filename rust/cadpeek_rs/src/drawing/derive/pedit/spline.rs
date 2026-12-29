@@ -6,14 +6,65 @@ use crate::{
     CadError,
 };
 use acadrust::{entities::Spline, Vector3};
+use cad_kernel::ScaleContext;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_POINTS: usize = 4096;
-/// Values that agree this far, relatively, are the same after another program wrote them.
+/// Values that agree this far, relative to the extent of what is compared, are the same after
+/// another program wrote them.
 const SAME: f64 = 1e-9;
+/// Values that differ by no more than the round-off `writeback::close` allows for their own
+/// magnitude are the same however small the curve: the last bits a read back may change.
+const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
 
-fn same_point(a: &Vector3, b: &Vector3) -> bool {
-    close_tol(a.x, b.x, SAME) && close_tol(a.y, b.y, SAME) && close_tol(a.z, b.z, SAME)
+/// Sameness of the coordinates of one curve, or of the values of one knot vector. The tolerance
+/// follows the extent of what is compared rather than its distance from 0, so a curve far from
+/// the origin keeps its fine detail and a tiny curve is not judged at the size of one unit.
+#[derive(Clone, Copy)]
+struct Coincide(f64);
+
+impl Coincide {
+    /// For values that run over `span`.
+    fn over(span: f64) -> Self {
+        Self(ScaleContext::relative_span_eps(span, SAME))
+    }
+
+    /// For points: the longest side of their bounding box.
+    fn of<'a>(points: impl IntoIterator<Item = &'a Vector3>) -> Self {
+        let mut low = [f64::INFINITY; 3];
+        let mut high = [f64::NEG_INFINITY; 3];
+        for p in points {
+            for (axis, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                if v.is_finite() {
+                    low[axis] = low[axis].min(v);
+                    high[axis] = high[axis].max(v);
+                }
+            }
+        }
+        let span = (0..3)
+            .map(|axis| high[axis] - low[axis])
+            .filter(|side| side.is_finite())
+            .fold(0.0, f64::max);
+        Self::over(span)
+    }
+
+    fn value(self, a: f64, b: f64) -> bool {
+        a.is_finite()
+            && b.is_finite()
+            && (a - b).abs() <= self.0.max(ROUND_OFF * a.abs().max(b.abs()))
+    }
+
+    fn point(self, a: &Vector3, b: &Vector3) -> bool {
+        self.value(a.x, b.x) && self.value(a.y, b.y) && self.value(a.z, b.z)
+    }
+}
+
+/// Whether the last of `points` is at the place of the first one, judged at the size of them all.
+fn ends_meet(points: &[Vector3]) -> bool {
+    match (points.first(), points.last()) {
+        (Some(first), Some(last)) => Coincide::of(points).point(first, last),
+        _ => true,
+    }
 }
 
 /// Whether two knot vectors give the same spacing, whatever their start and scale.
@@ -34,7 +85,7 @@ fn same_knots(a: &[f64], b: &[f64]) -> bool {
 
 /// Whether the last fit point repeats the first one, which is how a closed spline states it.
 fn closing_repeat(sp: &Spline) -> bool {
-    sp.flags.closed && sp.fit_points.len() >= 3 && sp.fit_points.first() == sp.fit_points.last()
+    sp.flags.closed && sp.fit_points.len() >= 3 && ends_meet(&sp.fit_points)
 }
 
 /// The clamped cubic control points and knots through `points`, with one knot per inner fit
@@ -97,7 +148,8 @@ fn splice(points: &[Vector3], edits: &[FitEdit]) -> Result<Vec<Vector3>, CadErro
             finite(&point)?;
         }
     }
-    let level = points.windows(2).all(|p| p[0].z == p[1].z);
+    let same = Coincide::of(points);
+    let level = points.windows(2).all(|p| same.value(p[0].z, p[1].z));
     if !level && edits.iter().any(|e| e.insert.is_some()) {
         return Err(invalid(
             "cannot insert into a spline whose fit points differ in Z",
@@ -150,11 +202,12 @@ fn check_fit(points: &[Vector3], closed: bool) -> Result<(), CadError> {
         )));
     }
     let n = points.len();
-    let joined = closed && points[0] == points[n - 1];
-    if joined || points.windows(2).any(|p| p[0] == p[1]) {
+    let same = Coincide::of(points);
+    let joined = closed && ends_meet(points);
+    if joined || points.windows(2).any(|p| same.point(&p[0], &p[1])) {
         return Err(invalid("two fit points in a row are at the same place"));
     }
-    if !closed && n > 2 && points[0] == points[n - 1] {
+    if !closed && n > 2 && ends_meet(points) {
         return Err(invalid(
             "an open fit spline cannot end where it starts; set closed instead",
         ));
@@ -171,12 +224,13 @@ fn holds_another_curve(sp: &Spline) -> bool {
     let Ok((controls, knots)) = interpolate(sp, &sp.fit_points) else {
         return true;
     };
+    let same = Coincide::of(sp.control_points.iter().chain(&controls));
     sp.weights.iter().any(|&w| w != 1.0)
         || controls.len() != sp.control_points.len()
         || !controls
             .iter()
             .zip(&sp.control_points)
-            .all(|(a, b)| same_point(a, b))
+            .all(|(a, b)| same.point(a, b))
         || !same_knots(&knots, &sp.knots)
 }
 
@@ -215,8 +269,7 @@ fn refit(sp: &mut Spline, req: &Request, outcome: &mut Outcome) -> Result<(), Ca
         }
         return Ok(());
     }
-    let ends_meet = edited.len() > 2 && edited.first() == edited.last();
-    if closed && !was_closed && ends_meet {
+    if closed && !was_closed && edited.len() > 2 && ends_meet(&edited) {
         edited.pop();
         outcome.removed_closing_vertex = true;
     }
@@ -268,7 +321,7 @@ fn seam_twins(sp: &Spline) -> impl Fn(usize) -> Option<usize> {
     let joined = wrapped.is_none()
         && (sp.flags.closed || sp.flags.periodic)
         && m > 1
-        && sp.control_points.first() == sp.control_points.last();
+        && ends_meet(&sp.control_points);
     move |i| match wrapped {
         // `unwrapped` gives n > degree, so the copies at the start and the end never overlap.
         Some(n) if i < m - n => Some(i + n),
@@ -332,7 +385,8 @@ fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadErro
     if points == sp.control_points && weights == stored {
         return Ok(false);
     }
-    if points.windows(2).all(|p| p[0] == p[1]) {
+    let same = Coincide::of(&points);
+    if points.windows(2).all(|p| same.point(&p[0], &p[1])) {
         return Err(invalid("all control points would be at the same place"));
     }
     sp.control_points = points;
@@ -347,9 +401,15 @@ fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadErro
     Ok(true)
 }
 
+/// Whether the knots are evenly spaced, judged at the size of the whole knot range.
 fn even_steps(knots: &[f64]) -> bool {
+    let span = match (knots.first(), knots.last()) {
+        (Some(first), Some(last)) => last - first,
+        _ => 0.0,
+    };
+    let same = Coincide::over(span);
     let steps: Vec<f64> = knots.windows(2).map(|k| k[1] - k[0]).collect();
-    steps.iter().all(|&s| close_tol(s, steps[0], SAME))
+    steps.iter().all(|&s| same.value(s, steps[0]))
 }
 
 fn periodic_form(sp: &Spline) -> bool {
@@ -364,8 +424,7 @@ fn uniform_clamped(sp: &mut Spline) {
 /// Close a cubic spline smoothly through its control points, as the upstream writer stores a
 /// periodic spline: the same curve with clamped knots.
 fn close_controls(sp: &mut Spline) -> Result<(), CadError> {
-    let ends_meet = sp.control_points.first() == sp.control_points.last();
-    if !ends_meet {
+    if !ends_meet(&sp.control_points) {
         let n = sp.control_points.len();
         let mut periodic = sp.clone();
         periodic.flags.periodic = true;
@@ -416,6 +475,15 @@ fn periodic_controls(sp: &Spline) -> Option<Vec<Vector3>> {
     .then_some(points)
 }
 
+/// Whether control points `i` and `j` have the same weight. Weights have no unit, so they are
+/// compared relative to 1.
+fn same_weight(sp: &Spline, i: usize, j: usize) -> bool {
+    match (sp.weights.get(i), sp.weights.get(j)) {
+        (Some(&a), Some(&b)) => close_tol(a, b, SAME),
+        (a, b) => a == b,
+    }
+}
+
 /// How many control points a closed spline has if it stores its first ones again at the end.
 fn unwrapped(sp: &Spline) -> Option<usize> {
     let degree = usize::try_from(sp.degree).ok().filter(|&p| p > 0)?;
@@ -424,9 +492,9 @@ fn unwrapped(sp: &Spline) -> Option<usize> {
     if sp.knots.len() != m + degree + 1 {
         return None;
     }
+    let same = Coincide::of(&sp.control_points);
     let again = (0..degree).all(|i| {
-        same_point(&sp.control_points[i], &sp.control_points[n + i])
-            && sp.weights.get(i) == sp.weights.get(n + i)
+        same.point(&sp.control_points[i], &sp.control_points[n + i]) && same_weight(sp, i, n + i)
     });
     (sp.knots[1] > sp.knots[0] && even_steps(&sp.knots) && again).then_some(n)
 }
@@ -450,12 +518,10 @@ fn open_controls(sp: &mut Spline) -> Result<(), CadError> {
     sp.flags.closed = false;
     sp.flags.periodic = false;
     let line = cad_kernel::curves::eval_spline_3d(sp);
-    if let (Some(first), Some(last)) = (line.first(), line.last()) {
-        if same_point(first, last) {
-            return Err(invalid(
-                "cannot open this spline: its ends would still meet",
-            ));
-        }
+    if !line.is_empty() && ends_meet(&line) {
+        return Err(invalid(
+            "cannot open this spline: its ends would still meet",
+        ));
     }
     Ok(())
 }

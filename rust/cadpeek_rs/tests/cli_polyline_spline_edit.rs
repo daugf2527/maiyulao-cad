@@ -1335,8 +1335,13 @@ fn a_refit_that_replaces_another_stored_curve_is_reported() {
 
 /// A closed cubic as some programs store it: the first three control points again at the end.
 fn wrapped(steps: [f64; 4]) -> Spline {
+    wrapped_at(steps, (1., 0.))
+}
+
+/// `wrapped` at a scale and an offset from the origin.
+fn wrapped_at(steps: [f64; 4], extreme: (f64, f64)) -> Spline {
     let square = [[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
-    let mut sp = Spline::from_control_points(3, curve(&square));
+    let mut sp = Spline::from_control_points(3, placed(&square, extreme));
     let first = sp.control_points[..3].to_vec();
     sp.control_points.extend(first);
     let mut knot = -3.0;
@@ -1715,5 +1720,228 @@ fn not_a_number_from_the_script_engine_is_refused() {
         );
         assert!(!out.exists());
         assert_eq!(std::fs::read(&src).unwrap(), original);
+    }
+}
+
+/// Scales and offsets at the ends of what drawings hold: a curve at the size of units, the same
+/// curve 1e8 units from the origin (map coordinates) and a curve a million times smaller.
+const EXTREMES: [(f64, f64); 3] = [(1., 0.), (1., 1e8), (1e-6, 0.)];
+
+fn at([x, y]: [f64; 2], (scale, offset): (f64, f64)) -> [f64; 2] {
+    [x * scale + offset, y * scale + offset]
+}
+
+fn placed(points: &[[f64; 2]], extreme: (f64, f64)) -> Vec<Vector3> {
+    points
+        .iter()
+        .map(|&p| {
+            let [x, y] = at(p, extreme);
+            Vector3::new(x, y, 0.)
+        })
+        .collect()
+}
+
+/// `x`, not negative, `n` units in the last place further from 0: what writing it again in
+/// another program can change.
+fn ulps(x: f64, n: u64) -> f64 {
+    assert!(x >= 0.);
+    f64::from_bits(x.to_bits() + n)
+}
+
+/// A closed loop of control points whose last point is the first one, up to `seam`.
+fn joined_loop(extreme: (f64, f64), seam: impl Fn(f64) -> f64) -> Spline {
+    let points = [[10., 0.], [60., 50.], [10., 100.], [-40., 50.], [10., 0.]];
+    let mut controls = placed(&points, extreme);
+    controls[4].x = seam(controls[4].x);
+    let mut sp = Spline::from_control_points(3, controls);
+    sp.flags.closed = true;
+    sp
+}
+
+fn move_control(h: Handle, index: usize, to: [f64; 2]) -> Value {
+    json!([set(
+        h,
+        json!({"control_point_edits": [{"index": index, "move": to}]})
+    )])
+}
+
+#[test]
+fn a_seam_that_differs_by_round_off_moves_as_one_point_at_any_size_and_place() {
+    for extreme in EXTREMES {
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let (doc, h) = one(EntityType::Spline(joined_loop(extreme, |x| ulps(x, 3))));
+            let src = save(dir.path(), doc, format);
+            let before = spline(&read(&src), h);
+            let case = format!("{format:?} {extreme:?}");
+            assert_ne!(before.control_points[0], before.control_points[4], "{case}");
+            let to = at([-20., -20.], extreme);
+            for (index, copy) in [(0, 4), (4, 0)] {
+                let (out, report) = edit(&src, &format!("cv{index}"), move_control(h, index, to));
+                assert_eq!(degraded(&report), "[]", "{case} {index}");
+                let s = spline(&read(&out), h);
+                assert!(s.flags.closed, "{case} {index}");
+                assert_eq!(xy(&s.control_points)[index], to, "{case} {index}");
+                // Both ends move: the curve is still closed, exactly.
+                assert_eq!(s.control_points[copy], s.control_points[index], "{case} {index}");
+                assert_eq!(s.control_points[1..4], before.control_points[1..4], "{case}");
+            }
+            refused_with(
+                &src,
+                json!([set(
+                    h,
+                    json!({"control_point_edits": [
+                        {"index": 0, "move": to}, {"index": 4, "move": at([-30., -30.], extreme)}]})
+                )]),
+                "is changed twice",
+                true,
+            );
+            refused(&src, json!([set(h, json!({"closed": false}))]), "still meet");
+        }
+    }
+}
+
+#[test]
+fn ends_apart_by_more_than_round_off_are_two_points_and_open_at_any_size_and_place() {
+    for extreme in EXTREMES {
+        // A millionth of the size of the curve: far less than the old tolerance at 1e8 from
+        // the origin (0.1) and at a millionth of the size (1e-9), far more than round-off.
+        let gap = 1e-6 * 100. * extreme.0;
+        for format in FORMATS {
+            let dir = tempfile::tempdir().unwrap();
+            let (doc, h) = one(EntityType::Spline(joined_loop(extreme, |x| x + gap)));
+            let src = save(dir.path(), doc, format);
+            let before = spline(&read(&src), h);
+            let case = format!("{format:?} {extreme:?}");
+            let to = at([-20., -20.], extreme);
+            let (out, _) = edit(&src, "cv0", move_control(h, 0, to));
+            let s = spline(&read(&out), h);
+            assert_eq!(xy(&s.control_points)[0], to, "{case}");
+            assert_eq!(s.control_points[4], before.control_points[4], "{case}");
+            let (out, _) = edit(&src, "open", json!([set(h, json!({"closed": false}))]));
+            let s = spline(&read(&out), h);
+            assert!(!s.flags.closed && !s.flags.periodic, "{case}");
+            assert_eq!(s.control_points, before.control_points, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_wrapped_copy_is_judged_at_the_size_of_the_curve_not_its_place() {
+    for extreme in EXTREMES {
+        let to = at([-20., -20.], extreme);
+        // Point 1 is stored again as 5: a copy off by round-off is still the copy.
+        let mut sp = wrapped_at([1.; 4], extreme);
+        sp.control_points[5].x = ulps(sp.control_points[5].x, 3);
+        let (doc, h) = one(EntityType::Spline(sp));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let (out, _) = edit(&src, "copy", move_control(h, 1, to));
+        let s = spline(&read(&out), h);
+        assert_eq!(s.control_points[5], s.control_points[1], "{extreme:?}");
+        // Off by a millionth of the size of the curve, it is another point.
+        let mut sp = wrapped_at([1.; 4], extreme);
+        sp.control_points[5].x += 1e-6 * 100. * extreme.0;
+        let before = sp.control_points[5];
+        let (doc, h) = one(EntityType::Spline(sp));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let (out, _) = edit(&src, "other", move_control(h, 1, to));
+        let s = spline(&read(&out), h);
+        assert_eq!(xy(&s.control_points)[1], to, "{extreme:?}");
+        assert_eq!(s.control_points[5], before, "{extreme:?}");
+    }
+}
+
+#[test]
+fn a_refit_reports_a_stored_curve_a_little_off_at_any_size_and_place() {
+    for extreme in EXTREMES {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(Spline::from_fit_points(placed(
+            &FIT, extreme,
+        ))));
+        let src = save(dir.path(), doc, DXF);
+        let move_fit = |h: Handle, to: [f64; 2]| {
+            json!([set(
+                h,
+                json!({"fit_point_edits": [{"index": 1, "move": at(to, extreme)}]})
+            )])
+        };
+        // What this edit writes is the curve of its fit points.
+        let (out, _) = edit(&src, "refit", move_fit(h, [50., 90.]));
+        let own = spline(&read(&out), h);
+        assert_eq!(own.control_points.len(), FIT.len() + 2, "{extreme:?}");
+        // A millionth of the size of the curve: missed by the old tolerance at 1e8 from the
+        // origin and at a millionth of the size, far more than round-off.
+        let nudge = 1e-6 * 200. * extreme.0;
+        for by in [0., nudge] {
+            let mut sp = own.clone();
+            sp.control_points[2].y += by;
+            let dir = tempfile::tempdir().unwrap();
+            let (doc, h) = one(EntityType::Spline(sp));
+            let src = save(dir.path(), doc, DXF);
+            let back = move_fit(h, [50., 80.]);
+            let (_, report) = edit(&src, "back", back.clone());
+            if by == 0. {
+                assert_eq!(degraded(&report), "[]", "{extreme:?}");
+            } else {
+                assert!(
+                    degraded(&report).contains("spline_refit_replaced_stored_curve"),
+                    "{extreme:?} {report}"
+                );
+                refused_with(&src, back, "spline_refit_replaced_stored_curve", true);
+            }
+        }
+    }
+}
+
+#[test]
+fn fit_ends_that_differ_by_round_off_are_one_point_at_any_size_and_place() {
+    let loop_points = [[10., 10.], [50., 80.], [120., 10.], [200., 60.]];
+    for extreme in EXTREMES {
+        // The first fit point again at the end, up to round-off.
+        let mut fit = placed(&loop_points, extreme);
+        fit.push(Vector3::new(ulps(fit[0].x, 3), fit[0].y, 0.));
+        // Open, it closes without the repeat.
+        let (doc, h) = one(EntityType::Spline(Spline::from_fit_points(fit.clone())));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let before = spline(&read(&src), h);
+        assert_ne!(before.fit_points[0], before.fit_points[4], "{extreme:?}");
+        let (out, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+        assert_eq!(
+            report["changes"][0]["removed_closing_vertex"], true,
+            "{extreme:?} {report}"
+        );
+        let s = spline(&read(&out), h);
+        assert!(s.flags.closed, "{extreme:?}");
+        assert_eq!(s.fit_points.len(), 5, "{extreme:?}");
+        assert_eq!(s.fit_points[4], s.fit_points[0], "{extreme:?}");
+        // Open and asked for another edit, it is refused rather than left with no length
+        // between its ends.
+        refused(
+            &src,
+            json!([set(h, json!({"fit_point_edits": [{"index": 1, "move": at([50., 90.], extreme)}]}))]),
+            "cannot end where it starts",
+        );
+        // Closed, the last point is the repeat: an edit of point 0 moves both ends, and no
+        // second point is left next to the first.
+        let mut closed = Spline::from_fit_points(fit);
+        closed.flags.closed = true;
+        let (doc, h) = one(EntityType::Spline(closed));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        assert_ne!(spline(&read(&src), h).fit_points[0], spline(&read(&src), h).fit_points[4]);
+        let to = at([0., 0.], extreme);
+        let (out, _) = edit(
+            &src,
+            "moved",
+            json!([set(h, json!({"fit_point_edits": [{"index": 0, "move": to}]}))]),
+        );
+        let s = spline(&read(&out), h);
+        assert!(s.flags.closed, "{extreme:?}");
+        assert_eq!(s.fit_points.len(), 5, "{extreme:?}");
+        assert_eq!(xy(&s.fit_points)[0], to, "{extreme:?}");
+        assert_eq!(s.fit_points[4], s.fit_points[0], "{extreme:?}");
     }
 }
