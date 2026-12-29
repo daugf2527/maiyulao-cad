@@ -99,6 +99,44 @@ fn write_wall_proxy(path: &Path, text: &str) {
     std::fs::write(path, dxf).expect("write dxf");
 }
 
+#[test]
+fn proxy_labels_match_inspect_and_exclude_class_banners() {
+    let ws = hermetic_tempdir();
+    for (name, raw, expected) in [
+        ("annotation", r"{\C1;W1}", 1),
+        ("banner", "AecDbWall (AecArchBase70)", 0),
+    ] {
+        let input = ws.path().join(format!("{name}.dxf"));
+        let output = input.with_extension("png");
+        let labels = input.with_extension("json");
+        write_wall_proxy(&input, raw);
+        let info = inspect(&input);
+        let texts = info["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), expected, "{info}");
+        run(&[
+            "render",
+            path_str(&input),
+            "-o",
+            path_str(&output),
+            "--labels-json",
+            path_str(&labels),
+            "--max-px",
+            "512",
+            "--json",
+        ]);
+        let data: Value = serde_json::from_slice(&std::fs::read(labels).unwrap()).unwrap();
+        let items = data["labels"].as_array().unwrap();
+        assert_eq!(items.len(), texts.len(), "{data}");
+        if expected == 1 {
+            assert_eq!(items[0]["text"], "W1");
+            assert_eq!(items[0]["text"], texts[0]["text"]);
+            assert_eq!(items[0]["handle"], "101");
+            assert_eq!(items[0]["handle"], texts[0]["handle"]);
+            assert_eq!(items[0]["etype"], texts[0]["type"]);
+        }
+    }
+}
+
 /// The class banner means that the application drew a box in place of its object (#741).
 #[test]
 fn proxy_drawn_as_a_class_banner_needs_the_oda_fallback() {

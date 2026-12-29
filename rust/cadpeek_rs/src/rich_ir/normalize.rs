@@ -1346,6 +1346,21 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
+fn can_emit_text(e: &EntityType) -> bool {
+    matches!(
+        e,
+        EntityType::Text(_)
+            | EntityType::MText(_)
+            | EntityType::AttributeEntity(_)
+            | EntityType::Dimension(_)
+            | EntityType::Table(_)
+            | EntityType::MultiLeader(_)
+            | EntityType::Tolerance(_)
+            | EntityType::Unknown(_)
+            | EntityType::Extended(_)
+    )
+}
+
 pub(crate) fn should_skip_proxy_stub_text(
     trimmed: &str,
     is_placeholder: bool,
@@ -2948,10 +2963,9 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_proxy_real_graphics(
         &mut self,
         pf: &crate::fidelity_ext::ProxyFallback,
-        mat: SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
+        ctx: &EmitCtx<'_>,
     ) -> (bool, bool) {
+        let &EmitCtx { mat, style_id, clip_id, .. } = ctx;
         if pf.is_placeholder || (pf.polylines.is_empty() && pf.texts.is_empty()) {
             return (false, false);
         }
@@ -2986,7 +3000,8 @@ impl<'a> RichBuildCtx<'a> {
             .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
         let has_polylines = !pf.polylines.is_empty();
         for (tx, ty, th, txt) in &pf.texts {
-            let trimmed = txt.trim();
+            let clean = self.decode_ctx.strip_mtext(txt, "");
+            let trimmed = clean.trim();
             if trimmed.is_empty()
                 || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
                 || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
@@ -2995,21 +3010,26 @@ impl<'a> RichBuildCtx<'a> {
             }
             let (wx, wy) = mat.apply(*tx, *ty);
             let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
+            // An unusable proxy must not suppress a decoded label.
+            if !wx.is_finite() || !wy.is_finite() || !h.is_finite() || h <= 0.0 {
+                continue;
+            }
             self.primitives.push(RichPrimitive::PositionedText(Box::new(
                 crate::rich_ir::PositionedTextData {
                     text: trimmed.to_string(),
                     anchor_world: [wx, wy],
                     height_world: h,
                     width_factor: 0.85,
-                    rotation_rad: 0.0,
+                    // ProxyFallback supplies a 2D anchor, with no local baseline angle.
+                    rotation_rad: effective_text_rot(0.0, 1.0, &mat),
                     align_x: 0.0,
                     align_y: 0.0,
                     underlined: false,
                     primary_font: String::new(),
                     big_font: String::new(),
-                    etype: "PROXY",
-                    handle: None,
-                    is_label: false,
+                    etype: crate::proxy_text_etype(&pf.class_name),
+                    handle: ctx.handle_hex(),
+                    is_label: true,
                     label_group: None,
                     group_full_text: None,
                     group_anchor_world: None,
@@ -3328,19 +3348,7 @@ impl<'a> RichBuildCtx<'a> {
         let mat = SceneMat2D::projected(world);
 
         // Fast skip for `labels-json` text-only mode
-        if self.text_only
-            && !cad_kernel::is_insert(e)
-            && !matches!(
-                e,
-                EntityType::Text(_)
-                    | EntityType::MText(_)
-                    | EntityType::AttributeEntity(_)
-                    | EntityType::Dimension(_)
-                    | EntityType::Table(_)
-                    | EntityType::MultiLeader(_)
-                    | EntityType::Tolerance(_)
-            )
-        {
+        if self.text_only && !cad_kernel::is_insert(e) && !can_emit_text(e) {
             return self.skip_entity(e, "text_only");
         }
 
@@ -3524,20 +3532,7 @@ impl<'a> RichBuildCtx<'a> {
                 return;
             }
         }
-        if self.text_only
-            && !matches!(
-                e,
-                EntityType::Text(_)
-                    | EntityType::MText(_)
-                    | EntityType::AttributeEntity(_)
-                    | EntityType::Dimension(_)
-                    | EntityType::Table(_)
-                    | EntityType::MultiLeader(_)
-                    | EntityType::Tolerance(_)
-                    | EntityType::Unknown(_)
-                    | EntityType::Extended(_)
-            )
-        {
+        if self.text_only && !can_emit_text(e) {
             self.skip_entity(e, "text_only");
             return;
         }
@@ -5859,7 +5854,7 @@ impl<'a> RichBuildCtx<'a> {
                 // suppress decoded texts and real proxy strokes are never double-drawn.
                 let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
                 let (proxy_strokes, proxy_texts) = pf.as_ref().map_or((false, false), |p| {
-                    self.emit_proxy_real_graphics(p, mat, style_id, clip_id)
+                    self.emit_proxy_real_graphics(p, ctx)
                 });
                 let custom_ctx = CustomEmitCtx {
                     mat,
@@ -7767,6 +7762,8 @@ mod tests {
             block_protos: Default::default(),
         }
     }
+
+    mod proxy_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
