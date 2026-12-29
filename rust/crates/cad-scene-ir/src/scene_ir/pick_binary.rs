@@ -188,6 +188,213 @@ pub(super) fn encode_pick_binary_v1(
     Ok(buf)
 }
 
+struct PickOffsets {
+    sc: usize,
+    ec: usize,
+    pc: usize,
+    ptc: usize,
+    units_name_idx: usize,
+    to_meters_raw: f64,
+    rtc_x: f64,
+    rtc_y: f64,
+    la_off: usize,
+    ints_off: usize,
+    eps_off: usize,
+    pm_off: usize,
+    pbox_off: usize,
+    pps_off: usize,
+    coords_off: usize,
+    sends_off: usize,
+    blob_off: usize,
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, CadError> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| CadError::runtime("pick binary offset out of bounds"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_i32_le(buf: &[u8], off: usize) -> Result<i32, CadError> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| CadError::runtime("pick binary offset out of bounds"))?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+fn read_f32_le(buf: &[u8], off: usize) -> Result<f32, CadError> {
+    let bytes: [u8; 4] = buf
+        .get(off..off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| CadError::runtime("pick binary offset out of bounds"))?;
+    Ok(f32::from_le_bytes(bytes))
+}
+
+fn read_f64_le(buf: &[u8], off: usize) -> Result<f64, CadError> {
+    let bytes: [u8; 8] = buf
+        .get(off..off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| CadError::runtime("pick binary offset out of bounds"))?;
+    Ok(f64::from_le_bytes(bytes))
+}
+
+fn parse_pick_offsets(buf: &[u8]) -> Result<PickOffsets, CadError> {
+    if buf.len() < PICK_HEADER_BYTES || buf.get(0..4) != Some(&PICK_BINARY_MAGIC) {
+        return Err(CadError::runtime("invalid pick binary header"));
+    }
+    if read_u32_le(buf, 4)? != PICK_BINARY_VERSION {
+        return Err(CadError::runtime("unsupported pick binary version"));
+    }
+    let sc = read_u32_le(buf, 8)? as usize;
+    let ec = read_u32_le(buf, 12)? as usize;
+    let pc = read_u32_le(buf, 16)? as usize;
+    let ptc = read_u32_le(buf, 20)? as usize;
+    let units_name_idx = read_u32_le(buf, 24)? as usize;
+    let blob_len = read_u32_le(buf, 28)? as usize;
+    let to_meters_raw = read_f64_le(buf, 32)?;
+    let rtc_x = read_f64_le(buf, 40)?;
+    let rtc_y = read_f64_le(buf, 48)?;
+    let la_off = PICK_HEADER_BYTES;
+    let ints_off = la_off.checked_add(ec.checked_mul(16).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let ebox_off = ints_off.checked_add(ec.checked_mul(24).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let eps_off = ebox_off.checked_add(ec.checked_mul(16).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let pm_off = eps_off.checked_add((ec + 1).checked_mul(4).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let pbox_off = pm_off.checked_add(pc.checked_mul(16).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let pps_off = pbox_off.checked_add(pc.checked_mul(16).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let coords_off = pps_off.checked_add((pc + 1).checked_mul(4).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let sends_off = coords_off.checked_add(ptc.checked_mul(8).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    let blob_off = sends_off.checked_add(sc.checked_mul(4).ok_or_else(|| CadError::runtime("pick offset overflow"))?)
+        .ok_or_else(|| CadError::runtime("pick offset overflow"))?;
+    if blob_off.checked_add(blob_len) != Some(buf.len()) {
+        return Err(CadError::runtime("pick binary length mismatch"));
+    }
+    Ok(PickOffsets {
+        sc, ec, pc, ptc, units_name_idx, to_meters_raw, rtc_x, rtc_y,
+        la_off, ints_off, eps_off, pm_off, pbox_off, pps_off, coords_off, sends_off, blob_off,
+    })
+}
+
+fn read_pick_str<'a>(buf: &'a [u8], o: &PickOffsets, idx: usize) -> Result<&'a str, CadError> {
+    if idx >= o.sc {
+        return Err(CadError::runtime("pick string index out of bounds"));
+    }
+    let start = if idx == 0 { 0 } else { read_u32_le(buf, o.sends_off + (idx - 1) * 4)? as usize };
+    let end = read_u32_le(buf, o.sends_off + idx * 4)? as usize;
+    if start > end {
+        return Err(CadError::runtime("pick string range invalid"));
+    }
+    let slice = buf
+        .get(o.blob_off + start..o.blob_off + end)
+        .ok_or_else(|| CadError::runtime("pick string slice out of bounds"))?;
+    std::str::from_utf8(slice).map_err(|_| CadError::runtime("pick string is not valid UTF-8"))
+}
+
+fn read_pick_opt_str(buf: &[u8], o: &PickOffsets, idx: i32) -> Result<Option<String>, CadError> {
+    if idx < 0 {
+        return Ok(None);
+    }
+    Ok(Some(read_pick_str(buf, o, idx as usize)?.to_owned()))
+}
+
+fn read_world_bbox(buf: &[u8], off: usize, rtc_x: f64, rtc_y: f64) -> Result<[f64; 4], CadError> {
+    Ok([
+        f64::from(read_f32_le(buf, off)?) + rtc_x,
+        f64::from(read_f32_le(buf, off + 4)?) + rtc_y,
+        f64::from(read_f32_le(buf, off + 8)?) + rtc_x,
+        f64::from(read_f32_le(buf, off + 12)?) + rtc_y,
+    ])
+}
+
+pub(super) fn read_pick_rtc_origin(buf: &[u8]) -> Result<[f64; 2], CadError> {
+    let o = parse_pick_offsets(buf)?;
+    let _ = (o.units_name_idx, o.to_meters_raw);
+    Ok([o.rtc_x, o.rtc_y])
+}
+
+pub(super) fn pick_entity_parts_within_bbox(
+    buf: &[u8],
+    entity_idx: usize,
+    bbox: [f64; 4],
+) -> Result<bool, CadError> {
+    let o = parse_pick_offsets(buf)?;
+    if entity_idx >= o.ec {
+        return Err(CadError::runtime("pick entity index out of bounds"));
+    }
+    let p_start = read_u32_le(buf, o.eps_off + entity_idx * 4)? as usize;
+    let p_end = read_u32_le(buf, o.eps_off + (entity_idx + 1) * 4)? as usize;
+    if p_start > p_end || p_end > o.pc {
+        return Err(CadError::runtime("pick entity part range out of bounds"));
+    }
+    for pi in p_start..p_end {
+        let pb = read_world_bbox(buf, o.pbox_off + pi * 16, o.rtc_x, o.rtc_y)?;
+        if pb[0] >= bbox[0] && pb[1] >= bbox[1] && pb[2] <= bbox[2] && pb[3] <= bbox[3] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn decode_pick_entity_v1(
+    buf: &[u8],
+    entity_idx: usize,
+) -> Result<super::WebEntityDto, CadError> {
+    let o = parse_pick_offsets(buf)?;
+    if entity_idx >= o.ec {
+        return Err(CadError::runtime("pick entity index out of bounds"));
+    }
+    let la = o.la_off + entity_idx * 16;
+    let ints = o.ints_off + entity_idx * 24;
+    let length = read_f64_le(buf, la)?;
+    let area = read_f64_le(buf, la + 8)?;
+    let handle_hex = read_pick_opt_str(buf, &o, read_i32_le(buf, ints)?)?.unwrap_or_default();
+    let space = read_pick_opt_str(buf, &o, read_i32_le(buf, ints + 4)?)?;
+    let etype = read_pick_opt_str(buf, &o, read_i32_le(buf, ints + 8)?)?.unwrap_or_default();
+    let layer = read_pick_opt_str(buf, &o, read_i32_le(buf, ints + 12)?)?.unwrap_or_default();
+    let block = read_pick_opt_str(buf, &o, read_i32_le(buf, ints + 16)?)?;
+    let text = read_pick_opt_str(buf, &o, read_i32_le(buf, ints + 20)?)?;
+    let ebox = read_world_bbox(buf, o.ints_off + o.ec * 24 + entity_idx * 16, o.rtc_x, o.rtc_y)?;
+    let p_start = read_u32_le(buf, o.eps_off + entity_idx * 4)? as usize;
+    let p_end = read_u32_le(buf, o.eps_off + (entity_idx + 1) * 4)? as usize;
+    if p_start > p_end || p_end > o.pc {
+        return Err(CadError::runtime("pick entity part range out of bounds"));
+    }
+    let mut parts = Vec::with_capacity(p_end - p_start);
+    for pi in p_start..p_end {
+        let pm = o.pm_off + pi * 16;
+        let p_etype = read_pick_str(buf, &o, read_u32_le(buf, pm + 4)? as usize)?.to_owned();
+        let p_layer = read_pick_str(buf, &o, read_u32_le(buf, pm + 8)? as usize)?.to_owned();
+        let closed = (read_u32_le(buf, pm + 12)? & 1) != 0;
+        let p_bbox = read_world_bbox(buf, o.pbox_off + pi * 16, o.rtc_x, o.rtc_y)?;
+        let pt_start = read_u32_le(buf, o.pps_off + pi * 4)? as usize;
+        let pt_end = read_u32_le(buf, o.pps_off + (pi + 1) * 4)? as usize;
+        if pt_start > pt_end || pt_end > o.ptc {
+            return Err(CadError::runtime("pick part point range out of bounds"));
+        }
+        let mut points = Vec::with_capacity(pt_end - pt_start);
+        for ti in pt_start..pt_end {
+            let off = o.coords_off + ti * 8;
+            points.push([
+                f64::from(read_f32_le(buf, off)?) + o.rtc_x,
+                f64::from(read_f32_le(buf, off + 4)?) + o.rtc_y,
+            ]);
+        }
+        parts.push(super::WebPartDto { etype: p_etype, layer: p_layer, bbox: p_bbox, points, closed });
+    }
+    Ok(super::WebEntityDto {
+        handle_hex, space, etype, layer, bbox: ebox, text, length, area, block, parts,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
