@@ -167,7 +167,7 @@ fn r2010_dwg_drops_whole_table_roundtrip_carrier() {
         // this module can go.
         assert!(record_of(&reopen(&doc), table).is_some(), "{version:?}");
 
-        let native = prepare(&doc).expect("a merged whole table has a native form");
+        let native = prepare(&doc).unwrap().expect("a merged whole table has a native form");
         assert!(record_of(&native.doc, table).is_none(), "{version:?}");
         assert_eq!(table_objects(&native.doc), 0, "{version:?}");
         // Nothing else changes, the table record keeps its content and
@@ -203,7 +203,7 @@ fn fields_of_the_content_pass_to_the_table() {
     let foreign_owner = doc.header.named_objects_dict_handle;
     let other = add_field(&mut doc, foreign_owner);
 
-    let native = prepare(&doc).unwrap();
+    let native = prepare(&doc).unwrap().unwrap();
     assert_eq!(owner_of(&native.doc, handle), Some(table));
     assert_eq!(owner_of(&native.doc, other), Some(foreign_owner));
     // The model itself is never touched.
@@ -249,7 +249,7 @@ fn every_table_of_a_large_drawing_passes_its_own_fields() {
         })
         .collect();
 
-    let native = prepare(&doc).expect("every table is whole");
+    let native = prepare(&doc).unwrap().expect("every table is whole");
     assert_eq!(native.carriers.len(), TABLES);
     assert_eq!(table_objects(&native.doc), 0);
     for &(table, _, field) in &fields {
@@ -271,19 +271,19 @@ fn only_an_r2010_dwg_leaves_the_carrier_out() {
     let (doc, table) = through_dxf(DxfVersion::AC1018);
     assert!(record_of(&doc, table).is_none());
     assert_eq!(table_objects(&doc), 0);
-    assert!(prepare(&doc).is_none());
+    assert!(prepare(&doc).unwrap().is_none());
 
     // An R2007 drawing has the carrier, and a DWG before R2010 keeps it:
     // its table record has no room for the modern content.
     let (doc, table) = from_dxf(DxfVersion::AC1021);
     assert_eq!(table_objects(&doc), 2);
-    assert!(prepare(&doc).is_none());
+    assert!(prepare(&doc).unwrap().is_none());
 
     // Control: the very same drawing saved as R2010 has its carrier left
     // out, so the version alone decides.
     let mut r2010 = doc.clone();
     r2010.version = DxfVersion::AC1024;
-    let native = prepare(&r2010).expect("an R2010 DWG holds the table content itself");
+    let native = prepare(&r2010).unwrap().expect("an R2010 DWG holds the table content itself");
     assert!(record_of(&native.doc, table).is_none());
     assert_eq!(table_objects(&native.doc), 0);
 }
@@ -297,7 +297,7 @@ fn carriers_the_table_record_cannot_hold_are_kept() {
             content.rows.pop();
         }
     }
-    assert!(prepare(&doc).is_none());
+    assert!(prepare(&doc).unwrap().is_none());
     // A table marked broken whose record holds no breaks of its own: further
     // tables may draw rows it does not have, whatever integer holds the mark.
     for mark in [XRecordValue::Int16(1), XRecordValue::Int32(1)] {
@@ -308,7 +308,7 @@ fn carriers_the_table_record_cannot_hold_are_kept() {
             .find(|e| e.code == 70)
             .unwrap();
         flag.value = mark;
-        assert!(prepare(&doc).is_none());
+        assert!(prepare(&doc).unwrap().is_none());
     }
     // A content object some other record owns.
     let (mut doc, _) = from_dxf(DxfVersion::AC1027);
@@ -317,7 +317,7 @@ fn carriers_the_table_record_cannot_hold_are_kept() {
             content.common.owner_handle = Handle::NULL;
         }
     }
-    assert!(prepare(&doc).is_none());
+    assert!(prepare(&doc).unwrap().is_none());
 }
 
 #[test]
@@ -329,7 +329,7 @@ fn a_record_with_other_sections_keeps_them() {
     };
     x.entries.push(XRecordEntry::string(102, "ACAD_ROUNDTRIP_OTHER"));
     x.entries.push(XRecordEntry::int32(90, 7));
-    let native = prepare(&doc).unwrap();
+    let native = prepare(&doc).unwrap().unwrap();
     let Some(ObjectType::XRecord(kept)) = native.doc.objects.get(&record) else {
         panic!("record with another section must stay");
     };
@@ -364,7 +364,7 @@ fn a_broken_table_drawing_all_its_rows_drops_its_carrier() {
     };
     assert!(!model.break_options.is_empty(), "the reader must merge the breaks");
 
-    let native = prepare(&doc).expect("the record holds the breaks and every row");
+    let native = prepare(&doc).unwrap().expect("the record holds the breaks and every row");
     assert!(record_of(&native.doc, table).is_none());
     assert_eq!(table_objects(&native.doc), 0);
     let mut read = reopen(&native.doc);
@@ -380,7 +380,7 @@ fn a_broken_table_drawing_all_its_rows_drops_its_carrier() {
     // A part list (330) names further tables drawing rows of this one.
     let mut listed = doc.clone();
     push_to_section(&mut listed, table, XRecordEntry::handle(330, table));
-    assert!(prepare(&listed).is_none());
+    assert!(prepare(&listed).unwrap().is_none());
 }
 
 #[test]
@@ -397,16 +397,16 @@ fn a_section_pointing_past_its_content_and_geometry_keeps_its_carrier() {
     ] {
         let mut doc = doc.clone();
         push_to_section(&mut doc, table, extra);
-        assert!(prepare(&doc).is_none());
+        assert!(prepare(&doc).unwrap().is_none());
     }
     // Control: the section as the DXF has it.
-    assert!(prepare(&doc).is_some());
+    assert!(prepare(&doc).unwrap().is_some());
 }
 
 #[test]
 fn align_refuses_a_saved_drawing_that_kept_the_carrier() {
     let (doc, table) = from_dxf(DxfVersion::AC1027);
-    let native = prepare(&doc).unwrap();
+    let native = prepare(&doc).unwrap().unwrap();
     let mut read = reopen(&doc);
     let err = native.align(&doc, &mut read).unwrap_err();
     assert!(err.to_string().contains("roundtrip record kept"), "{err}");
@@ -435,4 +435,62 @@ fn dxf_sourced_table_saves_as_r2010_dwg_without_carrier() {
     assert!(record_of(&saved, table).is_none());
     assert_eq!(table_objects(&saved), 0);
     assert!(matches!(saved.get_entity(table), Some(EntityType::Table(_))));
+}
+
+#[test]
+fn the_native_copy_is_charged_to_the_memory_budget() {
+    let (doc, table) = from_dxf(DxfVersion::AC1024);
+    let estimate = crate::doc_loader::estimate_doc_bytes_for_doc(0, &doc);
+    assert!(estimate > 0, "a drawing with a table has a resident size");
+    let native = prepare(&doc).unwrap().expect("a merged whole table has a native form");
+    // Other tests may hold reservations of their own, never fewer.
+    assert!(
+        crate::memory_budget::current_total_reserved() >= estimate,
+        "the copy must stay charged while it lives"
+    );
+    assert!(record_of(&native.doc, table).is_none());
+}
+
+#[test]
+fn a_native_copy_over_the_budget_is_refused_before_it_is_made() {
+    let (doc, _) = from_dxf(DxfVersion::AC1027);
+    let err = crate::memory_budget::with_test_limit(1, || prepare(&doc))
+        .expect_err("a one-byte budget holds no copy of the drawing");
+    assert!(matches!(err, CadError::ResourceLimit { memory_budget: true, .. }), "{err:?}");
+    assert!(err.to_string().contains("DWG table roundtrip projection"), "{err}");
+    // The same drawing is copied once the budget holds it.
+    assert!(prepare(&doc).unwrap().is_some());
+}
+
+#[test]
+fn a_drawing_without_carriers_to_drop_reserves_nothing() {
+    // Nothing is copied, so even a one-byte budget is enough.
+    let (r2007, _) = from_dxf(DxfVersion::AC1021);
+    let empty = CadDocument::with_version(DxfVersion::AC1027);
+    crate::memory_budget::with_test_limit(1, || {
+        assert!(prepare(&r2007).unwrap().is_none());
+        assert!(prepare(&empty).unwrap().is_none());
+    });
+}
+
+#[test]
+fn a_budget_refusal_fails_the_dwg_write_and_publishes_nothing() {
+    let (doc, _) = from_dxf(DxfVersion::AC1027);
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("table.dwg");
+    let err = crate::memory_budget::with_test_limit(1, || {
+        super::super::publish_document_checked_typed(
+            &out,
+            true,
+            super::super::PublishMode::CreateNew,
+            None,
+            &doc,
+            |_| Ok(()),
+        )
+    })
+    .expect_err("the native copy does not fit a one-byte budget");
+    assert!(matches!(err, CadError::ResourceLimit { memory_budget: true, .. }), "{err:?}");
+    assert!(err.to_string().contains("DWG table roundtrip projection"), "{err}");
+    assert!(!out.exists(), "a refused write must leave no drawing behind");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no staged file is left");
 }

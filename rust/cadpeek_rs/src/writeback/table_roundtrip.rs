@@ -201,13 +201,17 @@ fn carrier(
 pub(super) struct Native {
     pub doc: CadDocument,
     carriers: Vec<Carrier>,
+    /// The copy lives beside the model until its readback is aligned, so it
+    /// is charged to the working-set budget, as the annotation storage form is.
+    _budget: crate::memory_budget::Reservation<'static>,
 }
 
 /// The native form of a drawing written as a DWG from R2010 on, if it differs
-/// from the drawing.
-pub(super) fn prepare(doc: &CadDocument) -> Option<Native> {
+/// from the drawing. The copy is reserved before it is made: a drawing whose
+/// copy exceeds the working-set budget is refused, never copied unaccounted.
+pub(super) fn prepare(doc: &CadDocument) -> Result<Option<Native>, CadError> {
     if doc.version < DxfVersion::AC1024 {
-        return None;
+        return Ok(None);
     }
     let tables: Vec<_> = doc
         .entities()
@@ -217,7 +221,7 @@ pub(super) fn prepare(doc: &CadDocument) -> Option<Native> {
         })
         .collect();
     if tables.is_empty() {
-        return None;
+        return Ok(None);
     }
     // One pass over the objects, however many tables the drawing has.
     let mut fields_of: HashMap<Handle, Vec<Handle>> = HashMap::new();
@@ -239,17 +243,22 @@ pub(super) fn prepare(doc: &CadDocument) -> Option<Native> {
     }
     carriers.retain(|c| std::iter::once(&c.record).chain(&c.owned).all(|h| claims[h] == 1));
     if carriers.is_empty() {
-        return None;
+        return Ok(None);
     }
     carriers.sort_by_key(|c| c.table);
+    let budget = crate::memory_budget::reserve_typed(
+        "DWG table roundtrip projection",
+        crate::doc_loader::estimate_doc_bytes_for_doc(0, doc),
+    )?;
     let mut native = doc.clone();
     for c in &carriers {
         strip(&mut native, c);
     }
-    Some(Native {
+    Ok(Some(Native {
         doc: native,
         carriers,
-    })
+        _budget: budget,
+    }))
 }
 
 fn strip(doc: &mut CadDocument, c: &Carrier) {

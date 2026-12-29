@@ -321,7 +321,7 @@ impl<'a> WritebackTransaction<'a> {
         // An R2010+ DWG holds a table's content in its record, not in the DXF
         // roundtrip carriers the pinned acadrust would still write (#853).
         let native = if is_dwg {
-            table_roundtrip::prepare(encoded)
+            table_roundtrip::prepare(encoded)?
         } else {
             None
         };
