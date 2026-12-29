@@ -1361,31 +1361,6 @@ fn can_emit_text(e: &EntityType) -> bool {
     )
 }
 
-pub(crate) fn should_skip_proxy_stub_text(
-    trimmed: &str,
-    is_placeholder: bool,
-    has_polylines: bool,
-) -> bool {
-    !is_placeholder
-        && has_polylines
-        && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
-}
-
-pub(crate) fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
-    let raw = if th.is_finite() && th.abs() > 1e-12 {
-        th.abs() * scale_est
-    } else {
-        match bbox_h {
-            Some(bh) if bh.is_finite() && bh > 1e-12 => bh * 0.15,
-            _ => 0.0,
-        }
-    };
-    match bbox_h {
-        Some(bh) if bh.is_finite() && bh > 1e-12 => raw.min(bh * 0.25),
-        _ => raw,
-    }
-}
-
 fn resolve_entity_color(
     color: Color,
     eff_layer_lower: &str,
@@ -2995,33 +2970,16 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
         }
-        let bbox_h = pf
-            .bounds
-            .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
-        let has_polylines = !pf.polylines.is_empty();
-        for (tx, ty, th, txt) in &pf.texts {
-            let clean = self.decode_ctx.strip_mtext(txt, "");
-            let trimmed = clean.trim();
-            if trimmed.is_empty()
-                || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
-                || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
-            {
-                continue;
-            }
-            let (wx, wy) = mat.apply(*tx, *ty);
-            let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
-            // An unusable proxy must not suppress a decoded label.
-            if !wx.is_finite() || !wy.is_finite() || !h.is_finite() || h <= 0.0 {
-                continue;
-            }
+        // Inspect and scene IR admit proxy texts by this same rule.
+        let annotations = pf.annotations(&mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
             self.primitives.push(RichPrimitive::PositionedText(Box::new(
                 crate::rich_ir::PositionedTextData {
-                    text: trimmed.to_string(),
-                    anchor_world: [wx, wy],
-                    height_world: h,
+                    text: ann.text,
+                    anchor_world: ann.anchor_world,
+                    height_world: ann.height_world,
                     width_factor: 0.85,
-                    // ProxyFallback supplies a 2D anchor, with no local baseline angle.
-                    rotation_rad: effective_text_rot(0.0, 1.0, &mat),
+                    rotation_rad: ann.rotation_rad,
                     align_x: 0.0,
                     align_y: 0.0,
                     underlined: false,

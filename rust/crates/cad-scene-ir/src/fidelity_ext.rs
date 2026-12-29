@@ -25,6 +25,11 @@ pub use cad_kernel::request_ctx::{
     ExternalXrefsGuard,
 };
 
+mod proxy_annotation;
+pub use proxy_annotation::{
+    cap_proxy_text_height, should_skip_proxy_stub_text, ProxyAnnotation, ProxyAnnotations,
+};
+
 /// Default maximum recursion depth when resolving nested external references.
 pub const DEFAULT_XREF_MAX_DEPTH: usize = 4;
 

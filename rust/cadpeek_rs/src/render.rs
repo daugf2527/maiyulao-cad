@@ -4632,7 +4632,7 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};

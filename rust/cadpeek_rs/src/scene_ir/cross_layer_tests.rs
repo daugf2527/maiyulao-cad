@@ -246,6 +246,90 @@ fn structured_proxy_rich_ir_positions_rtext_anchor() {
     )));
 }
 
+/// Render, inspect and scene IR admit proxy annotations by one rule: zero-height and stub
+/// texts never surface in any of them, and a real one carries the same placement everywhere.
+#[test]
+fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
+    use crate::scene_ir::spatial::Representation;
+    use std::f64::consts::FRAC_PI_2;
+
+    let mut doc = CadDocument::new();
+    let mut blk = BlockRecord::new("PROXY_BLK");
+    for (class, codes) in [
+        // A single anchor with no height and a flat extent: nothing usable to draw.
+        ("ZERO_NOTE", vec![(10, "5"), (20, "5"), (1, "Z1")]),
+        // An application stub label next to real proxy strokes.
+        (
+            "STUB_NOTE",
+            vec![(10, "0"), (20, "0"), (10, "40"), (20, "0"), (40, "2.5"), (1, "AcDbStubLabel")],
+        ),
+        // 20 units tall inside an 8 unit tall proxy: capped to a quarter of the extent.
+        (
+            "REAL_NOTE",
+            vec![(10, "0"), (20, "100"), (10, "40"), (20, "108"), (40, "20"), (1, r"{\C1;W1}")],
+        ),
+    ] {
+        let mut obj = acadrust::entities::UnknownEntity::new(class);
+        obj.raw_dxf_codes = Some(codes.into_iter().map(|(c, v)| (c, v.to_string())).collect());
+        let h = doc.add_entity(EntityType::Unknown(obj)).unwrap();
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&eh| eh != h);
+        }
+        blk.entity_handles.push(h);
+    }
+    doc.block_records.add(blk).unwrap();
+    let mut ins = Insert::new("PROXY_BLK", Vector3::new(1000.0, 0.0, 0.0));
+    ins.rotation = FRAC_PI_2;
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    let labels: Vec<_> = rich
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            crate::rich_ir::RichPrimitive::PositionedText(t) if t.is_label => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["W1"]);
+    let label = labels[0];
+    assert!(near(label.anchor_world[0], 900.0) && near(label.anchor_world[1], 0.0), "{label:?}");
+    assert!(near(label.height_world, 2.0), "{label:?}");
+    assert!(near(label.rotation_rad, FRAC_PI_2), "{label:?}");
+
+    let insp = crate::inspect_doc_rs("", &doc, crate::ProbeInfo::default(), "Model", false)
+        .expect("inspect_doc_rs");
+    let texts: Vec<_> = insp
+        .texts
+        .iter()
+        .filter(|t| ["Z1", "AcDbStubLabel", "W1"].contains(&t.text.as_str()))
+        .collect();
+    assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["W1"]);
+    let (x, y, h) = (texts[0].x, texts[0].y, texts[0].height);
+    assert!(near(x, 900.0) && near(y, 0.0) && near(h, 2.0), "inspect W1 at ({x}, {y}) h={h}");
+    assert_eq!(texts[0].etype, label.etype);
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let proxy_texts: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.representation == Representation::ProxyText)
+        .collect();
+    assert_eq!(
+        proxy_texts.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>(),
+        ["W1"]
+    );
+    let row = proxy_texts[0];
+    assert!(near(row.points[0][0], 900.0) && near(row.points[0][1], 0.0), "{row:?}");
+    assert!(near(row.height, 2.0), "{row:?}");
+    assert!(near(row.rotation_deg, 90.0), "{row:?}");
+    assert_eq!(row.etype, label.etype);
+    // The bbox follows the rotated baseline: the text runs up from the anchor.
+    assert!(near(row.bbox[2], 900.0) && row.bbox[3] - row.bbox[1] >= 1.0, "{row:?}");
+}
+
 fn make_temp_dir(tag: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
