@@ -76,6 +76,23 @@ impl DrawingScaleContext {
         struct TextHeightSink {
             text_hs: Vec<f64>,
         }
+        /// Sample the glyph height measured on the transformed baseline normal, the same
+        /// value scene IR reports, instead of a direction-blind mean scale (#1057).
+        fn push_world_text_height(
+            out: &mut Vec<f64>,
+            mat: &cad_kernel::mat2d::KernelMat2D,
+            normal: acadrust::types::Vector3,
+            rot: f64,
+            h: f64,
+        ) {
+            if !h.is_finite() || h.abs() <= 1e-6 {
+                return;
+            }
+            let world_h = cad_kernel::mat2d::effective_text_height_wcs(mat, normal, rot, h);
+            if world_h.is_finite() && world_h > 0.0 {
+                out.push(world_h);
+            }
+        }
         impl<'a> cad_kernel::expander::SceneSink<'a> for TextHeightSink {
             fn on_entity(
                 &mut self,
@@ -84,17 +101,21 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return cad_kernel::WalkControl::Stop;
                 }
-                let raw_h = match visit.entity {
-                    EntityType::Text(t) => Some(t.height),
-                    EntityType::MText(m) => Some(m.height),
-                    EntityType::AttributeEntity(a) if !a.flags.invisible => Some(a.height),
+                // (height, OCS normal, baseline angle): MTEXT direction is already WCS.
+                let raw = match visit.entity {
+                    EntityType::Text(t) => Some((t.height, t.normal, t.rotation)),
+                    EntityType::MText(m) => Some((
+                        m.height,
+                        acadrust::types::Vector3::UNIT_Z,
+                        crate::mtext_layout::mtext_rotation(m),
+                    )),
+                    EntityType::AttributeEntity(a) if !a.flags.invisible => {
+                        Some((a.height, a.normal, a.rotation))
+                    }
                     _ => None,
                 };
-                if let Some(h) = raw_h {
-                    if h.is_finite() && h.abs() > 1e-6 {
-                        let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                        self.text_hs.push(h.abs() * scale_est);
-                    }
+                if let Some((h, normal, rot)) = raw {
+                    push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
                 }
                 if self.text_hs.len() >= 2048 {
                     cad_kernel::WalkControl::Stop
@@ -107,11 +128,9 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return;
                 }
-                let h = visit.attrib.height;
-                if h.is_finite() && h.abs() > 1e-6 {
-                    let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                    self.text_hs.push(h.abs() * scale_est);
-                }
+                let a = visit.attrib;
+                let (h, normal, rot) = (a.height, a.normal, a.rotation);
+                push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
             }
         }
         let mut sink = TextHeightSink {
@@ -239,12 +258,27 @@ pub fn resolve_field_object_text_with_ctx(
     depth: usize,
 ) -> String {
     let mut visited = std::collections::HashSet::new();
-    resolve_field_object_text_with_ctx_rec(doc, decode_ctx, h, depth, &mut visited)
+    resolve_field_object_text_with_ctx_rec(doc, Some(decode_ctx), h, depth, &mut visited)
 }
 
+/// Cached FIELD value exactly as stored, without decoding it as MTEXT.
+///
+/// The caller decodes it once with the syntax of the entity hosting the field: a
+/// FileName field in a single-line TEXT/ATTRIB is a literal `C:\Projects\…` path,
+/// whereas the same `\P` in an MTEXT host is a paragraph break.
+pub(crate) fn resolve_field_object_raw_text(
+    doc: &CadDocument,
+    h: Handle,
+    depth: usize,
+) -> String {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_object_text_with_ctx_rec(doc, None, h, depth, &mut visited)
+}
+
+/// `decode_ctx` set: every cached value is decoded as MTEXT; `None`: values stay raw.
 fn resolve_field_object_text_with_ctx_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    decode_ctx: Option<&crate::decode_ctx::DocDecodeCtx>,
     h: Handle,
     depth: usize,
     visited: &mut std::collections::HashSet<Handle>,
@@ -253,13 +287,17 @@ fn resolve_field_object_text_with_ctx_rec(
     if depth > MAX_FIELD_OBJECT_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
+    let cached = |raw: &str| match decode_ctx {
+        Some(ctx) => ctx.strip_mtext(raw, ""),
+        None => raw.to_string(),
+    };
     let res = match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
-            let s = decode_ctx.strip_mtext(&f.value_string, "");
+            let s = cached(&f.value_string);
             if !s.is_empty() {
                 s
             } else {
-                let d = decode_ctx.strip_mtext(f.value.display(), "");
+                let d = cached(f.value.display());
                 if !d.is_empty() {
                     d
                 } else if matches!(
@@ -675,32 +713,22 @@ pub fn format_dim_override_text(ov: &str, meas: f64) -> String {
     crate::resolve_dimension_override_text(ov, meas, "")
 }
 
+/// Group 11 is optional. An explicit (0, 0) is a valid anchor or second endpoint.
+pub(crate) fn text_alignment_point(t: &acadrust::entities::Text) -> Option<acadrust::Vector3> {
+    match t.horizontal_alignment {
+        TextHorizontalAlignment::Left
+            if !matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) => None,
+        _ => t.alignment_point,
+    }
+}
+
 pub fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
-    let use_ap = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => true,
-        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => false,
-        _ => matches!(
-            t.vertical_alignment,
-            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-        ),
-    };
-    let pt = if use_ap {
-        if let Some(ap) = t.alignment_point {
-            if ap.x.abs() > 1e-6
-                || ap.y.abs() > 1e-6
-                || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-            {
-                ap
-            } else {
-                t.insertion_point
-            }
-        } else {
-            t.insertion_point
-        }
-    } else {
-        t.insertion_point
+    let pt = match t.horizontal_alignment {
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => t.insertion_point,
+        _ => text_alignment_point(t).unwrap_or(t.insertion_point),
     };
     cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }

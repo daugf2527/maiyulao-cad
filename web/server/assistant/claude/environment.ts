@@ -89,13 +89,27 @@ export function cleanEnvironment(
   }
 }
 
-const CLOUDS = { CLAUDE_CODE_USE_BEDROCK: 'Amazon Bedrock', CLAUDE_CODE_USE_VERTEX: 'Google Vertex AI', CLAUDE_CODE_USE_FOUNDRY: 'Microsoft Foundry' }
+/** In the order in which Claude Code picks one when more than one is on, each with the name of the address that leads its questions elsewhere. */
+const CLOUDS = [
+  { use: 'CLAUDE_CODE_USE_BEDROCK', name: 'Amazon Bedrock', address: 'ANTHROPIC_BEDROCK_BASE_URL' },
+  { use: 'CLAUDE_CODE_USE_FOUNDRY', name: 'Microsoft Foundry', address: 'ANTHROPIC_FOUNDRY_BASE_URL' },
+  { use: 'CLAUDE_CODE_USE_VERTEX', name: 'Google Vertex AI', address: 'ANTHROPIC_VERTEX_BASE_URL' },
+]
 const isOn = (value = '') => /^(?:1|true|yes|on)$/i.test(value.trim())
 
-/** The name of the service when it is not Anthropic's own, so the page can say where names and texts go. */
+/** Without the path and a password that may be in it. Claude Code sends nothing to an address that is not valid. */
+const hostOf = (address = '') => (URL.canParse(address) ? new URL(address).host : undefined)
+
+/**
+ * The name of the service when it is not Anthropic's own, so the page can say where names and texts go. The person agrees
+ * to this name, so it has to change whenever they go to another place.
+ */
 export function serviceHost(environment: Names): string | undefined {
-  const cloud = Object.entries(CLOUDS).find(([name]) => isOn(environment[name]))
-  if (cloud) return cloud[1]
+  const cloud = CLOUDS.find(({ use }) => isOn(environment[use]))
+  if (cloud) {
+    const host = hostOf(environment[cloud.address])
+    return host ? `${cloud.name} (${host})` : cloud.name
+  }
   const address = environment.ANTHROPIC_BASE_URL
-  return address && leadsElsewhere(address) && URL.canParse(address) ? new URL(address).host : undefined
+  return leadsElsewhere(address) ? hostOf(address) : undefined
 }

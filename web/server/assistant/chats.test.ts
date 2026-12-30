@@ -865,6 +865,12 @@ test('nothing goes to a service that the person did not agree to', async () => {
   assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello'))?.code, 'AI_OTHER_SERVICE')
   assert.equal(starts().length, count, 'the program did not start')
   assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'ai.example.com' })), undefined)
+  // A yes to a cloud is not a yes to another server that stands in front of it.
+  writeFileSync(settings, JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_BEDROCK_BASE_URL: 'https://gateway.example.com' } }))
+  const before = starts().length
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'Amazon Bedrock' }))?.code, 'AI_OTHER_SERVICE')
+  assert.equal(starts().length, before, 'the program did not start')
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'Amazon Bedrock (gateway.example.com)' })), undefined)
   rmSync(settings)
   assert.equal((await send(doc, randomUUID(), 'Hello', { service: 3 })).status, 422)
 })
