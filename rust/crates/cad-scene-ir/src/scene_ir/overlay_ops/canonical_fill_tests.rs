@@ -1,6 +1,8 @@
-//! `canonical_fill_metrics`: a fill is measured as the even-odd region both painters draw from
-//! `cad_kernel::canonical_fill_rings` (#1030, #1156), resolved by `i_overlay` rather than by
-//! a hand-rolled solver in `cad-kernel`.
+//! `canonical_fill_metrics`: a fill is measured as the region both painters draw from
+//! `cad_kernel::canonical_fill_rings` under the fill's own rule (#1030, #1156), resolved by
+//! `i_overlay` rather than by a hand-rolled solver in `cad-kernel`. Which primitives count as
+//! fills is decided by `RichPrimitive::canonical_metrics` in `cadpeek_rs`, whose tests cover the
+//! real closed-polyline and wipeout projections.
 
 use super::*;
 use cad_kernel::{
@@ -44,7 +46,7 @@ fn crossing_hole_chain_is_measured_by_parity_in_every_order() {
         let CanonicalGeometry::Polygons { polygons } = &geometry else { unreachable!() };
         // Shell minus holes (76 - 32 - 2) no longer describes the painted region.
         assert_eq!(canonical_polygons_area(polygons), 42., "{order:?}");
-        let (length, area) = canonical_fill_metrics(&geometry);
+        let (length, area) = canonical_fill_metrics(&geometry, PathFillRule::EvenOdd);
         assert_eq!(length, 40. + 24. + 6., "{order:?}");
         // Even-odd parity: A 76, less the 20 of P inside A, plus the 12 of P beyond A, less C's 2.
         assert_area(area, 66., &format!("{order:?}"));
@@ -62,7 +64,7 @@ fn rings_crossing_through_shared_points_are_measured_by_parity() {
             let rings: Vec<_> = order.iter().map(|&i| rings[i].clone()).collect();
             let geometry = fill(&rings);
             assert_eq!(canonical_fill_rings(&geometry).len(), 2, "{rings:?}");
-            assert_area(canonical_fill_metrics(&geometry).1, parity, &format!("{rings:?}"));
+            assert_area(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd).1, parity, &format!("{rings:?}"));
         }
     }
 }
@@ -79,9 +81,12 @@ fn every_lobe_of_a_self_crossing_ring_is_filled() {
         let CanonicalGeometry::Polygons { polygons } = &geometry else { unreachable!() };
         assert_eq!(polygons, &[CanonicalPolygon { exterior: ring.clone(), holes: Vec::new() }]);
         assert_eq!(canonical_fill_rings(&geometry), [ring.clone()]);
-        let (length, area) = canonical_fill_metrics(&geometry);
-        assert_eq!(length, canonical_geometry_metrics(&geometry).0, "{ring:?}");
-        assert_area(area, parity, &format!("{ring:?}"));
+        // Each lobe winds once, one way or the other, so non-zero fills them both as well.
+        for rule in [PathFillRule::EvenOdd, PathFillRule::NonZero] {
+            let (length, area) = canonical_fill_metrics(&geometry, rule);
+            assert_eq!(length, canonical_geometry_metrics(&geometry).0, "{ring:?}");
+            assert_area(area, parity, &format!("{rule:?} {ring:?}"));
+        }
     }
 }
 
@@ -99,13 +104,13 @@ fn nested_rings_crossing_a_notch_keep_every_ring_and_measure_by_parity() {
     let painted = canonical_fill_rings(&geometry);
     assert_eq!(painted.len(), rings.len());
     assert!(rings.iter().all(|ring| painted.contains(ring)));
-    assert_area(canonical_fill_metrics(&geometry).1, 7440., "notch chain");
+    assert_area(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd).1, 7440., "notch chain");
 }
 
 #[test]
-fn boundary_disjoint_and_non_fill_geometry_keep_the_kernel_metrics_exactly() {
+fn boundary_disjoint_fills_and_non_polygon_geometry_keep_the_kernel_metrics_exactly() {
     // Controls never reach the overlay: a square, a square with a hole, an island in a hole
-    // beside a separate piece, and a closed polyline (not a fill).
+    // beside a separate piece, and geometry that is not `Polygons` at all.
     let island = [square(0., 0., 10.), square(2., 2., 6.), square(4., 4., 2.), square(20., 0., 3.)];
     for (geometry, area) in [
         (fill(&[square(0., 0., 10.)]), 100.),
@@ -115,7 +120,7 @@ fn boundary_disjoint_and_non_fill_geometry_keep_the_kernel_metrics_exactly() {
         (fill(&[]), 0.),
     ] {
         let kernel = canonical_geometry_metrics(&geometry);
-        assert_eq!(canonical_fill_metrics(&geometry), kernel, "{geometry:?}");
+        assert_eq!(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd), kernel, "{geometry:?}");
         assert_eq!(kernel.1, area, "{geometry:?}");
     }
 }
@@ -132,7 +137,7 @@ fn touching_rings_measure_the_same_area_either_way() {
     ] {
         let geometry = fill(&rings);
         assert_eq!(canonical_geometry_metrics(&geometry).1, area, "{rings:?}");
-        assert_area(canonical_fill_metrics(&geometry).1, area, &format!("{rings:?}"));
+        assert_area(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd).1, area, &format!("{rings:?}"));
     }
 }
 
@@ -143,5 +148,33 @@ fn non_finite_rings_are_left_out_of_the_parity_region() {
     let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
     let geometry = fill(&[vec![[f64::NAN, f64::INFINITY]], bow_tie.clone(), Vec::new()]);
     assert_eq!(canonical_fill_rings(&geometry), [bow_tie]);
-    assert_area(canonical_fill_metrics(&geometry).1, 50., "bow tie beside non-finite rings");
+    assert_area(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd).1, 50., "bow tie beside non-finite rings");
+}
+
+#[test]
+fn non_zero_fills_measure_their_winding_region_not_parity() {
+    // Same-direction nesting winds twice inside the inner square and overlapping squares paint
+    // their union under non-zero, so shell minus holes (64, 200) and even-odd (64, 150) both
+    // miss the painted 100 and 175.
+    let nested = [square(0., 0., 10.), square(2., 2., 6.)];
+    let overlapping = [square(0., 0., 10.), square(5., 5., 10.)];
+    for (rings, kernel, even_odd, non_zero) in [(&nested, 64., 64., 100.), (&overlapping, 200., 150., 175.)] {
+        let geometry = fill(rings);
+        assert_eq!(canonical_geometry_metrics(&geometry).1, kernel, "{rings:?}");
+        assert_area(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd).1, even_odd, &format!("{rings:?}"));
+        assert_area(canonical_fill_metrics(&geometry, PathFillRule::NonZero).1, non_zero, &format!("{rings:?}"));
+    }
+}
+
+#[test]
+fn non_zero_fills_with_alternating_nesting_keep_the_kernel_metrics_exactly() {
+    // A clockwise hole in a counter-clockwise shell (and a counter-clockwise island inside it)
+    // alternate with depth, so non-zero agrees with shell minus holes and skips the overlay.
+    let mut hole = square(2., 2., 6.);
+    hole.reverse();
+    let geometry = fill(&[square(0., 0., 10.), hole, square(4., 4., 2.)]);
+    let kernel = canonical_geometry_metrics(&geometry);
+    assert_eq!(kernel.1, 68.);
+    assert_eq!(canonical_fill_metrics(&geometry, PathFillRule::NonZero), kernel);
+    assert_eq!(canonical_fill_metrics(&geometry, PathFillRule::EvenOdd), kernel);
 }

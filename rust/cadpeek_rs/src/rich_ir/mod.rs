@@ -582,6 +582,26 @@ impl RichPrimitive {
         }
     }
 
+    /// Shared 2D length and area of `geometry`, this primitive's [`Self::canonical_geometry`].
+    ///
+    /// A closed `StrokePolyline` and a `WipeoutMask` project to the same `Polygons` shape as a
+    /// fill, so the shape alone cannot tell them apart. Only a `FilledContours` is painted as a
+    /// fill, so only it is measured as the region its painters fill under its own rule; every
+    /// other primitive keeps the kernel metrics, the `|signed area|` SceneIR gives a closed
+    /// outline (#1156).
+    pub fn canonical_metrics(&self, geometry: &cad_kernel::CanonicalGeometry) -> (f64, f64) {
+        match self {
+            Self::FilledContours { fill_rule, .. } => {
+                let rule = match fill_rule {
+                    RichFillRule::EvenOdd => crate::scene_ir::PathFillRule::EvenOdd,
+                    RichFillRule::Winding => crate::scene_ir::PathFillRule::NonZero,
+                };
+                crate::scene_ir::canonical_fill_metrics(geometry, rule)
+            }
+            _ => cad_kernel::canonical_geometry_metrics(geometry),
+        }
+    }
+
     /// Compute the unrotated CAD WCS axis-aligned bounding box `[xmin, ymin, xmax, ymax]`.
     pub fn world_bbox(&self) -> Option<[f64; 4]> {
         let mut x0 = f64::INFINITY;
@@ -820,7 +840,7 @@ impl RichSceneIR {
         let geometry = prim.canonical_geometry();
         let (length, area) = geometry
             .as_ref()
-            .map(crate::scene_ir::canonical_fill_metrics)
+            .map(|geometry| prim.canonical_metrics(geometry))
             .unwrap_or((0.0, 0.0));
         (
             Some(cad_kernel::CanonicalEntity {
@@ -1018,7 +1038,7 @@ mod tests {
             };
             let geometry = primitive.canonical_geometry().unwrap();
             // The canonical entity measures the region it paints: even-odd 66, not 76 - 32 - 2.
-            let (_, area) = crate::scene_ir::canonical_fill_metrics(&geometry);
+            let (_, area) = primitive.canonical_metrics(&geometry);
             assert!((area - 66.).abs() < 1e-6, "area={area}");
             let mut count = 0;
             let rings = paint_fill_rings(&contours, Some(geometry), &mut count);
@@ -1080,6 +1100,97 @@ mod tests {
         let mut reasons = Vec::new();
         report_fill_fallbacks(count, &mut reasons);
         assert_eq!(reasons, ["canonical_fill_fallback(1)"]);
+    }
+
+    /// #1156 review: a closed `StrokePolyline` and a `WipeoutMask` project to the same `Polygons`
+    /// shape as a fill, but only `FilledContours` is painted as one. Through the real projection,
+    /// the outlines keep SceneIR's `|signed area|` (bow tie 0, figure eight 48 - 16 = 32) while the
+    /// fill measures what its painters fill under its own rule (both lobes: 50 and 64).
+    #[test]
+    fn canonical_entities_measure_only_fills_by_their_painted_region() {
+        let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
+        let figure_eight = vec![[0., 0.], [16., 16.], [8., 0.], [0., 8.]];
+        let stroke = |pts: &Vec<[f64; 2]>| RichPrimitive::StrokePolyline {
+            pts: pts.clone(),
+            closed: true,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: false,
+            explicit_dash_px: None,
+            bezier_cubics: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let wipeout = |pts: &Vec<[f64; 2]>| RichPrimitive::WipeoutMask {
+            polygon: pts.clone(),
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let filled = |pts: &Vec<[f64; 2]>, fill_rule| RichPrimitive::FilledContours {
+            contours: vec![pts.clone()],
+            fill_rule,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives.clear();
+        let mut expected = Vec::new();
+        for (ring, outline, painted) in [(&bow_tie, 0., 50.), (&figure_eight, 32., 64.)] {
+            rich.primitives.extend([
+                stroke(ring),
+                wipeout(ring),
+                filled(ring, RichFillRule::EvenOdd),
+                filled(ring, RichFillRule::Winding),
+            ]);
+            expected.extend([outline, outline, painted, painted]);
+        }
+        for prim in &rich.primitives {
+            let geometry = prim.canonical_geometry().unwrap();
+            assert!(matches!(geometry, cad_kernel::CanonicalGeometry::Polygons { .. }), "{geometry:?}");
+            if !matches!(prim, RichPrimitive::FilledContours { .. }) {
+                assert_eq!(prim.canonical_metrics(&geometry), cad_kernel::canonical_geometry_metrics(&geometry));
+            }
+        }
+        let view = rich.to_canonical_scene();
+        assert_eq!(view.entities.len(), expected.len());
+        for (entity, want) in view.entities.iter().zip(expected) {
+            assert!((entity.area - want).abs() < 1e-6, "{}: area {} != {want}", entity.etype, entity.area);
+        }
+    }
+
+    /// Under `Winding` the painters fill same-direction nested rings twice over and overlapping
+    /// rings as their union, so the canonical area follows the fill's own rule, not even-odd.
+    #[test]
+    fn canonical_fill_area_follows_the_primitive_fill_rule() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let clockwise = |mut ring: Vec<[f64; 2]>| {
+            ring.reverse();
+            ring
+        };
+        for (contours, even_odd, winding) in [
+            (vec![square(0., 0., 10.), square(2., 2., 6.)], 64., 100.),
+            (vec![square(0., 0., 10.), clockwise(square(2., 2., 6.))], 64., 64.),
+            (vec![square(0., 0., 10.), square(5., 5., 10.)], 150., 175.),
+        ] {
+            for (fill_rule, want) in [(RichFillRule::EvenOdd, even_odd), (RichFillRule::Winding, winding)] {
+                let primitive = RichPrimitive::FilledContours {
+                    contours: contours.clone(),
+                    fill_rule,
+                    use_fill_palette: true,
+                    alpha_override: None,
+                    gradient: None,
+                    style: StyleId(0),
+                    clip_id: None,
+                };
+                let geometry = primitive.canonical_geometry().unwrap();
+                let (_, area) = primitive.canonical_metrics(&geometry);
+                assert!((area - want).abs() < 1e-6, "{fill_rule:?} {contours:?}: area {area} != {want}");
+            }
+        }
     }
 
     #[test]

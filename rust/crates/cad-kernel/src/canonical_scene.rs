@@ -92,8 +92,8 @@ pub fn canonical_fill_rings(geometry: &CanonicalGeometry) -> Vec<Vec<[f64; 2]>> 
 /// The nesting rules are exact for boundary-disjoint rings. Crossing rings can classify a hole
 /// whose probe lies only inside another hole (#1030); such a ring stays a hole of the shell at
 /// the root of its parent chain, so no drawable ring is dropped. That grouping no longer
-/// describes the painted region, so a fill whose rings cross is measured by even-odd parity
-/// over its rings (`cad_scene_ir::scene_ir::canonical_fill_metrics`, through `i_overlay`)
+/// describes the painted region, so a fill whose rings cross is measured under its own fill
+/// rule over its rings (`cad_scene_ir::scene_ir::canonical_fill_metrics`, through `i_overlay`)
 /// rather than by [`canonical_polygons_area`].
 pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPolygon> {
     let loops = crate::entity_geom::hatch::derived_boundary_loops(rings);
@@ -135,8 +135,9 @@ pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPo
 ///
 /// Exact while every ring is simple and the rings are nested or disjoint (including holes that
 /// merely touch their shell). A fill whose rings cross or touch themselves or each other (a bow
-/// tie or a figure eight, #1156) paints its even-odd region instead, which the kernel does not
-/// solve: `cad_scene_ir::scene_ir::canonical_fill_metrics` resolves it with `i_overlay`.
+/// tie or a figure eight, #1156) paints the region of its fill rule instead, which the kernel
+/// does not solve: `cad_scene_ir::scene_ir::canonical_fill_metrics` resolves it with
+/// `i_overlay`. A closed outline that is not a fill keeps this `|signed area|`.
 #[inline]
 pub fn canonical_polygons_area(polygons: &[CanonicalPolygon]) -> f64 {
     polygons
