@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 11;
+pub const REASON_CODES_VERSION: u32 = 12;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,6 +313,34 @@ reason_codes! {
         "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
     HatchPathLimit => "hatch_path_limit", Budget,
         "Some HATCH or MPOLYGON geometry was omitted because the number of boundary paths exceeded the rendering limit.";
+    VirtualRoomsStep1BudgetExceeded => "virtual_rooms_step1_budget_exceeded", Budget,
+        "Wall pair detection reached its work budget.";
+    VirtualRoomsStep2BudgetExceeded => "virtual_rooms_step2_budget_exceeded", Budget,
+        "Wall processing reached its work budget.";
+    VirtualRoomsWallStripCapReached => "virtual_rooms_wall_strip_cap_reached", Budget,
+        "The wall strip limit was reached during room extraction.";
+    VirtualRoomsColumnSegmentCapApplied => "virtual_rooms_column_segment_cap_applied", Budget,
+        "Column geometry exceeded the segment budget for room extraction.";
+    VirtualRoomsIslandSegmentCapApplied => "virtual_rooms_island_segment_cap_applied", Budget,
+        "Interior obstacles exceeded the segment budget for room extraction.";
+    VirtualRoomsGraphSegmentCapApplied => "virtual_rooms_graph_segment_cap_applied", Budget,
+        "The room boundary graph reached its segment limit.";
+    VirtualRoomsCandidateFaceCapApplied => "virtual_rooms_candidate_face_cap_applied", Budget,
+        "Some candidate room faces exceeded the face limit.";
+    VirtualRoomsContainmentBudgetExceeded => "virtual_rooms_containment_budget_exceeded", Budget,
+        "Room containment checks reached their work budget.";
+    VirtualRoomsOverlayBudgetExceeded => "virtual_rooms_overlay_budget_exceeded", Budget,
+        "Room overlay operations reached their work budget.";
+    VirtualRoomsFaceClipCapSkipped => "virtual_rooms_face_clip_cap_skipped", Budget,
+        "Some room faces were skipped because their clipping limit was exceeded.";
+    VirtualRoomsAmbiguousCompoundNames => "virtual_rooms_ambiguous_compound_names", Semantic,
+        "Multiple names were equally plausible for a compound room.";
+    VirtualRoomsGeometryContractInvalid => "virtual_rooms_geometry_contract_invalid", Topology,
+        "A room failed the geometry consistency checks.";
+    VirtualRoomsUnprojectedTarchExcluded => "virtual_rooms_unprojected_tarch_excluded", Unsupported,
+        "Unprojected TArch entities were excluded from layout room extraction.";
+    VirtualRoomsExtractionFailed => "virtual_rooms_extraction_failed", Other,
+        "Room extraction failed. Room measurements may be unavailable.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -344,7 +372,10 @@ pub const FROZEN_V9: &[&str] = FROZEN_V11.split_at(109).0;
 pub const FROZEN_V10: &[&str] = FROZEN_V11.split_at(110).0;
 
 /// V11 appended only `hatch_path_limit`.
-pub const FROZEN_V11: &[&str] = &[
+pub const FROZEN_V11: &[&str] = FROZEN_V12.split_at(111).0;
+
+/// V12 adds room extraction, layout, topology and work budget diagnostics.
+pub const FROZEN_V12: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -456,6 +487,20 @@ pub const FROZEN_V11: &[&str] = &[
     "wide_dash_pattern_unresolved",
     "skipped_scene_inputs",
     "hatch_path_limit",
+    "virtual_rooms_step1_budget_exceeded",
+    "virtual_rooms_step2_budget_exceeded",
+    "virtual_rooms_wall_strip_cap_reached",
+    "virtual_rooms_column_segment_cap_applied",
+    "virtual_rooms_island_segment_cap_applied",
+    "virtual_rooms_graph_segment_cap_applied",
+    "virtual_rooms_candidate_face_cap_applied",
+    "virtual_rooms_containment_budget_exceeded",
+    "virtual_rooms_overlay_budget_exceeded",
+    "virtual_rooms_face_clip_cap_skipped",
+    "virtual_rooms_ambiguous_compound_names",
+    "virtual_rooms_geometry_contract_invalid",
+    "virtual_rooms_unprojected_tarch_excluded",
+    "virtual_rooms_extraction_failed",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

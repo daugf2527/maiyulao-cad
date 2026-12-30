@@ -15,16 +15,16 @@
 
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
-    FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, REASON_CODES_VERSION,
+    FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 11] = [
+const SNAPSHOTS: [&[&str]; 12] = [
     FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10,
-    FROZEN_V11,
+    FROZEN_V11, FROZEN_V12,
 ];
 
 const RESERVED: [&str; 4] = [
@@ -262,6 +262,25 @@ fn version_matches_frozen_snapshots() {
     );
     assert_eq!(&FROZEN_V10[FROZEN_V9.len()..], &["skipped_scene_inputs"]);
     assert_eq!(&FROZEN_V11[FROZEN_V10.len()..], &["hatch_path_limit"]);
+    assert_eq!(
+        &FROZEN_V12[FROZEN_V11.len()..],
+        &[
+            "virtual_rooms_step1_budget_exceeded",
+            "virtual_rooms_step2_budget_exceeded",
+            "virtual_rooms_wall_strip_cap_reached",
+            "virtual_rooms_column_segment_cap_applied",
+            "virtual_rooms_island_segment_cap_applied",
+            "virtual_rooms_graph_segment_cap_applied",
+            "virtual_rooms_candidate_face_cap_applied",
+            "virtual_rooms_containment_budget_exceeded",
+            "virtual_rooms_overlay_budget_exceeded",
+            "virtual_rooms_face_clip_cap_skipped",
+            "virtual_rooms_ambiguous_compound_names",
+            "virtual_rooms_geometry_contract_invalid",
+            "virtual_rooms_unprojected_tarch_excluded",
+            "virtual_rooms_extraction_failed",
+        ]
+    );
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -424,4 +443,29 @@ fn every_non_reserved_code_has_an_emitter() {
         };
         assert!(corpus.contains(needle), "{s}: no emitter text {needle:?}");
     }
+}
+
+#[test]
+fn virtual_room_diagnostics_are_registered_in_both_directions() {
+    let domains = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/domains");
+    let mut files = Vec::new();
+    rust_sources(&domains, &mut files);
+    let mut emitted = HashSet::new();
+    let literal = regex::Regex::new(r#""(virtual_rooms_[a-z0-9_]+)(?:\(|")"#).unwrap();
+    for file in files {
+        let source = std::fs::read_to_string(&file).expect("read domain source");
+        // Only the production prefix can provide evidence of an emitter.
+        let production = source.split_once("mod tests {").map_or(source.as_str(), |(code, _)| code);
+        for captures in literal.captures_iter(production) {
+            let stem = captures.get(1).unwrap().as_str();
+            let code = from_str(stem).unwrap_or_else(|| panic!("unregistered room reason: {stem}"));
+            assert_eq!(classify(stem), code);
+            assert_eq!(classify(&format!("{stem}(count=3)")), code);
+            emitted.insert(stem.to_owned());
+        }
+    }
+    for &code in &FROZEN_V12[FROZEN_V11.len()..] {
+        assert!(emitted.contains(code), "missing room diagnostic: {code}");
+    }
+    assert_eq!(classify("virtual_rooms_new_unknown(limit=1)"), ReasonCode::Unclassified);
 }
