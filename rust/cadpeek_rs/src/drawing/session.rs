@@ -20,7 +20,7 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource,
+    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -302,10 +302,10 @@ fn leaf_extent(
     world: &Mat4,
     is_identity: bool,
     decode: &DocDecodeCtx,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match ent {
         EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
-        _ => leaf_entity_bbox_mat4(ent, world, is_identity, TextSource { doc, decode }),
+        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, TextSource { doc, decode }, 1.0),
     }
 }
 
@@ -315,15 +315,17 @@ fn clipped_leaf_extent(
     world: &Mat4,
     is_identity: bool,
     ctx: &ExtentsCtx<'_>,
-) -> Option<(f64, f64, f64, f64)> {
-    let bounds = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)?;
-    match ent {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let Some(bounds) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)? else {
+        return Ok(None);
+    };
+    Ok(match ent {
         EntityType::Line(l) if !ctx.clips.is_empty() => {
             let [p0, p1] = [l.start, l.end].map(|p| world.apply_xyz_xy(p.x, p.y, p.z));
             ActiveClip::clip_segments_bbox(&ctx.clips, p0, p1)
         }
         _ => ctx.clips.iter().try_fold(bounds, |b, clip| clip.clamp_box(b)),
-    }
+    })
 }
 
 /// Add the attributes of `ins`. They are stored in the coordinates around the block reference,
@@ -384,7 +386,7 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx) {
+    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -1064,7 +1066,7 @@ impl NativeDrawingBuilder {
             }
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
-                    if let Some((x0, y0, x1, y1)) =
+                    if let Ok(Some((x0, y0, x1, y1))) =
                         leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);

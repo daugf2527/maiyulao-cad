@@ -43,6 +43,17 @@ pub(super) struct LeafVisitCtx<'b> {
 }
 
 impl<'a> BuildCtx<'a> {
+    /// A visitor returns no box on failure, but its scene must not be published.
+    pub(super) fn require_layout<T>(&mut self, result: Result<T, crate::CadError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.layout_status = Err(error);
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_entity_line_style(
         &mut self,
         common: &EntityCommon,
@@ -397,13 +408,7 @@ impl<'a> BuildCtx<'a> {
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
         let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
-        let bounds = match crate::checked_mtext_value_corners_2d(m, value, source, font) {
-            Ok(bounds) => bounds,
-            Err(error) => {
-                self.layout_status = Err(error);
-                return None;
-            }
-        };
+        let bounds = self.require_layout(crate::checked_mtext_value_corners_2d(m, value, source, font))?;
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;

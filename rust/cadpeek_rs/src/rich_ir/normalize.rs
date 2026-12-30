@@ -389,7 +389,7 @@ impl<'a> PreparedLayout<'a> {
                 }
                 if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
                     doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                ) {
+                ).map_err(|error| error.to_string())? {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
                 }
@@ -877,7 +877,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             };
             if let Some(ins) = cad_kernel::as_insert(e) {
                 if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                    if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
+                    if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
                         doc,
                         e,
                         blk_bboxes,
@@ -1114,7 +1114,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             false,
                         )
                     } else {
-                        crate::geometry_core::annotated_entity_bbox(
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
                             &xr.doc,
                             xe,
                             &blk_bboxes,
@@ -1123,7 +1123,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             1.0,
                             0.0,
                             false,
-                        )
+                        ))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));

@@ -151,7 +151,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         aci: u16,
         h_hex_str: &str,
         anno_mat: SceneMat2D,
-    ) {
+    ) -> Result<(), crate::CadError> {
         self.accum.visible_entities += 1;
         let dt = dxftype_name(e);
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
@@ -174,7 +174,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             self.ctx.rotation.cos_a,
             self.ctx.rotation.sin_a,
             self.ctx.rotation.do_rot,
-        ) {
+        )? {
             self.accum.boxes.push(eb);
             self.accum
                 .box_is_text
@@ -207,6 +207,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
                 }
             }
         }
+        Ok(())
     }
 
     fn emit_dimension(
@@ -267,13 +268,16 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
         if visit.depth == 0 && !self.in_viewport() && !visit.layer_hidden {
             let h_hex_str = format!("{:X}", visit.entity.common().handle.value());
-            self.record_top_level_stats(
+            self.layout_status = self.record_top_level_stats(
                 visit.entity,
                 visit.effective_layer,
                 visit.color.0,
                 &h_hex_str,
                 visit.anno_mat,
             );
+            if self.layout_status.is_err() {
+                return WalkControl::Stop;
+            }
         }
         WalkControl::Continue
     }
@@ -308,7 +312,14 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         let h_hex_str = format!("{:X}", e.common().handle.value());
 
         if is_top_level {
-            self.record_top_level_stats(e, &ly, aci, &h_hex_str, visit.anno_mat);
+            self.layout_status = self.record_top_level_stats(e, &ly, aci, &h_hex_str, visit.anno_mat);
+        } else if let EntityType::Dimension(d) = e {
+            // The block cache is only an estimate. Validate the displayed
+            // dimension even when it lives below an INSERT.
+            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+        }
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
         }
 
         let meta = EntityStyleMeta {
@@ -499,7 +510,7 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 }
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
-    fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) {
+    fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
         if let Some(eb) = annotated_entity_bbox(
             self.ctx.doc,
             e,
@@ -509,9 +520,10 @@ impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
             1.0,
             0.0,
             false,
-        ) {
+        )? {
             self.ps.boxes.push(eb);
         }
+        Ok(())
     }
 }
 
@@ -530,7 +542,10 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
         if visit.depth == 0 {
-            self.record_top_box(visit.entity, visit.anno_mat);
+            self.layout_status = self.record_top_box(visit.entity, visit.anno_mat);
+            if self.layout_status.is_err() {
+                return WalkControl::Stop;
+            }
         }
         WalkControl::Continue
     }
@@ -565,7 +580,14 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
         let h_hex = Some(format!("{:X}", e.common().handle.value()));
 
         if is_top {
-            self.record_top_box(e, visit.anno_mat);
+            self.layout_status = self.record_top_box(e, visit.anno_mat);
+        } else if let EntityType::Dimension(d) = e {
+            // The block cache is only an estimate. Validate the displayed
+            // dimension even when it lives below an INSERT.
+            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+        }
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
         }
 
         let meta = EntityStyleMeta {
