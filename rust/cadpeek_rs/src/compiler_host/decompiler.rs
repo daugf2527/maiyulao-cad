@@ -182,6 +182,8 @@ struct EmitCtx {
     linetype_defs: Vec<(String, String)>,
     /// Upper-cased text style name -> how replay rebuilds it (see `TextStyleRebuild`).
     text_style_defs: Vec<(String, TextStyleRebuild)>,
+    /// How replay rebuilds the Standard dimension style.
+    standard_dim_style: StandardDimStyle,
 }
 
 impl EmitCtx {
@@ -1164,6 +1166,48 @@ fn dimension_text(d: &acadrust::entities::Dimension) -> DimText {
     out
 }
 
+/// How replay gets the Standard dimension style back. `cad.Drawing` sets its
+/// Standard from `dimension_height` alone (`settings::set_dimension_height`),
+/// so a file Standard with the sizes `dimension_height: DIMTXT` gives is
+/// rebuilt by writing that option; a dimension on Standard whose style in
+/// effect (DSTYLE overrides included) differs from it is counted as
+/// `DIMENSION_STYLE`, as a redefined text Standard is (`standard_text_style_rebuild`).
+struct StandardDimStyle {
+    /// The file Standard's DIMTXT and the Standard replay creates from it, when
+    /// the two draw at the same sizes.
+    replay: Option<(f64, acadrust::tables::DimStyle)>,
+    /// A dimension relying on `replay` was emitted.
+    used: bool,
+}
+
+impl StandardDimStyle {
+    fn of(doc: &CadDocument) -> Self {
+        use crate::drawing::settings::{created_standard_dim_style, same_dimension_sizes};
+        let replay = doc.dim_styles.get("Standard").and_then(|s| {
+            let created = created_standard_dim_style(s.dimtxt).ok()?;
+            same_dimension_sizes(s, &created).then_some((s.dimtxt, created))
+        });
+        Self { replay, used: false }
+    }
+
+    /// Whether replay draws `d`, a dimension on Standard, at its own sizes.
+    fn rebuilds(&mut self, doc: &CadDocument, d: &acadrust::entities::Dimension) -> bool {
+        let (Some((_, created)), Some(standard)) = (&self.replay, doc.dim_styles.get("Standard")) else {
+            return false;
+        };
+        let in_effect = doc.dim_style_in_effect(standard, &d.base().common.extended_data);
+        let ok = crate::drawing::settings::same_dimension_sizes(&in_effect, created);
+        self.used |= ok;
+        ok
+    }
+
+    /// The `cad.Drawing` option that rebuilds Standard, once a dimension uses it.
+    fn drawing_opt(&self) -> Option<String> {
+        let (h, _) = self.replay.as_ref().filter(|_| self.used)?;
+        Some(format!(", dimension_height: {}", fmt_num(*h)))
+    }
+}
+
 pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
@@ -2018,7 +2062,13 @@ fn emit_single_entity(
             match ok {
                 Ok(()) => {
                     ctx.emitted_count += 1;
-                    for reason in dimension_text(d.as_ref()).lost {
+                    let mut lost = dimension_text(d.as_ref()).lost;
+                    // `dimension_text` already counts a style other than
+                    // Standard; one on Standard is checked against replay's.
+                    if !lost.contains(&"DIMENSION_STYLE") && !ctx.standard_dim_style.rebuilds(doc, d.as_ref()) {
+                        lost.push("DIMENSION_STYLE");
+                    }
+                    for reason in lost {
                         ctx.skip(reason);
                     }
                 }
@@ -2582,8 +2632,13 @@ pub(super) fn decompile_document_with_opts(
     let units = scene.units.name.clone();
     let code_units = super::construction_ir::normalize_ir_units(&units);
     let mut code = String::new();
+    // Where `new cad.Drawing` takes an option known only once every entity is
+    // emitted (`dimension_height`).
+    let mut drawing_opts_at = None;
     if opts.include_code {
-        let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
+        let _ = write!(code, "const d = new cad.Drawing({{ units: {}", js_str(&code_units));
+        drawing_opts_at = Some(code.len());
+        let _ = writeln!(code, " }});");
     }
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
@@ -2611,6 +2666,7 @@ pub(super) fn decompile_document_with_opts(
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
         text_style_defs,
+        standard_dim_style: StandardDimStyle::of(doc),
     };
     for _ in 0..layers.lost_transparency {
         ctx.skip("LAYER_TRANSPARENCY");
@@ -2650,6 +2706,9 @@ pub(super) fn decompile_document_with_opts(
         if !opts.include_code {
             scratch_code.clear();
         }
+    }
+    if let (Some(at), Some(opt)) = (drawing_opts_at, ctx.standard_dim_style.drawing_opt()) {
+        code.insert_str(at, &opt);
     }
     let structure = struct_acc.finish();
     let lossy = ctx.skipped_count > 0;

@@ -3049,9 +3049,41 @@ return { code: dec.code, loss: dec.loss_report };
         assert!(keep.contains("text_override: \"ABC\", text_middle_point: [10, 6]"), "{keep}");
         let plain = code.lines().find(|l| l.contains("layer: \"PLAIN\"")).unwrap_or_else(|| panic!("no PLAIN: {code}"));
         assert!(!plain.contains("text_override") && !plain.contains("text_middle_point"), "{plain}");
-        assert_eq!(loss["skipped_by_type"], json!({}), "{loss}");
+        // With no DIMSTYLE table both are on the imperial Standard (DIMTXT 0.18,
+        // DIMDEC 4: "20.0000"), which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "DIMENSION_STYLE": 2 }), "{loss}");
         assert_eq!(loss["emitted_entity_count"], json!(2), "{loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{code}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decompile_rebuilds_the_standard_dimension_style_replay_draws_alike_1260() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_standard_1260_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let decompile = |file: &str| format!(
+            "const doc = cad.open({file:?}, {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn {{ code: dec.code, loss: dec.loss_report }};\n"
+        );
+        let source = format!(
+            "const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.linearDim([0, 0], [20, 0], {{ offset: 5 }});\nd.alignedDim([0, 20], [20, 30], {{ offset: 5 }});\nd.save(\"std.dxf\");\n{}",
+            decompile("std.dxf")
+        );
+        let out = eval_cad_script(&source, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let (code, loss) = (out["result"]["code"].as_str().expect("code").to_owned(), &out["result"]["loss"]);
+        // 1.75 is not the 20 / 24 replay would infer: only the option keeps it.
+        assert!(code.starts_with("const d = new cad.Drawing({ units: \"mm\", dimension_height: 1.75 });\n"), "{code}");
+        assert_eq!(loss["skipped_by_type"], json!({}), "{loss}");
         assert_eq!(loss["lossy"], json!(false), "{loss}");
+        let replay = format!("{code}d.save(\"replay.dxf\");\n{}", decompile("replay.dxf"));
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        assert_eq!(again["result"]["code"].as_str(), Some(code.as_str()), "the round trip must give the same code");
+        // A drawing without dimensions needs no option.
+        let lines = format!("const d = new cad.Drawing({{ units: \"mm\", dimension_height: 1.75 }});\nd.line(0, 0, 20, 0);\nd.save(\"lines.dxf\");\n{}", decompile("lines.dxf"));
+        let out = eval_cad_script(&lines, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        assert!(out["result"]["code"].as_str().expect("code").starts_with("const d = new cad.Drawing({ units: \"mm\" });\n"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3243,9 +3275,11 @@ return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
         let res = &out["result"];
         let code = res["code"].as_str().expect("decompiled code").to_owned();
         let loss = &res["loss"];
-        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
-        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
-        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        // LNEG and RUP replay, but on the imperial Standard a DXF with no
+        // DIMSTYLE table reads as, which `dimension_height` cannot give replay.
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3, "DIMENSION_STYLE": 2 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["skipped_count"], json!(5), "{loss}");
         assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
         assert_eq!(loss["lossy"], json!(true), "{loss}");
         for gone in ["LTILT", "RTILT", "ATILT"] {
