@@ -157,8 +157,15 @@ fn attributes_placed_apart_from_their_definition_are_reported_lossy() {
     }
 }
 
+/// `d.mirror` keeps each ATTRIB readable under MIRRTEXT=0. Replay derives the
+/// ATTRIBs of the reflected INSERT it emits the same way, so a reflection
+/// across the block's Y axis (i2: the start moves back one advance of the
+/// value) comes back in place and is not reported. Mirroring the rotated i1
+/// across its baseline keeps its text at -30°, while the emitted transform
+/// (rotation 150°, X scale -1) derives it a half turn away, so only that
+/// INSERT is reported, and replay really does move it.
 #[test]
-fn mirrored_readable_attributes_are_reported_lossy() {
+fn mirrored_readable_attributes_are_reported_only_where_replay_moves_them() {
     let ws = workspace();
     eval(
         ws.path(),
@@ -176,13 +183,29 @@ fn mirrored_readable_attributes_are_reported_lossy() {
     let dec = decompile(ws.path());
     let report = &dec["loss_report"];
     assert_eq!(report["lossy"], true, "{report}");
-    assert_eq!(report["skipped_by_type"][LOSS], 2, "{report}");
+    assert_eq!(report["skipped_by_type"][LOSS], 1, "{report}");
+    assert_eq!(report["replayable"], true, "{report}");
+    let code = dec["code"].as_str().unwrap();
+    for value in ["\"T\":\"rot\"", "\"T\":\"plain\"", "\"T\":\"kept\""] {
+        assert!(code.contains(value), "missing {value} in {code}");
+    }
     replay(ws.path(), &dec);
     let (src, copy) = (attribs(ws.path(), "source.dxf"), attribs(ws.path(), "copy.dxf"));
-    // The untouched INSERT still replays exactly beside the reported ones.
-    let kept = |rows: &[(String, [f64; 4])]| rows.iter().find(|r| r.0 == "kept").cloned();
-    assert_eq!(kept(src.as_slice()), kept(copy.as_slice()));
-    assert!(kept(src.as_slice()).is_some());
+    assert_eq!(src.len(), 3, "{src:?}");
+    let pick = |rows: &[(String, [f64; 4])], value: &str| -> Vec<(String, [f64; 4])> {
+        rows.iter().filter(|r| r.0 == value).cloned().collect()
+    };
+    for value in ["kept", "plain", "rot"] {
+        assert_eq!(pick(&src, value).len(), 1, "{value} in {src:?}");
+    }
+    // The untouched INSERT and the Y-axis reflection replay in place...
+    assert_eq!(pick(&src, "kept"), pick(&copy, "kept"));
+    same_rows(&pick(&src, "plain"), &pick(&copy, "plain"));
+    // ...while the reported one comes back elsewhere, so the report is no
+    // false alarm.
+    let (rot_src, rot_copy) = (pick(&src, "rot"), pick(&copy, "rot"));
+    assert_eq!(rot_copy.len(), 1, "{copy:?}");
+    assert!(!same_placement(&rot_src[0].1, &rot_copy[0].1), "{rot_src:?} replayed in place yet was reported");
 }
 
 /// INSERTs reflected by negative scales, one axis or both, down to 1e-2 and up
@@ -208,12 +231,18 @@ fn same_rows(src: &[(String, [f64; 4])], copy: &[(String, [f64; 4])]) {
     assert_eq!(src.len(), copy.len(), "{src:?} != {copy:?}");
     for (a, b) in src.iter().zip(copy) {
         assert_eq!(a.0, b.0);
-        for i in 0..4 {
-            let (p, q) = (a.1[i], b.1[i]);
-            let d = if i == 2 { ((p - q).rem_euclid(360.)).min((q - p).rem_euclid(360.)) } else { (p - q).abs() };
-            assert!(d <= 1e-9 * p.abs().max(q.abs()).max(1.), "{a:?} != {b:?}");
-        }
+        assert!(same_placement(&a.1, &b.1), "{a:?} != {b:?}");
     }
+}
+
+/// `[x, y, rotation, height]` of two ATTRIBs equal up to the round trip
+/// through DXF text and degrees, with the rotation compared on the circle.
+fn same_placement(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    (0..4).all(|i| {
+        let (p, q) = (a[i], b[i]);
+        let d = if i == 2 { ((p - q).rem_euclid(360.)).min((q - p).rem_euclid(360.)) } else { (p - q).abs() };
+        d <= 1e-9 * p.abs().max(q.abs()).max(1.)
+    })
 }
 
 #[test]
