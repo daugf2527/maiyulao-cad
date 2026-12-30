@@ -1,43 +1,18 @@
-//! Interior notes remain available as labels even when they cannot name a room.
-
-/// Match a complete value, so a level code followed by a room identifier stays eligible.
-fn is_length(value: &str) -> bool {
-    let value = value.trim();
-    let number = ["MM", "CM", "M", "毫米", "厘米", "公分", "米"]
-        .iter()
-        .find_map(|unit| value.strip_suffix(unit))
-        .unwrap_or(value)
-        .trim_end();
-    number
-        .strip_prefix('±')
-        .unwrap_or(number)
-        .trim_start()
-        .parse::<f64>()
-        .is_ok_and(f64::is_finite)
-}
-
-/// The caller has already trimmed the label and uppercased ASCII under the AEC lexicon switch.
-pub(super) fn is_interior_note(text: &str) -> bool {
-    if let Some((code, value)) = text.split_once([':', '：']) {
-        if matches!(code.trim_end(), "LDH" | "MH" | "CH" | "H1" | "H2" | "FL") && is_length(value) {
-            return true;
-        }
-    }
-    // A finish can be qualified by a room name (客厅地砖铺贴). An appliance can
-    // itself qualify a genuine room name (洗衣机房), so require a whole label there.
-    matches!(text, "蒸烤箱" | "冰箱" | "洗衣机" | "下沉")
-        || text.strip_prefix("下沉").is_some_and(is_length)
-        || ["地砖", "铺贴", "背景墙"]
-            .iter()
-            .any(|suffix| text.ends_with(suffix))
-}
-
+//! Room label RulePack regressions. No project terms are embedded in production code.
 #[cfg(test)]
 mod tests {
-    use super::super::is_room_name_candidate;
+    use super::super::{room_label_score, LabelUse};
+    use cad_plugin_api::RulePack;
 
     #[test]
-    fn room_name_distinguishes_annotations_from_similar_names() {
+    fn room_name_distinguishes_annotations_from_similar_names() -> Result<(), String> {
+        let pack = RulePack::from_toml_str(include_str!("../../../../examples/room-labels.toml"))?;
+        let rules = pack
+            .takeoff
+            .room_labels
+            .as_ref()
+            .ok_or("missing room label rules")?;
+        let score = |text: &str| room_label_score(text, LabelUse::Name(Some(rules)));
         for note in [
             "LDH:2.450",
             "mh： 2.440",
@@ -57,13 +32,8 @@ mod tests {
             "洗衣机",
             "背景墙",
         ] {
-            assert!(
-                super::is_interior_note(&note.to_ascii_uppercase()),
-                "{note}"
-            );
-            if !crate::domain_lexicons_disabled() {
-                assert!(is_room_name_candidate(note) <= 0, "{note}");
-            }
+            assert_eq!(rules.name_preference(note), Some(false), "{note}");
+            assert!(score(note) <= 0, "{note}");
         }
         for name in [
             "下沉庭院",
@@ -83,14 +53,38 @@ mod tests {
             "蒸烤箱展示厅",
             "地砖库",
         ] {
-            assert!(is_room_name_candidate(name) > 0, "{name}");
+            assert!(score(name) > 0, "{name}");
         }
         for name in ["露台", "家政", "庭院"] {
-            assert_eq!(
-                is_room_name_candidate(name),
-                is_room_name_candidate("客厅"),
-                "{name}"
-            );
+            assert_eq!(rules.name_preference(name), Some(true));
+            assert!(score(name) > score("Studio"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn room_label_rules_are_explicit_validated_and_round_trip() -> Result<(), String> {
+        let pack = RulePack::from_json_str(
+            r#"{"takeoff":{"room_labels":{
+            "exclude_regex":"^Vent$","prefer_regex":"^(Studio|Vent)$"
+        }}}"#,
+        )?;
+        let rules = pack
+            .takeoff
+            .room_labels
+            .as_ref()
+            .ok_or("missing room label rules")?;
+        assert_eq!(rules.name_preference("Vent"), Some(false));
+        assert_eq!(rules.name_preference("Studio"), Some(true));
+        assert_eq!(rules.name_preference("Vent Room"), None);
+        assert_eq!(rules.name_preference("冰箱"), None);
+        assert_eq!(RulePack::from_toml_str(&pack.to_toml_string()?)?, pack);
+        assert!(RulePack::default().takeoff.is_empty());
+        for pattern in ["[".to_string(), "x".repeat(2049)] {
+            let raw = format!("[takeoff.room_labels]\nexclude_regex = '{pattern}'");
+            let err = RulePack::from_toml_str(&raw).unwrap_err();
+            assert!(err.contains("takeoff.room_labels.exclude_regex"), "{err}");
+        }
+        Ok(())
     }
 }

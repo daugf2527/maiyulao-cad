@@ -10,6 +10,7 @@
 //!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_net_and_largest_shell`,
 //!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
+#[cfg(test)]
 mod annotations;
 
 use crate::domains::aec::AxisGrid;
@@ -116,6 +117,7 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_score: i32,
     xy: [f64; 2],
 }
 
@@ -147,18 +149,19 @@ fn overlay_difference_area_and_pt(
     (outcome.net_area, pt)
 }
 
+#[cfg(test)]
 fn is_room_name_candidate(s: &str) -> i32 {
-    room_label_score(s, LabelUse::Name)
+    room_label_score(s, LabelUse::Name(None))
 }
 
-enum LabelUse {
-    Name,
+enum LabelUse<'a> {
+    Name(Option<&'a cad_plugin_api::RoomLabelRules>),
     PlanEvidence,
 }
 
 // A level or finish can support single-line room detection without
 // becoming the name of the room. Keep the original geometric gate.
-fn room_label_score(s: &str, usage: LabelUse) -> i32 {
+fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > 24 {
         return -10;
@@ -176,12 +179,15 @@ fn room_label_score(s: &str, usage: LabelUse) -> i32 {
     if t.len() <= 2 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
         return -4;
     }
+    // Project rules are explicit, independent of the optional built-in lexicon.
+    // Never use a name preference to admit or discard room geometry.
+    if let LabelUse::Name(Some(rules)) = usage {
+        if let Some(prefer) = rules.name_preference(t) {
+            return if prefer { 100 } else { -5 };
+        }
+    }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        if matches!(usage, LabelUse::Name) && annotations::is_interior_note(&up) {
-            crate::rule_telemetry::record_hit("aec_rooms.interior_note");
-            return -5;
-        }
         let attr_suffixes = [
             "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
             "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
@@ -195,7 +201,7 @@ fn room_label_score(s: &str, usage: LabelUse) -> i32 {
             "玄关", "过道", "走道", "走廊", "门厅", "大堂", "办公", "会议", "电梯", "楼梯",
             "机房", "配电", "设备", "茶水", "衣帽", "车库", "教室", "病房", "大厅",
         ];
-        if matches!(t, "露台" | "家政" | "庭院") || cn_specific.iter().any(|k| t.contains(k)) {
+        if cn_specific.iter().any(|k| t.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
@@ -1227,7 +1233,7 @@ fn bind_room_texts_in_poly(
         if !point_in_poly(rt.xy, pts) {
             continue;
         }
-        let sc = is_room_name_candidate(&rt.text);
+        let sc = rt.name_score;
         let dist = (rt.xy[0] - anchor[0]).hypot(rt.xy[1] - anchor[1]);
         inside.push((rt, sc, dist));
     }
@@ -1901,10 +1907,9 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
-                    room_texts.push(RoomText {
-                        text: txt.to_string(),
-                        xy,
-                    });
+                    let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
+                    let name_score = room_label_score(txt, LabelUse::Name(rules));
+                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
                 }
             }
             continue;
@@ -4237,7 +4242,7 @@ fn extract_rooms_on_layers_with_budget(
             {
                 continue;
             }
-            let sc = is_room_name_candidate(&rt.text);
+            let sc = rt.name_score;
             let dist = (rt.xy[0] - centroid[0]).hypot(rt.xy[1] - centroid[1]);
             inside_texts.push((rt, sc, dist));
         }
@@ -4984,11 +4989,18 @@ mod tests {
         let note = "LDH:2.450";
         let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
         doc.add_entity(EntityType::Text(text)).unwrap();
-        let rooms = report(&doc).virtual_rooms;
+        let original = report(&doc).virtual_rooms;
+        assert_eq!(original[0].name.as_deref(), Some(note));
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "cell.dxf", "Model", false, None, Some(&pack),
+        ).unwrap().virtual_rooms;
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0].area_m2, Some(12.));
         assert_eq!(rooms[0].labels, [note]);
-        assert_eq!(rooms[0].name.as_deref(), crate::domain_lexicons_disabled().then_some(note));
+        assert_eq!(rooms[0].name, None);
     }
 
     #[test]
@@ -5005,11 +5017,16 @@ mod tests {
             text.common.layer = "TEXT".into();
             doc.add_entity(EntityType::Text(text)).unwrap();
         }
-        let report = extract_virtual_rooms_from_doc(&doc, "room_notes.dxf", "Model", false, None).unwrap();
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let report = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "room_notes.dxf", "Model", false, None, Some(&pack),
+        ).unwrap();
         assert_eq!(report.virtual_rooms.len(), notes.len());
         for note in notes {
             let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
-            assert_eq!(room.name.as_deref(), crate::domain_lexicons_disabled().then_some(note), "{note}");
+            assert_eq!(room.name, None, "{note}");
         }
     }
 
