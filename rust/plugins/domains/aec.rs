@@ -1180,7 +1180,10 @@ impl AxisGrid {
         } else {
             &axes[pos]
         };
-        if (val - nearest.coord).abs() <= snap_tol {
+        // Snap when within tolerance *or* when the reported (r2-rounded) offset would be zero:
+        // an unsnapped "<1"/">1"/"1-2" location must always carry a non-zero distance.
+        let d = val - nearest.coord;
+        if d.abs() <= snap_tol || r2(d) == 0.0 {
             return Some((nearest.label.clone(), nearest.label.clone(), 0.0));
         }
         if val < axes[0].coord {
@@ -1219,7 +1222,18 @@ impl AxisGrid {
             .unwrap_or_else(|| {
                 let span = |axes: &[AxisLine]| axes.first().zip(axes.last())
                     .map_or(0., |(a,b)| (b.coord - a.coord).abs());
-                span(&self.x_axes).max(span(&self.y_axes))
+                let coord_span = span(&self.x_axes).max(span(&self.y_axes));
+                if coord_span > 0.0 {
+                    return coord_span;
+                }
+                // A single Cartesian axis line has no coord spread; scale by its drawn length
+                // instead so the snap tolerance does not collapse to zero.
+                self.x_axes
+                    .iter()
+                    .chain(&self.y_axes)
+                    .map(|a| (a.span[1] - a.span[0]).abs())
+                    .filter(|len| len.is_finite())
+                    .fold(0.0, f64::max)
             });
         let snap_tol = grid_span * 0.002;
 
@@ -2773,7 +2787,8 @@ mod tests {
         assert_eq!(located_desc(&y_only, -40.0, 3004.0).as_deref(), Some("B轴"));
         assert_eq!(located_desc(&y_only, 0.0, 3500.0).as_deref(), Some(">B轴 (距B轴 +500)"));
 
-        // A lone axis line has zero span: only an exact hit snaps, anything else keeps its distance.
+        // A lone axis line has no coord spread: its drawn length (5000) sets the snap tolerance (10),
+        // anything farther keeps its signed distance.
         let single = locator_grid(vec![locator_axis("1", "vertical", 0.0)], vec![]);
         assert_eq!(located_desc(&single, 0.0, 5.0).as_deref(), Some("1轴"));
         assert_eq!(located_desc(&single, 12.5, 5.0).as_deref(), Some(">1轴 (距1轴 +12.5)"));
@@ -2786,6 +2801,44 @@ mod tests {
             let desc = desc.unwrap();
             assert!(!desc.contains('?') && !desc.contains('交'), "desc={desc}");
         }
+    }
+
+    /// PR #1109 review: a lone Cartesian axis used to get a zero snap tolerance, and the r2-rounded
+    /// offset then reported near-axis points as `>1轴` / `<1轴` with no distance at all.
+    #[test]
+    fn test_locate_point_lone_axis_near_points_snap_instead_of_distanceless_side() {
+        let single = locator_grid(vec![locator_axis("1", "vertical", 0.0)], vec![]);
+        for x in [0.004, -0.004, 0.0049, 3.0, -3.0, 10.0, -10.0] {
+            let loc = single.locate_point(x, 5.0).unwrap();
+            assert_eq!(loc.description, "1轴", "x={x}");
+            assert_eq!((loc.x_interval.as_str(), loc.x_ref.as_str(), loc.x_offset), ("1", "1", 0.0));
+        }
+        assert_eq!(located_desc(&single, 10.01, 5.0).as_deref(), Some(">1轴 (距1轴 +10.01)"));
+        assert_eq!(located_desc(&single, -10.01, 5.0).as_deref(), Some("<1轴 (距1轴 -10.01)"));
+
+        // Degenerate zero-length line (no scale at all): only sub-display-precision offsets snap,
+        // and every unsnapped side always carries a non-zero distance.
+        let mut dot = locator_axis("A", "horizontal", 100.0);
+        dot.span = [7.0, 7.0];
+        let dot = locator_grid(vec![], vec![dot]);
+        assert_eq!(located_desc(&dot, 0.0, 100.004).as_deref(), Some("A轴"));
+        assert_eq!(located_desc(&dot, 0.0, 99.996).as_deref(), Some("A轴"));
+        assert_eq!(located_desc(&dot, 0.0, 100.006).as_deref(), Some(">A轴 (距A轴 +0.01)"));
+        assert_eq!(located_desc(&dot, 0.0, 99.994).as_deref(), Some("<A轴 (距A轴 -0.01)"));
+        for y in [100.0049, 100.0051, 99.9951, 99.9949, 100.5, 99.5] {
+            let desc = located_desc(&dot, 0.0, y).unwrap();
+            assert!(desc == "A轴" || desc.contains("(距A轴 "), "y={y} desc={desc}");
+            assert!(!desc.contains("+0)") && !desc.contains("-0)") && !desc.contains('?'), "y={y} desc={desc}");
+        }
+
+        // Two-direction grids keep their bbox-based tolerance; the rounding guard only removes
+        // the impossible "outside the grid by 0" case.
+        let both = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
+        );
+        assert_eq!(located_desc(&both, 4008.0, 3000.0).as_deref(), Some("2轴交B轴"));
+        assert_eq!(located_desc(&both, 4008.5, 3000.0).as_deref(), Some(">2轴交B轴 (距2轴 +8.5, 距B轴 +0)"));
     }
 
     #[test]
