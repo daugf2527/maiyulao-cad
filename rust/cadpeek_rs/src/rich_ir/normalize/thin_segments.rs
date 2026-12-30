@@ -15,7 +15,9 @@ fn thin_runs(lp: &LwPolyline, vertices: &[((f64, f64), f64)]) -> Vec<Vec<((f64, 
     // A constant width fills every segment. A closed polyline is walked from a wide one,
     // so that no run is cut in two.
     let first = match lp.vertices.iter().position(|v| !is_thin_segment(v)) {
-        _ if lp.constant_width.abs() > THIN_WIDTH => return Vec::new(),
+        _ if lp.constant_width.is_finite() && lp.constant_width.abs() > THIN_WIDTH => {
+            return Vec::new();
+        }
         Some(wide) if lp.is_closed => wide + 1,
         _ => 0,
     };
@@ -176,6 +178,10 @@ mod tests {
         let mut constant = lwpolyline(&[(0., 0., 0., 0.), (100., 0., 0., 0.), (100., 100., 0., 0.)], false);
         constant.constant_width = 5.;
         assert_eq!(drawn_one(EntityType::LwPolyline(constant)), (vec![], 1));
+        // A non-finite constant width is ignored like the sibling render guards, so thin segments stay drawn.
+        let mut inf_const = lwpolyline(&[(0., 0., 5., 0.), (100., 0., 0., 0.), (100., 100., 0., 0.)], false);
+        inf_const.constant_width = f64::INFINITY;
+        assert_eq!(drawn_one(EntityType::LwPolyline(inf_const)).0.len(), 1);
         // A width on the last vertex of an open polyline belongs to no segment.
         let (strokes, fills) = drawn_lw(&[(0., 0., 0., 0.), (100., 0., 5., 0.)], false);
         assert_eq!((strokes.len(), fills), (1, 0));
