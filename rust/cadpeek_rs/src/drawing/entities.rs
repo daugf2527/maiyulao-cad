@@ -655,17 +655,16 @@ pub(super) fn add_item(
             height,
             arrow_size,
         } => {
-            super::properties::check_text(&value)?;
-            if !(1..=32).contains(&points.len())
-                || points.contains(&at)
-                || value.contains(['\\', '{', '}'])
-            {
-                return Err("expected 1..32 tips and plain multileader text".into());
+            // The text is MTEXT content, so it takes the same plain text as `mtext`: a line break
+            // is written as `\P`, and `\`, `{`, `}` are escaped, as `set` with `value` does.
+            let content = encode_mtext_content(&value)?;
+            if !(1..=32).contains(&points.len()) || points.contains(&at) {
+                return Err("expected 1..32 tips apart from the text point".into());
             }
             // A line that ends inside the gap on the right does not reach a text on the right.
             let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point(at))
+                .text(&content, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
