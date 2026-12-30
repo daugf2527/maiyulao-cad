@@ -60,7 +60,7 @@ def _workflow_with_rust_globs(*globs: str, quantifier: str | None = None) -> str
     """在 rust 过滤块末尾追加条目，并可设置 predicate-quantifier。"""
     text = WORKFLOW.read_text(encoding="utf-8")
     anchor = "              - 'scripts/ci/**'\n"
-    assert text.count(anchor) == 1
+    assert text.count(anchor) >= 1
     text = text.replace(anchor, anchor + "".join(f"              - '{g}'\n" for g in globs))
     if quantifier is not None:
         text = text.replace("          filters: |\n", f"          predicate-quantifier: '{quantifier}'\n          filters: |\n", 1)

@@ -218,12 +218,44 @@ impl ClipRegion {
     }
 }
 
+/// For a thin closed contour, area / diagonal tracks its thickness even at
+/// an angle. A chord error of this size on both long sides leaves margin
+/// within a 0.1% area target. This is a refinement of the paper tolerance,
+/// never a relaxation. Bound the extra subdivision work on near-zero areas.
+pub(crate) fn fill_flatten_tol(ring: &[PathEl], paper_tol: f64) -> f64 {
+    use kurbo::{Affine, ParamCurveArea, Shape};
+
+    const AREA_FRACTION: f64 = 0.00025;
+    // Flattening segment counts scale roughly as the inverse square root of tolerance.
+    const MAX_REFINEMENT: f64 = 64. * 64.;
+    let Some(PathEl::MoveTo(origin)) = ring.first() else {
+        return paper_tol;
+    };
+    if !ring.iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
+        return paper_tol;
+    }
+    // Translating to the first point also makes the implicit closing edge
+    // contribute zero, including for a single open cubic painted with f or W.
+    let local = Affine::translate(-origin.to_vec2());
+    let area = kurbo::segments(ring.iter().copied())
+        .map(|seg| (local * seg).signed_area())
+        .sum::<f64>()
+        .abs();
+    let bb = ring.bounding_box();
+    let thickness = area / bb.width().hypot(bb.height());
+    if thickness.is_finite() && thickness > 0. {
+        (thickness * AREA_FRACTION).max(paper_tol / MAX_REFINEMENT).min(paper_tol)
+    } else {
+        paper_tol
+    }
+}
+
 /// Flatten a device-space clipping path into implicitly closed rings (ISO 32000-2 §8.5.3.1:
 /// every subpath of a filled or clipping path is closed).
 pub(crate) fn flatten_clip_rings(path: &BezPath, tol: f64) -> Vec<Vec<[f64; 2]>> {
     let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut cur: Vec<[f64; 2]> = Vec::new();
-    kurbo::flatten(path.elements().iter().copied(), tol, |el| match el {
+    let mut collect = |el: PathEl| match el {
         PathEl::MoveTo(p) => {
             if !cur.is_empty() {
                 rings.push(std::mem::take(&mut cur));
@@ -241,7 +273,11 @@ pub(crate) fn flatten_clip_rings(path: &BezPath, tol: f64) -> Vec<Vec<[f64; 2]>>
             }
         }
         _ => {}
-    });
+    };
+    // Holes and disjoint windows have independent widths and winding.
+    for ring in path.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))) {
+        kurbo::flatten(ring.iter().copied(), fill_flatten_tol(ring, tol), &mut collect);
+    }
     if !cur.is_empty() {
         rings.push(cur);
     }
