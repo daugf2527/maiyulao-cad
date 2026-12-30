@@ -1209,6 +1209,9 @@ pub(super) struct LeasedCanonical {
 
 // Ranges cover the projected rows only, excluding the paper frame.
 pub(super) struct ViewportRows {
+    pub(super) masks: Vec<Vec<[f64; 2]>>,
+    pub(super) rectangular: bool,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) rows: std::ops::Range<usize>,
     pub(super) handle: u64,
     pub(super) scale: f64,
@@ -1569,6 +1572,32 @@ pub struct CanonicalProjectionSpec<'a> {
     pub shared_rtree: Option<&'a Arc<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>>>,
 }
 
+fn canonical_geometry_for_entity(ent: &SceneEntity) -> Option<cad_kernel::CanonicalGeometry> {
+    if let Some(hatch) = ent.hatch.as_deref() {
+        let rings: Vec<Vec<[f64; 2]>> = hatch
+            .boundary_loops
+            .iter()
+            .map(|loop_| loop_.points.clone())
+            .collect();
+        let polygons = cad_kernel::canonical_polygons_from_rings(&rings);
+        if !polygons.is_empty() {
+            return Some(cad_kernel::CanonicalGeometry::Polygons { polygons });
+        }
+    }
+    if ent.closed && ent.points.len() >= 3 {
+        return Some(cad_kernel::CanonicalGeometry::Polygons {
+            polygons: vec![cad_kernel::CanonicalPolygon {
+                exterior: ent.points.clone(),
+                holes: Vec::new(),
+            }],
+        });
+    }
+    (ent.points.len() >= 2).then(|| cad_kernel::CanonicalGeometry::Polyline {
+        points: ent.points.clone(),
+        closed: ent.closed,
+    })
+}
+
 pub fn build_canonical_scene_shared(
     spec: CanonicalProjectionSpec<'_>,
 ) -> cad_kernel::CanonicalScene {
@@ -1627,12 +1656,14 @@ impl NormalizedScene {
                 flags |= cad_kernel::canonical_scene::FLAG_IS_TEXT;
             }
             entities.push(cad_kernel::CanonicalEntity {
+                source_document_id: ent.source_document_id,
                 handle: ent.handle,
                 etype: ent.etype.clone(),
                 layer: ent.layer.clone(),
                 bbox: ent.bbox,
                 length: ent.length,
                 area: ent.area,
+                geometry: canonical_geometry_for_entity(ent),
                 text: ent.text.clone(),
                 block_path: ent.block_path.clone(),
                 insert_handle_path: ent.insert_handle_path.clone(),

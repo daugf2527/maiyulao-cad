@@ -61,7 +61,7 @@ pub(crate) type Placements = HashMap<u128, Arc<[u128]>>;
 
 // Change detector only. Cover both the page drawing commands and the ordered,
 // decoded table. A PDF reader can recompress either stream without breaking it.
-fn checksum(page: &[u8], rows: &[u8]) -> String {
+pub(crate) fn checksum(page: &[u8], rows: &[u8]) -> String {
     let mut hash = Xxh3::new();
     hash.update(&(page.len() as u64).to_le_bytes());
     hash.update(page);
@@ -109,10 +109,10 @@ fn invalid() -> CadError {
 fn read_rows(table: &Stream<'_>) -> Result<Vec<u8>, CadError> {
     let dict = table.dict();
     let raw = table.raw_data();
+    if raw.len() > MAX_PDF_CONTENT_STREAM_BYTES {
+        return Err(invalid());
+    }
     if !dict.contains_key(b"Filter") {
-        if raw.len() > MAX_PDF_CONTENT_STREAM_BYTES {
-            return Err(invalid());
-        }
         return Ok(raw.into_owned());
     }
     if dict.contains_key(b"DecodeParms")
@@ -125,6 +125,27 @@ fn read_rows(table: &Stream<'_>) -> Result<Vec<u8>, CadError> {
     lopdf::Stream::new(dictionary! {"Filter" => "FlateDecode"}, raw.into_owned())
         .decompressed_content_with_limit(MAX_PDF_CONTENT_STREAM_BYTES)
         .map_err(|_| invalid())
+}
+
+pub(crate) const NET_AREAS: &[u8] = b"MaiyulaoNetAreasV1";
+
+pub(crate) fn read_area_data(page: &Page<'_>) -> Result<Option<Vec<u8>>, CadError> {
+    if !page.raw().contains_key(NET_AREAS) {
+        return Ok(None);
+    }
+    let stale = || CadError::stale_source("PDF page and net area evidence disagree");
+    // Our exporter writes default PDF points. A changed UserUnit can cancel
+    // out against /VP calibration while still changing the physical sheet.
+    if page.raw().contains_key(b"UserUnit") && page.raw().get::<f64>(b"UserUnit") != Some(1.) {
+        return Err(stale());
+    }
+    let table = page.raw().get::<Stream<'_>>(NET_AREAS).ok_or_else(stale)?;
+    let rows = read_rows(&table).map_err(|_| stale())?;
+    let check = table.dict().get::<Name<'_>>(b"Content").ok_or_else(stale)?;
+    if check.as_str() != checksum(page.page_stream().ok_or_else(stale)?, &rows) {
+        return Err(stale());
+    }
+    Ok(Some(rows))
 }
 
 pub(crate) fn read_placements(

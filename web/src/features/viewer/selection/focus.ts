@@ -1,7 +1,7 @@
-import type { Box, Vec } from '../../../../shared/types.ts'
+import type { Box } from '../../../../shared/types.ts'
 import { boxAround } from '../../../../shared/box.ts'
 import { changeKey } from '../../../lib/format.ts'
-import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types.ts'
+import type { Change, Diff, DimIssue, Entity, Instances, Room, RoomPolygon, Side, Tab, Units } from '../../../lib/types.ts'
 
 export type Tone = 'accent' | 'warn' | 'added' | 'removed'
 /** Something to point out with a box around it. */
@@ -75,4 +75,8 @@ export function select(focus: Focus | null, found: Entity[], units: Units, take:
   return entities.length > 0 ? { kind: 'entities', entities, units } : null
 }
 
-export const roomOf = (focus: Focus | null): Vec[] | null => (focus?.kind === 'room' ? focus.room.vertices : null)
+export function roomOf(focus: Focus | null): RoomPolygon[] | null {
+  if (focus?.kind !== 'room') return null
+  const { net_polygons, vertices, holes } = focus.room
+  return net_polygons ?? [{ points: vertices, holes: holes ?? [] }]
+}

@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
-import type { AddAction, Box, DimStyle, Drawing, Entity, Point, Vec } from '../../../shared/types'
+import type { AddAction, Box, DimStyle, Drawing, Entity, Point } from '../../../shared/types'
 import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
 import type { Curve } from '../../lib/curves'
-import type { Edit, Mode, Theme, Units } from '../../lib/types'
+import type { Edit, Mode, RoomPolygon, Theme, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
 import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
@@ -56,7 +56,7 @@ type Props = {
   mode: Mode
   units?: Units
   marks: Mark[]
-  room: Vec[] | null
+  room: RoomPolygon[] | null
   notes: Notes
   selection: Entity[]
   /** The selected objects are about to leave their place. */

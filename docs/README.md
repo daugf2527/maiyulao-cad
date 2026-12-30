@@ -6,6 +6,7 @@ Start here for active architecture standards, specifications, benchmarks, and re
 - [`RUST_ENGINEERING_STANDARDS.md`](./RUST_ENGINEERING_STANDARDS.md) — Industrial Rust engineering standards & P2 ratchet gates
 - [`WORKSPACE_ARCHITECTURE.md`](./WORKSPACE_ARCHITECTURE.md) — Unidirectional 6-layer Cargo workspace DAG (`L0..L5`)
 - [`heuristic_governance.md`](./heuristic_governance.md) — Allowlist & zero-heuristic governance contract
+- [`api_stability.md`](./api_stability.md) — `cad_eval` / CLI / MCP API 稳定性与弃用政策（清单 [`api_surface.json`](./api_surface.json)）
 - [`scale_adaptive_tolerances.md`](./scale_adaptive_tolerances.md) — Scale-adaptive geometric tolerance design
 
 ## Active Specs, Evaluation & Planning
