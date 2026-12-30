@@ -7,13 +7,26 @@
 use crate::CadError;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
-use i_overlay::float::overlay::FloatOverlay;
+use i_overlay::float::overlay::{FloatOverlay, OverlayOptions};
 use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
 
 use super::{contour_signed_area, SINGLE_THREAD_OVERLAY_SOLVER};
 
 /// Safe coordinate magnitude ceiling before invoking `i_overlay` integer adapters.
 const MAX_OVERLAY_ABS_COORD: f64 = 1e12;
+
+/// Extraction options for every solver whose shapes become [`OverlayPolygon`]s
+/// (exterior + holes) or HATCH parity rings.
+///
+/// The default extractor may close a hole that touches its shell at one vertex into the
+/// shell itself, emitting one self-touching exterior and no hole (#1230). OGC Simple
+/// Features (06-103r4 §6.1.11.1) rejects such a ring, and so do `geo::Validation` and every
+/// downstream consumer of `polygons`. `ogc` extraction emits the same region as a simple
+/// shell plus a hole tangent to it, or as separate shells when the touch disconnects the
+/// interior; area, perimeter and the fill under either rule are unchanged.
+fn polygon_output_options<I: i_overlay::core::integer::OverlayInt>() -> OverlayOptions<f64, I> {
+    OverlayOptions::ogc()
+}
 
 /// Supported 2D polygon Boolean operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,7 +463,7 @@ pub fn offset_closed_polygon_i_overlay(
 
     // Normalize & remove input self-intersections via i_overlay before offsetting.
     let mut clean_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -470,7 +483,7 @@ pub fn offset_closed_polygon_i_overlay(
     } else {
         let style = build_outline_style(delta, opts);
         let mut out_overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-            Default::default(),
+            polygon_output_options(),
             SINGLE_THREAD_OVERLAY_SOLVER,
             0,
         );
@@ -568,7 +581,7 @@ pub fn boolean_polygons_i_overlay(
         PolygonBoolOp::Xor => OverlayRule::Xor,
     };
     let mut overlay = FloatOverlay::<[f64; 2], i64>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -668,7 +681,7 @@ pub fn resolve_fill_rule_rings(
         .collect();
     // `i32` in the origin-shifted local frame: see `polygon_difference_net_and_largest_shell`.
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -941,6 +954,21 @@ mod tests {
         // A simple concave single ring is untouched (no vertex re-ordering or snapping).
         let l_shape = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 5.0], [5.0, 5.0], [5.0, 20.0], [0.0, 20.0]];
         assert_eq!(resolve_fill_rule_rings(vec![l_shape.clone()], PathFillRule::NonZero), vec![l_shape]);
+    }
+
+    #[test]
+    fn fill_rule_tangent_hole_resolves_to_simple_shell_and_hole_issue_1230() {
+        // The CW diamond touches the CCW square only at (50, 0): the rings touch, so the
+        // overlay runs, and it must not merge the hole into one self-touching shell.
+        let outer = rect_ccw(0.0, 0.0, 100.0, 100.0);
+        let diamond = vec![[50.0, 0.0], [40.0, 10.0], [50.0, 20.0], [60.0, 10.0]];
+        for rule in [PathFillRule::NonZero, PathFillRule::EvenOdd] {
+            let out = resolve_fill_rule_rings(vec![outer.clone(), diamond.clone()], rule);
+            assert_eq!(out.len(), 2, "{rule:?}: {out:?}");
+            assert!(out.iter().all(|r| !ring_self_touches(r)), "{rule:?}: {out:?}");
+            let areas: Vec<f64> = out.iter().map(|r| contour_signed_area(r)).collect();
+            assert_eq!(areas, vec![10000.0, -200.0], "{rule:?}");
+        }
     }
 
     #[test]

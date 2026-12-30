@@ -126,3 +126,36 @@ return rejected;
     assert_eq!(fill.paths.len(), 2);
     assert!(fills.next().is_none());
 }
+
+#[test]
+fn boolean_result_with_a_tangent_hole_hatches_like_the_same_region_issue_1230() {
+    let (ws, got) = run(r#"
+const sq = [[0,0],[100,0],[100,100],[0,100]];
+const diamond = [[50,0],[60,10],[50,20],[40,10]];
+const res = cad.booleanPolygons("difference", [sq], [diamond]);
+const fill = (file, boundary) => {
+  const saved = new cad.Drawing({units:"mm"}).hatch(boundary).save(file);
+  return [saved.readback_verified, cad.measure(file).hatch_area];
+};
+return {
+  area: res.area,
+  shape: res.polygons.map(p => [p.exterior.length, p.holes.length]),
+  boolean: fill("boolean.dxf", res),
+  explicit: fill("explicit.dxf", { points: sq, holes: [diamond] }),
+};
+"#);
+    assert_eq!(got["area"].as_f64(), Some(9800.0));
+    assert_eq!(got["shape"], json!([[4, 1]]));
+    for case in ["boolean", "explicit"] {
+        assert_eq!(got[case][0], true, "{case}");
+        assert_eq!(got[case][1].as_f64(), Some(9800.0), "{case}");
+    }
+    let doc = DxfReader::from_file(ws.path().join("boolean.dxf"))
+        .unwrap()
+        .read()
+        .unwrap();
+    let Some(EntityType::Hatch(fill)) = doc.model_space_entities().next() else {
+        panic!("missing hatch");
+    };
+    assert_eq!(fill.paths.len(), 2);
+}

@@ -76,3 +76,64 @@ fn narrow_cut_survives_a_large_span() {
     assert_eq!(result.area, 9_999_999_998.);
     assert_eq!(result.polygons[0].holes.len(), 1);
 }
+
+/// Every emitted ring is simple and the polygon is OGC-valid (#1230).
+fn assert_ogc_valid(result: &super::BooleanPolygonsResult) {
+    use geo::{LineString, Polygon, Validation};
+    for (i, p) in result.polygons.iter().enumerate() {
+        for ring in std::iter::once(&p.exterior).chain(&p.holes) {
+            assert!(!super::ring_self_touches(ring), "polygon {i} ring touches itself: {ring:?}");
+        }
+        let poly = Polygon::new(
+            LineString::from(p.exterior.clone()),
+            p.holes.iter().map(|h| LineString::from(h.clone())).collect(),
+        );
+        assert!(poly.is_valid(), "polygon {i} is not OGC-valid: {p:?}");
+    }
+}
+
+#[test]
+fn hole_touching_the_shell_at_one_vertex_stays_a_tangent_hole_issue_1230() {
+    let diamond = vec![[50., 0.], [60., 10.], [50., 20.], [40., 10.]];
+    let full = OverlayPolygon { exterior: rect(0., 0., 100., 100.), holes: Vec::new() };
+    let cut = OverlayPolygon { exterior: diamond.clone(), holes: Vec::new() };
+    let difference = boolean_polygons_i_overlay(Difference, &[full], &[cut]).unwrap();
+    // The same region given as an exterior with its hole must come back unchanged.
+    let punched = OverlayPolygon { exterior: rect(0., 0., 100., 100.), holes: vec![diamond] };
+    let union = boolean_polygons_i_overlay(Union, &[punched], &[]).unwrap();
+    for result in [&difference, &union] {
+        assert_eq!(result.area, 9800.);
+        assert_eq!(result.polygons.len(), 1);
+        assert_eq!(result.polygons[0].exterior.len(), 4, "{:?}", result.polygons[0]);
+        assert_eq!(result.polygons[0].holes.len(), 1, "{:?}", result.polygons[0]);
+        let perimeter = 400. + 4. * 200_f64.sqrt();
+        assert!((result.perimeter - perimeter).abs() <= perimeter * f64::EPSILON * 8.);
+        assert_ogc_valid(result);
+    }
+}
+
+#[test]
+fn touches_that_split_the_interior_still_give_separate_simple_shells() {
+    // A cut touching the shell at two vertices disconnects the interior into two shells.
+    let full = OverlayPolygon { exterior: rect(0., 0., 100., 100.), holes: Vec::new() };
+    let bar = OverlayPolygon {
+        exterior: vec![[50., 0.], [60., 50.], [50., 100.], [40., 50.]],
+        holes: Vec::new(),
+    };
+    let split = boolean_polygons_i_overlay(Difference, &[full], &[bar]).unwrap();
+    assert_eq!(split.polygons.len(), 2);
+    assert_eq!(split.area, 9000.);
+    assert!(split.polygons.iter().all(|p| p.holes.is_empty()));
+    assert_ogc_valid(&split);
+
+    // Squares meeting at one corner stay two shells; a strict interior hole is untouched.
+    let a = OverlayPolygon { exterior: rect(0., 0., 10., 10.), holes: Vec::new() };
+    let b = OverlayPolygon { exterior: rect(10., 10., 10., 10.), holes: Vec::new() };
+    let corner = boolean_polygons_i_overlay(Union, &[a], &[b]).unwrap();
+    assert_eq!((corner.polygons.len(), corner.area), (2, 200.));
+    assert_ogc_valid(&corner);
+    let inner = square(vec![rect(2., 2., 3., 3.)]);
+    let kept = boolean_polygons_i_overlay(Union, &[inner], &[]).unwrap();
+    assert_eq!((kept.polygons.len(), kept.polygons[0].holes.len(), kept.area), (1, 1, 91.));
+    assert_ogc_valid(&kept);
+}
