@@ -158,14 +158,16 @@ fn decompiled_pattern_lines_are_the_lines_before_scale_and_angle() {
 fn custom_patterns_of_a_public_drawing_are_created_again_unchanged() {
     let public = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/public_dwgs");
     let dir = tempfile::tempdir().unwrap();
-    // Two custom patterns, at scale 1 and 0.1. The other three have
+    // Two custom patterns, at scale 1 and 0.1, and an imperial ANSI31 whose
+    // decoded lines (0.125 apart, base point off the origin) are not the
+    // metric acad.pat ANSI31 its name alone would draw. The other three have
     // more than 64 lines.
     let name = "sample_AC1018.dwg";
     std::fs::copy(public.join(name), dir.path().join(name)).unwrap();
     let (handles, copy) = replay(dir.path(), name, "copy.dwg");
     let original = read(&public.join(name));
     let copy = hatches(&copy);
-    assert_eq!((handles.len(), copy.len()), (2, 2));
+    assert_eq!((handles.len(), copy.len()), (3, 3));
     for (a, handle) in copy.iter().zip(&handles) {
         let source = original.entities().find_map(|e| match e {
             EntityType::Hatch(h) if format!("{:X}", h.common.handle.value()) == handle.to_uppercase() => Some(h),

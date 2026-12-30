@@ -3,10 +3,11 @@ import { overlaps } from '../../../../shared/box'
 import type { Box, Vec } from '../../../../shared/types'
 import { sheetToWorld, type Sheet, type View } from '../canvas/view'
 import type { Mark, Tone } from './focus'
+import type { RoomPolygon } from '../../../lib/types'
 
 type Props = {
   marks: readonly Mark[]
-  room: Vec[] | null
+  room: RoomPolygon[] | null
   sheet: Sheet
   view: View
 }
@@ -48,7 +49,7 @@ function coversView(painted: PaintedState, view: View, width: number, height: nu
 function paintHighlights(
   canvas: HTMLCanvasElement,
   marks: readonly Mark[],
-  room: Vec[] | null,
+  room: RoomPolygon[] | null,
   sheet: Sheet,
   view: View,
   width: number,
@@ -88,17 +89,24 @@ function paintHighlights(
   const styles = getComputedStyle(canvas)
   const resolveTone = (tone: Tone) => styles.getPropertyValue(TONE_VARS[tone][0]).trim() || TONE_VARS[tone][1]
 
-  if (room && room.length >= 3) {
+  if (room?.some((polygon) => polygon.points.length >= 3)) {
     const accent = resolveTone('accent')
     ctx.beginPath()
-    ctx.moveTo(room[0]![0] * ax + bx, room[0]![1] * ay + by)
-    for (let i = 1; i < room.length; i += 1) {
-      ctx.lineTo(room[i]![0] * ax + bx, room[i]![1] * ay + by)
+    const drawRing = (ring: Vec[]) => {
+      if (ring.length < 3) return
+      ctx.moveTo(ring[0]![0] * ax + bx, ring[0]![1] * ay + by)
+      for (let i = 1; i < ring.length; i += 1) {
+        ctx.lineTo(ring[i]![0] * ax + bx, ring[i]![1] * ay + by)
+      }
+      ctx.closePath()
     }
-    ctx.closePath()
+    for (const polygon of room) {
+      drawRing(polygon.points)
+      for (const hole of polygon.holes) drawRing(hole)
+    }
     ctx.fillStyle = accent
     ctx.globalAlpha = 0.28
-    ctx.fill()
+    ctx.fill('evenodd')
     ctx.strokeStyle = accent
     ctx.globalAlpha = 1
     ctx.lineWidth = 2
@@ -172,7 +180,7 @@ export const HighlightsCanvas = memo(function HighlightsCanvas({ marks, room, sh
   const hostRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const paintedRef = useRef<PaintedState | null>(null)
-  const contentKeyRef = useRef<{ marks: readonly Mark[]; room: Vec[] | null; sheet: Sheet } | null>(null)
+  const contentKeyRef = useRef<{ marks: readonly Mark[]; room: RoomPolygon[] | null; sheet: Sheet } | null>(null)
   const timerRef = useRef(0)
 
   useLayoutEffect(() => {

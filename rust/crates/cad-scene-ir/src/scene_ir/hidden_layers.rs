@@ -71,8 +71,9 @@ pub fn load_scene_with_hidden_layers(
     layout: &str,
     auto_rotate: bool,
     include_hidden_layers: bool,
-) -> Result<Arc<NormalizedScene>, String> {
+) -> Result<Arc<NormalizedScene>, crate::CadError> {
     cache::load_snapshot_with_hidden(path_str, layout, auto_rotate, None, None, include_hidden_layers)
+        .map_err(crate::CadError::from)
 }
 
 /// Load (or hit the LRU scene cache for) a [`NormalizedScene`] using an already-open
@@ -84,7 +85,7 @@ pub fn load_scene_snapshot_with_hidden(
     auto_rotate: bool,
     snapshot: Option<(&Arc<crate::doc_loader::CachedCadDoc>, crate::cache_version::FileVersion)>,
     include_hidden_layers: bool,
-) -> Result<Arc<NormalizedScene>, String> {
+) -> Result<Arc<NormalizedScene>, crate::CadError> {
     cache::load_snapshot_with_hidden(
         path_str,
         layout,
@@ -93,6 +94,7 @@ pub fn load_scene_snapshot_with_hidden(
         None,
         include_hidden_layers,
     )
+    .map_err(crate::CadError::from)
 }
 
 /// Build a [`NormalizedScene`] directly from an in-memory `CadDocument` with explicit control
@@ -104,7 +106,7 @@ pub fn build_normalized_scene_with_hidden_layers(
     auto_rotate: bool,
     shx_dirs: &[PathBuf],
     include_hidden_layers: bool,
-) -> Result<NormalizedScene, String> {
+) -> Result<NormalizedScene, crate::CadError> {
     let xrefs = match parent_path {
         Some(p) if !p.as_os_str().is_empty() => crate::fidelity_ext::resolve_xrefs_rs(
             doc,
@@ -124,6 +126,7 @@ pub fn build_normalized_scene_with_hidden_layers(
         None,
         include_hidden_layers,
     )
+    .map_err(crate::CadError::from)
 }
 
 /// Fast summary of entities/ATTRIBs hidden on frozen/off/viewport-frozen layers for a file+layout
@@ -132,7 +135,68 @@ pub fn hidden_layer_summary_for_file(
     path_str: &str,
     layout: &str,
     auto_rotate: bool,
-) -> Result<HiddenLayerSummary, String> {
+) -> Result<HiddenLayerSummary, crate::CadError> {
     let scene = load_or_build_scene_with_rotate(path_str, layout, auto_rotate)?;
     Ok(scene.hidden_layer_summary())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CadError, CadErrorCode};
+
+    /// Every way to load `path` with this layout must report the same error.
+    fn assert_errors(path: &Path, layout: &str, code: CadErrorCode, text: &str) {
+        let path = path.to_str().unwrap();
+        let errors: [Option<CadError>; 4] = [
+            load_scene_with_hidden_layers(path, layout, false, false).err(),
+            load_scene_with_hidden_layers(path, layout, false, true).err(),
+            load_scene_snapshot_with_hidden(path, layout, false, None, true).err(),
+            hidden_layer_summary_for_file(path, layout, false).err(),
+        ];
+        for error in errors {
+            let error = error.expect("the drawing cannot be loaded");
+            assert_eq!((error.code(), error.to_string().as_str()), (code, text));
+        }
+    }
+
+    #[test]
+    fn load_failures_keep_their_code_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.dxf");
+        let text = format!("FileNotFound: {}", missing.display());
+        assert_errors(&missing, "auto", CadErrorCode::FileNotFound, &text);
+
+        // The layout name is echoed in the text and must not decide the code.
+        let doc = CadDocument::new();
+        let file = dir.path().join("plan.dxf");
+        acadrust::DxfWriter::new(&doc).write_to_file(&file).unwrap();
+        let text = "Layout 'FileNotFound' not found. Available: [\"Model\", \"Layout1\"]";
+        assert_errors(&file, "FileNotFound", CadErrorCode::InvalidArgs, text);
+        let error =
+            build_normalized_scene_with_hidden_layers(&doc, None, "FileNotFound", false, &[], true)
+                .err()
+                .unwrap();
+        assert_eq!(
+            (error.code(), error.to_string().as_str()),
+            (CadErrorCode::InvalidArgs, text)
+        );
+    }
+
+    /// No reader returns such a document for an intact drawing.
+    #[test]
+    fn a_document_without_layouts_is_an_empty_drawing() {
+        let mut doc = CadDocument::new();
+        doc.objects.clear();
+        doc.block_records.remove("*Model_Space");
+        let error =
+            build_normalized_scene_with_hidden_layers(&doc, None, "auto", false, &[], false)
+                .err()
+                .unwrap();
+        assert_eq!(error.code(), CadErrorCode::EmptyDrawing);
+        assert_eq!(
+            error.to_string(),
+            "EmptyFile: No layouts found in CAD document"
+        );
+    }
 }

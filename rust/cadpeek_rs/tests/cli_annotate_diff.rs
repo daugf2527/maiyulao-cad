@@ -439,6 +439,196 @@ fn representation_only(v: &Value) -> &[Value] {
         .unwrap_or_else(|| panic!("representation_only_changes missing: {v}"))
 }
 
+fn auto_diff(a: &Path, b: &Path) -> Value {
+    run_json(&["diff", path_str(a), path_str(b), "--auto-align", "--json"])
+}
+
+fn alignment_grid(dx: f64) -> String {
+    let mut body = String::new();
+    for i in 0..=4 {
+        let x = dx + 300. * f64::from(i);
+        body.push_str(&line_ent((x, 0.), (x, 900.)));
+    }
+    for i in 0..=3 {
+        let y = 300. * f64::from(i);
+        body.push_str(&line_ent((dx, y), (dx + 1200., y)));
+    }
+    for (x, y) in [(150., 150.), (750., 450.), (1050., 750.)] {
+        body.push_str(&format!("0\nCIRCLE\n8\n0\n10\n{}\n20\n{y}\n40\n60\n", x + dx));
+    }
+    body
+}
+
+fn alignment_marks(x: f64) -> String {
+    format!("0\nTEXT\n8\n0\n10\n100\n20\n950\n40\n50\n1\nA1\n\
+             0\nTEXT\n8\n0\n10\n{x}\n20\n950\n40\n50\n1\nA2\n")
+}
+
+#[test]
+fn auto_align_keeps_an_unchanged_grid_when_the_extents_or_one_landmark_change() {
+    let dir = hermetic_tempdir();
+    let grid = alignment_grid(0.);
+    let extra = line_ent((1240., -40.), (1250., -30.));
+    for (case, before, after, unchanged) in [
+        ("bbox", grid.clone(), format!("{grid}{extra}"), 12),
+        ("two", grid.clone() + &alignment_marks(1100.), grid + &alignment_marks(1060.), 13),
+    ] {
+        let a = write_dxf(dir.path(), &format!("{case}_a.dxf"), PLAIN_HEADER, &before);
+        let b = write_dxf(dir.path(), &format!("{case}_b.dxf"), PLAIN_HEADER, &after);
+        let plain = diff_json(&a, &b);
+        let auto = auto_diff(&a, &b);
+        assert_eq!(plain["total_changes"], 1, "{case}: {plain}");
+        assert_eq!(auto["alignment"]["applied"], false, "{case}: {}", auto["alignment"]);
+        assert_eq!(auto["alignment"]["method"], "already_aligned");
+        assert_eq!(auto["alignment"]["scale"], 1.);
+        assert_eq!(auto["alignment"]["translation"], json!([0., 0.]));
+        assert_eq!(auto["unchanged"], unchanged);
+        assert_eq!(auto["changes"], plain["changes"]);
+    }
+}
+
+#[test]
+fn auto_align_preserves_a_real_translation_with_a_small_landmark_residual() {
+    let dir = hermetic_tempdir();
+    let plan = |dx: f64, residual: f64| {
+        let mut body = alignment_grid(dx);
+        for (name, x, y) in [("A1", 100., 150.), ("A2", 1100., 150.),
+                             ("B1", 100., 750.), ("B2", 1100. + residual, 750.)] {
+            body.push_str(&format!("0\nTEXT\n8\n0\n10\n{}\n20\n{y}\n40\n10\n1\n{name}\n", x + dx));
+        }
+        body
+    };
+    let a = write_dxf(dir.path(), "baseline.dxf", PLAIN_HEADER, &plan(0., 0.));
+    let b = write_dxf(dir.path(), "shifted.dxf", PLAIN_HEADER, &plan(8500., 0.1));
+    let auto = auto_diff(&a, &b);
+    assert_eq!(auto["alignment"]["applied"], true, "{auto}");
+    assert!(num(&auto["alignment"], "rms_error") > 0.);
+    assert_eq!(auto["unchanged"], 16);
+}
+
+#[test]
+fn auto_align_needs_evidence_beyond_a_two_point_fit_but_accepts_a_real_grid_shift() {
+    let dir = hermetic_tempdir();
+    let a = write_dxf(dir.path(), "marks_a.dxf", PLAIN_HEADER, &alignment_marks(1100.));
+    let b = write_dxf(dir.path(), "marks_b.dxf", PLAIN_HEADER, &alignment_marks(1060.));
+    assert_eq!(auto_diff(&a, &b)["alignment"]["applied"], false);
+    let a = write_dxf(dir.path(), "grid_a.dxf", PLAIN_HEADER, &alignment_grid(0.));
+    let b = write_dxf(dir.path(), "grid_b.dxf", PLAIN_HEADER, &alignment_grid(8500.));
+    let auto = auto_diff(&a, &b);
+    assert_eq!(auto["alignment"]["applied"], true, "{auto}");
+    assert_eq!(auto["alignment"]["method"], "bbox_fallback");
+    assert_eq!(auto["unchanged"], 12);
+    assert_eq!(auto["total_changes"], 0);
+}
+
+#[test]
+fn auto_align_recognizes_complete_exploded_outlines_in_both_directions() {
+    let tmp = hermetic_tempdir();
+    let shifted = [16000., 24000., 22000., 28000.];
+    let a = write_dxf(tmp.path(), "joined.dxf", PLAIN_HEADER, &rect_lwpoly(RECT));
+    let b = write_dxf(tmp.path(), "split.dxf", PLAIN_HEADER, &rect_lines(shifted, 0.));
+    for (from, to, count) in [(&a, &b, 4), (&b, &a, 1)] {
+        let diff = auto_diff(from, to);
+        assert_eq!(diff["alignment"]["applied"], true);
+        assert_eq!(diff["total_changes"], 0);
+        assert_eq!(diff["representation_only_total"], count);
+    }
+    let partial = rect_lines(shifted, 0.).replacen("11\n22000.0", "11\n20000.0", 1);
+    assert_ne!(partial, rect_lines(shifted, 0.));
+    let c = write_dxf(tmp.path(), "partial.dxf", PLAIN_HEADER, &partial);
+    assert_eq!(auto_diff(&a, &c)["alignment"]["applied"], false);
+    assert_eq!(auto_diff(&c, &a)["alignment"]["applied"], false);
+}
+
+/// 复核 #1218：炸开轮廓作对齐证据时，边集必须与 diff 实际画出的边一致。
+/// 首尾顶点重复的闭合 LWPOLYLINE（零长闭合边）应跳过零长边而非整体作废；开放多段线末顶点
+/// 的 bulge 不属于任何边，不得因此拒绝；直边按拱高 0.5·弦长·|bulge| 判定。
+/// 反例：任一实际画出的边（含闭合边、开放多段线最后一条边）拱高超容差，都不得当作直边证据。
+#[test]
+fn auto_align_exploded_outline_edges_follow_the_drawn_geometry() {
+    let tmp = hermetic_tempdir();
+    let [x0, y0, x1, y1] = RECT;
+    let shifted = [16000., 24000., 22000., 28000.];
+    let lwpoly = |pts: &[(f64, f64, f64)], closed: bool| {
+        let mut s = format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n", pts.len(), u8::from(closed));
+        for &(x, y, b) in pts {
+            s += &format!("10\n{x:?}\n20\n{y:?}\n");
+            if b != 0. {
+                s += &format!("42\n{b:?}\n");
+            }
+        }
+        s
+    };
+    let ring = |bulges: [f64; 5]| {
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+            .into_iter()
+            .zip(bulges)
+            .map(|((x, y), b)| (x, y, b))
+            .collect::<Vec<_>>()
+    };
+    let lines = write_dxf(tmp.path(), "lines.dxf", PLAIN_HEADER, &rect_lines(shifted, 0.));
+
+    let repeated_close = ring([0.; 5]);
+    let mut micro = ring([0.; 5]);
+    micro.pop();
+    micro[0].2 = 1e-12;
+    for (tag, body) in [
+        ("repeated_close", lwpoly(&repeated_close, true)),
+        ("micro_bulge", lwpoly(&micro, true)),
+    ] {
+        let poly = write_dxf(tmp.path(), &format!("{tag}.dxf"), PLAIN_HEADER, &body);
+        for (from, to, count) in [(&poly, &lines, 4), (&lines, &poly, 1)] {
+            let diff = auto_diff(from, to);
+            assert_eq!(diff["alignment"]["applied"], true, "{tag}: {}", diff["alignment"]);
+            assert_eq!(diff["total_changes"], 0, "{tag}: {diff}");
+            assert_eq!(diff["representation_only_total"], count, "{tag}: {diff}");
+        }
+    }
+
+    // 开放多段线首尾闭合、末顶点带 bulge=0.5：该 bulge 不对应任何边，轮廓仍是对齐证据
+    let trailing = write_dxf(
+        tmp.path(),
+        "trailing.dxf",
+        PLAIN_HEADER,
+        &lwpoly(&ring([0., 0., 0., 0., 0.5]), false),
+    );
+    for (from, to, dx) in [(&trailing, &lines, 15000.), (&lines, &trailing, -15000.)] {
+        let alignment = &auto_diff(from, to)["alignment"];
+        assert_eq!(alignment["applied"], true, "trailing: {alignment}");
+        assert_eq!(alignment["translation"][0], dx, "trailing: {alignment}");
+    }
+
+    // 反例：bulge 0.05 在 6 m / 4 m 边上拱高 ≥ 100 mm，远超容差，均不得当直边证据
+    let mut closing = ring([0.; 5]);
+    closing.pop();
+    closing[3].2 = 0.05;
+    let mut first = ring([0.; 5]);
+    first.pop();
+    first[0].2 = 0.05;
+    for (tag, body) in [
+        ("closing_edge", lwpoly(&closing, true)),
+        ("first_edge", lwpoly(&first, true)),
+        ("last_open_edge", lwpoly(&ring([0., 0., 0., 0.05, 0.]), false)),
+    ] {
+        let poly = write_dxf(tmp.path(), &format!("{tag}.dxf"), PLAIN_HEADER, &body);
+        assert_eq!(auto_diff(&poly, &lines)["alignment"]["applied"], false, "{tag}");
+        assert_eq!(auto_diff(&lines, &poly)["alignment"]["applied"], false, "{tag}");
+    }
+}
+
+#[test]
+fn auto_align_keeps_color_changes_on_translated_lines() {
+    let tmp = hermetic_tempdir();
+    let a = write_dxf(tmp.path(), "old.dxf", PLAIN_HEADER, &rect_lines(RECT, 0.));
+    let colored = rect_lines([16000., 24000., 22000., 28000.], 0.)
+        .replace("LINE\n", "LINE\n62\n2\n");
+    let b = write_dxf(tmp.path(), "new.dxf", PLAIN_HEADER, &colored);
+    let diff = auto_diff(&a, &b);
+    assert_eq!(diff["alignment"]["applied"], true);
+    assert_eq!(diff["modified"], 4);
+    assert_eq!(diff["total_changes"], 4);
+}
+
 /// 闭合 LWPOLYLINE 矩形 ↔ 4 条 LINE 只是表示差异（representation_only_changes，changes 为空）；
 /// 任一边平移 0.05 × 跨度属真实编辑，不得归为 representation_only
 #[test]
@@ -507,6 +697,150 @@ fn diff_explode_join_is_representation_only() {
         .as_u64()
         .unwrap_or_else(|| panic!("diff a c total_changes missing: {ac}"));
     assert!(n >= 1, "diff a c reported no change for a shifted edge");
+}
+
+/// 图层 0 上的 LWPOLYLINE，顶点为 (x, y, bulge)；bulge 为 0 时不写 42 组码
+fn lwpoly_bulged(pts: &[(f64, f64, f64)], closed: bool) -> String {
+    let mut s = format!(
+        "0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n",
+        pts.len(),
+        u8::from(closed)
+    );
+    for &(x, y, b) in pts {
+        s += &format!("10\n{x:?}\n20\n{y:?}\n");
+        if b != 0.0 {
+            s += &format!("42\n{b:?}\n");
+        }
+    }
+    s
+}
+
+/// #1143：Tier 3 判“直边”必须按拱高 0.5·弦长·|bulge| 与 diff 容差比较，而非写死 |bulge| <= 1e-4。
+/// 100 m 弦上 bulge = 9.9e-5（拱高 4.95 mm）的 LINE → LWPOLYLINE 是真实圆弧编辑，双向都不得
+/// 归为 representation_only；拱高远低于容差的微凸、以及开放多段线末顶点上无对应边的凸度，仍属表示差异。
+#[test]
+fn diff_line_to_micro_bulged_lwpoly_uses_sagitta_tolerance() {
+    const CHORD: f64 = 100_000.0;
+    let tmp = hermetic_tempdir();
+    // 外框让图幅对角线约 108 m，默认容差 ≈ 0.1 mm，与 4.95 mm 拱高拉开数量级
+    let frame = lwpoly_bulged(
+        &[
+            (0.0, -20_000.0, 0.0),
+            (CHORD, -20_000.0, 0.0),
+            (CHORD, 20_000.0, 0.0),
+            (0.0, 20_000.0, 0.0),
+        ],
+        true,
+    );
+    let wall = |pts: &[(f64, f64, f64)]| frame.clone() + &lwpoly_bulged(pts, false);
+    let base = write_dxf(
+        tmp.path(),
+        "line.dxf",
+        PLAIN_HEADER,
+        &(frame.clone() + &line_ent((0.0, 0.0), (CHORD, 0.0))),
+    );
+    let bowed = write_dxf(
+        tmp.path(),
+        "bowed.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 9.9e-5), (CHORD, 0.0, 0.0)]),
+    );
+    let flat = write_dxf(
+        tmp.path(),
+        "flat.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 1e-10), (CHORD, 0.0, 0.0)]),
+    );
+    let trailing = write_dxf(
+        tmp.path(),
+        "trailing.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 0.0), (CHORD, 0.0, 0.5)]),
+    );
+
+    // 反例：4.95 mm 拱高 ≫ 容差，双向都必须进 changes，不得吸收为表示差异
+    for (a, b, tag) in [(&base, &bowed, "line->bowed"), (&bowed, &base, "bowed->line")] {
+        let v = diff_json(a, b);
+        let ro = representation_only(&v);
+        assert!(ro.is_empty(), "{tag}: 4.95 mm arc edit hidden as representation_only: {ro:?}");
+        let n = v["total_changes"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{tag}: total_changes missing: {v}"));
+        assert!(n >= 1, "{tag}: arc edit reported no change: {v}");
+    }
+
+    // 正例：拱高 5e-6 mm 的微凸、开放多段线末顶点凸度（无对应边）都只是 LINE ↔ LWPOLYLINE 表示差异
+    for (b, tag) in [(&flat, "line->flat"), (&trailing, "line->trailing")] {
+        let v = diff_json(&base, b);
+        assert_eq!(v["total_changes"].as_u64(), Some(0), "{tag}: {v}");
+        let ro = representation_only(&v);
+        assert_eq!(ro.len(), 1, "{tag}: representation_only_changes: {ro:?}");
+        assert_eq!(ro[0]["entity_type"], "LWPOLYLINE", "{tag}: {ro:?}");
+    }
+}
+
+/// A single open zigzag and its equivalent LINE entities.
+fn polyline_segments(path: &Path, segments: usize, exploded: bool) {
+    use acadrust::entities::{Line, LwPolyline};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
+
+    let mut doc = CadDocument::new();
+    let vertex = |i: usize| Vector2::new(i as f64, (i % 2) as f64);
+    if exploded {
+        for i in 0..segments {
+            let (a, b) = (vertex(i), vertex(i + 1));
+            let line = Line::from_coords(a.x, a.y, 0., b.x, b.y, 0.);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+    } else {
+        let mut polyline = LwPolyline::new();
+        for i in 0..=segments {
+            polyline.add_point(vertex(i));
+        }
+        doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(path).unwrap();
+}
+
+#[test]
+fn diff_representation_list_caps_only_the_reported_rows() {
+    let tmp = hermetic_tempdir();
+    for count in [500, 501] {
+        let a = tmp.path().join(format!("poly-{count}.dxf"));
+        let b = tmp.path().join(format!("lines-{count}.dxf"));
+        polyline_segments(&a, count, false);
+        polyline_segments(&b, count, true);
+        for (out, total) in [(diff_json(&a, &b), count), (diff_json(&b, &a), 1)] {
+            assert_eq!(representation_only(&out).len(), total.min(500));
+            assert_eq!(out["representation_only_total"], total);
+            assert_eq!(out["representation_only_truncated"], total > 500);
+            assert_eq!(out["total_changes"], 0);
+            assert_eq!(out["changes_truncated"], false);
+            assert_eq!(out["degraded"], false);
+        }
+    }
+}
+
+#[test]
+fn diff_representation_budget_is_per_layer_on_either_side() {
+    let tmp = hermetic_tempdir();
+    let line = tmp.path().join("line.dxf");
+    polyline_segments(&line, 1, true);
+    for count in [20_000, 20_001] {
+        let poly = tmp.path().join(format!("poly-{count}.dxf"));
+        polyline_segments(&poly, count, false);
+        for out in [diff_json(&poly, &line), diff_json(&line, &poly)] {
+            assert!(representation_only(&out).is_empty());
+            assert_eq!(out["total_changes"], 2);
+            assert_eq!(out["degraded"], count > 20_000);
+            if count > 20_000 {
+                assert_eq!(
+                    out["degraded_reasons"],
+                    json!(["resource_limit_exceeded(diff_representation_segment_limit=20000,layers=1,max_segments=20001)"])
+                );
+            }
+        }
+    }
 }
 
 /// One reference to a 50 m truss, and one to a door drawn in millimetres inside a drawing in metres.
@@ -618,4 +952,65 @@ fn diff_reports_linetype_and_lineweight() {
         assert_eq!(found.len(), 1, "{field}: {found:?}");
         assert_eq!(found[0][..2], ["modified", "INSERT"], "{field}: {found:?}");
     }
+}
+
+#[test]
+fn diff_reserves_coincident_geometry_before_tolerance_neighbors() {
+    let tmp = hermetic_tempdir();
+    // The three diagonal offsets land in the same signature cell. Each
+    // extreme is near zero, but the two extremes are outside tolerance.
+    let drawing = |name: &str, offsets: &[f64]| {
+        let mut lines = line_ent((-1., 0.), (999_999., 0.));
+        lines.push_str(&line_ent((1., 0.), (1_000_001., 0.)));
+        for &d in offsets {
+            lines.push_str(&line_ent((d, d), (1_000_000. + d, d)));
+        }
+        write_dxf(tmp.path(), name, PLAIN_HEADER, &lines)
+    };
+    let a = drawing("a.dxf", &[0.4, 0., -0.4]);
+    let b = drawing("b.dxf", &[-0.4, 0.4, 0.]);
+    for (left, right) in [(&a, &a), (&a, &b), (&b, &a)] {
+        let result = diff_json(left, right);
+        assert_eq!(result["unchanged"], 5, "{result}");
+        assert_eq!(result["total_changes"], 0, "{result}");
+    }
+    let moved = drawing("moved.dxf", &[0.4, 0., 0.4]);
+    let result = diff_json(&a, &moved);
+    assert_eq!(result["unchanged"], 4, "{result}");
+    assert_eq!(result["modified"], 1, "{result}");
+    let extra = drawing("extra.dxf", &[0.4, 0., -0.4, 0.]);
+    assert_eq!(diff_json(&a, &extra)["added"], 1);
+    assert_eq!(diff_json(&extra, &a)["removed"], 1);
+}
+
+/// 合入 #1218 后，`--auto-align` 判定对齐是否“有改善”所用的证据计数，必须与最终 diff
+/// 共用“先锁定逐位重合对、再收容差邻居”的同一配对：容差内距离不具传递性，
+/// 否则自比较也会被链中间成员吃掉配对、把两端误报为编辑。
+/// 反例：一根线真实移出容差，在 `--auto-align` 下仍须报 modified，且不得诱发对齐。
+#[test]
+fn auto_align_evidence_reserves_coincident_geometry_before_tolerance_neighbors() {
+    let tmp = hermetic_tempdir();
+    let drawing = |name: &str, offsets: &[f64]| {
+        let mut lines = line_ent((-1., 0.), (999_999., 0.));
+        lines.push_str(&line_ent((1., 0.), (1_000_001., 0.)));
+        for &d in offsets {
+            lines.push_str(&line_ent((d, d), (1_000_000. + d, d)));
+        }
+        write_dxf(tmp.path(), name, PLAIN_HEADER, &lines)
+    };
+    let a = drawing("a.dxf", &[0.4, 0., -0.4]);
+    let b = drawing("b.dxf", &[-0.4, 0.4, 0.]);
+    for (left, right) in [(&a, &a), (&a, &b), (&b, &a)] {
+        let auto = auto_diff(left, right);
+        assert_eq!(auto["alignment"]["applied"], false, "{}", auto["alignment"]);
+        assert_eq!(auto["alignment"]["method"], "already_aligned", "{}", auto["alignment"]);
+        assert_eq!(auto["unchanged"], 5, "{auto}");
+        assert_eq!(auto["total_changes"], 0, "{auto}");
+    }
+    let moved = drawing("moved.dxf", &[0.4, 0., 0.4]);
+    let auto = auto_diff(&a, &moved);
+    assert_eq!(auto["alignment"]["applied"], false, "{}", auto["alignment"]);
+    assert_eq!(auto["unchanged"], 4, "{auto}");
+    assert_eq!(auto["modified"], 1, "{auto}");
+    assert_eq!(auto["changes"], diff_json(&a, &moved)["changes"]);
 }

@@ -78,6 +78,9 @@ fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
 /// Canonical numeric formatter for dimension measurements (`#48`):
 /// rounds to 4 decimal places with trailing-zero / decimal-point stripping, snaps near-integers,
 /// normalizes `-0`, and returns `""` for non-finite (empty) measurements.
+///
+/// This is a style-free number formatter. Display text of a block-less linear dimension comes
+/// from its resolved `DimStyle` instead (see `effective_dim`, #1146).
 pub fn format_dimension_number(value: f64) -> String {
     if !value.is_finite() {
         return String::new();
@@ -293,12 +296,14 @@ fn format_dim_linear_units(
 
 /// Format a block-less non-angular dimension from its already-scaled numeric value and resolved
 /// `DimStyle` (DIMLUNIT/DIMDEC/DIMFRAC/DIMZIN/DIMDSEP/DIMRND/DIMPOST), without constructing or
-/// exploding a temporary `CadDocument`. Default decimal mode (`DIMLUNIT=2`) is handled by the
-/// caller's legacy path and never reaches this helper (#776).
-fn format_non_decimal_dimension_text(
+/// exploding a temporary `CadDocument`. Every `DIMLUNIT` family goes through here, the decimal
+/// ones (2, 6) included, so `query`/`inspect` show the same value the renderer draws (#776, #1146).
+/// An associative override (`A<>B`) wraps the formatted value the same way the renderer does.
+fn format_blockless_dimension_text(
     shown_numeric: f64,
     style: &acadrust::tables::DimStyle,
     dimpost_eff: &str,
+    override_clean: &str,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<String> {
     if !shown_numeric.is_finite() {
@@ -330,7 +335,14 @@ fn format_non_decimal_dimension_text(
     }
     let plain = decode_ctx.strip_mtext(&text, "");
     let trimmed = plain.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if override_clean.contains("<>") {
+        override_clean.replace("<>", trimmed)
+    } else {
+        trimmed.to_string()
+    })
 }
 
 /// Stretch of the local measurement axis under the accumulated 2D INSERT.
@@ -345,23 +357,32 @@ pub fn dimension_insert_scale(
     if mat.is_conformal() {
         return mat.scale_est();
     }
-    let (ux, uy) = match d {
-        Dimension::Linear(linear) => (linear.rotation.cos(), linear.rotation.sin()),
+    let span_axis = |from: acadrust::Vector3, to: acadrust::Vector3| {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let span = dx.hypot(dy);
+        (span.is_finite() && span > 0.0).then(|| (dx / span, dy / span))
+    };
+    let axis = match d {
+        Dimension::Linear(linear) => Some((linear.rotation.cos(), linear.rotation.sin())),
         Dimension::Ordinate(ordinate) => {
             let (x, y) = ordinate.local_axes();
             let axis = if ordinate.is_ordinate_type_x { x } else { y };
-            (axis.x, axis.y)
+            Some((axis.x, axis.y))
         }
-        Dimension::Aligned(aligned) => {
-            let dx = aligned.second_point.x - aligned.first_point.x;
-            let dy = aligned.second_point.y - aligned.first_point.y;
-            let span = dx.hypot(dy);
-            if !span.is_finite() || span == 0.0 {
-                return mat.scale_est();
-            }
-            (dx / span, dy / span)
+        Dimension::Aligned(a) => span_axis(a.first_point, a.second_point),
+        // These measurements use the distance between two WCS points. A 2D
+        // matrix only describes their full stretch when the span is planar.
+        Dimension::Radius(r) if r.angle_vertex.z == r.definition_point.z => {
+            span_axis(r.angle_vertex, r.definition_point)
         }
-        _ => return mat.scale_est(),
+        Dimension::Diameter(d) if d.angle_vertex.z == d.definition_point.z => {
+            span_axis(d.angle_vertex, d.definition_point)
+        }
+        _ => None,
+    };
+    let Some((ux, uy)) = axis else {
+        return mat.scale_est();
     };
     let (wx, wy) = mat.apply_vec(ux, uy);
     let scale = wx.hypot(wy);
@@ -386,7 +407,7 @@ pub fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, dimlunit_eff, dimpost_from_header) =
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
         resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
@@ -436,18 +457,20 @@ pub fn effective_dim(
     let formatted_from_formula =
         resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
-    // Non-angular block-less dimensions whose style selects a non-decimal `DIMLUNIT` family
-    // (scientific/engineering/architectural/fractional) format from the resolved style so the
-    // shown value matches the renderer (#776). Angular dimensions use `DIMADEC`/`DIMAZIN`
-    // instead of `DIMLUNIT`, and the default decimal mode (2) keeps its long-standing
-    // trimmed-decimal behavior.
-    let formatted_non_decimal = if !angular
-        && blk_shown.is_empty()
-        && !is_explicit_override
-        && matches!(dimlunit_eff, 1 | 3 | 4 | 5)
-    {
+    // Non-angular block-less dimensions format from the resolved style (DIMRND, DIMDEC, DIMZIN,
+    // DIMDSEP, DIMLUNIT, DIMFRAC) so the shown value matches what the renderer draws for the same
+    // entity (#776, #1146). This covers every `DIMLUNIT`, the decimal families included, just as
+    // the renderer's formatter does. Angular dimensions use `DIMADEC`/`DIMAZIN` instead and keep
+    // the trimmed-number path below.
+    let formatted_from_style = if !angular && blk_shown.is_empty() && !is_explicit_override {
         let style = cad_kernel::entity_geom::dimension::resolve_dim_style(doc, d);
-        format_non_decimal_dimension_text(shown_numeric, &style, &dimpost_eff, &decode_ctx)
+        format_blockless_dimension_text(
+            shown_numeric,
+            &style,
+            &dimpost_eff,
+            &override_clean,
+            &decode_ctx,
+        )
     } else {
         None
     };
@@ -458,7 +481,7 @@ pub fn effective_dim(
         blk_shown.clone()
     } else if blk_shown.contains("<>") {
         resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
-    } else if let Some(formatted) = formatted_non_decimal {
+    } else if let Some(formatted) = formatted_from_style {
         formatted
     } else {
         formatted_from_formula
@@ -839,8 +862,9 @@ pub fn compute_scale_zones_for_loops(
     header_insunits: i16,
     header_to_m: Option<f64>,
     declared_unit_vote: &DeclaredUnitVote,
-    area_scale: f64,
+    scale_arg: Option<f64>,
 ) -> Vec<ScaleZoneRow> {
+    let area_scale = scale_arg.map_or(1.0, |f| f * f);
     if samples.len() < 2 {
         return Vec::new();
     }
@@ -954,10 +978,12 @@ pub fn compute_scale_zones_for_loops(
         .map(|(cid, cm)| {
             let net_cad = crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
                 .map(|area| area * area_scale);
-            let m2 = base_to_m.zip(net_cad).map(|(bm, net_cad)| {
-                let eff_m = bm * cm.dimlfac;
-                round_sig12(net_cad * eff_m * eff_m)
-            });
+            // Zones are an independent DIMLFAC conversion and obey the same manual-scale
+            // guard as the drawing-wide total.
+            let eff_m = base_to_m
+                .map(|bm| bm * cm.dimlfac)
+                .filter(|&m| scale_arg.is_none_or(|f| !manual_scale_stacks(f, m, header_to_m)));
+            let m2 = eff_m.zip(net_cad).map(|(m, net_cad)| round_sig12(net_cad * m * m));
             ScaleZoneRow {
                 cluster_id: cid,
                 bbox: [
@@ -1051,9 +1077,14 @@ pub enum DegradedReasonKind {
     XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
+    /// Entities with non-finite or out-of-range (`> MAX_SAFE_COORD`) coordinates, radii,
+    /// angles or bulges (`ProbeInfo.invalid_entities`). They carry no defined geometry, so
+    /// every consumer excludes them and any total built without them is incomplete.
+    InvalidCoordinates,
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
+    SkippedSceneInputs,
     LoopNodingBudgetExceeded,
     LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
@@ -1075,10 +1106,14 @@ impl DegradedReasonKind {
             Self::DwgSkippedUnknownObjects
         } else if raw.starts_with("unresolved_block_records(") {
             Self::UnresolvedBlockRecords
+        } else if raw.starts_with("invalid_coordinates(") {
+            Self::InvalidCoordinates
         } else if raw.contains("ResourceLimitExceeded") {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
             Self::DegradedSplineGeometry
+        } else if raw.starts_with("skipped_scene_inputs(") {
+            Self::SkippedSceneInputs
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
             || raw.starts_with("block_cycle_refs(")
@@ -1111,11 +1146,13 @@ impl DegradedReasonKind {
             | Self::XrefBlockedBySandbox
             | Self::XrefCycleTruncated
             | Self::DwgSkippedUnknownObjects
-            | Self::UnresolvedBlockRecords => DegradedScope::Document,
+            | Self::UnresolvedBlockRecords
+            | Self::InvalidCoordinates => DegradedScope::Document,
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
+            | Self::SkippedSceneInputs
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
@@ -1133,6 +1170,7 @@ impl DegradedReasonKind {
                 | Self::XrefCycleTruncated
                 | Self::DwgSkippedUnknownObjects
                 | Self::UnresolvedBlockRecords
+                | Self::InvalidCoordinates
         )
     }
 
@@ -1144,9 +1182,11 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
+            Self::InvalidCoordinates => Some("invalid_coordinates"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
+            Self::SkippedSceneInputs => Some("skipped_scene_inputs"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
             Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
@@ -1161,10 +1201,12 @@ impl DegradedReasonKind {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
             Self::XrefCycleTruncated => 1,
-            Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
+            Self::DwgSkippedUnknownObjects
+            | Self::UnresolvedBlockRecords
+            | Self::InvalidCoordinates => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
-            Self::SceneTruncated => 5,
+            Self::SceneTruncated | Self::SkippedSceneInputs => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
@@ -1180,7 +1222,9 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
+            Self::InvalidCoordinates => format!("invalid_coordinates({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
+            Self::SkippedSceneInputs => format!("skipped_scene_inputs({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
@@ -1223,6 +1267,12 @@ pub fn append_doc_degraded_reasons(
     let unresolved_br = probe.unresolved_block_records();
     if unresolved_br > 0 {
         let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    if probe.invalid_entities > 0 {
+        let tag = DegradedReasonKind::InvalidCoordinates.format_with_count(probe.invalid_entities);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1300,6 +1350,15 @@ pub fn append_scene_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    // Same loader probe that `render` and `inspect` report: `measure`, `measure --loops`,
+    // `audit` and `query` share this scene path and must not call a total exact while the
+    // document holds entities whose geometry is undefined (NaN/Inf/out-of-range).
+    if probe.invalid_entities > 0 {
+        let tag = DegradedReasonKind::InvalidCoordinates.format_with_count(probe.invalid_entities);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
     let degen_dropped = probe.degenerate_entities_dropped();
     if degen_dropped > 0 {
         let tag = format!("degenerate_entities_dropped({degen_dropped})");
@@ -1347,6 +1406,53 @@ pub fn area_m2_confidence_label(
     }
 }
 
+pub(crate) type ScaleResolution = (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+);
+
+/// A non-identity manual factor already scales geometry. Applying it on top of any
+/// conversion other than the declared header (DIMLFAC zones, notes, scale bars)
+/// would count the drawing scale twice, so such a conversion needs `--unit`.
+pub(crate) fn manual_scale_stacks(factor: f64, to_m: f64, header: Option<f64>) -> bool {
+    factor != 1.0 && header.is_none_or(|h| (to_m - h).abs() > h * (16.0 * f64::EPSILON))
+}
+
+// The caller already scales geometry. Resolve all unit evidence first, then decide
+// whether the resulting conversion can safely be used on the scaled coordinates.
+pub(crate) fn with_manual_scale(
+    baseline: ScaleResolution,
+    factor: f64,
+    header: Option<f64>,
+    mismatch: Option<&UnitMismatchWarning>,
+    vote: &DeclaredUnitVote,
+) -> ScaleResolution {
+    let (resolved, cal, source, reason, warn) = baseline;
+    if reason.as_deref() == Some("no_calibrating_dimensions") {
+        if mismatch.is_some()
+            || matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        {
+            return (
+                None, cal, "uncalibrated".into(),
+                Some("unit_note_conflicts_with_insunits".into()), true,
+            );
+        }
+        // Preserve the existing header-only conversion when no other evidence applies.
+        let reason = header.is_none().then(|| "unitless_header_requires_explicit_unit".into());
+        return (header, cal, "explicit_override".into(), reason, false);
+    }
+    if resolved.is_some_and(|m| manual_scale_stacks(factor, m, header)) {
+        return (
+            None, cal, "uncalibrated".into(),
+            Some("manual_scale_requires_explicit_unit".into()), false,
+        );
+    }
+    (resolved, cal, source, reason, warn)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_m_per_cad_with_vote(
     explicit_to_m: Option<f64>,
@@ -1357,13 +1463,14 @@ pub fn resolve_m_per_cad_with_vote(
     declared_unit_vote: &DeclaredUnitVote,
     samples: &[DimScaleSample],
     fallback_calibrated: Option<&CalibratedScale>,
-) -> (
-    Option<f64>,
-    Option<CalibratedScale>,
-    String,
-    Option<String>,
-    bool,
-) {
+) -> ScaleResolution {
+    if let (None, Some(factor)) = (explicit_to_m, scale_arg) {
+        let baseline = resolve_m_per_cad_with_vote(
+            None, None, header_insunits, header_to_m, raw_unit_mismatch, declared_unit_vote,
+            samples, fallback_calibrated,
+        );
+        return with_manual_scale(baseline, factor, header_to_m, raw_unit_mismatch, declared_unit_vote);
+    }
     let dimlfac_vals: Vec<f64> = samples.iter().map(|s| s.dimlfac).collect();
     let mut cal_opt = if !dimlfac_vals.is_empty() {
         compute_calibrated_scale_from_ratios(&dimlfac_vals)
@@ -1371,14 +1478,8 @@ pub fn resolve_m_per_cad_with_vote(
         fallback_calibrated.cloned()
     };
 
-    if explicit_to_m.is_some() || scale_arg.is_some() {
-        let m = explicit_to_m.or(header_to_m);
-        let reason = if m.is_none() {
-            Some("unitless_header_requires_explicit_unit".to_string())
-        } else {
-            None
-        };
-        return (m, cal_opt, "explicit_override".to_string(), reason, false);
+    if explicit_to_m.is_some() {
+        return (explicit_to_m, cal_opt, "explicit_override".into(), None, false);
     }
 
     if let Some(conflict_reason) = declared_unit_vote.conflict_reason() {

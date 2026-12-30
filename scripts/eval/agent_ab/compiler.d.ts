@@ -37,6 +37,8 @@ declare namespace cad {
     mid(index?: number, offset?: Pt): SnapExpr;
     center(offset?: Pt): SnapExpr;
     quadrant(index: number, offset?: Pt): SnapExpr;
+    /** Object `index` of a request that made several, such as one line of a center mark (`id.index`). A center mark's own ref stands for all its lines in `refs`. */
+    part(index: number): EntityRef;
   }
 
   interface SnapApi {
@@ -152,7 +154,12 @@ declare namespace cad {
   interface HatchLoopInfo {
     index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
     closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+    /** The stored edges of a loop with a circular or elliptic arc or a bulge. `points` chords those arcs for display;
+     * booleanPolygons() samples `curve` as finely as `area`, so the union of one row measures the row's area.
+     * An arc is `center + u·cos(t) + v·sin(t)` for t from `start_angle` through `start_angle + sweep`. */
+    curve?: Array<{ lines: { points: Pt[] } } | { arc: HatchLoopArc }>;
   }
+  interface HatchLoopArc { center: Pt; u: Pt; v: Pt; start_angle: number; sweep: number; start: Pt; end: Pt; }
   interface HatchInfo {
     pattern: Record<string, any>;
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
@@ -176,7 +183,8 @@ declare namespace cad {
     area: number; closed: boolean;
     /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
      * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
-     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * Collapsed straight loops add no length. Collapsed or very thin loops, spline edges, gaps,
+     * reversed edges, overlaps and crossings set `exact` to false. The total may then differ from the visible outline.
      * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
     perimeter?: HatchPerimeter | null;
     perimeter_unavailable_reason?: "viewport_clipped";
@@ -298,7 +306,7 @@ declare namespace cad {
     render(out: string, opts?: Opts): Result;
     /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
-    note(out: string, notes: object[], opts?: Opts): Result;
+    annotate(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
   }
@@ -351,12 +359,20 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
-    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; style?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: CommonOpts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: CommonOpts & { radius?: number; size?: number; style?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     insert(blockName: string, x: number | PtLike, y?: number | (CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }), opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): this;
     add(specEntity: object): EntityRef;
@@ -435,12 +451,20 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    table(at: PtLike, cells: string[][], opts: ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: Opts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (Opts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: Opts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: Opts & { radius?: number; size?: number; style?: string }): this;
     insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
     addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
     addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
@@ -469,6 +493,8 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
@@ -623,13 +649,11 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
-  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
+  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/annotate take their own `layout` / `no_rotate` to override it. */
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; include_hidden_layers?: boolean; max_file_bytes?: number }): DrawingDoc;
   function createHistory(targetPath: string, opts?: { journalDir?: string; reset?: boolean; label?: string }): EditHistory;
   function openHistory(targetPath: string, opts?: { journalDir?: string }): EditHistory;
-  function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
-  function ir(opts?: { units?: string }): ConstructionIR;
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
@@ -653,8 +677,8 @@ declare namespace cad {
    * For an unchanged Model export with trusted drawing units, pass the matching render result's
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
    * subject to PDF precision. It cannot recover the original origin, shared block definitions or constraints.
-   * useSourceIdentity trusts V1 marks from a known layered export in both modes.
-   * mode defaults to "visual" (CLI `render in.pdf -o out.dwg` defaults to mode "recover" with useSourceIdentity: true).
+   * useSourceIdentity trusts V1 marks from a known layered export in both modes (defaults to true, matching CLI `import-pdf`).
+   * mode defaults to "recover" (matching CLI `import-pdf`); pass "visual" for raw unrecovered strokes.
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
@@ -664,7 +688,7 @@ declare namespace cad {
    * A page whose only paint is unsupported throws PDF_CONTENT_UNMATERIALIZED and has no opt-in. */
   function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean; allowEmptyPage?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
-  function note(path: string, out: string, notes: object[], opts?: Opts): Result;
+  function annotate(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;
   function checkAll(checks: Array<() => void>): { ok: true; passed: number };
   function assertProtected(beforePath: string, afterPath: string, opts: { layers?: string[]; handles?: string[]; tol?: number }): Result;
@@ -674,8 +698,6 @@ declare namespace cad {
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
   /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
-  /** Single-contour exact path builder (line, bulge, arc, quad/cubic Bezier). */
-  function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
   type PlaceRegion = BBox4 | Pt[] | { exterior: Pt[]; holes?: Pt[][] };
@@ -779,6 +801,6 @@ declare namespace cad {
   function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
-  /** Alias for `cad.dts()`. */
-  function help(): string;
+  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */
+  function help(topic?: string): string;
 }
