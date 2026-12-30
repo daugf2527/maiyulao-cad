@@ -85,6 +85,14 @@ impl Coincide {
         Self::spanning(points.into_iter().map(|p| [p.x, p.y, p.z]))
     }
 
+    /// The stricter of two judgements, for an edit judged before and after it changes the
+    /// extent. A point moved far away widens the extent, and the other points, which the edit
+    /// never touched, keep the detail they had: judged at the new extent alone they would become
+    /// one place. Before and after are judged alike, so a count or a match between them holds.
+    fn finer(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
     fn value(self, a: f64, b: f64) -> bool {
         a.is_finite()
             && b.is_finite()

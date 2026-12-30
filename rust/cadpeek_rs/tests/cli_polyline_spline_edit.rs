@@ -2012,6 +2012,106 @@ fn a_last_vertex_apart_from_the_first_by_more_than_round_off_stays_on_close_at_a
 }
 
 #[test]
+fn a_point_moved_far_away_leaves_the_rest_judged_at_its_own_size_at_any_size_and_place() {
+    let route = [[10., 10.], [110., 10.], [110., 110.], [10., 10.]];
+    let loop_points = [[10., 10.], [50., 80.], [120., 10.], [200., 60.]];
+    for extreme in EXTREMES {
+        let (scale, offset) = extreme;
+        // A millionth of the size of the object: a real gap, far more than round-off, though
+        // far less than a billionth of the size the far move gives it.
+        let gap = 1e-6 * 100. * scale;
+        let far = [1e6 * scale + offset, 10. * scale + offset];
+        // A polyline back near its start: the last vertex stays a vertex on close.
+        let mut points = route.map(|p| at(p, extreme));
+        points[3][0] += gap;
+        let p = LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec());
+        let (doc, h) = one(EntityType::LwPolyline(p));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let (out, report) = edit(
+            &src,
+            "closed",
+            json!([set(
+                h,
+                json!({"closed": true, "vertex_edits": [{"index": 1, "move": far}]})
+            )]),
+        );
+        assert_ne!(
+            report["changes"][0]["removed_closing_vertex"], true,
+            "{extreme:?} {report}"
+        );
+        let p = light(&read(&out), h);
+        assert!(p.is_closed, "{extreme:?}");
+        assert_eq!(p.vertices.len(), 4, "{extreme:?}");
+        assert_eq!(p.vertices[3].location, Vector2::new(points[3][0], points[3][1]));
+        // A fit spline whose last point is near its first one.
+        let mut fit = placed(&loop_points, extreme);
+        fit.push(Vector3::new(fit[0].x + gap, fit[0].y, 0.));
+        let (doc, h) = one(EntityType::Spline(Spline::from_fit_points(fit)));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let far_fit = json!([{"index": 2, "move": far}]);
+        // Open, its ends stay apart.
+        let (out, _) = edit(
+            &src,
+            "open",
+            json!([set(h, json!({"fit_point_edits": far_fit}))]),
+        );
+        let s = spline(&read(&out), h);
+        assert!(!s.flags.closed, "{extreme:?}");
+        assert_eq!(s.fit_points.len(), 5, "{extreme:?}");
+        assert_eq!(xy(&s.fit_points)[2], far, "{extreme:?}");
+        // Closed, the last point stays a point of its own.
+        let (out, report) = edit(
+            &src,
+            "closed",
+            json!([set(h, json!({"closed": true, "fit_point_edits": far_fit}))]),
+        );
+        assert_ne!(
+            report["changes"][0]["removed_closing_vertex"], true,
+            "{extreme:?} {report}"
+        );
+        let s = spline(&read(&out), h);
+        assert!(s.flags.closed, "{extreme:?}");
+        assert_eq!(s.fit_points.len(), 6, "{extreme:?}");
+        assert_eq!(s.fit_points[5], s.fit_points[0], "{extreme:?}");
+    }
+}
+
+#[test]
+fn a_segment_of_no_length_taken_out_does_not_hide_one_made_in_dwg_and_dxf() {
+    let doubled = [[10., 10.], [110., 10.], [110., 10.], [110., 110.], [210., 110.]];
+    for format in FORMATS {
+        let p = LwPolyline::from_points(doubled.map(|[x, y]| Vector2::new(x, y)).to_vec());
+        let (doc, h) = one(EntityType::LwPolyline(p));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, format);
+        refused(
+            &src,
+            json!([set(
+                h,
+                json!({"vertex_edits": [
+                    {"index": 2, "remove": true}, {"index": 4, "move": [110, 110]}]})
+            )]),
+            "zero length",
+        );
+        // The copy that was there may stay while another vertex moves, and may lose itself.
+        let (out, _) = edit(
+            &src,
+            "moved",
+            json!([set(h, json!({"vertex_edits": [{"index": 4, "move": [220, 120]}]}))]),
+        );
+        assert_eq!(light(&read(&out), h).vertices.len(), 5, "{format:?}");
+        let (out, _) = edit(
+            &src,
+            "removed",
+            json!([set(h, json!({"vertex_edits": [{"index": 2, "remove": true}]}))]),
+        );
+        assert_eq!(light(&read(&out), h).vertices.len(), 4, "{format:?}");
+    }
+}
+
+#[test]
 fn a_vertex_moved_onto_its_neighbour_up_to_round_off_is_refused_at_any_size_and_place() {
     let route = [[10., 10.], [110., 10.], [110., 110.], [210., 110.]];
     for extreme in EXTREMES {

@@ -145,7 +145,8 @@ fn reverse_tangents(sp: &mut Spline) {
     (sp.begin_tangent, sp.end_tangent) = (back(sp.end_tangent), back(sp.begin_tangent));
 }
 
-fn check_fit(points: &[Vector3], closed: bool) -> Result<(), CadError> {
+/// Check the edited fit points, judging places with `same`.
+fn check_fit(points: &[Vector3], closed: bool, same: Coincide) -> Result<(), CadError> {
     let least = if closed { 3 } else { 2 };
     if points.len() < least || points.len() > MAX_POINTS {
         return Err(invalid(format!(
@@ -154,12 +155,15 @@ fn check_fit(points: &[Vector3], closed: bool) -> Result<(), CadError> {
         )));
     }
     let n = points.len();
-    let same = Coincide::of(points);
-    let joined = closed && ends_meet(points);
+    let ends = || match (points.first(), points.last()) {
+        (Some(first), Some(last)) => same.point(first, last),
+        _ => true,
+    };
+    let joined = closed && ends();
     if joined || points.windows(2).any(|p| same.point(&p[0], &p[1])) {
         return Err(invalid("two fit points in a row are at the same place"));
     }
-    if !closed && n > 2 && ends_meet(points) {
+    if !closed && n > 2 && ends() {
         return Err(invalid(
             "an open fit spline cannot end where it starts; set closed instead",
         ));
@@ -221,12 +225,18 @@ fn refit(sp: &mut Spline, req: &Request, outcome: &mut Outcome) -> Result<(), Ca
         }
         return Ok(());
     }
-    if closed && !was_closed && edited.len() > 2 && ends_meet(&edited) {
+    // One judgement of places for the fit points before and after the edit.
+    let same = Coincide::of(&points).finer(Coincide::of(&edited));
+    let meet = |p: &[Vector3]| match (p.first(), p.last()) {
+        (Some(first), Some(last)) => same.point(first, last),
+        _ => true,
+    };
+    if closed && !was_closed && edited.len() > 2 && meet(&edited) {
         edited.pop();
         outcome.removed_closing_vertex = true;
     }
     points = edited;
-    check_fit(&points, closed)?;
+    check_fit(&points, closed, same)?;
     outcome.replaced_stored_curve = holds_another_curve(sp);
     if closed && !was_closed {
         // A closed spline runs smoothly through its start; end tangents would fix a corner.
@@ -337,7 +347,7 @@ fn edit_controls(sp: &mut Spline, edits: &[ControlEdit]) -> Result<bool, CadErro
     if points == sp.control_points && weights == stored {
         return Ok(false);
     }
-    let same = Coincide::of(&points);
+    let same = Coincide::of(&sp.control_points).finer(Coincide::of(&points));
     if points.windows(2).all(|p| same.point(&p[0], &p[1])) {
         return Err(invalid("all control points would be at the same place"));
     }

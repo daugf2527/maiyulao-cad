@@ -136,19 +136,37 @@ impl Outline {
     }
 
     /// Whether the last vertex is at the place of the first one.
-    fn ends_meet(&self) -> bool {
+    fn ends_meet(&self, same: Coincide) -> bool {
         match (self.verts.first(), self.verts.last()) {
-            (Some(first), Some(last)) => self.coincide().at(first.at, last.at),
+            (Some(first), Some(last)) => same.at(first.at, last.at),
             _ => false,
         }
     }
 
-    fn zero_segments(&self) -> usize {
+    /// The ends of each segment of no length.
+    fn zero_segments(&self, same: Coincide) -> Vec<(Vert, Vert)> {
         let n = self.verts.len();
-        let same = self.coincide();
         (0..self.segments())
-            .filter(|&i| same.at(self.verts[i].at, self.verts[(i + 1) % n].at))
-            .count()
+            .map(|i| (self.verts[i], self.verts[(i + 1) % n]))
+            .filter(|(a, b)| same.at(a.at, b.at))
+            .collect()
+    }
+
+    /// The run each vertex is in: vertices joined by segments of no length share one, numbered
+    /// by its first vertex.
+    fn runs(&self, same: Coincide) -> Vec<usize> {
+        let n = self.verts.len();
+        let mut run: Vec<usize> = (0..n).collect();
+        for i in 1..n {
+            if same.at(self.verts[i - 1].at, self.verts[i].at) {
+                run[i] = run[i - 1];
+            }
+        }
+        if self.closed && n > 1 && same.at(self.verts[n - 1].at, self.verts[0].at) {
+            let (last, first) = (run[n - 1], run[0]);
+            run.iter_mut().filter(|r| **r == last).for_each(|r| *r = first);
+        }
+        run
     }
 
     /// Take vertices out. The segment before a removed run goes straight to the next vertex and
@@ -398,7 +416,12 @@ fn edit_vertices(
 /// reverse.
 fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> {
     let before: Vec<([f64; 2], f64)> = outline.verts.iter().map(|v| (v.at, v.bulge)).collect();
-    let (was_closed, zero) = (outline.closed, outline.zero_segments());
+    let original = Outline {
+        verts: outline.verts.clone(),
+        closed: outline.closed,
+        constant: outline.constant,
+    };
+    let was_closed = outline.closed;
     let mut outcome = Outcome::default();
     if let Some(width) = req.constant_width {
         check_width(width)?;
@@ -407,8 +430,10 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
     }
     let places = edit_vertices(outline, &req.vertex_edits)?;
     outline.closed = req.closed.unwrap_or(outline.closed);
+    // One judgement of places for the outline before and after the request.
+    let same = original.coincide().finer(outline.coincide());
     let n = outline.verts.len();
-    if outline.closed && !was_closed && n > 2 && outline.ends_meet() {
+    if outline.closed && !was_closed && n > 2 && outline.ends_meet(same) {
         if shapes_last(outline, &req.vertex_edits, &places) {
             return Err(invalid(
                 "the last vertex repeats the first one and goes away on close, so it takes no bulge or width",
@@ -433,7 +458,22 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
             "too few vertices: an open polyline needs 2, a closed one 3 or an arc",
         ));
     }
-    if outline.zero_segments() > zero {
+    // Vertices that were one place before, joined by segments of no length, may stay so, even
+    // with one of their copies taken out; the request makes no new segment of no length. A
+    // count would let one taken out hide one made.
+    let runs = original.runs(same);
+    let kept = |v: &Vert| {
+        v.origin
+            .filter(|&i| original.verts.get(i).is_some_and(|o| o.at == v.at))
+    };
+    let made = outline
+        .zero_segments(same)
+        .iter()
+        .any(|(a, b)| match (kept(a), kept(b)) {
+            (Some(i), Some(j)) => runs[i] != runs[j],
+            _ => true,
+        });
+    if made {
         return Err(invalid("the edit would make a segment of zero length"));
     }
     let after: Vec<([f64; 2], f64)> = outline.verts.iter().map(|v| (v.at, v.bulge)).collect();
@@ -632,5 +672,147 @@ mod tests {
         assert_eq!(outline.verts.len(), COUNT - 10_000);
         // A search per entry takes minutes here, one pass takes well under a second.
         assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
+    }
+
+    /// A curve at unit size, 1e8 units from the origin, and a million times smaller.
+    const EXTREMES: [(f64, f64); 3] = [(1.0, 0.0), (1.0, 1e8), (1e-6, 0.0)];
+
+    fn outline(points: &[[f64; 2]], closed: bool, (scale, offset): (f64, f64)) -> Outline {
+        Outline {
+            verts: points
+                .iter()
+                .enumerate()
+                .map(|(i, &[x, y])| Vert {
+                    origin: Some(i),
+                    entry: None,
+                    at: [x * scale + offset, y * scale + offset],
+                    bulge: 0.0,
+                    width: [0.0; 2],
+                })
+                .collect(),
+            closed,
+            constant: 0.0,
+        }
+    }
+
+    fn set(fields: serde_json::Value) -> Request {
+        let mut raw = serde_json::json!({"op": "set", "handle_hex": "1"});
+        if let (Some(raw), Some(fields)) = (raw.as_object_mut(), fields.as_object()) {
+            raw.extend(fields.clone());
+        }
+        serde_json::from_value(raw).unwrap()
+    }
+
+    #[track_caller]
+    fn refused(outline: &mut Outline, req: &Request, why: &str) {
+        match transform(outline, req) {
+            Ok(_) => panic!("expected '{why}', the edit went through"),
+            Err(e) => assert!(e.to_string().contains(why), "expected '{why}', got {e}"),
+        }
+    }
+
+    #[test]
+    fn a_vertex_moved_far_away_leaves_the_detail_of_the_rest_at_any_size_and_place() {
+        for extreme in EXTREMES {
+            let (scale, offset) = extreme;
+            // A millionth of the size of the polyline: a real segment, far more than round-off.
+            let gap = 1e-6 * 100.0;
+            let far = [1e6 * scale + offset, 10.0 * scale + offset];
+            // A short last segment stays a segment.
+            let mut route = outline(
+                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [110.0 + gap, 110.0]],
+                false,
+                extreme,
+            );
+            transform(&mut route, &set(serde_json::json!(
+                {"vertex_edits": [{"index": 0, "move": far}]}
+            )))
+            .unwrap();
+            assert_eq!(route.verts.len(), 4, "{extreme:?}");
+            // A last vertex near the first but not on it stays on close.
+            let mut square = outline(
+                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [10.0 + gap, 10.0]],
+                false,
+                extreme,
+            );
+            let outcome = transform(&mut square, &set(serde_json::json!(
+                {"closed": true, "vertex_edits": [{"index": 1, "move": far}]}
+            )))
+            .unwrap();
+            assert!(!outcome.removed_closing_vertex, "{extreme:?}");
+            assert_eq!(square.verts.len(), 4, "{extreme:?}");
+            assert!(square.closed, "{extreme:?}");
+            // Moved onto its neighbour up to round-off, it is still refused.
+            let mut route = outline(
+                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [210.0, 110.0]],
+                false,
+                extreme,
+            );
+            let [x, y] = route.verts[1].at;
+            let onto = [f64::from_bits(x.to_bits() + 3), y];
+            refused(
+                &mut route,
+                &set(serde_json::json!({"vertex_edits": [
+                    {"index": 2, "move": onto}, {"index": 3, "move": far}]})),
+                "zero length",
+            );
+        }
+    }
+
+    #[test]
+    fn a_segment_of_no_length_taken_out_does_not_hide_one_made() {
+        for extreme in EXTREMES {
+            let doubled = [
+                [10.0, 10.0],
+                [110.0, 10.0],
+                [110.0, 10.0],
+                [110.0, 110.0],
+                [210.0, 110.0],
+            ];
+            let mut route = outline(&doubled, false, extreme);
+            let onto = route.verts[3].at;
+            refused(
+                &mut route,
+                &set(serde_json::json!({"vertex_edits": [
+                    {"index": 2, "remove": true}, {"index": 4, "move": onto}]})),
+                "zero length",
+            );
+            // The copy that was there may stay while another vertex moves.
+            let mut route = outline(&doubled, false, extreme);
+            let to = route.verts[4].at.map(|v| v + extreme.0);
+            transform(&mut route, &set(serde_json::json!(
+                {"vertex_edits": [{"index": 4, "move": to}]}
+            )))
+            .unwrap();
+            assert_eq!(route.verts.len(), 5, "{extreme:?}");
+        }
+    }
+
+    #[test]
+    fn copies_of_one_place_may_lose_one_but_places_apart_may_not_meet() {
+        for extreme in EXTREMES {
+            // Three copies of one place: taking the middle one out leaves two that were there.
+            let tripled = [
+                [10.0, 10.0],
+                [110.0, 10.0],
+                [110.0, 10.0],
+                [110.0, 10.0],
+                [110.0, 110.0],
+            ];
+            let mut route = outline(&tripled, false, extreme);
+            transform(&mut route, &set(serde_json::json!(
+                {"vertex_edits": [{"index": 2, "remove": true}]}
+            )))
+            .unwrap();
+            assert_eq!(route.verts.len(), 4, "{extreme:?}");
+            // A path back to its start: taking out the vertex between makes a new one.
+            let back = [[10.0, 10.0], [110.0, 10.0], [10.0, 10.0], [10.0, 110.0]];
+            let mut route = outline(&back, false, extreme);
+            refused(
+                &mut route,
+                &set(serde_json::json!({"vertex_edits": [{"index": 1, "remove": true}]})),
+                "zero length",
+            );
+        }
     }
 }
