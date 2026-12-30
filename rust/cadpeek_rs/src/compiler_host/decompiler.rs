@@ -173,15 +173,17 @@ struct EmitCtx {
     /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
     /// cannot be rebuilt (see `layer_linetype_opt`).
     linetype_defs: Vec<(String, String)>,
-    /// Upper-cased text style name -> its `d.textStyle(...)` call, empty when it
-    /// cannot be rebuilt (TrueType, oblique, fixed height, vertical, mirrored, etc.).
-    text_style_defs: Vec<(String, String)>,
+    /// Upper-cased text style name -> how replay rebuilds it (see `TextStyleRebuild`).
+    text_style_defs: Vec<(String, TextStyleRebuild)>,
 }
 
 impl EmitCtx {
-    /// `style` option for TEXT/MTEXT/ATTDEF. Standard needs none. A style that cannot
-    /// be rebuilt losslessly by `cad.Drawing.textStyle` is left out and counted
-    /// in `loss_report`.
+    /// `style` option for TEXT/MTEXT/ATTDEF. An entity on Standard (or with no
+    /// style, which DXF reads as Standard) needs no option, because replayed
+    /// entities default to Standard; the file's own Standard definition is
+    /// rebuilt up front by `emit_text_styles`. A style that cannot be rebuilt
+    /// losslessly by `cad.Drawing.textStyle`, Standard included, is left out
+    /// and counted in `loss_report`.
     fn entity_text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
         let raw = match e {
             EntityType::Text(t) => t.style.trim(),
@@ -189,12 +191,11 @@ impl EmitCtx {
             EntityType::AttributeDefinition(ad) => ad.text_style.trim(),
             _ => return String::new(),
         };
-        if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
-            return String::new();
-        }
-        let key = raw.to_ascii_uppercase();
-        match self.text_style_defs.iter().find(|(k, _)| *k == key) {
-            Some((_, def)) if !def.is_empty() => {
+        let is_standard = is_standard_text_style(raw);
+        let key = if is_standard { STANDARD_TEXT_STYLE_KEY.to_owned() } else { raw.to_ascii_uppercase() };
+        match self.text_style_defs.iter().find(|(k, _)| *k == key).map(|(_, r)| r) {
+            Some(TextStyleRebuild::DrawingDefault | TextStyleRebuild::Emitted(_)) if is_standard => String::new(),
+            Some(TextStyleRebuild::Emitted(_)) => {
                 let stored = doc.text_styles.get(raw).map_or(raw, |ts| ts.name.as_str());
                 format!(", style: {}", js_str(stored))
             }
@@ -286,6 +287,11 @@ impl EmitCtx {
         let EntityType::Text(t) = e else {
             return String::new();
         };
+        // The flags as the plan view reads them: a -Z extrusion toggles
+        // `upside_down` (see `text_plan_pose`). `emit_text_js` only asks for
+        // these options once the text has a plan-view pose, so a tilted text
+        // never gets here and is counted once, as `Text(tilted_ocs)`.
+        let flags = text_plan_pose(t).map_or(t.generation_flags, |p| p.generation_flags);
         let mut opt = String::new();
         let mut lost = false;
         match finite_parameter(t.width_factor) {
@@ -298,10 +304,10 @@ impl EmitCtx {
             Some(deg) if deg.abs() <= 85.0 => opt += &format!(", oblique_deg: {}", fmt_num(deg)),
             _ => lost = true,
         }
-        if t.generation_flags & 2 != 0 {
+        if flags & 2 != 0 {
             opt += ", backward: true";
         }
-        if t.generation_flags & 4 != 0 {
+        if flags & 4 != 0 {
             opt += ", upside_down: true";
         }
         if lost {
@@ -504,6 +510,90 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
+/// `deg` wrapped into [0, 360) for an angle the -Z mirror (`180 - a`, `-a`)
+/// produced. `f64::rem_euclid` can round a tiny negative input up to exactly
+/// `360.0` (`(180.0 - 180.00000000000003).rem_euclid(360.0) == 360.0`), and a
+/// zero may come back as `-0.0`; both are the plan-view angle 0. Any other
+/// value, NaN included, is left as `rem_euclid` gives it.
+pub(super) fn wrap_deg(deg: f64) -> f64 {
+    let m = deg.rem_euclid(360.0);
+    if m == 360.0 || m == 0.0 {
+        0.0
+    } else {
+        m
+    }
+}
+
+/// OCS baseline angle of a TEXT in degrees; a non-finite angle reads as 0.
+fn text_ocs_deg(t: &acadrust::entities::Text) -> f64 {
+    if t.rotation.is_finite() {
+        t.rotation.to_degrees()
+    } else {
+        0.0
+    }
+}
+
+/// A TEXT as it reads in plan view, the frame `d.text` writes in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct TextPlanPose {
+    /// WCS anchor, the point `text_anchor_ocs` gives.
+    pub x: f64,
+    pub y: f64,
+    /// WCS baseline angle in degrees.
+    pub rotation_deg: f64,
+    /// DXF 71 generation flags (2 backward, 4 upside down) in that frame.
+    pub generation_flags: i16,
+}
+
+/// Plan-view pose of a TEXT stored in its OCS. On a -Z extrusion OCS x is WCS
+/// -x, so the OCS baseline angle θ runs at WCS 180° - θ and the glyphs are
+/// reflected across that baseline: that is the upright text at 180° - θ with
+/// `upside_down` toggled, the same angle the scene reports
+/// (`effective_text_rotation_wcs_rad`). Width factor, oblique angle and
+/// justification carry over unchanged because the baseline keeps its
+/// direction. A tilted plane has no plan-view TEXT and is refused as
+/// `Text(tilted_ocs)`, like the curves `ocs_mirrored` serves.
+pub(super) fn text_plan_pose(t: &acadrust::entities::Text) -> Result<TextPlanPose, &'static str> {
+    let mirrored = ocs_mirrored(t.normal).ok_or("Text(tilted_ocs)")?;
+    let (x, y) = crate::text_anchor_ocs(t);
+    let ocs_deg = text_ocs_deg(t);
+    let (rotation_deg, generation_flags) = if mirrored {
+        (wrap_deg(180.0 - ocs_deg), t.generation_flags ^ 4)
+    } else {
+        (ocs_deg, t.generation_flags)
+    };
+    Ok(TextPlanPose { x, y, rotation_deg, generation_flags })
+}
+
+/// Entity record for a TEXT in the plan-view frame of `text_plan_pose`, with
+/// `backward` / `upside_down` when that frame sets them. A tilted text keeps its
+/// OCS angle and flags and carries its `normal`, like `curve_to_json`.
+pub(super) fn text_to_json(t: &acadrust::entities::Text, handle: &str, layer: &str) -> Value {
+    let (pose, normal) = match text_plan_pose(t) {
+        Ok(pose) => (pose, None),
+        Err(_) => {
+            let (x, y) = crate::text_anchor_ocs(t);
+            let pose = TextPlanPose { x, y, rotation_deg: text_ocs_deg(t), generation_flags: t.generation_flags };
+            (pose, Some([t.normal.x, t.normal.y, t.normal.z]))
+        }
+    };
+    let mut rec = json!({
+        "handle": handle, "type": "text", "layer": layer,
+        "at": [pose.x, pose.y], "value": t.value, "height": t.height,
+        "rotation_deg": pose.rotation_deg,
+    });
+    if pose.generation_flags & 2 != 0 {
+        rec["backward"] = json!(true);
+    }
+    if pose.generation_flags & 4 != 0 {
+        rec["upside_down"] = json!(true);
+    }
+    if let Some(n) = normal {
+        rec["normal"] = json!(n);
+    }
+    rec
+}
+
 fn emit_planar_polyline_js(
     pts: &[[f64; 2]],
     bulges: &[f64],
@@ -610,7 +700,7 @@ pub(super) fn emit_curve_js(
             }
             // Mirroring x maps an OCS angle a to 180 - a and reverses the sweep.
             let (start, end) = if mirrored {
-                ((180.0 - ar.end_angle.to_degrees()).rem_euclid(360.0), (180.0 - ar.start_angle.to_degrees()).rem_euclid(360.0))
+                (wrap_deg(180.0 - ar.end_angle.to_degrees()), wrap_deg(180.0 - ar.start_angle.to_degrees()))
             } else {
                 (ar.start_angle.to_degrees(), ar.end_angle.to_degrees())
             };
@@ -741,7 +831,7 @@ pub(super) fn curve_to_json(e: &EntityType, handle: &str, layer: &str) -> Option
             let (sx, normal) = plane(ar.normal);
             let (start, end) = (ar.start_angle.to_degrees(), ar.end_angle.to_degrees());
             // Mirroring x maps an angle a to 180 - a and reverses the sweep.
-            let (start, end) = if sx < 0.0 { ((180.0 - end).rem_euclid(360.0), (180.0 - start).rem_euclid(360.0)) } else { (start, end) };
+            let (start, end) = if sx < 0.0 { (wrap_deg(180.0 - end), wrap_deg(180.0 - start)) } else { (start, end) };
             (
                 json!({
                     "handle": handle,
@@ -796,19 +886,31 @@ pub(super) fn text_justify_opt(t: &acadrust::entities::Text) -> &'static str {
     }
 }
 
-fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code: &mut String) -> Result<bool, &'static str> {
-    let color_opt = Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt;
+/// Write a TEXT or MTEXT as `{target}.text(...)` / `{target}.mtext(...)`.
+/// `extra_opt` builds the style, linetype and format options, and counts in
+/// `loss_report` what of those it cannot write; it is only called once the
+/// entity itself is going to be written, so a refused entity is counted once,
+/// under its refusal reason, and never also as `TEXT_FORMAT` / `TEXT_STYLE` /
+/// `MTEXT_LAYOUT` / `LINETYPE_SCALE` for options nobody will replay.
+fn emit_text_js(
+    e: &EntityType,
+    target: &str,
+    layer: &str,
+    extra_opt: impl FnOnce() -> String,
+    code: &mut String,
+) -> Result<bool, &'static str> {
+    let options = move || Appearance::new(e.common(), None).js() + fmt_lineweight_opt(e.common().line_weight).as_str() + extra_opt().as_str();
     match e {
         EntityType::Text(t) => {
-            let (x, y) = crate::text_anchor_ocs(t);
+            let TextPlanPose { x, y, rotation_deg: rot, .. } = text_plan_pose(t)?;
             if !x.is_finite() || !y.is_finite() || !t.height.is_finite() || t.height <= 0.0 {
                 return Err("Text(invalid)");
             }
             let Some(clean) = sanitize_single_line_text(&t.value) else {
                 return Err("Text(invalid_value)");
             };
-            let rot = if t.rotation.is_finite() { t.rotation.to_degrees() } else { 0.0 };
             let justify = text_justify_opt(t);
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.text({}, {}, {}, {{ layer: {}, height: {}, rotation: {}{justify}{color_opt} }});",
@@ -822,6 +924,12 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             Ok(true)
         }
         EntityType::MText(m) => {
+            // MTEXT keeps its insertion point and direction in WCS, so a +Z or
+            // -Z plane is written as stored. A tilted plane has no plan-view
+            // MTEXT: refused like TEXT and the curves instead of flattened.
+            if ocs_mirrored(m.normal).is_none() {
+                return Err("MText(tilted_ocs)");
+            }
             let (x, y) = (m.insertion_point.x, m.insertion_point.y);
             if !x.is_finite() || !y.is_finite() || !m.height.is_finite() || m.height <= 0.0 {
                 return Err("MText(invalid)");
@@ -834,10 +942,12 @@ fn emit_text_js(e: &EntityType, target: &str, layer: &str, extra_opt: &str, code
             } else {
                 0.0
             };
-            let rot_opt = match finite_parameter(m.rotation.to_degrees().rem_euclid(360.0)) {
-                Some(deg) if deg != 0.0 && deg < 360.0 => format!(", rotation: {}", fmt_num(deg)),
+            // A DWG MTEXT keeps its direction only in the X axis, so read the loaded baseline.
+            let rot_opt = match finite_parameter(cad_kernel::mtext_rotation_deg(m)) {
+                Some(deg) if deg != 0.0 => format!(", rotation: {}", fmt_num(deg)),
                 _ => String::new(),
             };
+            let color_opt = options();
             let _ = writeln!(
                 code,
                 "{target}.mtext({}, {}, {}, {{ layer: {}, height: {}, width: {}{rot_opt}{color_opt} }});",
@@ -1306,6 +1416,71 @@ fn entity_linetype_names<'a>(
 /// vertical, mirrored, shape, annotative, xref-dependent, or invalid styles.
 fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let ts = doc.text_styles.get(name)?;
+    text_style_def_from(ts, ts.font_file.trim(), ts.big_font_file.trim(), false)
+}
+
+/// How replay gets a text style used by an emitted TEXT/MTEXT/ATTDEF back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextStyleRebuild {
+    /// Standard as `new cad.Drawing(...)` already defines it; nothing to emit.
+    DrawingDefault,
+    /// Rebuilt by this `d.textStyle(...)` call, emitted before any entity.
+    Emitted(String),
+    /// Cannot be rebuilt losslessly; each entity on it is counted in loss_report.
+    Lost,
+}
+
+const STANDARD_TEXT_STYLE_KEY: &str = "STANDARD";
+
+/// DXF reads a missing or empty text style name as Standard.
+fn is_standard_text_style(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty() || name.eq_ignore_ascii_case(STANDARD_TEXT_STYLE_KEY)
+}
+
+/// The file's Standard compared with the one `cad.Drawing` creates
+/// (`drawing::settings::apply_default_standard_text_style`). A redefined
+/// Standard (another font or bigfont, a width factor other than 1) is emitted
+/// as `d.textStyle("Standard", ...)`, which updates the Drawing's Standard in
+/// place; one `d.textStyle` cannot express (TrueType, oblique, fixed height,
+/// ...) is `Lost`. A Standard with neither SHX nor TrueType font gets the same
+/// fallback the loaders give it (`restore_default_standard_text_style_if_empty`).
+fn standard_text_style_rebuild(doc: &CadDocument) -> TextStyleRebuild {
+    use crate::drawing::settings::{DEFAULT_STANDARD_BIGFONT_FILE, DEFAULT_STANDARD_FONT_FILE};
+    let Some(ts) = doc.text_styles.get("Standard") else {
+        return TextStyleRebuild::DrawingDefault;
+    };
+    let (font, bigfont) = {
+        let font = ts.font_file.trim();
+        let bigfont = ts.big_font_file.trim();
+        if font.is_empty() && ts.true_type_font.trim().is_empty() {
+            let bigfont = if bigfont.is_empty() { DEFAULT_STANDARD_BIGFONT_FILE } else { bigfont };
+            (DEFAULT_STANDARD_FONT_FILE, bigfont)
+        } else {
+            (font, bigfont)
+        }
+    };
+    let Some(def) = text_style_def_from(ts, font, bigfont, true) else {
+        return TextStyleRebuild::Lost;
+    };
+    let is_default = font.eq_ignore_ascii_case(DEFAULT_STANDARD_FONT_FILE)
+        && bigfont.eq_ignore_ascii_case(DEFAULT_STANDARD_BIGFONT_FILE)
+        && finite_parameter(ts.width_factor) == Some(1.0);
+    if is_default {
+        TextStyleRebuild::DrawingDefault
+    } else {
+        TextStyleRebuild::Emitted(def)
+    }
+}
+
+/// `explicit_bigfont` writes `bigfont_file` even when empty, so updating an
+/// existing style (Standard) clears a bigfont the replay Drawing set by default.
+fn text_style_def_from(
+    ts: &acadrust::tables::TextStyle,
+    font_file: &str,
+    bigfont: &str,
+    explicit_bigfont: bool,
+) -> Option<String> {
     if !crate::drawing::valid_name(&ts.name)
         || ts.is_shape_file
         || ts.xref_dependent
@@ -1321,7 +1496,6 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     {
         return None;
     }
-    let font_file = ts.font_file.trim();
     if font_file.is_empty() {
         return None;
     }
@@ -1330,8 +1504,7 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
         return None;
     }
     let mut fields = vec![format!("font_file: {}", js_str(font_file))];
-    let bigfont = ts.big_font_file.trim();
-    if !bigfont.is_empty() {
+    if explicit_bigfont || !bigfont.is_empty() {
         fields.push(format!("bigfont_file: {}", js_str(bigfont)));
     }
     if (wf - 1.0).abs() > 0.0 {
@@ -1357,7 +1530,7 @@ fn entity_text_style_names<'a>(
             EntityType::AttributeDefinition(ad) => Some(ad.text_style.trim()),
             _ => None,
         }
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
+        .map(|s| if is_standard_text_style(s) { "Standard" } else { s })
     };
     let mut names: Vec<&str> = entities.iter().filter_map(|e| style_of(e)).collect();
     let referenced: HashSet<String> =
@@ -1377,7 +1550,8 @@ fn entity_text_style_names<'a>(
                 .filter_map(style_of),
         );
     }
-    names.sort_unstable();
+    // Standard first, so the style cap never drops it.
+    names.sort_unstable_by_key(|s| (!is_standard_text_style(s), *s));
     names.dedup();
     names
 }
@@ -1387,26 +1561,31 @@ fn emit_text_styles(
     names: &[&str],
     code: &mut String,
     include_code: bool,
-) -> Vec<(String, String)> {
-    let mut defs: Vec<(String, String)> = Vec::new();
+) -> Vec<(String, TextStyleRebuild)> {
+    let mut defs: Vec<(String, TextStyleRebuild)> = Vec::new();
     let mut emitted = 0usize;
     for &name in names {
         let key = name.to_ascii_uppercase();
         if defs.iter().any(|(k, _)| *k == key) {
             continue;
         }
-        let def = if emitted < MAX_EMITTED_TEXT_STYLES {
-            text_style_def_js(doc, name).unwrap_or_default()
+        let rebuild = if is_standard_text_style(name) {
+            standard_text_style_rebuild(doc)
         } else {
-            String::new()
+            text_style_def_js(doc, name).map_or(TextStyleRebuild::Lost, TextStyleRebuild::Emitted)
         };
-        if !def.is_empty() {
-            emitted += 1;
-            if include_code {
-                let _ = writeln!(code, "{def}");
+        let rebuild = match rebuild {
+            TextStyleRebuild::Emitted(def) if emitted < MAX_EMITTED_TEXT_STYLES => {
+                emitted += 1;
+                if include_code {
+                    let _ = writeln!(code, "{def}");
+                }
+                TextStyleRebuild::Emitted(def)
             }
-        }
-        defs.push((key, def));
+            TextStyleRebuild::Emitted(_) => TextStyleRebuild::Lost,
+            other => other,
+        };
+        defs.push((key, rebuild));
     }
     defs
 }
@@ -1508,8 +1687,8 @@ fn emit_block_member(
             false
         }
     } || {
-        let extra = format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
-        match emit_text_js(ent, "b", &layer, &extra, body) {
+        let extra = || format!("{}{}{}{}", ctx.entity_text_style_opt(doc, ent), lt, ctx.text_format_opt(ent), ctx.mtext_layout_opt(ent));
+        match emit_text_js(ent, "b", &layer, extra, body) {
             Ok(done) => done,
             Err(reason) => {
                 refused = Some(reason);
@@ -1676,12 +1855,7 @@ fn emit_single_entity(
     match e {
         EntityType::Text(t) => {
             if let Some(list) = entities_json.as_mut() {
-                let (x, y) = crate::text_anchor_ocs(t);
-                let mut rec = json!({
-                    "handle": handle, "type": "text", "layer": raw_layer,
-                    "at": [x, y], "value": t.value, "height": t.height,
-                    "rotation_deg": t.rotation.to_degrees(),
-                });
+                let mut rec = text_to_json(t, &handle, raw_layer);
                 let st = t.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1689,9 +1863,10 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.text_format_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "Text(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("Text(invalid)"),
             }
         }
@@ -1701,8 +1876,13 @@ fn emit_single_entity(
                     "handle": handle, "type": "mtext", "layer": raw_layer,
                     "at": [m.insertion_point.x, m.insertion_point.y],
                     "value": m.value, "height": m.height, "width": m.rectangle_width,
-                    "rotation_deg": m.rotation.to_degrees(),
+                    "rotation_deg": cad_kernel::mtext_rotation_deg(m),
                 });
+                // A tilted MTEXT is refused by `emit_text_js`; its record keeps
+                // the stored values and carries its `normal`, like `curve_to_json`.
+                if ocs_mirrored(m.normal).is_none() {
+                    rec["normal"] = json!([m.normal.x, m.normal.y, m.normal.z]);
+                }
                 let st = m.style.trim();
                 if !st.is_empty() && !st.eq_ignore_ascii_case("standard") {
                     rec["style"] = json!(doc.text_styles.get(st).map_or(st, |ts| ts.name.as_str()));
@@ -1710,9 +1890,10 @@ fn emit_single_entity(
                 appearance.record(&mut rec);
                 list.push(rec);
             }
-            let extra = format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
-            match emit_text_js(e, "d", &safe_layer, &extra, code) {
+            let extra = || format!("{}{}{}", ctx.entity_text_style_opt(doc, e), ctx.entity_linetype_opt(doc, c), ctx.mtext_layout_opt(e));
+            match emit_text_js(e, "d", &safe_layer, extra, code) {
                 Ok(true) => ctx.emitted_count += 1,
+                Err(reason @ "MText(tilted_ocs)") => ctx.skip(reason),
                 _ => ctx.skip("MText(invalid)"),
             }
         }
@@ -1788,7 +1969,7 @@ fn emit_insert_or_skip(
     let x = sign * ins.insert_point.x;
     let y = ins.insert_point.y;
     let angle = ins.rotation.to_degrees();
-    let rot_deg = if sign < 0.0 { (-angle).rem_euclid(360.0) } else { angle };
+    let rot_deg = if sign < 0.0 { wrap_deg(-angle) } else { angle };
     let (sx, sy) = (sign * ins.x_scale(), ins.y_scale());
     let mut attrs: BTreeMap<String, String> = BTreeMap::new();
     let mut attr_upper: HashSet<String> = HashSet::new();
@@ -1860,22 +2041,25 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attrs_opt = if attrs.is_empty() {
-        String::new()
+    let attdefs = ctx.block_attdefs.get(&block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(&block_key)
+        && attdefs.is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)))
+    {
+        (format!(", attrs: {}", json!(attrs)), None)
     } else {
-        let can_attach = attrs_valid
-            && !ctx.bad_attdef_blocks.contains(&block_key)
-            && ctx
-                .block_attdefs
-                .get(&block_key)
-                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
-        if can_attach {
-            format!(", attrs: {}", json!(attrs))
-        } else {
-            ctx.skip("Insert(attributes)");
-            String::new()
-        }
+        (String::new(), Some("Insert(attributes)"))
     };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Rejected attrs are already a loss.
+    let attr_loss = attr_loss.or_else(|| {
+        attdefs
+            .is_some_and(|defs| defs.len() > attr_upper.len())
+            .then_some("Insert(attribute_set)")
+    });
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
@@ -1906,6 +2090,11 @@ fn emit_insert_or_skip(
         }
         let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
         ctx.skip("Insert(array_flattened)");
+    }
+    // Attribute loss exists only for an INSERT that replay actually creates;
+    // a grid dropped above keeps its single invalid_transform reason.
+    if let Some(reason) = attr_loss {
+        ctx.skip(reason);
     }
     count
 }
@@ -2195,7 +2384,13 @@ pub(super) fn decompile_document_with_opts(
             entities_json: &mut entities_json,
             code: dst_code,
         };
+        let before = target.entities_json.as_ref().map_or(0, Vec::len);
         emit_single_entity(doc, e, scene, &mut ctx, &mut target);
+        if let Some(list) = target.entities_json.as_mut() {
+            for rec in &mut list[before..] {
+                super::decompiler_ext::record_stroke(e, rec);
+            }
+        }
         if !opts.include_code {
             scratch_code.clear();
         }

@@ -16,6 +16,9 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod wide_dash;
+pub(crate) use wide_dash::WideDashFallbacks;
+
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
 use super::{
@@ -519,11 +522,18 @@ fn effective_text_rot_wcs(
     entity_normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> f64 {
-    let mir = if Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d() {
-        -1.0
-    } else {
-        1.0
-    };
+    readable_text_rotation(local_rot, entity_normal, mat).0
+}
+
+/// Also report whether the entity OCS reversed the baseline for readability.
+/// A parent INSERT already acts on the rotated baseline and the anchor together.
+fn readable_text_rotation(
+    local_rot: f64,
+    entity_normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (f64, bool) {
+    let mirrored = Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d();
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (raw_ux, raw_uy) = cad_kernel::transform::ocs_to_wcs_2d(
         entity_normal,
         local_rot.cos(),
@@ -536,7 +546,7 @@ fn effective_text_rot_wcs(
     } else {
         uy.atan2(ux)
     };
-    effective_text_rot(projected_ocs_rot, 1.0, mat)
+    (effective_text_rot(projected_ocs_rot, 1.0, mat), mirrored)
 }
 
 #[inline]
@@ -1584,9 +1594,12 @@ struct RichBuildCtx<'a> {
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
+    wide_dash_fallbacks: WideDashFallbacks,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
     complex_linetype_texts: usize,
+    linetype_rep_limits: linetype::RepLimitHits,
+    linetype_source: Handle,
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
@@ -1604,6 +1617,7 @@ struct RichBuildCtx<'a> {
 
 #[derive(Clone)]
 struct ProtoStroke {
+    handle: Handle,
     pts: Vec<[f64; 3]>,
     closed: bool,
     layer: String,
@@ -1963,6 +1977,25 @@ impl<'a> RichBuildCtx<'a> {
                         eff_scale,
                         self.shx_reg.as_deref(),
                     );
+                    if expanded.rep_limited {
+                        self.linetype_rep_limits.record(self.parent_path, self.linetype_source);
+                        // Preserve joins, closure and width, excluding non-finite samples
+                        // just as the stepper does when building its arc-length table.
+                        let mut pts = pts;
+                        pts.retain(|p| p[0].is_finite() && p[1].is_finite());
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts,
+                            closed,
+                            style: style_id,
+                            width_mul,
+                            constant_width_world,
+                            force_solid: true,
+                            explicit_dash_px: None,
+                            bezier_cubics: None,
+                            clip_id,
+                        });
+                        return;
+                    }
                     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
                         expanded.dashes.len() + expanded.shape_strokes.len(),
                     );
@@ -2026,6 +2059,12 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// Emits one AutoCAD `IMAGE` entity: the decoded bitmap when possible, else a placeholder frame.
+    ///
+    /// DXF group code 70 bit 1 (`ImageDisplayFlags::SHOW_IMAGE`, the IMAGE "Show image" property)
+    /// is honoured first: an image the author switched off is neither displayed nor plotted by
+    /// AutoCAD, so it is skipped before any decode, quad or placeholder work. That is the drawing's
+    /// intent rather than a rendering gap, so it is not reported through `note_unsupported`.
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2035,42 +2074,11 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) {
-        if self.decode_rasters {
-            const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
-            if let Some(spec) =
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
-                    self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
-                        spec,
-                        decoded,
-                        style: style_id,
-                        clip_id,
-                    })));
-                    return;
-                }
-            }
+        if !img.is_visible() {
+            return;
+        }
+        if self.decode_rasters && self.try_emit_decoded_raster(img, mat, alpha_u8, style_id, clip_id) {
+            return;
         }
 
         self.note_unsupported("IMAGE");
@@ -2173,6 +2181,54 @@ impl<'a> RichBuildCtx<'a> {
                 clip_id,
             })));
         }
+    }
+
+    /// Decodes a shown `IMAGE` into a `RasterQuad`; `false` when it cannot (missing file, budget, bad quad).
+    fn try_emit_decoded_raster(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
+        let Some(spec) =
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        else {
+            return false;
+        };
+        let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
+            cached.clone()
+        } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            self.raster_cache.insert(spec.resolved_path.clone(), None);
+            None
+        } else {
+            let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
+                .ok()
+                .map(Arc::new);
+            if let Some(ref d) = loaded {
+                let bytes = d
+                    .rgba_premul
+                    .len()
+                    .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
+                self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
+            }
+            self.raster_cache
+                .insert(spec.resolved_path.clone(), loaded.clone());
+            loaded
+        };
+        let Some(decoded) = decoded_opt else {
+            return false;
+        };
+        self.raster_quads += 1;
+        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
+            spec,
+            decoded,
+            style: style_id,
+            clip_id,
+        })));
+        true
     }
 
     fn emit_ole2frame_fallback(
@@ -3421,7 +3477,14 @@ impl<'a> RichBuildCtx<'a> {
         };
 
         let start = self.primitives.len();
+        // Exploded children can have null handles. Keep their source entity for
+        // the budget count, then restore the caller when leaving a nested visit.
+        let previous = self.linetype_source;
+        if !c.handle.is_null() {
+            self.linetype_source = c.handle;
+        }
         self.dispatch_emit_ctx(&ctx, stack);
+        self.linetype_source = previous;
         if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
             self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
         }
@@ -3664,10 +3727,24 @@ impl<'a> RichBuildCtx<'a> {
             AttVAlign::Middle => 0.5f32,
             _ => 0.0f32,
         };
+        // Aligned/Fit run from the insertion point over the baseline span, as TEXT does (#1165).
+        let fit = crate::geometry_core::attrib_fit_span(
+            label.horizontal_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
+        let (width_factor, height) = match fit {
+            Some(span) => {
+                let aligned = matches!(label.horizontal_alignment, AttHAlign::Aligned);
+                fit_span_metrics(&label.text, span, aligned, width_factor, height)
+            }
+            None => (width_factor, height),
+        };
         let (align_x, align_y, use_ap) = match label.horizontal_alignment {
             AttHAlign::Center => (0.5f32, v_align, true),
             AttHAlign::Middle => (0.5f32, 0.5f32, true),
             AttHAlign::Right => (1.0f32, v_align, true),
+            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
             _ => (
                 0.0f32,
                 v_align,
@@ -3684,14 +3761,16 @@ impl<'a> RichBuildCtx<'a> {
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
+        // Mirrored OCS reverses the readable baseline, as for TEXT (#1086).
+        let (rotation_rad, mirrored) = readable_text_rotation(label.rotation, label.normal, &mat);
         self.primitives.push(RichPrimitive::PositionedText(Box::new(
             crate::rich_ir::PositionedTextData {
                 text: label.text,
                 anchor_world: [wx, wy],
                 height_world: height * mat_scale,
                 width_factor,
-                rotation_rad: effective_text_rot_wcs(label.rotation, label.normal, &mat),
-                align_x,
+                rotation_rad,
+                align_x: if mirrored { 1.0 - align_x } else { align_x },
                 align_y,
                 underlined: label.underlined,
                 primary_font,
@@ -3802,18 +3881,16 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
+                let is_dashed = !crate::render::is_solid_linetype_name(lt_name);
+                let stroke_width = wide_dash::stroke_width(lp, is_dashed);
                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
-                    let is_dashed = !lt_name.is_empty()
-                        && !lt_name.eq_ignore_ascii_case("continuous")
-                        && !lt_name.eq_ignore_ascii_case("bylayer");
-                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
                     // An unevenly scaled line is outlined in its own plane, then both edges move.
                     let (path, edges, width_scale, px_scale) = match uneven_stretch(&spec.plane) {
                         Some(longest) => (Mat4::IDENTITY, spec.plane, 1.0, self.px_per_unit * longest),
                         None => (spec.plane, Mat4::IDENTITY, mat_scale, px_scale),
                     };
                     // `px_scale` already holds the scale of the block.
-                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
+                    if !(stroke_width > 0.0 && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &path, width_scale, px_scale);
                         if !is_dashed
@@ -3824,8 +3901,21 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             return;
                         }
+                        let dashes = if is_dashed {
+                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id)
+                        } else {
+                            Ok(None)
+                        };
+                        let (wverts, fallback) = match dashes {
+                            Ok(Some(cut)) => (cut, None),
+                            Ok(None) => (wverts, None),
+                            Err(reason) => (wverts, Some(reason)),
+                        };
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
+                            if let Some(reason) = fallback {
+                                self.wide_dash_fallbacks.record(reason);
+                            }
                             let contours: Vec<Vec<[f64; 2]>> = quads
                                 .into_iter()
                                 .map(|q| q.into_iter().map(|(x, y)| edges.apply_xy(x, y).into()).collect())
@@ -3845,16 +3935,11 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
-                    lp.constant_width.abs() * mat_scale
-                } else {
-                    0.0
-                };
                 self.emit_polyline_with_linetype(
                     world_pts,
                     lp.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
-                        .with_constant_width(cw_world),
+                        .with_constant_width(stroke_width * mat_scale),
                 );
             }
             EntityType::Polyline2D(p) => {
@@ -4579,12 +4664,13 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
                         WalkCtx {
-                            mat: &world,
+                            mat: &world.mul(&placement),
                             parent_color: eff_color,
                             parent_lt: &lt_name,
                             parent_layer: eff_layer,
@@ -4613,7 +4699,8 @@ impl<'a> RichBuildCtx<'a> {
                             );
                         }
                     } else {
-                        let eff = crate::effective_dim(self.doc, d, mat_scale);
+                        let scale = cad_scene_ir::dimension_insert_scale(d, &mat);
+                        let eff = crate::effective_dim(self.doc, d, scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
                             if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {
@@ -4830,28 +4917,15 @@ impl<'a> RichBuildCtx<'a> {
                             let p0 = t.insertion_point;
                             let p1 = t.alignment_point.unwrap_or(p0);
                             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-                            if span > 1e-3 && eff_h > 1e-6 {
-                                let unit_w = crate::estimate_cad_text_width(&txt, eff_h, 0.96)
-                                    .max(0.5 * eff_h * 0.96);
-                                let ratio = span / unit_w;
-                                if t.horizontal_alignment == TextHorizontalAlignment::Aligned {
-                                    // Aligned scales both height and width proportionally to fit the baseline span
-                                    let scale = ratio.clamp(0.30, 1.35);
-                                    (base_wf.min(1.0), eff_h * scale, 0.0f32, v_align_default)
-                                } else {
-                                    // Fit preserves height and compresses/expands horizontal width_factor
-                                    let fit_wf = ratio.clamp(0.25, 1.40);
-                                    (fit_wf, eff_h, 0.0f32, v_align_default)
-                                }
-                            } else {
-                                (base_wf, eff_h, 0.0f32, v_align_default)
-                            }
+                            let aligned = t.horizontal_alignment == TextHorizontalAlignment::Aligned;
+                            let (wf, h) = fit_span_metrics(&txt, span, aligned, base_wf, eff_h);
+                            (wf, h, 0.0f32, v_align_default)
                         }
                         _ => (base_wf, eff_h, 0.0f32, v_align_default),
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let trot = effective_text_rot_wcs(t.rotation, t.normal, &mat);
+                    let (trot, mirrored) = readable_text_rotation(t.rotation, t.normal, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -4859,7 +4933,7 @@ impl<'a> RichBuildCtx<'a> {
                         height_world: eff_h_final * mat_scale,
                         width_factor: wf,
                         rotation_rad: trot,
-                        align_x,
+                        align_x: if mirrored { 1.0 - align_x } else { align_x },
                         align_y,
                         underlined,
                         primary_font: pf,
@@ -4973,7 +5047,8 @@ impl<'a> RichBuildCtx<'a> {
         }
         let rotation = super::text_layout::mtext_rotation(m);
         let (sr, cr) = rotation.sin_cos();
-        let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
+        // Use the same WCS baseline and parent transform as the run anchors below.
+        let mrot = effective_text_rot(rotation, 1.0, &mat);
         let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
@@ -5906,6 +5981,21 @@ struct EntityPlacement<'b> {
     depth: usize,
 }
 
+/// Width factor and height that stretch Aligned/Fit text over its baseline `span`, shared by
+/// TEXT and ATTRIB/ATTDEF: Aligned scales both proportionally, Fit only the width factor.
+fn fit_span_metrics(text: &str, span: f64, aligned: bool, base_wf: f64, eff_h: f64) -> (f64, f64) {
+    if !(span > 1e-3 && eff_h > 1e-6) {
+        return (base_wf, eff_h);
+    }
+    let unit_w = crate::estimate_cad_text_width(text, eff_h, 0.96).max(0.5 * eff_h * 0.96);
+    let ratio = span / unit_w;
+    if aligned {
+        (base_wf.min(1.0), eff_h * ratio.clamp(0.30, 1.35))
+    } else {
+        (ratio.clamp(0.25, 1.40), eff_h)
+    }
+}
+
 /// Decoded ATTRIB or ATTDEF with its original anchor and identity.
 struct AttributeLabel<'b> {
     text: String,
@@ -6144,9 +6234,12 @@ fn normalize_layout<'a>(
         }),
         next_label_group: 0,
         viewport_rendered: false,
+        wide_dash_fallbacks: WideDashFallbacks::default(),
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
         complex_linetype_texts: 0,
+        linetype_rep_limits: Default::default(),
+        linetype_source: Handle::NULL,
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
@@ -6236,10 +6329,12 @@ fn normalize_layout<'a>(
         has_image: prepared.has_image,
         has_underlay: prepared.has_underlay,
         viewport_rendered: ctx.viewport_rendered,
+        wide_dash_fallbacks: ctx.wide_dash_fallbacks,
         unsupported_count: ctx.unsupported_count,
         unsupported_kinds: ctx.unsupported_kinds,
         used_draworder,
         complex_linetype_texts: ctx.complex_linetype_texts,
+        linetype_rep_limits: ctx.linetype_rep_limits,
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
@@ -6359,6 +6454,7 @@ fn compile_block_proto(
             1.0
         };
         strokes.push(ProtoStroke {
+            handle: c.handle,
             pts,
             closed,
             layer: c.layer.clone(),
@@ -7351,11 +7447,14 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 wpts.push([wx, wy]);
             }
             if finite && wpts.len() >= 2 {
+                // Cached block strokes bypass the normal entity visit.
+                let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
                 self.ctx.emit_polyline_with_linetype(
                     wpts,
                     st.closed,
                     PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id),
                 );
+                self.ctx.linetype_source = previous;
             }
         }
         true
@@ -7673,6 +7772,9 @@ pub fn build_rich_scene_ir(
 }
 
 #[cfg(test)]
+mod wide_dash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -7752,9 +7854,12 @@ mod tests {
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
+            wide_dash_fallbacks: WideDashFallbacks::default(),
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
             complex_linetype_texts: 0,
+            linetype_rep_limits: Default::default(),
+            linetype_source: Handle::NULL,
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,
@@ -7808,6 +7913,63 @@ mod tests {
             ("ATTRIB", "VALUE", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [98.0, 206.0]),
         ]);
+    }
+
+    #[test]
+    fn aligned_and_fit_attribs_draw_like_text_from_the_insertion_point_1165() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::IDENTITY,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (p0, p1) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for ((h, th), nz) in [
+            (AttHAlign::Fit, TextHorizontalAlignment::Fit),
+            (AttHAlign::Aligned, TextHorizontalAlignment::Aligned),
+        ]
+        .into_iter()
+        .flat_map(|pair| [(pair, 1.0), (pair, -1.0)])
+        {
+            let normal = Vector3::new(0.0, 0.0, nz);
+            let mut ctx = test_context(&doc);
+            let mut att = AttributeEntity::default();
+            att.value = "ABC".into();
+            att.height = 2.5;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.insertion_point = p0;
+            att.alignment_point = p1;
+            att.normal = normal;
+            let mut t = acadrust::entities::Text::new();
+            t.value = "ABC".into();
+            t.height = 2.5;
+            t.width_factor = 1.0;
+            t.horizontal_alignment = th;
+            t.insertion_point = p0;
+            t.alignment_point = Some(p1);
+            t.normal = normal;
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+            ctx.visit_entity(&EntityType::Text(t), walk, &mut stack);
+            let drawn: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => {
+                    Some((l.anchor_world, l.align_x, l.width_factor, l.height_world, l.rotation_rad))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(drawn.len(), 2);
+            assert_eq!(drawn[0], drawn[1], "nz={nz}: ATTRIB must draw like TEXT");
+            // A mirrored OCS reverses the readable baseline, so the start becomes the right end.
+            let want_align_x = if nz > 0.0 { 0.0 } else { 1.0 };
+            assert_eq!(drawn[0].0[0].abs() + drawn[0].0[1].abs(), 0.0, "nz={nz}: anchor at p0");
+            assert_eq!(drawn[0].1, want_align_x, "nz={nz}");
+            // The three short glyphs are stretched over the 100-unit baseline.
+            assert!(drawn[0].2 > 1.0 || drawn[0].3 > 2.5);
+        }
     }
 
     #[test]
@@ -8285,5 +8447,100 @@ mod tests {
             1,
             "20-line 2px block must collapse to 1 closed HLOD proxy quad while 60k offscreen lines are R-Tree culled"
         );
+    }
+
+    /// Visits one `IMAGE` through the real `visit_entity` walk (nested depth, affine, clip id).
+    fn visit_raster_image(ctx: &mut RichBuildCtx<'_>, img: acadrust::entities::RasterImage, mat: &Mat4) {
+        let walk = WalkCtx {
+            mat,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: Some(5),
+            depth: 3,
+        };
+        let mut stack = Vec::new();
+        ctx.visit_entity(&EntityType::RasterImage(img), walk, &mut stack);
+    }
+
+    /// `(pixel world size, pixel count)` spanning micro (sub-nanometre) to mega (1e9 unit) images.
+    const RASTER_SCALE_CASES: [(f64, f64); 4] = [(1e-9, 4.0), (1.0, 10.0), (25.0, 64.0), (1e9, 2.0)];
+
+    fn scaled_raster_image(file_path: &str, pixel: f64, count: f64) -> acadrust::entities::RasterImage {
+        let mut img = acadrust::entities::RasterImage::new(file_path, Vector3::new(-3.0, 7.0, 0.0), count, count);
+        img.set_pixel_size(pixel);
+        img
+    }
+
+    #[test]
+    fn raster_image_show_flag_off_emits_nothing_and_is_not_degraded() {
+        let doc = CadDocument::new();
+        let nested = Mat4::translation(1e6, -2e6, 0.0).mul(&Mat4::scale(-0.5, 2.0, 1.0));
+        for decode in [false, true] {
+            for &(pixel, count) in &RASTER_SCALE_CASES {
+                for mat in [Mat4::IDENTITY, nested] {
+                    let mut ctx = test_context(&doc);
+                    ctx.decode_rasters = decode;
+                    let mut img = scaled_raster_image("hidden.png", pixel, count);
+                    // Group code 70 = 0b1110: every other display bit set, only SHOW_IMAGE cleared.
+                    img.flags = acadrust::entities::ImageDisplayFlags::SHOW_NOT_ALIGNED
+                        | acadrust::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY
+                        | acadrust::entities::ImageDisplayFlags::TRANSPARENCY_ON;
+                    assert!(!img.is_visible());
+                    visit_raster_image(&mut ctx, img, &mat);
+                    assert!(
+                        ctx.primitives.is_empty(),
+                        "hidden IMAGE (decode={decode}, pixel={pixel}) must emit no raster or placeholder"
+                    );
+                    assert_eq!((ctx.unsupported_count, ctx.raster_quads), (0, 0));
+                    assert!(ctx.unsupported_kinds.is_empty());
+                    assert!(ctx.raster_cache.is_empty(), "hidden IMAGE must not be decoded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_on_keeps_placeholder_for_unresolved_file() {
+        let doc = CadDocument::new();
+        for &(pixel, count) in &RASTER_SCALE_CASES {
+            let mut ctx = test_context(&doc);
+            let img = scaled_raster_image("missing.png", pixel, count);
+            assert!(img.is_visible(), "RasterImage::new defaults to SHOW_IMAGE");
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            assert_eq!(ctx.unsupported_kinds, ["IMAGE"], "pixel={pixel}");
+            assert!(ctx.primitives.iter().any(|p| matches!(
+                p,
+                RichPrimitive::StrokePolyline { closed: true, clip_id: Some(5), .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_gates_decoded_raster_quad() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_show_image_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shown.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&png).unwrap();
+        let parent = dir.join("sheet.dxf");
+        let doc = CadDocument::new();
+        let png_str = png.to_string_lossy().into_owned();
+        for show in [true, false] {
+            let mut ctx = test_context(&doc);
+            ctx.parent_path = &parent;
+            ctx.decode_rasters = true;
+            let mut img = scaled_raster_image(&png_str, 2.5, 4.0);
+            img.set_visible(show);
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            let quads = ctx
+                .primitives
+                .iter()
+                .filter(|p| matches!(p, RichPrimitive::RasterQuad(_)))
+                .count();
+            assert_eq!((quads, ctx.raster_quads), if show { (1, 1) } else { (0, 0) }, "show={show}");
+            assert_eq!(ctx.primitives.len(), quads, "no placeholder next to a decoded or hidden IMAGE");
+            assert_eq!(ctx.unsupported_count, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
