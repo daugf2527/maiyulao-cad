@@ -226,6 +226,7 @@ struct BuildCtx<'a> {
     missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
     projection_errors: BTreeMap<&'static str, usize>,
+    layout_status: Result<(), crate::CadError>,
     dim_samples: Vec<crate::DimScaleSample>,
     hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
 }
@@ -902,6 +903,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
@@ -1422,6 +1424,7 @@ fn build_scene_with_diagnostics(
         missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
         projection_errors: Default::default(),
+        layout_status: Ok(()),
         dim_samples: Vec::new(),
         hatch_overlay: None,
     };
@@ -1829,6 +1832,7 @@ fn build_scene_with_diagnostics(
     }
 
     crate::cache_version::check_cancelled()?;
+    ctx.layout_status.map_err(|error| error.to_string())?;
     let mut entities = ctx.entities;
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);

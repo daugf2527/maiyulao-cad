@@ -397,7 +397,13 @@ impl<'a> BuildCtx<'a> {
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
         let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
-        let bounds = crate::mtext_value_corners_2d(m, value, source, font);
+        let bounds = match crate::checked_mtext_value_corners_2d(m, value, source, font) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                self.layout_status = Err(error);
+                return None;
+            }
+        };
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;
@@ -1643,6 +1649,7 @@ mod tests {
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };

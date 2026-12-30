@@ -134,6 +134,7 @@ struct ActiveLayoutInspectSink<'ctx, 'doc> {
     retain_rows: bool,
     accum: &'ctx mut ExtractionAccum,
     clips: Vec<ActiveClip>,
+    layout_status: Result<(), crate::CadError>,
     viewport_space_stack: Vec<String>,
 }
 
@@ -336,7 +337,10 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     texts: &mut self.accum.texts,
                     proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
                 };
-                extract_mtext_entity(self.ctx, m, meta, &placement, &mut target);
+                if let Err(error) = extract_mtext_entity(self.ctx, m, meta, &placement, &mut target) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             EntityType::AttributeEntity(att) if !is_top_level => {
                 let mut target = TextExtractTarget {
@@ -491,6 +495,7 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
     minsert_cells_truncated: &'ctx mut usize,
     table_non_finite_bbox_count: &'ctx mut usize,
     clips: Vec<ActiveClip>,
+    layout_status: Result<(), crate::CadError>,
 }
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
@@ -589,7 +594,10 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                     texts: &mut self.ps.texts,
                     proxy_banners_filtered: &mut self.ps.banners_filtered,
                 };
-                extract_mtext_entity(self.ctx, m, meta, &placement, &mut target);
+                if let Err(error) = extract_mtext_entity(self.ctx, m, meta, &placement, &mut target) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             EntityType::Table(tb) => {
                 let tbl_place = TablePlacement {
@@ -693,6 +701,7 @@ pub(crate) fn walk_active_layout<'doc>(
         retain_rows,
         accum,
         clips: Vec::new(),
+        layout_status: Ok(()),
         viewport_space_stack: Vec::new(),
     };
     let outcome = walker.walk_entities(
@@ -706,6 +715,7 @@ pub(crate) fn walk_active_layout<'doc>(
         &mut sink,
     );
     *blk_visit_budget = walker.remaining_block_visit_budget();
+    sink.layout_status.map_err(|error| error.to_string())?;
     if outcome.cancelled {
         crate::cache_version::check_cancelled()?;
     }
@@ -737,6 +747,7 @@ pub(crate) fn walk_paper_summary<'doc>(
         minsert_cells_truncated: &mut accum.minsert_cells_truncated,
         table_non_finite_bbox_count: &mut accum.table_non_finite_bbox_count,
         clips: Vec::new(),
+        layout_status: Ok(()),
     };
     let outcome = walker.walk_entities(
         ctx.doc,
@@ -749,6 +760,7 @@ pub(crate) fn walk_paper_summary<'doc>(
         &mut sink,
     );
     *blk_visit_budget = walker.remaining_block_visit_budget();
+    sink.layout_status.map_err(|error| error.to_string())?;
     if outcome.cancelled {
         crate::cache_version::check_cancelled()?;
     }

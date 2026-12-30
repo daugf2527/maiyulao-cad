@@ -756,11 +756,22 @@ pub fn mtext_visual_corners_2d_with_font(
 pub fn mtext_value_corners_2d(
     m: &acadrust::entities::MText,
     value: &str,
-    TextSource { doc, decode: decode_ctx }: TextSource<'_>,
+    source: TextSource<'_>,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
+    checked_mtext_value_corners_2d(m, value, source, font_name).ok().flatten()
+}
+
+/// An empty label has no extent. A partial layout has no *usable* extent:
+/// scene and inspect must report the limit before publishing any bounds.
+pub fn checked_mtext_value_corners_2d(
+    m: &acadrust::entities::MText,
+    value: &str,
+    TextSource { doc, decode: decode_ctx }: TextSource<'_>,
+    font_name: &str,
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
     if value.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mappers = cad_kernel::mtext::MTextStackMappers {
         superscript: crate::map_unicode_superscript,
@@ -786,11 +797,18 @@ pub fn mtext_value_corners_2d(
     let style = doc.text_styles.get(&m.style).map(text_style_wf_h);
     let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
     let opts = LayoutOpts { font_advance: None, linked_column_width: None };
-    let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
+    let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
+    if layout.incomplete {
+        return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
+    }
+    let Some([x0, y0, x1, y1]) = layout.extent else {
+        return Ok(None);
+    };
     let (sr, cr) = mtext_rotation(m).sin_cos();
     // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
     let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
-    Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    Ok(Some(corners.map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr))))
 }
 
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
