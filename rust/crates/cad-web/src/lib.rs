@@ -18,6 +18,7 @@ pub use backend::{
 pub use edit_ops::{is_handle, is_name, EditOutcome};
 pub use frame::picture_box;
 pub use guard::{constant_time_eq, generate_session_token, SessionGuard};
+pub use http::codec::{HttpBody, SharedBytes};
 pub use http::ShutdownTrigger;
 pub use store::{DocStore, DocSummary, FORGOTTEN_DURATION, MAX_STORED_BYTES};
 
@@ -172,7 +173,10 @@ pub fn start_server(
         config.dev_allowed_origins.clone(),
     )?);
     let token = guard.token().to_string();
-    let work_root = config.work_root.clone().unwrap_or_else(std::env::temp_dir);
+    let work_root = config
+        .work_root
+        .clone()
+        .unwrap_or_else(store::work_dir::default_work_root);
     let store = Arc::new(DocStore::new(
         work_root,
         config.samples_dir.clone(),

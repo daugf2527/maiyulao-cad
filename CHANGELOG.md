@@ -4,6 +4,19 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 新增
+
+- **原地编辑已有填充 (`#818`,HATCHEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 HATCH 的图案名(含与 `SOLID`、渐变互换)、`pattern_scale`、`pattern_angle`、`pattern_lines`、`gradient`,并可替换非关联填充的边界。比例和角度为最终值,重复设置结果不变;仅存在于图纸中的自定义图案同样可缩放和旋转。关联填充改图案时保留关联;改边界时按现有规则解除关联并在 `degraded_reasons` 中报告,`strict` 编辑则拒绝。
+
+### 修复
+
+- **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
+- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+
+### 绘图与编辑
+
+- **新增坐标、弧长、折弯半径、折弯线性标注与圆心标记 (`#818`)**: `dimension` 增加 `mode: "ordinate" | "arc_length" | "jogged_radius"`（后两者分别保存为 `ARC_DIMENSION`、`LARGE_RADIAL_DIMENSION`，需 AC1018 及以上图纸），线性/对齐标注增加 `jog_at`（AutoCAD `ACAD_DSTYLE_DIMJAG_POSITION` 扩展数据）；新增 `center_mark` 条目，按 `DIMCENTER` 生成普通直线（非关联 `CENTERMARK` 对象）。折弯角按 AutoCAD 方式写为 `ACAD`/`DSTYLE` 的 `DIMJOGANG` 覆盖；新图的 `Standard` 与不基于其他样式的新标注样式的 `DIMCEN` 现按文字高度的一半设置（原为固定 0.09；已有图纸中的样式不变）。JS 侧对应 `ordinateDim` / `arcLengthDim` / `joggedRadiusDim` / `centerMark`，批量 JSON、`cad.Drawing` 与编辑事务均可用。
+
 ## [13.5.0] - 2026-12-29
 
 本版汇总 `v13.4.0` 之后的全部 26 项合入更新（覆盖 Web UI 大图渐进渲染/多语种/AI 页面登录/算量复核、拆图视口与 CAD 目录规划、PDF/HATCH/OLE 位图预览保真、底层依赖瘦身、示例画廊及算量拟合优化）：

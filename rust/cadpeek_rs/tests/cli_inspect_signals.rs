@@ -12,7 +12,15 @@ use std::path::Path;
 use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 fn run(args: &[&str]) -> Value {
-    let out = hermetic_cmd()
+    run_with_shx(args, None)
+}
+
+fn run_with_shx(args: &[&str], fonts: Option<(&str, &Path)>) -> Value {
+    let mut cmd = hermetic_cmd();
+    if let Some((key, dir)) = fonts {
+        cmd.env(key, dir);
+    }
+    let out = cmd
         .args(args)
         .output()
         .expect("spawn maiyulao-cad");
@@ -97,6 +105,103 @@ fn write_wall_proxy(path: &Path, text: &str) {
          0\nENDSEC\n0\nEOF\n"
     );
     std::fs::write(path, dxf).expect("write dxf");
+}
+
+#[test]
+fn proxy_labels_match_inspect_and_exclude_class_banners() {
+    let ws = hermetic_tempdir();
+    for (name, raw, expected) in [
+        ("annotation", r"{\C1;W1}", 1),
+        ("banner", "AecDbWall (AecArchBase70)", 0),
+    ] {
+        let input = ws.path().join(format!("{name}.dxf"));
+        let output = input.with_extension("png");
+        let labels = input.with_extension("json");
+        write_wall_proxy(&input, raw);
+        let info = inspect(&input);
+        let texts = info["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), expected, "{info}");
+        run(&[
+            "render",
+            path_str(&input),
+            "-o",
+            path_str(&output),
+            "--labels-json",
+            path_str(&labels),
+            "--max-px",
+            "512",
+            "--json",
+        ]);
+        let data: Value = serde_json::from_slice(&std::fs::read(labels).unwrap()).unwrap();
+        let items = data["labels"].as_array().unwrap();
+        assert_eq!(items.len(), texts.len(), "{data}");
+        if expected == 1 {
+            assert_eq!(items[0]["text"], "W1");
+            assert_eq!(items[0]["text"], texts[0]["text"]);
+            assert_eq!(items[0]["handle"], "101");
+            assert_eq!(items[0]["handle"], texts[0]["handle"]);
+            assert_eq!(items[0]["etype"], texts[0]["type"]);
+        }
+    }
+}
+
+/// A custom object that no enabler decodes, saved with its plain DXF group codes.
+fn write_custom_proxy(path: &Path, class: &str, codes: &str) {
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n0\n{class}\n5\n1A0\n8\n0\n{codes}\
+         0\nLINE\n5\n1A1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n200\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    std::fs::write(path, dxf).expect("write dxf");
+}
+
+/// Inspect and the label export admit the same proxy texts, even on extreme input.
+#[test]
+fn proxy_labels_and_inspect_drop_the_same_unusable_texts() {
+    let ws = hermetic_tempdir();
+    for (class, codes, expected) in [
+        // No height and a single anchor: nothing to draw.
+        ("ZERO_NOTE", "10\n5\n20\n5\n1\nZ1\n", None),
+        // An application stub label beside real proxy strokes.
+        ("STUB_NOTE", "10\n0\n20\n0\n10\n40\n20\n0\n40\n2.5\n1\nAcDbStubLabel\n", None),
+        // 20 tall inside an 8 tall proxy: inspect keeps the stream height.
+        ("REAL_NOTE", "10\n0\n20\n100\n10\n40\n20\n108\n40\n20\n1\nW1\n", Some(("W1", 20.0))),
+    ] {
+        let input = ws.path().join(format!("{class}.dxf"));
+        let output = input.with_extension("png");
+        let labels = input.with_extension("json");
+        write_custom_proxy(&input, class, codes);
+        let info = inspect(&input);
+        let texts = info["texts"].as_array().unwrap();
+        run(&[
+            "render",
+            path_str(&input),
+            "-o",
+            path_str(&output),
+            "--labels-json",
+            path_str(&labels),
+            "--max-px",
+            "512",
+            "--json",
+        ]);
+        let data: Value = serde_json::from_slice(&std::fs::read(labels).unwrap()).unwrap();
+        let items = data["labels"].as_array().unwrap();
+        assert_eq!(items.len(), texts.len(), "{class}: {data} vs {info}");
+        let Some((text, height)) = expected else {
+            assert!(texts.is_empty(), "{class}: {info}");
+            continue;
+        };
+        assert_eq!(texts.len(), 1, "{class}: {info}");
+        let (label, row) = (&items[0], &texts[0]);
+        assert_eq!(row["text"], text);
+        assert_eq!(label["text"], row["text"]);
+        assert_eq!(label["handle"], "1A0");
+        assert_eq!(label["handle"], row["handle"]);
+        assert_eq!(label["etype"], row["type"]);
+        assert!((row["height"].as_f64().unwrap() - height).abs() < 1e-9, "{info}");
+        assert_eq!(label["world_xy"], json!([row["x"], row["y"]]), "{data} vs {info}");
+    }
 }
 
 /// The class banner means that the application drew a box in place of its object (#741).
@@ -270,6 +375,11 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
         ("linetype_on_hatch", true),
     ] {
         let doc = drawing_with_symbol_style(case);
+        // The inventory API still includes unused styles. Query reports scene dependencies.
+        let inventory = cad_shx::find_missing_shx_fonts_with_registry(
+            &doc, &cad_shx::ShxFontRegistry::default(),
+        );
+        assert!(inventory.iter().any(|name| name == SYMBOL_FONT), "{case}: {inventory:?}");
         for ext in ["dwg", "dxf"] {
             let dir = ws.path().join(format!("{case}_{ext}"));
             std::fs::create_dir(&dir).unwrap();
@@ -279,11 +389,6 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
             } else {
                 DxfWriter::new(&doc).write_to_file(&path).unwrap();
             }
-            let inventory = run(&["query", path_str(&path), "--json"])["missing_shx_fonts"].take();
-            assert!(
-                inventory.as_array().unwrap().contains(&json!(SYMBOL_FONT)),
-                "{case}.{ext}: {inventory}"
-            );
             let png = dir.join("out.png");
             for font_present in [false, true] {
                 if font_present {
@@ -296,7 +401,13 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
                     vec![]
                 };
                 let rendered = run(&["render", path_str(&path), "-o", path_str(&png), "--json"]);
-                for (command, out) in [("inspect", inspect(&path)), ("render", rendered)] {
+                let inspected = inspect(&path);
+                let queried = run(&["query", path_str(&path), "--json"]);
+                assert_eq!(
+                    queried["missing_shx_fonts"], inspected["missing_shx_fonts"],
+                    "{case}.{ext}, font present: {font_present}"
+                );
+                for (command, out) in [("inspect", inspected), ("render", rendered)] {
                     let clean = needs_font || out["degraded"] == false;
                     if missing_font_reasons(&out) != expected || !clean {
                         let reasons = &out["degraded_reasons"];
@@ -309,6 +420,32 @@ fn only_content_that_draws_with_fonts_is_degraded_by_a_missing_font() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn query_and_inspect_resolve_configured_and_bundled_shx_fonts() {
+    let ws = hermetic_tempdir();
+    let path = ws.path().join("text.dxf");
+    let doc = drawing_with_symbol_style("text");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+
+    let check = |fonts: Option<(&str, &Path)>, expected: Value| {
+        let inspect = run_with_shx(&["inspect", path_str(&path), "--json"], fonts);
+        let query = run_with_shx(&["query", path_str(&path), "--json"], fonts);
+        assert_eq!(inspect["inspect"]["missing_shx_fonts"], expected, "{fonts:?}");
+        assert_eq!(query["missing_shx_fonts"], expected, "{fonts:?}");
+    };
+    let external = hermetic_tempdir();
+    let font = acadrust::render::acadrust_shx();
+    std::fs::write(external.path().join(SYMBOL_FONT), font).unwrap();
+    check(None, json!([SYMBOL_FONT]));
+    for key in ["MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR"] {
+        check(Some((key, external.path())), json!([]));
+    }
+    let local = ws.path().join("shx");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::write(local.join(SYMBOL_FONT), font).unwrap();
+    check(None, json!([]));
 }
 
 /// `linetype_counts` shows what each object is drawn with, like `aci_counts` for color (#741).

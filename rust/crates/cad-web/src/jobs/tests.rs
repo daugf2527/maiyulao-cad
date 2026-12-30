@@ -103,3 +103,44 @@ fn failed_jobs_are_not_cached_and_stop_keeping_drops_cache() {
     jobs.remember("new", 2i32);
     assert_eq!(jobs.cached_count(), 0);
 }
+
+#[test]
+fn share_inflight_coalesces_waiters_and_drops_finished_entry() {
+    let jobs = JobCoordinator::new();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let (j1, r1, g1) = (jobs.clone(), Arc::clone(&runs), Arc::clone(&gate));
+    let h1 = std::thread::spawn(move || {
+        j1.share_inflight("bin", &CancelToken::new(), move || {
+            r1.fetch_add(1, Ordering::SeqCst);
+            let (mtx, cv) = &*g1;
+            let mut open = mtx.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Ok(crate::SharedBytes::from(vec![7u8, 8, 9]))
+        })
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    let (j2, r2) = (jobs.clone(), Arc::clone(&runs));
+    let h2 = std::thread::spawn(move || {
+        j2.share_inflight("bin", &CancelToken::new(), move || {
+            r2.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::SharedBytes::from(vec![1u8]))
+        })
+    });
+
+    std::thread::sleep(Duration::from_millis(20));
+    {
+        let (mtx, cv) = &*gate;
+        *mtx.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let a = h1.join().unwrap().unwrap();
+    let b = h2.join().unwrap().unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(jobs.cached_count(), 0, "share_inflight must not retain finished payload");
+}

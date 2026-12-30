@@ -105,6 +105,15 @@ fn perp(u: Vector3) -> Vector3 {
 fn angle(u: Vector3) -> f64 {
     u.y.atan2(u.x)
 }
+/// Unit baseline direction of a dimension label MTEXT.
+///
+/// A DWG label keeps its direction only in the X axis and loads with
+/// `rotation == 0`, a DXF one may carry only group 50. Read it through the
+/// shared [`cad_kernel::mtext_rotation`] so every placement check agrees.
+pub(super) fn text_direction(t: &acadrust::entities::MText) -> Vector3 {
+    let (s, c) = cad_kernel::mtext_rotation(t).sin_cos();
+    Vector3::new(c, s, 0.)
+}
 fn readable(u: Vector3) -> Vector3 {
     if u.x < 0. || u.x == 0. && u.y < 0. {
         -u
@@ -202,10 +211,7 @@ impl Frame {
         let n = perp(readable(u));
         let gap = (t.insertion_point - old.middle()).dot(&n);
         if !near(t.insertion_point, old.middle() + n * gap)
-            || !near(
-                Vector3::new(t.rotation.cos(), t.rotation.sin(), 0.),
-                readable(u),
-            )
+            || !near(text_direction(t), readable(u))
         {
             return Err("off-center text".into());
         }
@@ -261,6 +267,11 @@ fn length(
     let closed = parts.iter().any(|e| matches!(e, EntityType::Solid(_)));
     let horizontal = style.dimtih && (old.axis.y != 0. || new.axis.y != 0.);
     if !rigid {
+        // The cached zigzag is not one of the bars the frame below knows how to
+        // move or rebuild: a non-rigid follow would drop it or misplace it.
+        if crate::drawing::dim_jog::position(dim).is_some() {
+            return Err("a jogged dimension follows only a rigid move of both witnesses".into());
+        }
         if style.dimalt
             || style.dimtol
             || style.dimlim
@@ -293,6 +304,7 @@ fn length(
     }
     if rigid {
         dim.set_definition_point(def + delta);
+        crate::drawing::dim_jog::carry(dim, |at| at + delta).map_err(|e| e.message().to_owned())?;
         for e in parts {
             e.translate(delta)
         }
@@ -311,8 +323,7 @@ fn length(
                 && !parts.iter().any(|e| {
                     matches!(e, EntityType::MText(t)
                 if near(t.insertion_point, new.middle())
-                    && near(Vector3::new(t.rotation.cos(), t.rotation.sin(), 0.), Vector3::UNIT_X)
-                    && t.dwg_x_direction.is_none_or(|v| near(v, Vector3::UNIT_X)))
+                    && near(text_direction(t), Vector3::UNIT_X))
                 })
             {
                 return Err("expected centered horizontal DIMTIH text".into());
@@ -433,4 +444,107 @@ pub(super) fn refresh(
     *doc.get_entity_mut(h).ok_or("lost dimension")? = next;
     batch.modified.insert(h);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::{DimensionLinear, Insert, MText, Point};
+    use std::f64::consts::FRAC_PI_2;
+
+    fn vertical_frame(top: f64) -> (Dimension, Frame) {
+        let p = [Vector3::ZERO, Vector3::new(0., top, 0.)];
+        let dim = Dimension::Linear(DimensionLinear::vertical(p[0], p[1]));
+        let frame = Frame::new(&dim, p, Vector3::new(5., 0., 0.)).unwrap();
+        (dim, frame)
+    }
+
+    /// The nine-member block of a vertical length dimension, with its label
+    /// direction given either as a DWG axis or as a DXF angle.
+    fn vertical_parts(old: &Frame, rotation: f64, axis: Option<Vector3>) -> Vec<EntityType> {
+        let line = |a: Vector3, b: Vector3| {
+            EntityType::Line(acadrust::entities::Line::from_coords(a.x, a.y, a.z, b.x, b.y, b.z))
+        };
+        let n = perp(old.axis);
+        let point = |v: Vector3| EntityType::Point(Point::from_coords(v.x, v.y, v.z));
+        let mut label = MText::new();
+        label.value = "10".into();
+        label.insertion_point = old.middle() + n * -1.5;
+        label.rotation = rotation;
+        label.dwg_x_direction = axis;
+        vec![
+            line(old.points[0] + n * -0.5, old.tips[0] + n * -1.),
+            line(old.points[1] + n * -0.5, old.tips[1] + n * -1.),
+            line(old.tips[0], old.tips[1]),
+            EntityType::Insert(Insert::new("_Oblique", old.tips[0])),
+            EntityType::Insert(Insert::new("_Oblique", old.tips[1])),
+            EntityType::MText(Box::new(label)),
+            point(old.points[0]),
+            point(old.points[1]),
+            point(old.tips[1]),
+        ]
+    }
+
+    fn label(parts: &[EntityType]) -> &MText {
+        match &parts[5] {
+            EntityType::MText(t) => t,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn text_direction_reads_the_dwg_axis_before_the_angle() {
+        let mut t = MText::new();
+        t.dwg_x_direction = Some(Vector3::new(0., 2.5, 0.));
+        assert!(near(text_direction(&t), Vector3::new(FRAC_PI_2.cos(), 1., 0.)));
+        t.dwg_x_direction = None;
+        t.rotation = FRAC_PI_2;
+        assert!(near(text_direction(&t), Vector3::new(FRAC_PI_2.cos(), 1., 0.)));
+        // A zero axis carries no direction and falls back to the angle.
+        t.dwg_x_direction = Some(Vector3::ZERO);
+        t.rotation = 0.;
+        assert!(near(text_direction(&t), Vector3::UNIT_X));
+    }
+
+    #[test]
+    fn a_vertical_label_moves_with_its_dimension_whether_dwg_or_dxf() {
+        let (_, old) = vertical_frame(10.);
+        let (_, new) = vertical_frame(12.);
+        let up = Vector3::new(0., 1., 0.);
+        // DWG: rotation stays 0, the axis is vertical (any length). DXF: group 50 only.
+        for (rotation, axis) in [(0., Some(up)), (0., Some(up * 3.)), (FRAC_PI_2, None)] {
+            let mut parts = vertical_parts(&old, rotation, axis);
+            new.reposition(&old, &mut parts, "12", None)
+                .unwrap_or_else(|e| panic!("{rotation} {axis:?}: {e}"));
+            let t = label(&parts);
+            assert_eq!(t.value, "12");
+            assert!(near(text_direction(t), readable(new.axis)), "{rotation} {axis:?}");
+            assert!(near(t.insertion_point, new.middle() + perp(readable(new.axis)) * -1.5));
+            // The rewritten label agrees with itself in both encodings.
+            assert!(t.dwg_x_direction.is_some_and(|v| near(v, readable(new.axis))));
+            assert!(near(Vector3::new(t.rotation.cos(), t.rotation.sin(), 0.), readable(new.axis)));
+        }
+    }
+
+    #[test]
+    fn a_label_that_does_not_run_along_the_dimension_is_still_refused() {
+        let (_, old) = vertical_frame(10.);
+        let (_, new) = vertical_frame(12.);
+        // A horizontal DWG axis, a stale zero angle without an axis, and an
+        // upside-down axis are all off the readable vertical baseline.
+        for (rotation, axis) in [
+            (0., Some(Vector3::UNIT_X)),
+            (FRAC_PI_2, Some(Vector3::UNIT_X)),
+            (0., None),
+            (0., Some(Vector3::new(0., -1., 0.))),
+        ] {
+            let mut parts = vertical_parts(&old, rotation, axis);
+            assert_eq!(
+                new.reposition(&old, &mut parts, "12", None),
+                Err("off-center text".to_string()),
+                "{rotation} {axis:?}"
+            );
+            assert_eq!(label(&parts).insertion_point, old.middle() + perp(old.axis) * -1.5);
+        }
+    }
 }
