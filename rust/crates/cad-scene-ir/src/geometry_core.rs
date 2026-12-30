@@ -3368,6 +3368,32 @@ mod leaf_bbox_tests {
             let blk = compute_block_bboxes_with_shown(&doc, &layers, None, Some(shown));
             let want = if constant { (0.0, 10.0, 300.0, 400.0) } else { page };
             assert_eq!(blk.get("LABEL").copied(), Some(want), "constant = {constant}");
+
+            // The per-leaf insert boxes run through the same member rule under the INSERT
+            // transform: the shown page and (only when constant) the ATTDEF default.
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let mut boxes = Vec::new();
+            expand_insert_boxes_rec(
+                &doc,
+                &leaf,
+                &ins,
+                &layers,
+                "",
+                cad_kernel::KernelMat2D::identity(),
+                1.0,
+                0.0,
+                false,
+                0,
+                &mut Vec::new(),
+                &mut boxes,
+            );
+            let shown_box = (120.0, 230.0, 320.0, 430.0);
+            let want = if constant {
+                vec![(20.0, 40.0, 32.2, 42.5), shown_box]
+            } else {
+                vec![shown_box]
+            };
+            assert_eq!(boxes, want, "constant = {constant}");
         }
     }
 
