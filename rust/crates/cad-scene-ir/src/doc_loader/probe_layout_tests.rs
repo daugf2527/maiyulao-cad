@@ -180,3 +180,45 @@ fn in_place_projection_leaves_dwg_and_book_level_requests_untouched() {
         assert!(!book.pdf_is_nts, "{layout}");
     }
 }
+
+#[test]
+fn truncated_book_does_not_inherit_model_scale_for_unscanned_pages() {
+    for scales in [vec![], vec![sheet(Some(50.0), false, "page2_ratio")]] {
+        let probe = ProbeInfo {
+            pdf_page_count: 4,
+            pdf_scale_ratio: Some(100.0),
+            pdf_scale_source: Some(MODEL_SOURCE),
+            pdf_is_nts: true,
+            pdf_truncated_pages: true,
+            pdf_layout_scales: Arc::from(scales.clone()),
+            ..ProbeInfo::default()
+        };
+        for layout in ["Model", "Page 1", "all"] {
+            let p = probe.for_layout(layout);
+            assert_eq!(p.pdf_scale_ratio, Some(100.0), "{layout}");
+            assert!(p.pdf_is_nts, "{layout}");
+        }
+        if !scales.is_empty() {
+            let p2 = probe.for_layout("Page 2");
+            assert_eq!(p2.pdf_scale_ratio, Some(50.0));
+            assert_eq!(p2.pdf_scale_source, Some("page2_ratio"));
+            assert!(!p2.pdf_is_nts);
+        } else {
+            let p2 = probe.for_layout("Page 2");
+            assert_eq!(p2.pdf_scale_ratio, None);
+            assert_eq!(p2.pdf_scale_source, Some("uncalibrated"));
+            assert!(!p2.pdf_is_nts);
+        }
+        for layout in ["Page 3", "Page 4"] {
+            let borrowed = probe.for_layout(layout);
+            assert_eq!(borrowed.pdf_scale_ratio, None, "{layout}");
+            assert_eq!(borrowed.pdf_scale_source, Some("uncalibrated"), "{layout}");
+            assert!(!borrowed.pdf_is_nts, "{layout}");
+            let mut owned = probe.clone();
+            owned.project_layout(layout);
+            assert_eq!(owned.pdf_scale_ratio, None, "{layout}");
+            assert_eq!(owned.pdf_scale_source, Some("uncalibrated"), "{layout}");
+            assert!(!owned.pdf_is_nts, "{layout}");
+        }
+    }
+}

@@ -2701,7 +2701,10 @@ fn append_decoded_page_to_doc(
     coord_scale_override: Option<f64>,
 ) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
-    // Geometry and text arrive in paper mm on every page. Export overrides remain explicit.
+    // Geometry and text arrive in paper mm on every page; `coord_scale` converts calibrated pages
+    // into model mm (`1.0` leaves uncalibrated/NTS pages in paper mm). Physical sheet dimensions
+    // stay unscaled in `layout.paper_width`/`paper_height` (`plot_paper_units = 1` = mm);
+    // calibration and NTS status live on `probe.pdf_scale_ratio` and `degraded_reasons`.
     let coord_scale = coord_scale_override.or(decoded.scale.ratio).unwrap_or(1.0);
     let layout_name = if force_model || decoded.page_idx == 0 {
         None
@@ -2928,24 +2931,19 @@ fn decode_single_pdf_page_fold(
     Ok(single)
 }
 
-/// Index the physical sheet without decoding its contents or applying the drawing scale.
+/// Index the unscaled physical sheet (mm, `plot_paper_units = 1`) without decoding its contents
+/// or applying the drawing scale. Page geometry is scaled into model mm separately when calibrated.
 fn add_pdf_layout(doc: &mut CadDocument, page: &Page<'_>, number: usize) -> Result<(), CadError> {
-    use hayro_interpret::hayro_syntax::page::Rotation;
-
     let name = format!("Page {number}");
-    let handle = doc.add_layout(&name).map_err(|err| CadError::invalid_args(err.to_string()))?;
+    let handle = doc.add_layout(&name).map_err(|err| CadError::parse_error(err.to_string()))?;
     let Some(acadrust::objects::ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) else {
-        return Err(CadError::invalid_args(format!("Missing PDF layout {name}")));
+        return Err(CadError::parse_error(format!("Missing PDF layout {name}")));
     };
-    let media = page.media_box();
-    let (mut width, mut height) = (media.width(), media.height());
-    if matches!(page.rotation(), Rotation::Horizontal | Rotation::FlippedHorizontal) {
-        std::mem::swap(&mut width, &mut height);
-    }
+    let (width, height) = page.render_dimensions();
     let mm_per_point = PT_TO_MM * read_page_user_unit(page);
     layout.plot_paper_units = 1;
-    layout.paper_width = width * mm_per_point;
-    layout.paper_height = height * mm_per_point;
+    layout.paper_width = width as f64 * mm_per_point;
+    layout.paper_height = height as f64 * mm_per_point;
     Ok(())
 }
 

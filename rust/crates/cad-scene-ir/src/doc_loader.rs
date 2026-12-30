@@ -99,14 +99,25 @@ impl ProbeInfo {
     }
 
     /// The later sheet `layout` addresses in a book loaded with all of its pages, if any.
+    /// When page decoding was truncated before that sheet was scanned, return an uncalibrated
+    /// scale rather than falling back to Page 1's scale/source/NTS flags.
     fn sheet_scale(&self, layout: &str) -> Option<crate::scale_consensus::PdfScaleResolution> {
-        if self.pdf_layout_scales.is_empty() {
+        if self.pdf_layout_scales.is_empty() && !self.pdf_truncated_pages {
             return None;
         }
         let PdfLoadScope::SinglePage(index) = PdfLoadScope::from_layout_arg(layout) else {
             return None;
         };
-        index.checked_sub(1).and_then(|i| self.pdf_layout_scales.get(i)).cloned()
+        let slot = index.checked_sub(1)?;
+        match self.pdf_layout_scales.get(slot) {
+            Some(scale) => Some(scale.clone()),
+            None if self.pdf_truncated_pages => Some(crate::scale_consensus::PdfScaleResolution {
+                ratio: None,
+                is_nts: false,
+                source: "uncalibrated",
+            }),
+            None => None,
+        }
     }
 
     fn apply_sheet_scale(&mut self, scale: crate::scale_consensus::PdfScaleResolution) {
