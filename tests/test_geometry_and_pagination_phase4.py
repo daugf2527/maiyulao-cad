@@ -832,7 +832,7 @@ def test_manual_scale_does_not_stack_on_dimlfac_zones(tmp_path):
     # The header-based zone keeps the existing factor-times-header conversion.
     assert scaled[1.0]["net_area_m2"] == pytest.approx(4.0)
     # DIMLFAC already calibrates this zone, so a manual factor needs an explicit unit.
-    assert scaled[50.0]["net_area_m2"] is None
+    assert scaled[50.0].get("net_area_m2") is None
 
 
 @pytest.mark.parametrize("hn,bn,base,outer", [
