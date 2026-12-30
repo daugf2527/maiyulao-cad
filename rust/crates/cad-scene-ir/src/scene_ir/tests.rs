@@ -606,6 +606,67 @@ fn test_minsert_3x4_instances_and_attribs() {
 }
 
 #[test]
+fn split_layer_filter_csv_matches_cli_csv_contract_at_extremes() {
+    let s = |v: Option<&str>| split_layer_filter_csv(v);
+    assert!(s(None).is_empty());
+    for blank in ["", ",", " , ,\t,", ",,,,,,"] {
+        assert!(s(Some(blank)).is_empty(), "{blank:?} must mean no layer filter");
+    }
+    assert_eq!(s(Some("A-DOOR")), ["A-DOOR"]);
+    assert_eq!(s(Some(" a-door , ,B-DOOR ,")), ["a-door", "B-DOOR"]);
+    assert_eq!(s(Some("门,窗 , 设备")), ["门", "窗", "设备"]);
+    // 255-char names (AutoCAD maximum) and internal spaces survive intact.
+    let long = "L".repeat(255);
+    assert_eq!(s(Some(&format!("{long},A B"))), [long.as_str(), "A B"]);
+    // Many layers: every token is kept in order, duplicates harmless downstream.
+    let many: Vec<String> = (0..4096).map(|i| format!("L{i}")).collect();
+    assert_eq!(s(Some(&many.join(","))), many);
+}
+
+#[test]
+fn block_instances_layer_filter_csv_equals_union_of_layers() {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("DOOR");
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.common.owner_handle = br_h;
+    ln.end = Vector3::new(1.0, 0.0, 0.0);
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    for (i, (layer, n)) in [("A-DOOR", 3), ("B-DOOR", 2), ("WIN", 1)].into_iter().enumerate() {
+        doc.layers.add(Layer::new(layer)).unwrap();
+        for k in 0..n {
+            let x = i as f64 * 10.0 + k as f64 * 2.0;
+            let mut ins = Insert::new("DOOR", Vector3::new(x, 0.0, 0.0));
+            ins.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+        }
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let total = |lf: Option<&str>| {
+        list_block_instances_in_scene_paged(&scene, None, None, lf, 0, 0).total
+    };
+    assert_eq!((total(Some("A-DOOR")), total(Some("B-DOOR")), total(None)), (3, 2, 6));
+    // Comma-separated = union of the named layers (CLI `--layer A,B` / stats_drawing semantics).
+    assert_eq!(total(Some("A-DOOR,B-DOOR")), 5);
+    assert_eq!(total(Some(" a-door , ,b-door ,")), 5);
+    assert_eq!(total(Some("A-DOOR,B-DOOR,WIN")), 6);
+    // Duplicates do not double count; unknown names add nothing; blank means no filter.
+    assert_eq!(total(Some("A-DOOR,A-DOOR")), 3);
+    assert_eq!(total(Some("A-DOOR,NO_SUCH_LAYER")), 3);
+    assert_eq!(total(Some("NO_SUCH_LAYER")), 0);
+    assert_eq!(total(Some(",")), 6);
+    assert_eq!(total(Some("")), 6);
+    // Pagination stays consistent with the CSV union.
+    let csv = Some("A-DOOR,B-DOOR");
+    let page = list_block_instances_in_scene_paged(&scene, None, None, csv, 4, 10);
+    assert_eq!((page.total, page.returned, page.next_offset), (5, 1, None));
+    let view = block_instance_view(&scene, None, None, &split_layer_filter_csv(csv), 0, 0);
+    assert_eq!(view.total, 5);
+}
+
+#[test]
 fn test_substitute_dim_measurement() {
     assert_eq!(substitute_dim_measurement("L=<>mm", 1250.0), "L=1250mm");
     assert_eq!(substitute_dim_measurement("Ø<>", 25.4), "Ø25.4");
@@ -3065,6 +3126,283 @@ fn preserved_auxiliary_records_are_scoped_to_model_measurements() {
 }
 
 #[test]
+fn invalid_coordinate_probe_degrades_scene_measurements_as_doc_completeness() {
+    use crate::{DegradedReasonKind, DegradedScope};
+    let reasons_of = |p: &crate::ProbeInfo, model| {
+        let mut reasons = Vec::new();
+        crate::append_scene_doc_degraded_reasons(&mut reasons, p, 0, model);
+        reasons
+    };
+    let mut probe = crate::ProbeInfo::default();
+    assert!(reasons_of(&probe, true).is_empty());
+    for (count, model) in [(1, true), (1, false), (7, true), (usize::MAX, false)] {
+        probe.invalid_entities = count;
+        let reasons = reasons_of(&probe, model);
+        let tag = format!("invalid_coordinates({count})");
+        assert_eq!(reasons, [tag.clone()]);
+        assert_eq!(DegradedReasonKind::InvalidCoordinates.format_with_count(count), tag);
+        assert_eq!(DegradedReasonKind::classify(&tag), DegradedReasonKind::InvalidCoordinates);
+        assert_eq!(DegradedReasonKind::InvalidCoordinates.scope(), DegradedScope::Document);
+        assert!(crate::has_doc_completeness_degradation(&reasons));
+        assert_eq!(crate::derive_area_m2_unavailable_reason(&reasons, None), "invalid_coordinates");
+        assert_eq!(loop_area_unavailable_reason(&reasons, None), "invalid_coordinates");
+    }
+    // Render and the scene may share one list: a second pass adds no duplicate.
+    let mut reasons = reasons_of(&probe, true);
+    crate::append_scene_doc_degraded_reasons(&mut reasons, &probe, 0, true);
+    assert_eq!(reasons.len(), 1);
+    // A missing XREF still names the m2 reason first.
+    reasons.push(DegradedReasonKind::MissingXrefs.format_with_count(1));
+    assert_eq!(crate::derive_area_m2_unavailable_reason(&reasons, None), "missing_xrefs");
+    // Look-alike scene tags are not this document defect.
+    for other in ["invalid_coordinates", "skipped_scene_inputs", "invalid_geometry_or_metric(2)"] {
+        assert_ne!(DegradedReasonKind::classify(other), DegradedReasonKind::InvalidCoordinates);
+    }
+}
+
+#[test]
+fn invalid_coordinate_leaves_are_skipped_and_counted_like_the_loader_probe() {
+    let poly = |pts: &[(f64, f64, f64)], closed: bool| {
+        let mut lp = LwPolyline::new();
+        lp.vertices = pts
+            .iter()
+            .map(|&(x, y, b)| acadrust::entities::LwVertex::with_bulge(Vector2::new(x, y), b))
+            .collect();
+        lp.is_closed = closed;
+        lp
+    };
+    let tri = [(0., 0., f64::NAN), (10., 0., 0.), (10., 10., 0.)];
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 100., 0., 0.))).unwrap();
+    // Each must be skipped and counted once: NaN bulge on a drawn segment, ±Inf bulge on the
+    // trailing vertex, a NaN radius and a coordinate past the safe ceiling.
+    doc.add_entity(EntityType::LwPolyline(poly(&tri, true))).unwrap();
+    let open = [(0., 0., 0.), (5., 0., 0.), (5., 5., f64::INFINITY)];
+    doc.add_entity(EntityType::LwPolyline(poly(&open, false))).unwrap();
+    let neg = [(0., 0., f64::NEG_INFINITY), (5., 5., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&neg, false))).unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(10., 10., 0., f64::NAN))).unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1e300, 0., 0.))).unwrap();
+    // Extreme but defined geometry stays: a near-chord bulge far from the origin and a
+    // semicircle bulge on a unit chord.
+    let far = [(1e14, 1e14, 1e-12), (1e14 + 3., 1e14 + 4., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&far, false))).unwrap();
+    let full = [(0., 0., 1.), (1., 0., 0.)];
+    doc.add_entity(EntityType::LwPolyline(poly(&full, false))).unwrap();
+    // Nested in a block, the corrupt polyline is skipped per placement while its valid
+    // sibling is kept per placement.
+    let mut br = BlockRecord::new("BAD_BULGE");
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut nested = poly(&tri, true);
+    nested.common.owner_handle = br_h;
+    doc.add_entity(EntityType::LwPolyline(nested)).unwrap();
+    let mut sibling = Line::from_coords(0., 0., 0., 2., 0., 0.);
+    sibling.common.owner_handle = br_h;
+    doc.add_entity(EntityType::Line(sibling)).unwrap();
+    for x in [300., 600.] {
+        doc.add_entity(EntityType::Insert(Insert::new("BAD_BULGE", Vector3::new(x, 0., 0.))))
+            .unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.invalid_entities_skipped, 5 + 2, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.etype != "CIRCLE"));
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    let mut lines: Vec<f64> =
+        scene.entities.iter().filter(|e| e.etype == "LINE").map(|e| e.length).collect();
+    lines.sort_by(f64::total_cmp);
+    assert_eq!(lines, [2., 2., 100.]);
+    let polys: Vec<_> = scene.entities.iter().filter(|e| e.etype == "LWPOLYLINE").collect();
+    assert_eq!(polys.len(), 2, "only the defined polylines survive: {polys:?}");
+    // Coordinates near 1e14 carry ~0.016 ulp, so the far chord is checked at that scale.
+    assert!(polys.iter().any(|e| (e.length - 5.).abs() < 0.1 && e.bbox[0] >= 1e14 - 1.));
+    let half = std::f64::consts::FRAC_PI_2;
+    assert!(polys.iter().any(|e| (e.length - half).abs() < 1e-3 && e.bbox[3] - e.bbox[1] > 0.49));
+    // The only closed inputs were the corrupt triangles: none of their chords (34.14) or
+    // area (50) may reach the scene as a straightened closed ring.
+    assert!(polys.iter().all(|e| !e.closed));
+}
+
+#[test]
+fn stored_z_follows_one_rule_in_probe_and_scene() {
+    use acadrust::entities::{Leader, Polyline2D, Polyline3D, Vertex2D, Vertex3DPolyline};
+    let p2 = |z: f64| {
+        let mut p = Polyline2D::new();
+        p.flags.set_closed(true);
+        for [x, y] in [[0., 0.], [10., 0.], [10., 10.]] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
+        }
+        p.vertices[0].location.z = z;
+        EntityType::Polyline2D(p)
+    };
+    let p3 = |z: f64| {
+        let mut p = Polyline3D::new();
+        p.vertices = vec![
+            Vertex3DPolyline::new(Vector3::new(0., 0., z)),
+            Vertex3DPolyline::new(Vector3::new(30., 40., 0.)),
+        ];
+        EntityType::Polyline3D(p)
+    };
+    let leader = |z: f64| {
+        let mut ld = Leader::new();
+        ld.vertices = vec![Vector3::new(0., 0., z), Vector3::new(30., 40., 0.)];
+        EntityType::Leader(ld)
+    };
+    let line = |z: f64| EntityType::Line(Line::from_coords(0., 0., z, 30., 40., 0.));
+    let max = crate::MAX_SAFE_COORD;
+    let undefined: Vec<EntityType> = vec![
+        p2(f64::NAN),
+        p2(f64::NEG_INFINITY),
+        p2(1e300),
+        line(1e300),
+        p3(-1e300),
+        leader(f64::NAN),
+        leader(f64::INFINITY),
+    ];
+    // Defined extremes: a vertex Z that differs from the elevation, and Z at the safe ceiling.
+    let defined: Vec<EntityType> = vec![p2(7.), p2(-max), line(max), p3(max), leader(-max)];
+
+    for (i, e) in undefined.iter().enumerate() {
+        assert!(crate::text_decode::entity_has_invalid_coords(e), "undefined #{i}");
+    }
+    for (i, e) in defined.iter().enumerate() {
+        assert!(!crate::text_decode::entity_has_invalid_coords(e), "defined #{i}");
+    }
+    let (n_undefined, n_defined) = (undefined.len(), defined.len());
+    let mut doc = CadDocument::new();
+    for e in undefined.into_iter().chain(defined) {
+        doc.add_entity(e).unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // Every entity the probe counts is skipped and counted exactly once; nothing it accepts
+    // is lost.
+    assert_eq!(scene.invalid_entities_skipped, n_undefined, "{:?}", scene.entities);
+    assert_eq!(scene.entities.len(), n_defined, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    // The corrupt closed POLYLINE2D triangles never reach the scene as a 50-unit face.
+    let closed: Vec<_> = scene.entities.iter().filter(|e| e.closed).collect();
+    assert_eq!(closed.len(), 2, "{closed:?}");
+    for e in closed {
+        assert!((e.area - 50.).abs() < 1e-9 && e.bbox[2] - e.bbox[0] > 9.99, "{e:?}");
+    }
+}
+
+#[test]
+fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
+    use acadrust::entities::{Ellipse, Polyline2D, Vertex2D};
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    let lw = |normal: Vector3| {
+        let mut lp = LwPolyline::new();
+        lp.normal = normal;
+        lp.is_closed = true;
+        lp.vertices = [(0., 0.), (10., 0.), (10., 10.)]
+            .into_iter()
+            .map(|(x, y)| acadrust::entities::LwVertex::with_bulge(Vector2::new(x, y), 0.))
+            .collect();
+        EntityType::LwPolyline(lp)
+    };
+    let p2 = |normal: Vector3| {
+        let mut p = Polyline2D::new();
+        p.normal = normal;
+        p.flags.set_closed(true);
+        for [x, y] in [[0., 0.], [10., 0.], [10., 10.]] {
+            p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
+        }
+        EntityType::Polyline2D(p)
+    };
+    let ellipse = |start: f64, end: f64| {
+        let mut el = Ellipse::new();
+        el.major_axis = Vector3::new(10., 0., 0.);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = start;
+        el.end_parameter = end;
+        EntityType::Ellipse(el)
+    };
+    let circle = |normal: Vector3| {
+        let mut ci = acadrust::entities::Circle::new();
+        ci.normal = normal;
+        ci.center = Vector3::new(50., 50., 0.);
+        ci.radius = 5.;
+        EntityType::Circle(ci)
+    };
+    let arc = |normal: Vector3| {
+        let mut ar = acadrust::entities::Arc::new();
+        ar.normal = normal;
+        ar.center = Vector3::new(50., 50., 0.);
+        ar.radius = 5.;
+        ar.end_angle = FRAC_PI_2;
+        EntityType::Arc(ar)
+    };
+    let ellipse_n = |normal: Vector3| {
+        let mut el = Ellipse::new();
+        el.normal = normal;
+        el.major_axis = Vector3::new(10., 0., 0.);
+        el.minor_axis_ratio = 0.5;
+        el.start_parameter = 0.;
+        el.end_parameter = TAU;
+        EntityType::Ellipse(el)
+    };
+    // The extractors always dropped these; the probe used to call them valid, so they
+    // vanished from every total with `invalid_entities_skipped == 0` and no degradation.
+    // Conics with a NaN/Inf normal were the opposite case: `normalize_ocs_normal` turned the
+    // normal into +Z and the scene measured a plane the entity never named.
+    let undefined: Vec<EntityType> = vec![
+        circle(Vector3::new(0., 0., f64::NAN)),
+        circle(Vector3::new(f64::INFINITY, 0., 1.)),
+        arc(Vector3::new(0., f64::NEG_INFINITY, 1.)),
+        arc(Vector3::new(f64::NAN, f64::NAN, f64::NAN)),
+        ellipse_n(Vector3::new(0., 0., f64::INFINITY)),
+        ellipse_n(Vector3::new(f64::NAN, 0., 1.)),
+        lw(Vector3::new(0., 0., f64::NAN)),
+        lw(Vector3::new(f64::INFINITY, 0., 1.)),
+        p2(Vector3::new(0., f64::NEG_INFINITY, 1.)),
+        p2(Vector3::new(0., 0., f64::NAN)),
+        ellipse(f64::NAN, TAU),
+        ellipse(0., f64::INFINITY),
+        ellipse(f64::NEG_INFINITY, f64::NAN),
+    ];
+    // Defined extremes: flipped, huge and zero-length (+Z default) normals, a wrap-around
+    // ellipse sweep and one far from parameter 0.
+    let defined: Vec<EntityType> = vec![
+        circle(Vector3::new(0., 0., -1.)),
+        circle(Vector3::new(0., 0., 0.)),
+        arc(Vector3::new(0., 0., f64::MAX)),
+        ellipse_n(Vector3::new(0., 0., -f64::MAX)),
+        lw(Vector3::new(0., 0., -1.)),
+        lw(Vector3::new(0., 0., f64::MAX)),
+        p2(Vector3::new(0., 0., 0.)),
+        ellipse(3. * FRAC_PI_2, FRAC_PI_2),
+        ellipse(-100. * TAU, -100. * TAU + FRAC_PI_2),
+    ];
+
+    for (i, e) in undefined.iter().enumerate() {
+        assert!(crate::text_decode::entity_has_invalid_coords(e), "undefined #{i}");
+    }
+    for (i, e) in defined.iter().enumerate() {
+        assert!(!crate::text_decode::entity_has_invalid_coords(e), "defined #{i}");
+    }
+    let (n_undefined, n_defined) = (undefined.len(), defined.len());
+    let mut doc = CadDocument::new();
+    for e in undefined.into_iter().chain(defined) {
+        doc.add_entity(e).unwrap();
+    }
+
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.invalid_entities_skipped, n_undefined, "{:?}", scene.entities);
+    assert_eq!(scene.entities.len(), n_defined, "{:?}", scene.entities);
+    assert!(scene.entities.iter().all(|e| e.length.is_finite() && e.area.is_finite()));
+    // Only the defined circles reach the scene, each with its exact r = 5 area.
+    let circles: Vec<_> = scene.entities.iter().filter(|e| e.etype == "CIRCLE").collect();
+    assert_eq!(circles.len(), 2, "{circles:?}");
+    for c in circles {
+        assert!((c.area - 25. * std::f64::consts::PI).abs() < 1e-6, "{c:?}");
+    }
+}
+
+#[test]
 fn distinguish_curve_overlay_and_open_noding_budgets() {
     for code in ["conic_overlay_point_budget", "loop_noding_budget_exceeded"] {
         assert_eq!(crate::derive_area_m2_unavailable_reason(&[code.into()], None), code);
@@ -3710,4 +4048,28 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
         // With the workspace already reserved, the area engine handles cancellation.
         assert_eq!(run(LoopWork::Reserved { layers: true, plan: None }), ["cancelled"]);
     });
+}
+
+#[test]
+fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
+    let mut doc = CadDocument::new();
+    let line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+
+    // Direct scene without loader probe still reports skipped_scene_inputs.
+    scene.invalid_entities_skipped = 1;
+    scene.invalid_coords_skipped = 1;
+    assert_eq!(scene.degraded_reasons(), ["skipped_scene_inputs(1)"]);
+
+    // Loader-probed scene carrying invalid_coordinates(1) suppresses the overlapping count.
+    scene.doc_reasons = vec!["invalid_coordinates(1)".to_string()];
+    assert_eq!(scene.degraded_reasons(), ["invalid_coordinates(1)"]);
+
+    // A separate derived overflow (e.g. finite bulge = 1e15) stays reported alongside it.
+    scene.invalid_entities_skipped = 2;
+    assert_eq!(
+        scene.degraded_reasons(),
+        ["skipped_scene_inputs(1)", "invalid_coordinates(1)"]
+    );
 }

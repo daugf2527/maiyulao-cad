@@ -4311,7 +4311,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
 fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
         path,
@@ -4319,6 +4319,8 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         opts.auto_rotate,
         opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
     let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
@@ -4635,7 +4637,7 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
