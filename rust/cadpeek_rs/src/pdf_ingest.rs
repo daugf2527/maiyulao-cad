@@ -1213,7 +1213,8 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             // Fill implicitly closes every subpath. A short closing edge is still an
             // edge, even when much smaller than the curve flattening tolerance.
-            let mut pts = flatten_with_spacing(&bez, adaptive_flatten_tol(bb), 0.0);
+            let tol = crate::pdf_clip::fill_flatten_tol(bez.elements(), adaptive_flatten_tol(bb));
+            let mut pts = flatten_with_spacing(&bez, tol, 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
@@ -5099,6 +5100,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             }
         }
         hits as f64
+    }
+
+    #[test]
+    fn curved_fill_and_clip_keep_thin_areas_after_rotation() {
+        // Four cubic quadrants, then an implicitly closed arch with x(t) = t,
+        // y(t) = 3t(1-t). The arch encloses half the unit square.
+        let ellipse = "1 0 m 1 0.55228475 0.55228475 1 0 1 c \
+            -0.55228475 1 -1 0.55228475 -1 0 c \
+            -1 -0.55228475 -0.55228475 -1 0 -1 c \
+            0.55228475 -1 1 -0.55228475 1 0 c h";
+        let arch = "0 0 m 0.33333333 1 0.66666667 1 1 0 c";
+        for (path, matrix, expected) in [
+            (ellipse, "120 0 0 0.12", PI * 120. * 0.12),
+            (ellipse, "96 72 -0.072 0.096", PI * 120. * 0.12),
+            (ellipse, "30 0 0 30", PI * 900.),
+            (arch, "120 0 0 1", 60.),
+        ] {
+            for paint in ["f", "W n -2 -2 4 4 re f"] {
+                let stream = format!("q {matrix} 180 90 cm {path} {paint} Q");
+                let out = import_clipped_page(&stream, 0);
+                let rings = solid_hatch_rings(&out);
+                assert_eq!(rings.len(), 1, "{stream}");
+                assert_eq!(rings[0].len(), 1, "{stream}");
+                let area = cad_kernel::geom2d::contour_signed_area(&rings[0][0]).abs()
+                    / PT_TO_MM.powi(2);
+                assert!((area - expected).abs() <= expected * 0.001, "{stream}: {area} vs {expected}");
+            }
+        }
     }
 
     #[test]

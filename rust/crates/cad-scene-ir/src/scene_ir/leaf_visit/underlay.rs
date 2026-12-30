@@ -217,7 +217,7 @@ mod tests {
     }
 
     #[test]
-    fn an_underlay_outside_the_safe_coordinates_is_skipped_and_not_counted() {
+    fn an_underlay_outside_the_safe_coordinates_degrades_the_scene() {
         for page in [underlay(1e16, 0.0), underlay(f64::NAN, 0.0), {
             let mut far = clipped(0.0, 0.0, &[Vector2::new(0.0, 0.0), Vector2::new(1.0, 1.0)]);
             far.set_scale(1e16);
@@ -226,7 +226,10 @@ mod tests {
             let scene = scene_of(page);
             assert!(boxes(&scene).is_empty());
             assert_eq!(scene.invalid_entities_skipped, 1);
-            assert!(scene.degraded_reasons().is_empty(), "{:?}", scene.degraded_reasons());
+            let expected = ["skipped_scene_inputs(1)"];
+            assert_eq!(scene.degraded_reasons(), expected);
+            assert_eq!(scene.quantity_degradations(), expected);
+            assert_eq!(scene.canonical_scene().diagnostics.degraded_reasons, expected);
         }
     }
 
