@@ -215,6 +215,11 @@ impl Batch {
     pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
         self.created.push((i, kind, None, h));
     }
+    /// The session writes two ordered runs. Restore receipt order before appending operations.
+    pub(super) fn restore_input_order(&mut self) {
+        self.created.sort_unstable_by_key(|row| row.0);
+    }
+
     pub(super) fn created_handles(&self) -> Vec<Handle> {
         self.created.iter().map(|(_, _, _, h)| *h).collect()
     }
