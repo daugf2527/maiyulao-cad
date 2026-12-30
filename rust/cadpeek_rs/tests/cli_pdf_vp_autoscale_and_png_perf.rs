@@ -272,12 +272,21 @@ fn negative_falsification_unitless_paperspace_and_conflicting_multi_vp_stay_unca
             cad.render("unitless.dxf", "unitless.pdf");
             const impUnitless = cad.importPdf("unitless.pdf", "unitless_back.dxf");
             const impMulti = cad.importPdf("multi_vp.pdf", "multi_back.dxf");
-            let impPs = null;
+            let ps = null;
             if ({has_ps}) {{
-                cad.render("ps_sheet.dwg", "ps_sheet.pdf");
-                impPs = cad.importPdf("ps_sheet.pdf", "ps_back.dwg");
+                // The whole sheet (no --bbox) is fitted to the PDF page exactly like a --bbox
+                // crop of it, so both must carry the same viewport calibration (#1308).
+                const sheet = cad.render("ps_sheet.dwg", "ps_sheet.pdf");
+                const bbox = sheet.pages[0].bbox;
+                const crop = cad.render("ps_sheet.dwg", "ps_crop.pdf", {{ bbox }});
+                ps = {{
+                    sheet: sheet.pages[0],
+                    crop: crop.pages[0],
+                    imp: cad.importPdf("ps_sheet.pdf", "ps_back.dwg"),
+                    impCrop: cad.importPdf("ps_crop.pdf", "ps_crop_back.dwg"),
+                }};
             }}
-            return {{ impUnitless, impMulti, impPs }};
+            return {{ impUnitless, impMulti, ps }};
             "#
         ),
     )["result"]
@@ -291,7 +300,20 @@ fn negative_falsification_unitless_paperspace_and_conflicting_multi_vp_stay_unca
     assert_eq!(res["impMulti"]["insertion_units"], 0);
 
     if has_ps {
-        assert_ne!(res["impPs"]["scale_source"], "pdf_vp_measure");
+        // "ISO A1" has one viewport at its own ratio while its title block prints 1/4"=1'
+        // (1:48). The fitted sheet page must be calibrated by that viewport, never by the
+        // printed 1:N, and must import exactly like a --bbox crop of the same sheet.
+        let ps = &res["ps"];
+        let ratio = ps["sheet"]["model_mm_per_paper_mm"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("whole sheet page must report its viewport ratio: {ps}"));
+        assert_eq!(ps["crop"]["model_mm_per_paper_mm"].as_f64(), Some(ratio), "{ps}");
+        for imp in [&ps["imp"], &ps["impCrop"]] {
+            assert_eq!(imp["scale_source"], "pdf_vp_measure", "{ps}");
+            assert_eq!(imp["scale_ratio"].as_f64(), Some(ratio), "{ps}");
+            assert_eq!(imp["insertion_units"], 4, "{ps}");
+            assert_eq!(imp["is_nts"], false, "{ps}");
+        }
     }
 }
 
