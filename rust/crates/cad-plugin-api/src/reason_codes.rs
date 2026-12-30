@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 10;
+pub const REASON_CODES_VERSION: u32 = 11;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -311,6 +311,8 @@ reason_codes! {
         "A wide polyline was drawn solid because its dash pattern could not be resolved at the output scale.";
     SkippedSceneInputs => "skipped_scene_inputs", Unsupported,
         "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
+    HatchPathLimit => "hatch_path_limit", Budget,
+        "Some HATCH or MPOLYGON geometry was omitted because the number of boundary paths exceeded the rendering limit.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -333,13 +335,16 @@ pub const FROZEN_V6: &[&str] = FROZEN_V7.split_at(105).0;
 pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 
 /// V8 appended only `underlay_extent_unknown`.
-pub const FROZEN_V8: &[&str] = FROZEN_V9.split_at(107).0;
+pub const FROZEN_V8: &[&str] = FROZEN_V11.split_at(107).0;
 
 /// V9 appended the two wide polyline dash fallback reasons.
-pub const FROZEN_V9: &[&str] = FROZEN_V10.split_at(109).0;
+pub const FROZEN_V9: &[&str] = FROZEN_V11.split_at(109).0;
 
 /// V10 appended the scene traversal loss reason.
-pub const FROZEN_V10: &[&str] = &[
+pub const FROZEN_V10: &[&str] = FROZEN_V11.split_at(110).0;
+
+/// V11 appended only `hatch_path_limit`.
+pub const FROZEN_V11: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -450,6 +455,7 @@ pub const FROZEN_V10: &[&str] = &[
     "wide_dash_cut_budget",
     "wide_dash_pattern_unresolved",
     "skipped_scene_inputs",
+    "hatch_path_limit",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched
