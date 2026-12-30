@@ -558,8 +558,7 @@ class WorkflowConsistencyTests(unittest.TestCase):
         ("ci.yml", "python-pytest-parallel"): "pytest-parallel",
         ("ci.yml", "python-pytest-serial"): "pytest",
         ("ci.yml", "python-verify-layers"): "pytest",
-        ("ci.yml", "python-eval-core"): "eval",
-        ("ci.yml", "python-eval-corpus"): "eval",
+        ("ci.yml", "python-eval-gates"): "eval",
         ("nightly.yml", "l4-public-oracle"): "nightly",
     }
 
@@ -598,6 +597,26 @@ class WorkflowConsistencyTests(unittest.TestCase):
                 if "key: pip-" in line:
                     with self.subTest(workflow=wf, job=job):
                         self.assertIn("scripts/ci/install_ci_deps.py", line)
+
+    def test_python_changes_keep_pr_artifacts_and_pytest_lane(self) -> None:
+        jobs = _jobs(REPO / ".github" / "workflows" / "ci.yml")
+        for job in ("rust-cli-ci", "python-wheel-ci"):
+            with self.subTest(job=job):
+                self.assertIn("needs.changes.outputs.python == 'true'", "\n".join(jobs[job]))
+                self.assertIn("github.event.pull_request.draft == false", "\n".join(jobs[job]))
+        pytest_if = "\n".join(jobs["python-pytest-parallel"])
+        self.assertIn("github.event_name == 'pull_request'", pytest_if)
+        self.assertIn("needs.changes.outputs.python == 'true'", pytest_if)
+        self.assertIn("github.event.pull_request.draft == false", pytest_if)
+
+    def test_eval_stages_share_one_runner_and_cancelled_runs_do_not_red_fail(self) -> None:
+        jobs = _jobs(REPO / ".github" / "workflows" / "ci.yml")
+        self.assertIn("python-eval-gates", jobs)
+        self.assertNotIn("python-eval-core", jobs)
+        self.assertNotIn("python-eval-corpus", jobs)
+        workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("if: ${{ !cancelled() }}", workflow)
+        self.assertIn("verify_layers.py --parallel --jobs 2", workflow)
 
 
 if __name__ == "__main__":

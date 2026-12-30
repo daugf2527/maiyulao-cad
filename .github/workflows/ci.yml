@@ -167,7 +167,7 @@ jobs:
   rust-cli-ci:
     name: Rust CLI Build (ci profile for Python & Web UI)
     needs: [changes]
-    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.web == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.web == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -195,7 +195,7 @@ jobs:
   python-wheel-ci:
     name: Build PyO3 Wheel (ci profile)
     needs: [changes]
-    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.python_runtime == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -347,7 +347,13 @@ jobs:
   python-pytest-parallel:
     name: Python + PyO3 Pytest (Parallel)
     needs: [changes, rust-cli-ci, python-wheel-ci]
-    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
+    if: >-
+      (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' ||
+      needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' ||
+      needs.changes.outputs.fixtures == 'true') &&
+      (github.event_name == 'push' || inputs.run_full == true ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.python == 'true' &&
+      github.event.pull_request.draft == false))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -513,7 +519,7 @@ jobs:
           MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
           CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
           CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
-        run: .venv/bin/python scripts/eval/verify_layers.py --parallel --jobs 4 --out verification
+        run: .venv/bin/python scripts/eval/verify_layers.py --parallel --jobs 2 --out verification
       - name: Upload verification results
         if: always()
         uses: actions/upload-artifact@v7
@@ -524,8 +530,8 @@ jobs:
             verification/geometry/**
           if-no-files-found: warn
 
-  python-eval-core:
-    name: Python Eval & Refactor Gates (CLI-only)
+  python-eval-gates:
+    name: Python Eval, Corpus & Refactor Gates (CLI-only)
     needs: [changes, rust-cli-ci]
     if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: ubuntu-latest
@@ -574,33 +580,6 @@ jobs:
             ${{ runner.temp }}/ci_gate.log
             ${{ runner.temp }}/refactor_gate.log
           if-no-files-found: warn
-
-  python-eval-corpus:
-    name: Python Corpus Referee & DXF Spec Gates (CLI-only)
-    needs: [changes, rust-cli-ci]
-    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Cache pip wheels
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
-          restore-keys: |
-            pip-eval-${{ runner.os }}-
-      - name: Download Linux CI CLI artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: linux-cli-ci
-          path: rust/cadpeek_rs/target/ci
-      - name: Verify downloaded CLI artifact
-        run: |
-          chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
-          ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Checkout public cad-benchmark-corpus (SHA-pinned, zero-GPL)
         uses: actions/checkout@v7
         with:
@@ -611,9 +590,6 @@ jobs:
         run: |
           rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
           mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
-      - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
-        timeout-minutes: 17
-        run: python scripts/ci/install_ci_deps.py --profile eval
       - name: Run 4-dimension open referee gate (30 tiered corpus drawings + 5 PDF traps)
         run: |
           .venv/bin/python scripts/eval/four_dim_gate.py \
@@ -629,7 +605,7 @@ jobs:
             --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
             --max-corpus 30 \
             --out "${RUNNER_TEMP}/dxf_spec_report.json"
-      - name: Upload 4-dimension PR referee report
+      - name: Upload corpus referee reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -641,7 +617,7 @@ jobs:
 
   ci-summary:
     name: CI Result Summary
-    if: always()
+    if: ${{ !cancelled() }}
     needs:
       - static-gates
       - changes
@@ -655,8 +631,7 @@ jobs:
       - python-pytest-parallel
       - python-pytest-serial
       - python-verify-layers
-      - python-eval-core
-      - python-eval-corpus
+      - python-eval-gates
       - web
       - web-cli
       - npm-pack

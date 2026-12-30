@@ -724,7 +724,7 @@ PROFILES: Dict[str, Profile] = {
         pip=_PYTEST_PIP,
     ),
     "eval": Profile(
-        description="python-eval-core / python-eval-corpus：L1–L3、四维与 DXF 规范评测门禁",
+        description="python-eval-gates：L1–L3、四维与 DXF 规范评测门禁",
         apt_required=("fonts-noto-cjk", "poppler-utils", "ghostscript", "time", "util-linux"),
         apt_optional=(LIBREDWG,),
         pip=tuple(PIP[k] for k in ("ezdxf", "pikepdf", "pymupdf", "Pillow", "numpy", "scipy", "shapely", "pyyaml")),
