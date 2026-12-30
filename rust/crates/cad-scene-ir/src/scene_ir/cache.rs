@@ -114,22 +114,33 @@ pub(super) struct CachedSceneSlot {
     pub(super) source_doc: std::sync::Weak<acadrust::CadDocument>,
 }
 
+struct WeakSceneSlot {
+    key: SceneKey,
+    version: FileVersion,
+    dependencies: Arc<crate::fidelity_ext::XrefDependencies>,
+    weak: std::sync::Weak<NormalizedScene>,
+    source_doc: std::sync::Weak<acadrust::CadDocument>,
+}
+
 #[derive(Default)]
-pub(super) struct SceneLruCache(crate::cache_version::BudgetCache<CachedSceneSlot>);
+pub(super) struct SceneLruCache {
+    strong: crate::cache_version::BudgetCache<CachedSceneSlot>,
+    live: Vec<WeakSceneSlot>,
+}
 
 impl std::ops::Deref for SceneLruCache {
     type Target = crate::cache_version::BudgetCache<CachedSceneSlot>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.strong
     }
 }
 
 impl std::ops::DerefMut for SceneLruCache {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.strong
     }
 }
 
@@ -145,23 +156,112 @@ impl crate::cache_version::CacheEntry for CachedSceneSlot {
 
 impl SceneLruCache {
     pub(super) fn new() -> Self {
-        Self(crate::cache_version::BudgetCache::new())
+        Self {
+            strong: crate::cache_version::BudgetCache::new(),
+            live: Vec::new(),
+        }
+    }
+
+    fn prune_live(&mut self) {
+        self.live.retain(|s| s.weak.strong_count() > 0);
+    }
+
+    fn hint_for_key(&mut self, key: &SceneKey) -> Option<(FileVersion, Arc<crate::fidelity_ext::XrefDependencies>)> {
+        if let Some(h) = self
+            .strong
+            .entries
+            .iter()
+            .find(|s| &s.key == key)
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+        {
+            return Some(h);
+        }
+        self.prune_live();
+        self.live
+            .iter()
+            .rev()
+            .find(|s| &s.key == key)
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+    }
+
+    fn hint_for_path(
+        &mut self,
+        path: &str,
+        policy: &crate::fidelity_ext::XrefSandboxPolicy,
+    ) -> Option<(FileVersion, Arc<crate::fidelity_ext::XrefDependencies>)> {
+        if let Some(h) = self
+            .strong
+            .entries
+            .iter()
+            .rev()
+            .find(|s| &s.key.policy == policy && s.key.path == path)
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+        {
+            return Some(h);
+        }
+        self.prune_live();
+        self.live
+            .iter()
+            .rev()
+            .find(|s| &s.key.policy == policy && s.key.path == path)
+            .map(|s| (s.version, Arc::clone(&s.dependencies)))
+    }
+
+    fn find_scene_and_doc(&mut self, matches: impl Fn(&SceneKey) -> bool) -> Option<(Arc<NormalizedScene>, std::sync::Weak<acadrust::CadDocument>)> {
+        if let Some(s) = self.strong.entries.iter().find(|s| matches(&s.key)) {
+            return Some((Arc::clone(&s.scene), s.source_doc.clone()));
+        }
+        self.prune_live();
+        self.live.iter().rev().find_map(|s| {
+            if !matches(&s.key) {
+                return None;
+            }
+            let scene = s.weak.upgrade()?;
+            Some((scene, s.source_doc.clone()))
+        })
+    }
+
+    fn record_live(&mut self, slot: &CachedSceneSlot) {
+        self.prune_live();
+        self.live.retain(|s| s.key != slot.key);
+        self.live.push(WeakSceneSlot {
+            key: slot.key.clone(),
+            version: slot.version,
+            dependencies: Arc::clone(&slot.dependencies),
+            weak: Arc::downgrade(&slot.scene),
+            source_doc: slot.source_doc.clone(),
+        });
+    }
+
+    fn insert_slot(&mut self, slot: CachedSceneSlot, budget: usize) -> Vec<CachedSceneSlot> {
+        if budget > 0 {
+            self.record_live(&slot);
+        } else {
+            self.live.clear();
+        }
+        self.strong.insert_with_budget(slot, budget)
     }
 
     pub(super) fn charge(&mut self, scene: &NormalizedScene, bytes: usize, budget: usize) -> Option<CachedSceneSlot> {
-        let index = self.entries.iter().position(|s| std::ptr::eq(s.scene.as_ref(), scene))?;
-        let slot = &mut self.entries[index];
+        let index = self.strong.entries.iter().position(|s| std::ptr::eq(s.scene.as_ref(), scene))?;
+        let slot = &mut self.strong.entries[index];
         slot.est_bytes = slot.est_bytes.saturating_add(bytes);
         if self.total_bytes() > budget {
-            return Some(self.entries.remove(index));
+            return Some(self.strong.entries.remove(index));
         }
         None
     }
 
     pub(super) fn get_matching(&mut self, key: &SceneKey, version: FileVersion) -> Option<Arc<NormalizedScene>> {
-        let slot = self.promote(|s| &s.key == key && s.version.same_content(version))?;
+        if let Some(slot) = self.strong.promote(|s| &s.key == key && s.version.same_content(version)) {
+            slot.version = version;
+            return Some(Arc::clone(&slot.scene));
+        }
+        self.prune_live();
+        let slot = self.live.iter_mut().rev().find(|s| &s.key == key && s.version.same_content(version))?;
+        let hit = slot.weak.upgrade()?;
         slot.version = version;
-        Some(Arc::clone(&slot.scene))
+        Some(hit)
     }
 }
 
@@ -172,12 +272,14 @@ pub(super) fn lock_scene_cache(m: &Mutex<SceneLruCache>) -> std::sync::MutexGuar
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub fn clear_scene_cache() {
-    super::paperspace_measure::clear_ps_breakdown_cache();
-    let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
-        .get()
-        .map(|m| lock_scene_cache(m).clear())
-        .unwrap_or_default();
+fn scene_cache() -> &'static Mutex<SceneLruCache> {
+    SCENE_CACHE.get_or_init(|| {
+        cad_runtime::memory_budget::register_cache_eviction_hook(evict_idle_scene_cache);
+        Mutex::new(SceneLruCache::new())
+    })
+}
+
+fn trim_evicted_scenes(evicted: Vec<CachedSceneSlot>) {
     let large_evicted = evicted
         .iter()
         .any(|s| s.est_bytes >= SCENE_TRIM_EVICT_THRESHOLD_BYTES);
@@ -185,6 +287,34 @@ pub fn clear_scene_cache() {
     if large_evicted {
         crate::maybe_trim_heap(60_000);
     }
+}
+
+/// Pressure-triggered eviction: drop idle strong cache entries while preserving live `Weak`
+/// scene handles for concurrent in-flight consumers.
+pub fn evict_idle_scene_cache() {
+    super::paperspace_measure::clear_ps_breakdown_cache();
+    let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
+        .get()
+        .map(|m| {
+            let mut lru = lock_scene_cache(m);
+            lru.prune_live();
+            lru.strong.evict_idle()
+        })
+        .unwrap_or_default();
+    trim_evicted_scenes(evicted);
+}
+
+pub fn clear_scene_cache() {
+    super::paperspace_measure::clear_ps_breakdown_cache();
+    let evicted: Vec<CachedSceneSlot> = SCENE_CACHE
+        .get()
+        .map(|m| {
+            let mut lru = lock_scene_cache(m);
+            lru.live.clear();
+            lru.strong.clear()
+        })
+        .unwrap_or_default();
+    trim_evicted_scenes(evicted);
 }
 
 /// Load a scene from a stable snapshot. The per-key guard never holds the global LRU mutex.
@@ -249,6 +379,20 @@ pub(super) fn load_snapshot(
     load_snapshot_with_hidden(path_str, layout, auto_rotate, snapshot, window, false)
 }
 
+fn append_document_diagnostics(scene: &mut NormalizedScene, probe: &crate::ProbeInfo) {
+    let blocked = scene.xref_issues.iter().filter(|i| matches!(
+        i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
+    )).count();
+    let model = scene.is_model_space;
+    let probe = probe.for_layout(&scene.active_layout);
+    if !model && !probe.pdf_layout_scales.is_empty() {
+        // The root XRecord in a whole PDF describes page one, even on an NTS sheet.
+        scene.pdf_scale_provenance = probe.pdf_scale_ratio.map(|_| calibrated_pdf_mm());
+        scene.calibrated_scale = scene.pdf_scale_provenance.clone();
+    }
+    crate::append_scene_doc_degraded_reasons(&mut scene.doc_reasons, &probe, blocked, model);
+}
+
 pub(super) fn load_snapshot_with_hidden(
     path_str: &str,
     layout: &str,
@@ -267,10 +411,7 @@ pub(super) fn load_snapshot_with_hidden(
         include_hidden_layers,
     };
     let budget = scene_cache_budget_bytes();
-    let cache = SCENE_CACHE.get_or_init(|| {
-        cad_runtime::memory_budget::register_cache_eviction_hook(clear_scene_cache);
-        Mutex::new(SceneLruCache::new())
-    });
+    let cache = scene_cache();
     let generation = lock_scene_cache(cache).generation;
     let key_lock = SCENE_INFLIGHT_LOCKS.acquire(&format!("{key:?}"));
     let _guard = crate::cache_version::wait_for_key(&key_lock)?;
@@ -281,8 +422,7 @@ pub(super) fn load_snapshot_with_hidden(
             w.pruned.set(false);
         }
         let allow_xref_cache = xref_scene_cache_enabled();
-        let previous = lock_scene_cache(cache).entries.iter()
-            .find(|s| s.key == key).map(|s| (s.version, Arc::clone(&s.dependencies)));
+        let previous = lock_scene_cache(cache).hint_for_key(&key);
         let mut known = None;
         if let Some((old, deps)) = previous {
             let version = FileVersion::read(path, Some(old))?;
@@ -339,13 +479,7 @@ pub(super) fn load_snapshot_with_hidden(
         drop(xrefs);
         // A large drawing may have bypassed the document cache. Capture the
         // diagnostics from this snapshot before releasing its only owner.
-        let blocked = scene.xref_issues.iter().filter(|i| matches!(
-            i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
-        )).count();
-        crate::append_scene_doc_degraded_reasons(
-            &mut scene.doc_reasons, &cached.probe, blocked,
-            scene.is_model_space,
-        );
+        append_document_diagnostics(&mut scene, &cached.probe);
         // Lazily initialize query_enrich on first actual query enrichment request so
         // `query --count-only`, `measure`, `audit`, and `loops` never pay upfront full-doc scans.
         scene.query_enrich = Some(Arc::new(OnceLock::new()));
@@ -369,13 +503,17 @@ pub(super) fn load_snapshot_with_hidden(
         let scene = Arc::new(scene);
         crate::cache_version::check_cancelled()?;
         let evicted = {
+            let slot = CachedSceneSlot {
+                key, version, dependencies, est_bytes, scene: Arc::clone(&scene), source_doc,
+            };
             let mut lru = lock_scene_cache(cache);
-            if generation != lru.generation || !cacheable {
+            if !cacheable {
+                Vec::new()
+            } else if generation != lru.generation {
+                // An explicit `clear_scene_cache()` ran while building: never resurrect into `live`.
                 Vec::new()
             } else {
-                lru.insert_with_budget(CachedSceneSlot {
-                    key, version, dependencies, est_bytes, scene: Arc::clone(&scene), source_doc,
-                }, budget)
+                lru.insert_slot(slot, budget)
             }
         };
         drop(_guard);
@@ -415,11 +553,9 @@ pub fn peek_cached_query_enrich_any<T: Send + Sync + 'static>(
         include_hidden_layers: false,
     };
     let cache = SCENE_CACHE.get()?;
-    let lru = lock_scene_cache(cache);
-    lru.entries
-        .iter()
-        .find(|s| s.key == key)
-        .and_then(|s| s.scene.query_enrich_any::<T>())
+    let mut lru = lock_scene_cache(cache);
+    lru.find_scene_and_doc(|k| k == &key)
+        .and_then(|(s, _)| s.query_enrich_any::<T>())
 }
 
 /// Non-building typed lookup matching any cached scene slot for `path_str` (used by CLI query
@@ -430,11 +566,9 @@ pub fn peek_cached_query_enrich_for_file_any<T: Send + Sync + 'static>(
     let host = scene_host_path(Path::new(path_str));
     let target = host.to_string_lossy();
     let cache = SCENE_CACHE.get()?;
-    let lru = lock_scene_cache(cache);
-    lru.entries
-        .iter()
-        .find(|s| s.key.path == target)
-        .and_then(|s| s.scene.query_enrich_any::<T>())
+    let mut lru = lock_scene_cache(cache);
+    lru.find_scene_and_doc(|k| k.path == target)
+        .and_then(|(s, _)| s.query_enrich_any::<T>())
 }
 
 fn materialize_query_enrich_any<T: Send + Sync + 'static>(
@@ -483,13 +617,9 @@ pub fn get_or_init_cached_query_enrich_any<T: Send + Sync + 'static>(
     };
     let (cell, scene, source_doc) = {
         let cache = SCENE_CACHE.get()?;
-        let lru = lock_scene_cache(cache);
-        let slot = lru.entries.iter().find(|s| s.key == key)?;
-        (
-            slot.scene.query_enrich_cell_any()?,
-            Arc::clone(&slot.scene),
-            slot.source_doc.clone(),
-        )
+        let mut lru = lock_scene_cache(cache);
+        let (scene, source_doc) = lru.find_scene_and_doc(|k| k == &key)?;
+        (scene.query_enrich_cell_any()?, scene, source_doc)
     };
     materialize_query_enrich_any(path_str, &cell, &scene, &source_doc, build)
 }
@@ -505,13 +635,9 @@ pub fn get_or_init_cached_query_enrich_for_file_any<T: Send + Sync + 'static>(
     let target = host.to_string_lossy();
     let (cell, scene, source_doc) = {
         let cache = SCENE_CACHE.get()?;
-        let lru = lock_scene_cache(cache);
-        let slot = lru.entries.iter().find(|s| s.key.path == target)?;
-        (
-            slot.scene.query_enrich_cell_any()?,
-            Arc::clone(&slot.scene),
-            slot.source_doc.clone(),
-        )
+        let mut lru = lock_scene_cache(cache);
+        let (scene, source_doc) = lru.find_scene_and_doc(|k| k.path == target)?;
+        (scene.query_enrich_cell_any()?, scene, source_doc)
     };
     materialize_query_enrich_any(path_str, &cell, &scene, &source_doc, build)
 }
@@ -530,18 +656,8 @@ pub fn drawing_identity(path: &Path) -> Result<(String, Option<String>), String>
     let policy = crate::fidelity_ext::current_xref_sandbox_policy(path);
     let path_str = path.to_string_lossy();
 
-    let cache = SCENE_CACHE.get_or_init(|| {
-        cad_runtime::memory_budget::register_cache_eviction_hook(clear_scene_cache);
-        Mutex::new(SceneLruCache::new())
-    });
-    let cached_hint = {
-        let lru = lock_scene_cache(cache);
-        lru.entries
-            .iter()
-            .rev()
-            .find(|s| s.key.policy == policy && s.key.path == path_str.as_ref())
-            .map(|s| (s.version, Arc::clone(&s.dependencies)))
-    };
+    let cache = scene_cache();
+    let cached_hint = lock_scene_cache(cache).hint_for_path(path_str.as_ref(), &policy);
 
     let mut known = None;
     if let Some((old, deps)) = cached_hint {
@@ -582,5 +698,58 @@ pub fn drawing_identity(path: &Path) -> Result<(String, Option<String>), String>
 /// The `doc_id` alone, as reported under `snapshot_version`.
 pub fn drawing_snapshot_version(path: &Path) -> Result<String, String> {
     drawing_identity(path).map(|(id, _)| id)
+}
+
+#[cfg(test)]
+mod weak_cache_tests {
+    use super::*;
+
+    #[test]
+    fn scene_lru_cache_shares_live_weak_handle_when_entry_exceeds_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized_scene.dxf");
+        std::fs::write(&path, b"0\nEOF\n").unwrap();
+        let version = FileVersion::read(&path, None).unwrap();
+        let key = SceneKey {
+            path: path.to_string_lossy().into_owned(),
+            layout: "Model".to_owned(),
+            auto_rotate: true,
+            policy: crate::fidelity_ext::current_xref_sandbox_policy(&path),
+            include_hidden_layers: false,
+        };
+        let scene = Arc::new(
+            build_normalized_scene_with_opts(&acadrust::CadDocument::new(), None, "Model", false, &[])
+                .unwrap(),
+        );
+        let deps = Arc::new(crate::fidelity_ext::XrefDependencies::default());
+        let mut lru = SceneLruCache::new();
+        let evicted = lru.insert_slot(
+            CachedSceneSlot {
+                key: key.clone(),
+                version,
+                dependencies: Arc::clone(&deps),
+                est_bytes: 2048,
+                scene: Arc::clone(&scene),
+                source_doc: std::sync::Weak::new(),
+            },
+            128,
+        );
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+        assert!(lru.entries.is_empty(), "oversized scene must bypass strong cache");
+        assert!(lru.hint_for_key(&key).is_some());
+        assert!(lru.hint_for_path(&key.path, &key.policy).is_some());
+
+        // Pressure eviction clears strong entries while keeping live Weak handle intact.
+        lru.prune_live();
+        let _ = lru.strong.clear();
+        let hit = lru.get_matching(&key, version).expect("live Weak scene must upgrade");
+        assert!(Arc::ptr_eq(&hit, &scene));
+
+        drop(hit);
+        drop(scene);
+        assert!(lru.hint_for_key(&key).is_none());
+        assert!(lru.live.is_empty());
+    }
 }
 

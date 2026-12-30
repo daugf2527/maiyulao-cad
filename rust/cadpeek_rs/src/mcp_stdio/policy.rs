@@ -1,5 +1,6 @@
 //! MCP security policies and output-path sandbox.
 
+use crate::error_classify::CadError;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -38,12 +39,12 @@ pub fn resolve_real_path(
     path: &Path,
     base_cwd: &Path,
     symlink_depth: usize,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, CadError> {
     if symlink_depth > MAX_SYMLINK_DEPTH {
-        return Err(format!(
-            "InvalidArgs: too many symbolic link levels while resolving '{}'",
+        return Err(CadError::invalid_args(format!(
+            "too many symbolic link levels while resolving '{}'",
             path.display()
-        ));
+        )));
     }
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -84,10 +85,10 @@ pub fn resolve_real_path(
                                 }
                                 Err(_) => {
                                     let link_target = fs::read_link(&next).map_err(|e| {
-                                        format!(
-                                            "InvalidArgs: failed reading symbolic link '{}': {e}",
+                                        CadError::invalid_args(format!(
+                                            "failed reading symbolic link '{}': {e}",
                                             next.display()
-                                        )
+                                        ))
                                     })?;
                                     acc = resolve_real_path(&link_target, &acc, symlink_depth + 1)?;
                                     missing_tail = fs::symlink_metadata(&acc).is_err();
@@ -112,18 +113,18 @@ pub fn resolve_real_path(
 }
 
 /// Validate `--workspace <DIR>` passed to `maiyulao-cad mcp`.
-pub fn validate_workspace_arg(raw: &str) -> Result<PathBuf, String> {
+pub fn validate_workspace_arg(raw: &str) -> Result<PathBuf, CadError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("InvalidArgs: --workspace path cannot be empty".to_string());
+        return Err(CadError::invalid_args("--workspace path cannot be empty"));
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let resolved = resolve_real_path(Path::new(trimmed), &cwd, 0)?;
     if let Ok(meta) = fs::metadata(&resolved) {
         if !meta.is_dir() {
-            return Err(format!(
-                "InvalidArgs: --workspace '{trimmed}' exists and is not a directory"
-            ));
+            return Err(CadError::invalid_args(format!(
+                "--workspace '{trimmed}' exists and is not a directory"
+            )));
         }
     }
     Ok(resolved)
@@ -154,10 +155,10 @@ pub fn validate_mcp_output_path(
     kind: OutputTargetKind,
     input_anchors: &[&str],
     config: &McpServerConfig,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, CadError> {
     let trimmed = raw_out.trim();
     if trimmed.is_empty() {
-        return Err("InvalidArgs: output path cannot be empty".to_string());
+        return Err(CadError::invalid_args("output path cannot be empty"));
     }
     let resolved = resolve_real_path(Path::new(trimmed), &config.startup_cwd, 0)?;
 
@@ -165,21 +166,21 @@ pub fn validate_mcp_output_path(
         match kind {
             OutputTargetKind::File => {
                 if meta.is_dir() {
-                    return Err(format!(
-                        "InvalidArgs: output path '{trimmed}' is an existing directory, expected a file path"
-                    ));
+                    return Err(CadError::invalid_args(format!(
+                        "output path '{trimmed}' is an existing directory, expected a file path"
+                    )));
                 }
                 if !meta.file_type().is_file() {
-                    return Err(format!(
-                        "InvalidArgs: output path '{trimmed}' is a device node or special non-regular file"
-                    ));
+                    return Err(CadError::invalid_args(format!(
+                        "output path '{trimmed}' is a device node or special non-regular file"
+                    )));
                 }
             }
             OutputTargetKind::Directory => {
                 if !meta.is_dir() {
-                    return Err(format!(
-                        "InvalidArgs: output directory '{trimmed}' already exists as a non-directory file"
-                    ));
+                    return Err(CadError::invalid_args(format!(
+                        "output directory '{trimmed}' already exists as a non-directory file"
+                    )));
                 }
             }
         }
@@ -219,10 +220,107 @@ pub fn validate_mcp_output_path(
         .any(|root| resolved.starts_with(root) && check_dir.starts_with(root));
 
     if !permitted {
-        return Err(format!(
-            "InvalidArgs: SandboxViolation: output path '{trimmed}' resolves outside allowed directories (input drawing directory, --workspace, or server working directory; start `maiyulao-cad mcp` with --workspace <DIR> or --allow-external-output to permit external writes)"
-        ));
+        return Err(CadError::invalid_args(format!(
+            "SandboxViolation: output path '{trimmed}' resolves outside allowed directories (input drawing directory, --workspace, or server working directory; start `maiyulao-cad mcp` with --workspace <DIR> or --allow-external-output to permit external writes)"
+        )));
     }
 
     Ok(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error_classify::CadErrorCode;
+
+    /// A drawing on disk, its directory and a config that allows only that directory.
+    fn sandbox() -> (tempfile::TempDir, PathBuf, McpServerConfig) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let file = root.join("a.dwg");
+        fs::write(&file, b"x").unwrap();
+        let config = McpServerConfig {
+            startup_cwd: root,
+            ..McpServerConfig::default()
+        };
+        (dir, file, config)
+    }
+
+    #[track_caller]
+    fn assert_invalid_args(result: Result<PathBuf, CadError>, text: &str) {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), CadErrorCode::InvalidArgs);
+        assert_eq!(error.to_string(), text);
+    }
+
+    #[test]
+    fn workspace_must_be_a_directory() {
+        assert_invalid_args(
+            validate_workspace_arg("  "),
+            "InvalidArgs: --workspace path cannot be empty",
+        );
+        let (_dir, file, config) = sandbox();
+        let raw = file.to_str().unwrap();
+        assert_invalid_args(
+            validate_workspace_arg(raw),
+            &format!("InvalidArgs: --workspace '{raw}' exists and is not a directory"),
+        );
+        let root = config.startup_cwd.to_str().unwrap();
+        assert_eq!(validate_workspace_arg(root), Ok(config.startup_cwd.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_is_an_argument_error() {
+        let (_dir, _, config) = sandbox();
+        let root = &config.startup_cwd;
+        std::os::unix::fs::symlink("b", root.join("a")).unwrap();
+        std::os::unix::fs::symlink("a", root.join("b")).unwrap();
+        assert_invalid_args(
+            validate_workspace_arg(root.join("a").to_str().unwrap()),
+            "InvalidArgs: too many symbolic link levels while resolving 'b'",
+        );
+    }
+
+    #[test]
+    fn output_path_kind_and_sandbox_are_enforced() {
+        let (_dir, file, mut config) = sandbox();
+        let check = |raw: &str, kind, config: &McpServerConfig| {
+            validate_mcp_output_path(raw, kind, &[], config)
+        };
+        let root = config.startup_cwd.to_str().unwrap().to_owned();
+        let raw = file.to_str().unwrap();
+        assert_invalid_args(
+            check(" ", OutputTargetKind::File, &config),
+            "InvalidArgs: output path cannot be empty",
+        );
+        assert_invalid_args(
+            check(&root, OutputTargetKind::File, &config),
+            &format!(
+                "InvalidArgs: output path '{root}' is an existing directory, expected a file path"
+            ),
+        );
+        assert_invalid_args(
+            check(raw, OutputTargetKind::Directory, &config),
+            &format!(
+                "InvalidArgs: output directory '{raw}' already exists as a non-directory file"
+            ),
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let target = fs::canonicalize(outside.path()).unwrap().join("o.png");
+        let raw = target.to_str().unwrap();
+        assert_invalid_args(
+            check(raw, OutputTargetKind::File, &config),
+            &format!("InvalidArgs: SandboxViolation: output path '{raw}' resolves outside allowed directories (input drawing directory, --workspace, or server working directory; start `maiyulao-cad mcp` with --workspace <DIR> or --allow-external-output to permit external writes)"),
+        );
+        assert_eq!(
+            check("new.png", OutputTargetKind::File, &config),
+            Ok(config.startup_cwd.join("new.png"))
+        );
+        config.allow_external_output = true;
+        assert_eq!(
+            check(raw, OutputTargetKind::File, &config),
+            Ok(target.clone())
+        );
+    }
 }

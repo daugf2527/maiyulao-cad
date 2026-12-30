@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);
     for st in doc.text_styles.iter() {
         let font = if !st.font_file.trim().is_empty() {
             st.font_file.trim().to_string()
@@ -13,7 +13,26 @@ pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String>
         };
         map.insert(st.name.to_ascii_lowercase(), font);
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut map);
     map
+}
+
+#[cfg(test)]
+mod empty_style_font_tests {
+    use super::*;
+
+    #[test]
+    fn scene_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+        }
+        let map = build_style_font_map(&doc);
+        assert_eq!(resolve_style_font(&map, ""), "tssdeng.shx");
+        assert_eq!(resolve_style_font(&map, ""), resolve_style_font(&map, "STANDARD"));
+        assert_eq!(resolve_style_font(&map, "NO_SUCH_STYLE"), "");
+    }
 }
 
 pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, style_name: &str) -> &'a str {
@@ -189,6 +208,16 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
         return None;
     }
     let entity = doc.get_entity(vp.clip_boundary_handle)?;
+    // Same defined-geometry rule the loader probe uses for `invalid_coordinates`
+    // (`poly_rule::lwpolyline_is_valid` / `polyline2d_is_valid` / `polyline3d_is_valid`,
+    // `conic_rule::circle_is_valid` / `ellipse_is_valid`, spline control/fit points). A NaN/Inf
+    // bulge would otherwise degrade to a chord, a NaN/Inf normal would fall back to +Z and an
+    // out-of-range center/radius/vertex Z would be sampled, all silently clipping the viewport
+    // to a shape the boundary never named. An undefined boundary clips nothing: `None`, which
+    // callers already treat as an invalid (non-null handle) clip.
+    if crate::text_decode::entity_has_invalid_coords(entity) {
+        return None;
+    }
     let pts: Vec<[f64; 2]> = match entity {
         EntityType::LwPolyline(lp) => {
             crate::curves::viewport_bulge_poly(
@@ -531,6 +560,121 @@ mod tests {
             (area - 50.0).abs() < 1e-6,
             "expected exact 50.0 area under +1e7 geodetic offset, got {area}"
         );
+    }
+
+    /// A VPCLIP boundary the loader probe counts as `invalid_coordinates` must clip nothing:
+    /// a NaN/Inf bulge used to degrade to a chord, a NaN/Inf normal fell back to +Z, and an
+    /// out-of-range center/radius/vertex Z was sampled, each silently clipping the viewport to
+    /// a shape the boundary never named.
+    #[test]
+    fn vpclip_polygon_follows_the_probe_defined_geometry_rule() {
+        use acadrust::entities::{
+            Circle, Ellipse, Polyline2D, Polyline3D, Vertex2D, Vertex3DPolyline,
+        };
+        use acadrust::types::Vector3;
+        use std::f64::consts::TAU;
+        let max = cad_kernel::MAX_SAFE_COORD;
+        let square = [(0., 0.), (10., 0.), (10., 10.), (0., 10.)];
+        let lw = |bulge: f64, normal: Vector3| {
+            let mut lp = LwPolyline::new();
+            lp.is_closed = true;
+            lp.normal = normal;
+            lp.vertices = square
+                .iter()
+                .map(|&(x, y)| LwVertex::new(Vector2::new(x, y)))
+                .collect();
+            lp.vertices[0].bulge = bulge;
+            EntityType::LwPolyline(lp)
+        };
+        let p2 = |z: f64, bulge: f64, normal: Vector3| {
+            let mut p = Polyline2D::new();
+            p.flags.set_closed(true);
+            p.normal = normal;
+            for &(x, y) in &square {
+                p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
+            }
+            p.vertices[0].location.z = z;
+            p.vertices[0].bulge = bulge;
+            EntityType::Polyline2D(p)
+        };
+        let circle = |center: Vector3, radius: f64, normal: Vector3| {
+            let mut ci = Circle::new();
+            ci.center = center;
+            ci.radius = radius;
+            ci.normal = normal;
+            EntityType::Circle(ci)
+        };
+        let ellipse = |normal: Vector3| {
+            let mut el = Ellipse::new();
+            el.normal = normal;
+            el.major_axis = Vector3::new(10., 0., 0.);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = 0.;
+            el.end_parameter = TAU;
+            EntityType::Ellipse(el)
+        };
+        let p3 = |x0: f64| {
+            let mut p = Polyline3D::new();
+            p.vertices = [(x0, 0.), (10., 0.), (10., 10.), (0., 10.)]
+                .into_iter()
+                .map(|(x, y)| Vertex3DPolyline::new(Vector3::new(x, y, 0.)))
+                .collect();
+            EntityType::Polyline3D(p)
+        };
+        let z = Vector3::new(0., 0., 1.);
+        let o = Vector3::new(0., 0., 0.);
+        let undefined: Vec<EntityType> = vec![
+            lw(f64::NAN, z),
+            lw(f64::INFINITY, z),
+            lw(f64::NEG_INFINITY, z),
+            lw(0., Vector3::new(0., 0., f64::NAN)),
+            lw(0., Vector3::new(f64::INFINITY, 0., 1.)),
+            p2(f64::INFINITY, 0., z),
+            p2(1e300, 0., z),
+            p2(0., f64::NAN, z),
+            p2(0., 0., Vector3::new(0., f64::NEG_INFINITY, 1.)),
+            circle(o, 5., Vector3::new(0., 0., f64::NAN)),
+            circle(o, 5., Vector3::new(f64::INFINITY, 0., 1.)),
+            circle(o, max * 10., z),
+            circle(Vector3::new(max * 2., 0., 0.), 5., z),
+            circle(Vector3::new(0., 0., f64::NAN), 5., z),
+            ellipse(Vector3::new(f64::NAN, 0., 1.)),
+            p3(f64::NAN),
+        ];
+        // Defined extremes: a finite bulge, a flipped or zero-length (+Z default) normal, a
+        // stored vertex Z that differs from the elevation, and center/radius at the ceiling.
+        let defined: Vec<EntityType> = vec![
+            lw(0.5, z),
+            lw(0., Vector3::new(0., 0., -1.)),
+            lw(-1., Vector3::new(0., 0., f64::MAX)),
+            p2(7., 0., z),
+            p2(-max, 0.25, o),
+            circle(o, 5., Vector3::new(0., 0., -1.)),
+            circle(o, max, z),
+            circle(Vector3::new(-max, max, 0.), 5., z),
+            ellipse(Vector3::new(0., 0., -1.)),
+            p3(0.),
+        ];
+
+        let mut doc = CadDocument::new();
+        let mut clip = |e: EntityType| {
+            let probe_invalid = crate::text_decode::entity_has_invalid_coords(&e);
+            let mut vp = Viewport::new();
+            vp.clip_boundary_handle = doc.add_entity(e).unwrap();
+            (probe_invalid, extract_viewport_clip_polygon(&doc, &vp))
+        };
+        for (i, e) in undefined.into_iter().enumerate() {
+            let (probe_invalid, poly) = clip(e);
+            assert!(probe_invalid, "undefined #{i} must be counted by the probe");
+            assert!(poly.is_none(), "undefined #{i} must not clip: {poly:?}");
+        }
+        for (i, e) in defined.into_iter().enumerate() {
+            let (probe_invalid, poly) = clip(e);
+            assert!(!probe_invalid, "defined #{i} must pass the probe");
+            let poly = poly.unwrap_or_else(|| panic!("defined #{i} must clip"));
+            assert!(poly.len() >= 3, "defined #{i}: {poly:?}");
+            assert!(poly.iter().flatten().all(|v| v.is_finite()), "defined #{i}: {poly:?}");
+        }
     }
 }
 

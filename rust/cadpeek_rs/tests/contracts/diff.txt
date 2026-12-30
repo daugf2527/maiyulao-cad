@@ -26,6 +26,8 @@ redline_jpg: null
 redline_pdf: null
 removed: number
 representation_only_changes: array
+representation_only_total: number
+representation_only_truncated: bool
 revclouds_truncated: bool
 total_a: number
 total_b: number

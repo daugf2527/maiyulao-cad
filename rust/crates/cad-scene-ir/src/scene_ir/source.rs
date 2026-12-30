@@ -100,6 +100,65 @@ pub fn identity(e: &SceneEntity) -> Value {
     row
 }
 
+/// A snapshot row, including the full instance path. Never infer a placement
+/// from a handle shared by several INSERTs or by two clipped viewports.
+pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value> {
+    let e = scene.entities.get(index)?;
+    let mut row = identity(e);
+    row["scene_row"] = json!(index);
+    row["layer"] = json!(e.layer);
+    row["block_path"] = json!(e.block_path);
+    row["inherited_parent_layer"] = json!(e.inherited_parent_layer);
+    row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
+    row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
+    if let Some(spatial) = &e.spatial {
+        row["native_geometry"] = json!(spatial.geometry);
+    }
+    if let Some(Geometry::HatchPlane { normal, elevation }) =
+        e.spatial.as_ref().map(|s| s.geometry.as_ref())
+    {
+        row["hatch_plane"] = json!({ "normal": normal, "elevation": elevation });
+    }
+    if let Some(vp) = viewport(scene, index) {
+        row["viewport"] = json!({
+            "handle_hex": format!("{:X}", vp.handle),
+            "scale": vp.scale,
+            "model_to_paper": vp.model_to_paper,
+            "masks":vp.masks, "rectangular":vp.rectangular,
+            "visible_path":e.points, "closed":e.closed,
+        });
+    }
+    Some(row)
+}
+
+/// Use the same polygon and stroke clipping rules as viewport finalization.
+pub fn viewport_path_matches(
+    input: &[[f64; 2]], closed: bool, rings: &[Vec<[f64; 2]>],
+    rectangular: bool, visible: &[[f64; 2]],
+) -> bool {
+    if rings.is_empty() || rings.iter().any(|r| r.len() < 3) || visible.len() < 2 {
+        return false;
+    }
+    if rectangular {
+        let [rect] = rings else { return false };
+        let Some([x0, y0, x1, y1]) = super::bbox_from_points(rect) else { return false };
+        if rect.as_slice() != [[x0,y0],[x1,y0],[x1,y1],[x0,y1]] {
+            return false;
+        }
+        if input.iter().all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) {
+            return input == visible;
+        }
+    }
+    let masks: Vec<_> = rings.iter().map(Vec::as_slice).collect();
+    if closed {
+        super::clip_polygon_shapes_by_contours(input, &masks)
+            .iter().any(|shape| shape.first().is_some_and(|outer| outer == visible))
+    } else {
+        super::clip_open_polyline_by_contours(input, &masks)
+            .iter().any(|path| path == visible)
+    }
+}
+
 fn unit_evidence(units: &super::DrawingUnits) -> Value {
     let status = match units.units_source.as_str() {
         "missing_plot_settings" => "missing_plot_settings",
@@ -634,7 +693,7 @@ fn hatch_paths(source: &[acadrust::entities::BoundaryPath]) -> Result<Vec<Value>
     Ok(paths)
 }
 
-fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
+pub fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
     let acadrust::EntityType::Hatch(h) = entity else {
         return Err("MissingSource: hatch definition unavailable".into());
     };

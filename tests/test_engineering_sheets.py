@@ -21,7 +21,7 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
     receipt = run("annotate", "--create", SHEET, "-o", p, "--json")
     h = next(e["handle_hex"] for e in receipt["entities"] if e["id"] == "width")
     original = p.read_bytes()
-    proposal = cadpeek.query_entities(p, suggest_links=h)
+    proposal = cadpeek.query(p, suggest_links=h)
     assert proposal == run("query", p, "--suggest-links", h, "--json")
     assert p.read_bytes() == original
     assert proposal["status"] == "review_required"
@@ -38,7 +38,7 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
         "value": 1000,
     }
     with pytest.raises(ValueError, match="no persistent parameter"):
-        cadpeek.edit_drawing(p, {**request, "operations": [update]}, changed)
+        cadpeek.edit(p, {**request, "operations": [update]}, changed)
     assert not changed.exists()
     bind = run("annotate", p, "--edit", "-", "-o", bound, "--json", stdin=json.dumps(request))
     assert (
@@ -47,9 +47,9 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
     with pytest.raises(
         (ValueError, RuntimeError), match="InputChanged|query --instances"
     ):
-        cadpeek.edit_drawing(bound, request, changed)
+        cadpeek.edit(bound, request, changed)
     assert not changed.exists()
-    result = cadpeek.edit_drawing(
+    result = cadpeek.edit(
         bound,
         {"snapshot_version": bind["snapshot_version"], "operations": [update]},
         changed,
@@ -57,7 +57,7 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
     assert result["associations_updated"] and result["readback_verified"]
     dims = run("inspect", changed, "--layout", "Model", "--json")["inspect"]["dims"]
     assert sorted(d["measured_cad"] for d in dims) == [45, 1000, 2000, 6000]
-    (arc,) = cadpeek.query_entities(changed, layout="Model", types=["ARC"])["entities"]
+    (arc,) = cadpeek.query(changed, layout="Model", types=["ARC"])["entities"]
     assert arc["bbox"] == pytest.approx([2000, 240, 3000, 1240])
     if ext == "dxf":
         doc = ezdxf.readfile(changed)
@@ -76,7 +76,7 @@ def test_review_bind_reopen_and_plot(tmp_path, ext):
         assert angle.dxf.actual_measurement == pytest.approx(math.pi / 4)
         assert any(e.dxftype() == "ARC" for e in angle.virtual_entities())
     pdf = tmp_path / "sheet.pdf"
-    (page,) = cadpeek.export_pdf(changed, pdf, layout="A4", plot=True)["pages"]
+    (page,) = cadpeek.render(changed, pdf, layout="A4", plot=True)["pages"]
     assert page["physical_plot"] and page["text_drawn"] >= 17
     assert [page[k] * MM for k in ("width_pt", "height_pt")] == pytest.approx(
         [297, 210]
@@ -91,14 +91,14 @@ def test_no_guessing(tmp_path, duplicate):
         spec["entities"].append(next(e for e in spec["entities"] if e["type"] == "arc"))
     else:
         spec["entities"][10]["to"] = [2000, 1139]
-    rows = cadpeek.create_drawing(spec, p)["entities"]
+    rows = cadpeek.create(spec, p)["entities"]
     h = next(row["handle_hex"] for row in rows if row["id"] == "width")
-    result = cadpeek.query_entities(p, suggest_links=h)
+    result = cadpeek.query(p, suggest_links=h)
     assert result["proposal"] is None
     assert result["status"] == ("ambiguous" if duplicate else "incomplete")
     assert len(result["evidence"][-1]["handles"]) == (2 if duplicate else 0)
     with pytest.raises(ValueError, match="filters"):
-        cadpeek.query_entities(p, suggest_links=h, types=["LINE"])
+        cadpeek.query(p, suggest_links=h, types=["LINE"])
 
 
 def test_equal_numeric_attributes_require_a_choice(tmp_path):
@@ -106,8 +106,8 @@ def test_equal_numeric_attributes_require_a_choice(tmp_path):
     spec = json.loads((ROOT / "examples/parametric-opening.json").read_text())
     spec["operations"].pop()
     spec["entities"].append({"type": "insert", "at": [2280, 690], "block": "Label"})
-    h = cadpeek.create_drawing(spec, p)["changes"][-1]["handle_hex"]
-    v = cadpeek.query_entities(p, suggest_links=h)
+    h = cadpeek.create(spec, p)["changes"][-1]["handle_hex"]
+    v = cadpeek.query(p, suggest_links=h)
     assert len(v["optional_attributes"]) == 2
     assert not any(
         t["field"] == "attribute" for t in v["proposal"]["operations"][0]["targets"]
@@ -119,7 +119,7 @@ def test_equal_numeric_attributes_require_a_choice(tmp_path):
         {"op": "set_parameter", "handle_hex": h, "parameter": "width", "value": 1050}
     )
     out = tmp_path / "changed.dxf"
-    cadpeek.edit_drawing(p, request, out)
+    cadpeek.edit(p, request, out)
     for ins in ezdxf.readfile(out).modelspace().query("INSERT"):
         expected = "1050" if ins.dxf.handle == chosen["of"] else "900"
         assert ins.get_attrib_text("WIDTH") == expected
@@ -135,7 +135,7 @@ def test_angle_across_zero_and_invalid_notes(tmp_path):
         "to": [10, -10],
         "offset": 8,
     }
-    cadpeek.create_drawing({"units": "mm", "entities": [spec]}, p)
+    cadpeek.create({"units": "mm", "entities": [spec]}, p)
     dim = ezdxf.readfile(p).modelspace().query("DIMENSION").first
     assert dim.get_measurement() == pytest.approx(90)
     arcs = [e for e in dim.virtual_entities() if e.dxftype() == "ARC"]
@@ -162,7 +162,7 @@ def test_angle_across_zero_and_invalid_notes(tmp_path):
         },
     ]:
         with pytest.raises(ValueError):
-            cadpeek.create_drawing({"units": "mm", "entities": [item]}, out)
+            cadpeek.create({"units": "mm", "entities": [item]}, out)
         assert not out.exists()
 
 
@@ -202,7 +202,7 @@ def scale_sheet(units="mm"):
 def test_physical_plot_does_not_scale_pens(tmp_path, ext, units):
     pdf = pytest.importorskip("pymupdf")
     p, out = tmp_path / f"sample.{ext}", tmp_path / "plot.pdf"
-    cadpeek.create_drawing(scale_sheet(units), p)
+    cadpeek.create(scale_sheet(units), p)
     result = run("render", p, "--layout", "all", "--plot", "-o", out, "--json")
     assert result["total_pages"] == 2
     with pdf.open(out) as doc:
@@ -225,11 +225,11 @@ def test_clipped_hairline_and_no_double_scaling(tmp_path):
     p, out = tmp_path / "clip.dxf", tmp_path / "clip.pdf"
     sheet["plot_scale"] = "1:50"
     with pytest.raises(ValueError, match="plot_scale"):
-        cadpeek.create_drawing(spec, p)
+        cadpeek.create(spec, p)
     assert not p.exists()
     sheet["plot_scale"] = "1:1"
-    cadpeek.create_drawing(spec, p)
-    cadpeek.export_pdf(p, out, layout="P50", plot=True)
+    cadpeek.create(spec, p)
+    cadpeek.render(p, out, layout="P50", plot=True)
     with pdf.open(out) as doc:
         drawings = doc[0].get_drawings(extended=True)
         (clip,) = [d["scissor"] for d in drawings if d["type"] == "clip"]
@@ -265,9 +265,9 @@ plot_style{{
 """)
     spec = scale_sheet()
     spec["layouts"][0]["plot_style"] = style.name
-    cadpeek.create_drawing(spec, p)
+    cadpeek.create(spec, p)
     with pytest.raises(ValueError, match="supply"):
-        cadpeek.export_pdf(p, out, layout="P50", plot=True)
+        cadpeek.render(p, out, layout="P50", plot=True)
     assert not out.exists()
     extra = ["--stb-layers", json.dumps({"Ink": "Heavy"})] if named else []
     run("render", p, "-o", out, "--layout", "P50", "--plot", "--ctb", style, *extra, "--json")

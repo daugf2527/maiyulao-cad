@@ -598,6 +598,7 @@ impl Compiler {
             nested: Vec::new(),
             virtuals: self.virtuals.clone(),
             async_functions: self.async_functions.clone(),
+            async_generator: source.is_async && source.is_generator,
             code: Vec::new(),
             temp: 0,
             loops: Vec::new(),
@@ -668,6 +669,10 @@ impl Compiler {
         // A nested declaration marked @virtual or @module is AI work, as at the top level.
         let contract = source.name.as_ref().and_then(|_| self.contracts.get(&source.span.lo.0)).filter(|(v, _, _)| *v).cloned();
         let module_task = contract.as_ref().is_some_and(|(_, module, _)| *module);
+        if source.is_generator {
+            if contract.is_some() { return c.error(source.span, "@module and @virtual must not be generators"); }
+            c.emit(source.span, Op::GeneratorStart);
+        }
         let mut uses = Vec::new();
         let mut partial_virtual = false;
         match source.body {
@@ -736,6 +741,7 @@ impl Compiler {
                 lexical: lexical.into_iter().map(|(name, _)| name).collect(),
                 module: false,
                 is_async: source.is_async,
+                is_generator: source.is_generator,
                 lexical_this: source.lexical_this,
                 constructable: source.constructable,
                 length: source.params.iter().take_while(|p|!matches!(p,ast::Pat::Assign(_) | ast::Pat::Rest(_))).count(),
@@ -1056,8 +1062,13 @@ impl Compiler {
     /// Lower an expression. Arguments, keys and operands inside an optional
     /// chain are not part of it: their own chains short-circuit on their own.
     fn lower(&mut self, e: &ast::Expr) -> Result<Expr> {
-        if let ast::Expr::Yield(node) = e {
-            return self.error(node.span, "generator functions and yield are not supported in cad-vm");
+        if let ast::Expr::Yield(node) = e { return self.lower_yield(node); }
+        if let ast::Expr::Call(call) = e {
+            if matches!(&call.callee, ast::Callee::Expr(c) if matches!(&**c, ast::Expr::Ident(i) if i.sym == *"$$generatorYieldResult")) {
+                ensure!(call.args.len() == 1, "invalid internal generator yield");
+                let value = self.lower(&call.args[0].expr)?;
+                return self.generator_yield(value, call.span, true);
+            }
         }
         let joins_chain = std::mem::take(&mut self.chain_object);
         if !joins_chain && self.chain_exits.is_some() {

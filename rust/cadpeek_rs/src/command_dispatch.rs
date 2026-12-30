@@ -199,7 +199,7 @@ pub fn validate_stats_csv_mode(
 /// Canonicalize `measure --only` / `cad_measure(only=...)` mode values.
 pub fn canonical_measure_only(value: &str) -> Option<&'static str> {
     let value = value.trim();
-    ["blocks", "lengths"]
+    ["blocks", "lengths", "layer-areas"]
         .into_iter()
         .find(|mode| mode.eq_ignore_ascii_case(value))
 }
@@ -1276,7 +1276,7 @@ fn pyo3_inspect_in_request(
     let res = crate::inspect_doc_rs_with_aliases(
         path,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(layout).into_owned(),
         layout,
         auto_rotate,
         include_occluded,
@@ -1759,8 +1759,6 @@ pub enum RenderRoute {
     Pdf,
     Svg,
     Raster,
-    /// `render <in>.pdf -o <out>.dwg|.dxf`: materialize exactly one whole PDF page as a drawing.
-    PdfImport(PdfImportPage),
 }
 
 /// The one PDF page a PDF to CAD import writes, resolved strictly from `--layout`.
@@ -1940,48 +1938,6 @@ pub fn validate_render_format_for_ext(
 }
 
 impl<'a> RenderRequest<'a> {
-    /// A PDF to CAD import converts one whole page with no crop and no raster styling, so every
-    /// option it cannot honour is refused before anything is written, never silently dropped.
-    fn validate_pdf_import(&self) -> Result<PdfImportPage, CadError> {
-        if self.bbox.is_some() || self.norm.is_some() {
-            return Err(CadError::invalid_args(
-                "PDF to CAD import (.dwg/.dxf output) converts the whole page and does not crop; \
-                 omit --bbox/--norm, or render a cropped image, .pdf or .svg instead",
-            ));
-        }
-        let unsupported = [
-            (self.source.is_some(), "--source"),
-            (self.preview, "--preview"),
-            (self.tiles, "--tiles"),
-            (self.split_frames, "--split-frames"),
-            (self.export_cad_dir.is_some(), "--export-cad-dir"),
-            (self.plot, "--plot"),
-            (self.stb_layers.is_some(), "--stb-layers"),
-            (!self.layers.is_empty(), "--layer"),
-            (self.format.is_some(), "--format"),
-            (self.labels_json.is_some(), "--labels-json"),
-            (self.grid, "--grid"),
-            (self.ctb.is_some(), "--ctb"),
-            (self.font.is_some(), "--font"),
-            (self.shx_dir.is_some(), "--shx-dir"),
-            (self.epsg.is_some(), "--epsg"),
-            (self.ctx.context.is_some(), "--context"),
-            (self.ctx.save_context, "--save-context"),
-        ];
-        let refused: Vec<&str> = unsupported
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|(_, flag)| *flag)
-            .collect();
-        if !refused.is_empty() {
-            return Err(CadError::invalid_args(format!(
-                "PDF to CAD import (.dwg/.dxf output) does not support {}; omit them",
-                refused.join(", ")
-            )));
-        }
-        PdfImportPage::parse(self.layout)
-    }
-
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
@@ -2021,7 +1977,10 @@ impl<'a> RenderRequest<'a> {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         if is_pdf_to_cad(self.file, self.out) {
-            return self.validate_pdf_import().map(RenderRoute::PdfImport);
+            return Err(CadError::invalid_args(
+                "PDF to CAD import moved to `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>` \
+                 (defaults: --mode recover, useSourceIdentity=true). Use `render` for .jpg/.png/.pdf/.svg output.",
+            ));
         }
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
@@ -2675,7 +2634,7 @@ pub struct MeasureFlagSpec<'a> {
 }
 
 impl<'a> MeasureFlagSpec<'a> {
-    /// Validate measure options and return canonical `only` mode (`Some("blocks"|"lengths")`) if set.
+    /// Validate measure options and return the canonical projection if set.
     pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let only_canon = self.only.and_then(canonical_measure_only);
         let has_stats_export = self.has_csv_dir || self.has_xlsx;
@@ -2836,7 +2795,11 @@ pub fn execute_measure_symbols(
     }
     let returned = rep.symbols.len();
     let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
-    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
+    crate::dimensions_scale::append_pdf_degraded_reasons(
+        &mut degraded_reasons,
+        &cached.probe.for_layout(&active_layout),
+    );
     let degraded = rep.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);
@@ -2874,6 +2837,7 @@ pub struct StatsRequest<'a> {
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
+    pub skip_closed_loops: bool,
 }
 
 impl<'a> StatsRequest<'a> {
@@ -2899,17 +2863,20 @@ impl<'a> StatsRequest<'a> {
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = stats_impl_with_all_opts(
+    let res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
-        req.auto_rotate,
-        req.layer_csv,
-        req.bbox,
-        req.unit,
-        req.scale,
-        req.include_nonplot_layers,
-        req.gap_tol,
-        req.include_occluded,
+        &crate::measure_search::MeasureStatsOpts {
+            auto_rotate: req.auto_rotate,
+            layer_filter: req.layer_csv,
+            region_bbox: req.bbox,
+            unit_arg: req.unit,
+            scale_arg: req.scale,
+            include_nonplot_layers: req.include_nonplot_layers,
+            gap_tol: req.gap_tol,
+            include_occluded: req.include_occluded,
+            skip_closed_loops: req.skip_closed_loops,
+        },
     )?;
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
@@ -3168,6 +3135,7 @@ pub struct LayoutMeasureRequest<'a> {
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
     pub unit_from_context: bool,
+    pub skip_closed_loops: bool,
 }
 
 #[derive(Serialize)]
@@ -3421,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_to_cad_render_routes_to_import_and_refuses_unhonoured_options() {
+    fn pdf_to_cad_render_rejects_and_points_to_import_pdf() {
         assert!(is_pdf_to_cad("in.PDF", "out.dwg"));
         assert!(is_pdf_to_cad("dir/in.pdf", "out.DXF"));
         assert!(!is_pdf_to_cad("in.pdf", "out.pdf"));
@@ -3433,52 +3401,26 @@ mod tests {
         req.file = "pages.pdf";
         for out in ["result.dwg", "result.dxf"] {
             req.out = out;
-            req.layout = "auto";
-            assert_eq!(
-                req.validate_and_route().unwrap(),
-                RenderRoute::PdfImport(PdfImportPage { page: 1, auto: true })
-            );
-            req.layout = "Page 2";
-            assert_eq!(
-                req.validate_and_route().unwrap(),
-                RenderRoute::PdfImport(PdfImportPage { page: 2, auto: false })
-            );
-            for bad in ["Page 0", "Page X", "all"] {
-                req.layout = bad;
-                assert_eq!(req.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
-            }
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+            assert!(err.to_string().contains("import-pdf"), "{err}");
         }
 
-        // A region is refused instead of being dropped while the whole page is written.
+        // Control: an invalid norm still keeps its own typed error ahead of routing,
+        // and raster rendering of the same PDF stays valid.
         let mut region = sample_render_req();
         region.file = "pages.pdf";
         region.out = "result.dwg";
-        region.layout = "Page 2";
-        region.bbox = Some((0.0, 0.0, 1.0, 1.0));
-        let err = region.validate_and_route().unwrap_err();
-        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
-        assert!(err.to_string().contains("does not crop"), "{err}");
-        region.bbox = None;
-        region.norm = Some((0.0, 0.0, 0.1, 0.1));
-        assert!(region.validate_and_route().unwrap_err().to_string().contains("does not crop"));
-        // An invalid norm keeps its own typed error ahead of routing.
         region.norm = Some((1.5, 0.0, 0.2, 0.2));
         assert_eq!(region.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidBBox);
 
         let layers = ["A-WALL".to_owned()];
         let mut opts = sample_render_req();
         opts.file = "pages.pdf";
-        opts.out = "result.dxf";
+        opts.out = "page.png";
         opts.layers = &layers[..];
         opts.grid = true;
         opts.format = Some("png");
-        let err = opts.validate_and_route().unwrap_err();
-        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
-        let msg = err.to_string();
-        assert!(msg.contains("--layer") && msg.contains("--grid") && msg.contains("--format"), "{msg}");
-
-        // Control: the same options stay valid for a raster render of the same PDF.
-        opts.out = "page.png";
         assert_eq!(opts.validate_and_route().unwrap(), RenderRoute::Raster);
     }
 
@@ -3804,6 +3746,7 @@ mod tests {
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,
+            skip_closed_loops: false,
         };
         assert!(bad_stats.validate().is_err());
 

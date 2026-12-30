@@ -127,7 +127,15 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const sideOf = (tab: Tab) => tab === 'compare' && before ? side : 'after'
   const shownSide = sideOf(tab)
   const needAudit = (panelOpen && tab === 'check') || focus?.kind === 'issue'
-  const sheet = useSheet({ doc, before, theme, showBefore: shownSide === 'before', needAudit })
+  const [snapWantedKey, setSnapWantedKey] = useState<string | null>(null)
+  const sheet = useSheet({
+    doc,
+    before,
+    theme,
+    showBefore: shownSide === 'before',
+    needAudit,
+    needSnapKey: snapWantedKey,
+  })
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
   const allLayers = useMemo(() => withEmpty(sheet.layers, layer.choices), [sheet.layers, layer.choices])
   const layers = useLayerVisibility(allLayers)
@@ -165,8 +173,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const properties = useProperties({
     docId: sheet.detailsId,
     layout,
-    // The temporary DXF can be large. Wait for the render to release its space first.
-    ready: sheet.drawing !== undefined && sheet.snap.data !== undefined,
+    ready: sheet.drawing !== undefined,
     selection: editable ? selection : NONE, history: edits.history, pending: editing.pending,
   })
   const newLook = useNewLook({ layer: layer.name, dimStyles: properties.dimStyles, dimStyle: properties.dimStyle })
@@ -224,6 +231,8 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   })
   const subjects = useMemo(() => new Set(command.subjects?.map(({ handle_hex }) => handle_hex)), [command.subjects])
   const needsLines = command.mode === 'pick' || (command.mode === 'point' && (command.inside || aids.on.has('snap')))
+  const sheetKey = `${sheet.shownDoc.id}\0${layout}`
+  if (needsLines && snapWantedKey !== sheetKey) setSnapWantedKey(sheetKey)
   const fresh = useMemo(() => {
     const drawing = editing.pending.flatMap(({ edit: { action } }) => (action.op === 'add' && !added.includes(action) ? [action] : []))
     return snapOf([...added, ...drawing, { layer: layer.name, shapes: command.shapes }])
@@ -750,6 +759,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                     docId={sheet.detailsId}
                     layout={layout}
                     ready={sheet.drawing !== undefined}
+                    fast={sheet.megaSheet}
                     block={block}
                     room={focus?.kind === 'room' ? focus.room.id : null}
                     onBlock={(name) => setFocus(name ? { kind: 'block', name } : null)}
