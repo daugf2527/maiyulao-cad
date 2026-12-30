@@ -360,7 +360,9 @@ impl<'a> PreparedLayout<'a> {
                 EntityType::RasterImage(_) => has_image = true,
                 _ => {}
             }
-            if need_bbox {
+            // Dimensional constraints never reach a plotted sheet (#1329), so they do not
+            // take part in auto-framing; plotted geometry alone decides the frame.
+            if need_bbox && !cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
                 if let Some(ins) = cad_kernel::as_insert(e) {
                     if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
                         let rot = Rotation2D { do_rot, cos_a, sin_a };
@@ -1164,7 +1166,9 @@ impl<'a> PreparedXrefBboxNode<'a> {
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
-                    if !entity_is_visible(xe, &eff_layer_states) {
+                    if !entity_is_visible(xe, &eff_layer_states)
+                        || cad_kernel::is_dynamic_constraint_layer(&xe.common().layer)
+                    {
                         continue;
                     }
                     let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(

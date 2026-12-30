@@ -47,16 +47,14 @@ pub fn dimension_graphics_block<'a>(
     })
 }
 
-/// A constraint without a block can still display its original label.
-/// Only ordinary dimensions are eligible for geometry synthesis.
+/// Only ordinary dimensions are eligible for geometry synthesis. A dimensional constraint
+/// (on a [`cad_kernel::is_dynamic_constraint_layer`] system layer) has no block by design and
+/// never plots, so no dimension lines are synthesized for it.
 pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     let EntityType::Dimension(dim) = dim_ent else {
         return false;
     };
-    let layer_low = dim.base().common.layer.trim().to_ascii_lowercase();
-    if layer_low.starts_with("*layernamefordynamicconstraint")
-        || layer_low.starts_with("*adsk_constraints")
-    {
+    if cad_kernel::is_dynamic_constraint_layer(&dim.base().common.layer) {
         return false;
     }
     dimension_graphics_block(doc, &dim.base().block_name).is_none()

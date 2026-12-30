@@ -43,9 +43,10 @@ pub use geom2d::{
     round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
 };
 pub use layer_table::{
-    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
-    reported_aci, resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
-    NormalizedLayerState, PlottableEntity,
+    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, is_dynamic_constraint_layer,
+    is_never_plotted_layer, normalize_vp_frozen_names, reported_aci, resolve_effective_layer,
+    resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable, NormalizedLayerState,
+    PlottableEntity,
 };
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,

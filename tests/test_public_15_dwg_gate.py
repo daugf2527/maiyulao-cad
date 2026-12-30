@@ -97,14 +97,19 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         assert aud.get("total_dims") == exp["audit_total_dims"], rel
         assert aud.get("drawing_regime") == exp["drawing_regime"], rel
 
-        # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal
+        # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal.
+        # Dimensional constraints stay queryable but never plot, so they frame nothing (#1329).
         eb = ins.get("extents_bbox")
         if eb is not None:
             q_all = query(dwg, limit=200000)
             phys = [
                 e
                 for e in (q_all.get("entities") or [])
-                if e.get("etype") not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN") and e.get("bbox")
+                if e.get("etype") not in ("RAY", "XLINE", "ATTDEF", "STITCHED_TOKEN")
+                and e.get("bbox")
+                and not str(e.get("layer") or "").strip().lower().startswith(
+                    ("*layernamefordynamicconstraint", "*adsk_constraints")
+                )
             ]
             if phys:
                 qmin_x = min(e["bbox"][0] for e in phys)

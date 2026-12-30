@@ -69,7 +69,7 @@ pub fn build_layer_states(doc: &CadDocument) -> HashMap<String, LayerState> {
         let frozen = ly.is_frozen();
         let off = ly.is_off();
         let vis = ly.is_visible() && !frozen && !off;
-        let plottable = ly.is_plottable && !key.eq_ignore_ascii_case("defpoints");
+        let plottable = ly.is_plottable && !crate::layer_table::is_never_plotted_layer(&key);
         let (aci, true_color) = match ly.color {
             acadrust::Color::Rgb { r, g, b } => (7u16, Some((r, g, b))),
             _ => (ly.color.index().unwrap_or(7), None),
@@ -928,7 +928,7 @@ fn set_contains_ascii_ci(set: &HashSet<String>, key: &str) -> bool {
 
 #[inline]
 fn layer_is_plottable(layer_states: &HashMap<String, LayerState>, eff_layer: &str) -> bool {
-    if eff_layer.eq_ignore_ascii_case("defpoints") {
+    if crate::layer_table::is_never_plotted_layer(eff_layer) {
         return false;
     }
     crate::layer_table::get_ascii_ci(layer_states, eff_layer)

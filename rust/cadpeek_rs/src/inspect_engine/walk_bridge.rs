@@ -175,10 +175,14 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             self.ctx.rotation.sin_a,
             self.ctx.rotation.do_rot,
         )? {
-            self.accum.boxes.push(eb);
-            self.accum
-                .box_is_text
-                .push(crate::geometry_core::is_text_like_entity(e));
+            // A dimensional constraint never plots (#1329): it keeps its entity row, but it
+            // must not stretch the auto-framed sheet the way plotted geometry does.
+            if !cad_kernel::is_dynamic_constraint_layer(ly) {
+                self.accum.boxes.push(eb);
+                self.accum
+                    .box_is_text
+                    .push(crate::geometry_core::is_text_like_entity(e));
+            }
             self.accum.entity_rows_total += 1;
             if self.retain_rows {
                 self.accum.entity_rows.push(EntityRow::from_bbox(
@@ -511,6 +515,10 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
     fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
+        // Dimensional constraints never plot, so they never frame a sheet (#1329).
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
+            return Ok(());
+        }
         if let Some(eb) = annotated_entity_bbox(
             self.ctx.doc,
             e,

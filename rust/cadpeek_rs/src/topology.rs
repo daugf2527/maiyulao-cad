@@ -744,7 +744,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 .or_else(|| parse_first_number(&shown));
                             let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
                             let is_dyn_constraint =
-                                ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint");
+                                cad_kernel::is_dynamic_constraint_layer(&ent.layer);
                             if (!is_explicit || is_dyn_constraint) && !is_angular {
                                 if let Some(r) = ratio {
                                     if r > 1e-4 && r < 1e5 {
@@ -876,7 +876,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         .iter()
         .filter(|pd| {
             pd.is_explicit_override
-                && !pd.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
+                && !cad_kernel::is_dynamic_constraint_layer(&pd.layer)
                 && !is_standard_dim_annotation(&pd.shown)
         })
         .collect();
@@ -921,7 +921,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             continue;
         }
         if is_standard_dim_annotation(&pd.shown)
-            || pd.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
+            || cad_kernel::is_dynamic_constraint_layer(&pd.layer)
         {
             continue;
         }
