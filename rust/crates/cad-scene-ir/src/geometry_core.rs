@@ -1020,6 +1020,18 @@ fn leaf_custom_or_proxy_bbox(
     None
 }
 
+// Keep the actual endpoints for callers that apply a parent INSERT later.
+// Opposite bbox corners lose the slope of a descending line under rotation.
+fn projected_line_endpoints(
+    line: &acadrust::entities::Line,
+    world: &cad_kernel::transform::Mat4,
+) -> Option<[(f64, f64); 2]> {
+    if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(line, world) {
+        return None;
+    }
+    Some([line.start, line.end].map(|v| world.apply_xyz_xy(v.x, v.y, v.z)))
+}
+
 /// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
 /// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
 ///
@@ -1076,11 +1088,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
             is_finite_box(b).then_some(b)
         }
         EntityType::Line(l) => {
-            if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, world) {
-                return None;
-            }
-            let (x0, y0) = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
-            let (x1, y1) = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+            let [(x0, y0), (x1, y1)] = projected_line_endpoints(l, world)?;
             let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
             is_finite_box(b).then_some(b)
         }
@@ -1307,6 +1315,13 @@ pub fn dimension_bbox_points_2d(
                     let font = doc_style_primary_font(doc, &m.style);
                     mtext_visual_corners_2d_with_font(m, source, font)
                 }
+                EntityType::Line(line) => {
+                    if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
+                        push_valid(x0, y0);
+                        push_valid(x1, y1);
+                    }
+                    continue;
+                }
                 EntityType::Point(_) => {
                     // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
                     continue;
@@ -1315,6 +1330,9 @@ pub fn dimension_bbox_points_2d(
                     if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
                         be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
                     ) {
+                        // When only a box is available, keep all four corners for rotation.
+                        push_valid(x0, y1);
+                        push_valid(x1, y0);
                         push_valid(x0, y0);
                         push_valid(x1, y1);
                     }
