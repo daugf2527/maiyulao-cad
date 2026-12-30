@@ -5,6 +5,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 ## [Unreleased]
 
 - `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+- `fillet`/`chamfer` 支持 LINE 与开放 LWPOLYLINE 的端段（#488）：结果为一条多段线，保留多段线句柄并删除 LINE；圆角写为 bulge，倒角写为直线段；仅图层不同时可用 `layer` 指定结果图层。`fillet` 另支持 LINE 与 ARC、ARC 与 ARC：两个源对象保留句柄，并新增原生相切 ARC；有多个解时用 `picks` 选择，无法唯一确定时报错。`compiler.d.ts` 补齐单条多段线写法及 `all`、`layer` 选项。
 
 ## [13.5.0] - 2026-12-29
 

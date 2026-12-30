@@ -369,8 +369,14 @@ declare namespace cad {
     addText(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; rotation?: number; rotation_deg?: number; justify?: string; align?: string; style?: string; width_factor?: number; oblique_deg?: number; backward?: boolean; upside_down?: boolean }): EntityRef;
     addMtext(x: number | PtLike, y: number | string, value?: string | CommonOpts, opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | CommonOpts, opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): EntityRef;
-    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
-    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    /** LINE or ARC with LINE or ARC: both stay and a tangent ARC joins them (`layer` names its layer). LINE with the end
+     * segment of an open LWPOLYLINE: the polyline takes the LINE in, on `layer` if the two layers differ. */
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    /** Corners of one LWPOLYLINE: the one between two picked neighbouring segments, or `all`. */
+    fillet(target: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
+    /** LINE with LINE or with the end segment of an open LWPOLYLINE. `distance` is for `a`, `distance2` for `b`. */
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    chamfer(target: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
     offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
     trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
     extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;
@@ -451,8 +457,14 @@ declare namespace cad {
     addText(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
     addMtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: Opts): EntityRef;
     addInsert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: Opts): EntityRef;
-    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; id?: string }): this;
-    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; id?: string }): this;
+    /** LINE or ARC with LINE or ARC: both stay and a tangent ARC joins them (`layer` names its layer). LINE with the end
+     * segment of an open LWPOLYLINE: the polyline takes the LINE in, on `layer` if the two layers differ. */
+    fillet(a: TargetRef, b: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    /** Corners of one LWPOLYLINE: the one between two picked neighbouring segments, or `all`. */
+    fillet(target: TargetRef, radius: number, opts?: { picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
+    /** LINE with LINE or with the end segment of an open LWPOLYLINE. `distance` is for `a`, `distance2` for `b`. */
+    chamfer(a: TargetRef, b: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; layer?: string; id?: string }): this;
+    chamfer(target: TargetRef, distance: number, opts?: { distance2?: number; picks?: [Pt, Pt]; all?: boolean; id?: string }): this;
     offset(target: TargetRef, distance: number, side: string, opts?: { id?: string }): this;
     trim(target: TargetRef, against: TargetRef | TargetRef[], pick: Pt, opts?: { id?: string }): this;
     extend(target: TargetRef, to: TargetRef, opts?: { end?: "start" | "end"; id?: string }): this;

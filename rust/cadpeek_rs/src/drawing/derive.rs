@@ -15,10 +15,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod arc_corner;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
 mod join;
+mod line_poly;
 mod poly_corner;
 mod rect_edge;
 
@@ -314,6 +316,44 @@ struct CornerRequest {
     layer: Option<String>,
 }
 
+/// What a corner between two objects does with them.
+enum CornerPair {
+    /// Two LINEs, or a fillet with an ARC: both stay and a connector is added.
+    Lines,
+    Arcs,
+    /// The polyline at this place in the request takes the LINE in.
+    Merge(usize),
+}
+
+fn corner_pair(doc: &CadDocument, ids: [Handle; 2], chamfer: bool) -> Result<CornerPair, crate::CadError> {
+    use EntityType::{Arc, Line, LwPolyline};
+    let refuse = |message: String| Err(crate::CadError::invalid_args(message));
+    let a = target(doc, ids[0]).map_err(crate::CadError::invalid_args)?;
+    let b = target(doc, ids[1]).map_err(crate::CadError::invalid_args)?;
+    if let Some(e) = [a, b].into_iter().find(|e| !matches!(e, Line(_) | Arc(_) | LwPolyline(_))) {
+        return refuse(format!(
+            "fillet/chamfer works on LINE, ARC and LWPOLYLINE objects, not on {}",
+            e.as_entity().entity_type()
+        ));
+    }
+    match (a, b) {
+        (Line(_), Line(_)) => Ok(CornerPair::Lines),
+        (LwPolyline(_), Line(_)) => Ok(CornerPair::Merge(0)),
+        (Line(_), LwPolyline(_)) => Ok(CornerPair::Merge(1)),
+        (LwPolyline(_), LwPolyline(_)) if ids[0] == ids[1] => {
+            refuse("name one LWPOLYLINE handle for a corner of a single polyline".into())
+        }
+        (LwPolyline(_), LwPolyline(_)) => {
+            refuse("fillet/chamfer cannot join two LWPOLYLINE objects; use join first".into())
+        }
+        (LwPolyline(_), _) | (_, LwPolyline(_)) => {
+            refuse("fillet/chamfer cannot join an ARC with an LWPOLYLINE".into())
+        }
+        _ if chamfer => refuse("chamfer needs straight objects; an ARC can only be filleted".into()),
+        _ => Ok(CornerPair::Arcs),
+    }
+}
+
 fn dispatch_corner(
     doc: &mut CadDocument,
     batch: &mut Batch,
@@ -348,18 +388,26 @@ fn dispatch_corner(
                 batch.reference(second).map_err(crate::CadError::invalid_args)?,
             ];
             result["source_handles"] = json!(ids.map(hex));
-            let connector = construction::corner(
-                doc,
-                batch,
-                ids,
-                construction::CornerOpts {
-                    picks: req.picks,
-                    radius: req.radius,
-                    bevel: req.bevel,
-                    layer: req.layer.as_deref(),
-                },
-            )
-            .map_err(crate::CadError::invalid_args)?;
+            let opts = construction::CornerOpts {
+                picks: req.picks,
+                radius: req.radius,
+                bevel: req.bevel,
+                layer: req.layer.as_deref(),
+            };
+            let connector = match corner_pair(doc, ids, req.bevel.is_some())? {
+                CornerPair::Lines => construction::corner(doc, batch, ids, opts)
+                    .map_err(crate::CadError::invalid_args)?,
+                CornerPair::Arcs => arc_corner::fillet(doc, batch, ids, &opts)?,
+                CornerPair::Merge(poly) => {
+                    let h = line_poly::merge(doc, batch, ids, poly, &opts)?;
+                    let gone = ids[1 - poly];
+                    // As in a join, both sources end here and the polyline goes on with its handle.
+                    batch.record_lineage(Op::Join, &[h, gone], &[h]);
+                    result["handle_hex"] = json!(hex(h));
+                    result["removed_handles"] = json!([hex(gone)]);
+                    return Ok((1, vec![h]));
+                }
+            };
             if let Some(h) = connector {
                 let op = if req.bevel.is_some() { Op::Chamfer } else { Op::Fillet };
                 batch.record_lineage(op, &ids, &[h]);
@@ -370,7 +418,7 @@ fn dispatch_corner(
             }
         }
         _ => Err(crate::CadError::invalid_args(
-            "fillet/chamfer expects 1 LWPOLYLINE handle or 2 LINE handles",
+            "fillet/chamfer expects 1 LWPOLYLINE handle, or 2 handles: LINE with LINE, ARC or open LWPOLYLINE, or ARC with ARC",
         )),
     }
 }

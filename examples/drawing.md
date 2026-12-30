@@ -204,8 +204,8 @@ not editable targets.
 | `trim` | Finite curves in `against` and a `pick` in the interval to remove. First survivor retains the source handle. For a split, `result_handles` and aliases `id.0`, `id.1` follow source direction. |
 | `extend` | Extend a LINE, ARC or end segment of an open LWPOLYLINE to the first hit on finite curve `to`; specify `end` start/end when both are possible. |
 | `break` | Project `at` (alias `from`) and optional `to` onto the curve. One interior point splits an open path; two interior points remove a gap. Closed curves require two points and remove the forward interval. |
-| `fillet` | Two LINE `refs` or `handles`, `radius` in model units. A positive radius inserts a native tangent ARC. Zero trims/extends to a sharp corner, retaining both handles. |
-| `chamfer` | Two LINE `refs` or `handles`, positive setbacks `distance` and optional `distance2` (defaults to the first). Creates a LINE. |
+| `fillet` | `refs` or `handles`, `radius` in model units. Two objects: LINE or ARC with LINE or ARC, or a LINE with the end segment of an open LWPOLYLINE. One LWPOLYLINE: `picks` on two neighbouring segments, or `"all": true`. A positive radius gives a native tangent ARC, or a bulge in a polyline. Zero trims/extends to a sharp corner. |
+| `chamfer` | As `fillet` without ARC, with positive setbacks `distance` for the first object and optional `distance2` for the second (defaults to the first). Creates a LINE, or a straight segment in a polyline. |
 | `mirror` | `refs` or `handles`, `axis` of two XY points. `keep_source` defaults to true. False updates in place, without new handles. LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT and static INSERT. Text stays readable unless `MIRRTEXT` is 1 in the drawing. |
 | `array` | One `ref` or `handle_hex`, `rows`, `cols`, signed Model XY `spacing:[dx,dy]`. Row-major, original included as cell zero. Independent copies, not an associative array. Same types as `mirror`. |
 | `join` | `refs` or `handles` in chain order, optional endpoint `tolerance` in drawing units. Compatible LINE, ARC and open LWPOLYLINE inputs become one LWPOLYLINE with signed bulges. With `"result": "line"`, LINEs on one straight line become the first LINE instead. |
@@ -228,10 +228,32 @@ lineweights (`$LWDISPLAY`).
 
 For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
-endpoints. A connector takes its properties from the first line; both must
-be on the same layer without extrusion. Its `id` names the connector, not
-the two modified inputs (see `source_handles`). For a sharp corner `id.0`
-and `id.1` refer to the two input lines. Mirror and array accept LINE, ARC,
+endpoints. A connector takes its properties from the first object; both must
+be on the same layer without extrusion, or `layer` names the layer of the
+connector. Its `id` names the connector, not the two modified inputs (see
+`source_handles`).
+
+An ARC meets a LINE or another ARC in up to eight corners. As with two lines,
+a pick selects the retained side of the sharp corner, so it can also be on the
+part that the fillet rounds away, but not on the corner point itself. Where
+the two objects do not meet even when extended, the retained part starts at
+the tangent point. Among the corners that keep both picked parts, the one with
+the nearest tangent points is used. A tie is refused, and so is a request
+without picks when more than one corner is possible. An ARC grows along its
+own circle to reach the corner next to the pick, but only at its end nearer to
+the tangent point. The request is refused if that corner needs the other end or
+would leave nothing of an object. A farther corner is never used instead. If
+another corner fits the picks with both objects as they are, the request is
+refused too: use `extend` first, or pick next to that corner.
+
+A LINE and an open LWPOLYLINE become one polyline. It keeps its handle and
+extended data in either input order, and the LINE is removed
+(`removed_handles`). The LINE must have the same properties and no extended
+data; only a different layer can be settled, with `layer` as the layer of the
+result. The pick on the polyline must be on its first or last segment.
+
+For a sharp corner between two separate objects `id.0` and `id.1` refer to
+these two. Mirror and array accept LINE, ARC,
 CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
 multiple results use `id.0`, `id.1`, etc. Arrays count against the batch's
 entity and expanded geometry limits.

@@ -79,6 +79,59 @@ fn select_corners(
     Ok(vec![v])
 }
 
+/// The piece that replaces a sharp corner, in the direction of travel.
+pub(super) struct CornerCut {
+    pub(super) t_in: P,
+    pub(super) t_out: P,
+    pub(super) bulge: f64,
+    pub(super) trim_in: f64,
+    pub(super) trim_out: f64,
+}
+
+/// Cut the corner `p_v` of a path from `p_prev` to `p_next`. With `bevel` the cut is a chamfer:
+/// `radius` is then its distance on the way in and `bevel` the one on the way out.
+pub(super) fn cut_corner(
+    [p_prev, p_v, p_next]: [P; 3],
+    radius: f64,
+    bevel: Option<f64>,
+) -> Result<CornerCut, crate::CadError> {
+    let d_prev = p_prev - p_v;
+    let d_next = p_next - p_v;
+    let u = d_prev / d_prev.hypot();
+    let w = d_next / d_next.hypot();
+    let cross = u.cross(w);
+    if cross.abs() <= 64.0 * f64::EPSILON {
+        return Err(crate::CadError::invalid_args(
+            "collinear polyline segments have no corner",
+        ));
+    }
+    if let Some(d2) = bevel {
+        return Ok(CornerCut {
+            t_in: p_v + u * radius,
+            t_out: p_v + w * d2,
+            bulge: 0.0,
+            trim_in: radius,
+            trim_out: d2,
+        });
+    }
+    let l_prev = Line::new(p_prev, p_v);
+    let l_next = Line::new(p_v, p_next);
+    let a = u.turn_90() * (radius * cross.signum());
+    let b = w.turn_90() * (-radius * cross.signum());
+    let center = crossing(translated(l_prev, a), translated(l_next, b))
+        .ok_or_else(|| crate::CadError::invalid_args("unrepresentable fillet center"))?;
+    let t_in = center - a;
+    let t_out = center - b;
+    let trim_in = (t_in - p_v).dot(u);
+    let trim_out = (t_out - p_v).dot(w);
+    let r_in = t_in - center;
+    let r_out = t_out - center;
+    let sweep_mag = r_in.cross(r_out).abs().atan2(r_in.dot(r_out));
+    let signed_sweep = sweep_mag * (-cross.signum());
+    let bulge = arc_sweep_to_bulge(signed_sweep);
+    Ok(CornerCut { t_in, t_out, bulge, trim_in, trim_out })
+}
+
 fn compute_corner(
     poly: &LwPolyline,
     vertex: usize,
@@ -109,50 +162,14 @@ fn compute_corner(
             "degenerate polyline segment at corner",
         ));
     }
-    let u = d_prev / len_prev;
-    let w = d_next / len_next;
-    let cross = u.cross(w);
-    if cross.abs() <= 64.0 * f64::EPSILON {
-        return Err(crate::CadError::invalid_args(
-            "collinear polyline segments have no corner",
-        ));
-    }
-    if let Some(d2) = bevel {
-        let t_in = p_v + u * radius;
-        let t_out = p_v + w * d2;
-        return Ok(CornerReplacement {
-            vertex,
-            t_in,
-            t_out,
-            bulge: 0.0,
-            trim_in: radius,
-            trim_out: d2,
-            prev_seg,
-            next_seg,
-        });
-    }
-    let l_prev = Line::new(p_prev, p_v);
-    let l_next = Line::new(p_v, p_next);
-    let a = u.turn_90() * (radius * cross.signum());
-    let b = w.turn_90() * (-radius * cross.signum());
-    let center = crossing(translated(l_prev, a), translated(l_next, b))
-        .ok_or_else(|| crate::CadError::invalid_args("unrepresentable fillet center"))?;
-    let t_in = center - a;
-    let t_out = center - b;
-    let trim_in = (t_in - p_v).dot(u);
-    let trim_out = (t_out - p_v).dot(w);
-    let r_in = t_in - center;
-    let r_out = t_out - center;
-    let sweep_mag = r_in.cross(r_out).abs().atan2(r_in.dot(r_out));
-    let signed_sweep = sweep_mag * (-cross.signum());
-    let bulge = arc_sweep_to_bulge(signed_sweep);
+    let cut = cut_corner([p_prev, p_v, p_next], radius, bevel)?;
     Ok(CornerReplacement {
         vertex,
-        t_in,
-        t_out,
-        bulge,
-        trim_in,
-        trim_out,
+        t_in: cut.t_in,
+        t_out: cut.t_out,
+        bulge: cut.bulge,
+        trim_in: cut.trim_in,
+        trim_out: cut.trim_out,
         prev_seg,
         next_seg,
     })

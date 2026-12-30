@@ -1,9 +1,9 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::super::geometry::{crossing, translated};
 use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
-use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut};
+use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut, CadError};
 use acadrust::{
-    entities::{Arc, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
+    entities::{Arc, EntityCommon, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
     types::Transform,
     CadDocument, EntityType, Handle,
 };
@@ -160,7 +160,7 @@ pub(super) fn mirror(
 }
 
 // Direct the ray away from the corner, toward the part the user wants to keep.
-fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> {
+pub(super) fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> {
     let u = (l.p1 - l.p0).normalize();
     let along = |p: P| (p - vertex).dot(u);
     let tol = 64. * f64::EPSILON * l.length();
@@ -181,6 +181,44 @@ pub(super) struct CornerOpts<'a> {
     pub(super) radius: f64,
     pub(super) bevel: Option<f64>,
     pub(super) layer: Option<&'a str>,
+}
+
+/// The properties of the connector between two sources that stay separate objects. They come from
+/// the first one.
+pub(super) fn connector_common(
+    doc: &CadDocument,
+    sources: [&EntityType; 2],
+    layer: Option<&str>,
+) -> Result<EntityCommon, CadError> {
+    let target_layer = if let Some(name) = layer {
+        let l = doc
+            .layers
+            .get(name)
+            .ok_or_else(|| CadError::invalid_args(format!("unknown layer {name}")))?;
+        Some(l.name.clone())
+    } else {
+        None
+    };
+    if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
+        || sources
+            .iter()
+            .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
+    {
+        let two_lines = sources.iter().all(|e| matches!(e, EntityType::Line(_)));
+        return Err(CadError::invalid_args(if two_lines {
+            "connector requires two unextruded lines on the same layer"
+        } else {
+            "connector requires unextruded arcs or lines on the same layer"
+        }));
+    }
+    let mut common = sources[0].common().clone();
+    if let Some(name) = target_layer {
+        common.layer = name;
+        common.layer_handle = None;
+    }
+    // A connector is not a copy of either source, so it does not take the data of one of them.
+    common.extended_data = Default::default();
+    Ok(common)
 }
 
 pub(super) fn corner(
@@ -205,22 +243,7 @@ pub(super) fn corner(
     let mut connector = None;
     let mut ends = [vertex; 2];
     if radius > 0. {
-        let target_layer = if let Some(name) = layer {
-            let l = doc
-                .layers
-                .get(name)
-                .ok_or_else(|| format!("unknown layer {name}"))?;
-            Some(l.name.clone())
-        } else {
-            None
-        };
-        if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
-            || sources
-                .iter()
-                .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
-        {
-            return Err("connector requires two unextruded lines on the same layer".into());
-        }
+        let common = connector_common(doc, sources, layer).map_err(|e| e.message().to_owned())?;
         batch.reserve(1, 1)?;
         let mut shape = if let Some(distance2) = bevel {
             ends = [vertex + u * radius, vertex + v * distance2];
@@ -245,13 +268,7 @@ pub(super) fn corner(
                 angles[1],
             ))
         };
-        *shape.common_mut() = sources[0].common().clone();
-        if let Some(name) = target_layer {
-            shape.common_mut().layer = name;
-            shape.common_mut().layer_handle = None;
-        }
-        // A connector is not a copy of either line, so it does not take the data of one of them.
-        shape.common_mut().extended_data = Default::default();
+        *shape.common_mut() = common;
         connector = Some(shape);
     }
     let mut parts = Vec::new();
