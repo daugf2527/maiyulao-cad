@@ -22,6 +22,7 @@ pub struct MeasureStatsOpts<'a> {
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
+    pub skip_closed_loops: bool,
 }
 
 impl Default for MeasureStatsOpts<'_> {
@@ -35,6 +36,7 @@ impl Default for MeasureStatsOpts<'_> {
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,
+            skip_closed_loops: false,
         }
     }
 }
@@ -598,8 +600,13 @@ pub fn stats_impl_with_all_opts(
             include_nonplot_layers,
             gap_tol,
             include_occluded,
+            skip_closed_loops: false,
         },
     )
+}
+
+fn skipped_loop_summary() -> scene_ir::LoopOverlaySummary {
+    scene_ir::LoopOverlaySummary::empty_skipped()
 }
 
 pub fn stats_impl_with_opts(
@@ -616,6 +623,7 @@ pub fn stats_impl_with_opts(
         include_nonplot_layers,
         gap_tol,
         include_occluded,
+        skip_closed_loops,
     } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let norm_region = region_bbox
@@ -670,6 +678,9 @@ pub fn stats_impl_with_opts(
         )?;
         drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
+    } else if skip_closed_loops {
+        drop(cached);
+        (None, std::borrow::Cow::Owned(skipped_loop_summary()))
     } else {
         // Model topology consumes only the immutable scene. Do not pin the
         // decoded document (or its working-set lease) during noding.

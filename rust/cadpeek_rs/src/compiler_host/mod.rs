@@ -1466,6 +1466,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        skip_closed_loops: false,
     };
     let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
     let mut layouts_data = Vec::with_capacity(layout_names.len());

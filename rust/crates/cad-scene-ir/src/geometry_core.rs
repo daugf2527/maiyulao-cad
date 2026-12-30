@@ -935,16 +935,35 @@ fn exact_insert_leaf_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
+    use cad_kernel::entity_geom::conic as conic_rule;
+    // Conics read the same defined-geometry rule as the loader probe and the scene/render
+    // extractors (like the polyline arms below, whose bbox helpers apply theirs): an undefined
+    // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
+    // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
-        EntityType::Circle(c) => Some(world.transform_circle_bbox_xy(c.center, c.radius, c.normal)),
-        EntityType::Arc(a) => Some(world.transform_arc_bbox_xy(
-            a.center,
-            a.radius,
-            a.start_angle,
-            a.end_angle,
-            a.normal,
-        )),
-        EntityType::Ellipse(el) => Some(world.project_ellipse(el).and_then(|arc| arc.bbox())),
+        EntityType::Circle(c) => Some(
+            conic_rule::circle_is_valid(c)
+                .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
+                .flatten(),
+        ),
+        EntityType::Arc(a) => Some(
+            conic_rule::arc_is_valid(a)
+                .then(|| {
+                    world.transform_arc_bbox_xy(
+                        a.center,
+                        a.radius,
+                        a.start_angle,
+                        a.end_angle,
+                        a.normal,
+                    )
+                })
+                .flatten(),
+        ),
+        EntityType::Ellipse(el) => Some(
+            conic_rule::ellipse_is_valid(el)
+                .then(|| world.project_ellipse(el).and_then(|arc| arc.bbox()))
+                .flatten(),
+        ),
         EntityType::LwPolyline(lp) => Some(
             cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(lp, world)
                 .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
@@ -3214,6 +3233,74 @@ mod leaf_bbox_tests {
         assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
         assert!((bb.2 - 500_120.0).abs() < 1e-9);
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn insert_bbox_drops_conics_with_undefined_ocs_normal() {
+        use acadrust::entities::{Arc, Circle, Ellipse};
+        let insert_bbox = |child: EntityType| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("BLK");
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            doc.block_records.add(br).expect("add block record");
+            let ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
+            exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &ins,
+                &crate::transform::Mat4::IDENTITY,
+                None,
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 16,
+                0,
+            )
+        };
+        let conics = |n: Vector3| {
+            let mut ci = Circle::new();
+            ci.normal = n;
+            ci.radius = 5.0;
+            let mut ar = Arc::new();
+            ar.normal = n;
+            ar.radius = 5.0;
+            ar.end_angle = std::f64::consts::FRAC_PI_2;
+            let mut el = Ellipse::new();
+            el.normal = n;
+            el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = 0.0;
+            el.end_parameter = std::f64::consts::TAU;
+            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)]
+        };
+        let empty = ExactInsertBbox::Computed(None);
+        // The probe and every extractor call these undefined; the INSERT extent must not keep
+        // the +Z fallback geometry that nothing draws or measures.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut c = [0.0, 0.0, 1.0];
+                c[axis] = bad;
+                for e in conics(Vector3::new(c[0], c[1], c[2])) {
+                    assert!(crate::text_decode::entity_has_invalid_coords(&e), "{bad} @{axis}");
+                    assert_eq!(insert_bbox(e), empty, "{bad} @{axis}");
+                }
+            }
+        }
+        // Defined normals (flipped, huge, zero-length +Z default) keep their exact extent.
+        for n in [
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, 0.0, f64::MAX),
+            Vector3::new(0.0, 0.0, 0.0),
+        ] {
+            for e in conics(n) {
+                assert!(!crate::text_decode::entity_has_invalid_coords(&e), "{:?}", n.z);
+                match insert_bbox(e) {
+                    ExactInsertBbox::Computed(Some((x0, _, x1, _))) => {
+                        assert!(x1 - x0 > 4.9 && x0.is_finite() && x1.is_finite(), "{x0}..{x1}")
+                    }
+                    other => panic!("defined conic lost its extent: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
