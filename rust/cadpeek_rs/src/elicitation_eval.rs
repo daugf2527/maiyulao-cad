@@ -1614,7 +1614,12 @@ mod tests {
 
         crate::ensure_domain_hooks_registered();
         let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
-        let resolved = ctx.resolve_entity_field_text(&doc, Some(xdict_h), "");
+        let resolved = ctx.resolve_entity_field_text(
+            &doc,
+            Some(xdict_h),
+            "",
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+        );
         assert_eq!(
             resolved.as_deref(),
             Some("PUMP ROOM"),
