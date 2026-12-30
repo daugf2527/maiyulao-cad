@@ -194,8 +194,8 @@ impl Batch {
                 (0..count).map(|n| self.aliases.get(&format!("{id}.{n}")).copied()).collect();
             if let Some(members) = members {
                 self.groups.insert(id.clone(), members);
+                change["id"] = json!(id);
             }
-            change["id"] = json!(id);
         }
         Ok(change)
     }

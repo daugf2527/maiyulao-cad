@@ -929,4 +929,18 @@ mod tests {
             assert!(err.contains(message), "{message}: {err}");
         }
     }
+
+    /// A receipt names an `id` only when a later operation can use it.
+    #[test]
+    fn a_group_receipt_names_only_a_bound_id() {
+        let mark = json!({"op":"add","id":"m","type":"center_mark","center":[0,0],"radius":10,"size":2});
+        let array = json!({"op":"array","id":"row","ref":"m","rows":1,"cols":3,"spacing":[50,0]});
+        let copy = json!({"op":"copy","id":"twin","ref":"m","etype":"LINE","delta":[0,50]});
+        let (_, batch) = run(&[mark, array, copy]).unwrap();
+        for (at, id, bound) in [(1, "row", false), (2, "twin", true)] {
+            assert_eq!(batch.references(id).is_ok(), bound, "{id}");
+            assert_eq!(batch.changes[at]["id"].is_string(), bound, "{:?}", batch.changes[at]);
+        }
+    }
 }
+
