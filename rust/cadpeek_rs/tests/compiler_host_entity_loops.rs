@@ -12,7 +12,7 @@ use acadrust::{
         Hatch, Line, LwPolyline, Solid, Spline,
     },
     types::{Vector2, Vector3},
-    CadDocument, DwgWriter, DxfWriter, EntityType,
+    CadDocument, DwgReader, DwgWriter, DxfWriter, EntityType,
 };
 use serde_json::{json, Value};
 use std::{
@@ -317,6 +317,68 @@ fn a_viewport_lists_the_loops_it_shows() {
     assert_close("area", number(cut_out, "area"), 48.0, 1e-6);
 }
 
+/// Boolean inputs describe the painted surface, even when the geometric loop roles
+/// are identical. An island returns in Normal, stays cut out in Outer and fills in Ignore.
+#[test]
+fn boolean_polygons_use_the_hatch_fill_style() {
+    let ws = hermetic_tempdir();
+    for ext in BOTH {
+        for (style, area, perimeter) in [
+            (HatchStyleType::Normal, 68.0, 72.0),
+            (HatchStyleType::Outer, 64.0, 64.0),
+            (HatchStyleType::Ignore, 100.0, 40.0),
+        ] {
+            let name = format!("{style:?}.{ext}");
+            let fill = Hatch { style, ..hatch(nested()) };
+            write(ws.path(), &name, &[EntityType::Hatch(Box::new(fill))]);
+            let script = r#"
+                const row = cad.open(file).entities({ type: "HATCH" })[0];
+                const box = [[0,0], [10,0], [10,10], [0,10]];
+                const merged = cad.booleanPolygons("union", row, []);
+                const cut = cad.booleanPolygons("difference", box, row.hatch);
+                const output = "copy-" + file;
+                new cad.Drawing({units: "mm"}).hatch(merged).save(output);
+                return {
+                    source: row.area, measured: cad.measure(file).hatch_area,
+                    union: merged.area, perimeter: merged.perimeter, cut: cut.area,
+                    saved: cad.measure(output).hatch_area,
+                    legacy: cad.booleanPolygons("union", {boundary_loops: row.hatch.boundary_loops}, []).area
+                };
+            "#;
+            let result = eval(ws.path(), &format!("const file = {name:?};\n{script}"));
+            for key in ["source", "measured", "union", "saved"] {
+                assert_close(&format!("{name} {key}"), number(&result, key), area, 1e-8);
+            }
+            assert_close(&name, number(&result, "perimeter"), perimeter, 1e-8);
+            assert_close(&name, number(&result, "cut"), 100.0 - area, 1e-8);
+            assert_close(&name, number(&result, "legacy"), 68.0, 1e-8);
+        }
+    }
+}
+
+/// Resolve the nesting of each hatch separately before a Boolean combines the inputs.
+#[test]
+fn boolean_polygons_keep_each_hatch_style_and_origin() {
+    let ws = hermetic_tempdir();
+    let result = eval(ws.path(), r#"
+        const square = (x,y,w) => [[x,y],[x+w,y],[x+w,y+w],[x,y+w]];
+        const fill = (style,x) => ({pattern: {style}, boundary_loops: [
+            {points: square(x+4,4,2), role: "island", index: 0, parent_index: 4},
+            {points: square(x+20,0,3), role: "disjoint", index: 5},
+            {points: square(x+2,2,6).reverse(), role: "hole", index: 4, parent_index: 2},
+            {points: square(x,0,10), role: "outer", index: 2}
+        ]});
+        const inputs = ["normal","outer","ignore"].map((style,i) => fill(style, 1e9 + i*30));
+        const union = cad.booleanPolygons("union", inputs, []);
+        const clip = cad.booleanPolygons("intersection", square(1e9,0,90), inputs);
+        return [union.area, union.perimeter, clip.area];
+    "#);
+    // The three filled areas are 68, 64 and 100, each with a separate 3 x 3 piece.
+    for (i, expected) in [259.0, 212.0, 259.0].into_iter().enumerate() {
+        assert_close("mixed hatch styles", result[i].as_f64().unwrap(), expected, 1e-8);
+    }
+}
+
 /// #910: a viewport clip rebuilds `hatch.boundary_loops`, so `booleanPolygons()` measures the
 /// fill the row shows instead of the uncut hatch. Sheets cut the outline, cut around the hole,
 /// cut the hatch into two pieces, show it whole, and cut it at scale 2.
@@ -350,6 +412,8 @@ const CLIPS: &str = r#"
             in_bbox: loops.every(l => l.points.every(p => inside(p, row.bbox))),
             boundary: loops.map(l => [l.index, l.role, l.parent_index ?? null]),
             loops: row.loops.map(l => [l.index, l.role, l.parent_index ?? null]),
+            style: row.hatch.pattern.style,
+            boundary_style: row.hatch.boundary_style ?? null,
         }];
     }));
 "#;
@@ -378,6 +442,10 @@ fn boolean_polygons_measure_the_part_a_viewport_shows() {
         assert_eq!(row["boundary"], loops, "{sheet}: {row}");
         assert_eq!(row["loops"], row["boundary"], "{sheet}: loops and boundary_loops agree");
         assert_eq!(row["in_bbox"], true, "{sheet}: no loop reaches past the clipped bbox");
+        // Only cut rows carry the style of their resolved loops; the authored style stays.
+        let cut = !matches!(sheet, "Model" | "WHOLE");
+        assert_eq!(row["boundary_style"], if cut { json!("Normal") } else { Value::Null }, "{sheet}");
+        assert_eq!(row["style"], "Normal", "{sheet}");
     }
     // Two separate pieces left and right of the hole: two filled loops and no hole.
     let pieces = &got["PIECES"];
@@ -396,6 +464,121 @@ fn boolean_polygons_measure_the_part_a_viewport_shows() {
         "{pieces}"
     );
     assert_eq!(pieces["loops"], pieces["boundary"], "{pieces}");
+    assert_eq!(pieces["boundary_style"], "Normal", "{pieces}");
+}
+
+/// A C whose open side a bar closes: four sides around a 6 x 6 void. The two loops overlap
+/// at the corners, so the styles paint 56 (Normal), 64 (Outer) and 64 (Ignore).
+fn frame() -> Vec<BoundaryPath> {
+    let c = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0), (0.0, 8.0), (8.0, 8.0), (8.0, 2.0), (0.0, 2.0)];
+    vec![polygon(&c, true), rect(0.0, 0.0, 2.0, 10.0)]
+}
+
+/// A viewport clip replaces `boundary_loops` by the resolved visible fill, and
+/// `boundary_style` names the style that fills those loops (`Normal`), while `pattern.style`
+/// keeps the authored one. `booleanPolygons()` then measures the visible fill for every
+/// style. Re-solving the cut loops with the authored style is the defect this guards: an
+/// Ignore frame read its void as a boundary again and filled it (54 became 90).
+#[test]
+fn boolean_polygons_measure_a_clipped_hatch_of_every_style() {
+    use HatchStyleType::{Ignore, Normal, Outer};
+    let ws = hermetic_tempdir();
+    // The sheet shows model x 1..11, y -1..11: it cuts a 1-wide strip off the left side.
+    eval(ws.path(), r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.line(100, 100, 101, 100);
+        d.layout("CUT", [100, 100], [{ center: [50, 50], size: [10, 12], view_center: [6, 5], scale: 1 }]);
+        d.save("sheets.dwg");
+        return true;
+    "#);
+    let sheets = ws.path().join("sheets.dwg");
+    // (shape, style, painted area, visible area, area when the cut loops lose `boundary_style`)
+    let cases: [(&str, fn() -> Vec<BoundaryPath>, HatchStyleType, f64, f64, f64); 6] = [
+        ("nested", nested, Normal, 68.0, 58.0, 58.0),
+        ("nested", nested, Outer, 64.0, 54.0, 54.0),
+        ("nested", nested, Ignore, 100.0, 90.0, 90.0),
+        ("frame", frame, Normal, 56.0, 50.0, 50.0),
+        ("frame", frame, Outer, 64.0, 54.0, 54.0),
+        // The counterexample: the cut loops are a shell around the void, which Ignore fills.
+        ("frame", frame, Ignore, 64.0, 54.0, 90.0),
+    ];
+    for (shape, paths, style, painted, visible, stale) in cases {
+        let mut doc = DwgReader::from_file(&sheets).expect("open").read().expect("read");
+        doc.add_entity(EntityType::Hatch(Box::new(Hatch { style, ..hatch(paths()) }))).expect("add hatch");
+        let name = format!("{shape}-{style:?}.dwg");
+        DwgWriter::write_to_file(ws.path().join(&name), &doc).expect("write dwg");
+        let script = r#"
+            return Object.fromEntries(["Model", "CUT"].map(layout => {
+                const doc = cad.open(file, { layout });
+                const [row] = doc.entities({ type: "HATCH" });
+                const [x0, y0, x1, y1] = row.bbox;
+                const box = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                const boundary_style = row.hatch.boundary_style;
+                const authored = { pattern: row.hatch.pattern, boundary_loops: row.hatch.boundary_loops };
+                const result = {
+                    area: row.area, bbox_area: (x1 - x0) * (y1 - y0),
+                    union: cad.booleanPolygons("union", [row], []).area,
+                    cut: cad.booleanPolygons("difference", box, [row]).area,
+                    roles: cad.booleanPolygons("union", {boundary_loops: row.hatch.boundary_loops}, []).area,
+                    stale: cad.booleanPolygons("union", {hatch: authored}, []).area,
+                    style: row.hatch.pattern.style, boundary_style: boundary_style ?? null,
+                };
+                doc.close();
+                return [layout, result];
+            }));
+        "#;
+        let got = eval(ws.path(), &format!("const file = {name:?};\n{script}"));
+        let style_name = format!("{style:?}");
+        for (layout, area, loops_style) in [("Model", painted, Value::Null), ("CUT", visible, json!("Normal"))] {
+            let row = &got[layout];
+            let label = format!("{name} {layout}");
+            for key in ["area", "union"] {
+                assert_close(&format!("{label} {key}"), number(row, key), area, 1e-8);
+            }
+            assert_close(&format!("{label} cut"), number(row, "cut"), number(row, "bbox_area") - area, 1e-8);
+            assert_eq!(row["style"], style_name.as_str(), "{label}: the authored style stays");
+            assert_eq!(row["boundary_style"], loops_style, "{label}");
+            if layout == "CUT" {
+                // The cut loops are disjoint shells with their holes, so their roles agree too.
+                assert_close(&format!("{label} roles"), number(row, "roles"), visible, 1e-8);
+                assert_close(&format!("{label} stale"), number(row, "stale"), stale, 1e-8);
+            } else {
+                assert_close(&format!("{label} stale"), number(row, "stale"), painted, 1e-8);
+            }
+        }
+    }
+}
+
+/// `boundary_style` wins over `pattern.style`, case-insensitively, also far from the origin;
+/// a null one falls back to `pattern.style`, and a value that names no style is refused.
+#[test]
+fn boolean_polygons_read_boundary_style_before_pattern_style() {
+    let ws = hermetic_tempdir();
+    let got = eval(ws.path(), r#"
+        const square = (x, y, w) => [[x, y], [x + w, y], [x + w, y + w], [x, y + w]];
+        const at = 1e9;
+        const boundary_loops = [
+            { points: square(at, 0, 10), role: "outer", index: 0 },
+            { points: square(at + 2, 2, 6).reverse(), role: "hole", index: 1, parent_index: 0 },
+        ];
+        const area = (boundary_style) => cad.booleanPolygons("union",
+            [{ hatch: { pattern: { style: "Ignore" }, boundary_style, boundary_loops } }], []).area;
+        const refused = (boundary_style) => {
+            try { area(boundary_style); return null; } catch (e) { return String(e.message || e); }
+        };
+        return {
+            resolved: area("Normal"), lower: area("normal"), outer: area("Outer"),
+            fallback: area(null), absent: area(undefined),
+            bad: refused("EvenOdd"), number: refused(0),
+        };
+    "#);
+    for (key, expected) in [("resolved", 64.0), ("lower", 64.0), ("outer", 64.0), ("fallback", 100.0), ("absent", 100.0)] {
+        assert_close(key, number(&got, key), expected, 1e-6);
+    }
+    for key in ["bad", "number"] {
+        let message = got[key].as_str().unwrap_or_else(|| panic!("{key} must be refused: {got}"));
+        assert!(message.contains("boundary_style"), "{key}: {message}");
+    }
 }
 
 #[test]
