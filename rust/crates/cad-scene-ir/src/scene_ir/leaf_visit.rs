@@ -1191,26 +1191,19 @@ impl<'a> BuildCtx<'a> {
             }
         }
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
-        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
-            let clean = self.decode_ctx.strip_mtext(raw_txt, "");
-            if clean.is_empty()
-                || !tx.is_finite()
-                || !ty.is_finite()
-                || self.proxy_banners.is_proxy_banner(&clean, &pf.class_name)
-            {
-                continue;
-            }
-            let (wx, wy) = leaf.mat.apply(*tx, *ty);
-            if !wx.is_finite() || !wy.is_finite() {
-                continue;
-            }
-            let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
-            let h_eff = h.max(1e-12);
-            let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
-            let tb = [wx, wy, wx + est_w, wy + h_eff];
+        // Render and inspect admit proxy texts by this same rule.
+        let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
+            let (tb, _) = custom_span_bbox_and_anchors(
+                &ann.text,
+                ann.anchor_world,
+                ann.height_world,
+                ann.rotation_rad,
+                (0.0, 0.0),
+            );
             res.bbox = merge_bbox_opt(res.bbox, Some(tb));
             res.emitted_texts = true;
-            let raw_text = raw_text_if_formatted(raw_txt, &clean);
+            let raw_text = raw_text_if_formatted(&pf.texts[ann.index].3, &ann.text);
             self.push_entity(
                 SceneEntity {
                     representation: Representation::ProxyText,
@@ -1220,16 +1213,16 @@ impl<'a> BuildCtx<'a> {
                     layer: leaf.layer.clone(),
                     space: leaf.space.to_string(),
                     block_path: Arc::clone(leaf.block_path),
-                    sub_id: Some(format!("t{t_idx}")),
+                    sub_id: Some(format!("t{}", ann.index)),
                     bbox: tb,
-                    text: Some(clean),
+                    text: Some(ann.text),
                     raw_text,
-                    points: vec![[wx, wy]],
+                    points: vec![ann.anchor_world],
                     length: 0.0,
                     area: 0.0,
                     closed: false,
-                    height: h,
-                    rotation_deg: 0.0,
+                    height: ann.height_world,
+                    rotation_deg: ann.rotation_rad.to_degrees(),
                     ..Default::default()
                 },
                 leaf.clips,

@@ -1356,29 +1356,19 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
-pub(crate) fn should_skip_proxy_stub_text(
-    trimmed: &str,
-    is_placeholder: bool,
-    has_polylines: bool,
-) -> bool {
-    !is_placeholder
-        && has_polylines
-        && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
-}
-
-pub(crate) fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
-    let raw = if th.is_finite() && th.abs() > 1e-12 {
-        th.abs() * scale_est
-    } else {
-        match bbox_h {
-            Some(bh) if bh.is_finite() && bh > 1e-12 => bh * 0.15,
-            _ => 0.0,
-        }
-    };
-    match bbox_h {
-        Some(bh) if bh.is_finite() && bh > 1e-12 => raw.min(bh * 0.25),
-        _ => raw,
-    }
+fn can_emit_text(e: &EntityType) -> bool {
+    matches!(
+        e,
+        EntityType::Text(_)
+            | EntityType::MText(_)
+            | EntityType::AttributeEntity(_)
+            | EntityType::Dimension(_)
+            | EntityType::Table(_)
+            | EntityType::MultiLeader(_)
+            | EntityType::Tolerance(_)
+            | EntityType::Unknown(_)
+            | EntityType::Extended(_)
+    )
 }
 
 fn resolve_entity_color(
@@ -3005,10 +2995,9 @@ impl<'a> RichBuildCtx<'a> {
     fn emit_proxy_real_graphics(
         &mut self,
         pf: &crate::fidelity_ext::ProxyFallback,
-        mat: SceneMat2D,
-        style_id: StyleId,
-        clip_id: Option<u32>,
+        ctx: &EmitCtx<'_>,
     ) -> (bool, bool) {
+        let &EmitCtx { mat, style_id, clip_id, .. } = ctx;
         if pf.is_placeholder || (pf.polylines.is_empty() && pf.texts.is_empty()) {
             return (false, false);
         }
@@ -3038,35 +3027,24 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
         }
-        let bbox_h = pf
-            .bounds
-            .map(|((_, y0), (_, y1))| (y1 - y0).abs() * mat.scale_est());
-        let has_polylines = !pf.polylines.is_empty();
-        for (tx, ty, th, txt) in &pf.texts {
-            let trimmed = txt.trim();
-            if trimmed.is_empty()
-                || self.proxy_banners.is_proxy_banner(trimmed, &pf.class_name)
-                || should_skip_proxy_stub_text(trimmed, pf.is_placeholder, has_polylines)
-            {
-                continue;
-            }
-            let (wx, wy) = mat.apply(*tx, *ty);
-            let h = cap_proxy_text_height(*th, mat.scale_est(), bbox_h);
+        // Inspect and scene IR admit proxy texts by this same rule.
+        let annotations = pf.annotations(&mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
             self.primitives.push(RichPrimitive::PositionedText(Box::new(
                 crate::rich_ir::PositionedTextData {
-                    text: trimmed.to_string(),
-                    anchor_world: [wx, wy],
-                    height_world: h,
+                    text: ann.text,
+                    anchor_world: ann.anchor_world,
+                    height_world: ann.display_height_world,
                     width_factor: 0.85,
-                    rotation_rad: 0.0,
+                    rotation_rad: ann.rotation_rad,
                     align_x: 0.0,
                     align_y: 0.0,
                     underlined: false,
                     primary_font: String::new(),
                     big_font: String::new(),
-                    etype: "PROXY",
-                    handle: None,
-                    is_label: false,
+                    etype: crate::proxy_text_etype(&pf.class_name),
+                    handle: ctx.handle_hex(),
+                    is_label: true,
                     label_group: None,
                     group_full_text: None,
                     group_anchor_world: None,
@@ -3385,19 +3363,7 @@ impl<'a> RichBuildCtx<'a> {
         let mat = SceneMat2D::projected(world);
 
         // Fast skip for `labels-json` text-only mode
-        if self.text_only
-            && !cad_kernel::is_insert(e)
-            && !matches!(
-                e,
-                EntityType::Text(_)
-                    | EntityType::MText(_)
-                    | EntityType::AttributeEntity(_)
-                    | EntityType::Dimension(_)
-                    | EntityType::Table(_)
-                    | EntityType::MultiLeader(_)
-                    | EntityType::Tolerance(_)
-            )
-        {
+        if self.text_only && !cad_kernel::is_insert(e) && !can_emit_text(e) {
             return self.skip_entity(e, "text_only");
         }
 
@@ -3588,20 +3554,7 @@ impl<'a> RichBuildCtx<'a> {
                 return;
             }
         }
-        if self.text_only
-            && !matches!(
-                e,
-                EntityType::Text(_)
-                    | EntityType::MText(_)
-                    | EntityType::AttributeEntity(_)
-                    | EntityType::Dimension(_)
-                    | EntityType::Table(_)
-                    | EntityType::MultiLeader(_)
-                    | EntityType::Tolerance(_)
-                    | EntityType::Unknown(_)
-                    | EntityType::Extended(_)
-            )
-        {
+        if self.text_only && !can_emit_text(e) {
             self.skip_entity(e, "text_only");
             return;
         }
@@ -5959,7 +5912,7 @@ impl<'a> RichBuildCtx<'a> {
                 // suppress decoded texts and real proxy strokes are never double-drawn.
                 let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &self.decode_ctx);
                 let (proxy_strokes, proxy_texts) = pf.as_ref().map_or((false, false), |p| {
-                    self.emit_proxy_real_graphics(p, mat, style_id, clip_id)
+                    self.emit_proxy_real_graphics(p, ctx)
                 });
                 let custom_ctx = CustomEmitCtx {
                     mat,
@@ -7983,6 +7936,8 @@ mod tests {
             block_protos: Default::default(),
         }
     }
+
+    mod proxy_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
