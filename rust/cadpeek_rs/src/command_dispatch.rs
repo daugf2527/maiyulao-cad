@@ -1276,7 +1276,7 @@ fn pyo3_inspect_in_request(
     let res = crate::inspect_doc_rs_with_aliases(
         path,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(layout).into_owned(),
         layout,
         auto_rotate,
         include_occluded,
@@ -2836,7 +2836,11 @@ pub fn execute_measure_symbols(
     }
     let returned = rep.symbols.len();
     let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
-    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
+    crate::dimensions_scale::append_pdf_degraded_reasons(
+        &mut degraded_reasons,
+        &cached.probe.for_layout(&active_layout),
+    );
     let degraded = rep.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);

@@ -530,10 +530,12 @@ fn polygons_from_hatch_obj(
     // Roles describe geometric nesting, independent of which loops actually
     // bound the fill. Keep role/parent parsing for legacy objects without a style.
     let style = hatch_loops_style(hatch_obj, label)?;
-    let mut rings = Vec::new();
-    let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
-        std::collections::HashMap::new();
-    let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
+    // `points` chords arcs for display. A loop with a `curve` is rebuilt from it as finely as
+    // the row's `area` was refined, so the union of one row measures that area. As when the
+    // area is refined, either every loop of the HATCH is rebuilt or none is.
+    let mut budget = crate::scene_ir::MAX_HATCH_CURVE_POINTS;
+    let mut refined = true;
+    let mut parsed = Vec::with_capacity(loops_arr.len());
     for (i, item) in loops_arr.iter().enumerate() {
         let Some(lp) = item.as_object() else {
             continue;
@@ -542,6 +544,26 @@ fn polygons_from_hatch_obj(
             continue;
         };
         let ring = parse_point_ring(pts_val, &format!("{label}.boundary_loops[{i}].points"))?;
+        let curve = parse_loop_curve(lp, &format!("{label}.boundary_loops[{i}].curve"))?;
+        let fine = match curve {
+            Some(curve) if refined => {
+                let fine = crate::scene_ir::hatch_curve_ring(&curve, &mut budget);
+                refined = fine.is_some();
+                fine
+            }
+            _ => None,
+        };
+        parsed.push((lp, ring, fine));
+    }
+    let mut rings = Vec::new();
+    let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
+        std::collections::HashMap::new();
+    let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
+    for (lp, ring, fine) in parsed {
+        let ring = match fine {
+            Some(fine) if refined => fine,
+            _ => ring,
+        };
         if ring.len() < 3 {
             continue;
         }
@@ -571,6 +593,22 @@ fn polygons_from_hatch_obj(
             OverlayPolygon { exterior, holes }
         })
         .collect())
+}
+
+/// The `curve` of a loop, `None` when it has none. Malformed edges are an error, like
+/// malformed `points`.
+fn parse_loop_curve(
+    lp: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Option<Vec<crate::entity_geom::hatch::HatchLoopEdge>>, CadError> {
+    let Some(raw) = lp.get("curve").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let curve: Vec<crate::entity_geom::hatch::HatchLoopEdge> =
+        serde_json::from_value(raw.clone()).map_err(|e| {
+            CadError::invalid_args(format!("{label} must be a list of lines and arcs: {e}"))
+        })?;
+    Ok((!curve.is_empty()).then_some(curve))
 }
 
 fn polygons_from_object(

@@ -692,3 +692,54 @@ def test_issue46_and_48_stitched_cjk_width_and_dimension_placeholder_parity(tmp_
     assert "L=100mm" in dim_texts
     assert "60" in dim_texts
     assert all("<>" not in (t or "") for t in dim_texts)
+
+
+# ---------------------------------------------------------------------------
+# Issue #1155: in-block constant ATTDEF anchor must use the full OCS normal + elevation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "tag,normal",
+    [
+        ("CZ", (0.0, 0.0, 1.0)),  # positive control: standard +Z
+        ("CNZ", (0.0, 0.0, -1.0)),  # positive control: mirrored -Z
+        ("CX", (1.0, 0.0, 0.0)),  # normal in the WCS XY plane (z = 0)
+        ("CT", (0.3, 0.4, 0.866)),  # oblique normal, non-zero X/Y components
+        ("CTS", (0.03, 0.04, 0.0866)),  # same oblique direction, non-unit length
+    ],
+)
+def test_issue1155_inspect_constant_attdef_full_ocs_normal_anchor(
+    tmp_path: Path,
+    tag: str,
+    normal: tuple[float, float, float],
+) -> None:
+    ins_pt = (60.0, 10.0, 0.0)
+    local = (3.0, 4.0, 2.0)  # ATTDEF group code 10 in its own OCS, non-zero elevation
+    doc = ezdxf.new("R2010")
+    blk = doc.blocks.new("B_" + tag)
+    ad = blk.add_attdef(tag, local, dxfattribs={"height": 1.0, "flags": 2, "extrusion": normal})
+    value = "VAL_" + tag
+    ad.dxf.text = value
+    blk.add_line((0.0, 0.0), (1.0, 0.0))
+    # Constant attribute: AutoCAD emits no ATTRIB on the INSERT.
+    doc.modelspace().add_blockref("B_" + tag, ins_pt)
+    p = tmp_path / f"const_attdef_{tag}.dxf"
+    doc.saveas(p)
+
+    lx, ly = _autocad_arbitrary_axis_ocs_to_wcs_xy(normal, *local)
+    exp_x, exp_y = ins_pt[0] + lx, ins_pt[1] + ly
+
+    ins = _run_cli("inspect", str(p), "--no-rotate", "--json")["inspect"]
+    hits = [t for t in ins["texts"] if t.get("text") == value]
+    assert len(hits) == 1, hits
+    assert float(hits[0]["x"]) == pytest.approx(exp_x, abs=1e-3)
+    assert float(hits[0]["y"]) == pytest.approx(exp_y, abs=1e-3)
+
+    # Cross-entry oracle: query must report the same anchor for the same constant ATTDEF.
+    qry = _run_cli("query", str(p), "--layout", "Model", "--include-points", "--json")
+    q_hits = [e for e in qry["entities"] if e.get("text") == value]
+    assert len(q_hits) == 1, q_hits
+    assert q_hits[0]["points"][0] == pytest.approx([exp_x, exp_y], abs=1e-3)
+    assert float(hits[0]["x"]) == pytest.approx(q_hits[0]["points"][0][0], abs=1e-3)
+    assert float(hits[0]["y"]) == pytest.approx(q_hits[0]["points"][0][1], abs=1e-3)

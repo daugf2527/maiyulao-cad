@@ -173,15 +173,17 @@ struct EmitCtx {
     /// Upper-cased linetype name -> its `d.linetype(...)` call, empty when it
     /// cannot be rebuilt (see `layer_linetype_opt`).
     linetype_defs: Vec<(String, String)>,
-    /// Upper-cased text style name -> its `d.textStyle(...)` call, empty when it
-    /// cannot be rebuilt (TrueType, oblique, fixed height, vertical, mirrored, etc.).
-    text_style_defs: Vec<(String, String)>,
+    /// Upper-cased text style name -> how replay rebuilds it (see `TextStyleRebuild`).
+    text_style_defs: Vec<(String, TextStyleRebuild)>,
 }
 
 impl EmitCtx {
-    /// `style` option for TEXT/MTEXT/ATTDEF. Standard needs none. A style that cannot
-    /// be rebuilt losslessly by `cad.Drawing.textStyle` is left out and counted
-    /// in `loss_report`.
+    /// `style` option for TEXT/MTEXT/ATTDEF. An entity on Standard (or with no
+    /// style, which DXF reads as Standard) needs no option, because replayed
+    /// entities default to Standard; the file's own Standard definition is
+    /// rebuilt up front by `emit_text_styles`. A style that cannot be rebuilt
+    /// losslessly by `cad.Drawing.textStyle`, Standard included, is left out
+    /// and counted in `loss_report`.
     fn entity_text_style_opt(&mut self, doc: &CadDocument, e: &EntityType) -> String {
         let raw = match e {
             EntityType::Text(t) => t.style.trim(),
@@ -189,12 +191,11 @@ impl EmitCtx {
             EntityType::AttributeDefinition(ad) => ad.text_style.trim(),
             _ => return String::new(),
         };
-        if raw.is_empty() || raw.eq_ignore_ascii_case("standard") {
-            return String::new();
-        }
-        let key = raw.to_ascii_uppercase();
-        match self.text_style_defs.iter().find(|(k, _)| *k == key) {
-            Some((_, def)) if !def.is_empty() => {
+        let is_standard = is_standard_text_style(raw);
+        let key = if is_standard { STANDARD_TEXT_STYLE_KEY.to_owned() } else { raw.to_ascii_uppercase() };
+        match self.text_style_defs.iter().find(|(k, _)| *k == key).map(|(_, r)| r) {
+            Some(TextStyleRebuild::DrawingDefault | TextStyleRebuild::Emitted(_)) if is_standard => String::new(),
+            Some(TextStyleRebuild::Emitted(_)) => {
                 let stored = doc.text_styles.get(raw).map_or(raw, |ts| ts.name.as_str());
                 format!(", style: {}", js_str(stored))
             }
@@ -969,13 +970,20 @@ struct DimEmitCtx<'a> {
     appearance: Appearance,
     /// `lineweight` / `linetype` options the dimension sets itself.
     stroke: &'a str,
+    /// The dimension's plane faces -Z (`ocs_mirrored`): its OCS angles read
+    /// mirrored in plan view.
+    mirrored: bool,
     entities_json: &'a mut Vec<Value>,
     code: &'a mut String,
 }
 
 fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
     let color_opt = ctx.appearance.js() + ctx.stroke;
-    let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
+    // DXF keeps the defining points (10/13/14) in WCS but the rotation (50) in
+    // the dimension's OCS (210). On a -Z plane OCS x is WCS -x, so the OCS angle
+    // θ measures along WCS 180° - θ, the convention of `text_plan_pose`.
+    let ocs_deg = dl.rotation.to_degrees();
+    let rot_deg = if ctx.mirrored { wrap_deg(180.0 - ocs_deg) } else { ocs_deg.rem_euclid(360.0) };
     let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
         rot_deg.to_radians()
     } else {
@@ -1104,23 +1112,47 @@ pub(super) fn decompile_dimension_entity(
     style: &super::decompiler_ext::ExtStyle<'_>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
-) -> bool {
+) -> Result<(), &'static str> {
+    let normal = d.base().normal;
+    let mirrored = ocs_mirrored(normal);
+    let start = entities_json.len();
+    // A tilted dimension is only recorded: its code goes to a scratch buffer.
+    let mut scratch = String::new();
     let mut ctx = DimEmitCtx {
         handle,
         layer,
         appearance: Appearance::new(&d.base().common, style.color),
         stroke: style.stroke,
-        entities_json,
-        code,
+        mirrored: mirrored == Some(true),
+        entities_json: &mut *entities_json,
+        code: if mirrored.is_some() { &mut *code } else { &mut scratch },
     };
+    let ok = dispatch_dimension(d, &mut ctx);
+    if mirrored.is_none() {
+        // `cad.Drawing` writes dimensions in plan view only, and flattening a
+        // tilted one changes what it measures. Its record keeps the stored
+        // values and carries its `normal`, like `curve_to_json`.
+        for rec in &mut entities_json[start..] {
+            rec["normal"] = json!([normal.x, normal.y, normal.z]);
+        }
+        return Err("Dimension(tilted_ocs)");
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("Dimension(unsupported)")
+    }
+}
+
+fn dispatch_dimension(d: &acadrust::entities::Dimension, ctx: &mut DimEmitCtx<'_>) -> bool {
     match d {
-        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, &mut ctx),
-        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, &mut ctx),
+        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, ctx),
+        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, ctx),
         acadrust::entities::Dimension::Radius(dr) => {
-            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, &mut ctx)
+            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, ctx)
         }
         acadrust::entities::Dimension::Diameter(dd) => {
-            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, &mut ctx)
+            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, ctx)
         }
         acadrust::entities::Dimension::Angular3Pt(da) => {
             super::decompiler_ext::decompile_angular_3pt_dim(
@@ -1128,8 +1160,8 @@ pub(super) fn decompile_dimension_entity(
                 ctx.handle,
                 ctx.layer,
                 (ctx.appearance, ctx.stroke),
-                ctx.entities_json,
-                ctx.code,
+                &mut *ctx.entities_json,
+                &mut *ctx.code,
             )
         }
         _ => false,
@@ -1415,6 +1447,71 @@ fn entity_linetype_names<'a>(
 /// vertical, mirrored, shape, annotative, xref-dependent, or invalid styles.
 fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let ts = doc.text_styles.get(name)?;
+    text_style_def_from(ts, ts.font_file.trim(), ts.big_font_file.trim(), false)
+}
+
+/// How replay gets a text style used by an emitted TEXT/MTEXT/ATTDEF back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TextStyleRebuild {
+    /// Standard as `new cad.Drawing(...)` already defines it; nothing to emit.
+    DrawingDefault,
+    /// Rebuilt by this `d.textStyle(...)` call, emitted before any entity.
+    Emitted(String),
+    /// Cannot be rebuilt losslessly; each entity on it is counted in loss_report.
+    Lost,
+}
+
+const STANDARD_TEXT_STYLE_KEY: &str = "STANDARD";
+
+/// DXF reads a missing or empty text style name as Standard.
+fn is_standard_text_style(name: &str) -> bool {
+    let name = name.trim();
+    name.is_empty() || name.eq_ignore_ascii_case(STANDARD_TEXT_STYLE_KEY)
+}
+
+/// The file's Standard compared with the one `cad.Drawing` creates
+/// (`drawing::settings::apply_default_standard_text_style`). A redefined
+/// Standard (another font or bigfont, a width factor other than 1) is emitted
+/// as `d.textStyle("Standard", ...)`, which updates the Drawing's Standard in
+/// place; one `d.textStyle` cannot express (TrueType, oblique, fixed height,
+/// ...) is `Lost`. A Standard with neither SHX nor TrueType font gets the same
+/// fallback the loaders give it (`restore_default_standard_text_style_if_empty`).
+fn standard_text_style_rebuild(doc: &CadDocument) -> TextStyleRebuild {
+    use crate::drawing::settings::{DEFAULT_STANDARD_BIGFONT_FILE, DEFAULT_STANDARD_FONT_FILE};
+    let Some(ts) = doc.text_styles.get("Standard") else {
+        return TextStyleRebuild::DrawingDefault;
+    };
+    let (font, bigfont) = {
+        let font = ts.font_file.trim();
+        let bigfont = ts.big_font_file.trim();
+        if font.is_empty() && ts.true_type_font.trim().is_empty() {
+            let bigfont = if bigfont.is_empty() { DEFAULT_STANDARD_BIGFONT_FILE } else { bigfont };
+            (DEFAULT_STANDARD_FONT_FILE, bigfont)
+        } else {
+            (font, bigfont)
+        }
+    };
+    let Some(def) = text_style_def_from(ts, font, bigfont, true) else {
+        return TextStyleRebuild::Lost;
+    };
+    let is_default = font.eq_ignore_ascii_case(DEFAULT_STANDARD_FONT_FILE)
+        && bigfont.eq_ignore_ascii_case(DEFAULT_STANDARD_BIGFONT_FILE)
+        && finite_parameter(ts.width_factor) == Some(1.0);
+    if is_default {
+        TextStyleRebuild::DrawingDefault
+    } else {
+        TextStyleRebuild::Emitted(def)
+    }
+}
+
+/// `explicit_bigfont` writes `bigfont_file` even when empty, so updating an
+/// existing style (Standard) clears a bigfont the replay Drawing set by default.
+fn text_style_def_from(
+    ts: &acadrust::tables::TextStyle,
+    font_file: &str,
+    bigfont: &str,
+    explicit_bigfont: bool,
+) -> Option<String> {
     if !crate::drawing::valid_name(&ts.name)
         || ts.is_shape_file
         || ts.xref_dependent
@@ -1430,7 +1527,6 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     {
         return None;
     }
-    let font_file = ts.font_file.trim();
     if font_file.is_empty() {
         return None;
     }
@@ -1439,8 +1535,7 @@ fn text_style_def_js(doc: &CadDocument, name: &str) -> Option<String> {
         return None;
     }
     let mut fields = vec![format!("font_file: {}", js_str(font_file))];
-    let bigfont = ts.big_font_file.trim();
-    if !bigfont.is_empty() {
+    if explicit_bigfont || !bigfont.is_empty() {
         fields.push(format!("bigfont_file: {}", js_str(bigfont)));
     }
     if (wf - 1.0).abs() > 0.0 {
@@ -1466,7 +1561,7 @@ fn entity_text_style_names<'a>(
             EntityType::AttributeDefinition(ad) => Some(ad.text_style.trim()),
             _ => None,
         }
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("standard"))
+        .map(|s| if is_standard_text_style(s) { "Standard" } else { s })
     };
     let mut names: Vec<&str> = entities.iter().filter_map(|e| style_of(e)).collect();
     let referenced: HashSet<String> =
@@ -1486,7 +1581,8 @@ fn entity_text_style_names<'a>(
                 .filter_map(style_of),
         );
     }
-    names.sort_unstable();
+    // Standard first, so the style cap never drops it.
+    names.sort_unstable_by_key(|s| (!is_standard_text_style(s), *s));
     names.dedup();
     names
 }
@@ -1496,26 +1592,31 @@ fn emit_text_styles(
     names: &[&str],
     code: &mut String,
     include_code: bool,
-) -> Vec<(String, String)> {
-    let mut defs: Vec<(String, String)> = Vec::new();
+) -> Vec<(String, TextStyleRebuild)> {
+    let mut defs: Vec<(String, TextStyleRebuild)> = Vec::new();
     let mut emitted = 0usize;
     for &name in names {
         let key = name.to_ascii_uppercase();
         if defs.iter().any(|(k, _)| *k == key) {
             continue;
         }
-        let def = if emitted < MAX_EMITTED_TEXT_STYLES {
-            text_style_def_js(doc, name).unwrap_or_default()
+        let rebuild = if is_standard_text_style(name) {
+            standard_text_style_rebuild(doc)
         } else {
-            String::new()
+            text_style_def_js(doc, name).map_or(TextStyleRebuild::Lost, TextStyleRebuild::Emitted)
         };
-        if !def.is_empty() {
-            emitted += 1;
-            if include_code {
-                let _ = writeln!(code, "{def}");
+        let rebuild = match rebuild {
+            TextStyleRebuild::Emitted(def) if emitted < MAX_EMITTED_TEXT_STYLES => {
+                emitted += 1;
+                if include_code {
+                    let _ = writeln!(code, "{def}");
+                }
+                TextStyleRebuild::Emitted(def)
             }
-        }
-        defs.push((key, def));
+            TextStyleRebuild::Emitted(_) => TextStyleRebuild::Lost,
+            other => other,
+        };
+        defs.push((key, rebuild));
     }
     defs
 }
@@ -1841,10 +1942,9 @@ fn emit_single_entity(
             if let Some(list) = entities_json.as_mut() {
                 list.extend(tmp);
             }
-            if ok {
-                ctx.emitted_count += 1;
-            } else {
-                ctx.skip("Dimension(unsupported)");
+            match ok {
+                Ok(()) => ctx.emitted_count += 1,
+                Err(reason) => ctx.skip(reason),
             }
         }
         other => {
@@ -1971,22 +2071,25 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attrs_opt = if attrs.is_empty() {
-        String::new()
+    let attdefs = ctx.block_attdefs.get(&block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(&block_key)
+        && attdefs.is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)))
+    {
+        (format!(", attrs: {}", json!(attrs)), None)
     } else {
-        let can_attach = attrs_valid
-            && !ctx.bad_attdef_blocks.contains(&block_key)
-            && ctx
-                .block_attdefs
-                .get(&block_key)
-                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
-        if can_attach {
-            format!(", attrs: {}", json!(attrs))
-        } else {
-            ctx.skip("Insert(attributes)");
-            String::new()
-        }
+        (String::new(), Some("Insert(attributes)"))
     };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Rejected attrs are already a loss.
+    let attr_loss = attr_loss.or_else(|| {
+        attdefs
+            .is_some_and(|defs| defs.len() > attr_upper.len())
+            .then_some("Insert(attribute_set)")
+    });
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
@@ -2017,6 +2120,11 @@ fn emit_insert_or_skip(
         }
         let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
         ctx.skip("Insert(array_flattened)");
+    }
+    // Attribute loss exists only for an INSERT that replay actually creates;
+    // a grid dropped above keeps its single invalid_transform reason.
+    if let Some(reason) = attr_loss {
+        ctx.skip(reason);
     }
     count
 }

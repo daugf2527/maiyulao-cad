@@ -1846,6 +1846,7 @@ pub struct CollectedSceneAreaInputs<'a> {
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
         if r.starts_with("invalid_plot_paper_units") {
             reasons.push(r.clone());
@@ -2875,7 +2876,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
-    let mut used_curve_approx = false;
+    let mut used_curve_approx = scene.projection_errors.iter().any(|r| r.starts_with("helix_"));
     let mut trace_overlay_calls = 0usize;
     let mut clip_area = None;
 

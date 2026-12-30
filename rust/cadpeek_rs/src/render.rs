@@ -233,13 +233,14 @@ pub(crate) use cad_shx::cached_shx_registry;
 pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
-    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    let mut m = HashMap::with_capacity(doc.text_styles.len() + 1);
     for ts in doc.text_styles.iter() {
         m.insert(
             ts.name.to_ascii_lowercase(),
             (ts.font_file.clone(), ts.big_font_file.clone()),
         );
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut m);
     m
 }
 
@@ -4351,7 +4352,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
 fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
         path,
@@ -4359,6 +4360,8 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         opts.auto_rotate,
         opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
     let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
@@ -4449,6 +4452,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -4674,10 +4678,25 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn text_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.big_font_file = "gbcbig.shx".to_string();
+        }
+        let m = build_text_style_font_map(&doc);
+        let want = ("tssdeng.shx".to_string(), "gbcbig.shx".to_string());
+        assert_eq!(m.get(""), Some(&want));
+        assert_eq!(m.get("standard"), Some(&want));
+        assert_eq!(crate::inspect_engine::resolve_primary_style_font(&m, ""), "tssdeng.shx");
+    }
 
     #[test]
     fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {
