@@ -1042,14 +1042,20 @@ fn dynamic_space_name(raw: &str) -> Option<String> {
 }
 
 /// Returns `true` when an entity with finite coordinates represents degenerate conic geometry
-/// (zero/negative-radius `CIRCLE`/`ARC` or zero-axis `ELLIPSE`) that downstream projection
-/// pipelines silently drop.
+/// (zero/negative-radius `CIRCLE`/`ARC`, zero-axis `ELLIPSE`, or an `ARC`/`ELLIPSE` whose
+/// start/end parameters yield no sweep) that downstream projection pipelines silently drop.
+///
+/// The sweep test reuses [`cad_kernel::transform::positive_sweep`], the exact predicate the
+/// projection layer (`place_axes`) applies, so this registry cannot drift from what is dropped.
 pub fn entity_is_degenerate_dropped(e: &EntityType) -> bool {
+    use cad_kernel::transform::positive_sweep;
     match e {
         EntityType::Circle(c) => c.radius <= 0.0,
-        EntityType::Arc(a) => a.radius <= 0.0,
+        EntityType::Arc(a) => a.radius <= 0.0 || positive_sweep(a.start_angle, a.end_angle).is_none(),
         EntityType::Ellipse(el) => {
-            if el.minor_axis_ratio <= 0.0 {
+            if el.minor_axis_ratio <= 0.0
+                || positive_sweep(el.start_parameter, el.end_parameter).is_none()
+            {
                 return true;
             }
             let maj_len = el
@@ -3066,6 +3072,47 @@ mod tests {
         assert_eq!(probe.invalid_entities, 0);
         assert_eq!(probe.degenerate_entities_dropped(), 3);
         assert_eq!(probe.degenerate_entity_samples().len(), 3);
+    }
+
+    /// Issue #1225: an `ARC`/`ELLIPSE` with a valid radius/axis but equal start/end parameters
+    /// has no sweep, so `positive_sweep` drops it in projection; the probe must register it.
+    /// Full turns, tiny-but-nonzero sweeps and wrap-around arcs stay representable.
+    #[test]
+    fn zero_sweep_arcs_and_ellipses_are_counted_as_degenerate_dropped() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+            "0\nSECTION\n2\nENTITIES\n",
+            // Degenerate: equal start/end angle (30 == 30) and equal 0 == 0.
+            "0\nARC\n5\nB1\n8\n0\n10\n50\n20\n50\n30\n0\n40\n10\n50\n30\n51\n30\n",
+            "0\nARC\n5\nB2\n8\n0\n10\n0\n20\n0\n30\n0\n40\n5\n50\n0\n51\n0\n",
+            // Degenerate: equal start/end parameter on a valid ellipse.
+            "0\nELLIPSE\n5\nB3\n8\n0\n100\nAcDbEntity\n100\nAcDbEllipse\n",
+            "10\n0\n20\n0\n30\n0\n11\n20\n21\n0\n31\n0\n40\n0.5\n41\n1.0\n42\n1.0\n",
+            // Valid controls: full turn, wrap-around, tiny sweep, full ellipse, partial ellipse.
+            "0\nARC\n5\nC1\n8\n0\n10\n0\n20\n0\n30\n0\n40\n5\n50\n0\n51\n360\n",
+            "0\nARC\n5\nC2\n8\n0\n10\n0\n20\n0\n30\n0\n40\n5\n50\n350\n51\n10\n",
+            "0\nARC\n5\nC3\n8\n0\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30.001\n",
+            "0\nELLIPSE\n5\nC4\n8\n0\n100\nAcDbEntity\n100\nAcDbEllipse\n",
+            "10\n0\n20\n0\n30\n0\n11\n20\n21\n0\n31\n0\n40\n0.5\n41\n0.0\n42\n6.283185307179586\n",
+            "0\nELLIPSE\n5\nC5\n8\n0\n100\nAcDbEntity\n100\nAcDbEllipse\n",
+            "10\n0\n20\n0\n30\n0\n11\n20\n21\n0\n31\n0\n40\n0.5\n41\n1.0\n42\n2.0\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("zero_sweep_conic.dxf");
+        fs::write(&p, dxf).unwrap();
+        let (doc, probe) = load_cad_doc(&p).unwrap();
+        assert_eq!(probe.invalid_entities, 0);
+        assert_eq!(probe.degenerate_entities_dropped(), 3);
+        let mut samples = probe.degenerate_entity_samples();
+        samples.sort();
+        assert_eq!(samples, vec!["B1:ARC", "B2:ARC", "B3:ELLIPSE"]);
+        // Registry must agree with the projection layer entity by entity.
+        let ident = cad_kernel::transform::Mat4::IDENTITY;
+        for e in doc.entities() {
+            let dropped = cad_kernel::entity_geom::conic::extract_conic(e, &ident).is_none();
+            assert_eq!(entity_is_degenerate_dropped(e), dropped, "{:X}", e.common().handle.value());
+        }
     }
 
     #[test]
