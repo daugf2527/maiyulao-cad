@@ -2373,12 +2373,18 @@ pub(super) fn finalize_viewport_suffix(
                 && p[1] <= vp_box[3]
                 && vp_clip.as_ref().is_none_or(|clip| clip.passes(p[0], p[1]))
         };
-        if ent.representation == Representation::TextAnchor {
-            let any_ok = ent.points.iter().copied().any(pt_in_vp);
-            if any_ok {
+        let whole_row = match ent.representation {
+            Representation::TextAnchor => Some(ent.points.iter().copied().any(pt_in_vp)),
+            // One measurement over an unordered point cloud, never a stroke to cut into
+            // rows priced by a chained length (#1337): kept whole with its measurement.
+            Representation::Dimension => Some(point_cloud_meets_masks(&ent.points, &masks)),
+            _ => None,
+        };
+        if let Some(shown) = whole_row {
+            if shown {
                 rescale_vp_entity(ent);
             }
-            return any_ok;
+            return shown;
         }
         if ent.points.len() == 1 {
             let pt_ok = pt_in_vp(ent.points[0]);
@@ -2424,6 +2430,22 @@ pub(super) fn finalize_viewport_suffix(
             scale: spec.vp_scale,
         });
     }
+}
+
+/// `dimension_bbox_points_2d` gathers the text middle, the definition points and the
+/// corners of every `*D` block child, so all a DIMENSION draws lies inside the convex hull
+/// of its points. A hull that meets a visible viewport mask never drops a dimension drawn
+/// in the viewport, and unlike chaining the points it does not depend on their order. A
+/// hull that collapses to a segment or a point still meets a mask through its boundary.
+fn point_cloud_meets_masks(points: &[[f64; 2]], masks: &[&[[f64; 2]]]) -> bool {
+    use geo::{ConvexHull, Intersects, LineString, MultiPoint, Polygon};
+    if points.is_empty() {
+        return false;
+    }
+    let hull = MultiPoint::<f64>::from(points.to_vec()).convex_hull();
+    masks.iter().filter(|mask| mask.len() >= 3).any(|mask| {
+        hull.intersects(&Polygon::new(LineString::<f64>::from(mask.to_vec()), Vec::new()))
+    })
 }
 
 /// Cut a filled row (a HATCH or a REGION face) to the visible part of a viewport. Every
@@ -2632,5 +2654,47 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod dimension_viewport_tests {
+    use super::point_cloud_meets_masks;
+
+    const VP: [[f64; 2]; 4] = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+
+    fn meets(points: &[[f64; 2]]) -> bool {
+        point_cloud_meets_masks(points, &[&VP[..]])
+    }
+
+    #[test]
+    fn a_dimension_cut_by_the_viewport_edge_is_shown() {
+        assert!(meets(&[[5., 5.], [15., 5.], [20., 8.]]));
+        // Touching the frame counts, as it does for a text anchor.
+        assert!(meets(&[[10., 5.], [20., 5.], [20., 9.]]));
+    }
+
+    #[test]
+    fn a_dimension_spanning_the_viewport_without_a_point_inside_is_shown() {
+        // The extension lines and the text are outside, the dimension line crosses.
+        assert!(meets(&[[-20., 4.], [-20., 6.], [30., 4.], [30., 6.]]));
+        // A hull that collapses to a segment still crosses the viewport.
+        assert!(meets(&[[-20., 5.], [30., 5.], [40., 5.]]));
+        assert!(meets(&[[-20., 5.], [30., 5.]]));
+        // The whole viewport inside the hull of the points.
+        assert!(meets(&[[-50., -50.], [60., -50.], [60., 60.], [-50., 60.]]));
+    }
+
+    #[test]
+    fn a_dimension_whose_hull_misses_the_viewport_is_dropped() {
+        assert!(!meets(&[[11., 0.], [20., 0.], [20., 10.], [11., 10.]]));
+        // The bounding box of the cloud overlaps the frame, its hull passes the corner.
+        assert!(!meets(&[[-5., 3.], [3., -5.], [-4., -4.]]));
+        assert!(!meets(&[[-5., 3.], [3., -5.]]));
+        assert!(!meets(&[[-1., 5.]]));
+        assert!(!meets(&[]));
+        assert!(!point_cloud_meets_masks(&[[5., 5.]], &[]));
+        // A degenerate mask is not a visible region.
+        assert!(!point_cloud_meets_masks(&[[5., 5.]], &[&VP[..2]]));
     }
 }
