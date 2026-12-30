@@ -2714,4 +2714,106 @@ mod tests {
         assert!(!is_non_axis_layer_name("AXIS"));
         assert!(!is_non_axis_layer_name("A-GRID"));
     }
+
+    fn locator_axis(label: &str, orientation: &'static str, coord: f64) -> AxisLine {
+        AxisLine {
+            label: label.to_string(),
+            orientation,
+            coord,
+            span: [-500.0, 4500.0],
+            layer: "AXIS".to_string(),
+            bubble_centers: vec![],
+        }
+    }
+
+    fn locator_grid(x_axes: Vec<AxisLine>, y_axes: Vec<AxisLine>) -> AxisGrid {
+        let mut grid = AxisGrid {
+            ok: true,
+            layout: "Model".to_string(),
+            x_axes,
+            y_axes,
+            oblique_axes: vec![],
+            arc_axes: vec![],
+            intersections: vec![],
+            span_bbox: None,
+            inferred_from_bubbles: false,
+            degradation: cad_kernel::DegradationMeta::new(),
+        };
+        grid.rebuild_intersections_and_span();
+        grid
+    }
+
+    fn located_desc(grid: &AxisGrid, x: f64, y: f64) -> Option<String> {
+        grid.locate_point(x, y).map(|loc| loc.description)
+    }
+
+    /// #1098 item 2 / #1099: a grid with a single Cartesian direction must describe only the
+    /// resolved direction, never a fictitious `?轴` crossing with a zero distance.
+    #[test]
+    fn test_locate_point_single_direction_omits_missing_axis() {
+        let x_only = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![],
+        );
+        assert_eq!(located_desc(&x_only, 3240.0, 100.0).as_deref(), Some("1-2轴 (距1轴 +3240)"));
+        assert_eq!(located_desc(&x_only, 4000.0, -900.0).as_deref(), Some("2轴"));
+        assert_eq!(located_desc(&x_only, -250.0, 7.0).as_deref(), Some("<1轴 (距1轴 -250)"));
+        assert_eq!(located_desc(&x_only, 4500.5, 7.0).as_deref(), Some(">2轴 (距2轴 +500.5)"));
+
+        let y_only = locator_grid(
+            vec![],
+            vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
+        );
+        let loc = y_only.locate_point(999.0, 1200.0).unwrap();
+        assert_eq!(loc.description, "A-B轴 (距A轴 +1200)");
+        // Structured fields keep the established missing-direction sentinel for JSON compatibility.
+        assert_eq!((loc.x_interval.as_str(), loc.x_ref.as_str(), loc.x_offset), ("?", "?", 0.0));
+        assert_eq!((loc.y_interval.as_str(), loc.y_ref.as_str()), ("A-B", "A"));
+        assert!((loc.y_offset - 1200.0).abs() < 1e-9);
+        assert_eq!(located_desc(&y_only, -40.0, 3004.0).as_deref(), Some("B轴"));
+        assert_eq!(located_desc(&y_only, 0.0, 3500.0).as_deref(), Some(">B轴 (距B轴 +500)"));
+
+        // A lone axis line has zero span: only an exact hit snaps, anything else keeps its distance.
+        let single = locator_grid(vec![locator_axis("1", "vertical", 0.0)], vec![]);
+        assert_eq!(located_desc(&single, 0.0, 5.0).as_deref(), Some("1轴"));
+        assert_eq!(located_desc(&single, 12.5, 5.0).as_deref(), Some(">1轴 (距1轴 +12.5)"));
+        assert_eq!(located_desc(&single, -12.5, 5.0).as_deref(), Some("<1轴 (距1轴 -12.5)"));
+        for desc in [
+            located_desc(&x_only, 3240.0, 100.0),
+            located_desc(&y_only, 999.0, 1200.0),
+            located_desc(&single, 12.5, 5.0),
+        ] {
+            let desc = desc.unwrap();
+            assert!(!desc.contains('?') && !desc.contains('交'), "desc={desc}");
+        }
+    }
+
+    #[test]
+    fn test_locate_point_without_cartesian_axes_is_none_and_two_directions_unchanged() {
+        let mut oblique_only = locator_grid(vec![], vec![]);
+        oblique_only.oblique_axes.push(ObliqueAxisLine {
+            label: "1/A".to_string(),
+            angle_deg: 30.0,
+            p0: [0.0, 0.0],
+            p1: [3000.0, 1732.0],
+            layer: "AXIS".to_string(),
+        });
+        assert!(oblique_only.has_grid());
+        assert!(oblique_only.locate_point(100.0, 100.0).is_none());
+        assert!(locator_grid(vec![], vec![]).locate_point(0.0, 0.0).is_none());
+
+        let both = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
+        );
+        assert_eq!(located_desc(&both, 4000.0, 0.0).as_deref(), Some("2轴交A轴"));
+        assert_eq!(
+            located_desc(&both, 3240.0, 100.0).as_deref(),
+            Some("1-2轴交A-B轴 (距1轴 +3240, 距A轴 +100)")
+        );
+        assert_eq!(
+            located_desc(&both, -250.0, 3500.0).as_deref(),
+            Some("<1轴交>B轴 (距1轴 -250, 距B轴 +500)")
+        );
+    }
 }
