@@ -5,8 +5,10 @@ boundary in OCS and extrusion (0, 0, -1).
 """
 
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 
 import pytest
@@ -123,3 +125,69 @@ def test_a_tilted_hatch_is_counted_as_skipped(tmp_path):
     assert got["loss_report"]["skipped_by_type"] == {"Hatch(tilted_ocs)": 2}, got["loss_report"]
     hatches = [line for line in got["code"].splitlines() if ".hatch(" in line]
     assert len(hatches) == 1 and "[-5.0,5.0]" in hatches[0], hatches
+
+
+def _svg_paths(binary, drawing):
+    svg = drawing.with_suffix(".svg")
+    subprocess.run([binary, "render", str(drawing), "-o", str(svg), "--no-rotate"],
+                   check=True, capture_output=True, timeout=120)
+    return [sorted(float(n) for n in re.findall(r"-?\d+(?:\.\d+)?(?:e-?\d+)?", d))
+            for d in re.findall(r' d="([^"]+)"', svg.read_text())]
+
+
+def _patterned(doc, extrusion, name, scale, angle, x):
+    h = doc.modelspace().add_hatch(dxfattribs={"extrusion": extrusion})
+    h.paths.add_polyline_path([(x, 0), (x + 50, 0), (x + 50, 40), (x, 40)], is_closed=True)
+    h.set_pattern_fill(name, scale=scale, angle=angle)
+    return h
+
+
+# ezdxf writes its own acad.pat / acadiso.pat lines: BRICK has three families
+# (not the two of the built-in table), an imperial drawing gets ANSI31 0.125
+# apart. The scene draws those decoded lines on either plane.
+@pytest.mark.parametrize("extrusion", [(0, 0, 1), (0, 0, -1)], ids=["plan", "mirrored"])
+@pytest.mark.parametrize(("name", "scale", "angle", "measurement"),
+                         [("BRICK", 2, 30, 1), ("ANSI31", 2, 30, 0), ("AR-CONC", 0.1, -40, 1),
+                          ("AR-B816", 1e3, 75, 1)],
+                         ids=["own-brick", "imperial-ansi31", "tiny-ar-conc", "huge-ar-b816"])
+def test_a_predefined_pattern_replays_the_lines_the_scene_draws(tmp_path, extrusion, name, scale,
+                                                                angle, measurement):
+    binary = _binary()
+    doc = ezdxf.new("R2010")
+    doc.header["$MEASUREMENT"] = measurement
+    _patterned(doc, extrusion, name, scale, angle, 1e6 if scale > 100 else 0)
+    doc.saveas(tmp_path / "source.dxf")
+    got = _eval(binary, tmp_path, 'return cad.open("source.dxf").decompile();')
+    assert got["loss_report"]["skipped_count"] == 0, got["loss_report"]
+    hatch = [line for line in got["code"].splitlines() if ".hatch(" in line]
+    assert len(hatch) == 1 and f'"pattern":"{name}"' in hatch[0] and "pattern_lines" in hatch[0], hatch
+    assert _eval(binary, tmp_path, got["code"] + '\nreturn d.save("copy.dxf").ok;') is True
+    before, after = _svg_paths(binary, tmp_path / "source.dxf"), _svg_paths(binary, tmp_path / "copy.dxf")
+    assert [len(p) for p in after] == [len(p) for p in before]
+    # The SVG writes two decimals; allow one unit in the last place.
+    for b, a in zip(before, after):
+        assert a == pytest.approx(b, rel=0, abs=0.011)
+
+
+# Decoded lines replay cannot take, or a non-finite pattern angle: a predefined
+# name still replays on either plane, from acad.pat at the hatch's scale.
+@pytest.mark.parametrize("extrusion", [(0, 0, 1), (0, 0, -1)], ids=["plan", "mirrored"])
+@pytest.mark.parametrize("defect", ["nan-line", "nan-angle-no-lines"])
+def test_a_predefined_pattern_with_unusable_values_still_replays(tmp_path, extrusion, defect):
+    binary = _binary()
+    doc = ezdxf.new("R2010")
+    h = _patterned(doc, extrusion, "ANSI31", 2, 30, 0)
+    if defect == "nan-line":
+        h.pattern.lines[0].angle = math.nan
+    else:
+        h.pattern.lines.clear()
+        h.dxf.pattern_angle = math.nan
+    doc.saveas(tmp_path / "source.dxf")
+    got = _eval(binary, tmp_path, 'return cad.open("source.dxf").decompile();')
+    assert got["loss_report"]["skipped_count"] == 0, got["loss_report"]
+    hatch = [line for line in got["code"].splitlines() if ".hatch(" in line]
+    assert len(hatch) == 1 and "pattern_lines" in hatch[0] and "null" not in hatch[0], hatch
+    options = json.loads("[" + hatch[0][len("d.hatch("):-2] + "]")[1]
+    assert all(math.isfinite(line["angle_deg"]) for line in options["pattern_lines"]), options
+    assert _eval(binary, tmp_path, got["code"] + '\nreturn d.save("copy.dxf").ok;') is True
+    assert _scene(binary, tmp_path / "copy.dxf") == _scene(binary, tmp_path / "source.dxf")

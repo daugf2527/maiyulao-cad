@@ -331,6 +331,26 @@ fn builtin(name: &str, scale: f64, angle: f64) -> Vec<HatchPatternLine> {
     cad_kernel::hatch_patterns::builtin_pat_lines(name, scale, angle).expect("acad.pat name")
 }
 
+/// The `acad.pat` lines the renderer draws a predefined pattern stored without
+/// lines with: at the hatch's own scale and angle, moved to its pattern origin.
+fn placed_builtin(h: &Hatch) -> Vec<HatchPatternLine> {
+    let origin = h.pattern_origin();
+    let mut lines = builtin(&h.pattern.name, h.pattern_scale, h.pattern_angle);
+    for line in &mut lines {
+        line.base_point = line.base_point + origin;
+    }
+    lines
+}
+
+/// The definition lines the scene draws `h` with, in its OCS.
+fn scene_lines(h: &Hatch) -> Vec<HatchPatternLine> {
+    if h.pattern.lines.is_empty() {
+        placed_builtin(h)
+    } else {
+        h.pattern.lines.clone()
+    }
+}
+
 fn is_plan(n: Vector3) -> bool {
     n.x == 0.0 && n.y == 0.0 && n.z == 1.0
 }
@@ -341,16 +361,18 @@ fn assert_turn(a: f64, b: f64, case: &str) {
     assert!(turn.min(TAU - turn) <= 1e-9, "{case}: {a} vs {b}");
 }
 
-/// The lines `M·L` of a pattern `L` mirrored across the Y axis.
+/// `copy` holds the lines `source`, or with `mirrored` their mirror `M·L`
+/// across the Y axis.
 #[track_caller]
-fn assert_mirrored_lines(copy: &[HatchPatternLine], source: &[HatchPatternLine], case: &str) {
+fn assert_lines(copy: &[HatchPatternLine], source: &[HatchPatternLine], mirrored: bool, case: &str) {
     assert_eq!(copy.len(), source.len(), "{case}");
+    let sign = if mirrored { -1.0 } else { 1.0 };
     for (a, b) in copy.iter().zip(source) {
-        assert_turn(a.angle, PI - b.angle, case);
+        assert_turn(a.angle, if mirrored { PI - b.angle } else { b.angle }, case);
         let size = b.base_point.x.hypot(b.base_point.y) + b.offset.x.hypot(b.offset.y);
-        assert_close(a.base_point.x, -b.base_point.x, size, case);
+        assert_close(a.base_point.x, sign * b.base_point.x, size, case);
         assert_close(a.base_point.y, b.base_point.y, size, case);
-        assert_close(a.offset.x, -b.offset.x, size, case);
+        assert_close(a.offset.x, sign * b.offset.x, size, case);
         assert_close(a.offset.y, b.offset.y, size, case);
         assert_eq!(a.dash_lengths.len(), b.dash_lengths.len(), "{case}");
         for (x, y) in a.dash_lengths.iter().zip(&b.dash_lengths) {
@@ -384,8 +406,6 @@ fn mirrored_pattern_lines_and_gradients_are_written_in_plan_view() {
         patterned("AR-CONC", builtin("AR-CONC", 1.0, 0.0), 1e-3, -40.0, MIRRORED),
         patterned("AR-B816", builtin("AR-B816", 1.0, 0.0), 1e3, 75.0, MIRRORED),
         shaded,
-        // A +Z hatch keeps writing its pattern by name.
-        patterned("BRICK", builtin("BRICK", 1.0, 0.0), 2.0, 30.0, [0.0, 0.0, 1.0]),
     ];
     let source_path = ws.path().join("source.dxf");
     write(&source_path, hatches);
@@ -393,24 +413,119 @@ fn mirrored_pattern_lines_and_gradients_are_written_in_plan_view() {
     let got = round_trip(ws.path());
     assert_eq!(got["loss_report"]["skipped_count"], 0, "{}", got["loss_report"]);
     let code: Vec<&str> = got["code"].as_str().unwrap().lines().filter(|l| l.starts_with("d.hatch(")).collect();
-    assert_eq!(code.len(), 7, "{code:?}");
+    assert_eq!(code.len(), 6, "{code:?}");
     assert!(code[..5].iter().all(|l| l.contains("pattern_lines")), "{code:?}");
-    assert!(!code[6].contains("pattern_lines"), "{}", code[6]);
     let copy = read_hatches(&ws.path().join("copy.dxf"));
-    assert_eq!(copy.len(), 7);
+    assert_eq!(copy.len(), 6);
     for (i, (a, b)) in copy.iter().zip(&source).enumerate().take(5) {
         let case = format!("hatch {i} {}", b.pattern.name);
         assert_eq!(a.pattern.name, b.pattern.name, "{case}");
         assert!(!a.is_solid && is_plan(a.normal), "{case}");
         assert_close(a.pattern_scale, b.pattern_scale, b.pattern_scale, &case);
         assert_turn(a.pattern_angle, -b.pattern_angle, &case);
-        let stored = if b.pattern.lines.is_empty() {
-            builtin(&b.pattern.name, b.pattern_scale, b.pattern_angle)
-        } else {
-            b.pattern.lines.clone()
-        };
-        assert_mirrored_lines(&a.pattern.lines, &stored, &case);
+        assert_lines(&a.pattern.lines, &scene_lines(b), true, &case);
     }
     assert_turn(copy[5].gradient_color.angle, PI - source[5].gradient_color.angle, "gradient");
-    assert!(!copy[6].is_solid && copy[6].pattern.name == "BRICK" && is_plan(copy[6].normal));
+}
+
+fn linear_gradient(degrees: f64, n: [f64; 3]) -> Hatch {
+    let mut gradient = HatchGradientPattern::new();
+    gradient.enabled = true;
+    gradient.name = "LINEAR".to_owned();
+    gradient.angle = degrees.to_radians();
+    gradient.add_color(0.0, Color::from_rgb(12, 34, 200));
+    gradient.add_color(1.0, Color::from_rgb(250, 240, 190));
+    let mut shaded = solid(vec![polygon(&[(0.0, 0.0, 0.0), (9.0, 0.0, 0.0), (9.0, 9.0, 0.0)])], normal(n));
+    shaded.gradient_color = gradient;
+    shaded
+}
+
+/// A +Z hatch is not mirrored, but its name alone does not draw what the scene
+/// draws either: `d.hatch` would rebuild the built-in `acad.pat` lines at the
+/// new drawing's `$MEASUREMENT` and without the origin. So a predefined name is written
+/// with the decoded lines too, unmirrored, at its own angle and scale.
+#[test]
+fn plan_view_patterns_are_written_by_the_lines_the_scene_draws() {
+    let ws = hermetic_tempdir();
+    let plan = [0.0, 0.0, 1.0];
+    // A PAT file of the drawing's own can define BRICK with lines that are
+    // not acad.pat's: three families here, against acad.pat's two.
+    let own_brick = vec![
+        HatchPatternLine { angle: 0.0, base_point: Vector2::new(0.0, 0.0), offset: Vector2::new(0.0, 6.35), dash_lengths: vec![] },
+        HatchPatternLine { angle: FRAC_PI_2, base_point: Vector2::new(0.0, 0.0), offset: Vector2::new(-6.35, 6.35), dash_lengths: vec![6.35, -6.35] },
+        HatchPatternLine { angle: FRAC_PI_2, base_point: Vector2::new(6.35, 0.0), offset: Vector2::new(-6.35, 6.35), dash_lengths: vec![-6.35, 6.35] },
+    ];
+    let mine = vec![HatchPatternLine { angle: 0.25 * PI, base_point: Vector2::new(2.0, 1.0), offset: Vector2::new(1.0, 7.0), dash_lengths: vec![3.0, -1.0] }];
+    // Stored without lines and away from the default origin.
+    let mut moved = patterned("ANSI32", Vec::new(), 1.5, 10.0, plan);
+    assert!(moved.set_pattern_origin(Vector2::new(12.0, -7.0)));
+    let hatches = vec![
+        patterned("BRICK", own_brick, 2.0, 30.0, plan),
+        moved,
+        patterned("AR-CONC", builtin("AR-CONC", 1.0, 0.0), 1e-3, -40.0, plan),
+        patterned("AR-B816", builtin("AR-B816", 1.0, 0.0), 1e3, 75.0, plan),
+        patterned("MINE", mine, 0.25, 200.0, plan),
+        linear_gradient(30.0, plan),
+    ];
+    let source_path = ws.path().join("source.dxf");
+    write(&source_path, hatches);
+    let source = read_hatches(&source_path);
+    let got = round_trip(ws.path());
+    assert_eq!(got["loss_report"]["skipped_count"], 0, "{}", got["loss_report"]);
+    let code: Vec<&str> = got["code"].as_str().unwrap().lines().filter(|l| l.starts_with("d.hatch(")).collect();
+    assert_eq!(code.len(), 6, "{code:?}");
+    assert!(code[..5].iter().all(|l| l.contains("pattern_lines")), "{code:?}");
+    assert!(!code[5].contains("pattern_lines"), "{}", code[5]);
+    let copy = read_hatches(&ws.path().join("copy.dxf"));
+    assert_eq!(copy.len(), 6);
+    for (i, (a, b)) in copy.iter().zip(&source).enumerate().take(5) {
+        let case = format!("hatch {i} {}", b.pattern.name);
+        assert_eq!(a.pattern.name, b.pattern.name, "{case}");
+        assert!(!a.is_solid && is_plan(a.normal), "{case}");
+        assert_close(a.pattern_scale, b.pattern_scale, b.pattern_scale, &case);
+        assert_turn(a.pattern_angle, b.pattern_angle, &case);
+        assert_lines(&a.pattern.lines, &scene_lines(b), false, &case);
+    }
+    // The decoded BRICK, not acad.pat's.
+    assert_eq!(copy[0].pattern.lines.len(), 3);
+    assert_turn(copy[5].gradient_color.angle, source[5].gradient_color.angle, "gradient");
+}
+
+/// Decoded lines `d.hatch` cannot take (it takes at most 1024) are replaced by
+/// the `acad.pat` lines of a predefined name on either plane, as the name stood
+/// in for them before; a custom pattern has nothing to stand in and is counted.
+#[test]
+fn lines_replay_cannot_take_fall_back_to_acad_pat_or_are_counted() {
+    let ws = hermetic_tempdir();
+    let too_many: Vec<HatchPatternLine> = (0..1100)
+        .map(|i| HatchPatternLine {
+            angle: 0.0,
+            base_point: Vector2::new(0.0, 0.01 * f64::from(i)),
+            offset: Vector2::new(0.0, 20.0),
+            dash_lengths: vec![],
+        })
+        .collect();
+    let mut hatches = Vec::new();
+    for n in [[0.0, 0.0, 1.0], MIRRORED] {
+        hatches.push(patterned("ANSI31", too_many.clone(), 2.0, 30.0, n));
+        hatches.push(patterned("MINE", too_many.clone(), 2.0, 30.0, n));
+    }
+    let source_path = ws.path().join("source.dxf");
+    write(&source_path, hatches);
+    let source = read_hatches(&source_path);
+    assert!(source.iter().all(|h| h.pattern.lines.len() == too_many.len()));
+    let got = round_trip(ws.path());
+    assert_eq!(got["loss_report"]["skipped_by_type"], json!({ "Hatch(unsupported)": 2 }), "{}", got["loss_report"]);
+    let code: Vec<&str> = got["code"].as_str().unwrap().lines().filter(|l| l.starts_with("d.hatch(")).collect();
+    assert_eq!(code.len(), 2, "{code:?}");
+    assert!(code.iter().all(|l| l.contains("\"pattern\":\"ANSI31\"") && l.contains("pattern_lines")), "{code:?}");
+    let copy = read_hatches(&ws.path().join("copy.dxf"));
+    assert_eq!(copy.len(), 2);
+    for ((a, b), mirrored) in copy.iter().zip([&source[0], &source[2]]).zip([false, true]) {
+        let case = format!("ANSI31 mirrored={mirrored}");
+        assert!(!a.is_solid && is_plan(a.normal), "{case}");
+        let angle = if mirrored { -b.pattern_angle } else { b.pattern_angle };
+        assert_turn(a.pattern_angle, angle, &case);
+        assert_lines(&a.pattern.lines, &placed_builtin(b), mirrored, &case);
+    }
 }

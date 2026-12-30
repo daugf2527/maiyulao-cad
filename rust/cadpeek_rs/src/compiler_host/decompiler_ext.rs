@@ -213,46 +213,59 @@ fn hatch_boundary(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Option<Valu
     accepts_hatch_boundary(&boundary).then_some(boundary)
 }
 
-/// The definition lines a mirrored hatch is drawn with in its OCS: the stored
-/// lines, or for a predefined pattern stored without them the `acad.pat` lines
-/// the renderer falls back to (`hatch_table::resolve_hatch_lines`), placed at
-/// the hatch's own scale, angle and origin the way stored lines are.
-fn ocs_pattern(h: &Hatch) -> HatchPattern {
-    let mut pattern = h.pattern.clone();
-    if !pattern.lines.is_empty() {
-        return pattern;
+/// The definition lines the scene draws a hatch with, in its OCS, most
+/// faithful first (`hatch_table::resolve_hatch_lines`): the decoded lines, which
+/// already carry the hatch's scale, angle and origin, then, for a predefined
+/// name, the `acad.pat` lines the renderer falls back to, placed at the same
+/// scale, angle and origin. That fallback also stands in for decoded lines
+/// `d.hatch` cannot take (a non-finite value, too many lines), as the name did.
+///
+/// `scale` and `angle` are the ones written as `scale` / `angleDeg`, so the
+/// `acad.pat` lines are undone by exactly what the replay applies again; a
+/// non-finite angle reads as 0 there, as an omitted `angleDeg` does.
+fn ocs_definitions(h: &Hatch, scale: Option<f64>, angle: Option<f64>) -> Vec<HatchPattern> {
+    let mut definitions = Vec::with_capacity(2);
+    if !h.pattern.lines.is_empty() {
+        definitions.push(h.pattern.clone());
     }
-    let name = pattern.name.trim().to_ascii_uppercase();
-    let Some(lines) = cad_kernel::hatch_patterns::builtin_pat_lines(&name, h.pattern_scale, h.pattern_angle) else {
-        return pattern;
-    };
-    let origin = h.pattern_origin();
-    let origin = if origin.x.is_finite() && origin.y.is_finite() { origin } else { Vector2::ZERO };
-    for mut line in lines {
-        line.base_point = line.base_point + origin;
-        pattern.add_line(line);
+    let name = h.pattern.name.trim().to_ascii_uppercase();
+    let builtin = cad_kernel::hatch_patterns::builtin_pat_lines(&name, scale.unwrap_or(1.0), angle.unwrap_or(0.0));
+    if let Some(lines) = builtin {
+        let origin = h.pattern_origin();
+        let origin = if origin.x.is_finite() && origin.y.is_finite() { origin } else { Vector2::ZERO };
+        let mut pattern = h.pattern.clone();
+        pattern.lines.clear();
+        for mut line in lines {
+            line.base_point = line.base_point + origin;
+            pattern.add_line(line);
+        }
+        definitions.push(pattern);
     }
-    pattern
+    definitions
 }
 
-/// The pattern before its scale and angle, in plan view. The stored lines
-/// already have both, and `d.hatch` applies `scale` and `angleDeg` to the lines
-/// it is given.
+/// `pattern` before its scale and angle, in plan view, as `pattern_lines`.
+/// `d.hatch` applies `scale` and `angleDeg` to the lines it is given.
 ///
 /// A mirrored hatch is drawn as `M·R(a)·S·L` (M: x mirror, R: rotation, S:
 /// scale, L: lines before both). Since `M·R(a) = R(-a)·M`, that is `R(-a)·S·(M·L)`:
 /// the lines are mirrored here and the caller writes `angleDeg` as `-a`.
-fn pattern_before_scale_and_angle(h: &Hatch, scale: Option<f64>, angle: Option<f64>, plan: HatchPlan) -> HatchPattern {
-    let mut pattern = if plan.mirrored { ocs_pattern(h) } else { h.pattern.clone() };
+fn plan_pattern_lines(mut pattern: HatchPattern, scale: Option<f64>, angle: Option<f64>, plan: HatchPlan) -> Value {
     pattern.update(Vector2::ZERO, -angle.unwrap_or(0.0), scale.unwrap_or(1.0).recip());
-    if plan.mirrored {
-        for line in &mut pattern.lines {
-            line.angle = std::f64::consts::PI - line.angle;
-            line.base_point.x = plan.x(line.base_point.x);
-            line.offset.x = plan.x(line.offset.x);
-        }
-    }
-    pattern
+    let line = |ln: &acadrust::entities::hatch::HatchPatternLine| {
+        let (angle, base_x, offset_x) = if plan.mirrored {
+            (std::f64::consts::PI - ln.angle, plan.x(ln.base_point.x), plan.x(ln.offset.x))
+        } else {
+            (ln.angle, ln.base_point.x, ln.offset.x)
+        };
+        json!({
+            "angle_deg": angle.to_degrees(),
+            "base": [base_x, ln.base_point.y],
+            "offset": [offset_x, ln.offset.y],
+            "dashes": ln.dash_lengths,
+        })
+    };
+    Value::Array(pattern.lines.iter().map(line).collect())
 }
 
 fn hatch_to_js_and_json(
@@ -296,25 +309,23 @@ fn hatch_to_js_and_json(
             let deg = angle.to_degrees();
             opts["angleDeg"] = json!(if plan.mirrored { wrap_deg(-deg) } else { deg });
         }
-        let is_builtin = cad_kernel::hatch_patterns::builtin_pat_lines(&h.pattern.name, 1.0, 0.0).is_some();
-        // A predefined name replays its lines in their own orientation. A
-        // mirrored pattern is in general not that pattern turned (BRICK,
-        // ZIGZAG, ESCHER), so a mirrored hatch is written by its mirrored lines.
-        let pattern = (!is_builtin || plan.mirrored).then(|| pattern_before_scale_and_angle(h, scale, angle, plan));
-        if let Some(pattern) = pattern.filter(|p| !p.lines.is_empty()) {
-            let lines: Vec<Value> = pattern
-                .lines
-                .iter()
-                .map(|ln| {
-                    json!({
-                        "angle_deg": ln.angle.to_degrees(),
-                        "base": [ln.base_point.x, ln.base_point.y],
-                        "offset": [ln.offset.x, ln.offset.y],
-                        "dashes": ln.dash_lengths,
-                    })
-                })
-                .collect();
-            opts["pattern_lines"] = json!(lines);
+        // The lines replay what the scene draws, on either plane. A name alone
+        // replays the built-in `acad.pat` lines at the new drawing's
+        // `$MEASUREMENT`, without the pattern origin and unmirrored, so it
+        // draws a decoded definition that differs from them (a PAT file's own
+        // BRICK, an imperial drawing) differently from the scene.
+        let definitions = ocs_definitions(h, scale, angle);
+        let replayable = definitions.iter().map(|p| plan_pattern_lines(p.clone(), scale, angle, plan)).find(|lines| {
+            let mut probe = opts.clone();
+            probe["pattern_lines"] = lines.clone();
+            accepts_hatch_style(&probe)
+        });
+        match replayable {
+            Some(lines) => opts["pattern_lines"] = lines,
+            // A mirrored line pattern is in general not that pattern turned
+            // (BRICK, ZIGZAG, ESCHER), so its name cannot stand in for it.
+            None if plan.mirrored && !definitions.is_empty() => return Err(unsupported),
+            None => {}
         }
     }
     if h.gradient_color.enabled && !h.gradient_color.colors.is_empty() {
