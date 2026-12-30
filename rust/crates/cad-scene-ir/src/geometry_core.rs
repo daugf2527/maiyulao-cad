@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
 use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
-use crate::text_decode::{iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
+use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
@@ -598,6 +598,7 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
 }
 
 fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+    let style_name = entity_text_style_name(style_name);
     doc.text_styles
         .iter()
         .find(|st| st.name.eq_ignore_ascii_case(style_name))
@@ -765,7 +766,7 @@ pub fn mtext_value_corners_2d(
             .0
         },
     );
-    let style = doc.text_styles.get(&m.style).map(text_style_wf_h);
+    let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
     let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
     let opts = LayoutOpts { font_advance: None, linked_column_width: None };
     let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
@@ -3241,6 +3242,44 @@ mod leaf_bbox_tests {
         ];
         let res_tiny = compute_smart_bbox_with_stats_and_kinds(&tiny, None).expect("tiny bbox");
         assert_eq!(res_tiny.excluded_outlier_clusters, 0);
+    }
+
+    // #1124: an MTEXT whose style name is empty is on Standard, so it measures
+    // with the file's Standard width factor and font, exactly like one on
+    // "Standard" (any case), instead of the no-style fallback.
+    #[test]
+    fn mtext_with_an_empty_style_name_measures_with_the_files_standard() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+        let corners = |doc: &CadDocument, style: &str| {
+            let mut m = acadrust::entities::MText::new();
+            m.value = "ABCDEFGH".to_string();
+            m.height = 5.0;
+            m.style = style.to_string();
+            let font = doc_style_primary_font(doc, &m.style);
+            mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font).expect("corners")
+        };
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.width_factor = 0.7;
+        }
+        let on_standard = corners(&doc, "Standard");
+        for style in ["", " ", "STANDARD", "standard"] {
+            assert_eq!(corners(&doc, style), on_standard, "style {style:?}");
+        }
+        assert_eq!(doc_style_primary_font(&doc, ""), "tssdeng.shx");
+        assert_eq!(doc_style_primary_font(&doc, "  "), "tssdeng.shx");
+
+        // Control: the width factor really is applied, so the cases above are
+        // not equal only because the style is ignored.
+        let wide = corners(&CadDocument::new(), "");
+        let width = |c: [(f64, f64); 4]| c[1].0 - c[0].0;
+        assert!(width(on_standard) < width(wide), "standard={on_standard:?} default={wide:?}");
+
+        // An unknown, non-empty style is not read as Standard.
+        assert_eq!(doc_style_primary_font(&doc, "NO_SUCH_STYLE"), "");
+        assert!(width(corners(&doc, "NO_SUCH_STYLE")) > width(on_standard));
     }
 
     #[test]

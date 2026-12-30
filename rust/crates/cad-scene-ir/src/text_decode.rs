@@ -727,6 +727,17 @@ pub fn alias_empty_text_style_to_standard<V: Clone>(map: &mut HashMap<String, V>
     }
 }
 
+/// The text style table name an entity's style name refers to: DXF reads an
+/// empty (or blank) name as Standard. For direct `doc.text_styles` lookups
+/// that do not go through a map built with `alias_empty_text_style_to_standard`.
+pub fn entity_text_style_name(name: &str) -> &str {
+    if name.trim().is_empty() {
+        "Standard"
+    } else {
+        name
+    }
+}
+
 /// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
 pub fn text_style_wf_h(st: &acadrust::tables::TextStyle) -> (f64, f64) {
     let wf = if st.width_factor.is_finite() && st.width_factor > 0.1 {
