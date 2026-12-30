@@ -30,8 +30,10 @@ pub use ablation::{
     AblationSwitches,
 };
 pub use canonical_scene::{
-    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
-    CanonicalVisualStyle,
+    canonical_fill_rings, canonical_geometry_metrics, canonical_polygons_area, canonical_polygons_from_rings,
+    canonical_polygons_perimeter,
+    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalGeometry, CanonicalPolygon,
+    CanonicalScene, CanonicalVisualStyle,
 };
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;

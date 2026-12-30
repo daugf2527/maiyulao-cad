@@ -1957,6 +1957,51 @@ impl DiffEnt {
     }
 }
 
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    matched_a: &mut [bool],
+    matched_b: &mut [bool],
+    tolerance: Option<f64>,
+) -> usize {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut count = 0;
+    for (bi, eb) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+            continue;
+        };
+        if let Some(pos) = list.iter().rposition(|&ai| {
+            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                || diff_geom_within_tol(&a[ai], eb, tol, true)
+        }) {
+            matched_a[list.swap_remove(pos)] = true;
+            matched_b[bi] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 /// 2D orientation-preserving similarity transform:
 /// `x' = a * x - b * y + tx`, `y' = b * x + a * y + ty`
 /// where `scale = hypot(a, b)` and `rot_rad = atan2(b, a)`.
@@ -2173,35 +2218,23 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
+/// Coincident pairs are reserved before tolerance neighbors (`match_diff_signatures`), so the
+/// auto-align evidence count and the final diff share one non-transitive-safe pairing.
+/// Returns `(matched_a, matched_b, coincident, nearby)`.
 fn match_exact_diff_entities(
     ents_a: &[DiffEnt],
     ents_b: &[DiffEnt],
     eff_unchanged_tol: f64,
-) -> (Vec<bool>, Vec<bool>, usize) {
-    let (total_a, total_b) = (ents_a.len(), ents_b.len());
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
-    let mut matched_a = vec![false; total_a];
-    let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol, true)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
-    (matched_a, matched_b, unchanged)
+) -> (Vec<bool>, Vec<bool>, usize, usize) {
+    let mut matched_a = vec![false; ents_a.len()];
+    let mut matched_b = vec![false; ents_b.len()];
+    let coincident = match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, None);
+    let nearby = if coincident < ents_a.len().min(ents_b.len()) {
+        match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
+    } else {
+        0
+    };
+    (matched_a, matched_b, coincident, nearby)
 }
 
 fn unmatched_diff_index(
@@ -2302,7 +2335,8 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
 fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
-    let (mut used, mut matched_b, mut count) = match_exact_diff_entities(a, b, tol);
+    let (mut used, mut matched_b, coincident, nearby) = match_exact_diff_entities(a, b, tol);
+    let mut count = coincident + nearby;
     if count == a.len().min(b.len()) {
         return count;
     }
@@ -4015,8 +4049,10 @@ pub fn diff_impl_opts_with_theme(
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let (mut matched_a, mut matched_b, mut unchanged) =
+    let (mut matched_a, mut matched_b, coincident, nearby) =
         match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = coincident + nearby;
     let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 

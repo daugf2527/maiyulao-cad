@@ -325,6 +325,16 @@ pub(super) fn disjoint_area_floor(nodes: &[&ContourNode]) -> f64 {
 }
 
 pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, false)
+}
+
+/// The complete same-depth union is at least as large as its largest input.
+/// This lower bound does not hold after clipping to a viewport.
+pub(super) fn union_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, true)
+}
+
+fn overlay_plan(nodes: &[&ContourNode], whole_union: bool) -> OverlaySampling {
     let max_area = nodes.iter().map(|n| n.area).fold(0.0, f64::max);
     let conic_area: f64 = nodes
         .iter()
@@ -358,9 +368,20 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
     // The area lost to n chords is bounded by |det| * angle^3 / (12 n^2).
     // Allocate n proportional to the cube root of that coefficient, retaining
     // the same total area tolerance even for short arcs on very large circles.
-    if count > MAX_OVERLAY_CONIC_POINTS && max_area > 0.0 && weight.is_finite() && weight > 0.0 {
-        let area_floor = disjoint_area_floor(nodes).max(max_area);
+    let oversized = count > MAX_OVERLAY_CONIC_POINTS;
+    if (oversized || whole_union) && max_area.is_finite() && max_area > 0.0
+        && weight.is_finite() && weight > 0.0
+    {
+        // Two overlapping inputs cannot improve on the largest area.
+        let area_floor = if oversized || nodes.len() > 2 {
+            disjoint_area_floor(nodes).max(max_area)
+        } else {
+            max_area
+        };
         let factor = (weight / (12.0 * AREA_REL_ERROR * area_floor)).sqrt();
+        if !factor.is_finite() || factor <= 0. {
+            return plan;
+        }
         plan.weighted = Some(factor);
         plan.estimated = plan.total_samples(nodes);
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
@@ -374,7 +395,8 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
                         }).take(4).collect::<Vec<_>>())))).collect::<Vec<_>>());
         }
         crate::cad_trace!("area.adaptive_sampling", "nodes" => nodes.len(),
-            "uniform_points" => count, "weighted_points" => weight * factor);
+            "uniform_points" => count, "weighted_points" => plan.estimated,
+            "area_floor" => area_floor, "conic_allowance" => area_floor * AREA_REL_ERROR);
     }
     plan
 }

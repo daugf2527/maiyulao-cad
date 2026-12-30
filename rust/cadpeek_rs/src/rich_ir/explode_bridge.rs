@@ -6,6 +6,7 @@
 //! `cad_scene_ir::explode` and is re-exported here for backwards compatibility.
 
 use acadrust::entities::Polyline3D;
+use acadrust::objects::ObjectType;
 use acadrust::types::Handle;
 use acadrust::{CadDocument, EntityType};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -60,39 +61,34 @@ pub(crate) fn acis_render_compile_stage3(
     (out, complete)
 }
 
-/// Compile a `PDF`/`DWF`/`DGN` `Underlay` entity through `acadrust::render::compile` (with
-/// host/underlay resource directory discovery) into 2D world strokes `(points, closed)` and
-/// filled contours. Falls back to the underlay's `world_clip_boundary()` if external PDF bytes
-/// are unavailable on disk so valid underlays are never silently dropped as unsupported.
+/// Compile a `DWF`/`DGN` `Underlay` entity through `acadrust::render::compile` into 2D world
+/// strokes `(points, closed)` and filled contours. `file` is the attached file, already found by
+/// the sandbox rules. Falls back to the underlay's `world_clip_boundary()` without it so valid
+/// underlays are never silently dropped as unsupported.
 pub fn compile_underlay_primitives(
     doc: &CadDocument,
     underlay: &acadrust::entities::Underlay,
-    host_dir: Option<&std::path::Path>,
+    file: Option<&std::path::Path>,
 ) -> (Vec<(Vec<[f64; 2]>, bool)>, Vec<Vec<Vec<[f64; 2]>>>) {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut strokes_out: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
         let mut fills_out: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
 
         let mut single = CadDocument::new();
-        if let Some(def_obj) = doc.objects.get(&underlay.definition_handle) {
+        if let Some(ObjectType::UnderlayDefinition(attached)) =
+            doc.objects.get(&underlay.definition_handle)
+        {
+            let mut definition = attached.clone();
+            definition.file_path = file.map_or_else(String::new, |f| f.to_string_lossy().into_owned());
             single
                 .objects
-                .insert(underlay.definition_handle, def_obj.clone());
+                .insert(underlay.definition_handle, ObjectType::UnderlayDefinition(definition));
         }
         let mut cloned = underlay.clone();
         cloned.common.handle = Handle::NULL;
         if single.add_entity(EntityType::Underlay(cloned)).is_ok() {
             let mut opts = acadrust::render::CompileOptions::default();
             opts.max_vertices = Some(MAX_EXPLODE_PRIMITIVES * 4);
-            if let Some(dir) = host_dir {
-                opts.resource_dirs.push(dir.to_path_buf());
-                for sub in ["underlays", "pdf", "assets", "xrefs"] {
-                    let candidate = dir.join(sub);
-                    if candidate.is_dir() {
-                        opts.resource_dirs.push(candidate);
-                    }
-                }
-            }
             let scene = acadrust::render::compile(&single, &opts);
             for stroke in scene.strokes {
                 if strokes_out.len() >= MAX_EXPLODE_PRIMITIVES {

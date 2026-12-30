@@ -953,3 +953,64 @@ fn diff_reports_linetype_and_lineweight() {
         assert_eq!(found[0][..2], ["modified", "INSERT"], "{field}: {found:?}");
     }
 }
+
+#[test]
+fn diff_reserves_coincident_geometry_before_tolerance_neighbors() {
+    let tmp = hermetic_tempdir();
+    // The three diagonal offsets land in the same signature cell. Each
+    // extreme is near zero, but the two extremes are outside tolerance.
+    let drawing = |name: &str, offsets: &[f64]| {
+        let mut lines = line_ent((-1., 0.), (999_999., 0.));
+        lines.push_str(&line_ent((1., 0.), (1_000_001., 0.)));
+        for &d in offsets {
+            lines.push_str(&line_ent((d, d), (1_000_000. + d, d)));
+        }
+        write_dxf(tmp.path(), name, PLAIN_HEADER, &lines)
+    };
+    let a = drawing("a.dxf", &[0.4, 0., -0.4]);
+    let b = drawing("b.dxf", &[-0.4, 0.4, 0.]);
+    for (left, right) in [(&a, &a), (&a, &b), (&b, &a)] {
+        let result = diff_json(left, right);
+        assert_eq!(result["unchanged"], 5, "{result}");
+        assert_eq!(result["total_changes"], 0, "{result}");
+    }
+    let moved = drawing("moved.dxf", &[0.4, 0., 0.4]);
+    let result = diff_json(&a, &moved);
+    assert_eq!(result["unchanged"], 4, "{result}");
+    assert_eq!(result["modified"], 1, "{result}");
+    let extra = drawing("extra.dxf", &[0.4, 0., -0.4, 0.]);
+    assert_eq!(diff_json(&a, &extra)["added"], 1);
+    assert_eq!(diff_json(&extra, &a)["removed"], 1);
+}
+
+/// 合入 #1218 后，`--auto-align` 判定对齐是否“有改善”所用的证据计数，必须与最终 diff
+/// 共用“先锁定逐位重合对、再收容差邻居”的同一配对：容差内距离不具传递性，
+/// 否则自比较也会被链中间成员吃掉配对、把两端误报为编辑。
+/// 反例：一根线真实移出容差，在 `--auto-align` 下仍须报 modified，且不得诱发对齐。
+#[test]
+fn auto_align_evidence_reserves_coincident_geometry_before_tolerance_neighbors() {
+    let tmp = hermetic_tempdir();
+    let drawing = |name: &str, offsets: &[f64]| {
+        let mut lines = line_ent((-1., 0.), (999_999., 0.));
+        lines.push_str(&line_ent((1., 0.), (1_000_001., 0.)));
+        for &d in offsets {
+            lines.push_str(&line_ent((d, d), (1_000_000. + d, d)));
+        }
+        write_dxf(tmp.path(), name, PLAIN_HEADER, &lines)
+    };
+    let a = drawing("a.dxf", &[0.4, 0., -0.4]);
+    let b = drawing("b.dxf", &[-0.4, 0.4, 0.]);
+    for (left, right) in [(&a, &a), (&a, &b), (&b, &a)] {
+        let auto = auto_diff(left, right);
+        assert_eq!(auto["alignment"]["applied"], false, "{}", auto["alignment"]);
+        assert_eq!(auto["alignment"]["method"], "already_aligned", "{}", auto["alignment"]);
+        assert_eq!(auto["unchanged"], 5, "{auto}");
+        assert_eq!(auto["total_changes"], 0, "{auto}");
+    }
+    let moved = drawing("moved.dxf", &[0.4, 0., 0.4]);
+    let auto = auto_diff(&a, &moved);
+    assert_eq!(auto["alignment"]["applied"], false, "{}", auto["alignment"]);
+    assert_eq!(auto["unchanged"], 4, "{auto}");
+    assert_eq!(auto["modified"], 1, "{auto}");
+    assert_eq!(auto["changes"], diff_json(&a, &moved)["changes"]);
+}
