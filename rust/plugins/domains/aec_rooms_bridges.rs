@@ -85,17 +85,24 @@ pub(crate) fn door_piers(
         return Vec::new();
     }
     let key = |p: [f64; 2]| ((p[0] * inv).round() as i64, (p[1] * inv).round() as i64);
-    let edge = |a, b| {
-        let (a, b) = (key(a), key(b));
-        (a.min(b), a.max(b))
-    };
-    let strokes: std::collections::HashSet<_> = segs.iter()
+    // Index both endpoints of each jamb together. A rounded cell boundary
+    // must not split a door when the entire drawing moves by a fraction of
+    // the strip resolution. Check both directions of the same physical edge.
+    let strokes = RTree::bulk_load(segs.iter()
         .filter(|s| s.is_wall_layer && !s.curved_wall && !s.in_small_repeated_block)
-        .map(|s| edge(s.a, s.b))
-        .collect();
+        .map(|s| [s.a[0], s.a[1], s.b[0], s.b[1]])
+        .collect());
+    let tol = inv.recip();
     let cap = |s: &WallStrip, t| {
         let p = |n: f64| [s.u[0] * t + s.n[0] * n, s.u[1] * t + s.n[1] * n];
-        strokes.contains(&edge(p(s.n_min), p(s.n_max)))
+        let a = p(s.n_min);
+        let b = p(s.n_max);
+        let covers = |q: [f64; 4]| {
+            strokes.nearest_neighbor(q).is_some_and(|edge| {
+                edge.iter().zip(q).map(|(v, w)| (v - w).powi(2)).sum::<f64>() <= tol * tol
+            })
+        };
+        covers([a[0], a[1], b[0], b[1]]) || covers([b[0], b[1], a[0], a[1]])
     };
 
     // Use the same direction and offset resolution as wall tracks and strip

@@ -4470,16 +4470,19 @@ mod tests {
     fn nested_room_with_five_doors_keeps_short_wall_piers() {
         // The 200 mm square piers are too short for the primary wall-pair pass.
         // Each doorway has two jambs. A row of columns on its own is not a wall.
-        for (layer, caps, duplicate, expect_room) in [
-            ("WALL", true, false, true),
-            ("WALL", true, true, true),
-            ("WALL", false, false, false),
-            ("S-COLUMN", true, false, false),
+        for (layer, caps, duplicate, shift, jitter, expect_room) in [
+            ("WALL", true, false, 0., 0., true),
+            // A 0.02 mm drafting gap at the first pier crosses a 3 mm grid boundary.
+            ("WALL", true, false, 0., 0.02, true),
+            ("WALL", true, false, 1.49, 0.02, true),
+            ("WALL", true, true, 0., 0., true),
+            ("WALL", false, false, 0., 0., false),
+            ("S-COLUMN", true, false, 0., 0., false),
         ] {
             let mut doc = CadDocument::new();
             doc.header.insertion_units = 4;
             let mut line = |x0, y0, x1, y1, layer: &str| {
-                let mut seg = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+                let mut seg = Line::from_coords(x0 + shift, y0 + shift, 0.0, x1 + shift, y1 + shift, 0.0);
                 seg.common.layer = layer.to_string();
                 doc.add_entity(EntityType::Line(seg)).unwrap();
             };
@@ -4498,7 +4501,8 @@ mod tests {
                 for x in [8100., 9300., 10500., 11700.] {
                     line(x, b, x + 200., b, layer);
                     if caps {
-                        line(x + off, 6000., x + off, 6200., layer);
+                        let at = x + off + if x == 8100. && off == 0. { jitter } else { 0. };
+                        line(at, 6000., at, 6200., layer);
                     }
                 }
             }
@@ -4510,7 +4514,7 @@ mod tests {
             }
             for (name, x, y) in [("车间", 3000., 3500.), ("报警阀间", 9100., 6650.)] {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(name.to_string(), Vector3::new(x, y, 0.)).with_height(180.),
+                    Text::with_value(name.to_string(), Vector3::new(x + shift, y + shift, 0.)).with_height(180.),
                 )).unwrap();
             }
             let rep = extract_virtual_rooms_from_doc(&doc, "piers.dxf", "Model", false, None).unwrap();
@@ -4518,8 +4522,9 @@ mod tests {
             assert_eq!(rooms.len(), if expect_room { 2 } else { 1 }, "{layer} caps={caps}: {rooms:?}");
             if expect_room {
                 let find = |name: &str| rooms.iter().find(|r| r.name.as_deref() == Some(name)).unwrap();
-                assert_eq!(find("车间").area_cad, 240_000_000. - 6400. * 1400.);
-                assert_eq!(find("报警阀间").area_cad, 6000. * 1000.);
+                let area = 240_000_000. - 6400. * 1400.;
+                assert!((find("车间").area_cad - area).abs() <= jitter * 200.);
+                assert!((find("报警阀间").area_cad - 6000. * 1000.).abs() <= jitter * 200.);
                 assert_eq!(find("报警阀间").virtual_bridges_used, 5);
             }
         }
