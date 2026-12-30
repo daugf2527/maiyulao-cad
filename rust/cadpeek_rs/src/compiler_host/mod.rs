@@ -2919,8 +2919,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         );
         let mut entities_json = Vec::new();
         let mut code = String::new();
-        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code));
-        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code));
+        assert_eq!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code), Ok(()));
+        assert_eq!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code), Ok(()));
         assert!(code.contains("mode: \"radius\""));
         assert!(code.contains("from: [10, 20], to: [15, 20]"));
         assert!(code.contains("color: 1"));
@@ -2928,6 +2928,96 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert!(code.contains("from: [30, 0], to: [40, 0]"));
         assert_eq!(entities_json[0]["color"], json!(1));
         assert!(entities_json[1].get("color").is_none());
+    }
+
+    /// Linear dimension (0,0)-(-10,5) stored with OCS rotation `deg` on `normal`,
+    /// its dimension line through (4.33, 7.5): the X mirror of (0,0)-(10,5) at 30°.
+    fn linear_dim_on(deg: f64, normal: acadrust::Vector3) -> acadrust::entities::Dimension {
+        let mut dl = acadrust::entities::DimensionLinear::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(-10.0, 5.0, 0.0),
+        );
+        dl.rotation = deg.to_radians();
+        dl.definition_point = acadrust::Vector3::new(4.330127018922192, 7.500000000000002, 0.0);
+        dl.base.normal = normal;
+        acadrust::entities::Dimension::Linear(dl)
+    }
+
+    fn decompile_one_dim(d: &acadrust::entities::Dimension) -> (Result<(), &'static str>, Vec<Value>, String) {
+        let (mut entities_json, mut code) = (Vec::new(), String::new());
+        let style = decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" };
+        let res = decompiler::decompile_dimension_entity(d, "1", "DIM", &style, &mut entities_json, &mut code);
+        (res, entities_json, code)
+    }
+
+    fn written_rotation_deg(code: &str) -> f64 {
+        let tail = &code[code.find("rotation_deg: ").unwrap_or_else(|| panic!("no rotation_deg: {code}")) + 14..];
+        tail[..tail.find(',').expect("number ends")].parse().expect("rotation_deg number")
+    }
+
+    #[test]
+    fn minus_z_linear_dimension_writes_its_plan_view_angle() {
+        let neg_z = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let measure = |deg: f64| (-10.0 * deg.to_radians().cos() + 5.0 * deg.to_radians().sin()).abs();
+        // DXF 50 is an OCS angle: θ = 30° on -Z runs along WCS 150°, measuring
+        // |(-10,5)·(cos150°, sin150°)| = 11.1603, not the 6.1603 of WCS 30°.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, neg_z));
+        assert_eq!(res, Ok(()), "{code}");
+        let rot = written_rotation_deg(&code);
+        assert!((rot - 150.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{ents:?}");
+        assert!(ents[0].get("normal").is_none(), "{ents:?}");
+        assert!((measure(rot) - 11.160254037844387).abs() < 1e-9, "{rot}");
+        assert!(code.contains("from: [0, 0], to: [-10, 5]"), "defining points stay in WCS: {code}");
+        // A non-unit -Z normal mirrors the same way.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::new(0.0, 0.0, -2.0)));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 150.0).abs() < 1e-9, "{code}");
+        // Angles a hair either side of 180° wrap to plan-view ~0, never 360.
+        for deg in [180.00000000000003_f64, 179.99999999999997] {
+            let mut d = linear_dim_on(deg, neg_z);
+            if let acadrust::entities::Dimension::Linear(dl) = &mut d {
+                dl.second_point = acadrust::Vector3::new(-10.0, 0.0, 0.0);
+                dl.definition_point = acadrust::Vector3::new(-10.0, 5.0, 0.0);
+            }
+            let (res, ents, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{deg}: {code}");
+            let r = ents[0]["rotation_deg"].as_f64().expect("deg");
+            assert!((0.0..360.0).contains(&r) && r.min(360.0 - r) < 1e-9, "{deg}: {r}");
+        }
+        // +Z keeps the stored angle.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 30.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tilted_dimensions_are_refused_as_tilted_ocs_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.0, -0.6427876096865393, 0.766044443118978);
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, tilt));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty(), "a tilted dimension must not be flattened: {code}");
+        assert_eq!(ents.len(), 1, "{ents:?}");
+        assert_eq!(ents[0]["normal"], json!([tilt.x, tilt.y, tilt.z]));
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {ents:?}");
+        let mut aligned = acadrust::entities::DimensionAligned::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+        );
+        aligned.definition_point = acadrust::Vector3::new(10.0, 5.0, 0.0);
+        aligned.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty() && ents[0]["normal"] == json!([tilt.x, tilt.y, tilt.z]), "{code} {ents:?}");
+        // The same aligned dimension on a -Z plane measures along its WCS points and is kept.
+        aligned.base.normal = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned));
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("mode: \"aligned\"") && ents[0].get("normal").is_none(), "{code}");
+        // A degenerate plan-view dimension is still reported as unsupported, not tilted.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(63.43494882292201, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
     }
 
     #[test]
