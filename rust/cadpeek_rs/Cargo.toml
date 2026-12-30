@@ -119,6 +119,7 @@ base64 = "0.23.1"
 calamine = { version = "0.41.0", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
 krilla = { version = "0.8.2", features = ["rayon"] }
 hayro-interpret = "0.10.0"
@@ -150,7 +151,6 @@ rust_xlsxwriter = { version = "0.107.0", default-features = false }
 [dev-dependencies]
 cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
 curvo = { version = "=0.5.2", default-features = false }
-flate2 = "1"
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
 mimalloc = { version = "3.7.3", default-features = false, features = ["extended"] }

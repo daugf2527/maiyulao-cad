@@ -199,7 +199,7 @@ fn collect_quantities<'a>(
         include_nonplot_layers,
         include_occluded,
     } = *scope;
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
+    let is_paperspace = !scene.is_model_space;
     struct BlkAcc {
         count: usize,
         layers: HashSet<String>,
@@ -376,12 +376,11 @@ fn resolve_length_units(
     });
     let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
     let samples = scene.dim_samples_view(bounds);
-    // Samples do not carry source or occlusion metadata. Do not mix in evidence
-    // from another drawing or from hidden dimensions when resolving host units.
-    let unscoped_samples = !samples.is_empty()
+    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
+    let unscoped_samples = !include_occluded && !samples.is_empty()
         && scene.entities.iter().any(|ent| {
             ent.representation == scene_ir::spatial::Representation::Dimension
-                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+                && ent.source_document_id == 0 && ent.occluded_by_wipeout
         });
     let header = scene.units.to_meters;
     let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
@@ -459,10 +458,10 @@ pub fn measure_only_typed(
     let bounds = bbox
         .map(crate::error_classify::validate_region_bbox)
         .transpose()?;
-    let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
+    let (doc, _, version) = crate::doc_loader::load_versioned_doc_for_layout(path, layout, None)?;
     let (active, reason, _) =
         resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
-    if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
+    if only == "lengths" && !cad_scene_ir::is_model_layout(&doc.doc, &active) {
         return Err(crate::CadError::invalid_args(
             "lengths requires Model. Use full measure for paper and viewport lengths",
         ));
@@ -638,22 +637,22 @@ pub fn stats_impl_with_opts(
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
         None => 1.0,
     };
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
-    let probe = cached.probe.clone();
+    let (cached, _, version) =
+        crate::doc_loader::load_versioned_doc_for_layout(path_str, layout_arg, None)?;
     let (effective_layout, layout_selection_reason, active_layout_per_tilemode) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
         resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
-
+    let probe = cached.probe.for_layout(&effective_layout).into_owned();
     let scene = crate::scene_ir::load_scene_snapshot(
         path_str,
         &effective_layout,
         auto_rotate,
         Some((&cached, version)),
     )?;
-    let unit_mismatch_warning = if effective_layout.eq_ignore_ascii_case("Model") {
+    let is_paperspace = !scene.is_model_space;
+    let unit_mismatch_warning = if !is_paperspace {
         detect_unit_mismatch_from_texts(
             cached.doc.header.insertion_units,
             scene.unit_note_texts(include_occluded),
@@ -661,14 +660,7 @@ pub fn stats_impl_with_opts(
     } else {
         None
     };
-    let layers_vec: Vec<String> = layer_filter
-        .map(|lf| {
-            lf.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let layers_vec = crate::scene_ir::split_layer_filter_csv(layer_filter);
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let (ps_breakdown, loop_summary) = if is_paperspace {

@@ -1071,7 +1071,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit).
     // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
     // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
-    let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
+    let is_paper_layout = !scene.is_model_space;
     let (paper_space_breakdown, loop_summary) = if is_paper_layout {
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
             doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
@@ -1454,6 +1454,37 @@ pub(crate) fn audit_doc_filtered_with_source(
 /// Maximum items listed in DiffOutcome::changes and representation_only_changes; counts stay exact.
 pub const DIFF_CHANGES_LIMIT: usize = 500;
 
+/// Tier 3 pairs straight segments per layer. A skipped layer falls back to
+/// added/removed entities, so distinguish it from a capped list of proven matches.
+#[derive(Default)]
+struct DiffSegmentBudget {
+    skipped_layers: usize,
+    max_segments: usize,
+}
+
+impl DiffSegmentBudget {
+    const LIMIT: usize = 20_000;
+
+    fn allows_layer(&mut self, a: usize, b: usize) -> bool {
+        let segments = a.max(b);
+        if segments <= Self::LIMIT {
+            return true;
+        }
+        self.skipped_layers += 1;
+        self.max_segments = self.max_segments.max(segments);
+        false
+    }
+
+    fn report(&self, degradation: &mut cad_kernel::DegradationMeta) {
+        if self.skipped_layers > 0 {
+            degradation.push(format!(
+                "resource_limit_exceeded(diff_representation_segment_limit={},layers={},max_segments={})",
+                Self::LIMIT, self.skipped_layers, self.max_segments
+            ));
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct DiffItem {
     pub status: &'static str, // "added" | "removed" | "modified"
@@ -1521,6 +1552,10 @@ pub struct DiffOutcome {
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Distinct B-side entities proved equivalent before applying the listing cap.
+    pub representation_only_total: usize,
+    /// Some proven matches are omitted from the list. Independent of changes_truncated.
+    pub representation_only_truncated: bool,
     /// Document-wide derivations, independent of layout and geometric tolerance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage: Option<crate::drawing::lineage::LineageDiff>,
@@ -2955,8 +2990,9 @@ fn hash_entity_local_content(
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
             hash_i64(&mut h, q(m.height));
-            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
-            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
+            let rotation = cad_scene_ir::mtext_layout::mtext_rotation(m);
+            hash_i64(&mut h, (rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -3415,11 +3451,7 @@ fn extract_diff_entities_aligned(
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::MText(t) => {
-                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
-                    &crate::scene_ir::SceneMat2D::identity(),
-                    t.normal,
-                    t.rotation,
-                );
+                let rotation = cad_scene_ir::mtext_layout::mtext_rotation(t);
                 cont_geom = DiffGeom::Text {
                     height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
                 };
@@ -3918,6 +3950,8 @@ pub fn diff_impl_opts_with_theme(
     // side within `eff_unchanged_tol` are classified as `representation_only_changes` (zero real
     // geometric edits reported in `changes`).
     let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut representation_only_total = 0;
+    let mut segment_budget = DiffSegmentBudget::default();
     {
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
             match g {
@@ -4013,7 +4047,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                 }
             }
-            if b_segs.is_empty() || a_segs.len() > 20_000 || b_segs.len() > 20_000 {
+            if b_segs.is_empty() || !segment_budget.allows_layer(a_segs.len(), b_segs.len()) {
                 continue;
             }
 
@@ -4090,6 +4124,7 @@ pub fn diff_impl_opts_with_theme(
                 for ai in &rep_a {
                     matched_a[*ai] = true;
                 }
+                representation_only_total += rep_b.len();
                 let mut sorted_rep_b: Vec<usize> = rep_b.iter().copied().collect();
                 sorted_rep_b.sort_unstable();
                 for bi in sorted_rep_b {
@@ -4197,6 +4232,7 @@ pub fn diff_impl_opts_with_theme(
     }
 
     let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
+    segment_budget.report(&mut degradation);
     if unresolved_a + unresolved_b > 0 {
         degradation.push("curve_geometry_unresolved");
     }
@@ -4235,6 +4271,8 @@ pub fn diff_impl_opts_with_theme(
         changes_truncated,
         revclouds_truncated,
         total_changes,
+        representation_only_total,
+        representation_only_truncated: representation_only_total > representation_only_changes.len(),
         representation_only_changes,
         lineage,
         alignment,

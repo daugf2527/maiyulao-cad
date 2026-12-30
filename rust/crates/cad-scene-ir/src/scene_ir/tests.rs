@@ -426,6 +426,69 @@ fn test_mirrored_lwpolyline_bulge_arc_and_text_angle_no_double_negation() {
 }
 
 #[test]
+fn query_text_height_is_perpendicular_to_the_transformed_baseline() {
+    use acadrust::entities::AttributeDefinition;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    for (sx, sy) in [(2.0_f64, 0.5_f64), (-2., 0.5), (3., 3.)] {
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("OUTER");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        doc.block_records.add(block).unwrap();
+        let mut inner = BlockRecord::new("INNER");
+        inner.handle = doc.allocate_handle();
+        doc.block_records.add(inner).unwrap();
+
+        for (value, angle) in [("flat", 0.), ("vertical", FRAC_PI_2), ("diagonal", FRAC_PI_4)] {
+            let mut text = Text::with_value(value, Vector3::new(0., 0., 0.)).with_height(2.5);
+            text.common.owner_handle = owner;
+            text.rotation = angle;
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let mut m = MText::with_value("multi", Vector3::new(0., 10., 0.)).with_height(2.5);
+        m.common.owner_handle = owner;
+        doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+
+        let mut def = AttributeDefinition::default();
+        def.common.owner_handle = owner;
+        def.tag = "LABEL".into();
+        def.default_value = "constant".into();
+        def.flags.constant = true;
+        def.height = 2.5;
+        def.rotation = FRAC_PI_2;
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+
+        let mut nested = Insert::new("INNER", Vector3::new(0., 20., 0.));
+        nested.common.owner_handle = owner;
+        let mut att = AttributeEntity::default();
+        att.tag = "CODE".into();
+        att.value = "nested".into();
+        att.height = 2.5;
+        nested.attributes.push(att);
+        doc.add_entity(EntityType::Insert(nested)).unwrap();
+
+        let mut ins = Insert::new("OUTER", Vector3::new(100., 50., 0.));
+        ins.set_x_scale(sx);
+        ins.set_y_scale(sy);
+        ins.rotation = 0.3;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+        let diagonal = (sx * sy).abs() * 2.0_f64.sqrt() / sx.hypot(sy);
+        for (label, scale) in [
+            ("flat", sy.abs()), ("vertical", sx.abs()), ("diagonal", diagonal),
+            ("multi", sy.abs()), ("constant", sx.abs()), ("nested", sy.abs()),
+        ] {
+            let row = scene.entities.iter().find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let expected = scale * 2.5;
+            assert!((row.height - expected).abs() < 1e-10,
+                "{label} ({sx}, {sy}): expected {expected}, got {}", row.height);
+        }
+    }
+}
+
+#[test]
 fn test_minsert_3x4_instances_and_attribs() {
     let mut doc = CadDocument::new();
     let mut br = BlockRecord::new("CHAIR");
@@ -543,6 +606,67 @@ fn test_minsert_3x4_instances_and_attribs() {
 }
 
 #[test]
+fn split_layer_filter_csv_matches_cli_csv_contract_at_extremes() {
+    let s = |v: Option<&str>| split_layer_filter_csv(v);
+    assert!(s(None).is_empty());
+    for blank in ["", ",", " , ,\t,", ",,,,,,"] {
+        assert!(s(Some(blank)).is_empty(), "{blank:?} must mean no layer filter");
+    }
+    assert_eq!(s(Some("A-DOOR")), ["A-DOOR"]);
+    assert_eq!(s(Some(" a-door , ,B-DOOR ,")), ["a-door", "B-DOOR"]);
+    assert_eq!(s(Some("门,窗 , 设备")), ["门", "窗", "设备"]);
+    // 255-char names (AutoCAD maximum) and internal spaces survive intact.
+    let long = "L".repeat(255);
+    assert_eq!(s(Some(&format!("{long},A B"))), [long.as_str(), "A B"]);
+    // Many layers: every token is kept in order, duplicates harmless downstream.
+    let many: Vec<String> = (0..4096).map(|i| format!("L{i}")).collect();
+    assert_eq!(s(Some(&many.join(","))), many);
+}
+
+#[test]
+fn block_instances_layer_filter_csv_equals_union_of_layers() {
+    let mut doc = CadDocument::new();
+    let mut br = BlockRecord::new("DOOR");
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.common.owner_handle = br_h;
+    ln.end = Vector3::new(1.0, 0.0, 0.0);
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    for (i, (layer, n)) in [("A-DOOR", 3), ("B-DOOR", 2), ("WIN", 1)].into_iter().enumerate() {
+        doc.layers.add(Layer::new(layer)).unwrap();
+        for k in 0..n {
+            let x = i as f64 * 10.0 + k as f64 * 2.0;
+            let mut ins = Insert::new("DOOR", Vector3::new(x, 0.0, 0.0));
+            ins.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+        }
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let total = |lf: Option<&str>| {
+        list_block_instances_in_scene_paged(&scene, None, None, lf, 0, 0).total
+    };
+    assert_eq!((total(Some("A-DOOR")), total(Some("B-DOOR")), total(None)), (3, 2, 6));
+    // Comma-separated = union of the named layers (CLI `--layer A,B` / stats_drawing semantics).
+    assert_eq!(total(Some("A-DOOR,B-DOOR")), 5);
+    assert_eq!(total(Some(" a-door , ,b-door ,")), 5);
+    assert_eq!(total(Some("A-DOOR,B-DOOR,WIN")), 6);
+    // Duplicates do not double count; unknown names add nothing; blank means no filter.
+    assert_eq!(total(Some("A-DOOR,A-DOOR")), 3);
+    assert_eq!(total(Some("A-DOOR,NO_SUCH_LAYER")), 3);
+    assert_eq!(total(Some("NO_SUCH_LAYER")), 0);
+    assert_eq!(total(Some(",")), 6);
+    assert_eq!(total(Some("")), 6);
+    // Pagination stays consistent with the CSV union.
+    let csv = Some("A-DOOR,B-DOOR");
+    let page = list_block_instances_in_scene_paged(&scene, None, None, csv, 4, 10);
+    assert_eq!((page.total, page.returned, page.next_offset), (5, 1, None));
+    let view = block_instance_view(&scene, None, None, &split_layer_filter_csv(csv), 0, 0);
+    assert_eq!(view.total, 5);
+}
+
+#[test]
 fn test_substitute_dim_measurement() {
     assert_eq!(substitute_dim_measurement("L=<>mm", 1250.0), "L=1250mm");
     assert_eq!(substitute_dim_measurement("Ø<>", 25.4), "Ø25.4");
@@ -570,6 +694,31 @@ fn test_decode_cad_text_for_font_latin_and_c1_strip() {
     // Windows-1252 %%nnn decoding on standard fonts
     assert_eq!(decode_cad_text_for_font("E%%13216 %%131 %%233", "arial.ttf"), "E„16 ƒ é");
     assert_eq!(decode_cad_text_for_font("%%c25%%p0.1", "arial.ttf"), "Ø25±0.1");
+}
+
+#[test]
+fn scene_shx_explicit_dirs_supplement_the_drawing_registry() {
+    let local = tempfile::tempdir().unwrap();
+    let fonts = local.path().join("fonts");
+    fs::create_dir(&fonts).unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    let data = acadrust::render::acadrust_shx();
+    fs::write(fonts.join("bundled_1077.shx"), data).unwrap();
+    fs::write(extra.path().join("extra_1077.shx"), data).unwrap();
+    let mut doc = CadDocument::new();
+    for (i, name) in ["bundled_1077", "extra_1077", "missing_1077"].iter().enumerate() {
+        let mut style = TextStyle::new(*name);
+        style.font_file = format!("{name}.shx");
+        doc.text_styles.add(style).unwrap();
+        let mut text = Text::with_value("A", Vector3::new(i as f64, 0., 0.));
+        text.style = name.to_string();
+        doc.add_entity(EntityType::Text(text)).unwrap();
+    }
+    let path = local.path().join("model.dxf");
+    let scene = build_normalized_scene_with_opts(
+        &doc, Some(&path), "Model", false, &[extra.path().to_path_buf()],
+    ).unwrap();
+    assert_eq!(scene.missing_shx_fonts, ["missing_1077.shx"]);
 }
 
 #[test]

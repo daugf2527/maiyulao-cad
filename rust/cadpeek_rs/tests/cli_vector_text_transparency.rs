@@ -143,3 +143,175 @@ fn shx_strokes_take_the_text_opacity_and_the_search_overlay_stays_invisible() {
     assert_eq!(pdf.strokes, [204], "{pdf:?}");
     assert!(pdf.hidden_text && pdf.text.is_empty(), "{pdf:?}");
 }
+
+/// One opaque A1 frame with a 20%-transparent text whose SHX font
+/// (`frame_only.shx`) exists only in the returned font directory, never next
+/// to the drawing. A 204-alpha stroke in a PDF can therefore only come from
+/// the text compiled out of that directory.
+fn shx_only_in_font_dir(dir: &Path) -> (std::path::PathBuf, tempfile::TempDir) {
+    use acadrust::{entities::LwPolyline, Vector2};
+
+    let fonts = hermetic_tempdir();
+    std::fs::write(
+        fonts.path().join("frame_only.shx"),
+        acadrust::render::acadrust_shx(),
+    )
+    .unwrap();
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    let mut frame = LwPolyline::from_points(vec![
+        Vector2::new(0., 0.),
+        Vector2::new(841., 0.),
+        Vector2::new(841., 594.),
+        Vector2::new(0., 594.),
+    ]);
+    frame.is_closed = true;
+    doc.add_entity(EntityType::LwPolyline(frame)).unwrap();
+    let mut style = TextStyle::new("EXTERNAL");
+    style.font_file = "frame_only.shx".into();
+    doc.text_styles.add(style).unwrap();
+    let mut text = Text::with_value("ABC", Vector3::new(100., 300., 0.)).with_height(24.);
+    text.style = "EXTERNAL".into();
+    text.common.transparency = Transparency::from_percent_points(20.);
+    doc.add_entity(EntityType::Text(text)).unwrap();
+    let source = dir.join("sheet.dxf");
+    DxfWriter::new(&doc).write_to_file(&source).unwrap();
+    (source, fonts)
+}
+
+/// How the SHX directory reaches the CLI. `EmptyOption` passes `--shx-dir`
+/// pointing at a directory without the font: it must not mask the diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShxSource {
+    Missing,
+    Environment,
+    Option,
+    EmptyOption,
+}
+
+const SHX_SOURCES: [ShxSource; 4] = [
+    ShxSource::Missing,
+    ShxSource::Environment,
+    ShxSource::Option,
+    ShxSource::EmptyOption,
+];
+
+impl ShxSource {
+    fn apply(self, cmd: &mut std::process::Command, fonts: &Path, empty: &Path) {
+        match self {
+            ShxSource::Missing => {}
+            ShxSource::Environment => {
+                cmd.env("MAIYULAO_SHX_DIR", fonts);
+            }
+            ShxSource::Option => {
+                cmd.arg("--shx-dir").arg(fonts);
+            }
+            ShxSource::EmptyOption => {
+                cmd.arg("--shx-dir").arg(empty);
+            }
+        }
+    }
+
+    fn resolves_font(self) -> bool {
+        matches!(self, ShxSource::Environment | ShxSource::Option)
+    }
+}
+
+fn reports_missing_shx(report: &serde_json::Value) -> bool {
+    report["pdf_degraded_reasons"]
+        .as_array()
+        .is_some_and(|reasons| reasons.iter().any(|reason| reason == "missing_shx_fonts(1)"))
+}
+
+fn has_text_strokes(pdf: &serde_json::Value) -> bool {
+    pdf_paints(Path::new(pdf.as_str().unwrap())).strokes.contains(&204)
+}
+
+#[test]
+fn split_pdfs_use_the_same_shx_directory_as_the_frame_image() {
+    let tmp = hermetic_tempdir();
+    let empty = hermetic_tempdir();
+    let (source, fonts) = shx_only_in_font_dir(tmp.path());
+
+    let mut reference = None;
+    for mode in SHX_SOURCES {
+        let output = tmp.path().join(format!("{mode:?}"));
+        let mut cmd = hermetic_cmd();
+        cmd.current_dir(tmp.path()).args([
+            "render",
+            path_str(&source),
+            "--split-frames",
+            "--format",
+            "pdf",
+            "-o",
+            path_str(&output),
+            "--json",
+        ]);
+        mode.apply(&mut cmd, fonts.path(), empty.path());
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{mode:?}: {result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["frame_count"], 1, "{mode:?}: {report}");
+        let item = &report["items"][0];
+        let jpg = std::fs::read(item["jpg_path"].as_str().unwrap()).unwrap();
+        if mode == ShxSource::Environment {
+            reference = Some(jpg);
+        } else if mode == ShxSource::Option {
+            assert!(
+                reference.as_ref() == Some(&jpg),
+                "JPG differs from environment"
+            );
+        }
+        let strokes = [&item["pdf_path"], &report["combined_pdf_path"]].map(has_text_strokes);
+        assert_eq!(strokes, [mode.resolves_font(); 2], "{mode:?}: {report}");
+        assert_eq!(reports_missing_shx(&report), !mode.resolves_font(), "{mode:?}: {report}");
+    }
+}
+
+// `render -o <file>.pdf --export-cad-dir <dir>` (no `--split-frames`) takes the
+// ExportCad route: the combined PDF comes from the unified frame export, which
+// must honour `--shx-dir` exactly like `MAIYULAO_SHX_DIR`, both for the strokes
+// and for the `missing_shx_fonts` diagnostic.
+#[test]
+fn export_cad_combined_pdf_uses_the_shx_directory() {
+    let tmp = hermetic_tempdir();
+    let empty = hermetic_tempdir();
+    let (source, fonts) = shx_only_in_font_dir(tmp.path());
+
+    for mode in SHX_SOURCES {
+        let combined = tmp.path().join(format!("{mode:?}.pdf"));
+        let cad_dir = tmp.path().join(format!("{mode:?}_cad"));
+        let mut cmd = hermetic_cmd();
+        cmd.current_dir(tmp.path()).args([
+            "render",
+            path_str(&source),
+            "-o",
+            path_str(&combined),
+            "--export-cad-dir",
+            path_str(&cad_dir),
+            "--cad-format",
+            "dxf",
+            "--json",
+        ]);
+        mode.apply(&mut cmd, fonts.path(), empty.path());
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{mode:?}: {result:?}");
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["frame_count"], 1, "{mode:?}: {report}");
+        assert_eq!(
+            report["combined_pdf_path"].as_str().map(Path::new),
+            Some(combined.as_path()),
+            "{mode:?}: {report}"
+        );
+        assert!(
+            Path::new(report["items"][0]["cad_path"].as_str().unwrap()).is_file(),
+            "{mode:?}: {report}"
+        );
+        assert_eq!(
+            has_text_strokes(&report["combined_pdf_path"]),
+            mode.resolves_font(),
+            "{mode:?}: {report}"
+        );
+        assert_eq!(reports_missing_shx(&report), !mode.resolves_font(), "{mode:?}: {report}");
+    }
+}

@@ -39,7 +39,7 @@ after(async () => {
 
 const headers = { 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' }
 const ask = (id: string, question: string) =>
-  fetch(`http://127.0.0.1:${port}/api/docs/${id}/ask`, { method: 'POST', headers, body: JSON.stringify({ chat: randomUUID(), question, layout: 'Model', selected: [], service: 'Anthropic' }) })
+  fetch(`http://127.0.0.1:${port}/api/docs/${id}/ask`, { method: 'POST', headers, body: JSON.stringify({ chat: randomUUID(), turn: randomUUID(), after: [], question, layout: 'Model', selected: [], service: 'Anthropic' }) })
 const openPlan = async () => (await addUpload('plan.dxf', 6, (async function* () { yield Buffer.from('0\nEOF\n') })())).id
 const logged = () => readFileSync(LOG, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>)
 const decoder = new TextDecoder()
@@ -69,7 +69,7 @@ test('a connection that breaks in the middle of an answer ends the answer, and n
   const { id } = await addUpload('plan.dxf', 6, (async function* () { yield Buffer.from('0\nEOF\n') })())
   // At many different moments: before the first word, between words, and near the end.
   const broken = Array.from({ length: 10 }, async (_, i) => {
-    const body = JSON.stringify({ chat: randomUUID(), question: i % 2 ? 'FOREVER' : 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic' })
+    const body = JSON.stringify({ chat: randomUUID(), turn: randomUUID(), after: [], question: i % 2 ? 'FOREVER' : 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic' })
     const socket = connect(port, '127.0.0.1')
     socket.on('error', () => {})
     await once(socket, 'connect')
@@ -95,7 +95,7 @@ test('files of exactly the most are taken, whatever the padding of their base64'
   // One ends in "=" and the other in "==".
   const status = async (...sizes: number[]) => {
     const files = sizes.map((size) => ({ name: 'a.pdf', type: 'application/pdf', data: Buffer.alloc(size).toString('base64') }))
-    const body = JSON.stringify({ chat: randomUUID(), question: 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic', files })
+    const body = JSON.stringify({ chat: randomUUID(), turn: randomUUID(), after: [], question: 'USE ask `1`', layout: 'Model', selected: [], service: 'Anthropic', files })
     const response = await fetch(`http://localhost:${port}/api/docs/${id}/ask`, { method: 'POST', headers: { 'x-maiyulao-client': 'web', 'sec-fetch-site': 'same-origin' }, body })
     await response.body?.cancel()
     return response.status
