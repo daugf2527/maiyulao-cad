@@ -314,3 +314,53 @@ return d.save("deferred.dxf");
         .collect();
     assert_eq!(sources, vec![(0, None), (1, Some(3)), (2, Some(4))]);
 }
+
+/// When deferred entities are interleaved with immediate ones and operations follow, each
+/// object keeps its input `index` and the script line of the call that drew it (#1227).
+#[test]
+fn draw_saved_pairs_index_and_line_for_interleaved_deferred_entities() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("mixed.jsonl");
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+d.raw({type: "dimension", axis: "x", from: [0, 0], to: [100, 0], offset: 20});
+d.line(0, 0, 400, 0);
+const a = d.addLine(0, 100, 50, 100);
+d.circle(5, 5, 2);
+const b = d.addLine(60, 110, 60, 200);
+d.raw({type: "dimension", continue_from: 0, to: [500, 0]});
+d.fillet(a, b, 5);
+return d.save("mixed.dxf");
+"#;
+    let out = hermetic_cmd()
+        .current_dir(ws.path())
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args(["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"])
+        .output()
+        .expect("spawn eval");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let mut sources: Vec<Value> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            serde_json::json!([d["index"], d["type"], d["line"]])
+        })
+        .collect();
+    sources.sort_by_key(|row| row[0].as_u64());
+    assert_eq!(
+        serde_json::json!(sources),
+        serde_json::json!([
+            [0, "dimension", 2],
+            [1, "line", 3],
+            [2, "line", 4],
+            [3, "circle", 5],
+            [4, "line", 6],
+            [5, "dimension", 7],
+            [6, "arc", 8]
+        ])
+    );
+}

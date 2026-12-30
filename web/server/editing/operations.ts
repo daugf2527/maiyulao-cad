@@ -76,6 +76,15 @@ function forOne(action: EachAction, target: EditTarget, id: string): Operation[]
 export const eachOperation = (action: EachAction, targets: EditTarget[]) =>
   targets.flatMap((target, i) => forOne(action, target, `copy${i}`).map((operation) => ({ owner: target.handle_hex, operation })))
 
+/**
+ * Whether the change needs more operations than `limit`. It stops at the first object that passes it, because 1,024 texts
+ * in an array of 10,000 cells are ten million operations, and a list of those can end the helper.
+ */
+export function needsMoreThan(limit: number, action: EachAction, targets: EditTarget[]): boolean {
+  let count = 0
+  return targets.some((target, i) => (count += forOne(action, target, `copy${i}`).length) > limit)
+}
+
 const TOGETHER: CurveAction['op'][] = ['join', 'fillet', 'chamfer', 'draw_order']
 export function curveOperation(action: CurveAction, targets: EditTarget[]): Operation {
   const handles = targets.map((target) => target.handle_hex)
