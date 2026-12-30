@@ -540,6 +540,82 @@ fn auto_align_recognizes_complete_exploded_outlines_in_both_directions() {
     assert_eq!(auto_diff(&c, &a)["alignment"]["applied"], false);
 }
 
+/// 复核 #1218：炸开轮廓作对齐证据时，边集必须与 diff 实际画出的边一致。
+/// 首尾顶点重复的闭合 LWPOLYLINE（零长闭合边）应跳过零长边而非整体作废；开放多段线末顶点
+/// 的 bulge 不属于任何边，不得因此拒绝；直边按拱高 0.5·弦长·|bulge| 判定。
+/// 反例：任一实际画出的边（含闭合边、开放多段线最后一条边）拱高超容差，都不得当作直边证据。
+#[test]
+fn auto_align_exploded_outline_edges_follow_the_drawn_geometry() {
+    let tmp = hermetic_tempdir();
+    let [x0, y0, x1, y1] = RECT;
+    let shifted = [16000., 24000., 22000., 28000.];
+    let lwpoly = |pts: &[(f64, f64, f64)], closed: bool| {
+        let mut s = format!("0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n", pts.len(), u8::from(closed));
+        for &(x, y, b) in pts {
+            s += &format!("10\n{x:?}\n20\n{y:?}\n");
+            if b != 0. {
+                s += &format!("42\n{b:?}\n");
+            }
+        }
+        s
+    };
+    let ring = |bulges: [f64; 5]| {
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+            .into_iter()
+            .zip(bulges)
+            .map(|((x, y), b)| (x, y, b))
+            .collect::<Vec<_>>()
+    };
+    let lines = write_dxf(tmp.path(), "lines.dxf", PLAIN_HEADER, &rect_lines(shifted, 0.));
+
+    let repeated_close = ring([0.; 5]);
+    let mut micro = ring([0.; 5]);
+    micro.pop();
+    micro[0].2 = 1e-12;
+    for (tag, body) in [
+        ("repeated_close", lwpoly(&repeated_close, true)),
+        ("micro_bulge", lwpoly(&micro, true)),
+    ] {
+        let poly = write_dxf(tmp.path(), &format!("{tag}.dxf"), PLAIN_HEADER, &body);
+        for (from, to, count) in [(&poly, &lines, 4), (&lines, &poly, 1)] {
+            let diff = auto_diff(from, to);
+            assert_eq!(diff["alignment"]["applied"], true, "{tag}: {}", diff["alignment"]);
+            assert_eq!(diff["total_changes"], 0, "{tag}: {diff}");
+            assert_eq!(diff["representation_only_total"], count, "{tag}: {diff}");
+        }
+    }
+
+    // 开放多段线首尾闭合、末顶点带 bulge=0.5：该 bulge 不对应任何边，轮廓仍是对齐证据
+    let trailing = write_dxf(
+        tmp.path(),
+        "trailing.dxf",
+        PLAIN_HEADER,
+        &lwpoly(&ring([0., 0., 0., 0., 0.5]), false),
+    );
+    for (from, to, dx) in [(&trailing, &lines, 15000.), (&lines, &trailing, -15000.)] {
+        let alignment = &auto_diff(from, to)["alignment"];
+        assert_eq!(alignment["applied"], true, "trailing: {alignment}");
+        assert_eq!(alignment["translation"][0], dx, "trailing: {alignment}");
+    }
+
+    // 反例：bulge 0.05 在 6 m / 4 m 边上拱高 ≥ 100 mm，远超容差，均不得当直边证据
+    let mut closing = ring([0.; 5]);
+    closing.pop();
+    closing[3].2 = 0.05;
+    let mut first = ring([0.; 5]);
+    first.pop();
+    first[0].2 = 0.05;
+    for (tag, body) in [
+        ("closing_edge", lwpoly(&closing, true)),
+        ("first_edge", lwpoly(&first, true)),
+        ("last_open_edge", lwpoly(&ring([0., 0., 0., 0.05, 0.]), false)),
+    ] {
+        let poly = write_dxf(tmp.path(), &format!("{tag}.dxf"), PLAIN_HEADER, &body);
+        assert_eq!(auto_diff(&poly, &lines)["alignment"]["applied"], false, "{tag}");
+        assert_eq!(auto_diff(&lines, &poly)["alignment"]["applied"], false, "{tag}");
+    }
+}
+
 #[test]
 fn auto_align_keeps_color_changes_on_translated_lines() {
     let tmp = hermetic_tempdir();

@@ -1672,6 +1672,18 @@ fn block_turn_and_scale_within_tol(
     turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
 }
 
+/// Scale-adaptive straightness / bulge-equivalence test for one polyline edge `p0 -> p1`.
+///
+/// Bulge is dimensionless (`tan(theta / 4)`); the arc's sagitta is exactly
+/// `0.5 * chord * |bulge|`, so a bulge (or bulge delta) is negligible only when that sagitta is
+/// within `tol` (floored by the edge's own float-noise `segment_zero_eps`). A fixed absolute
+/// bulge cutoff instead hides 5 mm arcs on 100 m chords (#1143). Non-finite input is never within
+/// tolerance (NaN comparisons are `false`).
+fn bulge_sagitta_within_tol(p0: [f64; 2], p1: [f64; 2], bulge_delta: f64, tol: f64) -> bool {
+    let chord = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    0.5 * chord * bulge_delta.abs() <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: bool) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
@@ -2211,19 +2223,41 @@ fn unmatched_diff_index(
 }
 
 /// Each complete straight polyline contributes at most one independent
-/// correspondence. Reserve its lines only if every edge has a distinct mate.
+/// correspondence. Reserve its lines only if every drawn edge has a distinct mate.
+///
+/// The edges are exactly the ones `diff` itself draws: a closed polyline's closing edge
+/// included, an open polyline's trailing bulge (which belongs to no edge) ignored. An edge is
+/// straight by the sagitta criterion of `bulge_sagitta_within_tol`, and a zero-length edge (a
+/// repeated vertex, e.g. a closed outline whose last vertex repeats its first) draws nothing,
+/// so it is skipped as in Tier 3 rather than voiding the whole outline.
 fn exploded_support(
     polys: &[DiffEnt], used_poly: &[bool], lines: &[DiffEnt], used_line: &mut [bool], tol: f64,
 ) -> usize {
     let mut candidates = polys.iter().zip(used_poly).filter_map(|(poly, &used)| {
         let DiffGeom::Polyline { pts, bulges, widths, closed } = &poly.geom else { return None };
         if used || pts.len() < 2 || pts.len() > DiffSegmentBudget::LIMIT
-            || bulges.iter().any(|&b| b != 0.)
             || widths.iter().flatten().any(|w| w.abs() > tol)
         {
             return None;
         }
-        Some((&poly.layer, pts, *closed))
+        let n = pts.len();
+        let drawn = if *closed { n } else { n - 1 };
+        let mut edges = Vec::with_capacity(drawn);
+        for i in 0..drawn {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            if !bulge_sagitta_within_tol(p, q, bulges.get(i).copied().unwrap_or(0.), tol) {
+                return None;
+            }
+            // A closed two-vertex polyline's straight closing edge retraces its only edge.
+            let retrace = *closed && n < 3 && i + 1 == drawn;
+            if !retrace
+                && (p[0] - q[0]).hypot(p[1] - q[1])
+                    > cad_kernel::ScaleContext::segment_zero_eps(p, q)
+            {
+                edges.push((p, q));
+            }
+        }
+        (!edges.is_empty()).then_some((&poly.layer, edges))
     }).peekable();
     if candidates.peek().is_none() || !lines.iter().zip(&*used_line)
         .any(|(e, &used)| !used && matches!(e.geom, DiffGeom::Line(..)))
@@ -2233,14 +2267,9 @@ fn exploded_support(
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
     let mut reserved = Vec::new();
-    for (layer, pts, closed) in candidates {
+    for (layer, edges) in candidates {
         reserved.clear();
-        let n = if closed && pts.len() >= 3 { pts.len() } else { pts.len() - 1 };
-        for i in 0..n {
-            let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
-            if (p[0] - q[0]).hypot(p[1] - q[1]) <= cad_kernel::ScaleContext::segment_zero_eps(p, q) {
-                break;
-            }
+        for &(p, q) in &edges {
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
@@ -2255,7 +2284,7 @@ fn exploded_support(
             used_line[j] = true;
             reserved.push(j);
         }
-        if reserved.len() == n {
+        if reserved.len() == edges.len() {
             count += 1;
         } else {
             for &j in &reserved {
