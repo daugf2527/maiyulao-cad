@@ -50,6 +50,11 @@ fn vec3(p: Point) -> Vector3 {
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Geometry {
+    /// The boundary paths live on the decoded HATCH, in this object plane.
+    HatchPlane {
+        normal: Point,
+        elevation: f64,
+    },
     Line {
         ends: [Point; 2],
         normal: Point,
@@ -452,6 +457,10 @@ impl SpatialSource {
 
     fn native(e: &EntityType) -> Option<Geometry> {
         Some(match e {
+            EntityType::Hatch(h) => Geometry::HatchPlane {
+                normal: xyz(h.normal),
+                elevation: h.elevation,
+            },
             EntityType::Line(a) => Geometry::Line {
                 ends: [xyz(a.start), xyz(a.end)],
                 normal: xyz(a.normal),

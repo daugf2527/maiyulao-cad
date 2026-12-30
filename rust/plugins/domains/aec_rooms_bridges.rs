@@ -12,6 +12,7 @@ use rstar::{RTree, AABB};
 /// Normalized wall-candidate segment carrying entity provenance for evidence traceability.
 #[derive(Clone)]
 pub(crate) struct RawSeg {
+    pub scene_row: Option<usize>,
     pub a: [f64; 2],
     pub b: [f64; 2],
     pub layer: String,
@@ -153,6 +154,7 @@ pub(crate) fn quant_dir(u: [f64; 2]) -> (i32, i32) {
 /// Axis-oriented double-line wall thickness strip (`u` tangent, `n` normal).
 #[derive(Clone)]
 pub(crate) struct WallStrip {
+    pub source_pair: Option<[Option<usize>; 2]>,
     pub u: [f64; 2],
     pub n: [f64; 2],
     pub t_min: f64,
@@ -162,6 +164,17 @@ pub(crate) struct WallStrip {
 }
 
 impl WallStrip {
+    pub(crate) fn geometry(&self) -> crate::area_evidence::StripGeometry {
+        crate::area_evidence::StripGeometry {
+            u: self.u,
+            n: self.n,
+            t_min: self.t_min,
+            t_max: self.t_max,
+            n_min: self.n_min,
+            n_max: self.n_max,
+        }
+    }
+
     /// The overlap must span both straight wall faces, not just a sliver
     /// where longer, staggered lines pass one another.
     pub(crate) fn pier_faces(&self, a: &RawSeg, b: &RawSeg, inv: f64) -> bool {
@@ -170,34 +183,6 @@ impl WallStrip {
             s.is_wall_layer && !s.curved_wall && !s.in_small_repeated_block
                 && (len - (self.t_max - self.t_min)).abs() * inv <= 1.0
         })
-    }
-
-    pub(crate) fn contains_point(&self, p: [f64; 2], margin: f64) -> bool {
-        let t = p[0] * self.u[0] + p[1] * self.u[1];
-        let nv = p[0] * self.n[0] + p[1] * self.n[1];
-        t >= self.t_min - margin
-            && t <= self.t_max + margin
-            && nv >= self.n_min - margin
-            && nv <= self.n_max + margin
-    }
-
-    pub(crate) fn to_ccw_poly(&self) -> Vec<[f64; 2]> {
-        let p = |t: f64, nv: f64| -> [f64; 2] {
-            [
-                t * self.u[0] + nv * self.n[0],
-                t * self.u[1] + nv * self.n[1],
-            ]
-        };
-        let mut pts = vec![
-            p(self.t_min, self.n_min),
-            p(self.t_max, self.n_min),
-            p(self.t_max, self.n_max),
-            p(self.t_min, self.n_max),
-        ];
-        if crate::scene_ir::contour_signed_area(&pts) < 0.0 {
-            pts.reverse();
-        }
-        pts
     }
 
     /// True ONLY when this wall strip's interior genuinely penetrates the interior of `face_pts`
@@ -251,7 +236,7 @@ pub(crate) fn dist_pt_seg(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
 
 /// Rotation-invariant check whether any column segment intersects or sits within `tol` of `(p0, p1)`.
 pub(crate) fn has_col_seg_near(
-    col_segs: &[([f64; 2], [f64; 2])],
+    col_segs: &[([f64; 2], [f64; 2], Option<usize>)],
     col_seg_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     p0: [f64; 2],
     p1: [f64; 2],
@@ -263,7 +248,7 @@ pub(crate) fn has_col_seg_near(
         [p0[0].max(p1[0]) + broad_pad, p0[1].max(p1[1]) + broad_pad],
     );
     col_seg_tree.locate_in_envelope_intersecting(env).any(|nb| {
-        let (ca, cb) = col_segs[nb.data];
+        let (ca, cb, _) = col_segs[nb.data];
         let cm = [0.5 * (ca[0] + cb[0]), 0.5 * (ca[1] + cb[1])];
         dist_pt_seg(ca, p0, p1) <= tol
             || dist_pt_seg(cb, p0, p1) <= tol

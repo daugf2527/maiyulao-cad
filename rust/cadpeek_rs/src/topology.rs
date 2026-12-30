@@ -1961,6 +1961,51 @@ impl DiffEnt {
     }
 }
 
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    matched_a: &mut [bool],
+    matched_b: &mut [bool],
+    tolerance: Option<f64>,
+) -> usize {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut count = 0;
+    for (bi, eb) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+            continue;
+        };
+        if let Some(pos) = list.iter().rposition(|&ai| {
+            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                || diff_geom_within_tol(&a[ai], eb, tol)
+        }) {
+            matched_a[list.swap_remove(pos)] = true;
+            matched_b[bi] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 /// 2D orientation-preserving similarity transform:
 /// `x' = a * x - b * y + tx`, `y' = b * x + a * y + ty`
 /// where `scale = hypot(a, b)` and `rot_rad = atan2(b, a)`.
@@ -3836,28 +3881,16 @@ pub fn diff_impl_opts_with_theme(
         .map(|t| t * (1.0 - 1e-9))
         .or(align_match_eps)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
     let mut matched_a = vec![false; total_a];
     let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
+    let coincident = match_diff_signatures(&ents_a, &ents_b, &mut matched_a, &mut matched_b, None);
+    let nearby = if coincident < total_a.min(total_b) {
+        match_diff_signatures(&ents_a, &ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
+    } else {
+        0
+    };
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = coincident + nearby;
 
     // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
     let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();

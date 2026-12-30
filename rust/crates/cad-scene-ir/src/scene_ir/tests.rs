@@ -3777,7 +3777,7 @@ fn loop_containment_30k_dense_loops_is_bounded_by_default_budget() {
     let budget = overlay_budget::LoopWorkBudget::from_env();
     assert!(
         !budget.is_active(),
-        "default budget must keep parallel component execution enabled"
+        "default budget must allow parallel pre-admitted groups"
     );
     assert_eq!(
         budget.effective_work_limit(),
@@ -4048,6 +4048,53 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
         // With the workspace already reserved, the area engine handles cancellation.
         assert_eq!(run(LoopWork::Reserved { layers: true, plan: None }), ["cancelled"]);
     });
+}
+
+#[test]
+fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
+    use area_engine::{partitioned_area_indices, AreaContour};
+    let contours: Vec<AreaContour> = (1..=256)
+        .map(|i| {
+            let width = f64::from(i);
+            let x = width * 512.;
+            let pts = vec![[x, 0.], [x + width, 0.], [x + width, 1.], [x, 1.]];
+            (pts, None, None, None, false, Default::default())
+        })
+        .collect();
+    let evaluate = |count, budget: &OverlayBudget| {
+        partitioned_area_indices(
+            &contours, 0..count, None, &mut OverlayError::default(), budget, None,
+        )
+    };
+    // Measure the exact cost of a prefix, then leave that much of the real
+    // implicit ceiling. An explicit cap would bypass the original race.
+    let prefix = 64;
+    let probe = OverlayBudget::default();
+    let expected = evaluate(prefix, &probe);
+    assert_eq!(expected, (2080., 2080., prefix, false, false));
+    let run = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                let budget = OverlayBudget::default();
+                let work = &budget.loop_work;
+                assert!(!work.is_active());
+                let reserve = work.effective_work_limit() - probe.loop_work.work_used();
+                assert!(work.charge_work(reserve, "previous_space"));
+                let result = evaluate(contours.len(), &budget);
+                assert_eq!(result, (expected.0, expected.1, prefix, true, false));
+                let reason = work.format_exceeded_reason().expect("default cap");
+                assert!(reason.contains("stage=containment_nesting"));
+                assert!(reason.contains("work_used="));
+                (result, reason, work.work_used())
+            })
+    };
+    let baseline = run(1);
+    for threads in [2, 4, 8] {
+        assert_eq!(run(threads), baseline);
+    }
 }
 
 #[test]

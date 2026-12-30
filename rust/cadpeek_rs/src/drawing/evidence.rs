@@ -7,10 +7,16 @@ use super::{
     schema::Point,
 };
 use crate::writeback;
-use acadrust::{CadDocument, EntityType, Handle, Vector3};
+use acadrust::{
+    entities::hatch::{Hatch, HatchGradientPattern},
+    CadDocument, Color, EntityType, Handle, Vector3,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::{
+    collections::{hash_map::DefaultHasher, BTreeSet},
+    hash::{Hash, Hasher},
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -64,6 +70,33 @@ fn position(e: &EntityType) -> Option<Vector3> {
     }
 }
 
+/// Tells two line definitions apart. Nine digits, so that saving alone does not change it.
+fn line_digest(h: &Hatch) -> String {
+    let mut hasher = DefaultHasher::new();
+    for l in &h.pattern.lines {
+        let head = [l.angle, l.base_point.x, l.base_point.y, l.offset.x, l.offset.y];
+        for v in head.iter().chain(&l.dash_lengths) {
+            // Adding zero makes -0 the same as 0.
+            format!("{:.9e}", v + 0.0).hash(&mut hasher);
+        }
+        l.dash_lengths.len().hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+fn gradient_facts(g: &HatchGradientPattern) -> Value {
+    let colors: Vec<Value> = g
+        .colors
+        .iter()
+        .map(|c| match c.color {
+            Color::Index(aci) => json!({"pos": c.value, "aci": aci}),
+            Color::Rgb { r, g, b } => json!({"pos": c.value, "rgb": [r, g, b]}),
+            other => json!({"pos": c.value, "color": other.to_string()}),
+        })
+        .collect();
+    json!({"name": g.name, "angle_deg": g.angle.to_degrees(), "shift": g.shift, "colors": colors})
+}
+
 fn facts(e: &EntityType) -> Value {
     let mut v = json!({"etype":e.as_entity().entity_type(),"layer":e.common().layer});
     if let Some(p) = position(e) {
@@ -85,6 +118,15 @@ fn facts(e: &EntityType) -> Value {
         }
         EntityType::Hatch(h) => {
             v["associative"] = json!(h.is_associative);
+            v["pattern"] = json!(h.pattern.name);
+            if !h.is_solid {
+                v["pattern_scale"] = json!(h.pattern_scale);
+                v["pattern_angle"] = json!(h.pattern_angle.to_degrees());
+                v["pattern_lines"] = json!({"count": h.pattern.lines.len(), "digest": line_digest(h)});
+            }
+            if h.gradient_color.enabled {
+                v["gradient"] = gradient_facts(&h.gradient_color);
+            }
             if let Some(area) = h.area().filter(|a| a.is_finite()) {
                 v["area"] = json!(area);
             }
