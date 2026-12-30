@@ -42,4 +42,3 @@ test('the server only calls cad names the program still has', () => {
   )
   assert.deepEqual(wrong, [])
 })
-
