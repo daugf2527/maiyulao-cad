@@ -305,12 +305,37 @@ pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> b
         && a.reactors == b.reactors
 }
 
+/// Whether an MTEXT is annotative in the file, not just in one encoding.
+/// `MText::is_annotative` is the inline bit of an R2018+ DWG record (and is
+/// set by annotative recomposition); DXF and older DWG have no such bit and
+/// read it back as `false`. Every version carries the standard
+/// `AcadAnnotative` XDATA `AnnotativeData { <version> <flag> }`, whose last
+/// 16-bit integer is the flag, as acadrust reads it for styles.
+fn mtext_is_annotative(m: &MText) -> bool {
+    use acadrust::xdata::XDataValue;
+    m.is_annotative
+        || m.common
+            .extended_data
+            .get_record("AcadAnnotative")
+            .and_then(|record| {
+                record
+                    .values
+                    .iter()
+                    .filter_map(|v| match v {
+                        XDataValue::Integer16(n) => Some(*n),
+                        _ => None,
+                    })
+                    .last()
+            })
+            .is_some_and(|flag| flag != 0)
+}
+
 fn same_mtext(a: &MText, b: &MText) -> bool {
     // DXF group 90 selects explicit fill or the drawing background.
     const COLOR_FILL: i32 = 1;
     const WINDOW_FILL: i32 = 2;
     let flags = a.background_fill_flags;
-    a.is_annotative == b.is_annotative
+    mtext_is_annotative(a) == mtext_is_annotative(b)
         && a.column_data == b.column_data
         && a.background_fill_flags == b.background_fill_flags
         && (flags & (COLOR_FILL | WINDOW_FILL) == 0
@@ -856,6 +881,43 @@ mod tests {
         assert!(!matches(resized));
         text.column_data = MText::new().column_data;
         assert!(!matches(text));
+    }
+
+    /// #1295: DXF and pre-R2018 DWG keep annotativeness only in the
+    /// `AcadAnnotative` XDATA, so the inline bit read back is `false`.
+    #[test]
+    fn mtext_annotation_follows_the_xdata_flag_across_encodings() {
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let marked = |bit: bool, flag: Option<i16>| {
+            let mut t = MText::new();
+            t.value = "NOTE".into();
+            t.is_annotative = bit;
+            if let Some(flag) = flag {
+                let mut record = ExtendedDataRecord::new("AcadAnnotative");
+                for value in [
+                    XDataValue::String("AnnotativeData".into()),
+                    XDataValue::ControlString("{".into()),
+                    XDataValue::Integer16(1),
+                    XDataValue::Integer16(flag),
+                    XDataValue::ControlString("}".into()),
+                ] {
+                    record.add_value(value);
+                }
+                t.common.extended_data.add_record(record);
+            }
+            EntityType::MText(Box::new(t))
+        };
+        // Recomposed source against a DXF / R2007 reread: same annotation.
+        assert!(same_payload(&marked(true, Some(1)), &marked(false, Some(1))));
+        assert!(same_payload(&marked(false, Some(1)), &marked(true, Some(1))));
+        assert!(same_payload(&marked(false, None), &marked(false, Some(0))));
+        // The XDATA was stripped or switched off: the annotation was lost.
+        assert!(!same_payload(&marked(true, Some(1)), &marked(false, None)));
+        assert!(!same_payload(&marked(true, Some(1)), &marked(false, Some(0))));
+        assert!(!same_payload(&marked(false, Some(1)), &marked(false, None)));
+        // A non-annotative MTEXT must not gain annotation either way.
+        assert!(!same_payload(&marked(false, None), &marked(false, Some(1))));
+        assert!(!same_payload(&marked(false, None), &marked(true, None)));
     }
 
     #[test]

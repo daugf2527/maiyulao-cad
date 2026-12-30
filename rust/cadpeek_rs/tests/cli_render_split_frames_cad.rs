@@ -655,3 +655,59 @@ fn custom_pdf_does_not_require_a_default_combined_copy() {
     assert_pdf(&custom);
     assert_eq!(manifest_items(&sheets)["ok"], true);
 }
+
+/// #1295: an AC1021 sheet whose viewports show recomposed annotative MTEXT
+/// (`is_annotative` set in memory, `AcadAnnotative` XDATA on disk) must split
+/// to DXF and DWG. A DXF or pre-R2018 DWG reread has no inline flag, so the
+/// verifier has to compare the annotation the file carries, not the bit.
+#[test]
+fn paper_space_split_keeps_annotative_mtext_in_dxf_and_dwg() {
+    use acadrust::{DwgReader, DxfReader, Handle};
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../tests/fixtures/annotations/architectural_-_annotation_scaling_and_multileaders.dwg",
+    );
+    let source = DwgReader::from_file(&src).unwrap().read().unwrap();
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    for format in ["dxf", "dwg"] {
+        let out = dir.path().join(format!("out-{format}"));
+        let cad = dir.path().join(format!("cad-{format}"));
+        let run = run_raw(&[
+            "render",
+            src.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--split-frames",
+            "--layout",
+            "SECTIONS AND DETAILS",
+            "--export-cad-dir",
+            cad.to_str().unwrap(),
+            "--cad-format",
+            format,
+        ]);
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{format}: {stderr}");
+        assert!(!stderr.contains("LOSSY_WRITE_REFUSED"), "{format}: {stderr}");
+        let files = files_with_ext(&cad, format);
+        assert_eq!(files.len(), 1, "{format}: {files:?}");
+        let saved = if format == "dxf" {
+            DxfReader::from_file(&files[0]).unwrap().read().unwrap()
+        } else {
+            assert_dwg(&files[0]);
+            DwgReader::from_file(&files[0]).unwrap().read().unwrap()
+        };
+        for id in [0xc25_u64, 0xc27, 0x3454, 0x3679, 0x5d32] {
+            let h = Handle::new(id);
+            let (Some(EntityType::MText(a)), Some(EntityType::MText(b))) =
+                (source.get_entity(h), saved.get_entity(h))
+            else {
+                panic!("{format}: MTEXT {id:X} missing from the split")
+            };
+            assert_eq!(a.value, b.value, "{format}: {id:X}");
+            assert!(
+                b.common.extended_data.get_record("AcadAnnotative").is_some(),
+                "{format}: {id:X} lost its annotative XDATA"
+            );
+        }
+    }
+}
