@@ -227,8 +227,8 @@ const PROMPTS: [Prompt; 6] = [
         args: &[],
         steps: &[
             Step {
-                text: "List tools; the default compiler profile exposes cad_eval. Confirm the runtime and inspect the TypeScript API.",
-                call: Some(("cad_eval", r#"{"code":"return { hasDts: cad.dts().length > 0 };"}"#)),
+                text: "List tools; the default compiler profile exposes cad_eval. Confirm the runtime and inspect the 4-module API index.",
+                call: Some(("cad_eval", r#"{"code":"return { helpBytes: cad.help().length, hasDts: cad.dts().length > 0 };"}"#)),
             },
             Step {
                 text: "In a terminal run maiyulao-cad doctor --json (doctor is a command-line check, not an MCP tool) and read version, runtime and cjk_font_detected.",

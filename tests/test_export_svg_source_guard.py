@@ -13,9 +13,9 @@ def test_export_svg_refuses_the_source_drawing(tmp_path):
     before = drawing.read_bytes()
 
     with pytest.raises(Exception, match="refusing to overwrite source drawing"):
-        cadpeek.export_svg(drawing, drawing)
+        cadpeek.render(drawing, drawing)
     assert drawing.read_bytes() == before
 
     out = tmp_path / "plan.svg"
-    assert cadpeek.export_svg(drawing, out)["ok"]
+    assert cadpeek.render(drawing, out)["ok"]
     assert out.is_file()

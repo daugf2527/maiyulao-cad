@@ -144,7 +144,8 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
         r#"
         // A) Third-party flattened PDF (/VP stripped) -> DWG with `{ mode: "recover" }` and ZERO explicit scale!
         const impLayered = cad.importPdf("apartment_flat.pdf", "recovered_layered.dwg", {
-            mode: "recover"
+            mode: "recover",
+            useSourceIdentity: false
         });
         const areaLayered = cad.measure("recovered_layered.dwg", { layer: "AREA", loops: true });
         const mLayered = cad.measure("recovered_layered.dwg", {});
@@ -153,7 +154,8 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
 
         // B) Worst-case LAYERLESS ("0") flattened PDF -> DWG with `{ mode: "recover" }`!
         const impLayerless = cad.importPdf("layerless_flat.pdf", "recovered_layerless.dwg", {
-            mode: "recover"
+            mode: "recover",
+            useSourceIdentity: false
         });
         const dimsLayerless = cad.query("recovered_layerless.dwg", { type: "DIMENSION" });
         const insLayerless = cad.query("recovered_layerless.dwg", { type: "INSERT" });
@@ -219,7 +221,7 @@ fn third_party_flattened_pdf_recovers_all_dimensions_auto_scale_and_all_blocks_e
         let c_res = eval_js(
             td.path(),
             r#"
-            return cad.importPdf("canteen_flat.pdf", "canteen_rec.dwg", { mode: "recover" });
+            return cad.importPdf("canteen_flat.pdf", "canteen_rec.dwg", { mode: "recover", useSourceIdentity: false });
             "#,
         )["result"]
             .clone();
@@ -352,7 +354,8 @@ fn negative_falsification_leaders_axis_bubbles_elevations_stairs_and_multiscale_
             mode: "recover"
         });
         const impMulti = cad.importPdf("multiscale.pdf", "multiscale_back.dwg", {
-            mode: "recover"
+            mode: "recover",
+            useSourceIdentity: false
         });
         return { impTraps, impMulti };
         "#,
