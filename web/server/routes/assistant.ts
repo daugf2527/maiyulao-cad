@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import {
-  IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
+  IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
 } from '../../shared/chat.ts'
 import { aiStatus, askChat, endChat, replyTo, restChat, signIn } from '../assistant/chats.ts'
 import { eventStream } from '../assistant/eventStream.ts'
@@ -9,7 +9,8 @@ import { changeSettings, readSettings } from '../assistant/settings.ts'
 import type { Json } from '../cli/run.ts'
 import { badRequest, bodyOf, docOf, nameOf, tooBig } from './request.ts'
 
-const CHAT = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+/** What the page makes to name a chat or a turn. */
+const ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const HANDLE = /^[0-9A-F]{1,16}$/i
 
 /** These become arguments of the AI program, so they must not look like an option. */
@@ -49,12 +50,14 @@ function parseReply({ permission, answers }: Json): Reply {
   return { answers: answers as (string[] | null)[] }
 }
 
-function parseQuestion({ chat, question, layout, selected, service, model, effort, search, files }: Json): Question {
-  if (typeof chat !== 'string' || !CHAT.test(chat) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isOption(model) || !isOption(effort)) {
+const isId = (value: unknown): value is string => typeof value === 'string' && ID.test(value)
+
+function parseQuestion({ chat, turn, after, question, layout, selected, service, model, effort, search, files }: Json): Question {
+  if (!isId(chat) || !isId(turn) || !Array.isArray(after) || !after.every(isId) || typeof question !== 'string' || !question.trim() || !Array.isArray(selected) || typeof service !== 'string' || !service || !isOption(model) || !isOption(effort)) {
     throw badRequest()
   }
-  if (question.length > MAX_QUESTION || selected.length > MAX_SELECTED) throw tooBig()
-  return { chat, service, files: parseFiles(files), model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
+  if (question.length > MAX_QUESTION || after.length > MAX_KEPT || selected.length > MAX_SELECTED) throw tooBig()
+  return { chat, turn, after, service, files: parseFiles(files), model, effort, search: search === true, question: question.trim(), layout: nameOf(layout), selected: selected.filter((handle) => typeof handle === 'string' && HANDLE.test(handle)) }
 }
 
 function parseChange({ agree, search, model, effort }: Json): SettingsChange {
@@ -65,7 +68,7 @@ function parseChange({ agree, search, model, effort }: Json): SettingsChange {
 
 function chatOf(c: Context): string {
   const chat = c.req.param('chat') ?? ''
-  if (!CHAT.test(chat)) throw badRequest()
+  if (!isId(chat)) throw badRequest()
   return chat
 }
 
