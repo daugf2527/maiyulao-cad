@@ -480,7 +480,8 @@ def analyze(args, *, env=None):
         pdf, copy = out / "model.pdf", out / "copy.dwg"
         render = cli(binary, "render", source, "--layout", "Model", "-o", pdf, env=env)
         scale = render["pages"][0].get("model_mm_per_paper_mm")
-        options = {"useSourceIdentity": True, "scale": scale or "paper"}
+        # 1-to-1 BDC/EMC mark <-> pdf.import trace reconciliation requires unrecovered visual strokes.
+        options = {"mode": "visual", "useSourceIdentity": True, "scale": scale or "paper"}
         imported = evaluate(
             binary,
             out,

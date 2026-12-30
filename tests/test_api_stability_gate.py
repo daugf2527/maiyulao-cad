@@ -75,7 +75,7 @@ class ApiStabilityGateTest(unittest.TestCase):
         hits = [e for e in self._errors() if f"[{rule}]" in e and needle in e]
         self.assertTrue(hits, f"expected [{rule}] {needle!r}, got {self._errors()}")
 
-    def _deprecate_export(self, name: str, since: str = "13.5.0", removal: str = "14.0.0") -> dict:
+    def _deprecate_export(self, name: str, since: str = "14.0.0", removal: str = "15.0.0") -> dict:
         data = self._surface()
         data["stable"]["cad_export"].remove(name)
         entry = {"kind": "cad_export", "name": name, "since": since, "removal": removal,
@@ -98,13 +98,15 @@ class ApiStabilityGateTest(unittest.TestCase):
 
     def test_well_formed_deprecation_passes_and_notices_when_due(self) -> None:
         self._deprecate_export("help")
-        self._replace(gate.DTS, "  /** Alias for `cad.dts()`. */\n  function help",
-                      "  /** Alias for `cad.dts()`. @deprecated since 13.5.0, removal 14.0.0; use cad.dts() */\n  function help")
-        self._replace(gate.CHANGELOG, "## [13.5.0]", "## [13.5.0]\n\n- Deprecated `cad.help()`; use `cad.dts()`.\n")
+        help_doc = "  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */"
+        self._replace(gate.DTS, f"{help_doc}\n  function help",
+                      f"{help_doc[:-3]} @deprecated since 14.0.0, removal 15.0.0; use cad.dts() */\n  function help")
+        self._replace(gate.CHANGELOG, "## [14.0.0]", "## [14.0.0]\n\n- Deprecated `cad.help()`; use `cad.dts()`.\n")
         errors, notices = gate.check(self.root)
         self.assertEqual(errors, [])
-        self.assertEqual(notices, [])
-        self._set_version("14.0.0")
+        self.assertFalse(any("help" in n for n in notices), notices)
+        self._set_version("15.0.0")
+        self._replace(gate.CHANGELOG, "## [Unreleased]", "## [15.0.0]")
         errors, notices = gate.check(self.root)
         self.assertEqual(errors, [])
         self.assertTrue(any("[API-REMOVAL-DUE]" in n and "help" in n for n in notices))
@@ -148,14 +150,14 @@ class ApiStabilityGateTest(unittest.TestCase):
 
     def test_deprecated_output_field_dropped_early_fails(self) -> None:
         data = self._surface()
-        data["deprecated"].append({"kind": "output_field", "name": "zz_field_not_in_rust", "since": "13.5.0",
-                                   "removal": "14.0.0", "replacement": "degraded", "changelog_ref": "needs_oda_fallback"})
+        data["deprecated"].append({"kind": "output_field", "name": "zz_field_not_in_rust", "since": "14.0.0",
+                                   "removal": "15.0.0", "replacement": "degraded", "changelog_ref": "needs_oda_fallback"})
         self._write_surface(data)
         self._assert_rule("API-REMOVED-EARLY", "output_field:zz_field_not_in_rust")
 
     # ---- negative: version linkage -------------------------------------
     def test_removal_must_be_a_later_major(self) -> None:
-        for removal in ("13.9.0", "13.0.0", "14.1.0"):
+        for removal in ("14.9.0", "14.0.0", "15.1.0"):
             with self.subTest(removal=removal):
                 self.tearDown()
                 self.setUp()
@@ -184,19 +186,23 @@ class ApiStabilityGateTest(unittest.TestCase):
     # ---- negative: dts / changelog / docs ------------------------------
     def test_deprecated_export_without_dts_tag_fails(self) -> None:
         self._deprecate_export("help")
-        self._replace(gate.CHANGELOG, "## [13.5.0]", "## [13.5.0]\n\n- Deprecated `cad.help()`.\n")
+        self._replace(gate.CHANGELOG, "## [14.0.0]", "## [14.0.0]\n\n- Deprecated `cad.help()`.\n")
         self._assert_rule("API-DTS-DEPRECATED", "cad.help")
 
     def test_unregistered_dts_tag_and_bad_format_fail(self) -> None:
-        self._replace(gate.DTS, "  /** Alias for `cad.dts()`. */", "  /** Alias for `cad.dts()`. @deprecated use dts */")
+        help_doc = "  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */"
+        self._replace(gate.DTS, help_doc, f"{help_doc[:-3]} @deprecated use dts */")
         errors = self._errors()
         self.assertTrue(any("[API-DTS-DEPRECATED]" in e and "since X.Y.Z" in e for e in errors), errors)
         self.assertTrue(any("[API-DTS-DEPRECATED]" in e and "cad.help" in e for e in errors), errors)
 
     def test_future_deprecation_must_be_in_unreleased(self) -> None:
-        self._deprecate_export("help", since="13.6.0")
-        self._replace(gate.DTS, "  /** Alias for `cad.dts()`. */",
-                      "  /** Alias for `cad.dts()`. @deprecated since 13.6.0, removal 14.0.0; use cad.dts() */")
+        self._deprecate_export("help", since="14.1.0")
+        help_doc = "  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */"
+        self._replace(gate.DTS, help_doc,
+                      f"{help_doc[:-3]} @deprecated since 14.1.0, removal 15.0.0; use cad.dts() */")
+        cl = self.root / gate.CHANGELOG
+        cl.write_text(cl.read_text(encoding="utf-8").replace("cad.help()", "progressive help"), encoding="utf-8")
         self._assert_rule("API-CHANGELOG", "[Unreleased]")
 
     def test_breaking_removal_needs_marker(self) -> None:

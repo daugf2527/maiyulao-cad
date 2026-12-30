@@ -526,7 +526,7 @@ fn paper_frames_reopen_with_only_their_model_and_pdf_scale() {
         ] {
             let output = root.join(format!("{kind}-{i}.dwg"));
             let imported = run_json(&[
-                "render",
+                "import-pdf",
                 path.as_str().unwrap(),
                 "--layout",
                 &format!("Page {page}"),
@@ -564,7 +564,7 @@ fn mixed_viewports_do_not_reuse_printed_ratio() {
         "--json",
     ]);
     let imported = run_json(&[
-        "render",
+        "import-pdf",
         split["items"][0]["pdf_path"].as_str().unwrap(),
         "-o",
         root.join("back.dwg").to_str().unwrap(),
@@ -602,7 +602,7 @@ fn unitless_paper_scale_requires_a_matching_viewport() {
         .enumerate()
     {
         let imported = run_json(&[
-            "render",
+            "import-pdf",
             split["items"][i]["pdf_path"].as_str().unwrap(),
             "-o",
             root.join(format!("back-{i}.dwg")).to_str().unwrap(),

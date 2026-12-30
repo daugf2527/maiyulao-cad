@@ -61,7 +61,7 @@ def test_cli_create_inline_and_conflicts(tmp_path):
     assert proc.returncode != 0
     assert not path.exists()
     run("annotate", "--create", "-", "-o", path, "--json", stdin=spec)
-    assert cadpeek.extract_loops(path)["total_net_area"] == pytest.approx(4.90874, rel=1e-4)
+    assert cadpeek.measure(path, loops=True)["total_net_area"] == pytest.approx(4.90874, rel=1e-4)
 
 
 @pytest.mark.parametrize("entity", [
@@ -75,7 +75,7 @@ def test_cli_create_inline_and_conflicts(tmp_path):
 ])
 def test_bad_specs_leave_no_output(tmp_path, entity):
     with pytest.raises(ValueError, match="InvalidArgs"):
-        cadpeek.create_drawing({"units": "cm", "entities": [entity]}, tmp_path / "bad.dxf")
+        cadpeek.create({"units": "cm", "entities": [entity]}, tmp_path / "bad.dxf")
     assert not list(tmp_path.iterdir())
 
 
@@ -84,7 +84,7 @@ def test_concurrent_creators_cannot_overwrite(tmp_path):
 
     def create(n):
         try:
-            cadpeek.create_drawing({"units": "ft", "entities": [
+            cadpeek.create({"units": "ft", "entities": [
                 {"type": "line", "from": [0, 0], "to": [n, 1]},
             ]}, path)
             return n
@@ -110,10 +110,10 @@ def test_transform_and_dimension_without_explicit_height(tmp_path, ext, units):
         {"type": "arc", "start_deg": 350, "end_deg": 15, "radius": 2, "center": [2, 1]},
     ]}
     path = tmp_path / f"sample.{ext}"
-    assert cadpeek.create_drawing(spec, path)["readback_verified"]
+    assert cadpeek.create(spec, path)["readback_verified"]
     spec["entities"][0]["scale"] = 1e-20
     with pytest.raises(ValueError, match="scale"):
-        cadpeek.create_drawing(spec, tmp_path / f"invalid.{ext}")
+        cadpeek.create(spec, tmp_path / f"invalid.{ext}")
 
 
 def test_stdio_and_review_are_exclusive(tmp_path):

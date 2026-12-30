@@ -89,7 +89,7 @@ fn narrow_fills_keep_their_instances_and_holes_across_pdf() {
     let origins = call(dir, &["query", "in.dwg", "--origin-index"], true);
     let report = call(dir, &["render", "in.dwg", "--layout", "Model", "-o", "page.pdf"], true);
     assert_eq!(report["degraded"], false, "{report}");
-    call(dir, &["render", "page.pdf", "-o", "back.dwg"], true);
+    call(dir, &["import-pdf", "page.pdf", "-o", "back.dwg"], true);
     let after = query("back.dwg");
     assert_eq!(before["total"], 5);
     assert_eq!(after["total"], 5, "{after}");
@@ -508,7 +508,7 @@ fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
     }
     eval(
         dir,
-        "return cad.importPdf('in.pdf','plain.dwg',{mode:'recover'})",
+        "return cad.importPdf('in.pdf','plain.dwg',{mode:'recover',useSourceIdentity:false})",
     );
     let plain = eval(
         dir,
@@ -592,7 +592,7 @@ fn recover_uses_page_bound_placements_for_each_nested_array_cell() {
     assert!(!dir.join("invalid.dwg").exists());
     eval(
         dir,
-        "return cad.importPdf('edited.pdf','flat.dwg',{useSourceIdentity:true})",
+        "return cad.importPdf('edited.pdf','flat.dwg',{mode:'visual',useSourceIdentity:true})",
     );
     pdf.get_dictionary_mut(page)
         .unwrap()

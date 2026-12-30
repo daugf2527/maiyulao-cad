@@ -863,4 +863,54 @@ mod tests {
         assert_eq!(text_cnt, 1);
         assert!(first_text_end > last_layer_end, "text_ends must follow contiguous layer_ends");
     }
+
+    /// Point counts of the subpaths that are stroked and not filled.
+    fn stroked_subpaths(bytes: &[u8]) -> Vec<u32> {
+        let at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let [layers, clips, styles, batches, texts, dashes, strings] = [40, 44, 48, 52, 56, 60, 64].map(|i| at(i) as usize);
+        assert_eq!(clips, 0);
+        let styles_at = 68 + strings.next_multiple_of(4) + (layers + texts + dashes) * 4;
+        let mut next = styles_at + styles * 24;
+        let mut out = Vec::new();
+        for _ in 0..batches {
+            let style = u32::from(u16::from_le_bytes(bytes[next + 6..next + 8].try_into().unwrap()));
+            let flags = at(styles_at + style as usize * 24 + 12);
+            let (subpaths, coords) = (at(next + 28) as usize, at(next + 32) as usize);
+            if flags & (SF_HAS_STROKE | SF_HAS_FILL) == SF_HAS_STROKE {
+                out.extend((0..subpaths).map(|k| at(next + 36 + k * 4)));
+            }
+            next += 36 + (subpaths + coords) * 4;
+        }
+        assert_eq!(next, bytes.len());
+        out
+    }
+
+    #[test]
+    fn draw_binary_holds_the_thin_segment_of_a_partly_wide_polyline_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thin.dxf");
+        let mut doc = CadDocument::new();
+        let mut lp = acadrust::entities::LwPolyline::from_points(
+            [(0., 0.), (100., 0.), (100., 100.)].map(|(x, y)| acadrust::Vector2::new(x, y)).to_vec(),
+        );
+        (lp.vertices[1].start_width, lp.vertices[1].end_width) = (5., 5.);
+        doc.add_entity(EntityType::LwPolyline(lp)).unwrap();
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let (_, bytes) = export_draw_binary_to_vec(&SvgExportMemOpts {
+            path: path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 1200,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap()
+        .unwrap();
+        // One open path of two points.
+        assert_eq!(stroked_subpaths(&bytes), [SUB_OPEN | 2]);
+    }
 }

@@ -414,16 +414,17 @@ fn island_outside_net_room(
 /// exact source ring (see `RoomAreaEvidence::verify_island_inputs`), so a clipped copy would
 /// detach the hole from its provenance.
 ///
-/// `false` when the mean thickness `2A/P` of the in-face part does not exceed `snap_tol` (a
-/// column merely flush with, or overlapping the wall face by drafting noise), or that part lies
-/// wholly inside a direct child face that is already subtracted.
+/// Returns the area of the in-face part when the island obstructs the room, and `None` when the
+/// mean thickness `2A/P` of that part does not exceed `snap_tol` (a column merely flush with, or
+/// overlapping the wall face by drafting noise), or that part lies wholly inside a direct child
+/// face that is already subtracted.
 fn island_obstructs_room(
     ipoly: &[[f64; 2]],
     face: &[[f64; 2]],
     origin: [f64; 2],
     snap_tol: f64,
     child_polys: &[&[[f64; 2]]],
-) -> bool {
+) -> Option<f64> {
     let inside = polygon_intersection_shapes(ipoly, face, origin);
     let inside_perim: f64 = inside
         .shapes
@@ -432,13 +433,33 @@ fn island_obstructs_room(
         .map(|ring| polyline_perimeter(ring, true))
         .sum();
     if !(inside.net_area > 0.0 && 2.0 * inside.net_area > snap_tol * inside_perim) {
-        return false;
+        return None;
     }
-    child_polys.is_empty()
+    let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
             child_polys.iter().any(|cp| point_in_poly(pc, cp))
-        })
+        });
+    obstructs.then_some(inside.net_area)
+}
+
+/// Whether an island's in-room part (`in_room_area`) covers the whole room face up to a boundary
+/// band no thicker than `snap_tol`, i.e. `area(face \ island) <= snap_tol * perimeter(face)`.
+///
+/// Such an island is the room's own outline rather than an obstacle inside it: a closed
+/// wall-layer ring drawn on (or around) a small room, a fill of the whole room, or an
+/// unconfirmed-wall face of the same cell. Subtracting it would erase the room. This is a
+/// coincidence test at the drawing's snap tolerance, not a size cap: every other island already
+/// admitted by `[min_island_area_m2, max_island_area_m2]` is subtracted by its in-room part
+/// whatever its share of the room, so the net area never jumps back to the gross area as an
+/// obstacle grows (#1249).
+fn island_coincides_with_room(
+    gross_area: f64,
+    in_room_area: f64,
+    room_perim: f64,
+    snap_tol: f64,
+) -> bool {
+    gross_area - in_room_area <= snap_tol * room_perim
 }
 
 const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
@@ -4227,10 +4248,6 @@ fn extract_rooms_on_layers_with_budget(
         island_cands.sort_unstable();
         for ii in island_cands {
             let isl = &precomp_islands[ii];
-            let iarea = isl.area;
-            if iarea >= cf.gross_area * 0.35 {
-                continue;
-            }
             let ibb = isl.bb;
             if ibb[2] <= bb[0] || ibb[0] >= bb[2] || ibb[3] <= bb[1] || ibb[1] >= bb[3] {
                 continue;
@@ -4248,10 +4265,11 @@ fn extract_rooms_on_layers_with_budget(
                 && !cf.pts.iter().any(|q| {
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
-            if wholly_inside {
+            let in_room_area = if wholly_inside {
                 if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
                     continue;
                 }
+                isl.area
             } else {
                 // Reject islands strictly outside the room or inside an already-subtracted child
                 // face before charging the overlay budget (#1069).
@@ -4269,9 +4287,17 @@ fn extract_rooms_on_layers_with_budget(
                     break 'faces;
                 };
                 remaining = left;
-                if !island_obstructs_room(ipoly, &cf.pts, [bb[0], bb[1]], snap_tol, &child_polys) {
+                let Some(in_room) =
+                    island_obstructs_room(ipoly, &cf.pts, [bb[0], bb[1]], snap_tol, &child_polys)
+                else {
                     continue;
-                }
+                };
+                in_room
+            };
+            if island_coincides_with_room(cf.gross_area, in_room_area, cf.perim, snap_tol) {
+                crate::cad_trace!("rooms.island_is_room_outline", "face" => f, "island" => ii,
+                    "gross" => cf.gross_area, "in_room" => in_room_area);
+                continue;
             }
             let Some(sources) = isl.sources else { continue };
             enclosed_islands.push(ipoly);
@@ -5995,6 +6021,115 @@ mod tests {
         assert_holes_conserve_area(r);
         // The duplicate shares one ring and keeps both source rows as verified owners.
         assert_island_evidence(r, 2, 3, 360_000.0);
+    }
+
+    /// Small double-line-wall room `w x h` mm (200 mm wall) at `u` units/mm shifted by `off`,
+    /// with closed obstacle rings given in mm on `layer` (issue #1249).
+    fn small_room_with_islands(
+        u: f64,
+        insunits: i16,
+        off: f64,
+        (w, h): (f64, f64),
+        islands: &[(&str, [f64; 4])],
+    ) -> VirtualRoomsReport {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = insunits;
+        let p = |x: f64, y: f64| (x * u + off, y * u + off);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        add_poly(&mut doc, &rect(0.0, 0.0, w, h), true, "WALL");
+        add_poly(&mut doc, &rect(-200.0, -200.0, w + 200.0, h + 200.0), true, "WALL");
+        for &(layer, [x0, y0, x1, y1]) in islands {
+            add_poly(&mut doc, &rect(x0, y0, x1, y1), true, layer);
+        }
+        let (tx, ty) = p(w - 300.0, h - 100.0);
+        doc.add_entity(EntityType::Text(
+            Text::with_value("厨房".to_string(), Vector3::new(tx, ty, 0.0)).with_height(80.0 * u),
+        ))
+        .unwrap();
+        extract_virtual_rooms_from_doc(&doc, "small_room_islands.dxf", "Model", false, None).unwrap()
+    }
+
+    #[test]
+    fn large_island_share_of_small_room_is_subtracted_monotonically() {
+        // A shaft covering >= 35% of a 5 m2 room used to be skipped silently: net jumped from
+        // 3.275 m2 (1150 mm wide) back to the 5.0 m2 gross at 1170 mm, with degraded=false.
+        for (u, insunits, off) in [(1.0, 4, 0.0), (0.001, 6, 0.0), (1.0, 4, 1.0e7)] {
+            let mut prev = f64::INFINITY;
+            for sw in [1000.0, 1150.0, 1170.0, 1200.0, 1400.0, 1600.0] {
+                let rep = small_room_with_islands(
+                    u, insunits, off, (2500.0, 2000.0),
+                    &[("S-COLUMN", [300.0, 300.0, 300.0 + sw, 1800.0])],
+                );
+                let ctx = format!("u={u} off={off} shaft={sw}");
+                assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+                assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+                let r = &rep.virtual_rooms[0];
+                let got = r.area_m2.unwrap();
+                let want = 5.0 - sw * 1500.0 * 1e-6;
+                assert!((got - want).abs() < 0.005, "{ctx}: {r:?}");
+                assert!(got <= prev + 1e-9, "{ctx}: net area must not grow with the obstacle");
+                prev = got;
+                assert_eq!(r.subtracted_islands, 1, "{ctx}: {r:?}");
+                assert_holes_conserve_area(r);
+                assert_island_evidence(r, 1, 1, sw * 1500.0 * u * u);
+            }
+        }
+        // A large wall-embedded column is judged by its in-room part (0.146 m2 here), not by its
+        // whole 2.13 m2 footprint against the 6 m2 room.
+        let mut prev = f64::INFINITY;
+        for s in [1400.0, 1440.0, 1460.0, 1490.0] {
+            let rep = small_room_with_islands(
+                1.0, 4, 0.0, (3000.0, 2000.0),
+                &[("S-COLUMN", [100.0 - s, 500.0, 100.0, 500.0 + s])],
+            );
+            assert!(!rep.degradation.degraded, "s={s}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "s={s}");
+            let r = &rep.virtual_rooms[0];
+            let got = r.area_m2.unwrap();
+            assert!((got - (6.0 - 100.0 * s * 1e-6)).abs() < 0.005, "s={s}: {r:?}");
+            assert!(got <= prev + 1e-9, "s={s}: non-monotone");
+            prev = got;
+            assert_eq!(r.subtracted_islands, 1, "s={s}: {r:?}");
+            assert_holes_conserve_area(r);
+            assert_island_evidence(r, 1, 1, s * s);
+        }
+    }
+
+    #[test]
+    fn room_outline_rings_admitted_as_islands_are_not_subtracted() {
+        // In a 2.25 m2 room both closed wall rings (2.25 and 3.61 m2) pass the island area range,
+        // and a column-layer copy of the room ring does too. They are the room's own outline:
+        // subtracting any of them would erase the room.
+        for (u, insunits, off) in [(1.0, 4, 0.0), (0.001, 6, 0.0), (1.0, 4, 1.0e7)] {
+            for extra in [&[][..], &[("S-COLUMN", [0.0, 0.0, 1500.0, 1500.0])][..]] {
+                let rep = small_room_with_islands(u, insunits, off, (1500.0, 1500.0), extra);
+                let ctx = format!("u={u} off={off} extra={}", extra.len());
+                assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+                assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+                let r = &rep.virtual_rooms[0];
+                assert!((r.area_m2.unwrap() - 2.25).abs() < 0.005, "{ctx}: {r:?}");
+                assert_eq!(r.subtracted_islands, 0, "{ctx}: {r:?}");
+            }
+            // A real column inside the same room is still subtracted even when it covers 54%.
+            let rep = small_room_with_islands(
+                u, insunits, off, (1500.0, 1500.0),
+                &[("S-COLUMN", [200.0, 200.0, 1300.0, 1300.0])],
+            );
+            let r = &rep.virtual_rooms[0];
+            assert!((r.area_m2.unwrap() - (2.25 - 1.21)).abs() < 0.005, "u={u} off={off}: {r:?}");
+            assert_eq!(r.subtracted_islands, 1, "u={u} off={off}: {r:?}");
+            assert_island_evidence(r, 1, 1, 1100.0 * 1100.0 * u * u);
+        }
+    }
+
+    #[test]
+    fn island_coincidence_is_a_snap_band_test_not_a_share_cap() {
+        let (gross, perim, snap) = (2_250_000.0, 6000.0, 9.0);
+        assert!(island_coincides_with_room(gross, gross, perim, snap));
+        assert!(island_coincides_with_room(gross, gross - snap * perim, perim, snap));
+        assert!(!island_coincides_with_room(gross, gross - snap * perim - 1.0, perim, snap));
+        assert!(!island_coincides_with_room(gross, 0.95 * gross, perim, snap));
+        assert!(!island_coincides_with_room(gross, 0.35 * gross, perim, snap));
     }
 
     #[test]

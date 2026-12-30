@@ -451,7 +451,7 @@ fn e2e_cli_eval_and_mcp_compiler_profile() {
         "\n",
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"return { ans: 6 * 7, same: cad.dts() === cad.help(), hasOpen: cad.dts().includes('function open(') };"}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"const h = cad.help(); return { ans: 6 * 7, helpLen: h.length, helpHasModules: ['view','draw','pdf','qa'].every(k => h.includes(k)), sliceHasImport: cad.help('importPdf').includes('function importPdf('), hasOpen: cad.dts().includes('function open('), dtsLarger: cad.dts().length > h.length * 10 };"}}}"#,
         "\n",
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cad_eval","arguments":{"code":"const w = new cad.Drawing({ units: 'mm' }); w.rect(0, 0, 100, 60, { layer: 'WALL' }); w.save('preview.dxf'); return cad.open('preview.dxf').render('preview.jpg', { max_px: 320, max_kb: 80 });"}}}"#,
         "\n",
@@ -488,6 +488,7 @@ fn e2e_cli_eval_and_mcp_compiler_profile() {
             .as_str()
             .expect("compiler initialize instructions");
         assert!(init_instructions.contains("cad_eval"), "{mcp_args:?}");
+        assert!(init_instructions.contains("cad.help()"), "{mcp_args:?}");
         assert!(init_instructions.contains("cad.dts()"), "{mcp_args:?}");
 
         let tools = by_id(2)["result"]["tools"].as_array().expect("tools array");
@@ -502,8 +503,11 @@ fn e2e_cli_eval_and_mcp_compiler_profile() {
         let call_val: Value = serde_json::from_str(call_text).expect("call result json");
         assert_eq!(call_val["ok"], true, "{mcp_args:?}");
         assert_eq!(call_val["result"]["ans"], 42, "{mcp_args:?}");
-        assert_eq!(call_val["result"]["same"], true, "{mcp_args:?}");
+        assert!(call_val["result"]["helpLen"].as_u64().unwrap() <= 2048, "{call_val}");
+        assert_eq!(call_val["result"]["helpHasModules"], true, "{mcp_args:?}");
+        assert_eq!(call_val["result"]["sliceHasImport"], true, "{mcp_args:?}");
         assert_eq!(call_val["result"]["hasOpen"], true, "{mcp_args:?}");
+        assert_eq!(call_val["result"]["dtsLarger"], true, "{mcp_args:?}");
 
         let render_content = by_id(4)["result"]["content"]
             .as_array()
@@ -983,7 +987,7 @@ fn e2e_p1_sketch_solver_bracket_tangent_and_dof_diagnostics() {
 
     let script = r#"
         // 1. Fully constrained 3-4-5 bracket + tangent circle (radius 10 at (10,10))
-        const sk = cad.sketch()
+        const sk = new cad.Sketch()
             .point("p0", 0, 0, { fixed: true })
             .point("p1", 28, 2)
             .point("p2", -2, 38)
@@ -1013,7 +1017,7 @@ fn e2e_p1_sketch_solver_bracket_tangent_and_dof_diagnostics() {
         const lineLens = lines.map(l => Math.round(l.length * 100) / 100).sort((a, b) => a - b);
 
         // 2. Underconstrained sketch reports exact DOF count & free variables
-        const under = cad.sketch()
+        const under = new cad.Sketch()
             .point("a", 0, 0, { fixed: true })
             .point("b", 10, 5)
             .line("ab", "a", "b")
@@ -1021,7 +1025,7 @@ fn e2e_p1_sketch_solver_bracket_tangent_and_dof_diagnostics() {
             .solve();
 
         // 3. Conflicting constraints report unsatisfied constraints
-        const conflict = cad.sketch()
+        const conflict = new cad.Sketch()
             .point("a", 0, 0, { fixed: true })
             .point("b", 10, 0)
             .distance("a", "b", 10, { label: "d10" })
@@ -1065,7 +1069,7 @@ fn e2e_p2_construction_ir_parametric_flange_and_decompile_roundtrip() {
     let opts = opts_in(ws.path());
 
     let script = r#"
-        const ir = cad.ir({ units: "mm" })
+        const ir = new cad.ConstructionIR({ units: "mm" })
             .params({ od: 200, id: 80, bolt_r: 70, bolt_dia: 12, bolt_count: 6 })
             .primitive("outer_rim", { type: "circle", center: [0, 0], radius: "$od / 2" }, { layer: "OUTLINE" })
             .primitive("inner_bore", { type: "circle", center: [0, 0], radius: "$id / 2" }, { layer: "BORE", protected: true })

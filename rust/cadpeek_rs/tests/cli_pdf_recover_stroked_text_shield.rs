@@ -66,10 +66,10 @@ fn render_recover(dir: &Path, pdf: &str) -> Value {
     let dxf = pdf.replace(".pdf", ".dxf");
     let out = Command::new(BIN)
         .current_dir(dir)
-        .args(["render", pdf, "-o", &dxf, "--json"])
+        .args(["import-pdf", pdf, "-o", &dxf, "--json"])
         .output()
-        .expect("run maiyulao-cad render");
-    assert!(out.status.success(), "render failed: {}", String::from_utf8_lossy(&out.stderr));
+        .expect("run maiyulao-cad import-pdf");
+    assert!(out.status.success(), "import-pdf failed: {}", String::from_utf8_lossy(&out.stderr));
     serde_json::from_slice(&out.stdout).expect("render json")
 }
 

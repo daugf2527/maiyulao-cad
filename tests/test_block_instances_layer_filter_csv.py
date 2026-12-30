@@ -27,8 +27,8 @@ def doors(tmp_path_factory):
 
 def _bi(path, layer_filter, **kw):
     kw.setdefault("limit", 0)
-    return cadpeek.block_instances(path, layout="Model", auto_rotate=False,
-                                   layer_filter=layer_filter, **kw)
+    return cadpeek.query(path, layout="Model", auto_rotate=False,
+                                   layers=layer_filter, instances=True, **kw)
 
 
 @pytest.mark.parametrize("layer_filter, expected", [
@@ -63,7 +63,7 @@ def test_block_instances_layer_filter_matches_cli_and_query_entities(doors):
     per_layer = sum(_bi(doors, name)["total"] for name in csv.split(","))
     sdk = _bi(doors, csv)
     cli_res = cli("query", doors, "--instances", "--layer", csv, "--limit", "0")
-    qe = cadpeek.query_entities(doors, layout="Model", auto_rotate=False, types=["INSERT"],
+    qe = cadpeek.query(doors, layout="Model", auto_rotate=False, types=["INSERT"],
                                 layers=csv.split(","), limit=0)
     assert sdk["total"] == per_layer == cli_res["total"] == qe["total"] == 10
     key = lambda r: (r["layer"].lower(), r["x"], r["y"])  # noqa: E731
