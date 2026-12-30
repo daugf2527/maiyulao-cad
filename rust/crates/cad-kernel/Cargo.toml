@@ -10,7 +10,7 @@ description = "Pure domain-agnostic CAD geometry, SE(3) transforms, analytic cur
 acadrust = { workspace = true }
 kurbo = "0.13.2"
 pathfinding = "4.17"
-bnum = { version = "0.13", features = ["numtraits"] }
+bnum = { version = "0.14", features = ["numtraits"] }
 polycool = "0.4"
 rstar = "0.14"
 serde = { version = "1", features = ["derive", "rc"] }
