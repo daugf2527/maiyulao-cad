@@ -11,8 +11,6 @@ use rstar::{RTree, AABB};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-mod even_odd;
-
 pub type EntityIndex = Arc<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>>;
 
 /// Deduplicated visual style entry (ACI/TrueColor RGB, physical lineweight mm, linetype).
@@ -94,8 +92,9 @@ pub fn canonical_fill_rings(geometry: &CanonicalGeometry) -> Vec<Vec<[f64; 2]>> 
 /// The nesting rules are exact for boundary-disjoint rings. Crossing rings can classify a hole
 /// whose probe lies only inside another hole (#1030); such a ring stays a hole of the shell at
 /// the root of its parent chain, so no drawable ring is dropped. That grouping no longer
-/// describes the painted region, so [`canonical_polygons_area`] measures crossing rings by
-/// even-odd parity instead of shell minus holes.
+/// describes the painted region, so a fill whose rings cross is measured by even-odd parity
+/// over its rings (`cad_scene_ir::scene_ir::canonical_fill_metrics`, through `i_overlay`)
+/// rather than by [`canonical_polygons_area`].
 pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPolygon> {
     let loops = crate::entity_geom::hatch::derived_boundary_loops(rings);
     // `loop_nesting` only accepts a parent of strictly larger area, so visiting loops by
@@ -132,24 +131,14 @@ pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPo
     polygons
 }
 
-/// Net area of canonical polygons.
+/// Net area of canonical polygons as shell minus holes.
 ///
-/// Simple rings that are nested or disjoint (including holes that merely touch their shell)
-/// use the exact shell-minus-holes formula. Once a ring crosses another ring or crosses or
-/// touches itself (a bow tie or figure eight, #1156), that formula no longer describes the
-/// painted region, so the area is integrated under the even-odd rule over all rings,
-/// matching what the painters draw from the same rings.
+/// Exact while every ring is simple and the rings are nested or disjoint (including holes that
+/// merely touch their shell). A fill whose rings cross or touch themselves or each other (a bow
+/// tie or a figure eight, #1156) paints its even-odd region instead, which the kernel does not
+/// solve: `cad_scene_ir::scene_ir::canonical_fill_metrics` resolves it with `i_overlay`.
+#[inline]
 pub fn canonical_polygons_area(polygons: &[CanonicalPolygon]) -> f64 {
-    let rings: Vec<&[[f64; 2]]> = polygons
-        .iter()
-        .flat_map(|polygon| {
-            std::iter::once(polygon.exterior.as_slice()).chain(polygon.holes.iter().map(Vec::as_slice))
-        })
-        .filter(|ring| even_odd::drawable(ring))
-        .collect();
-    if even_odd::rings_cross(&rings) {
-        return even_odd::even_odd_area(&rings);
-    }
     polygons
         .iter()
         .map(|polygon| {
@@ -431,16 +420,11 @@ mod tests {
             let mut holes = polygons[0].holes.clone();
             holes.sort_by(|a, b| a[0][0].total_cmp(&b[0][0]));
             assert_eq!(holes, [source[1].clone(), source[2].clone()], "{order:?}");
-            let (perimeter, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
+            let (perimeter, _) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
             // The crossings add no shared edge, so every ring length still bounds the region.
+            // The painted even-odd area (66) is pinned by `cad-scene-ir`'s
+            // `canonical_fill_metrics`, which resolves the crossing rings with `i_overlay`.
             assert_eq!(perimeter, 40. + 24. + 6., "{order:?}");
-            // Even-odd parity of the source rings: A 76, less the 20 of P inside A, plus the 12
-            // of P beyond A, less C's 2. Shell minus holes gave 44 before and 42 after the hole
-            // chain fix; both are pinned out here so the classifier can never move the area.
-            assert_eq!(area, 66., "{order:?}");
-            let slices: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
-            assert!(even_odd::rings_cross(&slices), "{order:?}");
-            assert_eq!(area, even_odd::even_odd_area(&slices), "{order:?}");
         }
     }
 
@@ -520,87 +504,13 @@ mod tests {
 
     #[test]
     fn touching_rings_keep_the_exact_shell_minus_holes_area() {
-        // A hole against a corner and a hole hanging from an edge only touch the shell, so the
-        // area stays shell minus holes and never takes the even-odd integration.
+        // A hole against a corner and a hole hanging from an edge only touch the shell, so shell
+        // minus holes is exact here.
         let rings = [square(0., 0., 10.), square(0., 0., 3.), vec![[5., 10.], [4., 8.], [6., 8.]]];
         let touching = canonical_polygons_from_rings(&rings);
         assert_eq!(touching.len(), 1);
         assert_eq!(touching[0].holes.len(), 2);
-        let slices: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
-        assert!(!even_odd::rings_cross(&slices));
         assert_eq!(canonical_polygons_area(&touching), 100. - 9. - 2.);
-    }
-
-    #[test]
-    fn canonical_metrics_measure_rings_crossing_through_shared_points_by_parity() {
-        // No proper crossing in any of these, so only the contact classification can tell
-        // that shell minus holes no longer describes the fill (160, 28 and 200 before).
-        let sliver = [square(0., 0., 10.), vec![[0., 0.], [10., 10.], [12., 0.]]];
-        let wedge = [square(0., 0., 4.), vec![[0., 0.], [4., 4.], [5., -1.]]];
-        let copies = [square(0., 0., 10.), square(0., 0., 10.)];
-        for (rings, parity) in [(&sliver, 60.), (&wedge, 12.), (&copies, 0.)] {
-            for order in [[0, 1], [1, 0]] {
-                let rings: Vec<_> = order.iter().map(|&i| rings[i].clone()).collect();
-                let polygons = canonical_polygons_from_rings(&rings);
-                let kept: usize = polygons.iter().map(|p| 1 + p.holes.len()).sum();
-                assert_eq!(kept, 2, "{rings:?}");
-                let (_, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
-                assert_eq!(area, parity, "{rings:?}");
-            }
-        }
-        // Control: a hole lying along half of its shell's edge only touches it.
-        let half = vec![[0., 0.], [10., 0.], [10., 5.], [0., 5.]];
-        let touching = canonical_polygons_from_rings(&[square(0., 0., 10.), half]);
-        assert_eq!(touching.len(), 1);
-        assert_eq!(canonical_polygons_area(&touching), 50.);
-    }
-
-    #[test]
-    fn canonical_metrics_fill_every_lobe_of_a_self_crossing_ring() {
-        // #1156: |signed area| gave 0 for the bow tie and 48 - 16 = 32 for the figure eight,
-        // while the painters fill both lobes of each by even-odd parity.
-        let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
-        let figure_eight = vec![[0., 0.], [16., 16.], [8., 0.], [0., 8.]];
-        for (ring, parity) in [(bow_tie, 50.), (figure_eight, 64.)] {
-            let polygons = canonical_polygons_from_rings(std::slice::from_ref(&ring));
-            assert_eq!(polygons, [CanonicalPolygon { exterior: ring.clone(), holes: Vec::new() }]);
-            let geometry = CanonicalGeometry::Polygons { polygons };
-            assert_eq!(canonical_geometry_metrics(&geometry).1, parity, "{ring:?}");
-            assert_eq!(canonical_fill_rings(&geometry), [ring]);
-        }
-        // Controls keep shell minus holes and never take the integration: a convex square, a
-        // square with a hole, and two squares meeting only at a corner.
-        for (rings, area) in [
-            (vec![square(0., 0., 10.)], 100.),
-            (vec![square(0., 0., 10.), square(2., 2., 6.)], 64.),
-            (vec![square(0., 0., 5.), square(5., 5., 5.)], 50.),
-        ] {
-            let slices: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
-            assert!(!even_odd::rings_cross(&slices), "{rings:?}");
-            assert_eq!(canonical_polygons_area(&canonical_polygons_from_rings(&rings)), area, "{rings:?}");
-        }
-    }
-
-    #[test]
-    fn nested_rings_crossing_a_notch_keep_every_ring_and_measure_by_parity() {
-        // Concentric squares alternate hole and island inside the L shape, and every one of
-        // them crosses its notch, so the parity area differs from shell minus holes.
-        let l_shape = vec![[0., 0.], [100., 0.], [100., 60.], [40., 60.], [40., 100.], [0., 100.]];
-        let mut rings = vec![l_shape];
-        for k in 0..4_u8 {
-            let d = 2. * f64::from(k);
-            rings.push(vec![[50. + d, 10. + d], [90. - d, 10. + d], [90. - d, 90. - d], [50. + d, 90. - d]]);
-        }
-        let polygons = canonical_polygons_from_rings(&rings);
-        let kept: usize = polygons.iter().map(|p| 1 + p.holes.len()).sum();
-        assert_eq!(kept, rings.len());
-        let geometry = CanonicalGeometry::Polygons { polygons };
-        let fill = canonical_fill_rings(&geometry);
-        assert!(rings.iter().all(|ring| fill.contains(ring)));
-        let slices: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
-        let area = canonical_geometry_metrics(&geometry).1;
-        assert_eq!(area, even_odd::even_odd_area(&slices));
-        assert_eq!(area, 7440.);
     }
 
     #[test]

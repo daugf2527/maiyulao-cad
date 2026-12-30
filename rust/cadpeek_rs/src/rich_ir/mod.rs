@@ -820,7 +820,7 @@ impl RichSceneIR {
         let geometry = prim.canonical_geometry();
         let (length, area) = geometry
             .as_ref()
-            .map(cad_kernel::canonical_geometry_metrics)
+            .map(crate::scene_ir::canonical_fill_metrics)
             .unwrap_or((0.0, 0.0));
         (
             Some(cad_kernel::CanonicalEntity {
@@ -1017,6 +1017,9 @@ mod tests {
                 clip_id: None,
             };
             let geometry = primitive.canonical_geometry().unwrap();
+            // The canonical entity measures the region it paints: even-odd 66, not 76 - 32 - 2.
+            let (_, area) = crate::scene_ir::canonical_fill_metrics(&geometry);
+            assert!((area - 66.).abs() < 1e-6, "area={area}");
             let mut count = 0;
             let rings = paint_fill_rings(&contours, Some(geometry), &mut count);
             assert_eq!(count, 0);
