@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod context;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod entity_extract;
 mod layout_analysis;
 mod table_extract;
@@ -660,7 +660,7 @@ fn inspect_with_rows_inner(
             opts.field_needs.dedup_texts,
             &mut deps,
             &mut accum.texts,
-        );
+        )?;
     accum
         .dims
         .sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
@@ -853,8 +853,8 @@ fn prepare_inspect_texts(
     need_dedup_texts: bool,
     deps: &mut fidelity_ext::XrefDependencies,
     texts: &mut Vec<TextItem>,
-) -> (layout_analysis::WipeoutXrefResult, Vec<TextItem>, Vec<TextItem>, usize) {
-    let wipeout_xref = apply_wipeout_and_xref_texts(ctx, opts, deps, texts);
+) -> Result<(layout_analysis::WipeoutXrefResult, Vec<TextItem>, Vec<TextItem>, usize), crate::CadError> {
+    let wipeout_xref = apply_wipeout_and_xref_texts(ctx, opts, deps, texts)?;
     let raw = std::mem::take(texts);
     let dedup_texts = if need_dedup_texts {
         dedup_and_stitch_texts_rs(raw.clone())
@@ -862,7 +862,7 @@ fn prepare_inspect_texts(
         Vec::new()
     };
     let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(raw);
-    (wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total)
+    Ok((wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total))
 }
 
 pub use crate::json_projection::truncate_json_array;

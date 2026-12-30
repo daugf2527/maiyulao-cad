@@ -18,16 +18,20 @@ type Props = {
   docId: string
   layout: string
   ready?: boolean
+  fast?: boolean
   block: string | null
   room: number | null
   onBlock: (name: string | null) => void
   onRoom: (room: Room | null) => void
 }
 
-export function TakeoffPanel({ docId, layout, ready = true, block, room, onBlock, onRoom }: Props) {
+export function TakeoffPanel({ docId, layout, ready = true, fast = false, block, room, onBlock, onRoom }: Props) {
   const { t, fmt } = useI18n()
   const [mode, setMode] = useState<Mode>('blocks')
-  const measure = useQuery({ ...queries.measure(docId, layout), enabled: ready })
+  const sheetKey = `${docId}\0${layout}`
+  const [fullKey, setFullKey] = useState<string | null>(null)
+  const useFast = fast && fullKey !== sheetKey
+  const measure = useQuery({ ...queries.measure(docId, layout, useFast), enabled: ready })
   const change = (next: Mode) => {
     setMode(next)
     onBlock(null)
@@ -76,7 +80,24 @@ export function TakeoffPanel({ docId, layout, ready = true, block, room, onBlock
           </div>
           <footer className="flex flex-col gap-1 border-t border-line px-3.5 py-2.5 text-xs">
             <Fact mono name={t.takeoff.allLines} value={fmt.length(data.total_linear_length, data.units)} />
-            <Fact mono name={t.takeoff.closedArea} value={fmt.area(data.total_net_area, data.units)} />
+            <Fact
+              mono
+              name={t.takeoff.closedArea}
+              value={
+                useFast && data.total_net_area === null ? (
+                  <button
+                    type="button"
+                    aria-label={`${t.takeoff.closedArea} — ${t.common.showMore}`}
+                    className="cursor-pointer underline decoration-dotted underline-offset-2 hover:text-accent"
+                    onClick={() => setFullKey(sheetKey)}
+                  >
+                    {`${fmt.area(null, data.units)} · ${t.common.showMore}`}
+                  </button>
+                ) : (
+                  fmt.area(data.total_net_area, data.units)
+                )
+              }
+            />
             {!data.units.to_meters && <Caution>{t.takeoff.noUnit}</Caution>}
             {data.units.to_meters && data.scale_source === 'uncalibrated' && data.total_visible_entities > 0 && (
               <Caution>{t.takeoff.checkScale}</Caution>

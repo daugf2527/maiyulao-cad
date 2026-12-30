@@ -1,5 +1,4 @@
 use super::{
-    dimensions::dimension,
     schema::{Item, Point, Shape},
 };
 use crate::expander::{insert_entity, resolve_block_record};
@@ -109,11 +108,40 @@ fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
 struct TableBuildSpec {
     at: Point,
     cells: Vec<Vec<String>>,
-    row_height: f64,
+    row_height: Option<f64>,
+    row_heights: Option<Vec<f64>>,
     column_width: Option<f64>,
     column_widths: Option<Vec<f64>>,
     text_height: Option<f64>,
     style: Option<String>,
+}
+
+impl TableBuildSpec {
+    fn from_shape(shape: Shape) -> Option<Self> {
+        let Shape::Table {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        } = shape
+        else {
+            return None;
+        };
+        Some(Self {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        })
+    }
 }
 
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
@@ -126,7 +154,24 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
     {
         return Err("expected rectangular table up to 4096 cells".into());
     }
-    let row_height = positive(spec.row_height, "row_height")?;
+    let rows = spec.cells.len();
+    let heights = match (spec.row_height, spec.row_heights) {
+        (Some(h), None) => vec![positive(h, "row_height")?; rows],
+        (None, Some(hs)) => {
+            if hs.len() != rows {
+                return Err("row_heights length must match table row count".into());
+            }
+            hs.into_iter()
+                .map(|h| positive(h, "row_heights"))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => return Err("table requires row_height or row_heights".into()),
+        (Some(_), Some(_)) => {
+            return Err("use either row_height or row_heights on table, not both".into());
+        }
+    };
+    // Defaults for text and margins fit the lowest row, which is every row when they are equal.
+    let row_height = heights.iter().copied().fold(f64::INFINITY, f64::min);
     let widths = match (spec.column_width, spec.column_widths) {
         (Some(w), None) => vec![positive(w, "column_width")?; cols],
         (None, Some(ws)) => {
@@ -154,7 +199,7 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
         .map(|s| s.handle)
         .filter(|h| !h.is_null());
 
-    let mut table = acadrust::entities::TableBuilder::new(spec.cells.len(), cols)
+    let mut table = acadrust::entities::TableBuilder::new(rows, cols)
         .at(point(spec.at))
         .column_width(widths[0])
         .row_height(row_height);
@@ -172,6 +217,9 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
     );
     for (col, w) in built.columns.iter_mut().zip(widths) {
         col.width = w;
+    }
+    for (row, h) in heights.into_iter().enumerate() {
+        built.set_row_height(row, h);
     }
     let style_flags =
         P::ALIGNMENT | P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
@@ -545,9 +593,9 @@ pub(super) fn add_item(
                 points, bulges, holes, hole_bulges, edges, hole_edges,
             })?;
             if let EntityType::Hatch(h) = &mut hatch {
-                super::properties::pattern(
+                super::properties::pattern_in(
+                    doc,
                     h,
-                    doc.header.measurement,
                     super::properties::HatchStyleOpts {
                         name: pattern.as_deref(),
                         scale: pattern_scale,
@@ -558,7 +606,7 @@ pub(super) fn add_item(
                         custom_lines: pattern_lines.as_deref(),
                         gradient: gradient.as_ref(),
                     },
-                )?;
+                ).map_err(|e| e.message().to_owned())?;
             }
             hatch
         }
@@ -635,56 +683,13 @@ pub(super) fn add_item(
             text_beside_lines(&mut ml, on_left);
             EntityType::MultiLeader(Box::new(ml))
         }
-        Table {
-            at,
-            cells,
-            row_height,
-            column_width,
-            column_widths,
-            text_height,
-            style,
-        } => build_table_entity(
-            doc,
-            TableBuildSpec {
-                at,
-                cells,
-                row_height,
-                column_width,
-                column_widths,
-                text_height,
-                style,
-            },
-        )?,
-        Dimension {
-            vertex,
-            text_override,
-            mode,
-            style,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-        } => dimension(
-            doc,
-            mode,
-            vertex,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-            index,
-            &layer,
-            style.as_deref().unwrap_or("Standard"),
-            text_override,
-        )?,
+        table @ Table { .. } => {
+            let spec = TableBuildSpec::from_shape(table).ok_or("expected a table")?;
+            build_table_entity(doc, spec)?
+        }
+        shape @ Dimension { .. } => super::dim_modes::entity(doc, shape, &layer, index)
+            .map_err(|e| e.message().to_owned())?,
+        CenterMark { .. } => return Err("center_mark is added as lines".into()),
     };
     super::properties::apply(
         doc,

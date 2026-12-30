@@ -1,6 +1,6 @@
 use super::{
     batch::Batch,
-    entities::{add_item, block_record, point, valid_name},
+    entities::{block_record, point, valid_name},
     schema::{Drawing, Item, Shape},
     settings,
 };
@@ -179,7 +179,7 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
             } else {
                 0
             };
-            add_item(&mut doc, item, Some(owner), dim)
+            super::center_mark::add_items(&mut doc, item, Some(owner), dim)
                 .map_err(|e| format!("block {} entities[{i}]: {e}", block.name))?;
         }
         depths.insert(block.name.to_lowercase(), depth);
@@ -206,6 +206,7 @@ pub(super) fn weight(item: &Item) -> usize {
         Shape::Multileader { points, value, .. } => points.len() * 3 + value.len(),
         Shape::Table { cells, .. } => cells.iter().flatten().map(|s| s.len() + 2).sum(),
         Shape::Dimension { .. } => 10,
+        Shape::CenterMark { .. } => super::center_mark::MAX_LINES,
         Shape::Spline {
             control_points,
             fit_points,

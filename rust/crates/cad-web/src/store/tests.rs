@@ -199,3 +199,21 @@ fn new_doc_flag_is_inherited_across_family_and_serialized_only_when_true() {
     assert!(uploaded_json.get("isNew").is_none());
     store.clean_up();
 }
+
+#[test]
+fn preload_file_references_source_in_place_and_never_deletes_it() {
+    let root = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("plan.dwg");
+    fs::write(&src_file, b"AC1032_PAYLOAD").unwrap();
+    let store = DocStore::new(root.path().to_path_buf(), None, 10, Duration::from_secs(60));
+    let summary = store.preload_file(&src_file).unwrap();
+    let doc = store.get_doc(&summary.id).unwrap();
+    assert_eq!(doc.file, fs::canonicalize(&src_file).unwrap());
+    assert!(doc.dir.is_dir());
+    assert!(fs::read_dir(&doc.dir).unwrap().next().is_none(), "preload must not copy source into work dir");
+    store.remove_doc(&summary.id);
+    assert!(src_file.is_file(), "removing preloaded doc must never delete source file");
+    assert!(!doc.dir.exists());
+    store.clean_up();
+}

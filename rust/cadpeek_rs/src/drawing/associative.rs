@@ -35,6 +35,7 @@ use super::{
 };
 use crate::writeback::references;
 use acadrust::{
+    entities::hatch::Hatch,
     objects::ObjectType,
     types::Transform,
     CadDocument, EntityType, Handle, Vector3,
@@ -283,6 +284,59 @@ pub(super) struct NewHatch {
     boundaries: Vec<(Handle, usize)>,
 }
 
+/// Pattern values that were set after a boundary had already changed. They are final, so a hatch
+/// that follows its boundary must not turn or scale them again.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LateFill {
+    pub(super) angle: bool,
+    pub(super) scale: bool,
+}
+
+impl Batch {
+    pub(super) fn is_new_linked(&self, id: Handle) -> bool {
+        self.pending_hatches.iter().any(|new| new.hatch == id)
+    }
+
+    /// Whether the hatch has yet to follow an edit of one of its boundaries.
+    pub(super) fn boundary_edited(&self, id: Handle, hatch: &Hatch) -> bool {
+        let new = self.pending_hatches.iter().find(|new| new.hatch == id);
+        let seen = |b: Handle| {
+            new.and_then(|n| n.boundaries.iter().find(|(h, _)| *h == b))
+                .map_or(0, |&(_, count)| count)
+        };
+        self.touch_count(id) == 0
+            && hatch.paths.iter().flat_map(|p| &p.boundary_handles).any(|&b| self.touch_count(b) > seen(b))
+    }
+
+    /// `old`, about to follow `sim`, with its late values turned and scaled back first.
+    fn before_following(&self, id: Handle, old: &EntityType, sim: Similarity) -> EntityType {
+        let mut old = old.clone();
+        let (Some(late), EntityType::Hatch(h)) = (self.late_fills.get(&id), &mut old) else {
+            return old;
+        };
+        // A solid fill has no lines to turn or scale.
+        if h.is_solid {
+            return old;
+        }
+        match sim {
+            Similarity::Rotate { angle_deg, .. } if late.angle => {
+                h.rotate_pattern_about_origin(-angle_deg.to_radians());
+                h.pattern_angle -= angle_deg.to_radians();
+            }
+            Similarity::Scale { factor, .. } if late.scale => {
+                let (back, scale) = (factor.recip(), h.pattern_scale / factor);
+                // Out of range: leave the hatch for the coordinate check to refuse.
+                if back.is_finite() && back > 0.0 && scale.is_finite() && scale > 0.0 {
+                    h.scale_pattern_about_origin(back);
+                    h.pattern_scale = scale;
+                }
+            }
+            _ => {}
+        }
+        old
+    }
+}
+
 /// Move the hatches created by this batch with boundaries that moved after them.
 /// `reconcile_and_propagate` compares with the source document, so it only
 /// covers hatches that were saved before. The rule is the same: every boundary
@@ -311,7 +365,7 @@ pub(super) fn follow_new_hatches(doc: &mut CadDocument, batch: &mut Batch) -> Re
             })?;
         if !hatch_moved {
             let old = doc.get_entity(hatch).ok_or("missing associative HATCH")?;
-            let next = transformed_hatch(old, sim)?;
+            let next = transformed_hatch(&batch.before_following(hatch, old, sim), sim)?;
             *doc.get_entity_mut(hatch).ok_or("lost associative HATCH")? = next;
         } else if batch.touch_count(hatch) != 1 || batch.similarities.get(&hatch) != Some(&sim) {
             return Err(format!(
@@ -675,6 +729,7 @@ fn propagate_hatches(
                 .ok_or_else(|| crate::CadError::runtime("missing associative HATCH"))?;
             let circle_only = boundaries.len() == 1
                 && matches!(original.get_entity(first_bh), Some(EntityType::Circle(_)));
+            let old = &batch.before_following(h_hatch, old, sim);
             let (next, update) = implicit_transform(old, sim, circle_only)?;
             if crate::text_decode::entity_has_invalid_coords(&next)
                 || crate::writeback::same_geometry_payload(old, &next)
@@ -695,11 +750,22 @@ fn propagate_hatches(
     Ok(())
 }
 
+/// The pattern values that the line comparison of `writeback_differences` does
+/// not cover. A solid fill stores no scale or angle.
+fn same_fill(working: &Hatch, read: &Hatch) -> bool {
+    use crate::writeback::close;
+    working.pattern.name == read.pattern.name
+        && (working.is_solid
+            || close(working.pattern_scale, read.pattern_scale)
+                && close(working.pattern_angle, read.pattern_angle))
+}
+
 /// Verify on freshly re-read document that every propagated associative HATCH
 /// retained `is_associative`, exact `boundary_handles`, reciprocal `{ACAD_REACTORS}`,
 /// and scaled/conserved loop area.
 fn verify_hatches(
     original: &CadDocument,
+    working: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
@@ -750,9 +816,15 @@ fn verify_hatches(
         let sim = match update {
             HatchUpdate::Whole(sim) => sim,
             HatchUpdate::Loops { paths, seeds } => {
+                // A pattern edit in the same batch is checked against the working copy.
+                let filled = if batch.geometry_kept.contains(&h_hatch) {
+                    matches!(working.get_entity(h_hatch), Some(EntityType::Hatch(w)) if same_fill(w, read_h))
+                } else {
+                    read_h.pattern == orig_h.pattern
+                };
                 if read_h.paths != *paths
                     || read_h.seed_points != *seeds
-                    || read_h.pattern != orig_h.pattern
+                    || !filled
                     || read_h.stored_pattern_origin() != orig_h.stored_pattern_origin()
                 {
                     return Err(crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} loop changed on readback")));
@@ -958,9 +1030,9 @@ pub(super) fn create_from_refs(
         hatch.add_path(hole_path);
     }
     hatch.is_associative = true;
-    super::properties::pattern(
+    super::properties::pattern_in(
+        doc,
         &mut hatch,
-        doc.header.measurement,
         super::properties::HatchStyleOpts {
             name: payload.pattern.as_deref(),
             scale: payload.pattern_scale,
@@ -971,7 +1043,8 @@ pub(super) fn create_from_refs(
             custom_lines: payload.pattern_lines.as_deref(),
             gradient: payload.gradient.as_ref(),
         },
-    )?;
+    )
+    .map_err(|e| e.message().to_owned())?;
     let mut entity = EntityType::Hatch(Box::new(hatch));
     super::properties::apply(
         doc,
@@ -1189,5 +1262,44 @@ mod tests {
         let ops = vec![hatch(outline, &[])];
         let err = Batch::new().run(&mut doc, ops, true).unwrap_err();
         assert!(err.contains("locked layer"), "{err}");
+    }
+
+    /// The loops of a partly moved hatch are rebuilt while the same batch sets
+    /// its pattern: readback must still check what the pattern edit wrote.
+    #[test]
+    fn readback_checks_the_fill_of_a_rebuilt_hatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, outline, hole) = saved_outlines(dir.path(), "dwg");
+        let mut linked = hatch(outline, &[hole]);
+        linked["pattern"] = json!("ANSI31");
+        let (hatched, impact) = edit(&src, "hatched", json!([linked])).unwrap();
+        let id = added(&impact);
+        let original = read(&hatched);
+        let mut working = original.clone();
+        let mut batch = Batch::new();
+        let ops = vec![
+            json!({"op": "set", "handle_hex": hex(id), "pattern_scale": 2}),
+            json!({"op": "move", "handle_hex": hex(hole), "etype": "LWPOLYLINE", "delta": [5, 0]}),
+        ];
+        batch.run(&mut working, ops, true).unwrap();
+        dispatch::reconcile_and_propagate(&original, &mut working, &mut batch, true).unwrap();
+        assert!(batch.geometry_kept.contains(&id), "fixture");
+        assert!(matches!(batch.propagated_hatches.get(&id), Some(HatchUpdate::Loops { .. })));
+        let check = |read: &CadDocument| dispatch::verify_readback(&original, &working, read, &batch);
+        check(&working).unwrap();
+        let changes: [(&str, fn(&mut acadrust::entities::Hatch)); 4] = [
+            ("name", |h| h.pattern.name = "ANSI37".into()),
+            ("scale", |h| h.pattern_scale = 3.),
+            ("angle", |h| h.pattern_angle = 1.),
+            ("seeds", |h| h.seed_points.push(acadrust::Vector2::new(1., 1.))),
+        ];
+        for (field, change) in changes {
+            let mut read = working.clone();
+            let Some(EntityType::Hatch(h)) = read.get_entity_mut(id) else {
+                panic!("missing hatch");
+            };
+            change(h);
+            assert!(check(&read).is_err(), "a changed {field} passed readback");
+        }
     }
 }

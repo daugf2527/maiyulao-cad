@@ -8,11 +8,12 @@ use crate::dimensions_scale::{
 };
 use crate::geometry_core::{
     attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
-    mtext_value_corners_2d, proxy_text_etype, text_visual_corners_2d_with_font,
+    checked_mtext_value_corners_2d, proxy_text_etype, text_visual_corners_2d_with_font,
     visual_corners_aabb_xf, TextItem, TextSource,
 };
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::text_anchor_ocs;
+use cad_kernel::mat2d::effective_text_height_wcs;
 
 pub(crate) struct EntityStyleMeta {
     pub layer: String,
@@ -54,11 +55,15 @@ pub(crate) fn extract_text_entity(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     let sfont = ctx.primary_decode_font(&t.style);
     let txt = ctx
         .decode_ctx
-        .resolve_entity_field_text(ctx.doc, t.common.xdictionary_handle, sfont)
+        .resolve_entity_field_text(
+            ctx.doc,
+            t.common.xdictionary_handle,
+            sfont,
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+        )
         .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
         .trim()
         .to_string();
@@ -91,7 +96,12 @@ pub(crate) fn extract_text_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(t.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            t.normal,
+            t.rotation,
+            t.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
@@ -103,19 +113,23 @@ pub(crate) fn extract_mtext_entity(
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
-) {
-    let sc = placement.mat.scale_est();
+) -> Result<(), crate::CadError> {
     let sfont = ctx.primary_decode_font(&m.style);
-    let field = ctx.decode_ctx.resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont);
+    let field = ctx.decode_ctx.resolve_entity_field_text(
+        ctx.doc,
+        m.common.xdictionary_handle,
+        sfont,
+        crate::decode_ctx::HostTextSyntax::MText,
+    );
     let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx };
-    let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont);
+    let corners = checked_mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont)?;
     let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
     if txt.is_empty() {
-        return;
+        return Ok(());
     }
     let (wx, wy) = placement.mat.apply(m.insertion_point.x, m.insertion_point.y);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let (cox, coy) = corners.map_or((m.insertion_point.x, m.insertion_point.y), |[a, _, c, _]| {
@@ -140,10 +154,17 @@ pub(crate) fn extract_mtext_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(m.height * sc),
+        // MTEXT direction is resolved to WCS, the same input scene IR uses.
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            acadrust::types::Vector3::UNIT_Z,
+            cad_kernel::mtext_rotation(m),
+            m.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
+    Ok(())
 }
 
 pub(crate) fn extract_attrib_entity(
@@ -153,7 +174,6 @@ pub(crate) fn extract_attrib_entity(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     if att.flags.invisible || att.common.invisible {
         return;
     }
@@ -190,7 +210,12 @@ pub(crate) fn extract_attrib_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(att.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            att.normal,
+            att.rotation,
+            att.height,
+        )),
         handle: att_h,
         visual_bbox: vb,
     });
@@ -231,6 +256,7 @@ pub(crate) fn extract_block_const_attdef(
         return;
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+    // Keep the approximate axis-aligned box separate from the reported glyph height.
     let h_w = (attdef.height * sc).abs();
     let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
     let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
@@ -244,7 +270,12 @@ pub(crate) fn extract_block_const_attdef(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(attdef.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            attdef.normal,
+            attdef.rotation,
+            attdef.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
@@ -352,7 +383,6 @@ fn emit_decoded_tarch_texts(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) -> bool {
-    let sc = placement.mat.scale_est();
     // `DocViewContext`/`EntityPlacement` do not carry the active space flag yet; use
     // Model-space scaling until callers plumb `is_paper` through `walk_bridge`.
     let renderable = dec.renderable(ctx.doc.header.dim_scale, false);
@@ -373,7 +403,13 @@ fn emit_decoded_tarch_texts(
             continue;
         }
         let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-        let world_h = span.height * sc;
+        // Same baseline as `rot`, so height agrees with it under a nonuniform INSERT (#1057).
+        let world_h = effective_text_height_wcs(
+            &placement.mat,
+            acadrust::types::Vector3::UNIT_Z,
+            span.rotation_rad,
+            span.height,
+        );
         let est_w = estimate_cad_text_width(txt, world_h.abs().max(1e-3), 0.85);
         let rot =
             cad_kernel::mat2d::effective_text_rotation_rad(&placement.mat, 1.0, span.rotation_rad);

@@ -1144,12 +1144,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        bbox_filter,
-        false,
-        false,
-    );
+    let scene_evidence = scene.host_scale_evidence(bbox_filter, false);
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
@@ -1672,6 +1667,18 @@ fn block_turn_and_scale_within_tol(
     turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
 }
 
+/// Scale-adaptive straightness / bulge-equivalence test for one polyline edge `p0 -> p1`.
+///
+/// Bulge is dimensionless (`tan(theta / 4)`); the arc's sagitta is exactly
+/// `0.5 * chord * |bulge|`, so a bulge (or bulge delta) is negligible only when that sagitta is
+/// within `tol` (floored by the edge's own float-noise `segment_zero_eps`). A fixed absolute
+/// bulge cutoff instead hides 5 mm arcs on 100 m chords (#1143). Non-finite input is never within
+/// tolerance (NaN comparisons are `false`).
+fn bulge_sagitta_within_tol(p0: [f64; 2], p1: [f64; 2], bulge_delta: f64, tol: f64) -> bool {
+    let chord = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    0.5 * chord * bulge_delta.abs() <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
 fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
@@ -1708,9 +1715,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             // Scale-adaptive sagitta tolerance: `delta_sagitta = 0.5 * chord_len * |b1 - b2| <= tol`
             // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
-                let db = (b1 - b2).abs();
-                let chord = pt_d(p0, p1);
-                0.5 * chord * db <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+                bulge_sagitta_within_tol(p0, p1, b1 - b2, tol)
             };
             let widths_match = |i: usize, j: usize, rev: bool| {
                 let [a, b] = wa[i];
@@ -1949,6 +1954,51 @@ impl DiffEnt {
         }
         None
     }
+}
+
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    matched_a: &mut [bool],
+    matched_b: &mut [bool],
+    tolerance: Option<f64>,
+) -> usize {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut count = 0;
+    for (bi, eb) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+            continue;
+        };
+        if let Some(pos) = list.iter().rposition(|&ai| {
+            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                || diff_geom_within_tol(&a[ai], eb, tol)
+        }) {
+            matched_a[list.swap_remove(pos)] = true;
+            matched_b[bi] = true;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// 2D orientation-preserving similarity transform:
@@ -3818,28 +3868,16 @@ pub fn diff_impl_opts_with_theme(
         .map(|t| t * (1.0 - 1e-9))
         .or(align_match_eps)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
     let mut matched_a = vec![false; total_a];
     let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
+    let coincident = match_diff_signatures(&ents_a, &ents_b, &mut matched_a, &mut matched_b, None);
+    let nearby = if coincident < total_a.min(total_b) {
+        match_diff_signatures(&ents_a, &ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
+    } else {
+        0
+    };
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = coincident + nearby;
 
     // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
     let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
@@ -3970,13 +4008,29 @@ pub fn diff_impl_opts_with_theme(
                     widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                    if pts.len() < 2
                         || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
                     {
                         return None;
                     }
-                    let mut segs = Vec::with_capacity(pts.len());
                     let n = pts.len();
+                    // An edge is straight only when its arc sagitta `0.5 * chord * |bulge|`
+                    // is within `eff_unchanged_tol` (the same scale-adaptive criterion as
+                    // Tier 2), never by a fixed dimensionless bulge cutoff (#1143). Every drawn
+                    // edge is checked, a closed polyline's closing edge included; the trailing
+                    // bulge of an open polyline belongs to no edge.
+                    let drawn_edges = if *closed { n } else { n - 1 };
+                    if !(0..drawn_edges).all(|i| {
+                        bulge_sagitta_within_tol(
+                            pts[i],
+                            pts[(i + 1) % n],
+                            bulges.get(i).copied().unwrap_or(0.0),
+                            eff_unchanged_tol,
+                        )
+                    }) {
+                        return None;
+                    }
+                    let mut segs = Vec::with_capacity(pts.len());
                     let edge_cnt = if *closed && n >= 3 { n } else { n - 1 };
                     for i in 0..edge_cnt {
                         let p0 = pts[i];

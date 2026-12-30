@@ -199,7 +199,7 @@ pub fn validate_stats_csv_mode(
 /// Canonicalize `measure --only` / `cad_measure(only=...)` mode values.
 pub fn canonical_measure_only(value: &str) -> Option<&'static str> {
     let value = value.trim();
-    ["blocks", "lengths"]
+    ["blocks", "lengths", "layer-areas"]
         .into_iter()
         .find(|mode| mode.eq_ignore_ascii_case(value))
 }
@@ -2675,7 +2675,7 @@ pub struct MeasureFlagSpec<'a> {
 }
 
 impl<'a> MeasureFlagSpec<'a> {
-    /// Validate measure options and return canonical `only` mode (`Some("blocks"|"lengths")`) if set.
+    /// Validate measure options and return the canonical projection if set.
     pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let only_canon = self.only.and_then(canonical_measure_only);
         let has_stats_export = self.has_csv_dir || self.has_xlsx;
@@ -2878,6 +2878,7 @@ pub struct StatsRequest<'a> {
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
+    pub skip_closed_loops: bool,
 }
 
 impl<'a> StatsRequest<'a> {
@@ -2903,17 +2904,20 @@ impl<'a> StatsRequest<'a> {
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = stats_impl_with_all_opts(
+    let res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
-        req.auto_rotate,
-        req.layer_csv,
-        req.bbox,
-        req.unit,
-        req.scale,
-        req.include_nonplot_layers,
-        req.gap_tol,
-        req.include_occluded,
+        &crate::measure_search::MeasureStatsOpts {
+            auto_rotate: req.auto_rotate,
+            layer_filter: req.layer_csv,
+            region_bbox: req.bbox,
+            unit_arg: req.unit,
+            scale_arg: req.scale,
+            include_nonplot_layers: req.include_nonplot_layers,
+            gap_tol: req.gap_tol,
+            include_occluded: req.include_occluded,
+            skip_closed_loops: req.skip_closed_loops,
+        },
     )?;
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
@@ -3172,6 +3176,7 @@ pub struct LayoutMeasureRequest<'a> {
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
     pub unit_from_context: bool,
+    pub skip_closed_loops: bool,
 }
 
 #[derive(Serialize)]
@@ -3808,6 +3813,7 @@ mod tests {
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,
+            skip_closed_loops: false,
         };
         assert!(bad_stats.validate().is_err());
 

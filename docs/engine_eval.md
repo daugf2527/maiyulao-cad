@@ -228,7 +228,7 @@ python3 scripts/eval/line_divergence.py "$DXF_DIR" "$CASES" "$CLI" "$LIB_TEST" "
 
 ## 直线构面独立报告
 
-单图、单布局下可用 `measure --line-faces --json` 或 `audit --line-faces --json`。MCP 的 `cad_measure` 和 `cad_audit` 使用 `line_faces=true`。报告按场景空间分开处理可见 LINE，沿用图层和区域过滤。纸空间坐标为布局投影坐标。只加总场景 XY 中的有界轮廓，单位是坐标单位的平方。独立嵌套轮廓会重叠计入，不能当成工程净面积。没有改动默认闭环缓存或量算口径。
+单图、单布局下可用 `measure --line-faces --json` 或 `audit --line-faces --json`。MCP 统一经 `cad_eval` 调用 `cad.measure(path, { line_faces: true })` / `cad.audit(path, { line_faces: true })`（旧 `cad_measure` / `cad_audit` 工具已于 `v13.0.0` 移除）。报告按场景空间分开处理可见 LINE，沿用图层和区域过滤。纸空间坐标为布局投影坐标。只加总场景 XY 中的有界轮廓，单位是坐标单位的平方。独立嵌套轮廓会重叠计入，不能当成工程净面积。没有改动默认闭环缓存或量算口径。
 
 ```bash
 maiyulao-cad measure drawing.dxf --layout Model --line-faces --loops --limit 20 --offset 0 --json
