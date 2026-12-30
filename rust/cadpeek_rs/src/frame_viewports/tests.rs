@@ -66,12 +66,55 @@ fn clipped_sheets() -> (CadDocument, Handle, Handle) {
     (doc, clip, frozen)
 }
 
+fn add_hidden_inserts(doc: &mut CadDocument) {
+    use acadrust::{entities::Insert, tables::BlockRecord, Layer};
+    for name in ["OFF", "FROZEN"] {
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        layer.flags.off = name == "OFF";
+        layer.flags.frozen = name == "FROZEN";
+        doc.layers.add(layer).unwrap();
+    }
+    for name in ["ALL_OFF", "ALL_FROZEN", "MIXED"] {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        let mut hidden = Line::from_coords(0., 0., 0., 10., 10., 0.);
+        hidden.common.layer = if name == "ALL_OFF" { "OFF" } else { "FROZEN" }.into();
+        hidden.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(hidden)).unwrap();
+        if name == "MIXED" {
+            // Only the frozen child intersects the sheet and the projected model window.
+            let mut visible = Line::from_coords(0., 60000., 0., 10., 60010., 0.);
+            visible.common.owner_handle = owner;
+            doc.add_entity(EntityType::Line(visible)).unwrap();
+        }
+        let at = |x, y| EntityType::Insert(Insert::new(name, Vector3::new(x, y, 0.)));
+        doc.add_entity_to_layout(at(200., 250.), "Layout1").unwrap();
+        doc.add_entity(at(20000., 20000.)).unwrap();
+        doc.add_entity(at(20000., 120000.)).unwrap();
+    }
+}
+
+fn insert_names<'a>(entities: &[&'a EntityType]) -> Vec<&'a str> {
+    let mut names: Vec<_> = entities
+        .iter()
+        .filter_map(|e| cad_kernel::as_insert(e).map(|i| i.block_name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
 #[test]
 fn split_frames_paper_viewports_keep_model_and_isolate_sheets() {
     use acadrust::{DwgReader, DxfReader};
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("sheets.dxf");
     let (mut doc, clip, frozen) = clipped_sheets();
+    add_hidden_inserts(&mut doc);
     doc.add_entity(EntityType::Text(
         Text::with_value("OUTSIDE".to_string(), Vector3::new(100000., 100000., 0.))
             .with_height(500.),
@@ -93,6 +136,7 @@ fn split_frames_paper_viewports_keep_model_and_isolate_sheets() {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(result.items.len(), 2);
@@ -109,6 +153,11 @@ fn split_frames_paper_viewports_keep_model_and_isolate_sheets() {
                 crate::resolve_active_layout(&saved, "Layout1", &states).unwrap();
             let (_, _, model, _) = crate::resolve_active_layout(&saved, "Model", &states).unwrap();
             let first = item.bbox[0] < 500.;
+            assert!(states["frozen"].frozen && states["off"].off, "{format}");
+            let blocks = ["ALL_FROZEN", "ALL_OFF", "MIXED"];
+            assert_eq!(insert_names(&model), blocks, "{format} model");
+            let expected: &[&str] = if first { &blocks } else { &[] };
+            assert_eq!(insert_names(&paper), expected, "{format} paper");
             let views: Vec<_> = paper
                 .iter()
                 .filter_map(|e| match e {
