@@ -567,9 +567,11 @@ fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
         const areas = (d, o) => d.loops({ layer: "ROOM", ...(o || {}) })
             .map(l => [Math.round(l.area), l.active_layout, l.space]);
         const m = auto.measure();
+        const ml = auto.measure({ loops: true });
         return {
             open_layout: auto.summary().layout,
             measure: [m.active_layout, m.layout_selection_reason],
+            measure_loops: [ml.active_layout, ml.loops.map(l => Math.round(l.area))],
             auto: rel(auto), auto_sheet: rel(auto, { layout: "Sheet" }),
             paper: rel(paper), paper_model: rel(paper, { layout: "Model" }),
             paper_null: rel(paper, { layout: null }),
@@ -578,14 +580,16 @@ fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
                    paper.segments({ layer: "BAND", layout: "Model" }).length],
             dups: [auto.duplicateSegments({ layer: "BAND" }).length,
                    paper.duplicateSegments({ layer: "BAND", layout: "Model" }).length],
-            loops: [areas(auto), areas(paper, { layout: "Model" })],
+            loops: [areas(auto), areas(auto, { layout: "Sheet" }), areas(paper, { layout: "Model" })],
             inside: [auto.pointInLoop(50, 250, { layer: "ROOM" }).inside,
+                     auto.pointInLoop(50, 250, { layer: "ROOM", layout: "Sheet" }).inside,
                      paper.pointInLoop(50, 250, { layer: "ROOM", layout: "Model" }).inside],
         };
         "#,
     );
     assert_eq!(got["open_layout"], json!("Sheet"), "{got}");
     assert_eq!(got["measure"], json!(["Model", "measure_defaults_to_model_space"]));
+    assert_eq!(got["measure_loops"], json!(["Model", [10000]]));
     // `auto` measures Model like `measure`: each model line once, at its true length.
     let model = (800.0, 2, json!("Model"), json!("measure_defaults_to_model_space"), json!("model"));
     let auto = rel_row(&got, "auto");
@@ -603,28 +607,31 @@ fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
     assert_eq!((over.1, over.2, over.3, over.4), (2, json!("Model"), json!("explicit_arg"), json!("model")));
     assert_eq!(got["segs"], json!([2, 4, 2]));
     assert_eq!(got["dups"], json!([1, 1]));
-    // `loops` and `pointInLoop` read the frame of `texts` on the handle: Sheet shows the room once
-    // per viewport, each at its model area; (50, 250) is a Model point, so on Sheet it is outside.
+    // `loops` and `pointInLoop` follow the measure layout (Scheme A), matching `measure({ loops: true })`:
+    // `auto` reads Model; explicit `{ layout: "Sheet" }` reads Sheet (one row per viewport, area in model units).
     assert_eq!(
         got["loops"],
         json!([
+            [[10000, "Model", "model"]],
             [[10000, "Sheet", "paper"], [10000, "Sheet", "paper"]],
             [[10000, "Model", "model"]]
         ])
     );
-    assert_eq!(got["inside"], json!([false, true]));
+    assert_eq!(got["inside"], json!([true, false, true]));
 }
 
-/// A point read off `texts` or `inserts` must be tested by `pointInLoop`, and a `bbox` read by
-/// `loops`, in the frame that method returned it in, and the result must say which frame that is.
+/// `loops` and `pointInLoop` follow the measure layout (Scheme A) under `auto` — agreeing with
+/// `measure({ loops: true })` — while explicit `{ layout: "Sheet" }` (or a sheet handle) reads
+/// the sheet's paper frame and labels every result with `active_layout` and `space`.
 #[test]
-fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
+fn loops_and_point_in_loop_follow_measure_layout_and_sheet_override() {
     let ws = temp_ws();
     write_tilemode0_sheet(ws.path());
     let got = eval(
         ws.path(),
         r#"
         const auto = cad.open("tilemode0.dxf");
+        const paper = cad.open("tilemode0.dxf", { layout: "Sheet" });
         const model = cad.open("tilemode0.dxf", { layout: "Model" });
         const probe = (d, pts, o) => pts.map(([x, y]) => {
             const opts = { layer: "ROOM", ...(o || {}) };
@@ -640,14 +647,18 @@ fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
         return {
             summary_layout: auto.summary().layout,
             sheet_texts: sheetTexts.length,
-            view_reason: r.layout_selection_reason,
-            from_texts: probe(auto, sheetTexts),
-            texts_against_model: probe(auto, sheetTexts, { layout: "Model" }),
-            model_point_on_sheet: probe(auto, [[50, 250]]),
+            auto_reason: r.layout_selection_reason,
+            sheet_on_auto: probe(auto, sheetTexts),
+            sheet_explicit: probe(auto, sheetTexts, { layout: "Sheet" }),
+            sheet_handle: probe(paper, sheetTexts),
+            model_point_on_auto: probe(auto, [[50, 250]]),
+            model_point_on_sheet: probe(auto, [[50, 250]], { layout: "Sheet" }),
             from_inserts: probe(model, model.inserts({ block: "TAG" }).map(i => [i.x, i.y])),
             from_model_texts: probe(model, model.texts({ regex: "^R1$" }).map(t => [t.x, t.y])),
-            bbox_hits: [auto.loops({ layer: "ROOM", bbox: [150, 0, 260, 120] }).length,
+            bbox_hits: [auto.loops({ layer: "ROOM", layout: "Sheet", bbox: [150, 0, 260, 120] }).length,
+                        auto.loops({ layer: "ROOM", layout: "Sheet", bbox: [-10, 190, 110, 310] }).length,
                         auto.loops({ layer: "ROOM", bbox: [-10, 190, 110, 310] }).length,
+                        auto.loops({ layer: "ROOM", bbox: [150, 0, 260, 120] }).length,
                         model.loops({ layer: "ROOM", bbox: [-10, 190, 110, 310] }).length],
         };
         "#,
@@ -655,22 +666,22 @@ fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
     assert_eq!(got["summary_layout"], json!("Sheet"), "{got}");
     // One label, projected once per viewport.
     assert_eq!(got["sheet_texts"], json!(2), "{got}");
-    let reason = got["view_reason"].as_str().unwrap_or_else(|| panic!("{got}"));
-    assert!(reason.starts_with("tilemode_0_"), "{reason}");
+    assert_eq!(got["auto_reason"], json!("measure_defaults_to_model_space"), "{got}");
     let hit = |layout: &str, space: &str, per_tilemode: &str| {
         json!([true, true, layout, space, per_tilemode, layout, space])
     };
     let miss = |layout: &str, space: &str| json!([false, false, layout, space, "Sheet", null, null]);
-    assert_eq!(got["from_texts"], json!([hit("Sheet", "paper", "Sheet"), hit("Sheet", "paper", "Sheet")]));
-    // The same sheet points read against Model by name miss: Model has no room there.
-    assert_eq!(got["texts_against_model"], json!([miss("Model", "model"), miss("Model", "model")]));
-    // A Model point on the Sheet handle is a sheet point, which no projected room covers.
+    // Sheet points tested on `auto` (Model) miss; with explicit `{ layout: "Sheet" }` or a sheet handle they hit.
+    assert_eq!(got["sheet_on_auto"], json!([miss("Model", "model"), miss("Model", "model")]));
+    assert_eq!(got["sheet_explicit"], json!([hit("Sheet", "paper", "Sheet"), hit("Sheet", "paper", "Sheet")]));
+    assert_eq!(got["sheet_handle"], json!([hit("Sheet", "paper", "Sheet"), hit("Sheet", "paper", "Sheet")]));
+    // A Model point hits on `auto` (Model) and misses when explicitly reading Sheet.
+    assert_eq!(got["model_point_on_auto"], json!([hit("Model", "model", "Sheet")]));
     assert_eq!(got["model_point_on_sheet"], json!([miss("Sheet", "paper")]));
     assert_eq!(got["from_inserts"], json!([hit("Model", "model", "Sheet")]));
     assert_eq!(got["from_model_texts"], json!([hit("Model", "model", "Sheet")]));
-    // A sheet bbox around the second viewport's projection finds it; the model extent finds
-    // nothing on the sheet and the room on Model.
-    assert_eq!(got["bbox_hits"], json!([1, 0, 1]));
+    // Sheet bbox hits under explicit `{ layout: "Sheet" }`; model bbox hits under both `auto` and `Model`.
+    assert_eq!(got["bbox_hits"], json!([1, 0, 1, 0, 1]));
 }
 
 #[test]
@@ -690,10 +701,20 @@ fn length_methods_keep_a_paper_only_sheet_and_reject_an_unknown_layout() {
         const r = cad.open("paper_only.dxf").segmentRelations({});
         const tile1 = cad.open("spaces.dxf").segmentRelations({});
         const fails = f => { try { f(); return null; } catch (e) { return String(e); } };
+        const badLayouts = [];
+        for (const v of [123, true]) {
+            for (const m of ["segments", "duplicateSegments", "segmentRelations", "loops"]) {
+                badLayouts.push(fails(() => cad.open("spaces.dxf")[m]({ layout: v })));
+            }
+            badLayouts.push(fails(() => cad.open("spaces.dxf").pointInLoop(1, 1, { layout: v })));
+        }
+        const nullOk = cad.open("spaces.dxf").segmentRelations({ layout: null });
         return {
             paper_only_len: r.raw_len,
             paper_only: [r.active_layout, r.layout_selection_reason, r.space],
             tile1: [tile1.active_layout, tile1.layout_selection_reason, tile1.space],
+            null_ok: [nullOk.active_layout, nullOk.space],
+            bad_layouts: badLayouts,
             unknown: ["segments", "duplicateSegments", "segmentRelations", "loops"]
                 .map(m => fails(() => cad.open("spaces.dxf")[m]({ layout: "NOPE" }))),
             unknown_pil: fails(() => cad.open("spaces.dxf").pointInLoop(1, 1, { layout: "NOPE" })),
@@ -704,6 +725,11 @@ fn length_methods_keep_a_paper_only_sheet_and_reject_an_unknown_layout() {
     assert!((got["paper_only_len"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{got}");
     assert_eq!(got["paper_only"], json!(["Layout1", "measure_fallback_empty_model", "paper"]), "{got}");
     assert_eq!(got["tile1"], json!(["Model", "measure_defaults_to_model_space", "model"]));
+    assert_eq!(got["null_ok"], json!(["Model", "model"]));
+    for err in got["bad_layouts"].as_array().unwrap() {
+        let msg = err.as_str().unwrap_or_else(|| panic!("non-string layout accepted: {got}"));
+        assert!(msg.contains("InvalidArgs"), "{msg}");
+    }
     for err in got["unknown"].as_array().unwrap().iter().chain([&got["unknown_pil"]]) {
         let msg = err.as_str().unwrap_or_else(|| panic!("unknown layout accepted: {got}"));
         assert!(msg.contains("NOPE"), "{msg}");

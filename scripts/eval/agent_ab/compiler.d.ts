@@ -210,7 +210,9 @@ declare namespace cad {
   interface LoopInfo {
     index: number; layer: string; area: number; area_m2: number | null;
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
-    /** Layout whose frame `bbox`, `centroid` and `vertices` are in; `paper`: one row per viewport showing the loop. */
+    /** Layout whose frame `bbox`, `centroid` and `vertices` are in. On `paper` layouts, one row is
+     *  emitted per viewport showing the loop: `area` is restored to model units while `bbox`,
+     *  `centroid` and `vertices` remain in paper coordinates. */
     active_layout: string; space: "model" | "paper";
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; active_layout: string; space: "model" | "paper"; }
@@ -246,7 +248,7 @@ declare namespace cad {
     bbox?: BBox4 | string; parallel_gap?: [number, number];
     max_cap_len?: number; collinear_tol?: number; angle_tol_deg?: number;
     against_max_gap?: number; same_layer_only?: boolean; include_hidden?: boolean;
-    /** Layout to measure; overrides `cad.open`'s. `auto` picks it as `measure` does (Model unless empty); `bbox` is in its frame. */
+    /** Layout to measure; overrides `cad.open`'s (`null` counts as unset; non-string throws `InvalidArgs`). `auto` picks it as `measure` does (Model unless empty); `bbox` is in its frame. */
     layout?: string;
   }
   interface SegmentRelationsResult extends SegmentRelationMetrics {
@@ -259,7 +261,7 @@ declare namespace cad {
     active_layout: string;
     layout_selection_reason: string;
     active_layout_per_tilemode: string | null;
-    /** `paper`: lengths are viewport projections, each at its viewport's own scale. */
+    /** `paper`: `segmentRelations()` returns paper-projected lengths, each at its viewport's own scale. */
     space: "model" | "paper";
   }
   interface ViewportInfo {
@@ -292,10 +294,13 @@ declare namespace cad {
     texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
-    /** loops and pointInLoop read their own `layout`, else `cad.open`'s view: the frame `texts`, `entities` and
-     *  `dimensions` return, so a point or bbox read off those goes straight in. segments, duplicateSegments and
-     *  segmentRelations measure the layout `measure` would: their own `layout`, else `cad.open`'s, where `auto`
-     *  means Model unless Model is empty. Every result names its layout (`active_layout`, `space`). */
+    /** `loops`, `pointInLoop`, `segments`, `duplicateSegments` and `segmentRelations` all measure
+     *  the layout `measure` picks (Scheme A): their own `layout` (`null` counts as unset; non-string
+     *  throws `InvalidArgs`), else `cad.open`'s, where `auto` means Model unless Model is empty — so
+     *  `auto.loops()` agrees with `auto.measure({ loops: true })`. Every result exposes `active_layout`
+     *  and `space` (`"model" | "paper"`). On explicit `paper` layouts, `loops()` restores `area` to
+     *  model units while `bbox`/`centroid`/`vertices` stay in paper coordinates, and `segmentRelations()`
+     *  returns paper-projected lengths. */
     loops(opts?: { layer?: string | string[]; bbox?: number[] | string; layout?: string }): LoopInfo[];
     pointInLoop(x: number, y: number, opts?: { layer?: string | string[]; layout?: string }): { inside: boolean; loop_index: number | null; area: number | null; active_layout: string; layout_selection_reason: string; active_layout_per_tilemode: string | null; space: "model" | "paper" };
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean; layout?: string }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number; active_layout: string; space: "model" | "paper" }>;
