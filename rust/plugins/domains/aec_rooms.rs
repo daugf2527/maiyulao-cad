@@ -10,6 +10,8 @@
 //!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_net_and_largest_shell`,
 //!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
+mod annotations;
+
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
     cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
@@ -165,6 +167,10 @@ fn is_room_name_candidate(s: &str) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
+        if annotations::is_interior_note(&up) {
+            crate::rule_telemetry::record_hit("aec_rooms.interior_note");
+            return -5;
+        }
         let attr_suffixes = [
             "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
             "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
@@ -178,7 +184,7 @@ fn is_room_name_candidate(s: &str) -> i32 {
             "玄关", "过道", "走道", "走廊", "门厅", "大堂", "办公", "会议", "电梯", "楼梯",
             "机房", "配电", "设备", "茶水", "衣帽", "车库", "教室", "病房", "大厅",
         ];
-        if cn_specific.iter().any(|k| t.contains(k)) {
+        if matches!(t, "露台" | "家政" | "庭院") || cn_specific.iter().any(|k| t.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
@@ -4715,6 +4721,28 @@ mod tests {
             others: entities.len(),
             entities,
             unit_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn room_name_keeps_interior_annotations_only_as_labels() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 12240., 3240.), true, "WALL");
+        let notes = ["LDH:2.450", "下沉3公分", "蒸烤箱"];
+        for ((left, right), note) in [(0., 4000.), (4200., 8000.), (8200., 12000.)].into_iter().zip(notes) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let mut text = Text::with_value(note.to_owned(), at).with_height(200.);
+            text.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let report = extract_virtual_rooms_from_doc(&doc, "room_notes.dxf", "Model", false, None).unwrap();
+        assert_eq!(report.virtual_rooms.len(), notes.len());
+        for note in notes {
+            let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
+            assert_eq!(room.name.as_deref(), crate::domain_lexicons_disabled().then_some(note), "{note}");
         }
     }
 
