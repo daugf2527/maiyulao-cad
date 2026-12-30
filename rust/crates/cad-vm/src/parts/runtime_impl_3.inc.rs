@@ -4,7 +4,7 @@ impl Runtime {
         let frame = self
             .frames
             .iter()
-            .rfind(|f| !f.function.starts_with("$$") && !f.function.starts_with("__boot$"))?;
+            .rfind(|f| !f.function.starts_with("$$") && !f.function.starts_with(BOOT_FUNCTION_PREFIX))?;
         let func = self.program.functions.get(&frame.function)?;
         Some(func.code.get(frame.pc.saturating_sub(1))?.at.line)
     }
@@ -24,7 +24,7 @@ impl Runtime {
                 continue;
             }
             let (line, column) = loc.map(|l| (l.line, l.column)).unwrap_or((0, 0));
-            let display_fn = f.function.strip_prefix("__boot$").unwrap_or(&f.function);
+            let display_fn = f.function.strip_prefix(BOOT_FUNCTION_PREFIX).unwrap_or(&f.function);
             frames.push(json!({
                 "function": display_fn,
                 "line": line,
@@ -196,7 +196,7 @@ impl Runtime {
             let use_boot = self
                 .frames
                 .last()
-                .is_some_and(|f| f.function.starts_with("__boot$"));
+                .is_some_and(|f| f.function.starts_with(BOOT_FUNCTION_PREFIX));
             let src = if use_boot {
                 self.boot_source.as_deref().unwrap_or(&self.program.source)
             } else {
@@ -210,6 +210,7 @@ impl Runtime {
     }
     /// Unwind to the nearest catch handler with the thrown value itself.
     fn throw(&mut self, value: VmValue, at: &Location) {
+        if self.try_catch_generator_escape(&value, at) { return; }
         let boundary = self.frames.iter().rposition(|frame| frame.completion.is_some() || frame.executor.is_some()).unwrap_or(0);
         if !self.frames[boundary..].iter().any(|frame| !frame.handlers.is_empty()) {
             let target = self.frames.get(boundary).and_then(|frame| match (frame.executor, frame.completion) {
