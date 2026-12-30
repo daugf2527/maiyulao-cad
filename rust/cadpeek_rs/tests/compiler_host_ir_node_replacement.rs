@@ -18,7 +18,7 @@ fn eval(script: &str) -> Value {
 fn replacing_geometry_with_an_assertion_removes_it_from_the_dxf_and_saved_ir() {
     let got = eval(
         r#"
-const ir = cad.ir().param("scale", 1);
+const ir = new cad.ConstructionIR().param("scale", 1);
 ir.primitive("axis", {type:"line", from:[0,0], to:[20,0]});
 ir.primitive("cut", {type:"circle", center:[0,100], radius:5});
 ir.assert("has_geometry", {check:"non_empty"});
@@ -53,7 +53,7 @@ return {
 fn losing_a_required_entity_or_pattern_source_rolls_back_the_entire_patch() {
     let got = eval(
         r#"
-const ir = cad.ir().param("scale", 1);
+const ir = new cad.ConstructionIR().param("scale", 1);
 ir.primitive("axis", {type:"line", from:[0,0], to:[20,0]});
 ir.primitive("cut", {type:"circle", center:[0,100], radius:5});
 ir.assert("two", {check:"non_empty", min:2});
@@ -83,8 +83,8 @@ return {failure, restored, sourceFailure, patternRestored:JSON.stringify(ir.toJS
 fn a_primitive_cannot_satisfy_a_sketch_guard_with_an_old_solve() {
     let got = eval(
         r#"
-const ir = cad.ir();
-const sketch = cad.sketch().point("c", 0, 0, {fixed:true}).circle("ring", "c", 1, {fixedRadius:true});
+const ir = new cad.ConstructionIR();
+const sketch = new cad.Sketch().point("c", 0, 0, {fixed:true}).circle("ring", "c", 1, {fixedRadius:true});
 ir.sketch("part", sketch);
 ir.assert("solved", {check:"sketch_converged", target:"part"});
 const replace = () => ir.patchNode("part", {kind:"primitive", spec:{type:"line", from:[0,0], to:[10,0]}});

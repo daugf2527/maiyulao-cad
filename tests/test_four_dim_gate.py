@@ -156,7 +156,7 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 kind = args[args.index("--type") + 1]
                 key = "instances" if kind == "INSERT" else "entities"
                 return 0, {key: rows[kind], "next_offset": None, "truncated": False}, ""
-            if args[0] == "render":
+            if args[0] in ("render", "import-pdf"):
                 Path(args[args.index("-o") + 1]).write_bytes(b"x")
                 return 0, {"mode": "recover", "page": 1, "use_source_identity": True, "source_entities": 2}, ""
             if args[0] == "eval":
