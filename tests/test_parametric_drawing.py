@@ -44,7 +44,7 @@ def test_exact_curve_snaps(tmp_path):
         {"snap": "parameter", "of": "lower", "index": 0, "parameter": 0.25},
     ]:
         entities.append({"type": "line", "from": [10, 0], "to": snap})
-    rows = cadpeek.create_drawing({"units": "mm", "entities": entities}, p)["entities"]
+    rows = cadpeek.create({"units": "mm", "entities": entities}, p)["entities"]
     intersection = rows[4]["snaps"][0]
     assert intersection["point"] == pytest.approx([3, 4])
     assert [v["handle_hex"] for v in intersection["sources"]] == [
@@ -101,7 +101,7 @@ def test_native_closed_cut_and_bulge_chain(tmp_path, ext):
             {"op": "offset", "ref": "reverse", "distance": 1, "side": "left"},
         ],
     }
-    r = cadpeek.create_drawing(spec, p)
+    r = cadpeek.create(spec, p)
     assert r["changes"][1]["removed_length"] == pytest.approx(math.pi * 5)
     assert r["changes"][2]["removed_length"] == pytest.approx(math.pi * 4)
     assert r["changes"][4]["source_intervals"] == [[0, 0.5], [0.5, 2]]
@@ -289,7 +289,7 @@ def test_reopen_and_change_only_37_of_100(tmp_path, ext):
     edit["snapshot_version"] = result["snapshot_version"]
     edit["operations"][0]["value"] = 800
     second = tmp_path / f"second.{ext}"
-    cadpeek.edit_drawing(out, edit, second)
+    cadpeek.edit(out, edit, second)
     assert (
         sorted(
             d["measured_cad"]
@@ -318,16 +318,16 @@ def test_reject_invalid_or_stale_links(tmp_path):
         [{**op, "parameter": "missing"}],
     ]:
         with pytest.raises(ValueError):
-            cadpeek.edit_drawing(
+            cadpeek.edit(
                 src, {"snapshot_version": r["snapshot_version"], "operations": ops}, out
             )
         assert not out.exists()
     doc = ezdxf.readfile(src)
     doc.entitydb[ids["leaf"]].dxf.end = (2000, 1234)
     doc.saveas(src)
-    version = cadpeek.query_entities(src, count_only=True)["snapshot_version"]
+    version = cadpeek.query(src, count_only=True)["snapshot_version"]
     with pytest.raises(ValueError, match="stale parameter"):
-        cadpeek.edit_drawing(
+        cadpeek.edit(
             src, {"snapshot_version": version, "operations": [op]}, out
         )
     assert not out.exists()
@@ -370,5 +370,5 @@ def test_no_guessing_or_partial_publication(tmp_path, op):
         "operations": [op],
     }
     with pytest.raises(ValueError, match="operations"):
-        cadpeek.create_drawing(spec, tmp_path / "bad.dwg")
+        cadpeek.create(spec, tmp_path / "bad.dwg")
     assert not list(tmp_path.iterdir())

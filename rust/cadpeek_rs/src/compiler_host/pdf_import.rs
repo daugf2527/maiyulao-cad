@@ -80,15 +80,15 @@ fn curve_mode_value(key: &str, raw: Option<&Value>) -> Result<PdfCurveMode, crat
 
 fn parse_recover_mode(opts: Option<&Map<String, Value>>) -> Result<bool, String> {
     let Some(raw) = opts.and_then(|o| o.get("mode")) else {
-        return Ok(false);
+        return Ok(true);
     };
     if raw.is_null() {
-        return Ok(false);
+        return Ok(true);
     }
     match raw.as_str().map(|s| s.trim().to_ascii_lowercase()) {
-        Some(ref s) if s.is_empty() || s == "visual" => Ok(false),
-        Some(ref s) if s == "recover" => Ok(true),
-        _ => Err("InvalidArgs: importPdf mode must be 'visual' or 'recover'".to_owned()),
+        Some(ref s) if s.is_empty() || s == "recover" => Ok(true),
+        Some(ref s) if s == "visual" => Ok(false),
+        _ => Err("InvalidArgs: importPdf mode must be 'recover' or 'visual'".to_owned()),
     }
 }
 
@@ -268,13 +268,22 @@ fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, cra
     flag_value(key, opts.and_then(|o| o.get(key)))
 }
 
-/// One spelling of a boolean switch: absent or `null` is off; any other non-boolean is refused.
-fn flag_value(key: &str, raw: Option<&Value>) -> Result<bool, crate::error_classify::CadError> {
+/// One spelling of a boolean switch: absent or `null` is `default`; any other non-boolean is refused.
+fn flag_value_default(
+    key: &str,
+    raw: Option<&Value>,
+    default: bool,
+) -> Result<bool, crate::error_classify::CadError> {
     match raw {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(enabled)) => Ok(*enabled),
         Some(_) => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
     }
+}
+
+/// One spelling of a boolean switch: absent or `null` is off; any other non-boolean is refused.
+fn flag_value(key: &str, raw: Option<&Value>) -> Result<bool, crate::error_classify::CadError> {
+    flag_value_default(key, raw, false)
 }
 
 fn materialization_options(
@@ -282,7 +291,11 @@ fn materialization_options(
     image_mode: PdfImageMode,
     recover_placements: bool,
 ) -> Result<PdfMaterialization, crate::CadError> {
-    let use_source_identity = import_flag(opts, "useSourceIdentity")?;
+    let use_source_identity = flag_value_default(
+        "useSourceIdentity",
+        opts.and_then(|o| o.get("useSourceIdentity")),
+        true,
+    )?;
     Ok(PdfMaterialization {
         capture_images: image_mode == PdfImageMode::Sidecar,
         image_byte_budget: None,

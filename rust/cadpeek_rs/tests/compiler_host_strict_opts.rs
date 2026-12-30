@@ -80,7 +80,7 @@ fn drawing_rejects_unknown_options_and_accepts_bylayer_byblock_colors() {
         ("nan", "d.circle(0, 0, NaN);", "COACH_INVALID_DIMENSION", "NaN"),
         (
             "sketch_nan",
-            "cad.sketch().point(\"p0\", NaN, 0);",
+            "new cad.Sketch().point(\"p0\", NaN, 0);",
             "COACH_INVALID_POINT",
             "NaN",
         ),
@@ -183,7 +183,7 @@ fn drawing_rejects_unknown_options_and_accepts_bylayer_byblock_colors() {
     // 4. Sketch .d.ts tangent / circleTangent documented side enums all work without HOST_ERROR.
     let sk_res = eval_js(
         r#"
-        const sk = cad.sketch()
+        const sk = new cad.Sketch()
           .point("c0", 0, 0, { fixed: true })
           .point("c1", 25, 0)
           .point("l0", -10, 5, { fixed: true })
