@@ -577,7 +577,11 @@ fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadEr
     {
         check(h, "table entry")?;
     }
-    for &h in doc.objects.keys() {
+    // `objects` is a hash map whose walk order changes from one document to the next:
+    // walk it in handle order so the refusal names the same record on every run.
+    let mut object_handles: Vec<Handle> = doc.objects.keys().copied().collect();
+    object_handles.sort_unstable();
+    for h in object_handles {
         check(h, "object")?;
     }
     Ok(())
@@ -852,6 +856,31 @@ mod tests {
             "{err_blk}"
         );
         assert!(!dup_blk_path.exists());
+    }
+
+    #[test]
+    fn duplicate_object_handles_are_refused_in_handle_order() {
+        let fresh = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+        refuse_duplicate_entity_handles(&fresh).expect("a new document has distinct handles");
+        // Each document seeds its own object map, so its walk order differs from run to run.
+        for _ in 0..32 {
+            let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+            let mut keys: Vec<acadrust::Handle> = doc.objects.keys().copied().collect();
+            keys.sort_unstable();
+            assert!(keys.len() >= 2, "a new R2000 document carries several objects: {keys:?}");
+            let (low, high) = (keys[0], keys[keys.len() - 1]);
+            doc.layers.iter_mut().next().expect("layer 0").handle = high;
+            doc.line_types.iter_mut().next().expect("a linetype").handle = low;
+            let err = refuse_duplicate_entity_handles(&doc)
+                .expect_err("objects sharing table entry handles must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(
+                err.to_string().contains(&format!(
+                    "Duplicate object handle {low}: an earlier table entry already carries it"
+                )),
+                "the lowest colliding object is named first: {err}"
+            );
+        }
     }
 
     #[test]
