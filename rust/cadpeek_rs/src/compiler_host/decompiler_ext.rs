@@ -448,6 +448,19 @@ pub(super) struct ExtStyle<'a> {
     pub stroke: &'a str,
 }
 
+/// Whether `d.table` can draw the table again: its rows run along +X (DXF 11/21), it lies in the
+/// XY plane facing +Z (210/220/230) and its rows flow down. `d.table` has no option for the rest.
+fn table_is_upright(tb: &acadrust::entities::Table) -> bool {
+    use cad_kernel::transform::is_ocs_normal_standard_z;
+    let h = tb.horizontal_direction;
+    let len = h.length();
+    // A zero direction is drawn along +X, as `Table::bounding_box` does. Otherwise the unit
+    // direction must be +X within the 1e-12 that `is_ocs_normal_standard_z` allows the normal.
+    let along_x = len <= 1e-12
+        || (h.x / len > 0.0 && (h.y / len).abs() < 1e-12 && (h.z / len).abs() < 1e-12);
+    along_x && is_ocs_normal_standard_z(tb.normal) && !tb.rows_flow_up()
+}
+
 fn sanitize_table_cell(raw: &str) -> Result<String, &'static str> {
     let normalized = raw.replace('\r', "").replace('\n', " ").replace('\t', " ");
     let cleaned: String = normalized.chars().filter(|c| !c.is_control()).collect();
@@ -753,27 +766,42 @@ pub(super) fn try_emit_extended(
                 }
                 cells.push(row);
             }
-            let widths: Vec<f64> = tb.columns.iter().map(|c| c.width.max(1.0)).collect();
-            let row_h = tb.rows.first().map(|r| r.height).filter(|&h| h > 0.0).unwrap_or(1.0);
+            // `d.table` replays exact per-column widths and per-row heights; any size it cannot
+            // take (zero, negative, non-finite) is reported instead of being clamped (#1183).
+            let widths: Vec<f64> = tb.columns.iter().map(|c| c.width).collect();
+            let heights: Vec<f64> = tb.rows.iter().map(|r| r.height).collect();
+            if widths.iter().chain(&heights).any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err("Table(invalid)");
+            }
+            if !table_is_upright(tb) {
+                return Err("Table(direction)");
+            }
+            // One height keeps the familiar `row_height`; differing heights need `row_heights`.
+            let (height_key, height_value) = if heights.iter().all(|&h| h == heights[0]) {
+                ("row_height", json!(heights[0]))
+            } else {
+                ("row_heights", json!(heights))
+            };
             let at = [tb.insertion_point.x, tb.insertion_point.y];
             let at_js = fmt_pt(at[0], at[1]).ok_or("Table(invalid)")?;
             let cells_json = json!(cells);
             let mut opts = json!({
                 "layer": safe_layer,
-                "row_height": row_h,
                 "column_widths": widths,
             });
+            opts[height_key] = height_value.clone();
             appearance.options(&mut opts);
+            let mut rec = json!({
+                "handle": handle,
+                "type": "table",
+                "layer": raw_layer,
+                "at": at,
+                "cells": cells_json,
+                "column_widths": widths,
+            });
+            rec[height_key] = height_value;
             Some((
-                json!({
-                    "handle": handle,
-                    "type": "table",
-                    "layer": raw_layer,
-                    "at": at,
-                    "cells": cells_json,
-                    "row_height": row_h,
-                    "column_widths": widths,
-                }),
+                rec,
                 format!("{receiver}.table({at_js}, {cells_json}, {});", js_opts(&opts, style.stroke)),
             ))
         }

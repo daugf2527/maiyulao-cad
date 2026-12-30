@@ -862,8 +862,9 @@ pub fn compute_scale_zones_for_loops(
     header_insunits: i16,
     header_to_m: Option<f64>,
     declared_unit_vote: &DeclaredUnitVote,
-    area_scale: f64,
+    scale_arg: Option<f64>,
 ) -> Vec<ScaleZoneRow> {
+    let area_scale = scale_arg.map_or(1.0, |f| f * f);
     if samples.len() < 2 {
         return Vec::new();
     }
@@ -977,10 +978,12 @@ pub fn compute_scale_zones_for_loops(
         .map(|(cid, cm)| {
             let net_cad = crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
                 .map(|area| area * area_scale);
-            let m2 = base_to_m.zip(net_cad).map(|(bm, net_cad)| {
-                let eff_m = bm * cm.dimlfac;
-                round_sig12(net_cad * eff_m * eff_m)
-            });
+            // Zones are an independent DIMLFAC conversion and obey the same manual-scale
+            // guard as the drawing-wide total.
+            let eff_m = base_to_m
+                .map(|bm| bm * cm.dimlfac)
+                .filter(|&m| scale_arg.is_none_or(|f| !manual_scale_stacks(f, m, header_to_m)));
+            let m2 = eff_m.zip(net_cad).map(|(m, net_cad)| round_sig12(net_cad * m * m));
             ScaleZoneRow {
                 cluster_id: cid,
                 bbox: [
@@ -1376,6 +1379,53 @@ pub fn area_m2_confidence_label(
     }
 }
 
+pub(crate) type ScaleResolution = (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+);
+
+/// A non-identity manual factor already scales geometry. Applying it on top of any
+/// conversion other than the declared header (DIMLFAC zones, notes, scale bars)
+/// would count the drawing scale twice, so such a conversion needs `--unit`.
+pub(crate) fn manual_scale_stacks(factor: f64, to_m: f64, header: Option<f64>) -> bool {
+    factor != 1.0 && header.is_none_or(|h| (to_m - h).abs() > h * (16.0 * f64::EPSILON))
+}
+
+// The caller already scales geometry. Resolve all unit evidence first, then decide
+// whether the resulting conversion can safely be used on the scaled coordinates.
+pub(crate) fn with_manual_scale(
+    baseline: ScaleResolution,
+    factor: f64,
+    header: Option<f64>,
+    mismatch: Option<&UnitMismatchWarning>,
+    vote: &DeclaredUnitVote,
+) -> ScaleResolution {
+    let (resolved, cal, source, reason, warn) = baseline;
+    if reason.as_deref() == Some("no_calibrating_dimensions") {
+        if mismatch.is_some()
+            || matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        {
+            return (
+                None, cal, "uncalibrated".into(),
+                Some("unit_note_conflicts_with_insunits".into()), true,
+            );
+        }
+        // Preserve the existing header-only conversion when no other evidence applies.
+        let reason = header.is_none().then(|| "unitless_header_requires_explicit_unit".into());
+        return (header, cal, "explicit_override".into(), reason, false);
+    }
+    if resolved.is_some_and(|m| manual_scale_stacks(factor, m, header)) {
+        return (
+            None, cal, "uncalibrated".into(),
+            Some("manual_scale_requires_explicit_unit".into()), false,
+        );
+    }
+    (resolved, cal, source, reason, warn)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_m_per_cad_with_vote(
     explicit_to_m: Option<f64>,
@@ -1386,13 +1436,14 @@ pub fn resolve_m_per_cad_with_vote(
     declared_unit_vote: &DeclaredUnitVote,
     samples: &[DimScaleSample],
     fallback_calibrated: Option<&CalibratedScale>,
-) -> (
-    Option<f64>,
-    Option<CalibratedScale>,
-    String,
-    Option<String>,
-    bool,
-) {
+) -> ScaleResolution {
+    if let (None, Some(factor)) = (explicit_to_m, scale_arg) {
+        let baseline = resolve_m_per_cad_with_vote(
+            None, None, header_insunits, header_to_m, raw_unit_mismatch, declared_unit_vote,
+            samples, fallback_calibrated,
+        );
+        return with_manual_scale(baseline, factor, header_to_m, raw_unit_mismatch, declared_unit_vote);
+    }
     let dimlfac_vals: Vec<f64> = samples.iter().map(|s| s.dimlfac).collect();
     let mut cal_opt = if !dimlfac_vals.is_empty() {
         compute_calibrated_scale_from_ratios(&dimlfac_vals)
@@ -1400,14 +1451,8 @@ pub fn resolve_m_per_cad_with_vote(
         fallback_calibrated.cloned()
     };
 
-    if explicit_to_m.is_some() || scale_arg.is_some() {
-        let m = explicit_to_m.or(header_to_m);
-        let reason = if m.is_none() {
-            Some("unitless_header_requires_explicit_unit".to_string())
-        } else {
-            None
-        };
-        return (m, cal_opt, "explicit_override".to_string(), reason, false);
+    if explicit_to_m.is_some() {
+        return (explicit_to_m, cal_opt, "explicit_override".into(), None, false);
     }
 
     if let Some(conflict_reason) = declared_unit_vote.conflict_reason() {
