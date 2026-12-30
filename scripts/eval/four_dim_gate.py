@@ -279,7 +279,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=None, help="Path to maiyulao-cad binary")
     ap.add_argument("--mode", choices=("pr", "full"), default="pr")
-    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg or 'all'")
+    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg,perf or 'all'")
     ap.add_argument("--corpus-dir", action="append", default=[], help="Corpus root(s) to scan (repeatable)")
     ap.add_argument("--pr-budget", type=int, default=30, help="Tiered CAD sample budget in --mode pr")
     ap.add_argument("--jobs", type=int, default=4, help="Parallel worker count (used by pdf-dwg and concurrent suite scheduling)")
@@ -370,7 +370,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[four_dim] start {dim}", flush=True)
         dt0 = time.monotonic()
         data = fn()
-        _persist_partial(dim, data, time.monotonic() - dt0)
+        dt_s = time.monotonic() - dt0
+        # Per-dimension wall time (from main #1250) lands in both the partial and the final report.
+        data["elapsed_s"] = round(dt_s, 2)
+        _persist_partial(dim, data, dt_s)
 
     with tempfile.TemporaryDirectory(prefix="cad_reforged_4dim_") as tmp_str:
         work = Path(tmp_str)

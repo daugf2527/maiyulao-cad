@@ -223,5 +223,32 @@ class ApiStabilityGateTest(unittest.TestCase):
         self._assert_rule("API-GATE-INPUT", "mcp_stdio.rs")
 
 
+
+class ApiStabilityCiWiringTest(unittest.TestCase):
+    """`static-gates` 与其他 PR 同改时若冲突只保留一侧，会悄悄丢掉本门禁及其自测。"""
+
+    CMDS = (
+        "python3 scripts/ci/verify_api_stability.py",
+        "python3 -m unittest tests/test_api_stability_gate.py",
+    )
+
+    @staticmethod
+    def _wired(text: str, cmd: str) -> bool:
+        if "\n  static-gates:" not in text:
+            return False
+        static = text.split("\n  static-gates:", 1)[1].split("\n  changes:", 1)[0]
+        return "if:" not in static and any(line.strip() == cmd for line in static.splitlines())
+
+    def test_ci_runs_gate_and_selftest_unconditionally(self) -> None:
+        text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for cmd in self.CMDS:
+            self.assertTrue(self._wired(text, cmd), cmd)
+
+    def test_dropping_either_line_is_detected(self) -> None:
+        text = (REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for cmd in self.CMDS:
+            dropped = "\n".join(l for l in text.splitlines() if l.strip() != cmd)
+            self.assertFalse(self._wired(dropped, cmd), cmd)
+
 if __name__ == "__main__":
     unittest.main()

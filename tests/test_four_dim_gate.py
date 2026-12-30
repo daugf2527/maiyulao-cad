@@ -406,6 +406,17 @@ class TestReforgedFourDimGate(unittest.TestCase):
             final_rep = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertIs(final_rep.get("partial"), False)
             self.assertTrue(final_rep.get("ok"))
+            # Per-dimension wall time (main #1250) survives the concurrent scheduler: every
+            # executed dimension carries a non-negative elapsed_s in partial and final reports.
+            self.assertEqual(sorted(final_rep["dimensions"]), sorted(gate.ALL_DIMS))
+            for dim_name, dim_res in final_rep["dimensions"].items():
+                self.assertIsInstance(dim_res.get("elapsed_s"), (int, float), dim_name)
+                self.assertGreaterEqual(dim_res["elapsed_s"], 0.0, dim_name)
+            for snap in partial_snapshots:
+                if snap.get("partial") is True:
+                    self.assertEqual(sorted(snap["dimensions"]), sorted(snap["completed_dims"]))
+                    for dim_name in snap["completed_dims"]:
+                        self.assertIn("elapsed_s", snap["dimensions"][dim_name], dim_name)
 
             # Solo pdf-dwg uses the full --jobs budget.
             seen_pdf_jobs.clear()
@@ -420,6 +431,10 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 ])
             self.assertEqual(rc2, 0)
             self.assertEqual(seen_pdf_jobs, [4])
+            solo_rep = json.loads(out_json.read_text(encoding="utf-8"))
+            # Dimensions that were not requested never appear (no stray elapsed_s stubs).
+            self.assertEqual(list(solo_rep["dimensions"]), ["pdf-dwg"])
+            self.assertGreaterEqual(solo_rep["dimensions"]["pdf-dwg"]["elapsed_s"], 0.0)
 
         # Ratchet proposer must refuse incomplete partial reports.
         partial_res = propose_update({"partial": True, "dimensions": {}}, {"ratchet_floors": {"draw": 1}})
