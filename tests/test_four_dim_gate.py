@@ -295,13 +295,27 @@ class TestReforgedFourDimGate(unittest.TestCase):
         def pairs(*tags: object) -> str:
             return "".join(f"{code}\n{value}\n" for code, value in zip(tags[::2], tags[1::2]))
 
-        def export(path: Path, first: int, *, added: bool = False, layer: str = "0", points_at: str = "") -> Path:
-            notes, record, other = (f"{first + i:X}" for i in range(3))
-            entities = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, points_at or notes, 102, "}")
+        def export(
+            path: Path,
+            first: int,
+            *,
+            added: bool = False,
+            layer: str = "0",
+            points_at: int | str = 0,
+            circle_data: bool = False,
+            stray: bool = False,
+        ) -> Path:
+            made = [f"{first + i:X}" for i in range(5)]
+            notes, record, spare, other, circle_notes = made
+            target = points_at if isinstance(points_at, str) else made[points_at]
+            entities = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, target, 102, "}")
             entities += pairs(330, "1F", 100, "AcDbEntity", 8, layer)
             if added:
                 entities += pairs(0, "CIRCLE", 5, "100", 330, "1F", 100, "AcDbEntity", 8, "0")
                 entities += pairs(0, "LINE", 5, "101", 330, "1F", 100, "AcDbEntity", 8, "0")
+            if stray:
+                # An object of the source DWG past the first added handle keeps its handle.
+                entities += pairs(0, "POINT", 5, "110", 330, "1F", 100, "AcDbEntity", 8, "0")
             path.write_text(
                 pairs(0, "SECTION", 2, "TABLES", 0, "LAYER", 5, "10", 2, "0", 0, "ENDSEC")
                 + pairs(0, "SECTION", 2, "ENTITIES")
@@ -311,7 +325,9 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
+                + pairs(0, "XRECORD", 5, spare, 330, "C", 100, "AcDbXrecord", 1, "spare")
                 + pairs(0, "SCALE", 5, other, 330, "C", 100, "AcDbScale", 300, "1:1")
+                + (pairs(0, "DICTIONARY", 5, circle_notes, 330, "100", 100, "AcDbDictionary") if circle_data else "")
                 + pairs(0, "ENDSEC", 0, "EOF"),
                 encoding="utf-8",
             )
@@ -323,6 +339,9 @@ class TestReforgedFourDimGate(unittest.TestCase):
             ),
             {"100", "101"},
         )
+        # A center mark is one add of several lines, each listed in `handles`.
+        mark = {"changes": [{"op": "add", "handle_hex": "1a0", "handles": ["1a0", "1a1", "1a2"]}]}
+        self.assertEqual(added_handles_from_receipt(mark), {"1A0", "1A1", "1A2"})
         self.assertEqual(added_handles_from_receipt({"entities_created": 2}), set())
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -330,7 +349,10 @@ class TestReforgedFourDimGate(unittest.TestCase):
             after = export(root / "after.dxf", 0x102, added=True)
             clean = oda_strict_compare_pair(before, after, {"100", "101"})
             self.assertTrue(clean["strict_clean"], clean)
-            self.assertEqual(clean["shared_handles_checked"], 4)
+            self.assertEqual((clean["shared_handles_checked"], clean["export_objects_left_in_place"]), (4, 0))
+            # What the export writes for an added entity is no object of the before export.
+            with_data = export(root / "with_data.dxf", 0x102, added=True, circle_data=True)
+            self.assertTrue(oda_strict_compare_pair(before, with_data, {"100", "101"})["strict_clean"])
             # Without the added handles the moved objects of the export look retyped and repointed.
             blind = oda_strict_compare_pair(before, after, set())
             self.assertFalse(blind["strict_clean"])
@@ -338,13 +360,35 @@ class TestReforgedFourDimGate(unittest.TestCase):
             for change, field in (
                 ({"layer": "A-WALL"}, "untouched_retyped_or_layer_drift"),
                 ({"points_at": "60"}, "code_360_dict_drift"),
-                ({"points_at": "103"}, "code_360_dict_drift"),
-                ({"points_at": "104"}, "code_360_dict_drift"),
+                ({"points_at": 1}, "code_360_dict_drift"),
+                ({"points_at": 3}, "code_360_dict_drift"),
             ):
                 with self.subTest(change=change):
                     moved = export(root / "moved.dxf", 0x102, added=True, **change)
                     other = oda_strict_compare_pair(before, moved, {"100", "101"})
                     self.assertEqual((other["strict_clean"], other[field]), (False, 1), other)
+
+            # Two objects of the export with no dictionary keys still differ by what they hold.
+            on_record = export(root / "on_record.dxf", 0x100, points_at=1)
+            same = export(root / "same.dxf", 0x102, added=True, points_at=1)
+            kept = oda_strict_compare_pair(on_record, same, {"100", "101"})
+            self.assertTrue(kept["strict_clean"], kept)
+            swapped = export(root / "swapped.dxf", 0x102, added=True, points_at=2)
+            repointed = oda_strict_compare_pair(on_record, swapped, {"100", "101"})
+            self.assertEqual((repointed["strict_clean"], repointed["code_360_dict_drift"]), (False, 1), repointed)
+
+            # An object of the source DWG past the first added handle is no object of the export, and is
+            # not left out on both sides unseen.
+            stray_before = export(root / "stray_before.dxf", 0x100, stray=True)
+            stray_after = export(root / "stray_after.dxf", 0x102, added=True, stray=True)
+            stray = oda_strict_compare_pair(stray_before, stray_after, {"100", "101"})
+            self.assertEqual((stray["strict_clean"], stray["export_objects_left_in_place"]), (False, 1), stray)
+            # Nor is an object of the export that no longer holds the same.
+            changed = export(root / "changed.dxf", 0x102, added=True)
+            text = changed.read_text(encoding="utf-8")
+            changed.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
+            edited = oda_strict_compare_pair(before, changed, {"100", "101"})
+            self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
