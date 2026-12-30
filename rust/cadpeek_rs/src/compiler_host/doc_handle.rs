@@ -938,8 +938,7 @@ impl OpenDocHandle {
             .iter()
             .map(|e| {
                 let (x, y) = e
-                    .points
-                    .first()
+                    .text_anchor()
                     .map(|p| (p[0], p[1]))
                     .unwrap_or((e.bbox[0], e.bbox[1]));
                 let layer_hidden = include_hidden && sc.is_layer_hidden(&e.layer);

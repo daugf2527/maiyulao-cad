@@ -299,6 +299,17 @@ impl SceneEntity {
         })
     }
 
+    /// Placement anchor of a text-bearing row in scene coordinates: the already-transformed
+    /// MULTILEADER content anchor when there is one, else the first point. The first point of a
+    /// MULTILEADER is its leader tip, not where the text sits, so query paging, inspect.texts
+    /// and text listings must all go through this to keep one order (#1182).
+    pub fn text_anchor(&self) -> Option<[f64; 2]> {
+        self.multileader
+            .as_deref()
+            .and_then(|m| m.content_at)
+            .or_else(|| self.points.first().copied())
+    }
+
     // A clamped spline can return to its start without a DXF closure flag.
     // Keep the reader flag and length unchanged. Only area consumers use this view.
     pub(super) fn closed_for_area(&self) -> bool {
