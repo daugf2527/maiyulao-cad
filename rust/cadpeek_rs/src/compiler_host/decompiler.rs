@@ -1971,30 +1971,25 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attrs_opt = if attrs.is_empty() {
-        String::new()
+    let attdefs = ctx.block_attdefs.get(&block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(&block_key)
+        && attdefs.is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)))
+    {
+        (format!(", attrs: {}", json!(attrs)), None)
     } else {
-        let can_attach = attrs_valid
-            && !ctx.bad_attdef_blocks.contains(&block_key)
-            && ctx
-                .block_attdefs
-                .get(&block_key)
-                .is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)));
-        if can_attach {
-            format!(", attrs: {}", json!(attrs))
-        } else {
-            ctx.skip("Insert(attributes)");
-            String::new()
-        }
+        (String::new(), Some("Insert(attributes)"))
     };
     // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
     // without an attrs option. Accepted tags are a unique subset, so a
-    // shorter set means replay adds defaults. Rejected attrs were reported above.
-    if (attrs.is_empty() || !attrs_opt.is_empty())
-        && ctx.block_attdefs.get(&block_key).is_some_and(|defs| defs.len() > attr_upper.len())
-    {
-        ctx.skip("Insert(attribute_set)");
-    }
+    // shorter set means replay adds defaults. Rejected attrs are already a loss.
+    let attr_loss = attr_loss.or_else(|| {
+        attdefs
+            .is_some_and(|defs| defs.len() > attr_upper.len())
+            .then_some("Insert(attribute_set)")
+    });
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
@@ -2025,6 +2020,11 @@ fn emit_insert_or_skip(
         }
         let _ = writeln!(code, "].forEach(p => {receiver}.insert({block}, p[0], p[1], {opts}));");
         ctx.skip("Insert(array_flattened)");
+    }
+    // Attribute loss exists only for an INSERT that replay actually creates;
+    // a grid dropped above keeps its single invalid_transform reason.
+    if let Some(reason) = attr_loss {
+        ctx.skip(reason);
     }
     count
 }

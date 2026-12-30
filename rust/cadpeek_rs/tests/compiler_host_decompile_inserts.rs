@@ -29,8 +29,7 @@ fn fixture_with_defs(insert: Insert, defs: Vec<AttributeDefinition>) -> tempfile
     doc.block_records.add(block).unwrap();
     for mut def in defs {
         def.common.owner_handle = owner;
-        doc.add_entity(EntityType::AttributeDefinition(def))
-            .unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
     }
     doc.add_entity(EntityType::Line(line)).unwrap();
     doc.add_entity(EntityType::Insert(insert)).unwrap();
@@ -220,5 +219,43 @@ fn replay_reports_defaults_added_for_missing_attributes() {
         if supplied < 2 {
             assert_eq!(report["skipped_by_type"]["Insert(attribute_set)"], 1);
         }
+    }
+}
+
+#[test]
+fn attribute_loss_is_reported_only_for_an_emitted_grid() {
+    let defs = || -> Vec<AttributeDefinition> {
+        ["A", "B"]
+            .into_iter()
+            .map(|tag| {
+                AttributeDefinition::new(tag.into(), tag.into(), format!("default-{tag}"))
+                    .with_position(Vector3::new(5., 7., 0.))
+                    .with_height(2.5)
+            })
+            .collect()
+    };
+    let unknown = AttributeDefinition::new("Z".into(), "Z".into(), String::new());
+    let dropped = cad_kernel::MAX_SAFE_COORD * 0.75;
+    for (spacing, unknown_tag, emitted, reasons) in [
+        (10., false, 3, serde_json::json!({"Insert(array_flattened)": 1, "Insert(attribute_set)": 1})),
+        (10., true, 3, serde_json::json!({"Insert(array_flattened)": 1, "Insert(attributes)": 1})),
+        (dropped, false, 0, serde_json::json!({"Insert(invalid_transform)": 1})),
+        (dropped, true, 0, serde_json::json!({"Insert(invalid_transform)": 1})),
+    ] {
+        let mut ins = reference();
+        ins.column_count = 3;
+        ins.column_spacing = spacing;
+        if unknown_tag {
+            ins.attributes
+                .push(AttributeEntity::from_definition(&unknown, Some("x".into())));
+        }
+        let ws = fixture_with_defs(ins, defs());
+        let dec = eval(ws.path(), r#"return cad.open("source.dxf").decompile();"#);
+        let report = &dec["loss_report"];
+        assert_eq!(report["emitted_entity_count"], emitted, "{report}");
+        assert_eq!(report["skipped_by_type"], reasons, "{report}");
+        let total: u64 = reasons.as_object().unwrap().values().filter_map(Value::as_u64).sum();
+        assert_eq!(report["skipped_count"], total, "{report}");
+        assert_eq!(report["lossy"], true, "{report}");
     }
 }
