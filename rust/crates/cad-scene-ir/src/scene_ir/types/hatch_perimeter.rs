@@ -1,6 +1,6 @@
 //! Boundary length of a HATCH, measured on its stored edges instead of the sampled points.
 use super::*;
-use crate::entity_geom::hatch::HatchBoundaryLoop;
+use crate::entity_geom::hatch::{HatchBoundaryLoop, HatchLoopEdge};
 use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchStyleType};
 use region_area::{ring_length, seg_ends};
 
@@ -12,8 +12,8 @@ pub struct HatchPerimeter {
     pub holes: f64,
     /// Every counted loop in full. An edge that two loops share counts twice.
     pub total: f64,
-    /// False when a loop has a spline edge, a gap or a reversed edge, or when loops overlap or
-    /// cross. `total` may then differ from the outline of the filled area.
+    /// False for collapsed or very thin loops, spline edges, gaps, reversed edges, overlaps
+    /// or crossings. `total` may then differ from the outline of the filled area.
     pub exact: bool,
 }
 
@@ -32,6 +32,23 @@ pub(in crate::scene_ir) fn hatch_perimeter(
     let (mut net, mut gross) = (0.0, 0.0);
     for l in loops.iter().filter(|l| l.points.len() >= 3 && l.depth <= deepest) {
         let Some(path) = h.paths.get(l.index) else { continue };
+        // A collapsed ring can add length without changing the area check below.
+        // Use its own span so a small hole in a large fill is still measurable.
+        let [x0, y0, x1, y1] = l.bbox;
+        let diag = (x1 - x0).hypot(y1 - y0);
+        let (_, eps_area) = ring_tolerances(l.bbox, local_length_tolerance(diag));
+        if l.area <= eps_area.max(AREA_REL_ERROR * diag * diag) {
+            exact = false;
+            // A bow tie can have zero signed area, and sampled chords can hide a curve.
+            let straight = path.edges.iter().all(|edge| match edge {
+                BoundaryEdge::Line(_) => true,
+                BoundaryEdge::Polyline(line) => !line.has_bulge(),
+                _ => false,
+            });
+            if straight && !has_non_collinear_triple(&l.points, eps_area) {
+                continue;
+            }
+        }
         let (length, closed) = ring_perimeter(path, xy, &l.points);
         if l.depth % 2 == 0 {
             outer += length;
@@ -65,6 +82,47 @@ fn ring_perimeter(path: &BoundaryPath, xy: &SceneMat2D, points: &[[f64; 2]]) -> 
         exact &= gap <= tolerance;
     }
     if length.is_finite() { (length, exact) } else { sampled() }
+}
+
+/// The exact edges of one loop for `HatchBoundaryLoop::curve`, empty when it has no arc and its
+/// points already are its edges. They follow the edges the loop's points sample, in their order.
+pub(super) fn loop_curve(path: &BoundaryPath, xy: &SceneMat2D) -> Vec<HatchLoopEdge> {
+    let (segs, _) = ring_segments(path, xy);
+    if segs.iter().all(|seg| matches!(seg, PolyCurveSeg::Line(..))) {
+        return Vec::new();
+    }
+    let arc = |a: crate::transform::ProjectedArc, [start, end]: [[f64; 2]; 2]| {
+        HatchLoopEdge::Arc {
+            center: a.center.into(),
+            u: a.u.into(),
+            v: a.v.into(),
+            start_angle: a.start,
+            sweep: a.sweep,
+            start,
+            end,
+        }
+    };
+    let mut curve: Vec<HatchLoopEdge> = Vec::with_capacity(segs.len());
+    for seg in segs {
+        match seg {
+            PolyCurveSeg::Line(p, q) => {
+                if let Some(HatchLoopEdge::Lines { points }) = curve.last_mut() {
+                    if points.last() == Some(&p) {
+                        points.push(q);
+                        continue;
+                    }
+                }
+                curve.push(HatchLoopEdge::Lines { points: vec![p, q] });
+            }
+            PolyCurveSeg::Arc(a) => {
+                let ends: [[f64; 2]; 2] =
+                    [a.point(a.start).into(), a.point(a.start + a.sweep).into()];
+                curve.push(arc(a, ends));
+            }
+            PolyCurveSeg::Shallow(a, ends) => curve.push(arc(a, ends)),
+        }
+    }
+    curve
 }
 
 /// The projected edges of a path, and whether each of them keeps its own curve.
@@ -198,6 +256,35 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_rings_do_not_add_length_inside_or_outside_the_fill() {
+        for (start, end) in [(20., 80.), (200., 300.)] {
+            let middle = (start + end) * 0.5;
+            for rise in [0., f64::EPSILON * end] {
+                let line = polyline(&[[start, 50.], [end, 50.], [middle, 50. + rise]], 0.);
+                let paths = vec![square(0., 100.), line];
+                for style in [HatchStyleType::Normal, HatchStyleType::Outer, HatchStyleType::Ignore] {
+                    let got = measure(style, paths.clone(), Mat4::IDENTITY);
+                    // A positive-area interior ring is already excluded by Ignore.
+                    let ignored = matches!(style, HatchStyleType::Ignore) && start == 20. && rise > 0.;
+                    assert_eq!(got, perimeter(400., 0., ignored), "{style:?} at {start}, rise {rise}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_real_holes_and_self_crossings_are_not_collinear() {
+        let run = |path| measure(HatchStyleType::Normal, vec![square(0., 100.), path], Mat4::IDENTITY);
+        let small = run(square(1., 1. / 1024.));
+        assert_eq!(small, perimeter(400., 4. / 1024., true));
+        let thin = run(polyline(&[[20., 50.], [80., 50.], [50., 50.000_001]], 0.));
+        assert!(thin.total > 400. && !thin.exact, "{thin:?}");
+        // The lobes of a bow tie cancel in signed area, but both have edges.
+        let crossed = run(polyline(&[[20., 20.], [80., 80.], [20., 80.], [80., 20.]], 0.));
+        assert!(crossed.total > 400. && !crossed.exact, "{crossed:?}");
+    }
+
+    #[test]
     fn overlapping_loops_are_not_exact() {
         use HatchStyleType::*;
         for (style, second) in [
@@ -229,6 +316,118 @@ mod tests {
                     assert!(got.exact, "{style:?} size {size} at {origin}: {got:?}");
                 }
             }
+        }
+    }
+
+    /// Area of a ring, about its first point so a distant origin does not cancel it away.
+    fn shoelace(ring: &[[f64; 2]]) -> f64 {
+        let (n, [ox, oy]) = (ring.len(), ring[0]);
+        0.5 * (0..n)
+            .map(|i| {
+                let ([x0, y0], [x1, y1]) = (ring[i], ring[(i + 1) % n]);
+                (x0 - ox) * (y1 - oy) - (x1 - ox) * (y0 - oy)
+            })
+            .sum::<f64>()
+            .abs()
+    }
+
+    use std::f64::consts::PI;
+
+    fn loops_of(paths: Vec<BoundaryPath>, plane: Mat4) -> (Vec<HatchBoundaryLoop>, f64) {
+        let h = Hatch { paths, ..Hatch::solid() };
+        let (_, _, geometry, area) = measure_hatch(&h, &plane, &mut None);
+        (geometry.boundary_loops, area)
+    }
+
+    /// #1114: the curve of a loop rebuilds it as finely as the refined area, while `points`
+    /// keep the display chords, from micro to GIS sizes, far from the origin and mirrored.
+    #[test]
+    fn curve_rebuilds_a_bulge_circle_as_finely_as_the_area() {
+        for size in [1e-3, 1.0, 1e3, 1e6] {
+            for plane in [
+                Mat4::scale(size, size, 1.0),
+                Mat4::translation(1e6, -1e6, 0.0).mul(&Mat4::scale(-size, size, 1.0)),
+            ] {
+                let (loops, area) = loops_of(vec![polyline(&[[-5.0, 0.0], [5.0, 0.0]], 1.0)], plane);
+                let exact = 25.0 * PI * size * size;
+                let [lp] = loops.as_slice() else { panic!("{loops:?}") };
+                assert!(lp.points.len() < 64, "display chords stay compact: {}", lp.points.len());
+                let display = shoelace(&lp.points);
+                assert!((display - exact).abs() > 1e-3 * exact, "display chords: {display}");
+                assert_eq!(lp.curve.len(), 2, "{:?}", lp.curve);
+                let ring = hatch_curve_ring(&lp.curve, &mut MAX_HATCH_CURVE_POINTS.clone())
+                    .expect("refined ring");
+                let refined = shoelace(&ring);
+                assert!((refined - exact).abs() <= 1e-6 * exact, "size {size}: {refined} vs {exact}");
+                assert!((refined - area).abs() <= 1e-6 * exact, "size {size}: {refined} vs {area}");
+            }
+        }
+    }
+
+    #[test]
+    fn straight_loops_have_no_curve() {
+        let (loops, _) = loops_of(vec![square(0.0, 10.0), square(2.0, 3.0)], Mat4::IDENTITY);
+        assert!(loops.iter().all(|l| l.curve.is_empty()), "{loops:?}");
+    }
+
+    #[test]
+    fn curve_keeps_arcs_lines_and_the_straight_join_over_a_gap() {
+        let half = BoundaryEdge::CircularArc(acadrust::entities::hatch::CircularArcEdge {
+            center: Vector2::new(0.0, 0.0),
+            radius: 5.0,
+            start_angle: 0.0,
+            end_angle: PI,
+            counter_clockwise: true,
+        });
+        let mut path = BoundaryPath::new();
+        path.add_edge(half);
+        let (loops, area) = loops_of(vec![path], Mat4::IDENTITY);
+        let [lp] = loops.as_slice() else { panic!("{loops:?}") };
+        let [HatchLoopEdge::Arc { start, end, .. }] = lp.curve.as_slice() else {
+            panic!("{:?}", lp.curve)
+        };
+        let ring = hatch_curve_ring(&lp.curve, &mut MAX_HATCH_CURVE_POINTS.clone()).expect("ring");
+        // The fill closes the half circle with the straight line from its end to its start.
+        assert_eq!((ring.first(), ring.last()), (Some(start), Some(end)));
+        let want = 12.5 * PI;
+        assert!((shoelace(&ring) - want).abs() <= 1e-6 * want && (area - want).abs() <= 1e-6 * want);
+    }
+
+    #[test]
+    fn a_curve_past_its_budget_or_a_full_turn_is_refused() {
+        let (loops, _) = loops_of(vec![polyline(&[[-5.0, 0.0], [5.0, 0.0]], 1.0)], Mat4::IDENTITY);
+        let curve = &loops[0].curve;
+        let mut budget = MAX_HATCH_CURVE_POINTS;
+        let ring = hatch_curve_ring(curve, &mut budget).expect("ring");
+        let used = MAX_HATCH_CURVE_POINTS - budget;
+        assert!(used >= ring.len(), "{used} < {}", ring.len());
+        assert!(hatch_curve_ring(curve, &mut (used - 1)).is_none());
+        assert!(hatch_curve_ring(curve, &mut used.clone()).is_some());
+        let mut wide = curve.clone();
+        if let HatchLoopEdge::Arc { sweep, .. } = &mut wide[0] {
+            *sweep = 2.5 * PI;
+        }
+        assert!(hatch_curve_ring(&wide, &mut MAX_HATCH_CURVE_POINTS.clone()).is_none());
+        let empty = [HatchLoopEdge::Lines { points: Vec::new() }];
+        assert!(hatch_curve_ring(&empty, &mut MAX_HATCH_CURVE_POINTS.clone()).is_none());
+        let mut nan = curve.clone();
+        if let HatchLoopEdge::Arc { center, .. } = &mut nan[1] {
+            center[0] = f64::NAN;
+        }
+        assert!(hatch_curve_ring(&nan, &mut MAX_HATCH_CURVE_POINTS.clone()).is_none());
+    }
+
+    #[test]
+    fn a_curve_follows_a_viewport_placement() {
+        let (loops, _) = loops_of(vec![polyline(&[[-5.0, 0.0], [5.0, 0.0]], 1.0)], Mat4::IDENTITY);
+        let mut curve = loops[0].curve.clone();
+        curve.iter_mut().for_each(|edge| edge.scale_shift(0.5, 100.0, -20.0));
+        let ring = hatch_curve_ring(&curve, &mut MAX_HATCH_CURVE_POINTS.clone()).expect("ring");
+        let want = 25.0 * PI * 0.25;
+        assert!((shoelace(&ring) - want).abs() <= 1e-6 * want);
+        let bbox = crate::entity_geom::hatch::loop_bbox(&ring).expect("bbox");
+        for (got, want) in bbox.into_iter().zip([97.5, -22.5, 102.5, -17.5]) {
+            assert!((got - want).abs() < 1e-9, "{bbox:?}");
         }
     }
 }

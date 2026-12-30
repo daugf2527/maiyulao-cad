@@ -333,7 +333,11 @@ ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
         "merge": {"contents": "read", "packages": "write"},
     },
     "ci.yml": {},
-    "nightly.yml": {},
+    "nightly.yml": {
+        # Only on schedule/workflow_dispatch (never pull_request): peter-evans/create-pull-request
+        # opens a manual-merge ratchet proposal branch and PR from the nightly report artifact.
+        "ratchet-propose": {"contents": "write", "pull-requests": "write"},
+    },
 }
 
 READ_ONLY_PERMISSIONS = {"contents": "read"}
@@ -487,7 +491,7 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
         shutil.copy2(REPO_ROOT / rel, dst)
 
     bump_res = subprocess.run(
-        [sys.executable, str(sandbox / "scripts" / "ci" / "sync_versions.py"), "--bump", "99.99.99"],
+        [sys.executable, str(sandbox / "scripts" / "ci" / "sync_versions.py"), "--bump", "99.0.0"],
         cwd=sandbox,
         capture_output=True,
         text=True,
@@ -507,8 +511,8 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
     sums_lines = []
     for idx, (t, ext) in enumerate(targets_7, 1):
         digest = f"{idx:064x}"
-        sums_lines.append(f"{digest}  maiyulao-cad-v99.99.99-{t}.{ext}")
-    sums_lines.append(f"{'a' * 64}  maiyulao-cad-99.99.99.mcpb")
+        sums_lines.append(f"{digest}  maiyulao-cad-v99.0.0-{t}.{ext}")
+    sums_lines.append(f"{'a' * 64}  maiyulao-cad-99.0.0.mcpb")
     sums_file = tmp_path / "SHA256SUMS.txt"
     sums_file.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
@@ -519,7 +523,7 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
             "--sync-release-sha256",
             str(sums_file),
             "--version",
-            "99.99.99",
+            "99.0.0",
         ],
         cwd=sandbox,
         capture_output=True,
