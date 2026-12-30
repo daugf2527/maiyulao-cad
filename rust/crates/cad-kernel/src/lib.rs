@@ -47,7 +47,7 @@ pub use layer_table::{
 };
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
-    KernelMat2D,
+    KernelMat2D, ReadableTextBaseline,
 };
 pub use mtext::{
     cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,

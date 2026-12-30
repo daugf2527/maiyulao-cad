@@ -687,27 +687,11 @@ pub fn text_visual_corners_2d_with_font(
             (0.0, v_align_default, pt, est_w)
         }
     };
-    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
-    let lx0 = -align_x * w;
-    let lx1 = (1.0 - align_x) * w;
-    let ly0 = -align_y * h;
-    let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
-    let (ux, uy) =
-        cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
-    let ulen = ux.hypot(uy);
-    let (cr, sr) = if ulen > 1e-12 {
-        (mir * ux / ulen, mir * uy / ulen)
-    } else {
-        (t.rotation.cos(), t.rotation.sin())
-    };
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    let origin = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
+    // Same readable frame as the rendered `PositionedText`: under a mirroring OCS the baseline
+    // turns around and the justification swaps, so the box stays on the true advance side.
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(t.normal, t.rotation);
+    Some(baseline.box_corners(origin, (align_x, align_y), (w, h)))
 }
 
 /// What the bounds of text need from its drawing: the styles and the decoder.
@@ -838,31 +822,8 @@ pub fn attrib_visual_corners_2d_with_font(
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
     };
-    let (ox, oy) = attrib_anchor_xy(att);
-    let lx0 = -align_x * w;
-    let lx1 = (1.0 - align_x) * w;
-    let ly0 = -align_y * h;
-    let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
-    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
-        att.normal,
-        att.rotation.cos(),
-        att.rotation.sin(),
-        0.0,
-    );
-    let ulen = ux.hypot(uy);
-    let (cr, sr) = if ulen > 1e-12 {
-        (mir * ux / ulen, mir * uy / ulen)
-    } else {
-        (att.rotation.cos(), att.rotation.sin())
-    };
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
+    Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
 }
 
 

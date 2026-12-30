@@ -513,30 +513,30 @@ impl<'a> PreparedLayout<'a> {
     }
 }
 
+/// World rotation of readable OCS text and the readable baseline it was read from.
+///
+/// Under a mirroring OCS the baseline runs against the true advance
+/// ([`cad_kernel::ReadableTextBaseline`]); callers whose justification is not centered must
+/// read it through [`cad_kernel::ReadableTextBaseline::align_x`] so the glyphs stay on the
+/// true side of the anchor, exactly where `query` puts their bounds.
+#[inline]
+fn readable_text_rot_wcs(
+    local_rot: f64,
+    entity_normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (f64, cad_kernel::ReadableTextBaseline) {
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(entity_normal, local_rot);
+    (effective_text_rot(baseline.rotation_rad(), 1.0, mat), baseline)
+}
+
+/// [`readable_text_rot_wcs`] for text whose horizontal justification is centered.
 #[inline]
 fn effective_text_rot_wcs(
     local_rot: f64,
     entity_normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> f64 {
-    let mir = if Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d() {
-        -1.0
-    } else {
-        1.0
-    };
-    let (raw_ux, raw_uy) = cad_kernel::transform::ocs_to_wcs_2d(
-        entity_normal,
-        local_rot.cos(),
-        local_rot.sin(),
-        0.0,
-    );
-    let (ux, uy) = (mir * raw_ux, mir * raw_uy);
-    let projected_ocs_rot = if ux.abs() + uy.abs() < 1e-12 {
-        local_rot
-    } else {
-        uy.atan2(ux)
-    };
-    effective_text_rot(projected_ocs_rot, 1.0, mat)
+    readable_text_rot_wcs(local_rot, entity_normal, mat).0
 }
 
 #[inline]
@@ -3684,14 +3684,15 @@ impl<'a> RichBuildCtx<'a> {
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
+        let (rotation_rad, baseline) = readable_text_rot_wcs(label.rotation, label.normal, &mat);
         self.primitives.push(RichPrimitive::PositionedText(Box::new(
             crate::rich_ir::PositionedTextData {
                 text: label.text,
                 anchor_world: [wx, wy],
                 height_world: height * mat_scale,
                 width_factor,
-                rotation_rad: effective_text_rot_wcs(label.rotation, label.normal, &mat),
-                align_x,
+                rotation_rad,
+                align_x: baseline.align_x(f64::from(align_x)) as f32,
                 align_y,
                 underlined: label.underlined,
                 primary_font,
@@ -4851,7 +4852,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let trot = effective_text_rot_wcs(t.rotation, t.normal, &mat);
+                    let (trot, baseline) = readable_text_rot_wcs(t.rotation, t.normal, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -4859,7 +4860,7 @@ impl<'a> RichBuildCtx<'a> {
                         height_world: eff_h_final * mat_scale,
                         width_factor: wf,
                         rotation_rad: trot,
-                        align_x,
+                        align_x: baseline.align_x(f64::from(align_x)) as f32,
                         align_y,
                         underlined,
                         primary_font: pf,
