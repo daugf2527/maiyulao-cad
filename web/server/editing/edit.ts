@@ -5,7 +5,7 @@ import { createDoc, withTemp, type StoredDoc } from '../documents/store.ts'
 import { fingerprint, keepFingerprint } from '../documents/fingerprint.ts'
 import { canOrder } from '../cli/drawOrder.ts'
 import { leaveOut } from './leaveOut.ts'
-import { additions, curveOperation, eachOperation } from './operations.ts'
+import { additions, curveOperation, eachOperation, needsMoreThan } from './operations.ts'
 import { runEdit } from './runEdit.ts'
 import { blamed, explain } from './refusal.ts'
 
@@ -17,7 +17,7 @@ const MAX_WAIT_MS = 10_000
  * one object, so those objects are left out and reported. The page then says how many, and offers Undo.
  */
 async function changeEach(doc: StoredDoc, action: EachAction, targets: EditTarget[], asker: AbortSignal) {
-  if (eachOperation(action, targets).length > MAX_TARGETS) throw new CliError('EDIT_TOO_MANY', 'That is too many changes at once.')
+  if (needsMoreThan(MAX_TARGETS, action, targets)) throw new CliError('EDIT_TOO_MANY', 'That is too many changes at once.')
   const snapshot_version = await fingerprint(doc, asker)
   const late = AbortSignal.timeout(MAX_WAIT_MS)
   // The first group that fails for another reason also stops the groups beside it.

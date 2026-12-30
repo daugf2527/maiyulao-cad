@@ -1144,12 +1144,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        bbox_filter,
-        false,
-        false,
-    );
+    let scene_evidence = scene.host_scale_evidence(bbox_filter, false);
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,

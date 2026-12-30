@@ -109,6 +109,10 @@ AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 
 
 </details>
 
+## 谁在使用
+
+- <a href="https://tzrender.com/"><img src="assets/tzrender.png" width="24" height="24" alt="TZrender" align="absmiddle" /></a> **[TZrender](https://tzrender.com/)**
+
 ## 致谢
 
 感谢每一位支持 `maiyulao-cad` 的工程师与开发者——项目已突破 **1,000+ GitHub Stars**！

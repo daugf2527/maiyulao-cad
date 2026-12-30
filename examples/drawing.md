@@ -212,7 +212,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
@@ -247,6 +247,43 @@ position (code 1011).
 {"op":"fillet","refs":["horizontal","vertical"],"radius":80,
  "picks":[[-200,0],[0,200]],"id":"round"}
 ```
+
+### Edit a hatch
+
+`set` changes an existing HATCH in place, like HATCHEDIT. It takes the same
+fields as a new hatch: `pattern`, `pattern_scale`, `pattern_angle` (degrees),
+`pattern_lines`, `gradient`, and for the boundary `points`, `bulges`, `holes`,
+`hole_bulges`, `edges`, `hole_edges`.
+
+```json
+{"op":"set","handle_hex":"32","pattern":"ANSI37","pattern_scale":2,"pattern_angle":45}
+```
+
+```js
+const tx = cad.open("plan.dwg").beginEdit();
+tx.set("32", { pattern: "ANSI37", pattern_scale: 2 });
+tx.commit("edited.dwg");
+```
+
+Scale and angle are the final values, not factors: setting them twice changes
+nothing more. Alone, they also work on a pattern that only the drawing defines.
+A new `pattern` keeps the scale, angle and origin of the hatch unless given.
+`"pattern":"SOLID"` and `gradient` take no scale or angle. Handle, layer, color,
+draw order, hatch style, origin, extended data and links stay as they are.
+
+A new boundary replaces all loops; give `points` or `edges` as for a new hatch.
+An associative hatch keeps its links under a new pattern. A new boundary detaches
+it from its boundary objects (`degraded_reasons` reports it), and
+`commit(out, { strict: true })` refuses instead. Hatches inside blocks, on locked
+layers, annotative hatches and MPOLYGON are refused. `expected_old` cannot be
+combined with these fields.
+
+A mirrored hatch keeps its old `pattern_angle` while its lines run elsewhere: to
+change its angle or pattern, pass both `pattern` and `pattern_angle`. A mirrored
+library pattern with symmetric angles (such as `ANSI37` or `NET`) cannot be
+recognised this way. A hatch with a normal other than +Z accepts only
+`pattern_scale` or `"pattern":"SOLID"`. A linked hatch added in the same edit
+takes no new boundary. A gradient needs a drawing of version AC1018 or later.
 
 ### Join LINEs into one LINE
 
