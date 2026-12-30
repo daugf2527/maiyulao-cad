@@ -18,8 +18,8 @@ on:
         default: false
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,6 +35,9 @@ jobs:
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
           python3 scripts/ci/verify_ci_path_filters.py
+          python3 scripts/ci/pack_web_ui.py --check
+          python3 scripts/ci/verify_api_stability.py
+          python3 -m unittest tests/test_api_stability_gate.py
           python3 -m unittest tests/test_visual_audit.py
           python3 -m unittest tests/test_ci_install_deps.py
           python3 -m unittest tests/test_ci_path_filters.py
@@ -118,6 +121,9 @@ jobs:
               - '.github/workflows/ci.yml'
             web:
               - 'web/**'
+              - 'rust/crates/cad-web/**'
+              - 'rust/cadpeek_rs/src/web_host.rs'
+              - 'rust/cadpeek_rs/src/web_binary_panels.rs'
               - '.github/workflows/ci.yml'
 
   rust-tests:
@@ -353,7 +359,8 @@ jobs:
       needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' ||
       needs.changes.outputs.fixtures == 'true') &&
       (github.event_name == 'push' || inputs.run_full == true ||
-      (github.event_name == 'pull_request' && needs.changes.outputs.python == 'true' &&
+      (github.event_name == 'pull_request' &&
+      (needs.changes.outputs.python == 'true' || needs.changes.outputs.rust_core == 'true') &&
       github.event.pull_request.draft == false))
     runs-on: ubuntu-latest
     steps:

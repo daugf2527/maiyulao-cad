@@ -53,7 +53,7 @@ mod curves_xobj;
 mod geo_links;
 mod frame_scale;
 mod layers;
-mod page_points;
+pub(crate) mod page_points;
 use page_points::ClosedPoints;
 mod plot;
 mod publication;
@@ -68,6 +68,9 @@ pub fn clear_krilla_font_cache() {
 
 #[derive(Serialize, Clone)]
 pub struct PdfPageInfo {
+    /// Millimetre translation to the lower-left page origin, before plotting.
+    #[serde(skip)]
+    pub(crate) model_offset: Option<[f64; 2]>,
     pub physical_plot: bool,
     pub layout: String,
     pub label: String,
@@ -89,6 +92,8 @@ pub struct PdfPageInfo {
     pub(crate) cycle_refs_count: usize,
     #[serde(skip)]
     pub(crate) depth_truncated_count: usize,
+    #[serde(skip)]
+    hatch_limits: crate::rich_ir::HatchLimits,
     #[serde(skip)]
     pub(crate) vp_mm_per_pt: Option<f64>,
     #[serde(skip)]
@@ -1469,6 +1474,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     gradient,
                     ..
                 } => {
+                    let canonical_rings = prim
+                        .canonical_geometry()
+                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+                    let contours = canonical_rings
+                        .as_deref()
+                        .filter(|rings| !rings.is_empty())
+                        .unwrap_or(contours.as_slice());
                     let rgb_col = if *use_fill_palette {
                         pen.map_or_else(|| self.lut.resolve_fill_resolved(style.color), |p| p.0)
                     } else {
@@ -1605,6 +1617,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                     }
                 }
                 RichPrimitive::WipeoutMask { polygon, .. } => {
+                    let canonical_rings = prim
+                        .canonical_geometry()
+                        .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+                    let polygon = canonical_rings
+                        .as_deref()
+                        .and_then(|rings| rings.first())
+                        .map_or(polygon.as_slice(), Vec::as_slice);
                     if polygon.len() >= 3 {
                         let raw: Vec<(f64, f64)> = polygon
                             .iter()
@@ -1968,6 +1987,7 @@ fn render_prepared_into_pdf_doc(
     let geo_measure = geo_links::compute_page_geo_measure(doc, Some(parent_path), &prepared.raw_layout, &vp);
 
     Ok(PdfPageInfo {
+        model_offset: (!vp.do_rot).then(|| [vp.pad / vp.scale - vp.xmin, vp.pad / vp.scale - vp.ymin]),
         physical_plot: plot.is_some(),
         layout: prepared.decoded_layout.clone(),
         label: label.to_string(),
@@ -1993,6 +2013,7 @@ fn render_prepared_into_pdf_doc(
         linetype_rep_limits: ir.linetype_rep_limits,
         cycle_refs_count: ir.cycle_refs_count,
         depth_truncated_count: ir.depth_truncated_count,
+        hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
         lossy_closed_shapes,
@@ -2000,8 +2021,13 @@ fn render_prepared_into_pdf_doc(
     })
 }
 
-/// Closed shapes whose area even exact points in a frame of their own could not keep (#894).
-fn push_lossy_closed_shapes(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+fn push_page_geometry_reasons(pages: &[PdfPageInfo], reasons: &mut Vec<String>) {
+    let mut limits = crate::rich_ir::HatchLimits::default();
+    for page in pages {
+        limits.include(&page.hatch_limits);
+    }
+    limits.append_reason(reasons);
+    // Closed shapes whose area even exact points in a frame of their own could not keep (#894).
     let lossy: usize = pages.iter().map(|p| p.lossy_closed_shapes).sum();
     if lossy > 0 {
         reasons.push(format!("pdf_closed_shape_area_lossy({lossy})"));
@@ -2113,7 +2139,7 @@ fn finish_pdf(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_page_geometry_reasons(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2368,7 +2394,7 @@ fn build_pdf_document_with_scale(
     let auto_rotate = opts.auto_rotate && !opts.physical;
     let layer_filter = parse_layer_filter(opts.layers);
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let plot = opts
         .physical
         .then(|| Plot::new(&doc, opts.ctb_path, opts.stb_layers))
@@ -2428,6 +2454,9 @@ fn build_pdf_document_with_scale(
             auto_rotate,
             opts.bbox_opt.is_none(),
         )?;
+        // One sheet: report its own scale even when an all-pages cache entry served it.
+        // `all` keeps the book-level probe, which `for_layout("all")` leaves untouched too.
+        probe.project_layout(&prepared.raw_layout);
         if opts.physical {
             hide_unplottable(&mut prepared.layer_states);
         }
@@ -2502,7 +2531,7 @@ fn finalize_pdf_outcome(
     if pages.iter().any(|p| p.invalid_lineage) {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(&pages, &mut degraded_reasons);
+    push_page_geometry_reasons(&pages, &mut degraded_reasons);
     let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
     let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
@@ -2669,7 +2698,7 @@ pub(crate) fn export_pdf_frame_crops(
     opts: &PdfFrameCropsOpts<'_>,
 ) -> Result<PdfExportOutcome, crate::CadError> {
     let path = Path::new(opts.path_str);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let _pdf_frames_budget = crate::memory_budget::reserve_typed(
         "PDF frames stream",
         doc.entities()
@@ -2693,6 +2722,7 @@ pub(crate) fn export_pdf_frame_crops(
         opts.auto_rotate,
         false,
     )?;
+    probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme_str);
     let ctb = load_pdf_ctb(opts.ctb_path, &mut degraded_reasons);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
@@ -2767,10 +2797,11 @@ fn build_diff_redline_pdf(
     opts: &RedlinePdfMemOpts<'_>,
 ) -> Result<BuiltDiffRedlinePdf, crate::CadError> {
     let path = Path::new(opts.path_b);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let prepared = PreparedLayout::prepare(&doc, path, opts.layout, opts.auto_rotate, true)?;
+    probe.project_layout(&prepared.raw_layout);
     let theme = parse_theme(opts.theme);
     let (font_scan_pair, font_warn) = crate::render::load_font_with_source_checked(opts.font_path);
     if let Some(w) = font_warn {
@@ -2858,7 +2889,7 @@ fn finalize_diff_redline_pdf(
     if info.invalid_lineage {
         degraded_reasons.push("invalid_entity_lineage".into());
     }
-    push_lossy_closed_shapes(std::slice::from_ref(&info), &mut degraded_reasons);
+    push_page_geometry_reasons(std::slice::from_ref(&info), &mut degraded_reasons);
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
             let kb = publication::finish(

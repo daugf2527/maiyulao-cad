@@ -82,7 +82,7 @@ fn resolve_opt_point_or_snap(
 fn record(sources: &mut Vec<Value>, e: &EntityType, path: &Path, t: Option<f64>) {
     let mut src = json!({"handle_hex":hex(e.common().handle)});
     if let Some(t) = t {
-        let index = (t.floor() as usize).min(path.spans.len() - 1);
+        let index = path.segment(t);
         src["segment_index"] = json!(index);
         src["parameter"] = json!(t - index as f64);
     }
@@ -304,7 +304,18 @@ pub(super) fn points(
         }
         Ok(())
     };
-    for key in ["from", "to", "at", "center", "origin", "pick", "vertex"] {
+    for key in [
+        "from",
+        "to",
+        "at",
+        "center",
+        "origin",
+        "pick",
+        "vertex",
+        "datum",
+        "center_override",
+        "jog_at",
+    ] {
         if let Some(v) = item.get_mut(key) {
             visit(v, if key == "to" { from } else { None }, key, None)?;
             if key == "from" {

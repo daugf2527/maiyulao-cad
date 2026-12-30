@@ -13,6 +13,7 @@ export type Inspect = {
     layouts: { name: string }[]
     other_layouts?: { name: string }[]
     visible_entities: number
+    mega_sheet_entities?: number
     probe: { version_code: string; file_size_bytes: number }
     texts?: { height: number }[]
     title_block?: Record<string, unknown> | null
@@ -41,6 +42,7 @@ export type Measure = {
   by_layer: { layer: string; total_length: number | null; closed_area: number | null }[]
 }
 
+export type RoomPolygon = { points: Vec[]; holes: Vec[][] }
 export type Room = {
   id: number
   name: string | null
@@ -48,6 +50,8 @@ export type Room = {
   area_cad: number | null
   bbox: Box
   vertices: Vec[]
+  holes?: Vec[][]
+  net_polygons?: RoomPolygon[]
 }
 export type Rooms = { rooms: Room[]; rooms_total_area_m2: number | null }
 

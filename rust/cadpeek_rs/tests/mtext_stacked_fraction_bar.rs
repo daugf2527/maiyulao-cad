@@ -441,6 +441,7 @@ fn dimfrac_dimensions_draw_fraction_bars_and_keep_bounds_consistent() {
             mtext,
             cad_scene_ir::TextSource { doc: &saved, decode: &decode_ctx },
         )
+        .expect("complete layout")
         .expect("mtext visual corners");
         for (cx, cy) in corners {
             assert!(

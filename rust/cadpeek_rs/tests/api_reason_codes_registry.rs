@@ -2,7 +2,7 @@
 //! 覆盖：码的命名规则与唯一性；family 属于 12 个封闭取值；FROZEN_V1 是 ALL 的前缀（append-only，
 //! 末尾 4 个为保留码）；message 为不含路径、数字与非 ASCII 字符的静态短句；from_str 往返；
 //! classify 对现有原始串模板（括号计数、冒号后缀、标识符内嵌序号 / EPSG、句子式资源上限与取消）
-//! 的归类、对未知输入返回 unclassified；每个非保留码在源码中都有对应的发射文本。
+//! 的归类、对未知输入返回 unclassified；现役码须有发射文本，退役码须兼容历史日志。
 //! 放置理由：本文件只调用兄弟 crate cad_plugin_api 的 pub API，但刻意放在 maiyulao-cad 包内。
 //! (1) 文档化的快速循环 `cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli`
 //! 只运行本包（workspace default-members = ["."]），放到 cad-plugin-api 的 tests/ 下快速循环跑不到；
@@ -15,15 +15,17 @@
 
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
-    FROZEN_V8, FROZEN_V9, FROZEN_V10, REASON_CODES_VERSION,
+    FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 10] =
-    [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10];
+const SNAPSHOTS: [&[&str]; 11] = [
+    FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10,
+    FROZEN_V11,
+];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -197,6 +199,7 @@ fn families_are_closed() {
     assert_eq!(ReasonCode::WideDashCutBudget.family().as_str(), "budget");
     assert_eq!(ReasonCode::WideDashPatternUnresolved.family().as_str(), "unsupported");
     assert_eq!(ReasonCode::OutputTooLarge.family().as_str(), "budget");
+    assert_eq!(ReasonCode::HatchPathLimit.family().as_str(), "budget");
     assert_eq!(ReasonCode::MaxFilesTruncated.family().as_str(), "pagination");
     assert_eq!(ReasonCode::CanonicalUnresolvedClip.family().as_str(), "topology");
     assert_eq!(ReasonCode::Unclassified.family().as_str(), "other");
@@ -258,6 +261,7 @@ fn version_matches_frozen_snapshots() {
         &["wide_dash_cut_budget", "wide_dash_pattern_unresolved"]
     );
     assert_eq!(&FROZEN_V10[FROZEN_V9.len()..], &["skipped_scene_inputs"]);
+    assert_eq!(&FROZEN_V11[FROZEN_V10.len()..], &["hatch_path_limit"]);
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -346,6 +350,7 @@ fn classify_known_templates() {
         ("underlay_extent_unknown(3)", "underlay_extent_unknown"),
         ("wide_dash_cut_budget", "wide_dash_cut_budget"),
         ("wide_dash_pattern_unresolved", "wide_dash_pattern_unresolved"),
+        ("hatch_path_limit(2)", "hatch_path_limit"),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
@@ -365,6 +370,7 @@ fn classify_unknown_is_unclassified() {
         "frame__jpg_export_failed(io)",
         "frame_x_jpg_export_failed",
         "Missing_Xrefs(2)",
+        "hatch_path_limit_extra(2)",
         "top1_text_height",
     ] {
         assert_eq!(classify(raw), ReasonCode::Unclassified, "{raw:?}");
@@ -399,6 +405,12 @@ fn every_non_reserved_code_has_an_emitter() {
     assert!(files.len() > 50, "scanned {} files", files.len());
     for code in ALL {
         let s = code.as_str();
+        if *code == ReasonCode::VirtualRoomsDoorOpeningsTruncated {
+            // The old width prefix was removed. Keep the frozen vocabulary readable.
+            assert_eq!(classify("virtual_rooms_door_openings_truncated(kept=256,total=257)"), *code);
+            assert!(!corpus.contains(s), "door truncation was reintroduced");
+            continue;
+        }
         if RESERVED.contains(&s) {
             let index = FROZEN_V1.iter().position(|f| f == &s).expect("reserved code is frozen");
             assert!(index >= FROZEN_V1.len() - 4, "{s} at {index}");

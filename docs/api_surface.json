@@ -1,0 +1,51 @@
+{
+  "policy": "docs/api_stability.md",
+  "stable": {
+    "cad_export": ["Drawing", "EditTransaction", "EditHistory", "EntityRef", "Path", "CoachError", "Sketch", "ConstructionIR", "snap", "open", "createHistory", "openHistory", "inspect", "query", "measure", "audit", "diff", "render", "create", "importPdf", "edit", "note", "assert", "assertProtected", "checkAll", "polarPoints", "axisGrid", "sketch", "solveSketch", "ir", "loadIR", "offsetPolygon", "booleanPolygons", "path", "layoutLabels", "place", "match", "exportXlsx", "dts", "help"],
+    "cli_verb": ["doctor", "inspect", "query", "measure", "render", "audit", "diff", "mcp", "eval", "annotate", "web"],
+    "mcp_tool": ["cad_eval"]
+  },
+  "experimental": {
+    "cad_export": [],
+    "cli_verb": [],
+    "mcp_tool": []
+  },
+  "deprecated": [
+    {"kind": "output_field", "name": "needs_oda_fallback", "since": "11.0.0", "removal": "14.0.0", "replacement": "degraded", "migration": "改为判断 `degraded`，并按 `degraded_reasons` / `degraded_hints` 分支处理。", "changelog_ref": "needs_oda_fallback"},
+    {"kind": "output_field", "name": "oda_fallback_reason", "since": "11.0.0", "removal": "14.0.0", "replacement": "degraded_reasons", "migration": "改读 `degraded_reasons` 中的结构化原因码，并参考 `degraded_hints[].suggested_call`。", "changelog_ref": "oda_fallback_reason"}
+  ],
+  "removed": [
+    {"kind": "cad_export", "name": "schema", "version": "13.0.0", "replacement": "cad.dts()", "migration": "改用 `cad.dts()` 或 `maiyulao-cad eval --dts` 读取 TypeScript 声明。", "changelog_ref": "cad.schema()", "tier": "stable"},
+    {"kind": "cli_verb", "name": "schema", "version": "13.0.0", "replacement": "maiyulao-cad eval --dts", "migration": "改用 `maiyulao-cad eval --dts` 读取接口声明。", "changelog_ref": "maiyulao-cad schema", "tier": "stable"},
+    {"kind": "cli_flag", "name": "mcp --profile", "version": "13.0.0", "replacement": "maiyulao-cad mcp（只暴露 cad_eval）", "migration": "去掉 `--profile`，在 `cad_eval` 中调用对应的 `cad.*` 函数。", "changelog_ref": "mcp --profile", "doc_tokens": ["--profile"], "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_inspect", "version": "13.0.0", "replacement": "cad_eval + cad.inspect()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_query", "version": "13.0.0", "replacement": "cad_eval + cad.query()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_measure", "version": "13.0.0", "replacement": "cad_eval + cad.measure()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_render", "version": "13.0.0", "replacement": "cad_eval + cad.render()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_audit", "version": "13.0.0", "replacement": "cad_eval + cad.audit()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_diff", "version": "13.0.0", "replacement": "cad_eval + cad.diff()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_annotate", "version": "13.0.0", "replacement": "cad_eval + cad.note() / cad.edit()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_loops", "version": "13.0.0", "replacement": "cad_eval + cad.measure(path, { loops: true })", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_stats", "version": "13.0.0", "replacement": "cad_eval + cad.measure()", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_axes", "version": "13.0.0", "replacement": "cad_eval（用 cad.dts() 查对应的 cad.* 能力）", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_cross_check", "version": "13.0.0", "replacement": "cad_eval（用 cad.dts() 查对应的 cad.* 能力）", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_overlay_check", "version": "13.0.0", "replacement": "cad_eval（用 cad.dts() 查对应的 cad.* 能力）", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "mcp_tool", "name": "cad_pmi", "version": "13.0.0", "replacement": "cad_eval（用 cad.dts() 查对应的 cad.* 能力）", "changelog_ref": "legacy JSON MCP tool handlers", "tier": "stable"},
+    {"kind": "cli_verb", "name": "crop", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad render", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "pdf", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad render -o <file>.pdf", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "svg", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad render -o <file>.svg", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "tile", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad render --tiles", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "search", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad query --text", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "match-symbol", "version": "13.5.0", "tier": "internal", "replacement": "七个核心子命令或 maiyulao-cad eval（见 --help）", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "loops", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad measure --loops", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "stats", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad measure", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "frames", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad render --split-frames", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "health", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad audit", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "batch", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad inspect <dir>", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "catalog-search", "version": "13.5.0", "tier": "internal", "replacement": "maiyulao-cad query <dir> --text", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "axes", "version": "13.5.0", "tier": "internal", "replacement": "七个核心子命令或 maiyulao-cad eval（见 --help）", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "cross-check", "version": "13.5.0", "tier": "internal", "replacement": "七个核心子命令或 maiyulao-cad eval（见 --help）", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "overlay-check", "version": "13.5.0", "tier": "internal", "replacement": "七个核心子命令或 maiyulao-cad eval（见 --help）", "changelog_ref": "16 个隐藏旧 CLI 子命令"},
+    {"kind": "cli_verb", "name": "pmi", "version": "13.5.0", "tier": "internal", "replacement": "七个核心子命令或 maiyulao-cad eval（见 --help）", "changelog_ref": "16 个隐藏旧 CLI 子命令"}
+  ]
+}

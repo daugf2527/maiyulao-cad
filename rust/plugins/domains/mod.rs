@@ -65,13 +65,15 @@ pub fn default_enabler_registry() -> cad_plugin_api::EnablerRegistry {
 }
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 /// Strongly-typed metadata serialized under `aec.virtual_rooms_meta`.
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualRoomsMeta {
     pub unit_to_mm: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub space_unit_to_mm: BTreeMap<String, f64>,
     pub unit_inferred: bool,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
@@ -84,8 +86,17 @@ pub struct VirtualRoomsMeta {
 
 impl VirtualRoomsMeta {
     pub fn from_report(r: &aec_rooms::VirtualRoomsReport) -> Self {
+        let mut space_unit_to_mm = BTreeMap::new();
+        for room in &r.virtual_rooms {
+            if let (Some(space), Some(ev)) = (room.space.as_deref(), room.area_evidence.as_deref()) {
+                if let Some(unit) = ev.unit_to_mm.filter(|v| v.is_finite() && *v > 0.0) {
+                    space_unit_to_mm.insert(space.to_owned(), unit);
+                }
+            }
+        }
         Self {
             unit_to_mm: r.unit_to_mm,
+            space_unit_to_mm,
             unit_inferred: r.unit_inferred,
             area_m2_unavailable_reason: r.area_m2_unavailable_reason,
             wall_pairs_detected: r.wall_pairs_detected,
@@ -411,57 +422,27 @@ pub fn compute_audit_domain_payload(
                 })
                 .unwrap_or_default();
 
-            let mut vrooms_rep = aec_rooms::extract_rooms_on_layers_with_context(
-                doc,
-                file,
-                layout,
-                auto_rotate,
-                &aec_rooms::RoomExtractContext {
-                    scene: shared_scene,
-                    axis_grid: Some(&grid),
-                    excluded_table_bboxes: &excluded_table_bboxes,
-                    selected: &layer_set,
-                    predecoded_tarch: Some(&decoded_tarch),
-                    pack,
-                    units: Default::default(),
-                },
-            )
-            .ok();
-            if let Some(ref mut vr) = vrooms_rep {
-                if !layer_set.is_empty() || norm_bbox.is_some() {
-                    vr.virtual_rooms.retain(|r| {
-                        if let Some(nb) = norm_bbox {
-                            r.bbox[0] >= nb[0]
-                                && r.bbox[2] <= nb[2]
-                                && r.bbox[1] >= nb[1]
-                                && r.bbox[3] <= nb[3]
-                        } else {
-                            true
-                        }
-                    });
-                    if let Some(nb) = norm_bbox {
-                        vr.door_openings.retain(|d| {
-                            d.xy[0] >= nb[0]
-                                && d.xy[0] <= nb[2]
-                                && d.xy[1] >= nb[1]
-                                && d.xy[1] <= nb[3]
-                        });
-                    }
-                    vr.virtual_rooms_total_area_m2 =
-                        if vr.unit_inferred || vr.virtual_rooms.is_empty() {
-                            None
-                        } else {
-                            Some(
-                                (vr.virtual_rooms
-                                    .iter()
-                                    .filter_map(|r| r.area_m2)
-                                    .sum::<f64>()
-                                    * 1000.0)
-                                    .round()
-                                    / 1000.0,
-                            )
-                        };
-                }
+            let (mut vrooms_rep, room_extraction_failure) = match
+                aec_rooms::extract_rooms_on_layers_with_context(
+                    doc,
+                    file,
+                    layout,
+                    auto_rotate,
+                    &aec_rooms::RoomExtractContext {
+                        scene: shared_scene,
+                        axis_grid: Some(&grid),
+                        excluded_table_bboxes: &excluded_table_bboxes,
+                        selected: &layer_set,
+                        predecoded_tarch: Some(&decoded_tarch),
+                        pack,
+                        units: Default::default(),
+                    },
+                ) {
+                Ok(report) => (Some(report), None),
+                Err(error) => (None, Some(error)),
+            };
+            if let (Some(vr), Some(window)) = (&mut vrooms_rep, norm_bbox) {
+                vr.retain_in_window(window);
             }
 
             let mut arrow_attrs =
@@ -474,11 +455,16 @@ pub fn compute_audit_domain_payload(
                 });
             }
 
-            let extra_degraded_reasons = vrooms_rep
+            let mut extra_degraded_reasons = vrooms_rep
                 .as_ref()
                 .filter(|r| r.degradation.degraded)
                 .map(|r| r.degradation.degraded_reasons.clone())
                 .unwrap_or_default();
+            if let Some(error) = room_extraction_failure {
+                extra_degraded_reasons.push(format!(
+                    "virtual_rooms_extraction_failed({error})"
+                ));
+            }
             let virtual_rooms_meta = vrooms_rep.as_ref().map(VirtualRoomsMeta::from_report);
             let (door_openings_vec, vrooms_vec, vrooms_total_m2) = match vrooms_rep {
                 Some(r) => (

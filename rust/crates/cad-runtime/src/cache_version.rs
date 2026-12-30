@@ -164,6 +164,12 @@ impl<T: CacheEntry> BudgetCache<T> {
         std::mem::take(&mut self.entries)
     }
 
+    /// Drop idle strong entries under memory pressure without bumping `generation`,
+    /// keeping live in-flight builds and `Weak` sharing valid.
+    pub fn evict_idle(&mut self) -> Vec<T> {
+        std::mem::take(&mut self.entries)
+    }
+
     pub fn total_bytes(&self) -> usize {
         self.entries.iter().fold(0usize, |sum, e| sum.saturating_add(e.estimated_bytes()))
     }
