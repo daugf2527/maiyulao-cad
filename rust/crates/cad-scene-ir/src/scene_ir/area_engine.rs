@@ -3273,7 +3273,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     for (_space_idx, mut space) in completed_spaces.into_iter().enumerate() {
         if !any_area_degraded && !overlay_budget.loop_work.is_exceeded() {
             if let Some((net_space, _)) = space.whole.filter(|_| {
-                !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model")
+                !scene.model_clips.is_empty() && scene.is_model_space
             }) {
                 clip_area = Some(if clip_area.is_some() || space.scale != 1.0 {
                     Err("multiple_model_spaces")

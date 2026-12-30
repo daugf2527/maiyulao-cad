@@ -26,8 +26,8 @@ use crate::rot_xy;
 use crate::rule_pack_ctx::MeasureUnits;
 use crate::scene_ir::{
     contour_signed_area as poly_signed_area, polygon_centroid,
-    boolean_polygons_i_overlay, polygon_difference_components, BooleanPolygonsResult, OverlayPolygon,
-    PolygonBoolOp, polyline_perimeter, NormalizedScene,
+    boolean_polygons_i_overlay, polygon_difference_components, polygon_intersection_shapes,
+    BooleanPolygonsResult, OverlayPolygon, PolygonBoolOp, polyline_perimeter, NormalizedScene,
 };
 use acadrust::CadDocument;
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -361,6 +361,42 @@ fn poly_interior_point(poly: &[[f64; 2]]) -> [f64; 2] {
     }
     let ring = geo::LineString::from_iter(poly.iter().copied());
     room_sample(&geo::Polygon::new(ring, vec![])).map_or(c, |p| [p.x(), p.y()])
+}
+
+/// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
+/// or at the corner of a wall) is an interior obstacle of this room.
+///
+/// The island is clipped to the room only to measure its in-room part; the caller subtracts
+/// the unmodified source ring. The canonical difference `face \ island` already confines the
+/// subtraction to the room, and the room's area evidence must replay and verify against the
+/// exact source ring (see `RoomAreaEvidence::verify_island_inputs`), so a clipped copy would
+/// detach the hole from its provenance.
+///
+/// `false` when the mean thickness `2A/P` of the in-face part does not exceed `snap_tol` (a
+/// column merely flush with, or overlapping the wall face by drafting noise), or that part lies
+/// wholly inside a direct child face that is already subtracted.
+fn island_obstructs_room(
+    ipoly: &[[f64; 2]],
+    face: &[[f64; 2]],
+    origin: [f64; 2],
+    snap_tol: f64,
+    child_polys: &[&[[f64; 2]]],
+) -> bool {
+    let inside = polygon_intersection_shapes(ipoly, face, origin);
+    let inside_perim: f64 = inside
+        .shapes
+        .iter()
+        .flat_map(|sh| sh.iter())
+        .map(|ring| polyline_perimeter(ring, true))
+        .sum();
+    if !(inside.net_area > 0.0 && 2.0 * inside.net_area > snap_tol * inside_perim) {
+        return false;
+    }
+    child_polys.is_empty()
+        || !inside.shapes.iter().all(|sh| {
+            let pc = poly_interior_point(&sh[0]);
+            child_polys.iter().any(|cp| point_in_poly(pc, cp))
+        })
 }
 
 #[inline]
@@ -1783,6 +1819,16 @@ fn extract_rooms_on_layers_with_budget(
 
         if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { scene_row: ei, all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
+        // Use the scene ring once. Stitching its chords via col_segs can duplicate the obstacle.
+        if role == EntityRole::ColumnObstacle && e.closed
+            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
+        {
+            let area = poly_signed_area(&e.points).abs();
+            if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
+                island_polys.push((e.points.clone(), RingSources::entity(ei)));
+            }
+            continue;
+        }
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";
         let is_poly = matches!(
@@ -3804,6 +3850,8 @@ fn extract_rooms_on_layers_with_budget(
         net: BooleanPolygonsResult,
         wall_clips: Vec<&'a [[f64; 2]]>,
         direct_child_polys: Vec<&'a [[f64; 2]]>,
+        // Unmodified source rings of the islands that obstruct this room, wholly inside it
+        // or protruding into it from a wall; the canonical difference confines each to the room.
         enclosed_islands: Vec<&'a [[f64; 2]]>,
         subtracted_count: usize,
     }
@@ -3812,7 +3860,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut remaining = budget.max_overlay_work;
     let mut faces_skipped_clip_cap = 0usize;
     let mut max_clips_seen = 0usize;
-    for f in 0..nf {
+    'faces: for f in 0..nf {
         crate::cache_version::check_cancelled()?;
         let cf = &cand_faces[f];
         if cf.gross_area < min_room_area_cad {
@@ -3872,7 +3920,13 @@ fn extract_rooms_on_layers_with_budget(
             continue;
         }
 
-        // Find strictly enclosed interior column/shaft islands NOT already inside a direct child face
+        // Collect column/shaft islands whose interior genuinely overlaps this room's interior,
+        // NOT already owned by a direct child face. A column embedded in or straddling the wall
+        // (the usual structural drawing) crosses the wall's inner face, so neither its bbox nor
+        // its interior point need lie in the room: such islands are admitted by the area of their
+        // in-room part, and the canonical difference subtracts only that part, which keeps the
+        // net area continuous as the column slides from flush-with-the-inner-face into the wall.
+        // Exact duplicate rings were already merged by `obstacles::unique`.
         let mut enclosed_islands: Vec<&[[f64; 2]]> = Vec::new();
         let mut island_sources = Vec::new();
         let mut island_cands: Vec<usize> = island_tree
@@ -3887,21 +3941,41 @@ fn extract_rooms_on_layers_with_budget(
                 continue;
             }
             let ibb = isl.bb;
-            if ibb[0] < bb[0] - snap_tol
-                || ibb[2] > bb[2] + snap_tol
-                || ibb[1] < bb[1] - snap_tol
-                || ibb[3] > bb[3] + snap_tol
-            {
+            if ibb[2] <= bb[0] || ibb[0] >= bb[2] || ibb[3] <= bb[1] || ibb[1] >= bb[3] {
                 continue;
             }
             let ic = isl.ic;
-            if !point_in_poly(ic, &cf.pts) {
-                continue;
+            let ipoly: &[[f64; 2]] = isl.poly;
+            // Fast path: every island vertex inside the room and no room corner reaching into
+            // the island's bbox => the whole island is interior.
+            let wholly_inside = ibb[0] >= bb[0]
+                && ibb[2] <= bb[2]
+                && ibb[1] >= bb[1]
+                && ibb[3] <= bb[3]
+                && point_in_poly(ic, &cf.pts)
+                && ipoly.iter().all(|&p| point_in_poly(p, &cf.pts))
+                && !cf.pts.iter().any(|q| {
+                    q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
+                });
+            if wholly_inside {
+                if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                    continue;
+                }
+            } else {
+                // Embedded / straddling / corner island: measure its in-room part.
+                let Some(left) = overlay_remaining(&[ipoly, cf.pts.as_slice()], remaining) else {
+                    degradation.push(format!(
+                        "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
+                        budget.max_overlay_work
+                    ));
+                    break 'faces;
+                };
+                remaining = left;
+                if !island_obstructs_room(ipoly, &cf.pts, [bb[0], bb[1]], snap_tol, &child_polys) {
+                    continue;
+                }
             }
-            if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
-                continue;
-            }
-            enclosed_islands.push(isl.poly);
+            enclosed_islands.push(ipoly);
             island_sources.push(isl.sources);
         }
 
@@ -4955,5 +5029,154 @@ mod tests {
         let seg = opening_hints[0].seg.expect("opening seg must be populated");
         assert!((seg.0[0] - 1550.0).abs() < 1e-6 && (seg.1[0] - 2450.0).abs() < 1e-6);
         assert_eq!(sheet_table_bboxes, vec![[10000.0, 0.0, 15000.0, 4000.0]]);
+    }
+
+    /// 10 m × 8 m room (200 mm double-line wall) at drawing scale `u` units/mm shifted by `off`,
+    /// with 600 mm square columns given by their lower-left corner in mm (issue #1048).
+    fn wall_column_room(u: f64, insunits: i16, off: f64, cols: &[(f64, f64)]) -> VirtualRoomsReport {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = insunits;
+        let p = |x: f64, y: f64| (x * u + off, y * u + off);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        add_poly(&mut doc, &rect(0.0, 0.0, 10000.0, 8000.0), true, "WALL");
+        add_poly(&mut doc, &rect(-200.0, -200.0, 10200.0, 8200.0), true, "WALL");
+        for &(x0, y0) in cols {
+            add_poly(&mut doc, &rect(x0, y0, x0 + 600.0, y0 + 600.0), true, "S-COLUMN");
+        }
+        let (tx, ty) = p(5000.0, 6000.0);
+        doc.add_entity(EntityType::Text(
+            Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(250.0 * u),
+        ))
+        .unwrap();
+        extract_virtual_rooms_from_doc(&doc, "wall_column.dxf", "Model", false, None).unwrap()
+    }
+
+    fn ring_area(pts: &[[f64; 2]]) -> f64 {
+        poly_signed_area(pts).abs()
+    }
+
+    fn assert_holes_conserve_area(r: &VirtualRoom) {
+        let holes: f64 = r.holes.iter().map(|h| ring_area(h)).sum();
+        let tol = 1e-6 * r.gross_area_cad.max(1.0) + 0.05;
+        assert!(
+            (ring_area(&r.vertices) - holes - r.area_cad).abs() <= tol,
+            "vertices - holes must equal area_cad: {r:?}"
+        );
+        for h in &r.holes {
+            for q in h {
+                assert!(
+                    point_in_poly(*q, &r.vertices) || r.vertices.windows(2).any(|w| {
+                        crate::domains::aec_rooms_bridges::dist_pt_seg(*q, w[0], w[1]) <= tol
+                    }) || crate::domains::aec_rooms_bridges::dist_pt_seg(
+                        *q,
+                        r.vertices[r.vertices.len() - 1],
+                        r.vertices[0],
+                    ) <= tol,
+                    "hole vertex {q:?} escapes the room ring: {r:?}"
+                );
+            }
+        }
+    }
+
+    /// The subtracted islands stay the unmodified source rings in the room's area evidence, so
+    /// lineage can verify every owner against its scene row; only the canonical difference
+    /// confines a wall-embedded column to the room (`owners` counts coincident source rows).
+    fn assert_island_evidence(r: &VirtualRoom, islands: usize, owners: usize, column_area: f64) {
+        let ev = r.area_evidence.as_deref().expect("room area evidence");
+        assert_eq!(ev.islands.len(), islands, "{r:?}");
+        assert_eq!(ev.island_sources.len(), islands, "{r:?}");
+        for ring in &ev.islands {
+            assert_eq!(ring.len(), 4, "island must be the source rectangle: {ring:?}");
+            let local: Vec<[f64; 2]> =
+                ring.iter().map(|p| [p[0] - ring[0][0], p[1] - ring[0][1]]).collect();
+            assert!((ring_area(&local) - column_area).abs() <= 1e-9 * column_area, "{ring:?}");
+        }
+        assert_eq!(ev.verify_island_inputs().unwrap(), owners, "{r:?}");
+        let (_, replay_area) = ev.replay_metrics();
+        assert!((replay_area - r.area_cad).abs() <= 1e-6 * r.gross_area_cad.max(1.0) + 0.05, "{r:?}");
+    }
+
+    #[test]
+    fn wall_embedded_straddling_and_corner_columns_subtract_only_interior_part() {
+        // (column lower-left in mm, expected net m², expected subtracted islands, canonical holes)
+        // A column that touches or crosses the room ring notches the exterior of the canonical
+        // net polygon; only a column wholly inside the room opens a hole.
+        let cases: [(&[(f64, f64)], f64, usize, usize); 9] = [
+            (&[], 80.0, 0, 0),
+            (&[(1000.0, 3000.0)], 79.64, 1, 1),    // free-standing interior column (control)
+            (&[(0.0, 3000.0)], 79.64, 1, 0),       // flush with the inner wall face
+            (&[(-50.0, 3000.0)], 79.67, 1, 0),     // 50 mm embedded in the wall
+            (&[(-300.0, 3000.0)], 79.82, 1, 0),    // centred on the wall face, centroid on boundary
+            (&[(-450.0, 3000.0)], 79.91, 1, 0),    // centroid inside the wall thickness
+            (&[(-300.0, -300.0)], 79.91, 1, 0),    // corner column, centroid in the wall corner
+            (&[(-595.0, 3000.0)], 80.0, 0, 0),     // 5 mm drafting overlap < snap tolerance
+            (&[(-800.0, 3000.0)], 80.0, 0, 0),     // outside the building, touching nothing
+        ];
+        for (u, insunits, off) in [(1.0, 4i16, 0.0), (0.001, 6i16, 0.0), (1.0, 4i16, 5.0e8), (0.001, 6i16, 2.0e5)] {
+            for (cols, want, n, holes) in cases {
+                let rep = wall_column_room(u, insunits, off, cols);
+                let ctx = format!("u={u} off={off} cols={cols:?}");
+                assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+                let r = &rep.virtual_rooms[0];
+                assert_eq!(r.name.as_deref(), Some("办公区"), "{ctx}");
+                assert!((r.area_m2.unwrap() - want).abs() < 0.005, "{ctx}: room={r:?}");
+                assert_eq!(r.subtracted_islands, n, "{ctx}");
+                assert_eq!(r.net_polygons.len(), 1, "{ctx}");
+                assert_eq!(r.holes.len(), holes, "{ctx}");
+                assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+                assert_holes_conserve_area(r);
+                assert_island_evidence(r, n, n, 360_000.0 * u * u);
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_wall_column_net_area_is_continuous_and_dedupes_duplicates() {
+        // Sliding a column from flush into the wall must shrink the deduction monotonically
+        // instead of jumping back to the gross area once it crosses the wall face.
+        let mut prev = 0.0_f64;
+        for x0 in [0.0, -25.0, -100.0, -200.0, -300.0, -400.0, -500.0, -570.0] {
+            let r = &wall_column_room(1.0, 4, 0.0, &[(x0, 3000.0)]).virtual_rooms[0];
+            let want = 80.0 - (600.0 + x0) * 600.0 * 1e-6;
+            assert!((r.area_m2.unwrap() - want).abs() < 0.005, "x0={x0}: {r:?}");
+            assert!(r.area_m2.unwrap() >= prev - 1e-9, "x0={x0}: non-monotone");
+            prev = r.area_m2.unwrap();
+        }
+        // Two embedded columns plus an exact duplicate of one: two islands, no double count.
+        let r = &wall_column_room(1.0, 4, 0.0, &[(-50.0, 3000.0), (-50.0, 3000.0), (9700.0, 7700.0)])
+            .virtual_rooms[0];
+        assert_eq!(r.subtracted_islands, 2, "{r:?}");
+        assert!((r.area_m2.unwrap() - (80.0 - 0.33 - 0.09)).abs() < 0.005, "{r:?}");
+        assert_holes_conserve_area(r);
+        // The duplicate shares one ring and keeps both source rows as verified owners.
+        assert_island_evidence(r, 2, 3, 360_000.0);
+    }
+
+    #[test]
+    fn column_on_shared_partition_is_split_between_both_rooms() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(0.0, 0.0, 4900.0, 8000.0), true, "WALL");
+        add_poly(&mut doc, &rect(5100.0, 0.0, 10000.0, 8000.0), true, "WALL");
+        add_poly(&mut doc, &rect(-200.0, -200.0, 10200.0, 8200.0), true, "WALL");
+        // Column centred on the 200 mm partition: 200 mm protrudes into each room.
+        add_poly(&mut doc, &rect(4700.0, 3000.0, 5300.0, 3600.0), true, "S-COLUMN");
+        for (name, x) in [("办公室A", 2400.0), ("办公室B", 7600.0)] {
+            doc.add_entity(EntityType::Text(
+                Text::with_value(name.to_string(), Vector3::new(x, 6000.0, 0.0)).with_height(250.0),
+            ))
+            .unwrap();
+        }
+        let rep = extract_virtual_rooms_from_doc(&doc, "partition_col.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 2, "{:?}", rep.virtual_rooms);
+        for r in &rep.virtual_rooms {
+            assert_eq!(r.subtracted_islands, 1, "{r:?}");
+            assert!((r.area_m2.unwrap() - (39.2 - 0.12)).abs() < 0.005, "{r:?}");
+            assert!(r.holes.is_empty(), "{r:?}");
+            assert_holes_conserve_area(r);
+            assert_island_evidence(r, 1, 1, 360_000.0);
+        }
+        assert!(!rep.degradation.degraded);
     }
 }

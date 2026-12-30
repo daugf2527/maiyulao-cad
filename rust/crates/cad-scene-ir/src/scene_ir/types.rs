@@ -1226,6 +1226,8 @@ pub struct NormalizedScene {
     pub(super) doc_id: Option<Box<str>>,
     pub(super) doc_reasons: Vec<String>,
     pub active_layout: String,
+    /// Identity of the selected block record, independent of the decoded tab name.
+    pub is_model_space: bool,
     pub ucs_deg: f64,
     pub units: DrawingUnits,
     pub layers: LayerTable,

@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 9;
+pub const REASON_CODES_VERSION: u32 = 10;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -305,6 +305,10 @@ reason_codes! {
         "Some closed shapes in the PDF could not keep their area; areas measured from the PDF are approximate.";
     UnderlayExtentUnknown => "underlay_extent_unknown", Unsupported,
         "The drawing does not store the size of some underlays; only their insertion points are in the bounds.";
+    WideDashCutBudget => "wide_dash_cut_budget", Budget,
+        "A wide polyline was drawn solid because cutting its dashes exceeded the subdivision budget.";
+    WideDashPatternUnresolved => "wide_dash_pattern_unresolved", Unsupported,
+        "A wide polyline was drawn solid because its dash pattern could not be resolved at the output scale.";
     CanonicalFillFallback => "canonical_fill_fallback", Topology,
         "Some canonical fills were incomplete. The original contours were used for painting.";
 }
@@ -331,8 +335,11 @@ pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 /// V8 appended only `underlay_extent_unknown`.
 pub const FROZEN_V8: &[&str] = FROZEN_V9.split_at(107).0;
 
-/// V9 adds fallback to source contours for incomplete canonical fills.
-pub const FROZEN_V9: &[&str] = &[
+/// V9 appended the two wide polyline dash fallback reasons.
+pub const FROZEN_V9: &[&str] = FROZEN_V10.split_at(109).0;
+
+/// V10 appended the source-contour fallback for incomplete canonical fills.
+pub const FROZEN_V10: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -440,6 +447,8 @@ pub const FROZEN_V9: &[&str] = &[
     "layer_unresolved_curve_containment",
     "pdf_closed_shape_area_lossy",
     "underlay_extent_unknown",
+    "wide_dash_cut_budget",
+    "wide_dash_pattern_unresolved",
     "canonical_fill_fallback",
 ];
 

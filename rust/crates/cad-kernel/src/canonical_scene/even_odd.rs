@@ -60,46 +60,130 @@ fn proper_crossing((a, b): Edge, (c, d): Edge) -> Option<[f64; 2]> {
     Some([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])])
 }
 
-/// Vertex `v` (with ring neighbours `prev` and `next`) lies inside edge `c -> d` and the
-/// ring passes from one side of that edge to the other there.
-fn vertex_crosses_edge(prev: [f64; 2], v: [f64; 2], next: [f64; 2], (c, d): Edge) -> bool {
-    let inside_edge = v != c
-        && v != d
-        && v[0] >= c[0].min(d[0])
-        && v[0] <= c[0].max(d[0])
-        && v[1] >= c[1].min(d[1])
-        && v[1] <= c[1].max(d[1]);
-    inside_edge && orient2d(c, d, v) == 0.0 && opposite(orient2d(c, d, prev), orient2d(c, d, next))
+/// Where a point lies against one ring.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Inside,
+    Outside,
+    Boundary,
 }
 
-/// True when an edge of one ring crosses an edge of another ring, either at a point
-/// interior to both edges or where a vertex passes through the inside of an edge.
-/// Rings that only touch (a hole sharing a vertex with its shell) keep the exact
-/// shell/hole formula, so valid polygons never take the integration path.
+#[inline]
+fn edge_envelope((a, b): Edge) -> AABB<[f64; 2]> {
+    AABB::from_corners([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])])
+}
+
+/// `p` lies on the closed edge `c -> d`, decided by exact orientation.
+#[inline]
+fn on_edge(p: [f64; 2], (c, d): Edge) -> bool {
+    p[0] >= c[0].min(d[0])
+        && p[0] <= c[0].max(d[0])
+        && p[1] >= c[1].min(d[1])
+        && p[1] <= c[1].max(d[1])
+        && orient2d(c, d, p) == 0.0
+}
+
+/// Exact side of `p` against ring `ring`: on one of its edges, or inside by the crossing
+/// number of a ray towards `+x` over that ring's own edges.
+fn side_of(p: [f64; 2], ring: usize, edges: &[Vec<Edge>], index: &EdgeIndex) -> Side {
+    let mut inside = false;
+    for node in index.locate_in_envelope_intersecting(AABB::from_corners(p, [f64::MAX, p[1]])) {
+        let (r, e) = node.data;
+        if r != ring {
+            continue;
+        }
+        let (a, b) = edges[r][e];
+        if on_edge(p, (a, b)) {
+            return Side::Boundary;
+        }
+        // The edge spans the ray's height half-open; it crosses the ray right of `p` when `p`
+        // is left of an upward edge or right of a downward one.
+        if (a[1] > p[1]) != (b[1] > p[1]) && (b[1] > a[1]) == (orient2d(a, b, p) > 0.0) {
+            inside = !inside;
+        }
+    }
+    if inside {
+        Side::Inside
+    } else {
+        Side::Outside
+    }
+}
+
+/// Midpoints of the pieces into which the contact points `points` cut the edge `a -> b`.
+/// Every point lies exactly on the edge, so ordering by one coordinate is exact.
+fn piece_midpoints((a, b): Edge, points: &mut Vec<[f64; 2]>) -> impl Iterator<Item = [f64; 2]> + '_ {
+    let along_x = a[0] != b[0];
+    points.extend([a, b]);
+    points.sort_by(|p, q| if along_x { p[0].total_cmp(&q[0]) } else { p[1].total_cmp(&q[1]) });
+    points.dedup();
+    points.windows(2).map(|w| [0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])])
+}
+
+/// How the edges of one ring meet another ring at non-proper contacts.
+#[derive(Default)]
+struct Contacts {
+    inside: bool,
+    outside: bool,
+    edges: usize,
+}
+
+/// True when two rings are neither nested nor disjoint, so shell minus holes cannot describe
+/// their even-odd region:
+/// - an edge crosses an edge of another ring at a point interior to both;
+/// - a ring passes from the inside of another ring to its outside through contacts that are
+///   not proper crossings: shared vertices, a vertex on an edge, or collinear overlaps (#1030
+///   review). Each edge is cut at its contacts with the other ring and the middle of every
+///   piece is located exactly, so the side changes only at a contact and none is missed;
+/// - every edge of a ring lies on another ring, so both enclose the same region and cancel.
+///
+/// Rings that only touch (a hole against its shell, cells sharing an edge) keep the exact
+/// shell/hole formula. A piece midpoint rounded off a collinear overlap can at worst flag a
+/// touching pair, whose even-odd area equals shell minus holes; it never hides a crossing.
 pub(super) fn rings_cross(rings: &[&[[f64; 2]]]) -> bool {
     if rings.len() < 2 {
         return false;
     }
     let edges: Vec<Vec<Edge>> = rings.iter().map(|ring| ring_edges(ring).collect()).collect();
     let index = edge_index(rings);
-    for (r, ring_edges) in edges.iter().enumerate() {
-        let count = ring_edges.len();
-        for (e, &edge) in ring_edges.iter().enumerate() {
+    let mut touch = std::collections::BTreeMap::<usize, Vec<[f64; 2]>>::new();
+    for (r, own) in edges.iter().enumerate() {
+        let mut against = std::collections::BTreeMap::<usize, Contacts>::new();
+        for &edge in own {
             let (a, b) = edge;
-            let envelope = AABB::from_corners([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
-            let prev = ring_edges[(e + count - 1) % count].0;
-            for node in index.locate_in_envelope_intersecting(envelope) {
-                let (other_ring, other_edge) = node.data;
-                if other_ring == r {
+            touch.clear();
+            for node in index.locate_in_envelope_intersecting(edge_envelope(edge)) {
+                let (s, f) = node.data;
+                if s == r {
                     continue;
                 }
-                let other = edges[other_ring][other_edge];
-                if (other_ring > r && proper_crossing(edge, other).is_some())
-                    || vertex_crosses_edge(prev, a, b, other)
-                {
+                let other = edges[s][f];
+                if proper_crossing(edge, other).is_some() {
+                    return true;
+                }
+                let points = touch.entry(s).or_default();
+                points.extend([a, b].into_iter().filter(|&p| on_edge(p, other)));
+                points.extend([other.0, other.1].into_iter().filter(|&p| p != a && p != b && on_edge(p, edge)));
+            }
+            for (&s, points) in &mut touch {
+                if points.is_empty() {
+                    continue;
+                }
+                let contacts = against.entry(s).or_default();
+                contacts.edges += 1;
+                for mid in piece_midpoints(edge, points) {
+                    match side_of(mid, s, &edges, &index) {
+                        Side::Inside => contacts.inside = true,
+                        Side::Outside => contacts.outside = true,
+                        Side::Boundary => {}
+                    }
+                }
+                if contacts.inside && contacts.outside {
                     return true;
                 }
             }
+        }
+        if against.values().any(|c| c.edges == own.len() && !c.inside && !c.outside) {
+            return true;
         }
     }
     false
@@ -224,6 +308,39 @@ mod tests {
         assert!(cross(&[shell.clone(), rect(5., 5., 15., 15.)]));
         // A vertex that passes through the inside of an edge is a crossing too.
         assert!(cross(&[shell, vec![[5., -2.], [6., 0.], [5., 2.], [4., 0.]]]));
+    }
+
+    #[test]
+    fn contacts_that_are_not_proper_crossings_still_cross() {
+        let square = rect(0., 0., 10., 10.);
+        // The triangle shares the square's corner and runs along its bottom edge past the far
+        // corner: no edge crosses another at an interior point, yet half of it is outside.
+        let sliver = vec![[0., 0.], [10., 10.], [12., 0.]];
+        assert!(cross(&[square.clone(), sliver.clone()]));
+        assert!(cross(&[sliver.clone(), square.clone()]));
+        assert_eq!(area_of(&[square.clone(), sliver]), 60.);
+        // A wedge that enters and leaves the square only through two shared vertices.
+        let small = rect(0., 0., 4., 4.);
+        let wedge = vec![[0., 0.], [4., 4.], [5., -1.]];
+        assert!(cross(&[small.clone(), wedge.clone()]));
+        assert!(cross(&[wedge.clone(), small.clone()]));
+        assert_eq!(area_of(&[small, wedge]), 12.);
+        // Coincident rings, in either direction, enclose one region and cancel.
+        let reversed: Vec<_> = square.iter().rev().copied().collect();
+        assert!(cross(&[square.clone(), square.clone()]));
+        assert!(cross(&[square.clone(), reversed.clone()]));
+        assert_eq!(area_of(&[square, reversed]), 0.);
+    }
+
+    #[test]
+    fn rings_sharing_edges_without_crossing_do_not_cross() {
+        let shell = rect(0., 0., 10., 10.);
+        // Two cells sharing an edge, one of them lying against the shell.
+        assert!(!cross(&[shell.clone(), rect(0., 2., 3., 5.), rect(3., 2., 6., 5.)]));
+        // A hole along the shell's edge and an island in it touching both.
+        assert!(!cross(&[shell.clone(), rect(2., 0., 8., 6.), rect(4., 0., 6., 2.)]));
+        // A ring on part of another's boundary but inside it is a touching hole, not a copy.
+        assert!(!cross(&[shell, rect(0., 0., 10., 5.)]));
     }
 
     #[test]

@@ -829,7 +829,7 @@ fn collect_scene_primitives(doc: &CadDocument, shield: &HashSet<Handle>) -> Scen
                     clean,
                     [m.insertion_point.x, m.insertion_point.y],
                     m.height.abs(),
-                    m.rotation,
+                    cad_kernel::mtext_rotation(m),
                 ));
             }
             _ => {}

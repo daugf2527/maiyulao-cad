@@ -531,6 +531,30 @@ mod tests {
     }
 
     #[test]
+    fn canonical_metrics_measure_rings_crossing_through_shared_points_by_parity() {
+        // No proper crossing in any of these, so only the contact classification can tell
+        // that shell minus holes no longer describes the fill (160, 28 and 200 before).
+        let sliver = [square(0., 0., 10.), vec![[0., 0.], [10., 10.], [12., 0.]]];
+        let wedge = [square(0., 0., 4.), vec![[0., 0.], [4., 4.], [5., -1.]]];
+        let copies = [square(0., 0., 10.), square(0., 0., 10.)];
+        for (rings, parity) in [(&sliver, 60.), (&wedge, 12.), (&copies, 0.)] {
+            for order in [[0, 1], [1, 0]] {
+                let rings: Vec<_> = order.iter().map(|&i| rings[i].clone()).collect();
+                let polygons = canonical_polygons_from_rings(&rings);
+                let kept: usize = polygons.iter().map(|p| 1 + p.holes.len()).sum();
+                assert_eq!(kept, 2, "{rings:?}");
+                let (_, area) = canonical_geometry_metrics(&CanonicalGeometry::Polygons { polygons });
+                assert_eq!(area, parity, "{rings:?}");
+            }
+        }
+        // Control: a hole lying along half of its shell's edge only touches it.
+        let half = vec![[0., 0.], [10., 0.], [10., 5.], [0., 5.]];
+        let touching = canonical_polygons_from_rings(&[square(0., 0., 10.), half]);
+        assert_eq!(touching.len(), 1);
+        assert_eq!(canonical_polygons_area(&touching), 50.);
+    }
+
+    #[test]
     fn nested_rings_crossing_a_notch_keep_every_ring_and_measure_by_parity() {
         // Concentric squares alternate hole and island inside the L shape, and every one of
         // them crosses its notch, so the parity area differs from shell minus holes.
