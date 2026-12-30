@@ -412,7 +412,7 @@ mod tests {
         for primitive in &ir.primitives {
             assert_eq!(ir.styles.get(primitive.style_id()).unwrap().layer_name, "SITE");
         }
-        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _))| (span.clone(), *h)).collect();
+        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _, _))| (span.clone(), *h)).collect();
         assert_eq!(runs, [(0..2, handle.value())]);
     }
 
@@ -598,6 +598,33 @@ mod tests {
         assert_points(&strokes[3].0, &[[200.0, 0.0], [206.0, 0.0], [206.0, 3.0], [200.0, 3.0]]);
         // The view takes in both whole pages, not only the points where they are attached.
         assert_bounds(bounds, [[100.0, 0.0], [206.0, 3.0]]);
+    }
+
+    #[test]
+    fn each_page_run_names_its_holder_ancestry_and_source_document() {
+        // A run is (handle, ancestry path, source document). A page attached at the top of the
+        // host drawing has no ancestry and belongs to the host document (0).
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        let mut doc = CadDocument::new();
+        let handle = attach(&mut doc, "site.pdf", "1", |_| {});
+        let (ir, _) = draw(&doc, dir.path());
+        assert_eq!(ir.origins.runs.0, [(0..2, (handle.value(), 0, 0))]);
+
+        // In a block the run keeps the block ancestry but stays in the host document; in an
+        // external reference it moves to that reference's own document, never the host's.
+        let dir = tempfile::tempdir().unwrap();
+        let doc = sheet_and_child(dir.path(), &[("SHEET", 100.0), ("CHILD", 200.0)]);
+        let (ir, _) = draw(&doc, dir.path());
+        let runs = &ir.origins.runs.0;
+        let [(sheet, (_, sheet_path, sheet_doc)), (child, (_, _, child_doc))] = &runs[..] else {
+            panic!("one run per page: {runs:?}");
+        };
+        assert_eq!((sheet.clone(), child.clone()), (0..2, 2..4), "{runs:?}");
+        assert_eq!(*sheet_doc, 0, "{runs:?}");
+        assert_ne!(*sheet_path, 0, "{runs:?}");
+        assert_eq!(ir.origins.path(*sheet_path).0.to_vec(), ["SHEET"]);
+        assert_ne!(*child_doc, 0, "{runs:?}");
     }
 
     #[test]
