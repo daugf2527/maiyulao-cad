@@ -113,15 +113,18 @@ test('a choice counts at once, also when it could not be saved', async () => {
   const problems: unknown[] = []
   const before = calls.length
   const { seen, close } = await open(() => useSettings((error) => problems.push(error)))
-  calls.slice(before).findLast((call) => isSettings(call) && call.body === undefined)!.answer(200, { agreed: [], search: false, effort: 'high' })
-  await until(() => !seen.now.isPending, 'the first answer arrives')
+  // All three choices wait on the same first answer; each `change` sends only after it, in the order made.
   await act(async () => {
     seen.now.change({ agree: 'Anthropic' })
     seen.now.change({ effort: null })
     seen.now.change({ model: 'opus' })
   })
   const saved = () => calls.slice(before).filter((call) => isSettings(call) && call.body !== undefined)
+  await settle()
+  assert.equal(saved().length, 0, 'no choice is sent before the first answer')
+  calls.slice(before).findLast((call) => isSettings(call) && call.body === undefined)!.answer(200, { agreed: [], search: false, effort: 'high' })
   await until(() => saved().length === 3, 'all three choices are sent')
+  assert.equal(seen.now.isPending, false, 'the first answer arrived')
   assert.deepEqual(saved().map(({ body }) => body), [{ agree: 'Anthropic' }, { effort: null }, { model: 'opus' }], 'each choice is sent as made, in order')
   assert.deepEqual({ ...seen.now.settings }, { agreed: ['Anthropic'], search: false, effort: undefined, model: 'opus' })
   saved()[2].answer(500, { code: 'SETTINGS_NOT_SAVED', message: 'No' })
