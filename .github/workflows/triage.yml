@@ -1,0 +1,47 @@
+name: Triage SLA
+
+# Daily enforcement of the CONTRIBUTING.md "Triage & SLA" rules (#1210):
+# label issues that miss priority/type/claim after 48h with `needs-triage`,
+# nudge PRs idle for 14+ days, and publish the backlog report to the run
+# summary. It never closes, merges or deletes anything.
+on:
+  schedule:
+    - cron: "30 1 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Write labels/comments (false = report only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: triage-sla
+  cancel-in-progress: false
+
+jobs:
+  triage:
+    name: Issue/PR triage SLA
+    if: github.repository == 'daugf2527/maiyulao-cad'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Enforce triage SLA
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TRIAGE_BACKLOG_CEILING: ${{ vars.TRIAGE_BACKLOG_CEILING }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+        run: |
+          set -euo pipefail
+          if [ "$APPLY" = "true" ]; then
+            python3 scripts/ci/triage_sla.py --apply
+          else
+            python3 scripts/ci/triage_sla.py
+          fi
