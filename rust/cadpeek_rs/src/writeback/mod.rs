@@ -307,6 +307,7 @@ impl<'a> WritebackTransaction<'a> {
         encode_budget: Option<crate::memory_budget::Reservation<'_>>,
         verify: impl FnOnce(&CadDocument) -> Result<(), crate::CadError>,
     ) -> Result<(), crate::CadError> {
+        refuse_duplicate_entity_handles(doc)?;
         let is_dwg = self.is_dwg;
         let storage = match (is_dwg, self.source, self.edit_source) {
             (true, Some(src), Some((original, labels))) => {
@@ -464,6 +465,26 @@ pub(crate) fn publish_annotation(
     tx.stage_with_writer(|w| write(w).map_err(crate::CadError::from), verify)
         .map_err(String::from)?;
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
+}
+
+/// Refuse a document whose entities do not carry pairwise distinct handles (#1204).
+///
+/// A handle is the record's identity in both formats: the DXF writer emits both records
+/// under one group code 5, and the DWG writer keeps only one object per handle. Every
+/// lookup by handle (`get_entity`, edits, `rawEntities`, the readback checks) reaches one
+/// of them only, so no readback can prove that the other was written intact.
+fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadError> {
+    let mut seen = std::collections::HashSet::new();
+    match doc
+        .entities()
+        .map(|entity| entity.common().handle)
+        .find(|handle| !handle.is_null() && !seen.insert(*handle))
+    {
+        Some(handle) => Err(crate::CadError::lossy_write_refused(format!(
+            "Duplicate entity handle {handle}: two entities share one identity, so the written drawing could not keep both"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// A decoded document cannot prove preservation of records absent from the IR.
@@ -625,6 +646,59 @@ pub(crate) fn publish_new(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn two_lines(first: u64, second: u64) -> CadDocument {
+        use acadrust::{EntityType, Handle, Line};
+        let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1015);
+        for (handle, x) in [(first, 0.0), (second, 10.0)] {
+            let mut line = Line::from_coords(x, 0.0, 0.0, x + 1.0, 1.0, 0.0);
+            line.common.handle = Handle::new(handle);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        doc
+    }
+
+    #[test]
+    fn stage_document_refuses_duplicate_entity_handles_before_writing() {
+        let dup = two_lines(0x4000, 0x4000);
+        assert_eq!(dup.entities().count(), 2, "the document holds both records");
+        for name in ["dup.dxf", "dup.dwg"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join(name);
+            let mut verified = false;
+            let mut tx =
+                WritebackTransaction::new(&target, name.ends_with(".dwg"), PublishMode::CreateNew);
+            let err = tx
+                .stage_document(&dup, |_| {
+                    verified = true;
+                    Ok(())
+                })
+                .expect_err("duplicate entity handles must be refused");
+            assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+            assert!(err.to_string().contains("0x4000"), "{err}");
+            assert!(!verified, "the refusal comes before any write or readback");
+            assert!(tx.staged_path().is_none() && !target.exists());
+        }
+    }
+
+    #[test]
+    fn stage_document_accepts_distinct_entity_handles() {
+        for (first, second) in [(0x4000, 0x4001), (0x4001, 0x4000)] {
+            let doc = two_lines(first, second);
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("ok.dxf");
+            let mut tx = WritebackTransaction::new(&target, false, PublishMode::CreateNew);
+            tx.stage_document(&doc, |read| {
+                let handles: std::collections::BTreeSet<u64> =
+                    read.entities().map(|e| e.common().handle.value()).collect();
+                assert_eq!(handles, [0x4000, 0x4001].into_iter().collect());
+                Ok(())
+            })
+            .expect("distinct handles stage normally");
+            tx.commit(|| Ok(())).expect("publish");
+            assert!(target.exists());
+        }
+    }
 
     #[test]
     fn code_page_drift_rejects_staging_before_publication() {
