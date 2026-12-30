@@ -1079,6 +1079,31 @@ pub fn leaf_entity_bbox_mat4(
     leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, source, 1.0)
 }
 
+fn shape_leaf_bbox_mat4(
+    shp: &acadrust::entities::Shape,
+    world: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let r = (shp.size.abs() * 0.5).max(1e-4);
+    let mut x0 = f64::INFINITY;
+    let mut y0 = f64::INFINITY;
+    let mut x1 = f64::NEG_INFINITY;
+    let mut y1 = f64::NEG_INFINITY;
+    for (dx, dy) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
+        let (wx, wy) = world.apply_ocs_xy(
+            shp.normal,
+            shp.insertion_point.x + dx,
+            shp.insertion_point.y + dy,
+            shp.insertion_point.z,
+        );
+        x0 = x0.min(wx);
+        y0 = y0.min(wy);
+        x1 = x1.max(wx);
+        y1 = y1.max(wy);
+    }
+    let b = (x0, y0, x1, y1);
+    is_finite_box(b).then_some(b)
+}
+
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
 pub fn leaf_entity_bbox_mat4_scaled(
     e: &EntityType,
@@ -1142,16 +1167,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
             let b = (x, y, x, y);
             is_finite_box(b).then_some(b)
         }
-        EntityType::Shape(shp) => {
-            let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
-                shp.normal,
-                shp.insertion_point.x,
-                shp.insertion_point.y,
-                shp.insertion_point.z,
-            );
-            let r = (shp.size.abs() * 0.5).max(1e-4);
-            transform_raw_box((wx - r, wy - r, wx + r, wy + r))
-        }
+        EntityType::Shape(shp) => shape_leaf_bbox_mat4(shp, world),
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
             if verts.len() >= 3 {

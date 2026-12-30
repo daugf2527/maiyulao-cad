@@ -625,17 +625,26 @@ impl<'a> BuildCtx<'a> {
         shp: &acadrust::entities::Shape,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-            shp.normal,
-            shp.insertion_point.x,
-            shp.insertion_point.y,
-            shp.insertion_point.z,
-        );
-        let (wx, wy) = leaf.mat.apply(ox, oy);
         let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
         let r = (sz * 0.5).max(1e-12);
-        let pts = vec![[wx, wy - r], [wx + r, wy], [wx, wy + r], [wx - r, wy]];
-        let bbox = [wx - r, wy - r, wx + r, wy + r];
+        let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
+            .into_iter()
+            .map(|[dx, dy]| {
+                let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                    shp.normal,
+                    shp.insertion_point.x + dx,
+                    shp.insertion_point.y + dy,
+                    shp.insertion_point.z,
+                );
+                leaf.mat.apply(wx, wy).into()
+            })
+            .collect();
+        let bbox = [
+            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+        ];
         let lbl = shp.shape_name.trim();
         self.push_entity(
             SceneEntity {
