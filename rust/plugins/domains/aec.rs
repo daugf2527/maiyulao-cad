@@ -1216,25 +1216,27 @@ impl AxisGrid {
         if !self.has_grid() {
             return None;
         }
-        let grid_span = self
+        let coord_span = self
             .span_bbox
             .map(|b| (b[2] - b[0]).abs().max((b[3] - b[1]).abs()))
             .unwrap_or_else(|| {
                 let span = |axes: &[AxisLine]| axes.first().zip(axes.last())
                     .map_or(0., |(a,b)| (b.coord - a.coord).abs());
-                let coord_span = span(&self.x_axes).max(span(&self.y_axes));
-                if coord_span > 0.0 {
-                    return coord_span;
-                }
-                // A single Cartesian axis line has no coord spread; scale by its drawn length
-                // instead so the snap tolerance does not collapse to zero.
-                self.x_axes
-                    .iter()
-                    .chain(&self.y_axes)
-                    .map(|a| (a.span[1] - a.span[0]).abs())
-                    .filter(|len| len.is_finite())
-                    .fold(0.0, f64::max)
+                span(&self.x_axes).max(span(&self.y_axes))
             });
+        // A lone axis per Cartesian direction (X-only, Y-only, or one X crossing one Y) has no
+        // coord spread, so its bbox is degenerate too; scale by the drawn axis length instead so
+        // the snap tolerance does not collapse to zero.
+        let grid_span = if coord_span.is_finite() && coord_span > 0.0 {
+            coord_span
+        } else {
+            self.x_axes
+                .iter()
+                .chain(&self.y_axes)
+                .map(|a| (a.span[1] - a.span[0]).abs())
+                .filter(|len| len.is_finite())
+                .fold(0.0, f64::max)
+        };
         let snap_tol = grid_span * 0.002;
 
         let x_loc = Self::locate_1d(&self.x_axes, x, snap_tol);
@@ -2830,6 +2832,26 @@ mod tests {
             assert!(desc == "A轴" || desc.contains("(距A轴 "), "y={y} desc={desc}");
             assert!(!desc.contains("+0)") && !desc.contains("-0)") && !desc.contains('?'), "y={y} desc={desc}");
         }
+
+        // One X axis crossing one Y axis: the bbox is a single point, so the drawn length (5000)
+        // must still set the tolerance (10) instead of collapsing it to zero.
+        let cross = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0)],
+            vec![locator_axis("A", "horizontal", 0.0)],
+        );
+        for (x, y) in [(0.004, -0.004), (3.0, -4.0), (-10.0, 10.0)] {
+            let loc = cross.locate_point(x, y).unwrap();
+            assert_eq!(loc.description, "1轴交A轴", "x={x} y={y}");
+            assert_eq!((loc.x_offset, loc.y_offset), (0.0, 0.0), "x={x} y={y}");
+        }
+        assert_eq!(
+            located_desc(&cross, 10.01, 3.0).as_deref(),
+            Some(">1轴交A轴 (距1轴 +10.01, 距A轴 +0)")
+        );
+        assert_eq!(
+            located_desc(&cross, -12.5, 20.0).as_deref(),
+            Some("<1轴交>A轴 (距1轴 -12.5, 距A轴 +20)")
+        );
 
         // Two-direction grids keep their bbox-based tolerance; the rounding guard only removes
         // the impossible "outside the grid by 0" case.
