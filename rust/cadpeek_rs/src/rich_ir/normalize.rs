@@ -16,6 +16,9 @@
 //! - `RasterImage` safe `image 0.25` decoding (cached per build) & placeholder fallback
 //! - `Wipeout`, `MultiLeader`, `Tolerance`, `Point`, `Ray`, `XLine`, `Extended`/`Unknown` proxy graphics
 
+mod wide_dash;
+pub(crate) use wide_dash::WideDashFallbacks;
+
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
 use super::{
@@ -1584,9 +1587,12 @@ struct RichBuildCtx<'a> {
     trace_path: Vec<String>,
     next_label_group: u32,
     viewport_rendered: bool,
+    wide_dash_fallbacks: WideDashFallbacks,
     unsupported_count: usize,
     unsupported_kinds: Vec<&'static str>,
     complex_linetype_texts: usize,
+    linetype_rep_limits: linetype::RepLimitHits,
+    linetype_source: Handle,
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
@@ -1604,6 +1610,7 @@ struct RichBuildCtx<'a> {
 
 #[derive(Clone)]
 struct ProtoStroke {
+    handle: Handle,
     pts: Vec<[f64; 3]>,
     closed: bool,
     layer: String,
@@ -1963,6 +1970,25 @@ impl<'a> RichBuildCtx<'a> {
                         eff_scale,
                         self.shx_reg.as_deref(),
                     );
+                    if expanded.rep_limited {
+                        self.linetype_rep_limits.record(self.parent_path, self.linetype_source);
+                        // Preserve joins, closure and width, excluding non-finite samples
+                        // just as the stepper does when building its arc-length table.
+                        let mut pts = pts;
+                        pts.retain(|p| p[0].is_finite() && p[1].is_finite());
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts,
+                            closed,
+                            style: style_id,
+                            width_mul,
+                            constant_width_world,
+                            force_solid: true,
+                            explicit_dash_px: None,
+                            bezier_cubics: None,
+                            clip_id,
+                        });
+                        return;
+                    }
                     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
                         expanded.dashes.len() + expanded.shape_strokes.len(),
                     );
@@ -2026,6 +2052,12 @@ impl<'a> RichBuildCtx<'a> {
         });
     }
 
+    /// Emits one AutoCAD `IMAGE` entity: the decoded bitmap when possible, else a placeholder frame.
+    ///
+    /// DXF group code 70 bit 1 (`ImageDisplayFlags::SHOW_IMAGE`, the IMAGE "Show image" property)
+    /// is honoured first: an image the author switched off is neither displayed nor plotted by
+    /// AutoCAD, so it is skipped before any decode, quad or placeholder work. That is the drawing's
+    /// intent rather than a rendering gap, so it is not reported through `note_unsupported`.
     fn emit_raster_image_or_placeholder(
         &mut self,
         img: &acadrust::entities::RasterImage,
@@ -2035,42 +2067,11 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) {
-        if self.decode_rasters {
-            const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
-            if let Some(spec) =
-                raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-            {
-                let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-                    cached.clone()
-                } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-                    self.raster_cache.insert(spec.resolved_path.clone(), None);
-                    None
-                } else {
-                    let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                        .ok()
-                        .map(Arc::new);
-                    if let Some(ref d) = loaded {
-                        let bytes = d
-                            .rgba_premul
-                            .len()
-                            .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                        self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-                    }
-                    self.raster_cache
-                        .insert(spec.resolved_path.clone(), loaded.clone());
-                    loaded
-                };
-                if let Some(decoded) = decoded_opt {
-                    self.raster_quads += 1;
-                    self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
-                        spec,
-                        decoded,
-                        style: style_id,
-                        clip_id,
-                    })));
-                    return;
-                }
-            }
+        if !img.is_visible() {
+            return;
+        }
+        if self.decode_rasters && self.try_emit_decoded_raster(img, mat, alpha_u8, style_id, clip_id) {
+            return;
         }
 
         self.note_unsupported("IMAGE");
@@ -2173,6 +2174,54 @@ impl<'a> RichBuildCtx<'a> {
                 clip_id,
             })));
         }
+    }
+
+    /// Decodes a shown `IMAGE` into a `RasterQuad`; `false` when it cannot (missing file, budget, bad quad).
+    fn try_emit_decoded_raster(
+        &mut self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+        style_id: StyleId,
+        clip_id: Option<u32>,
+    ) -> bool {
+        const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
+        let Some(spec) =
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        else {
+            return false;
+        };
+        let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
+            cached.clone()
+        } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            self.raster_cache.insert(spec.resolved_path.clone(), None);
+            None
+        } else {
+            let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
+                .ok()
+                .map(Arc::new);
+            if let Some(ref d) = loaded {
+                let bytes = d
+                    .rgba_premul
+                    .len()
+                    .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
+                self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
+            }
+            self.raster_cache
+                .insert(spec.resolved_path.clone(), loaded.clone());
+            loaded
+        };
+        let Some(decoded) = decoded_opt else {
+            return false;
+        };
+        self.raster_quads += 1;
+        self.primitives.push(RichPrimitive::RasterQuad(Box::new(crate::rich_ir::RasterQuadData {
+            spec,
+            decoded,
+            style: style_id,
+            clip_id,
+        })));
+        true
     }
 
     fn emit_ole2frame_fallback(
@@ -3421,7 +3470,14 @@ impl<'a> RichBuildCtx<'a> {
         };
 
         let start = self.primitives.len();
+        // Exploded children can have null handles. Keep their source entity for
+        // the budget count, then restore the caller when leaving a nested visit.
+        let previous = self.linetype_source;
+        if !c.handle.is_null() {
+            self.linetype_source = c.handle;
+        }
         self.dispatch_emit_ctx(&ctx, stack);
+        self.linetype_source = previous;
         if !matches!(self.origin_path, OriginPath::Off) && !cad_kernel::is_insert(e) {
             self.record_origin(start, c, cad_kernel::dxftype_name(e), eff_layer);
         }
@@ -3803,18 +3859,16 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
+                let is_dashed = !crate::render::is_solid_linetype_name(lt_name);
+                let stroke_width = wide_dash::stroke_width(lp, is_dashed);
                 if let Some(max_w) = lwpolyline_filled_vertex_width(lp) {
-                    let is_dashed = !lt_name.is_empty()
-                        && !lt_name.eq_ignore_ascii_case("continuous")
-                        && !lt_name.eq_ignore_ascii_case("bylayer");
-                    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
                     // An unevenly scaled line is outlined in its own plane, then both edges move.
                     let (path, edges, width_scale, px_scale) = match uneven_stretch(&spec.plane) {
                         Some(longest) => (Mat4::IDENTITY, spec.plane, 1.0, self.px_per_unit * longest),
                         None => (spec.plane, Mat4::IDENTITY, mat_scale, px_scale),
                     };
                     // `px_scale` already holds the scale of the block.
-                    if !(use_cw && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
+                    if !(stroke_width > 0.0 && is_dashed) && (px_scale <= 0.0 || max_w * px_scale >= 0.75) {
                         let wverts =
                             tessellate_wide_lwpolyline_world(lp, &path, width_scale, px_scale);
                         if !is_dashed
@@ -3825,8 +3879,21 @@ impl<'a> RichBuildCtx<'a> {
                         {
                             return;
                         }
+                        let dashes = if is_dashed {
+                            self.dashed_vertices(&wverts, lp.is_closed, &edges, style_id)
+                        } else {
+                            Ok(None)
+                        };
+                        let (wverts, fallback) = match dashes {
+                            Ok(Some(cut)) => (cut, None),
+                            Ok(None) => (wverts, None),
+                            Err(reason) => (wverts, Some(reason)),
+                        };
                         let quads = build_var_width_quads(&wverts, lp.is_closed);
                         if !quads.is_empty() {
+                            if let Some(reason) = fallback {
+                                self.wide_dash_fallbacks.record(reason);
+                            }
                             let contours: Vec<Vec<[f64; 2]>> = quads
                                 .into_iter()
                                 .map(|q| q.into_iter().map(|(x, y)| edges.apply_xy(x, y).into()).collect())
@@ -3846,16 +3913,11 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let world_pts =
                     crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                let cw_world = if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
-                    lp.constant_width.abs() * mat_scale
-                } else {
-                    0.0
-                };
                 self.emit_polyline_with_linetype(
                     world_pts,
                     lp.is_closed,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
-                        .with_constant_width(cw_world),
+                        .with_constant_width(stroke_width * mat_scale),
                 );
             }
             EntityType::Polyline2D(p) => {
@@ -4614,7 +4676,8 @@ impl<'a> RichBuildCtx<'a> {
                             );
                         }
                     } else {
-                        let eff = crate::effective_dim(self.doc, d, mat_scale);
+                        let scale = cad_scene_ir::dimension_insert_scale(d, &mat);
+                        let eff = crate::effective_dim(self.doc, d, scale);
                         let shown = eff.shown_text;
                         if !shown.is_empty() {
                             if let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(d) {
@@ -4974,7 +5037,8 @@ impl<'a> RichBuildCtx<'a> {
         }
         let rotation = super::text_layout::mtext_rotation(m);
         let (sr, cr) = rotation.sin_cos();
-        let mrot = effective_text_rot_wcs(rotation, m.normal, &mat);
+        // Use the same WCS baseline and parent transform as the run anchors below.
+        let mrot = effective_text_rot(rotation, 1.0, &mat);
         let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
@@ -6145,9 +6209,12 @@ fn normalize_layout<'a>(
         }),
         next_label_group: 0,
         viewport_rendered: false,
+        wide_dash_fallbacks: WideDashFallbacks::default(),
         unsupported_count: 0,
         unsupported_kinds: Vec::new(),
         complex_linetype_texts: 0,
+        linetype_rep_limits: Default::default(),
+        linetype_source: Handle::NULL,
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
@@ -6237,10 +6304,12 @@ fn normalize_layout<'a>(
         has_image: prepared.has_image,
         has_underlay: prepared.has_underlay,
         viewport_rendered: ctx.viewport_rendered,
+        wide_dash_fallbacks: ctx.wide_dash_fallbacks,
         unsupported_count: ctx.unsupported_count,
         unsupported_kinds: ctx.unsupported_kinds,
         used_draworder,
         complex_linetype_texts: ctx.complex_linetype_texts,
+        linetype_rep_limits: ctx.linetype_rep_limits,
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
@@ -6360,6 +6429,7 @@ fn compile_block_proto(
             1.0
         };
         strokes.push(ProtoStroke {
+            handle: c.handle,
             pts,
             closed,
             layer: c.layer.clone(),
@@ -7352,11 +7422,14 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
                 wpts.push([wx, wy]);
             }
             if finite && wpts.len() >= 2 {
+                // Cached block strokes bypass the normal entity visit.
+                let previous = std::mem::replace(&mut self.ctx.linetype_source, st.handle);
                 self.ctx.emit_polyline_with_linetype(
                     wpts,
                     st.closed,
                     PolylineStyle::new(style_id, &lt_name, st.lt_scale, clip_id),
                 );
+                self.ctx.linetype_source = previous;
             }
         }
         true
@@ -7674,6 +7747,9 @@ pub fn build_rich_scene_ir(
 }
 
 #[cfg(test)]
+mod wide_dash_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -7753,9 +7829,12 @@ mod tests {
             trace_path: Vec::new(),
             next_label_group: 0,
             viewport_rendered: false,
+            wide_dash_fallbacks: WideDashFallbacks::default(),
             unsupported_count: 0,
             unsupported_kinds: Vec::new(),
             complex_linetype_texts: 0,
+            linetype_rep_limits: Default::default(),
+            linetype_source: Handle::NULL,
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,
@@ -8286,5 +8365,100 @@ mod tests {
             1,
             "20-line 2px block must collapse to 1 closed HLOD proxy quad while 60k offscreen lines are R-Tree culled"
         );
+    }
+
+    /// Visits one `IMAGE` through the real `visit_entity` walk (nested depth, affine, clip id).
+    fn visit_raster_image(ctx: &mut RichBuildCtx<'_>, img: acadrust::entities::RasterImage, mat: &Mat4) {
+        let walk = WalkCtx {
+            mat,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: Some(5),
+            depth: 3,
+        };
+        let mut stack = Vec::new();
+        ctx.visit_entity(&EntityType::RasterImage(img), walk, &mut stack);
+    }
+
+    /// `(pixel world size, pixel count)` spanning micro (sub-nanometre) to mega (1e9 unit) images.
+    const RASTER_SCALE_CASES: [(f64, f64); 4] = [(1e-9, 4.0), (1.0, 10.0), (25.0, 64.0), (1e9, 2.0)];
+
+    fn scaled_raster_image(file_path: &str, pixel: f64, count: f64) -> acadrust::entities::RasterImage {
+        let mut img = acadrust::entities::RasterImage::new(file_path, Vector3::new(-3.0, 7.0, 0.0), count, count);
+        img.set_pixel_size(pixel);
+        img
+    }
+
+    #[test]
+    fn raster_image_show_flag_off_emits_nothing_and_is_not_degraded() {
+        let doc = CadDocument::new();
+        let nested = Mat4::translation(1e6, -2e6, 0.0).mul(&Mat4::scale(-0.5, 2.0, 1.0));
+        for decode in [false, true] {
+            for &(pixel, count) in &RASTER_SCALE_CASES {
+                for mat in [Mat4::IDENTITY, nested] {
+                    let mut ctx = test_context(&doc);
+                    ctx.decode_rasters = decode;
+                    let mut img = scaled_raster_image("hidden.png", pixel, count);
+                    // Group code 70 = 0b1110: every other display bit set, only SHOW_IMAGE cleared.
+                    img.flags = acadrust::entities::ImageDisplayFlags::SHOW_NOT_ALIGNED
+                        | acadrust::entities::ImageDisplayFlags::USE_CLIPPING_BOUNDARY
+                        | acadrust::entities::ImageDisplayFlags::TRANSPARENCY_ON;
+                    assert!(!img.is_visible());
+                    visit_raster_image(&mut ctx, img, &mat);
+                    assert!(
+                        ctx.primitives.is_empty(),
+                        "hidden IMAGE (decode={decode}, pixel={pixel}) must emit no raster or placeholder"
+                    );
+                    assert_eq!((ctx.unsupported_count, ctx.raster_quads), (0, 0));
+                    assert!(ctx.unsupported_kinds.is_empty());
+                    assert!(ctx.raster_cache.is_empty(), "hidden IMAGE must not be decoded");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_on_keeps_placeholder_for_unresolved_file() {
+        let doc = CadDocument::new();
+        for &(pixel, count) in &RASTER_SCALE_CASES {
+            let mut ctx = test_context(&doc);
+            let img = scaled_raster_image("missing.png", pixel, count);
+            assert!(img.is_visible(), "RasterImage::new defaults to SHOW_IMAGE");
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            assert_eq!(ctx.unsupported_kinds, ["IMAGE"], "pixel={pixel}");
+            assert!(ctx.primitives.iter().any(|p| matches!(
+                p,
+                RichPrimitive::StrokePolyline { closed: true, clip_id: Some(5), .. }
+            )));
+        }
+    }
+
+    #[test]
+    fn raster_image_show_flag_gates_decoded_raster_quad() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_show_image_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shown.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&png).unwrap();
+        let parent = dir.join("sheet.dxf");
+        let doc = CadDocument::new();
+        let png_str = png.to_string_lossy().into_owned();
+        for show in [true, false] {
+            let mut ctx = test_context(&doc);
+            ctx.parent_path = &parent;
+            ctx.decode_rasters = true;
+            let mut img = scaled_raster_image(&png_str, 2.5, 4.0);
+            img.set_visible(show);
+            visit_raster_image(&mut ctx, img, &Mat4::IDENTITY);
+            let quads = ctx
+                .primitives
+                .iter()
+                .filter(|p| matches!(p, RichPrimitive::RasterQuad(_)))
+                .count();
+            assert_eq!((quads, ctx.raster_quads), if show { (1, 1) } else { (0, 0) }, "show={show}");
+            assert_eq!(ctx.primitives.len(), quads, "no placeholder next to a decoded or hidden IMAGE");
+            assert_eq!(ctx.unsupported_count, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
