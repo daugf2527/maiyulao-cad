@@ -515,3 +515,43 @@ fn query_canteen_hatch_keeps_an_edge_sharing_loop_out_of_the_holes() {
         assert_eq!((&hole["role"], &hole["parent_index"]), (&json!("hole"), &json!(5)), "{hole}");
     }
 }
+
+/// A HATCH loop that runs out and back along one line encloses nothing (#1153). Inside or
+/// outside the fill, it adds no length, keeps its stored loop, and clears `exact`.
+#[test]
+fn query_hatch_perimeter_skips_collapsed_straight_loops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let path_of = |pts: &[[f64; 2]]| {
+        let mut boundary = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        let corners = pts.iter().map(|&[x, y]| Vector2::new(x, y)).collect();
+        boundary.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(corners, true)));
+        boundary
+    };
+    let square = [[0., 0.], [100., 0.], [100., 100.], [0., 100.]];
+    for (name, line) in [
+        ("inside", [[20., 50.], [80., 50.], [50., 50.]]),
+        ("outside", [[200., 50.], [300., 50.], [250., 50.]]),
+    ] {
+        let path = dir.path().join(format!("{name}.dxf"));
+        let mut hatch = Hatch::solid();
+        hatch.add_path(path_of(&square));
+        hatch.add_path(path_of(&line));
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Hatch(Box::new(hatch))).expect("add hatch");
+        DxfWriter::new(&doc).write_to_file(&path).expect("write dxf");
+        let path = path.to_str().expect("utf8 path");
+        let args = ["query", path, "--layout", "Model", "--type", "HATCH", "--json"];
+        let with_points = run_cli(&[&args[..], &["--include-points"]].concat());
+        for (points, report) in [(false, run_cli(&args)), (true, with_points)] {
+            let row = &report["entities"][0];
+            let want = json!({ "outer": 400.0, "holes": 0.0, "total": 400.0, "exact": false });
+            assert_eq!(row["perimeter"], want, "{name}: {row}");
+            assert_eq!(row["area"], json!(10000.0), "{name}: {row}");
+            if points {
+                let loops = row["hatch"]["boundary_loops"].as_array().expect("boundary_loops");
+                assert_eq!(loops.len(), 2, "{name}: the collapsed loop stays stored: {row}");
+            }
+        }
+    }
+}

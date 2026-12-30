@@ -117,14 +117,14 @@ struct State {
     replies: Queue,
     control: Queue,
     eof: bool,
-    error: Option<String>,
+    error: Option<CadError>,
     /// Revision saved by the latest `initialize` request; the default until one arrives.
     protocol: McpProtocol,
-    fatal_frame_error: Option<String>,
+    fatal_frame_error: Option<CadError>,
 }
 
 impl State {
-    fn stop(&mut self, reason: String) {
+    fn stop(&mut self, reason: CadError) {
         self.error.get_or_insert(reason);
         for (_, flag) in self.active.drain() {
             flag.store(true, Ordering::Release);
@@ -227,7 +227,7 @@ impl State {
             .push(frame, MAX_CONTROL, MAX_CONTROL_BYTES)
             .is_err()
         {
-            self.stop("MCP stdout control queue saturated".into());
+            self.stop(CadError::runtime("MCP stdout control queue saturated"));
         }
     }
 
@@ -302,7 +302,7 @@ impl Server {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn stop(&self, reason: String) {
+    fn stop(&self, reason: CadError) {
         self.state().stop(reason);
         self.ready.notify_all();
     }
@@ -388,7 +388,9 @@ impl Server {
             }
             let fatal = fatal_reason.is_some();
             if let Some(reason) = fatal_reason {
-                state.fatal_frame_error.get_or_insert(reason);
+                state
+                    .fatal_frame_error
+                    .get_or_insert(CadError::runtime(reason));
                 for (_, flag) in state.active.drain() {
                     flag.store(true, Ordering::Release);
                 }
@@ -482,7 +484,7 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     server: Arc<Server>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     let mut workers = Vec::new();
     for index in 0..mcp_worker_count() {
         let service = server.clone();
@@ -492,17 +494,18 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 if catch_unwind(AssertUnwindSafe(|| inherited.run(|| service.work()))).is_err() {
-                    service.stop("MCP worker panicked".into());
+                    service.stop(CadError::runtime("MCP worker panicked"));
                 }
             });
         match worker {
             Ok(worker) => workers.push(worker),
             Err(e) => {
-                server.stop(format!("MCP worker initialization failed: {e}"));
+                let error = CadError::runtime(format!("MCP worker initialization failed: {e}"));
+                server.stop(error.clone());
                 for worker in workers {
                     let _ = worker.join();
                 }
-                return Err(format!("MCP worker initialization failed: {e}"));
+                return Err(error);
             }
         }
     }
@@ -510,14 +513,14 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
         let service = server.clone();
         let output = scope.spawn(move || {
             if catch_unwind(AssertUnwindSafe(|| service.write(writer))).is_err() {
-                service.stop("MCP writer panicked".into());
+                service.stop(CadError::runtime("MCP writer panicked"));
             }
         });
         server.read(reader);
         let start = Instant::now();
         while !output.is_finished() || workers.iter().any(|w| !w.is_finished()) {
             if server.state().error.is_some() || start.elapsed() >= DRAIN {
-                server.stop("MCP shutdown deadline exceeded".into());
+                server.stop(CadError::runtime("MCP shutdown deadline exceeded"));
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -543,21 +546,21 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
 }
 
 #[cfg(unix)]
-pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), CadError> {
     let server = Arc::new(Server::with_config(config));
     let stopped = || {
         let signal = server.clone();
         move || signal.state().error.is_some()
     };
     let input = InterruptiblePipe::new(io::stdin(), stopped(), None)
-        .map_err(|e| format!("MCP stdin setup failed: {e}"))?;
+        .map_err(|e| CadError::runtime(format!("MCP stdin setup failed: {e}")))?;
     let mut output = InterruptiblePipe::new(io::stdout(), stopped(), Some(WRITE_TIMEOUT))
-        .map_err(|e| format!("MCP stdout setup failed: {e}"))?;
+        .map_err(|e| CadError::runtime(format!("MCP stdout setup failed: {e}")))?;
     serve(&mut io::BufReader::new(input), &mut output, server)
 }
 
 #[cfg(not(unix))]
-pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), CadError> {
     let server = Arc::new(Server::with_config(config));
     let mut reader = io::BufReader::new(io::stdin());
     let mut writer = io::stdout();
@@ -859,7 +862,9 @@ mod tests {
         });
         drop(state);
         service.write(&mut Broken);
-        assert!(service.state().error.is_some());
+        let error = service.state().error.clone().unwrap();
+        assert_eq!(error.code(), CadErrorCode::RuntimeError);
+        assert!(error.to_string().starts_with("MCP stdout write failed: "));
         assert!(flag.load(Ordering::Acquire));
         assert!(service.state().jobs.is_empty());
     }

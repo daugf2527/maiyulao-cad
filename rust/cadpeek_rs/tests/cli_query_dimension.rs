@@ -140,3 +140,54 @@ fn query_dimension_exports_structured_geometry_and_typed_block_graphics() {
     assert!(rows_no.iter().all(|r| r["points"].as_array().unwrap().is_empty()));
     assert!(rows_no.iter().all(|r| r.get("dimension").is_none()));
 }
+
+#[test]
+fn rotated_parent_keeps_both_endpoints_of_a_dimension_stroke() {
+    use acadrust::entities::Insert;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let mut doc = CadDocument::new();
+    let mut add_block = |name: &str| {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        block.flags.anonymous = name.starts_with('*');
+        let handle = block.handle;
+        doc.block_records.add(block).unwrap();
+        handle
+    };
+    let graphics = add_block("*D1");
+    let parent = add_block("PARENT");
+    let mut line = Line::from_coords(0., 100., 0., 100., 0., 0.);
+    line.common.owner_handle = graphics;
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(10., 0., 0.));
+    dim.base.block_name = "*D1".into();
+    let mut entity = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+    entity.common_mut().owner_handle = parent;
+    doc.add_entity(entity).unwrap();
+    let mut insert = Insert::new("PARENT", Vector3::new(200., 200., 0.));
+    insert.rotation = std::f64::consts::FRAC_PI_4;
+    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let path = dir.path().join("rotated.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let count = |window| {
+        let out = run_cli(&[
+            "query",
+            path.to_str().unwrap(),
+            "--type",
+            "DIMENSION",
+            "--no-rotate",
+            "--bbox",
+            window,
+            "--json",
+        ]);
+        out["entities"].as_array().unwrap().len()
+    };
+    // (0,100) to (100,0) becomes a horizontal line at y = 200 + 100/sqrt(2).
+    assert_eq!(count("129,270,130,271"), 1);
+    assert_eq!(count("270,270,271,271"), 1);
+    // Transforming all four corners of the line's local box would reach y=341.
+    assert_eq!(count("199,340,201,342"), 0);
+}

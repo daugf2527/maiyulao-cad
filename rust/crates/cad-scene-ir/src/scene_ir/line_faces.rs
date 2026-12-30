@@ -41,7 +41,7 @@ pub fn report(
         },
     );
     let mut reasons = collect_scene_input_degradations(scene);
-    if scene.invalid_entities_skipped > 0 || scene.cycle_refs_count > 0 {
+    if scene.cycle_refs_count > 0 && scene.invalid_entities_skipped == 0 {
         reasons.push("skipped_scene_inputs".into());
     }
     let med = median_text_height_world(scene);

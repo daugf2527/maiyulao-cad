@@ -79,7 +79,9 @@ def test_issue_48_dimension_placeholder_dimlfac_empty_and_angular_parity(tmp_pat
         "0\nSECTION\n2\nTABLES\n"
         "0\nTABLE\n2\nDIMSTYLE\n5\nA\n100\nAcDbSymbolTable\n70\n1\n100\nAcDbDimStyleTable\n71\n0\n"
         "0\nDIMSTYLE\n105\nB0\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n"
-        "2\nSCALE_2_5\n70\n0\n144\n2.5\n"
+        # 78 = DIMZIN 8: block-less text follows the style (#1146), so trailing zeros are
+        # suppressed here to keep this test about placeholders and DIMLFAC.
+        "2\nSCALE_2_5\n70\n0\n144\n2.5\n78\n8\n"
         "0\nENDTAB\n"
         "0\nENDSEC\n"
         "0\nSECTION\n2\nENTITIES\n"

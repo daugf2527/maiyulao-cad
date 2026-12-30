@@ -643,7 +643,7 @@ impl<'a> BuildCtx<'a> {
             })
             .collect();
         let bbox = bbox_from_points(&pts)?;
-        if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
+        if self.source_document_id == 0 && (leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox)) {
             if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
