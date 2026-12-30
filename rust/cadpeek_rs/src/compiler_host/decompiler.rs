@@ -975,7 +975,8 @@ struct DimEmitCtx<'a> {
     handle: &'a str,
     layer: &'a str,
     appearance: Appearance,
-    /// `lineweight` / `linetype` options the dimension sets itself.
+    /// The text options of `DimText`, then the `lineweight` / `linetype`
+    /// options the dimension sets itself.
     stroke: &'a str,
     /// The dimension's plane faces -Z (`ocs_mirrored`): its OCS angles read
     /// mirrored in plan view.
@@ -1112,6 +1113,57 @@ fn emit_radial_dim(
     true
 }
 
+/// What a DIMENSION shows as its text and where (#1260): the text override
+/// (DXF 1), the text middle point (DXF 11, OCS, placed by hand when 70 has
+/// bit 128) and the dimension style (DXF 3), as `d.raw` options and record
+/// fields, plus the reasons for `loss_report` of what replay cannot rebuild.
+#[derive(Default)]
+struct DimText {
+    js: String,
+    record: serde_json::Map<String, Value>,
+    lost: Vec<&'static str>,
+}
+
+fn dimension_text(d: &acadrust::entities::Dimension) -> DimText {
+    fn lose(out: &mut DimText, reason: &'static str) {
+        if !out.lost.contains(&reason) {
+            out.lost.push(reason);
+        }
+    }
+    let base = d.base();
+    let mut out = DimText::default();
+    // "" and "<>" both show the measurement, which replay writes by default.
+    if let Some(text) = base.text_override().filter(|s| !s.is_empty() && *s != "<>") {
+        out.record.insert("text_override".into(), json!(text));
+        // The same check `cad.Drawing` applies, so the emitted code never fails.
+        if crate::drawing::check_text(text).is_ok() {
+            let _ = write!(out.js, ", text_override: {}", js_str(text));
+        } else {
+            lose(&mut out, "DIMENSION_TEXT");
+        }
+    }
+    // An unset point (the origin, not placed by hand) means the default place,
+    // which replay computes itself; any other stored point is where the text is.
+    let p = base.text_middle_point;
+    if base.text_user_positioned || p.x != 0.0 || p.y != 0.0 {
+        match crate::dimension_text_middle_wcs(d) {
+            Some((x, y)) => {
+                out.record.insert("text_middle_point".into(), json!([x, y]));
+                let _ = write!(out.js, ", text_middle_point: [{}, {}]", fmt_num(x), fmt_num(y));
+            }
+            None => lose(&mut out, "DIMENSION_TEXT"),
+        }
+    }
+    // Replay defines no dimension style but Standard, so another style (and
+    // the text height, arrows and gaps it sets) is not rebuilt.
+    let style = base.style_name.trim();
+    if !style.is_empty() && !style.eq_ignore_ascii_case("Standard") {
+        out.record.insert("style".into(), json!(style));
+        lose(&mut out, "DIMENSION_STYLE");
+    }
+    out
+}
+
 pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
@@ -1123,18 +1175,25 @@ pub(super) fn decompile_dimension_entity(
     let normal = d.base().normal;
     let mirrored = ocs_mirrored(normal);
     let start = entities_json.len();
+    let text = dimension_text(d);
+    let opts = format!("{}{}", text.js, style.stroke);
     // A tilted dimension is only recorded: its code goes to a scratch buffer.
     let mut scratch = String::new();
     let mut ctx = DimEmitCtx {
         handle,
         layer,
         appearance: Appearance::new(&d.base().common, style.color),
-        stroke: style.stroke,
+        stroke: &opts,
         mirrored: mirrored == Some(true),
         entities_json: &mut *entities_json,
         code: if mirrored.is_some() { &mut *code } else { &mut scratch },
     };
     let ok = dispatch_dimension(d, &mut ctx);
+    for rec in &mut entities_json[start..] {
+        if let Some(obj) = rec.as_object_mut() {
+            obj.extend(text.record.clone());
+        }
+    }
     if mirrored.is_none() {
         // `cad.Drawing` writes dimensions in plan view only, and flattening a
         // tilted one changes what it measures. Its record keeps the stored
@@ -1957,7 +2016,12 @@ fn emit_single_entity(
                 list.extend(tmp);
             }
             match ok {
-                Ok(()) => ctx.emitted_count += 1,
+                Ok(()) => {
+                    ctx.emitted_count += 1;
+                    for reason in dimension_text(d.as_ref()).lost {
+                        ctx.skip(reason);
+                    }
+                }
                 Err(reason) => ctx.skip(reason),
             }
         }

@@ -387,7 +387,7 @@ pub(super) fn apply(
     Ok(())
 }
 
-pub(super) fn check_text(s: &str) -> Result<(), String> {
+pub(crate) fn check_text(s: &str) -> Result<(), String> {
     if s.is_empty() || s.encode_utf16().count() > 255 || s.chars().any(char::is_control) {
         return Err("expected 1..255 printable UTF-16 units".into());
     }
