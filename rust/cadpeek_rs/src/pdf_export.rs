@@ -3138,6 +3138,14 @@ mod tests {
         ));
         let mut dashed = poly.clone();
         dashed.common.linetype = "DASHED".into();
+        let (_, vector, indices) = build(dashed.clone());
+        assert!(indices.is_empty());
+        // PLINEGEN off: the arc and the line each start their own pattern (#1243).
+        assert!(matches!(vector.as_slice(), [
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+        ]));
+        dashed.plinegen = true;
         let (_, vector, indices) = build(dashed);
         assert!(indices.is_empty());
         assert!(matches!(vector.as_slice(), [RichPrimitive::StrokePolyline { force_solid: false, .. }]));

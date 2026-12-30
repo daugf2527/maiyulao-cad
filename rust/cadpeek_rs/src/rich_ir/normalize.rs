@@ -738,11 +738,18 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
         lp.vertices.push(lv);
     }
     lp.is_closed = p.flags.is_closed();
+    lp.plinegen = polyline2d_plinegen(p);
     lp.normal = p.normal;
     lp.elevation = p.elevation;
     lp.common = p.common.clone();
     lwpolyline_filled_vertex_width(&lp)?;
     Some(lp)
+}
+
+/// Linetype generation (PLINEGEN) of a 2D `POLYLINE`: group 70 bit 128, the bit an
+/// `LWPOLYLINE` keeps as `plinegen`.
+fn polyline2d_plinegen(p: &acadrust::entities::Polyline2D) -> bool {
+    p.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
 }
 
 /// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
@@ -2053,6 +2060,34 @@ impl<'a> RichBuildCtx<'a> {
             let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
             self.emit_polyline_with_linetype(points, closed, style);
             self.attach_last_bezier_cubics(index, cubics);
+        }
+    }
+
+    /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
+    ///
+    /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
+    /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
+    /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
+    /// one pattern runs on along the whole polyline. A continuous linetype looks the same either
+    /// way, so it keeps one path and its joins. Zero-length segments draw nothing either way.
+    fn emit_planar_polyline(
+        &mut self,
+        spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
+        px_scale: f64,
+        plinegen: bool,
+        style: PolylineStyle<'_>,
+    ) {
+        use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
+        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
+        if plinegen || one_segment || crate::render::is_solid_linetype_name(style.lt_name) {
+            let pts = sample_planar_bulge_world(spec, px_scale);
+            self.emit_polyline_with_linetype(pts, spec.closed, style);
+        } else {
+            for run in sample_planar_bulge_world_segments(spec, px_scale) {
+                if run.iter().any(|p| *p != run[0]) {
+                    self.emit_polyline_with_linetype(run, false, style);
+                }
+            }
         }
     }
 
@@ -4019,11 +4054,10 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let world_pts =
-                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    world_pts,
-                    lp.is_closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    lp.plinegen,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
                         .with_constant_width(stroke_width * mat_scale),
                 );
@@ -4046,10 +4080,10 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    wpts,
-                    spec.closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    polyline2d_plinegen(p),
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
@@ -7956,6 +7990,9 @@ pub fn build_rich_scene_ir(
 
 #[cfg(test)]
 mod wide_dash_tests;
+
+#[cfg(test)]
+mod plinegen_tests;
 
 #[cfg(test)]
 mod tests {

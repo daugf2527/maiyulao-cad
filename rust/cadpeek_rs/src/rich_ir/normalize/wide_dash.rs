@@ -100,6 +100,10 @@ impl RichBuildCtx<'_> {
 }
 
 /// Keep a single phase across vertices, bulge samples and the closing edge.
+/// Only polylines whose widths vary come here. AutoCAD documents that linetype
+/// generation (PLINEGEN) does not apply to tapered segments, so this path keeps
+/// one phase whatever the flag says; the thin and evenly wide stroke path is the
+/// one that restarts the pattern at each vertex when PLINEGEN is off.
 /// Zero-width intervals leave gaps in the existing trapezoid union, including
 /// where multiple dashes overlap at a sharp turn.
 fn split_dashes(
