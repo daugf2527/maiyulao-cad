@@ -220,19 +220,27 @@ fn angular_3pt_radians(da3: &acadrust::entities::DimensionAngular3Pt) -> Option<
             .then(|| v.y.atan2(v.x))
     };
     let first = planar_angle(da3.first_point)?;
+    // Counter-clockwise sweep from the first ray to the second; the other sector is `TAU - sweep`.
     let sweep = (planar_angle(da3.second_point)? - first).rem_euclid(TAU);
     if sweep == 0.0 || sweep >= TAU {
         return None;
     }
-    let reflex = TAU - sweep;
-    let reflex_selected = match planar_angle(da3.definition_point) {
-        Some(arc) => (arc - first).rem_euclid(TAU) > sweep,
+    let other = TAU - sweep;
+    Some(match planar_angle(da3.definition_point) {
+        Some(arc) if (arc - first).rem_euclid(TAU) > sweep => other,
+        Some(_) => sweep,
+        // No arc direction: the stored group 42 picks the closer of the minor and major sectors
+        // (independent of ray order); an unusable value (NaN, negative sentinel) keeps the minor.
         None => {
+            let (minor, major) = (sweep.min(other), sweep.max(other));
             let stored = da3.base.actual_measurement;
-            stored.is_finite() && (stored - reflex).abs() < (stored - sweep).abs()
+            if stored.is_finite() && (stored - major).abs() < (stored - minor).abs() {
+                major
+            } else {
+                minor
+            }
         }
-    };
-    Some(if reflex_selected { reflex } else { sweep })
+    })
 }
 
 /// Extract canonical `DimensionGeometry` (definition points, measurement axis, angle,
@@ -762,11 +770,25 @@ mod tests {
         assert!((dimension_measurement(&Dimension::Angular3Pt(d.clone())) - 270.0).abs() < 1e-9);
         d.base.actual_measurement = 0.5 * std::f64::consts::PI;
         assert!((dimension_measurement(&Dimension::Angular3Pt(d.clone())) - 90.0).abs() < 1e-9);
-        // Unusable group 42 (unmeasured sentinel / NaN) falls back to the minor sector.
-        for stored in [-1.0, f64::NAN] {
-            d.base.actual_measurement = stored;
-            let got = dimension_measurement(&Dimension::Angular3Pt(d.clone()));
-            assert!((got - 90.0).abs() < 1e-9, "stored {stored}: {got}");
+        // Unusable group 42 (unmeasured sentinel / NaN) falls back to the minor sector, whichever
+        // way round the rays are stored (up->right sweeps 270 counter-clockwise, right->up 90).
+        let mut swapped = DimensionAngular3Pt::new(o, right, up);
+        swapped.definition_point = o;
+        for stored in [-1.0, f64::NAN, f64::INFINITY] {
+            for dim in [&mut d, &mut swapped] {
+                dim.base.actual_measurement = stored;
+                let got = dimension_measurement(&Dimension::Angular3Pt(dim.clone()));
+                assert!((got - 90.0).abs() < 1e-9, "stored {stored}: {got}");
+            }
+        }
+        // A usable group 42 selects the same sector regardless of ray order.
+        for (stored, expected) in [
+            (1.5 * std::f64::consts::PI, 270.0),
+            (0.5 * std::f64::consts::PI, 90.0),
+        ] {
+            swapped.base.actual_measurement = stored;
+            let got = dimension_measurement(&Dimension::Angular3Pt(swapped.clone()));
+            assert!((got - expected).abs() < 1e-9, "swapped stored {stored}: {got}");
         }
     }
 
