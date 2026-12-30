@@ -1916,22 +1916,33 @@ pub struct DocCacheEntry {
     pub cached: Arc<CachedCadDoc>,
 }
 
+struct WeakDocSlot {
+    canon_path: String,
+    raw_path: String,
+    version: FileVersion,
+    pdf_scope: PdfLoadScope,
+    weak: std::sync::Weak<CachedCadDoc>,
+}
+
 #[derive(Default)]
-pub struct DocLruCache(crate::cache_version::BudgetCache<DocCacheEntry>);
+pub struct DocLruCache {
+    strong: crate::cache_version::BudgetCache<DocCacheEntry>,
+    live: Vec<WeakDocSlot>,
+}
 
 impl std::ops::Deref for DocLruCache {
     type Target = crate::cache_version::BudgetCache<DocCacheEntry>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.strong
     }
 }
 
 impl std::ops::DerefMut for DocLruCache {
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.strong
     }
 }
 
@@ -1952,7 +1963,56 @@ impl crate::cache_version::CacheEntry for DocCacheEntry {
 
 impl DocLruCache {
     pub fn new() -> Self {
-        Self(crate::cache_version::BudgetCache::new())
+        Self {
+            strong: crate::cache_version::BudgetCache::new(),
+            live: Vec::new(),
+        }
+    }
+
+    fn prune_live(&mut self) {
+        self.live.retain(|s| s.weak.strong_count() > 0);
+    }
+
+    pub fn known_version(&mut self, raw_path: &str, canon_path: &str) -> Option<FileVersion> {
+        if let Some(v) = self
+            .strong
+            .entries
+            .iter()
+            .find(|e| e.canon_path == canon_path && e.raw_path == raw_path)
+            .map(|e| e.version)
+        {
+            return Some(v);
+        }
+        self.prune_live();
+        self.live
+            .iter()
+            .rev()
+            .find(|s| s.canon_path == canon_path && s.raw_path == raw_path)
+            .map(|s| s.version)
+    }
+
+    pub fn record_live(&mut self, entry: &DocCacheEntry) {
+        self.prune_live();
+        self.live.retain(|s| {
+            let same_file = s.canon_path == entry.canon_path || s.raw_path == entry.raw_path;
+            !(same_file && (s.pdf_scope == entry.pdf_scope || entry.pdf_scope == PdfLoadScope::AllPages))
+        });
+        self.live.push(WeakDocSlot {
+            canon_path: entry.canon_path.clone(),
+            raw_path: entry.raw_path.clone(),
+            version: entry.version,
+            pdf_scope: entry.pdf_scope,
+            weak: Arc::downgrade(&entry.cached),
+        });
+    }
+
+    pub fn insert_doc(&mut self, entry: DocCacheEntry, budget: usize) -> Vec<DocCacheEntry> {
+        if budget > 0 {
+            self.record_live(&entry);
+        } else {
+            self.live.clear();
+        }
+        self.strong.insert_with_budget(entry, budget)
     }
 
     pub fn get_matching(
@@ -1963,15 +2023,25 @@ impl DocLruCache {
         pdf_scope: PdfLoadScope,
     ) -> Option<Arc<CachedCadDoc>> {
         // Decode context can depend on the directory used to open a symlink.
-        let entry = self.promote(|e| {
+        if let Some(entry) = self.strong.promote(|e| {
             e.canon_path == canon_path
                 && e.raw_path == raw_path
                 && e.version.same_content(version)
-                && (e.pdf_scope == pdf_scope
-                    || e.pdf_scope == PdfLoadScope::AllPages)
+                && (e.pdf_scope == pdf_scope || e.pdf_scope == PdfLoadScope::AllPages)
+        }) {
+            entry.version = version;
+            return Some(Arc::clone(&entry.cached));
+        }
+        self.prune_live();
+        let slot = self.live.iter_mut().rev().find(|s| {
+            s.canon_path == canon_path
+                && s.raw_path == raw_path
+                && s.version.same_content(version)
+                && (s.pdf_scope == pdf_scope || s.pdf_scope == PdfLoadScope::AllPages)
         })?;
-        entry.version = version;
-        Some(Arc::clone(&entry.cached))
+        let hit = slot.weak.upgrade()?;
+        slot.version = version;
+        Some(hit)
     }
 }
 
@@ -1999,18 +2069,30 @@ pub fn doc_cache_contains_path_for_test(path_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Pressure-triggered eviction: drop idle strong cache entries while preserving live `Weak`
+/// handles so concurrent requests continue sharing already-allocated oversized documents.
+pub fn evict_idle_cad_doc_cache() {
+    let evicted = CORE_DOC_CACHE
+        .get()
+        .map(|m| {
+            let mut lru = lock_doc_cache(m);
+            lru.prune_live();
+            lru.strong.evict_idle()
+        })
+        .unwrap_or_default();
+    trim_evicted_doc_entries(evicted);
+}
+
 pub fn clear_cad_doc_cache() {
     let evicted = CORE_DOC_CACHE
         .get()
-        .map(|m| lock_doc_cache(m).clear())
+        .map(|m| {
+            let mut lru = lock_doc_cache(m);
+            lru.live.clear();
+            lru.strong.clear()
+        })
         .unwrap_or_default();
-    let large_evicted = evicted
-        .iter()
-        .any(|e| e.est_bytes >= TRIM_EVICT_THRESHOLD_BYTES);
-    drop(evicted);
-    if large_evicted {
-        maybe_trim_heap(60_000);
-    }
+    trim_evicted_doc_entries(evicted);
 }
 
 pub fn load_cad_doc_cached_with_hit(path_str: &str) -> Result<(Arc<CachedCadDoc>, bool), String> {
@@ -2530,7 +2612,7 @@ pub fn load_cad_doc_for_layout_cached(
 
 fn doc_cache() -> &'static Mutex<DocLruCache> {
     CORE_DOC_CACHE.get_or_init(|| {
-        cad_runtime::memory_budget::register_cache_eviction_hook(clear_cad_doc_cache);
+        cad_runtime::memory_budget::register_cache_eviction_hook(evict_idle_cad_doc_cache);
         Mutex::new(DocLruCache::new())
     })
 }
@@ -2578,7 +2660,7 @@ pub fn inject_cached_cad_doc(
         .into_owned();
     let raw_path = path.to_string_lossy().into_owned();
     let (cached, est_bytes) = build_cached_cad_doc(path, doc, probe)?;
-    let evicted = lock_doc_cache(cache).insert_with_budget(
+    let evicted = lock_doc_cache(cache).insert_doc(
         DocCacheEntry {
             canon_path,
             raw_path,
@@ -2612,9 +2694,7 @@ fn load_versioned_doc_inner(
         if fs::canonicalize(path).ok().as_ref() != Some(&canonical) {
             continue;
         }
-        let previous = lock_doc_cache(cache).entries.iter()
-            .find(|e| e.canon_path == canon_path && e.raw_path == path_str)
-            .map(|e| e.version);
+        let previous = lock_doc_cache(cache).known_version(path_str, &canon_path);
         let version = FileVersion::read(path, known.or(previous))?;
         if budget != 0 {
             let mut lru = lock_doc_cache(cache);
@@ -2631,18 +2711,20 @@ fn load_versioned_doc_inner(
         let (doc, probe) = loaded?;
         let (cached, est_bytes) = build_cached_cad_doc(path, Arc::new(doc), probe)?;
         let evicted = {
+            let entry = DocCacheEntry {
+                canon_path,
+                raw_path: path_str.to_owned(),
+                version,
+                pdf_scope,
+                est_bytes,
+                cached: Arc::clone(&cached),
+            };
             let mut lru = lock_doc_cache(cache);
             if generation != lru.generation {
+                // An explicit `clear_cad_doc_cache()` ran while loading: never resurrect into `live`.
                 Vec::new()
             } else {
-                lru.insert_with_budget(DocCacheEntry {
-                    canon_path,
-                    raw_path: path_str.to_owned(),
-                    version,
-                    pdf_scope,
-                    est_bytes,
-                    cached: Arc::clone(&cached),
-                }, budget)
+                lru.insert_doc(entry, budget)
             }
         };
         drop(_guard);
@@ -3311,5 +3393,46 @@ mod tests {
         .unwrap();
         assert!(Arc::strong_count(&fallback) >= 1);
         assert!(doc_cache_contains_path_for_test(missing.to_str().unwrap()));
+    }
+
+    #[test]
+    fn doc_lru_cache_shares_live_weak_handle_when_entry_exceeds_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.dxf");
+        fs::write(&path, b"0\nEOF\n").unwrap();
+        let canon = fs::canonicalize(&path).unwrap().to_string_lossy().into_owned();
+        let raw = path.to_string_lossy().into_owned();
+        let version = FileVersion::read(&path, None).unwrap();
+        let (cached, _) = build_cached_cad_doc(&path, Arc::new(CadDocument::new()), ProbeInfo::default()).unwrap();
+
+        let mut lru = DocLruCache::new();
+        let evicted = lru.insert_doc(
+            DocCacheEntry {
+                canon_path: canon.clone(),
+                raw_path: raw.clone(),
+                version,
+                pdf_scope: PdfLoadScope::AllPages,
+                est_bytes: 1024,
+                cached: Arc::clone(&cached),
+            },
+            128,
+        );
+        assert_eq!(evicted.len(), 1);
+        drop(evicted);
+        assert!(lru.entries.is_empty(), "oversized entry must not stay in strong cache");
+        assert_eq!(lru.known_version(&raw, &canon), Some(version));
+
+        // Simulate pressure eviction clearing strong cache while caller still holds `cached`.
+        lru.prune_live();
+        let _ = lru.strong.clear();
+        let hit = lru
+            .get_matching(&raw, &canon, version, PdfLoadScope::AllPages)
+            .expect("live Weak handle must be upgraded");
+        assert!(Arc::ptr_eq(&hit, &cached));
+
+        drop(hit);
+        drop(cached);
+        assert_eq!(lru.known_version(&raw, &canon), None);
+        assert!(lru.live.is_empty());
     }
 }

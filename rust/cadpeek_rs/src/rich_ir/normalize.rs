@@ -396,9 +396,10 @@ impl<'a> PreparedLayout<'a> {
                     let (x, y) = anno.apply(x, y);
                     if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
                 });
-                if let Some(eb) = page_box.or_else(|| crate::geometry_core::annotated_entity_bbox(
+                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(
                     doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                )) {
+                ), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
+                if let Some(eb) = eb_opt {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
                 }
@@ -895,7 +896,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             continue;
         };
         if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-            if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
                 ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
             ) {
                 if let Some(pos) = boxes.iter().position(|&b| {
@@ -935,7 +936,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 boxes.extend(xboxes);
             }
         } else if !ctx.underlay_pages.is_empty() {
-            if let (Some(old_eb), Some(new_eb)) = (
+            if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
                 crate::geometry_core::annotated_entity_bbox(
                     ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
                 ),
@@ -1215,7 +1216,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             false,
                         )
                     } else {
-                        crate::geometry_core::annotated_entity_bbox(
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
                             &xr.doc,
                             xe,
                             &blk_bboxes,
@@ -1224,7 +1225,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             1.0,
                             0.0,
                             false,
-                        )
+                        ))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));
@@ -8215,6 +8216,7 @@ mod tests {
         let doc = CadDocument::new();
         let mut ctx = test_context(&doc);
         ctx.decode_rasters = true;
+        ctx.in_underlay_page = true;
         let page = Arc::new(two_pixels());
         ctx.raster_cache.insert(page.source_path.clone(), Some(Arc::clone(&page)));
         let style = ctx.intern_fixed_style("0", [0, 0, 0]);
@@ -8254,6 +8256,15 @@ mod tests {
         unknown.emit_raster_image_or_placeholder(&img("pdf-image:2x1:cd"), identity, 255, "0", style, None);
         assert_eq!((unknown.raster_quads, unknown.unsupported_count), (0, 1));
         assert!(!unknown.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
+
+        // A host drawing outside an underlay page must never resolve `pdf-image:...` from memory.
+        let mut host = test_context(&doc);
+        host.decode_rasters = true;
+        host.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = host.intern_fixed_style("0", [0, 0, 0]);
+        host.emit_raster_image_or_placeholder(&img("pdf-image:2x1:ab"), identity, 255, "0", style, None);
+        assert_eq!((host.raster_quads, host.unsupported_count), (0, 1));
+        assert!(!host.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
 
         // The page is in memory, but decoding is off.
         let mut off = test_context(&doc);
