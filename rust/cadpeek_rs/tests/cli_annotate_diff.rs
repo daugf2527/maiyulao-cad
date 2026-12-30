@@ -509,6 +509,86 @@ fn diff_explode_join_is_representation_only() {
     assert!(n >= 1, "diff a c reported no change for a shifted edge");
 }
 
+/// 图层 0 上的 LWPOLYLINE，顶点为 (x, y, bulge)；bulge 为 0 时不写 42 组码
+fn lwpoly_bulged(pts: &[(f64, f64, f64)], closed: bool) -> String {
+    let mut s = format!(
+        "0\nLWPOLYLINE\n8\n0\n90\n{}\n70\n{}\n",
+        pts.len(),
+        u8::from(closed)
+    );
+    for &(x, y, b) in pts {
+        s += &format!("10\n{x:?}\n20\n{y:?}\n");
+        if b != 0.0 {
+            s += &format!("42\n{b:?}\n");
+        }
+    }
+    s
+}
+
+/// #1143：Tier 3 判“直边”必须按拱高 0.5·弦长·|bulge| 与 diff 容差比较，而非写死 |bulge| <= 1e-4。
+/// 100 m 弦上 bulge = 9.9e-5（拱高 4.95 mm）的 LINE → LWPOLYLINE 是真实圆弧编辑，双向都不得
+/// 归为 representation_only；拱高远低于容差的微凸、以及开放多段线末顶点上无对应边的凸度，仍属表示差异。
+#[test]
+fn diff_line_to_micro_bulged_lwpoly_uses_sagitta_tolerance() {
+    const CHORD: f64 = 100_000.0;
+    let tmp = hermetic_tempdir();
+    // 外框让图幅对角线约 108 m，默认容差 ≈ 0.1 mm，与 4.95 mm 拱高拉开数量级
+    let frame = lwpoly_bulged(
+        &[
+            (0.0, -20_000.0, 0.0),
+            (CHORD, -20_000.0, 0.0),
+            (CHORD, 20_000.0, 0.0),
+            (0.0, 20_000.0, 0.0),
+        ],
+        true,
+    );
+    let wall = |pts: &[(f64, f64, f64)]| frame.clone() + &lwpoly_bulged(pts, false);
+    let base = write_dxf(
+        tmp.path(),
+        "line.dxf",
+        PLAIN_HEADER,
+        &(frame.clone() + &line_ent((0.0, 0.0), (CHORD, 0.0))),
+    );
+    let bowed = write_dxf(
+        tmp.path(),
+        "bowed.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 9.9e-5), (CHORD, 0.0, 0.0)]),
+    );
+    let flat = write_dxf(
+        tmp.path(),
+        "flat.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 1e-10), (CHORD, 0.0, 0.0)]),
+    );
+    let trailing = write_dxf(
+        tmp.path(),
+        "trailing.dxf",
+        PLAIN_HEADER,
+        &wall(&[(0.0, 0.0, 0.0), (CHORD, 0.0, 0.5)]),
+    );
+
+    // 反例：4.95 mm 拱高 ≫ 容差，双向都必须进 changes，不得吸收为表示差异
+    for (a, b, tag) in [(&base, &bowed, "line->bowed"), (&bowed, &base, "bowed->line")] {
+        let v = diff_json(a, b);
+        let ro = representation_only(&v);
+        assert!(ro.is_empty(), "{tag}: 4.95 mm arc edit hidden as representation_only: {ro:?}");
+        let n = v["total_changes"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{tag}: total_changes missing: {v}"));
+        assert!(n >= 1, "{tag}: arc edit reported no change: {v}");
+    }
+
+    // 正例：拱高 5e-6 mm 的微凸、开放多段线末顶点凸度（无对应边）都只是 LINE ↔ LWPOLYLINE 表示差异
+    for (b, tag) in [(&flat, "line->flat"), (&trailing, "line->trailing")] {
+        let v = diff_json(&base, b);
+        assert_eq!(v["total_changes"].as_u64(), Some(0), "{tag}: {v}");
+        let ro = representation_only(&v);
+        assert_eq!(ro.len(), 1, "{tag}: representation_only_changes: {ro:?}");
+        assert_eq!(ro[0]["entity_type"], "LWPOLYLINE", "{tag}: {ro:?}");
+    }
+}
+
 /// A single open zigzag and its equivalent LINE entities.
 fn polyline_segments(path: &Path, segments: usize, exploded: bool) {
     use acadrust::entities::{Line, LwPolyline};
@@ -682,4 +762,33 @@ fn diff_reports_linetype_and_lineweight() {
         assert_eq!(found.len(), 1, "{field}: {found:?}");
         assert_eq!(found[0][..2], ["modified", "INSERT"], "{field}: {found:?}");
     }
+}
+
+#[test]
+fn diff_reserves_coincident_geometry_before_tolerance_neighbors() {
+    let tmp = hermetic_tempdir();
+    // The three diagonal offsets land in the same signature cell. Each
+    // extreme is near zero, but the two extremes are outside tolerance.
+    let drawing = |name: &str, offsets: &[f64]| {
+        let mut lines = line_ent((-1., 0.), (999_999., 0.));
+        lines.push_str(&line_ent((1., 0.), (1_000_001., 0.)));
+        for &d in offsets {
+            lines.push_str(&line_ent((d, d), (1_000_000. + d, d)));
+        }
+        write_dxf(tmp.path(), name, PLAIN_HEADER, &lines)
+    };
+    let a = drawing("a.dxf", &[0.4, 0., -0.4]);
+    let b = drawing("b.dxf", &[-0.4, 0.4, 0.]);
+    for (left, right) in [(&a, &a), (&a, &b), (&b, &a)] {
+        let result = diff_json(left, right);
+        assert_eq!(result["unchanged"], 5, "{result}");
+        assert_eq!(result["total_changes"], 0, "{result}");
+    }
+    let moved = drawing("moved.dxf", &[0.4, 0., 0.4]);
+    let result = diff_json(&a, &moved);
+    assert_eq!(result["unchanged"], 4, "{result}");
+    assert_eq!(result["modified"], 1, "{result}");
+    let extra = drawing("extra.dxf", &[0.4, 0., -0.4, 0.]);
+    assert_eq!(diff_json(&a, &extra)["added"], 1);
+    assert_eq!(diff_json(&extra, &a)["removed"], 1);
 }

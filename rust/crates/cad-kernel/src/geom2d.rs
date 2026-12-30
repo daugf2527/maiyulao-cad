@@ -13,6 +13,17 @@ pub fn coord_is_valid(v: f64) -> bool {
     v.is_finite() && v.abs() <= MAX_SAFE_COORD
 }
 
+/// True iff every component of the 3D point `(x, y, z)` passes [`coord_is_valid`].
+///
+/// The single rule behind the loader probe (`invalid_coordinates`) and every geometry
+/// extractor: a stored Z is part of the entity even where plan view never reads it, so a
+/// NaN/Inf/out-of-range Z marks the entity as undefined instead of being silently dropped by
+/// an XY projection.
+#[inline]
+pub fn xyz_is_valid(x: f64, y: f64, z: f64) -> bool {
+    coord_is_valid(x) && coord_is_valid(y) && coord_is_valid(z)
+}
+
 /// Normalize an axis-aligned 2D bounding box `[x0, y0, x1, y1]` so `xmin <= xmax` and `ymin <= ymax`.
 #[inline]
 pub fn normalize_bbox(b: [f64; 4]) -> [f64; 4] {

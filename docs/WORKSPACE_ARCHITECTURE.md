@@ -1,7 +1,7 @@
 # Maiyulao CAD 6-Layer Workspace Split Architecture (#260)
 
-> **Status**: Steps 1–2 landed (`cad-shx` 2,785 LOC; `cad-render-assets` 644 LOC; `cad-runtime` 4,924 LOC; `cad-kernel::request_ctx` 300 LOC); **Step 3.0 Pre-Cut Cleanup landed**; **Step 3A (`cad-scene-ir`, 50,769 LOC) landed** (L2 scene IR, geometry core, text decoding, XREF/proxy loaders, planar topology, scale metrics, text stitching, entity filter, and pure-geometry ACIS/dimension explosion); Steps 3B–6 planned as incremental, zero-breakage PRs.
-> **Scope**: Compile-time & structural acceleration for the pure-Rust workspace rooted at `rust/cadpeek_rs/Cargo.toml` (`v11.7.0`, Rust `1.92+`, resolver `2`).
+> **Status (v13.5.0 Snapshot, 2026-12-30)**: Workspace now has **13 members** (added `cad-vm` 26.3k src LOC and `cad-web` 7.8k src LOC; `maiyulao-cad` 195.8k, `cad-scene-ir` 66.9k, `cad-kernel` 16.4k, `cad-runtime` 6.8k, `cad-enablers` 5.9k, `cad-plugin-api` 4.4k, `cad-shx` 3.2k, `cad-sidecar` 3.0k, `cad-standards` 2.3k, `cad-json-projection` 0.9k, `cad-render-assets` 0.8k) plus `[patch.crates-io]` shims `geo-compat` and `rstar-compat`. `acadrust` now uses our fork with `render-compile` (`fontdue`, `.glb` export, `lisp_probe`, `stroke-OCR` RPC, legacy `cli_schema`/`command_spec`, and 16 hidden CLI aliases have been retired). The detailed tables below preserve the **historical Step 3A baseline** (`v11.7.0`, Rust `1.92+`, resolver `2`) for traceability.
+> **Scope**: Compile-time & structural acceleration for the pure-Rust workspace rooted at `rust/cadpeek_rs/Cargo.toml` (`v13.5.0`, Rust `1.92+`, resolver `2`).
 
 ---
 
@@ -154,7 +154,7 @@ Static scanning of the entire `rust/` tree confirms that **both** features curre
 
 1. **`acadrust/render`** (live in 3 production files + 1 integration test):
    - `rust/crates/cad-shx/src/builtin_shx.rs` (moved from `rich_ir/builtin_shx.rs`): calls `acadrust::render::acadrust_shx()` for the built-in royalty-free Shapes 1.0 byte buffer.
-   - `rust/cadpeek_rs/src/rich_ir/explode_bridge.rs`: calls `acadrust::render::compile` (wireframe mode) as Stage-3 fallback for 3D ACIS `SOLID3D`/`REGION`/`SURFACE`/`BODY` B-rep tessellation and `PDF`/`DWF`/`DGN` Underlay compilation.
+   - `rust/cadpeek_rs/src/rich_ir/explode_bridge.rs`: calls `acadrust::render::compile` (wireframe mode) as Stage-3 fallback for 3D ACIS `SOLID3D`/`REGION`/`SURFACE`/`BODY` B-rep tessellation and `DWF`/`DGN` Underlay compilation. `PDF` underlays are read by `pdf_ingest` (`rich_ir/underlay.rs`).
    - `rust/cadpeek_rs/src/scene_ir/layer_probe.rs`: calls `acadrust::render::compile` for layer-probe geometry verification.
    - `rust/cadpeek_rs/tests/cli_render_missing_glyphs.rs`: writes `acadrust::render::acadrust_shx()` into a temp SHX fixture.
 2. **`acadrust/export`** (live in 1 production module + CLI & MCP):
