@@ -210,6 +210,23 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     pts
 }
 
+/// Net area of the largest connected part of an overlay result, measured exactly like
+/// `BooleanPolygonsResult::area` (each exterior minus its own holes).
+///
+/// A room is a connected region, so the minimum room area is a per-part gate: disjoint parts
+/// that each fall short of it (the t x t wall flesh left at trimmed double-line wall junctions
+/// and outside corners, #1276) are not a room however many of them one face carries.
+fn largest_part_area(result: &BooleanPolygonsResult) -> f64 {
+    result
+        .polygons
+        .iter()
+        .map(|part| {
+            let holes: f64 = part.holes.iter().map(|hole| poly_signed_area(hole).abs()).sum();
+            (poly_signed_area(&part.exterior).abs() - holes).max(0.0)
+        })
+        .fold(0.0, f64::max)
+}
+
 fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
     let shape = result.polygons.first()?;
     let local = |ring: &Vec<[f64; 2]>| geo::LineString::from_iter(
@@ -4347,7 +4364,15 @@ fn extract_rooms_on_layers_with_budget(
             "islands" => enclosed_islands.len(), "used" => budget.max_overlay_work - remaining);
 
         let net_area_cad = net.area;
+        // Gate on the largest connected part, not on the sum: a face whose remainder is only
+        // sub-minimum fragments (junction wall flesh of the outer-skin face) is not a room.
+        // Faces that are kept publish their full canonical difference, so replay is unchanged.
         if net_area_cad < min_room_area_cad {
+            continue;
+        }
+        if largest_part_area(&net) < min_room_area_cad {
+            crate::cad_trace!("rooms.fragments_below_min_area", "face" => f,
+                "parts" => net.polygons.len(), "net" => net_area_cad, "min_area" => min_room_area_cad);
             continue;
         }
 
@@ -4631,6 +4656,77 @@ mod tests {
             assert!(x > 0. && x < 10. && y > 0. && y < 10.);
             assert!(x < 3. || x > 7. || y < 3. || y > 7.);
         }
+    }
+
+    #[test]
+    fn largest_part_area_measures_each_part_net_of_its_own_holes() {
+        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+        let empty = BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
+        assert_eq!(largest_part_area(&empty), 0.);
+        let parts = BooleanPolygonsResult {
+            polygons: vec![
+                OverlayPolygon { exterior: square(0., 0., 1.), holes: Vec::new() },
+                OverlayPolygon { exterior: square(5., 0., 3.), holes: vec![square(6., 1., 1.)] },
+                OverlayPolygon { exterior: square(1e9, 1e9, 2.), holes: Vec::new() },
+            ],
+            area: 1. + 8. + 4.,
+            perimeter: 0.,
+        };
+        assert!((largest_part_area(&parts) - 8.).abs() < 1e-9);
+    }
+
+    /// `rows` x `cols` bays with trimmed 240 mm double-line walls: one outer-skin ring and one
+    /// inner-face ring per room, all drawn as separate LINEs, one name per room (#1276).
+    fn trimmed_wall_grid(rows: usize, cols: usize, bay: f64) -> CadDocument {
+        let t = 240.0;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        let rect = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+            for i in 0..4 {
+                let (a, b) = (c[i], c[(i + 1) % 4]);
+                let mut line = Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0);
+                line.common.layer = "WALL".to_string();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        };
+        rect(&mut doc, -t / 2., -t / 2., cols as f64 * bay + t / 2., rows as f64 * bay + t / 2.);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (x, y) = (c as f64 * bay, r as f64 * bay);
+                rect(&mut doc, x + t / 2., y + t / 2., x + bay - t / 2., y + bay - t / 2.);
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(format!("ROOM{r}{c}"), Vector3::new(x + bay / 2., y + bay / 2., 0.0))
+                        .with_height(300.0),
+                ))
+                .unwrap();
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn trimmed_wall_junction_squares_are_not_an_unnamed_room() {
+        // 2x3: ten 0.0576 m2 junction/corner squares sum to 0.576 m2 > 0.45 m2 (#1276).
+        for (rows, cols) in [(1, 2), (2, 2), (2, 3), (3, 4)] {
+            let doc = trimmed_wall_grid(rows, cols, 3600.0);
+            let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), rows * cols, "{rows}x{cols}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.is_empty()), "{:?}", rep.virtual_rooms);
+            let want = (rows * cols) as f64 * 3.36 * 3.36;
+            let total = rep.virtual_rooms_total_area_m2.unwrap();
+            assert!((total - want).abs() < 0.01, "{rows}x{cols}: total={total} want={want}");
+        }
+    }
+
+    #[test]
+    fn small_connected_room_above_the_minimum_is_still_a_room() {
+        // One 700 x 700 mm room (0.49 m2) in the same trimmed wall: a single connected part
+        // above `min_room_area_m2` must survive the per-part gate.
+        let doc = trimmed_wall_grid(1, 1, 700.0 + 240.0);
+        let rep = extract_virtual_rooms_from_doc(&doc, "small.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
+        assert!((rep.virtual_rooms[0].area_m2.unwrap() - 0.49).abs() < 0.005);
     }
 
     #[test]
