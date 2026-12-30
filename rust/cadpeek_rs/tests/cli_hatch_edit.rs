@@ -1306,3 +1306,101 @@ fn a_boundary_or_fill_beyond_safe_coordinates_is_refused() {
         }
     }
 }
+
+fn saved_as(src: &Path, name: &str, version: acadrust::DxfVersion) -> PathBuf {
+    let mut doc = read(src);
+    doc.version = version;
+    let out = src
+        .with_file_name(name)
+        .with_extension(src.extension().unwrap());
+    write(&doc, &out);
+    out
+}
+
+fn two_colours() -> Value {
+    json!({"name": "LINEAR", "colors": [{"pos": 0, "aci": 1}, {"pos": 1, "aci": 5}]})
+}
+
+/// HATCH gradient codes 450-470 are new in AutoCAD 2004 (AC1018).
+#[test]
+fn a_gradient_needs_ac1018() {
+    use acadrust::DxfVersion::{AC1015, AC1018};
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let entities = json!([
+            hatch(json!({"pattern": "ANSI31"})),
+            {"type": "polyline", "layer": "0", "closed": true, "points": square(2000., 3000.)}
+        ]);
+        let made = create(dir.path(), "made", ext, entities);
+        let old = saved_as(&made, "old", AC1015);
+        let doc = read(&old);
+        assert_eq!(doc.version, AC1015, "{ext}: fixture");
+        let h = only_hatch(&doc);
+        let ring = doc
+            .entities()
+            .find(|e| matches!(e, EntityType::LwPolyline(_)))
+            .map(|e| e.common().handle)
+            .unwrap();
+        let add = |fields: Value| {
+            let mut op = hatch(fields);
+            op["op"] = json!("add");
+            op
+        };
+        let linked = json!({"op": "add", "type": "hatch", "layer": "0",
+            "refs": [hex(ring)], "gradient": two_colours()});
+        for op in [
+            set(&h, json!({"gradient": two_colours()})),
+            add(json!({"gradient": two_colours()})),
+            linked.clone(),
+        ] {
+            refused(&old, json!([op]), "gradient requires AC1018");
+        }
+        let newer = saved_as(&made, "newer", AC1018);
+        let h = only_hatch(&read(&newer));
+        let got = read(&edit(
+            &newer,
+            "set",
+            json!([set(&h, json!({"gradient": two_colours()}))]),
+        ));
+        assert!(only_hatch(&got).gradient_color.enabled, "{ext}");
+        edit(&newer, "added", json!([add(json!({"gradient": two_colours()}))]));
+        edit(&newer, "linked", json!([linked]));
+    }
+}
+
+/// A file that already holds a gradient below AC1018 stays editable: only a
+/// request for a gradient is refused.
+#[test]
+fn a_stored_gradient_does_not_block_other_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = create(
+        dir.path(),
+        "made",
+        "dxf",
+        json!([
+            hatch(json!({"gradient": two_colours()})),
+            {"type": "line", "layer": "0", "start": [2000, 0], "end": [3000, 0]}
+        ]),
+    );
+    let old = saved_as(&made, "old", acadrust::DxfVersion::AC1015);
+    let doc = read(&old);
+    let h = only_hatch(&doc);
+    assert!(h.gradient_color.enabled, "fixture");
+    let line = doc
+        .entities()
+        .find(|e| matches!(e, EntityType::Line(_)))
+        .map(|e| e.common().handle)
+        .unwrap();
+    edit(
+        &old,
+        "moved",
+        json!([{"op": "move", "handle_hex": hex(line), "etype": "LINE", "delta": [5, 0]}]),
+    );
+    edit(&old, "recoloured", json!([set(&h, json!({"color": 3}))]));
+    let got = read(&edit(
+        &old,
+        "plain",
+        json!([set(&h, json!({"pattern": "ANSI31"}))]),
+    ));
+    assert!(!only_hatch(&got).gradient_color.enabled);
+}

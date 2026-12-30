@@ -265,9 +265,9 @@ impl Request {
             .filter(|a| lines && a.is_finite())
             .map(f64::to_degrees);
         let mut fresh = Hatch::solid();
-        properties::pattern(
+        properties::pattern_in(
+            doc,
             &mut fresh,
-            doc.header.measurement,
             HatchStyleOpts {
                 name: self.pattern.as_deref(),
                 scale: self.pattern_scale.or(scale.filter(|_| !filled)),
@@ -280,8 +280,7 @@ impl Request {
                 gradient: self.gradient.as_ref(),
                 ..Default::default()
             },
-        )
-        .map_err(invalid)?;
+        )?;
         if h.gradient_color.enabled && !fresh.gradient_color.enabled {
             drop_down_save_colors(h, doc);
         }

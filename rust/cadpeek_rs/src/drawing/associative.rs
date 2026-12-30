@@ -1006,9 +1006,9 @@ pub(super) fn create_from_refs(
         hatch.add_path(hole_path);
     }
     hatch.is_associative = true;
-    super::properties::pattern(
+    super::properties::pattern_in(
+        doc,
         &mut hatch,
-        doc.header.measurement,
         super::properties::HatchStyleOpts {
             name: payload.pattern.as_deref(),
             scale: payload.pattern_scale,
@@ -1019,7 +1019,8 @@ pub(super) fn create_from_refs(
             custom_lines: payload.pattern_lines.as_deref(),
             gradient: payload.gradient.as_ref(),
         },
-    )?;
+    )
+    .map_err(|e| e.message().to_owned())?;
     let mut entity = EntityType::Hatch(Box::new(hatch));
     super::properties::apply(
         doc,

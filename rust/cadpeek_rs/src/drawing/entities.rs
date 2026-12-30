@@ -545,9 +545,9 @@ pub(super) fn add_item(
                 points, bulges, holes, hole_bulges, edges, hole_edges,
             })?;
             if let EntityType::Hatch(h) = &mut hatch {
-                super::properties::pattern(
+                super::properties::pattern_in(
+                    doc,
                     h,
-                    doc.header.measurement,
                     super::properties::HatchStyleOpts {
                         name: pattern.as_deref(),
                         scale: pattern_scale,
@@ -558,7 +558,7 @@ pub(super) fn add_item(
                         custom_lines: pattern_lines.as_deref(),
                         gradient: gradient.as_ref(),
                     },
-                )?;
+                ).map_err(|e| e.message().to_owned())?;
             }
             hatch
         }
