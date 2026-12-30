@@ -480,7 +480,7 @@ fn viewport_instances_keep_model_identity_and_distinct_clips() {
     sides.sort();
     assert_eq!(sides, [4,5]);
     area_cli(dir, &["measure", "net.dwg", "--replay-areas", "--evidence-pdf", "views.pdf"], true);
-    area_cli(dir, &["render", "views.pdf", "-o", "copy.dwg"], true);
+    area_cli(dir, &["import-pdf", "views.pdf", "-o", "copy.dwg"], true);
     for file in ["views.pdf", "copy.dwg"] {
         let replay = area_cli(dir, &["measure", file, "--replay-areas"], true);
         for (area, restored) in areas.iter().zip(replay["areas"].as_array().unwrap()) {
@@ -1111,7 +1111,7 @@ fn sparse_columns_exceed_legacy_count_and_replay_as_holes() {
     assert_eq!(replay["areas"][0]["area_mm2"].as_f64(), Some(138_500_000.0));
     assert_eq!(replay["areas"][0]["island_owners_verified"], 150);
     area_cli(dir, &["measure", "hall.dwg", "--replay-areas", "--evidence-pdf", "hall.pdf"], true);
-    area_cli(dir, &["render", "hall.pdf", "-o", "copy.dwg"], true);
+    area_cli(dir, &["import-pdf", "hall.pdf", "-o", "copy.dwg"], true);
     for file in ["hall.pdf", "copy.dwg"] {
         let result = area_cli_threads(dir, &["measure", file, "--replay-areas"], true, "8");
         assert_eq!(result["components_verified"], 1);
@@ -1142,7 +1142,7 @@ fn pdf_net_evidence_roundtrip_and_stale_page() {
     area_cli(dir, &["measure", "net.dwg", "--replay-areas", "--evidence-pdf", "net.pdf"], true);
     std::fs::remove_file(input).unwrap();
     std::fs::remove_file(dir.join("net.dwg")).unwrap();
-    let imported = area_cli(dir, &["render", "net.pdf", "-o", "copy.dwg"], true);
+    let imported = area_cli(dir, &["import-pdf", "net.pdf", "-o", "copy.dwg"], true);
     assert_eq!(imported["net_area_components_restored"], 2);
     for file in ["net.pdf", "copy.dwg"] {
         let after = area_cli(dir, &["measure", file, "--replay-areas"], true);
@@ -1174,7 +1174,7 @@ fn pdf_net_evidence_roundtrip_and_stale_page() {
     pdf.change_page_content(page, altered).unwrap();
     pdf.save(dir.join("changed.pdf")).unwrap();
     area_cli(dir, &["measure", "changed.pdf", "--replay-areas"], false);
-    area_cli(dir, &["render", "changed.pdf", "-o", "bad.dwg"], false);
+    area_cli(dir, &["import-pdf", "changed.pdf", "-o", "bad.dwg"], false);
     assert!(!dir.join("bad.dwg").exists());
 }
 

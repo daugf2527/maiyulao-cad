@@ -229,13 +229,13 @@ def test_closed_spline_across_edit_render_and_measure(tmp_path):
     doc.modelspace().add_blockref("CAP", (0, 0))
     path = tmp_path / "before.dxf"
     doc.saveas(path)
-    page = cadpeek.block_instances(path, layout="Model")
+    page = cadpeek.query(path, layout="Model", instances=True)
     insert, = page["instances"]
     operation = {"op": "move_insert", "block": "CAP", "handle_hex": insert["handle_hex"],
                  "delta": [20, 10]}
     moved = tmp_path / "after.dxf"
     edit = {"snapshot_version": page["snapshot_version"], "operations": [operation]}
-    assert cadpeek.edit_drawing(path, edit, moved)["readback_verified"]
+    assert cadpeek.edit(path, edit, moved)["readback_verified"]
     assert cli("diff", path, moved)["changes"]
     for drawing, x, y in ((path, 0, 0), (moved, 20, 10)):
         item, = cli("query", drawing, "--source", spline.dxf.handle)["entities"]
@@ -272,7 +272,7 @@ def test_native_spline_transform_and_readback(tmp_path, fit):
     op = {"op": "rotate", "angle_deg": 90} if fit else {"op": "scale", "factor": 2}
     op.update(handle_hex=handle, etype="SPLINE", center=[0, 0])
     version = cli("query", source)["snapshot_version"]
-    result = cadpeek.edit_drawing(source, {"operations": [op], "snapshot_version": version}, target)
+    result = cadpeek.edit(source, {"operations": [op], "snapshot_version": version}, target)
     assert result["readback_verified"]
     assert cli("diff", source, target)["changes"]
     before = cli("measure", source)

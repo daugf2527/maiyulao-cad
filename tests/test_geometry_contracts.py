@@ -599,10 +599,10 @@ def test_dimension_source_distinguishes_override_from_geometry(tmp_path):
     ref = row["source_ref"]
     query = cli("query", path, "--layout", "Model", "--source", ref)
     measure = _mcp("measure", path, source=ref)
-    py_row, = cadpeek.query_entities(path, layout="Model", source=dim.dimension.dxf.handle)["entities"]
+    py_row, = cadpeek.query(path, layout="Model", source=dim.dimension.dxf.handle)["entities"]
     assert py_row["source_ref"] == ref
-    assert cadpeek.query_entities(path, layout="Model", source=ref)["definition"] == query["definition"]
-    assert cadpeek.stats_drawing(path, layout="Model", source=ref)["definition"] == measure["definition"]
+    assert cadpeek.query(path, layout="Model", source=ref)["definition"] == query["definition"]
+    assert cadpeek.measure(path, layout="Model", source=ref)["definition"] == measure["definition"]
     assert query["definition"] == measure["definition"]
     assert measure["definition"]["measurement"] == 10
     assert measure["definition"]["measurement_unit"] == "drawing_units"
@@ -612,7 +612,7 @@ def test_dimension_source_distinguishes_override_from_geometry(tmp_path):
     dim.dimension.dxf.text = "100"
     doc.saveas(path)
     with pytest.raises((ValueError, RuntimeError), match="StaleSource"):
-        cadpeek.stats_drawing(path, layout="Model", source=ref)
+        cadpeek.measure(path, layout="Model", source=ref)
 
 
 @pytest.mark.parametrize("in_block", [False, True])

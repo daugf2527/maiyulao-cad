@@ -2046,6 +2046,21 @@ def check_string_error_budget(
     )
 
 
+def _map_err_module_root(rel: str, allowlist_roots: set[str]) -> str:
+    """Group Rust submodule splits (`foo.rs` -> `foo/sub.rs`) under the same ratchet key."""
+    if not rel.endswith(".rs"):
+        return rel
+    stem = rel[:-3].removesuffix("/mod")
+    if stem in allowlist_roots:
+        return stem
+    parent = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    while parent:
+        if parent in allowlist_roots:
+            return parent
+        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
+    return rel
+
+
 def check_no_new_map_err_to_string(
     repo_root: Path = REPO,
     legacy_allowlist: dict[str, int] = LEGACY_MAP_ERR_TO_STRING_FILES,
@@ -2059,14 +2074,90 @@ def check_no_new_map_err_to_string(
         c = len(MAP_ERR_TO_STRING_RE.findall(blob))
         if c:
             counts[rel] = c
-    return _check_per_file_ratchet(
+    allowlist_roots: set[str] = set()
+    for rel in legacy_allowlist:
+        if rel.endswith(".rs"):
+            stem = rel[:-3].removesuffix("/mod")
+            allowlist_roots.add(stem)
+    module_counts: dict[str, int] = {}
+    for rel, c in counts.items():
+        key = _map_err_module_root(rel, allowlist_roots)
+        module_counts[key] = module_counts.get(key, 0) + c
+    module_limits: dict[str, int] = {}
+    for rel, limit in legacy_allowlist.items():
+        key = _map_err_module_root(rel, allowlist_roots)
+        module_limits[key] = module_limits.get(key, 0) + limit
+    errors = _check_per_file_ratchet(
         "P2-MAP-ERR-STRING-ERASURE-RATCHET",
         "#263",
         "bare `.map_err(|e| e.to_string())` error-code erasures (preserve typed `CadError`)",
+        module_counts,
+        module_limits,
+        notices=notices,
+    )
+    total_cur = sum(counts.values())
+    total_cap = sum(legacy_allowlist.values())
+    if total_cur > total_cap:
+        errors.append(
+            f"[P2-MAP-ERR-STRING-ERASURE-RATCHET] total {total_cur} > {total_cap} across repo (#263)"
+        )
+    return errors
+
+
+# Lock overlay builders to OGC hole extraction (#1230/#1235); overlay_ops.rs is frozen at 0.
+OVERLAY_DEFAULT_RE = re.compile(
+    r"FloatOverlay(?:::<[^>]*>)?::new_empty\s*\(\s*(?:i_overlay::float::overlay::)?"
+    r"(?:OverlayOptions::default\(\)|Default::default\(\))"
+)
+LEGACY_OVERLAY_DEFAULT_FILES: dict[str, int] = {
+    "rust/crates/cad-scene-ir/src/scene_ir/area_engine.rs": 3,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 2,
+    "rust/crates/cad-scene-ir/src/scene_ir/region_area.rs": 3,
+}
+
+
+def check_overlay_ogc_only(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_OVERLAY_DEFAULT_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if "FloatOverlay" not in blob:
+            continue
+        c = len(OVERLAY_DEFAULT_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-OVERLAY-OGC-ONLY",
+        "#1235",
+        "`FloatOverlay::new_empty(Default::default(), ...)` (use `OverlayOptions::ogc()` / `polygon_output_options()`)",
         counts,
         legacy_allowlist,
         notices=notices,
     )
+
+
+# Reject hand-rolled polygon boolean / slab / scanline area solvers in cad-kernel (#1238).
+KERNEL_SHADOW_SOLVER_FN_RE = re.compile(
+    r"\bfn\s+(even_odd_area|winding_area|slab_bounds|scanline_area|polygon_boolean)\b"
+)
+
+
+def check_kernel_no_shadow_solver(repo_root: Path = REPO) -> list[str]:
+    errors: list[str] = []
+    kernel_src = repo_root / "rust/crates/cad-kernel/src"
+    if not kernel_src.is_dir():
+        return errors
+    for p in sorted(kernel_src.rglob("*.rs")):
+        rel = p.relative_to(repo_root).as_posix()
+        blob = read_prod_blob(p)
+        for m in KERNEL_SHADOW_SOLVER_FN_RE.finditer(blob):
+            errors.append(
+                f"[P2-KERNEL-NO-SHADOW-SOLVER] {rel} defines `{m.group(1)}` — reuse `i_overlay` (`FillRule::EvenOdd` / `NonZero`) in `cad-scene-ir` instead of hand-rolling a shadow solver in `cad-kernel` (#1238)"
+            )
+    return errors
 
 
 def check_error_classify_guesses(
@@ -2732,6 +2823,8 @@ def check_p2_standards_ratchets(
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
     errors.extend(check_string_error_budget(repo_root, notices=notices))
     errors.extend(check_no_new_map_err_to_string(repo_root, notices=notices))
+    errors.extend(check_overlay_ogc_only(repo_root, notices=notices))
+    errors.extend(check_kernel_no_shadow_solver(repo_root))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
