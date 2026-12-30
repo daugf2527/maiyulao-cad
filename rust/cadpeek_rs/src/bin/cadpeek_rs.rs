@@ -557,7 +557,7 @@ struct RenderArgs {
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Overlay CAD world coordinate ruler grid
+    /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames; not .svg or --tiles)
     #[arg(long)]
     grid: bool,
     /// Optional explicit TTF/TTC/OTF CJK font file path
@@ -566,7 +566,7 @@ struct RenderArgs {
     /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
-    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON (single .jpg/.png render only)
     #[arg(long)]
     labels_json: Option<String>,
     /// Auto-detect all drawing frames and export one JPEG, PDF, or CAD sheet per frame
