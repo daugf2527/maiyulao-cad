@@ -870,3 +870,65 @@ fn polyline_widths_are_kept_by_every_save() {
         assert_eq!(pairs, [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]], "{file}");
     }
 }
+
+#[test]
+fn dimension_references_use_input_indices_even_after_an_immediate_line() {
+    use acadrust::entities::{Dimension, EntityType};
+    let ws = workspace();
+    let receipt = run(ws.path(), r#"
+        const d = new cad.Drawing();
+        d.raw({type:"dimension", axis:"x", from:[0,0], to:[100,0], offset:20});
+        d.raw({type:"dimension", axis:"x", from:[200,0], to:[300,0], offset:30});
+        d.line(0,0,400,0);
+        d.raw({type:"dimension", continue_from:1, to:[500,0]});
+        d.raw({type:"dimension", baseline_from:0, to:[600,0], offset:60});
+        d.save("chain.dxf", {include_entities:true}).entities.map(e => [e.index, e.type]);
+    "#);
+    assert_eq!(receipt, json!([[0,"dimension"],[1,"dimension"],[2,"line"],[3,"dimension"],[4,"dimension"]]));
+    let path = ws.path().join("chain.dxf");
+    let doc = DxfReader::from_file(path).unwrap().read().unwrap();
+    let dims: Vec<_> = doc.entities().filter_map(|e| {
+        let EntityType::Dimension(dim) = e else { return None };
+        let Dimension::Linear(d) = dim.as_ref() else { return None };
+        Some((d.first_point.x, d.second_point.x, d.definition_point.y))
+    }).collect();
+    assert!(dims.contains(&(300., 500., 30.)), "{dims:?}");
+    assert!(dims.contains(&(0., 600., 60.)), "{dims:?}");
+}
+
+/// Across chunks, a deferred dimension still continues the dimension at its input index. A
+/// reference to a non-dimension, to itself or to a later dimension is rejected with the input
+/// index of the referencing entity, and no file is written.
+#[test]
+fn dimension_references_keep_input_indices_across_chunks_and_errors() {
+    use acadrust::entities::{Dimension, EntityType};
+    let ws = workspace();
+    let got = run(ws.path(), r#"
+        const first = {type: "dimension", axis: "x", from: [0, 0], to: [100, 0], offset: 20};
+        const d = new cad.Drawing();
+        d.raw(first);
+        for (let i = 0; i < 2050; i++) d.line(0, i + 100, 1, i + 100);
+        d.raw({type: "dimension", continue_from: 0, to: [250, 0]});
+        const rows = d.save("chunks.dxf", {include_entities: true}).entities;
+        const bad = (draw) => { const b = new cad.Drawing(); draw(b); return err(() => b.save("bad.dxf")); };
+        return [
+          [rows.length, rows.every((e, i) => e.index === i)],
+          rows.filter((e) => e.type === "dimension").map((e) => e.index),
+          bad((b) => b.raw(first).line(0, 0, 1, 1).raw({type: "dimension", continue_from: 1, to: [250, 0]})),
+          bad((b) => b.raw(first).raw({type: "dimension", continue_from: 1, to: [250, 0]})),
+          bad((b) => b.line(0, 0, 1, 1).raw({type: "dimension", axis: "x", continue_from: 2, to: [250, 0]}).raw(first)),
+        ];"#);
+    assert_eq!(got[0], json!([2052, true]));
+    assert_eq!(got[1], json!([0, 2051]));
+    assert_has(&got[2], "entities[2]: no preceding dimension to continue");
+    assert_has(&got[3], "entities[1]: no preceding dimension to continue");
+    assert_has(&got[4], "entities[1]: no preceding dimension to continue");
+    assert!(!ws.path().join("bad.dxf").exists());
+    let doc = DxfReader::from_file(ws.path().join("chunks.dxf")).unwrap().read().unwrap();
+    let dims: Vec<_> = doc.entities().filter_map(|e| {
+        let EntityType::Dimension(dim) = e else { return None };
+        let Dimension::Linear(d) = dim.as_ref() else { return None };
+        Some((d.first_point.x, d.second_point.x, d.definition_point.y))
+    }).collect();
+    assert_eq!(dims, [(0., 100., 20.), (100., 250., 20.)]);
+}

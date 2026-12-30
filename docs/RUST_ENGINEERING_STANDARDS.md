@@ -15,7 +15,7 @@ Every crate in Layer `k` may depend **only** on crates in Layers `< k`. Upward b
 3. **L2 — Unified Scene & Geometry** (`cad-scene-ir`, `cad-rich-ir`): Scale-adaptive normalized scene IR, spatial indices, planar topology, polygonal XCLIP, annotative scale evaluation, and rich presentation IR.
 4. **L3 — Parallel Consumers** (`cad-inspect`, `cad-sidecar`, `cad-render`, `cad-pdf`, `cad-tiles`, `cad-drawing`): Read-only inspection/BOM/tables, visual render/PDF/tile backends, and transactional writeback (`writeback/` is the sole `DwgWriter`/`DxfWriter` gate).
 5. **L4 — Vertical Domain Packs** (`cad-domains`): AEC, TianZheng, MCAD, titleblock/project lexicons. Consumes `NormalizedScene` read-only (`[P2-DOMAINS-NO-RAW-CADDOC]`), never imports `i_overlay` directly (`[P2-NO-DOMAIN-IOVERLAY]`), and never depends on `render`, `mcp_stdio`, or `cli`.
-6. **L5 — Thin Surface Shell** (`maiyulao-cad`: CLI / MCP / PyO3): 7 orthogonal verbs (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) routed through `command_dispatch` + `ResponseEnvelope<T>`. Lower layers (`L0..L4`) must **never** reference `mcp_stdio` (`[P2-ZERO-MCP-BACKEDGE]`).
+6. **L5 — Thin Surface Shell** (`maiyulao-cad`: CLI / MCP / PyO3, plus `cad-web` & `cad-vm`): 7 orthogonal core verbs (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`) plus `doctor`, `mcp`, `eval`, `web` routed through `command_dispatch` + `ResponseEnvelope<T>`. Lower layers (`L0..L4`) must **never** reference `mcp_stdio` (`[P2-ZERO-MCP-BACKEDGE]`).
 
 ---
 
@@ -51,7 +51,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
 
 ---
 
-## Pillar 5: Invariant-Driven Testing & MIT Hygiene (不变量驱动测试与公共卫生)
+## Pillar 5: Invariant-Driven Testing & Public Repository Hygiene (不变量驱动测试与公共卫生)
 
 - **Red-First Synthetic Regression Tests**: Every bug-fix PR must include a minimal, self-contained synthetic test constructed in memory via `acadrust` (zero private/external fixture dependency) that fails before the fix and passes after.
 - **Geometric & Cross-Pipeline Invariants**: Changes touching entity extraction, transforms, or topology must verify:
@@ -60,7 +60,7 @@ Thresholds are mirrored in `rust/cadpeek_rs/clippy.toml` and enforced by P2 CI r
   - Non-uniform scaling and negative-determinant mirroring.
   - `WIPEOUT` masking, polygonal `XCLIP`, PaperSpace viewports, and large `MINSERT` grids (`400+` cells).
   - Zero-lexicon ablation (`MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`).
-- **MIT Public Repository Hygiene (`[P2-PUBLIC-REPO-HYGIENE]`)**: Never commit proprietary/customer drawings, GPL-licensed assets or headers, personal home directory paths (`/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\`), or internal workspace identifiers.
+- **License & Public Repository Hygiene (`[P2-PUBLIC-REPO-HYGIENE]`)**: `maiyulao-cad` is `AGPL-3.0-only` from `v12.0.0` (`<= v11.7.0` MIT). Never commit proprietary/customer drawings, third-party GPL-incompatible assets or headers, personal home directory paths (`/home/<name>/`, `/Users/<name>/`, `C:\Users\<name>\`), or internal workspace identifiers.
 - **Browser-Portable VM (`[P2-WASM-PORTABLE-VM]`)**: `wasm32-unknown-unknown` ships `std` stubs that compile and then fail at run time, so `cargo check` for that target proves nothing about them. `cad-vm` reads the clock only through `web_time`, stays single-threaded, and takes bytes from its host instead of the filesystem, network or processes (`#783`, `#823`). The release build of `cad-vm`'s `wasm_probe` example must also stay within the 8 MiB gzip first-load budget (`scripts/ci/verify_wasm_budget.py`, CI job `wasm-probe-budget`).
 
 ---
