@@ -485,17 +485,86 @@ pub(crate) fn publish_annotation(
 /// lookup by handle (`get_entity`, edits, `rawEntities`, the readback checks) reaches one
 /// of them only, so no readback can prove that the other was written intact.
 fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadError> {
+    use acadrust::{EntityType, Handle};
     let mut seen = std::collections::HashSet::new();
-    match doc
-        .entities()
-        .map(|entity| entity.common().handle)
-        .find(|handle| !handle.is_null() && !seen.insert(*handle))
-    {
-        Some(handle) => Err(crate::CadError::lossy_write_refused(format!(
-            "Duplicate entity handle {handle}: two entities share one identity, so the written drawing could not keep both"
-        ))),
-        None => Ok(()),
+    let mut check = |handle: Handle, kind: &str| -> Result<(), crate::CadError> {
+        if !handle.is_null() && !seen.insert(handle) {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "Duplicate handle {handle} ({kind}): two records share one identity, so the written drawing could not keep both"
+            )));
+        }
+        Ok(())
+    };
+    for entity in doc.entities() {
+        check(entity.common().handle, "entity")?;
+        if let Some(ins) = cad_kernel::as_insert(entity) {
+            for attr in &ins.attributes {
+                check(attr.common.handle, "insert attribute")?;
+            }
+            if let Some(h) = ins.seqend_handle {
+                check(h, "insert seqend")?;
+            }
+            continue;
+        }
+        match entity {
+            EntityType::Polyline2D(poly) => {
+                for v in &poly.vertices {
+                    check(v.handle, "polyline2d vertex")?;
+                }
+                if let Some(h) = poly.seqend_handle {
+                    check(h, "polyline2d seqend")?;
+                }
+            }
+            EntityType::Polyline3D(poly) => {
+                for v in &poly.vertices {
+                    check(v.handle, "polyline3d vertex")?;
+                }
+                if let Some(h) = poly.seqend_handle {
+                    check(h, "polyline3d seqend")?;
+                }
+            }
+            EntityType::PolyfaceMesh(mesh) => {
+                for v in &mesh.vertices {
+                    check(v.common.handle, "polyface vertex")?;
+                }
+                for f in &mesh.faces {
+                    check(f.common.handle, "polyface face")?;
+                }
+                if let Some(h) = mesh.seqend_handle {
+                    check(h, "polyface seqend")?;
+                }
+            }
+            EntityType::PolygonMesh(mesh) => {
+                for v in &mesh.vertices {
+                    check(v.common.handle, "polygon mesh vertex")?;
+                }
+                if let Some(h) = mesh.seqend_handle {
+                    check(h, "polygon mesh seqend")?;
+                }
+            }
+            _ => {}
+        }
     }
+    for br in doc.block_records.iter() {
+        check(br.handle, "block record")?;
+        check(br.block_entity_handle, "block header")?;
+        check(br.block_end_handle, "block end")?;
+    }
+    for h in doc.layers.iter().map(|e| e.handle)
+        .chain(doc.line_types.iter().map(|e| e.handle))
+        .chain(doc.text_styles.iter().map(|e| e.handle))
+        .chain(doc.dim_styles.iter().map(|e| e.handle))
+        .chain(doc.app_ids.iter().map(|e| e.handle))
+        .chain(doc.views.iter().map(|e| e.handle))
+        .chain(doc.vports.iter().map(|e| e.handle))
+        .chain(doc.ucss.iter().map(|e| e.handle))
+    {
+        check(h, "table entry")?;
+    }
+    for &h in doc.objects.keys() {
+        check(h, "object")?;
+    }
+    Ok(())
 }
 
 /// A decoded document cannot prove preservation of records absent from the IR.
@@ -717,6 +786,35 @@ mod tests {
             tx.commit(|| Ok(())).expect("publish");
             assert!(target.exists());
         }
+    }
+
+    #[test]
+    fn stage_document_refuses_duplicate_subentity_and_block_handles() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        use acadrust::{EntityType, Handle};
+
+        let mut doc = two_lines(0x4100, 0x4101);
+        let mut ins = Insert::new("NONEXIST", acadrust::Vector3::ZERO);
+        let mut attr = AttributeEntity::new("TAG".to_string(), "VAL".to_string());
+        attr.common.handle = Handle::new(0x4100);
+        ins.attributes.push(attr);
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dup_attr_path = dir.path().join("dup_attr.dxf");
+        let mut tx = WritebackTransaction::new(&dup_attr_path, false, PublishMode::CreateNew);
+        let err = tx.stage_document(&doc, |_| Ok(())).expect_err("dup attrib handle must be refused");
+        assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+        assert!(err.to_string().contains("0x4100"), "{err}");
+
+        let mut doc_blk = two_lines(0x4200, 0x4201);
+        if let Some(br) = doc_blk.block_records.get_mut("*Model_Space") {
+            br.block_entity_handle = Handle::new(0x4200);
+        }
+        let dup_blk_path = dir.path().join("dup_blk.dxf");
+        let mut tx_blk = WritebackTransaction::new(&dup_blk_path, false, PublishMode::CreateNew);
+        let err_blk = tx_blk.stage_document(&doc_blk, |_| Ok(())).expect_err("dup block handle must be refused");
+        assert_eq!(err_blk.code(), crate::CadErrorCode::LossyWriteRefused, "{err_blk}");
+        assert!(err_blk.to_string().contains("0x4200"), "{err_blk}");
     }
 
     #[test]
