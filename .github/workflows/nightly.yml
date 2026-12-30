@@ -4,62 +4,34 @@ on:
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      run_full_corpus:
+        description: "Run the 546-file 4-dimension full corpus gate on GitHub-hosted runner (normally executed by hark/8c16g)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  nightly-build:
-    name: Build Release CLI & PyO3 Wheel (shared)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Cache pip wheels
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: pip-nightly-build-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/nightly.yml') }}
-          restore-keys: |
-            pip-nightly-build-${{ runner.os }}-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust/cadpeek_rs
-      - name: Build release CLI and PyO3 abi3 wheel once
-        env:
-          PYO3_USE_ABI3_FORWARD_COMPATIBILITY: "1"
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade pip 'maturin>=1.7,<2'
-          rm -rf dist-release
-          maturin build --locked --release --compatibility linux -i python --out dist-release
-          (cd rust/cadpeek_rs && cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad)
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
-          ls -lh rust/cadpeek_rs/target/release/maiyulao-cad dist-release/*.whl
-      - name: Upload nightly release CLI artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-cli-release
-          path: rust/cadpeek_rs/target/release/maiyulao-cad
-          retention-days: 1
-          if-no-files-found: error
-      - name: Upload nightly release PyO3 wheel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: nightly-pyo3-wheel
-          path: dist-release/*.whl
-          retention-days: 1
-          if-no-files-found: error
-
   l4-public-oracle:
     name: L4 Public 15-DWG Gate & CI Eval Suite
-    needs: [nightly-build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Checkout public cad-benchmark-corpus (546 clean fixtures, SHA-pinned)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        uses: actions/checkout@v7
+        with:
+          repository: daugf2527/cad-benchmark-corpus
+          ref: b3687f526e1d51a689ef070fbde667e1e830ba38
+          path: _cad_benchmark_corpus
+      - name: Relocate benchmark corpus outside workspace tree
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        run: |
+          rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
+          mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -70,26 +42,17 @@ jobs:
           key: pip-nightly-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/nightly.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-nightly-${{ runner.os }}-
-      - name: Download nightly release CLI artifact
-        uses: actions/download-artifact@v8
+      - uses: Swatinem/rust-cache@v2
         with:
-          name: nightly-cli-release
-          path: rust/cadpeek_rs/target/release
-      - name: Download nightly release PyO3 wheel artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: nightly-pyo3-wheel
-          path: dist-release
+          workspaces: rust/cadpeek_rs
       - name: Install system packages & Python dependencies
         timeout-minutes: 17
         run: python scripts/ci/install_ci_deps.py --profile nightly
-      - name: Install shared release artifacts into .venv
+      - name: Build PyO3 extension & release CLI
         run: |
           set -euo pipefail
-          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
-          .venv/bin/pip install --force-reinstall --no-deps dist-release/*.whl
-          .venv/bin/python -c "import cadpeek; from cadpeek import _rust_core; print('PyO3 core:', _rust_core.version(), _rust_core.build_id()); assert '-pure-rust-' in _rust_core.version()"
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --locked
+          cd rust/cadpeek_rs && cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check 1008 paired geometry cases
         timeout-minutes: 20
         run: .venv/bin/python scripts/eval/geometry_oracle.py --out verification/geometry
@@ -169,68 +132,8 @@ jobs:
           name: edit-oracle-dwg
           path: verification/edit_oracle_dwg
           if-no-files-found: ignore
-
-  four-dim-shard:
-    name: 4-Dim Corpus Matrix (${{ matrix.dim }})
-    needs: [nightly-build]
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dim: [draw, render, takeoff, pdf-dwg, perf]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Checkout public cad-benchmark-corpus (546 clean fixtures, SHA-pinned)
-        uses: actions/checkout@v7
-        with:
-          repository: daugf2527/cad-benchmark-corpus
-          ref: b3687f526e1d51a689ef070fbde667e1e830ba38
-          path: _cad_benchmark_corpus
-      - name: Relocate benchmark corpus outside workspace tree
-        run: |
-          rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
-          mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Cache pip wheels
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/nightly.yml', 'scripts/ci/install_ci_deps.py') }}
-          restore-keys: |
-            pip-eval-${{ runner.os }}-
-      - name: Download nightly release CLI artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: nightly-cli-release
-          path: rust/cadpeek_rs/target/release
-      - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
-        timeout-minutes: 17
-        run: python scripts/ci/install_ci_deps.py --profile eval
-      - name: Prepare CLI binary
-        run: |
-          chmod +x rust/cadpeek_rs/target/release/maiyulao-cad
-          ./rust/cadpeek_rs/target/release/maiyulao-cad --version
-      - name: Optional ODAFileConverter for draw/takeoff shards
-        if: matrix.dim == 'draw' || matrix.dim == 'takeoff'
-        env:
-          ODA_APPIMAGE_URL: ${{ secrets.ODA_APPIMAGE_URL }}
-          ODA_APPIMAGE_SHA256: ${{ secrets.ODA_APPIMAGE_SHA256 }}
-        run: |
-          if [ -z "$ODA_APPIMAGE_URL" ]; then
-            echo "ODA_APPIMAGE_URL secret not set; skipping ODA setup."
-            exit 0
-          fi
-          if ! [[ "$ODA_APPIMAGE_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
-            echo "::error::ODA_APPIMAGE_SHA256 secret (64-char hex SHA-256) is required whenever ODA_APPIMAGE_URL is set."
-            exit 1
-          fi
-          curl -fsSL "$ODA_APPIMAGE_URL" -o /tmp/oda.AppImage
-          printf '%s  /tmp/oda.AppImage\n' "${ODA_APPIMAGE_SHA256,,}" | sha256sum -c -
-          chmod +x /tmp/oda.AppImage
-          mkdir -p /tmp/oda && cd /tmp/oda && /tmp/oda.AppImage --appimage-extract >/dev/null
-      - name: Run 4-dimension shard (${{ matrix.dim }}) on 546-file corpus
+      - name: Run 4-dimension full 546-file corpus referee matrix (manual only; regular runs live on hark/8c16g)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
         timeout-minutes: 45
         run: |
           ODA_ARGS=()
@@ -240,46 +143,15 @@ jobs:
           .venv/bin/python scripts/eval/four_dim_gate.py \
             --bin rust/cadpeek_rs/target/release/maiyulao-cad \
             --mode full \
-            --dims "${{ matrix.dim }}" \
             --profile release \
             --runner-class "${{ vars.NIGHTLY_RUNNER_CLASS || 'github-hosted' }}" \
             --corpus-sha b3687f526e1d51a689ef070fbde667e1e830ba38 \
             --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
             --jobs 4 \
             "${ODA_ARGS[@]}" \
-            --out "verification/four_dim_shard_${{ matrix.dim }}.json"
-      - name: Upload 4-dimension shard report
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: four-dim-shard-${{ matrix.dim }}
-          path: verification/four_dim_shard_${{ matrix.dim }}.json
-          if-no-files-found: warn
-
-  four-dim-merge:
-    name: Merge 4-Dim Nightly Corpus Report
-    needs: [four-dim-shard]
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Download all 4-dimension shard reports
-        uses: actions/download-artifact@v8
-        with:
-          pattern: four-dim-shard-*
-          path: verification/shards
-          merge-multiple: false
-      - name: Merge shard reports and verify completeness
-        run: |
-          python3 scripts/eval/merge_four_dim_reports.py \
-            --inputs verification/shards \
-            --expected-dims draw,render,takeoff,pdf-dwg,perf \
             --out verification/four_dim_nightly_report.json
-      - name: Upload merged 4-dimension nightly corpus report
-        if: always()
+      - name: Upload 4-dimension nightly corpus report
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
         uses: actions/upload-artifact@v7
         with:
           name: four-dim-nightly-report
@@ -293,21 +165,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Point Cargo.toml to acadrust upstream main & test
+      - name: Point Cargo.toml to upstream hakanaktt/acadrust main & test
         working-directory: rust/cadpeek_rs
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import tomllib
           p = Path("Cargo.toml")
           txt = p.read_text(encoding="utf-8")
-          import tomllib
           dep = tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"]
-          pin = f'rev = "{dep["rev"]}"'
-          if txt.count(pin) != 1:
-              raise SystemExit("Missing or ambiguous acadrust revision")
-          txt = txt.replace(pin, 'branch = "main"')
-          if tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"].get("branch") != "main":
-              raise SystemExit("Workspace did not select acadrust main")
+          old_git = f'git = "{dep["git"]}"'
+          old_rev = f'rev = "{dep["rev"]}"'
+          if txt.count(old_git) != 1 or txt.count(old_rev) != 1:
+              raise SystemExit("Missing or ambiguous acadrust git/rev pin")
+          upstream_git = "https://github.com/hakanaktt/acadrust.git"
+          txt = txt.replace(old_git, f'git = "{upstream_git}"', 1)
+          txt = txt.replace(old_rev, 'branch = "main"', 1)
+          parsed = tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"]
+          if parsed.get("git") != upstream_git or parsed.get("branch") != "main":
+              raise SystemExit(f"Workspace did not select upstream acadrust main: {parsed}")
           p.write_text(txt, encoding="utf-8")
           PY
           cargo update -p acadrust
@@ -315,8 +191,8 @@ jobs:
 
   ratchet-propose:
     name: Propose nightly baseline ratchet PR (manual merge required)
-    needs: [l4-public-oracle, four-dim-merge]
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.l4-public-oracle.result == 'success' && needs.four-dim-merge.result == 'success' }}
+    needs: [l4-public-oracle]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true && needs.l4-public-oracle.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
