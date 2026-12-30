@@ -87,7 +87,7 @@ fn insert_metrics_preserve_tilt_and_mirror_policy() {
 fn insert_metrics_reject_overflow_before_creating_a_child() {
     let mut attr = AttributeEntity::simple("ID", "A");
     let ins = Insert::new("PART", Vector3::ZERO).with_scale(1., f64::MAX, 1.);
-    assert!(place_attribute(&mut attr, &ins, false).is_err());
+    assert!(place_attribute(&mut attr, &ins, false, created_text().source()).is_err());
 }
 
 #[test]
@@ -165,6 +165,8 @@ fn part_definition(degrees: f64) -> AttributeDefinition {
 // exactly what `attach` places, mirrored or not, under either MIRRTEXT.
 #[test]
 fn derived_attribute_is_what_attach_places_under_either_mirrtext() {
+    let created = created_text();
+    let text = created.source();
     for mirror in [false, true] {
         for (sx, sy) in [(2., 0.5), (-2., 0.5), (2., -0.5), (-2., -0.5), (-1e4, 1e-3)] {
             for degrees in [0., 30., 90., 271.] {
@@ -173,7 +175,7 @@ fn derived_attribute_is_what_attach_places_under_either_mirrtext() {
                     .with_scale(sx, sy, 1.)
                     .with_rotation(std::f64::consts::FRAC_PI_2);
                 let derived =
-                    derived_attribute(&part_definition(degrees), None, Vector3::ZERO, &ins, mirror)
+                    derived_attribute(&part_definition(degrees), None, Vector3::ZERO, &ins, mirror, text)
                         .unwrap();
                 let case = format!("scale ({sx}, {sy}) at {degrees} deg, MIRRTEXT={mirror}");
                 assert_eq!(derived.value, attached.value, "{case}");
@@ -198,6 +200,8 @@ fn derived_attribute_is_what_attach_places_under_either_mirrtext() {
 // places. Decompile derives with the value replay passes (#1013).
 #[test]
 fn derived_attribute_places_the_value_attach_places() {
+    let created = created_text();
+    let text = created.source();
     let wide = "W".repeat(255);
     let values = ["", "A", "x", "图号A", wide.as_str()];
     for mirror in [false, true] {
@@ -215,6 +219,7 @@ fn derived_attribute_places_the_value_attach_places() {
                         Vector3::ZERO,
                         &ins,
                         mirror,
+                        text,
                     )
                     .unwrap();
                     let case = format!("{value:?} at scale ({sx}, {sy}), {degrees} deg, MIRRTEXT={mirror}");
@@ -230,7 +235,7 @@ fn derived_attribute_places_the_value_attach_places() {
     // direction; a glyph reflection or a reflection along it keeps the start.
     let start = |sx: f64, sy: f64, mirror: bool, value: &str| {
         let ins = Insert::new("PART", Vector3::new(20., 30., 0.)).with_scale(sx, sy, 1.);
-        derived_attribute(&part_definition(0.), Some(value.into()), Vector3::ZERO, &ins, mirror)
+        derived_attribute(&part_definition(0.), Some(value.into()), Vector3::ZERO, &ins, mirror, text)
             .unwrap()
             .insertion_point
     };
@@ -241,19 +246,22 @@ fn derived_attribute_places_the_value_attach_places() {
     assert_eq!(start(2., 0.5, false, "A"), start(2., 0.5, false, "AAAA"));
     // With no value `attach` places the definition's default.
     let ins = Insert::new("PART", Vector3::ZERO).with_scale(-2., 0.5, 1.);
-    let default = derived_attribute(&part_definition(0.), None, Vector3::ZERO, &ins, false).unwrap();
-    let given = derived_attribute(&part_definition(0.), Some("A".into()), Vector3::ZERO, &ins, false).unwrap();
+    let default = derived_attribute(&part_definition(0.), None, Vector3::ZERO, &ins, false, text).unwrap();
+    let given = derived_attribute(&part_definition(0.), Some("A".into()), Vector3::ZERO, &ins, false, text)
+        .unwrap();
     assert_eq!(default.insertion_point, given.insertion_point);
 }
 
 #[test]
 fn derived_attribute_refuses_frames_attach_refuses() {
+    let created = created_text();
+    let text = created.source();
     let def = part_definition(15.);
     for (sx, sy) in [(1., f64::MAX), (-f64::MAX, 1.), (f64::MAX, -f64::MAX)] {
         let ins = Insert::new("PART", Vector3::ZERO).with_scale(sx, sy, 1.);
         for mirror in [false, true] {
             assert!(
-                derived_attribute(&def, None, Vector3::ZERO, &ins, mirror).is_err(),
+                derived_attribute(&def, None, Vector3::ZERO, &ins, mirror, text).is_err(),
                 "scale ({sx}, {sy}), MIRRTEXT={mirror}"
             );
         }
@@ -283,4 +291,241 @@ d.save("created.dwg");
     let dwg = DwgReader::from_file(dir.path().join("created.dwg")).unwrap().read().unwrap();
     assert_eq!(dxf.header.mirror_text, created_mirror_text());
     assert_eq!(dwg.header.mirror_text, created_mirror_text());
+}
+
+fn extent(corners: [(f64, f64); 4]) -> [f64; 4] {
+    let xs = corners.map(|c| c.0);
+    let ys = corners.map(|c| c.1);
+    let lo = |v: [f64; 4]| v.into_iter().fold(f64::INFINITY, f64::min);
+    let hi = |v: [f64; 4]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    [lo(xs), lo(ys), hi(xs), hi(ys)]
+}
+
+fn shown_extent(attr: &AttributeEntity) -> [f64; 4] {
+    styled_extent(attr, created_text().source())
+}
+
+/// The box `query` reports for a shown ATTRIB, its value decoded with its style font.
+fn styled_extent(attr: &AttributeEntity, text: TextSource<'_>) -> [f64; 4] {
+    extent(crate::geometry_core::attribute_corners_2d(attr, text).expect("visible ATTRIB"))
+}
+
+/// An absolute tolerance from the 120 glyph height of `label`: far above the
+/// rounding at these coordinates and far below any per-character width error.
+const EXTENT_TOL: f64 = 120. * 1e-9;
+
+fn same_extent(actual: [f64; 4], expected: [f64; 4], case: &str) {
+    for (a, e) in actual.into_iter().zip(expected) {
+        assert!((a - e).abs() <= EXTENT_TOL, "{case}: {actual:?} != {expected:?}");
+    }
+}
+
+fn label(value: &str, h: HorizontalAlignment, v: VerticalAlignment) -> AttributeEntity {
+    let mut a = AttributeEntity::simple("NO", value);
+    a.height = 120.;
+    a.width_factor = 0.8;
+    a.insertion_point = Vector3::new(60., 100., 0.);
+    a.alignment_point = Vector3::new(60., 100., 0.);
+    a.horizontal_alignment = h;
+    a.vertical_alignment = v;
+    a
+}
+
+const LABELS: [&str; 7] = ["A-101", "主卧 15.2m²", "WC", "M1021", "1500x2100", "iiii", "WWWW"];
+
+// MIRRTEXT=0 keeps an ATTRIB readable: its box must be the reflection of the box
+// `query` reports, as for TEXT, so it moves by its own measured advance and never
+// by a per-character estimate (#1331). Centered and middle anchors do not depend
+// on the width at all and stay exact as before.
+#[test]
+fn readable_mirror_moves_each_attribute_by_its_own_measured_advance() {
+    use HorizontalAlignment as H;
+    use VerticalAlignment as V;
+    let created = created_text();
+    let text = created.source();
+    let axis = Transform::from_mirror_line(Vector3::new(7., 0., 0.), Vector3::new(7., 1., 0.));
+    for (h, v) in [
+        (H::Left, V::Baseline),
+        (H::Left, V::Bottom),
+        (H::Left, V::Middle),
+        (H::Left, V::Top),
+        (H::Right, V::Baseline),
+        (H::Right, V::Top),
+        (H::Center, V::Baseline),
+        (H::Middle, V::Middle),
+    ] {
+        for value in LABELS {
+            let mut attr = label(value, h, v);
+            let before = shown_extent(&attr);
+            mirror_attribute(&mut attr, &axis, false, text);
+            let case = format!("{value:?} {h:?}/{v:?}");
+            assert_eq!(attr.text_generation_flags & 6, 0, "{case} must stay readable");
+            same_extent(
+                shown_extent(&attr),
+                [14. - before[2], before[1], 14. - before[0], before[3]],
+                &case,
+            );
+        }
+    }
+}
+
+// Across the baseline direction a readable reflection keeps the start, and under
+// MIRRTEXT=1 the glyphs reflect in place: no width is involved either way, so the
+// value does not change where the text starts.
+#[test]
+fn mirror_without_a_swapped_start_ignores_the_advance() {
+    use HorizontalAlignment as H;
+    use VerticalAlignment as V;
+    let created = created_text();
+    let text = created.source();
+    let start = |value: &str, axis: &Transform, mirror_text: bool| {
+        let mut attr = label(value, H::Left, V::Baseline);
+        mirror_attribute(&mut attr, axis, mirror_text, text);
+        attr.insertion_point
+    };
+    let across_y = Transform::from_mirror_line(Vector3::ZERO, Vector3::UNIT_Y);
+    let across_x = Transform::from_mirror_line(Vector3::ZERO, Vector3::UNIT_X);
+    assert_eq!(start("WC", &across_y, true), start("WWWW", &across_y, true));
+    let reflected = start("WC", &across_y, true);
+    close(reflected.x, -60.);
+    close(reflected.y, 100.);
+    assert_eq!(start("WC", &across_x, false).x, start("WWWW", &across_x, false).x);
+    assert_ne!(start("WC", &across_y, false), start("WWWW", &across_y, false));
+}
+
+// A hidden ATTRIB still keeps its place for when it is shown again, and an ATTRIB
+// with nothing to measure falls back to the estimate instead of being refused.
+#[test]
+fn hidden_and_blank_attributes_mirror_like_shown_ones() {
+    use HorizontalAlignment as H;
+    use VerticalAlignment as V;
+    let created = created_text();
+    let text = created.source();
+    let axis = Transform::from_mirror_line(Vector3::ZERO, Vector3::UNIT_Y);
+    for value in LABELS {
+        let mut shown = label(value, H::Left, V::Top);
+        let mut hidden = shown.clone();
+        hidden.flags.invisible = true;
+        mirror_attribute(&mut shown, &axis, false, text);
+        mirror_attribute(&mut hidden, &axis, false, text);
+        assert_eq!(hidden.insertion_point, shown.insertion_point, "{value:?}");
+        assert_eq!(hidden.alignment_point, shown.alignment_point, "{value:?}");
+    }
+    for value in ["", "   "] {
+        let mut blank = label(value, H::Left, V::Baseline);
+        mirror_attribute(&mut blank, &axis, false, text);
+        let p = blank.insertion_point;
+        assert!(p.x.is_finite() && p.y.is_finite() && p.x <= -60. + 1e-9, "{value:?}: {p:?}");
+    }
+}
+
+// `attach` reflects the ATTRIBs of a negatively scaled INSERT with the same
+// measurement: under MIRRTEXT=0 each box is the reflection of the box the
+// unreflected INSERT places, about the INSERT's reflected axis.
+#[test]
+fn negative_scale_places_each_attribute_at_its_measured_reflection() {
+    for degrees in [0., 90., 271.] {
+        for value in LABELS {
+            let given = || Values::from([("id".to_owned(), value.to_owned())]);
+            let plain = shown_extent(&placed_value(1., 1., degrees, false, given()));
+            let flipped = shown_extent(&placed_value(-1., 1., degrees, false, given()));
+            // The INSERT at (20, 30) turns 90°, so its local Y axis is the line y = 30.
+            same_extent(
+                flipped,
+                [plain[0], 60. - plain[3], plain[2], 60. - plain[1]],
+                &format!("{value:?} at {degrees} deg"),
+            );
+        }
+    }
+}
+
+/// A style whose SHX font decodes rebar codes: `%%130` draws "Φ(Ⅰ)" in it.
+///
+/// The AEC domain pack decodes those codes through the hook every CLI, MCP and PyO3
+/// entry registers before it reads or draws text, `query` and `d.mirror` alike. A unit
+/// test enters through none of them, and nextest runs each test in a process of its
+/// own, so register the hooks here as those entries do; without them both sides read
+/// the code as its plain code-page character and the styled case tests nothing.
+#[cfg(feature = "domain-packs")]
+fn rebar_document() -> CadDocument {
+    crate::ensure_domain_hooks_registered();
+    let mut doc = CadDocument::new();
+    let mut style = acadrust::tables::TextStyle::new("REBAR");
+    style.font_file = "tssdeng.shx".into();
+    doc.text_styles.add(style).unwrap();
+    doc
+}
+
+// A value is measured with the font of its style, as `query` decodes it: under a
+// rebar SHX `%%130` is a wider run of glyphs than the same code read without it,
+// so the box after a readable reflection is the reflection of the styled box.
+#[cfg(feature = "domain-packs")]
+#[test]
+fn readable_mirror_measures_the_value_with_its_style_font() {
+    use HorizontalAlignment as H;
+    use VerticalAlignment as V;
+    let doc = rebar_document();
+    let decode = DocDecodeCtx::from_doc(&doc, None);
+    let styled = TextSource { doc: &doc, decode: &decode };
+    let created = created_text();
+    let axis = Transform::from_mirror_line(Vector3::new(7., 0., 0.), Vector3::new(7., 1., 0.));
+    for value in ["%%13012@150", "2%%13225", "%%13416@200(4)"] {
+        for (h, v) in [(H::Left, V::Baseline), (H::Left, V::Top), (H::Right, V::Baseline)] {
+            let mut attr = label(value, h, v);
+            attr.text_style = "REBAR".into();
+            let before = styled_extent(&attr, styled);
+            // The code really decodes wider under the style, so the font decides the move.
+            let plain = styled_extent(&attr, created.source());
+            assert!(before[2] - before[0] > plain[2] - plain[0] + 1., "{value:?}: {before:?} vs {plain:?}");
+            let case = format!("{value:?} {h:?}/{v:?}");
+            let mut unstyled = attr.clone();
+            mirror_attribute(&mut attr, &axis, false, styled);
+            same_extent(
+                styled_extent(&attr, styled),
+                [14. - before[2], before[1], 14. - before[0], before[3]],
+                &case,
+            );
+            // A left-aligned start moves by the advance: measured without the style
+            // font it would land a whole width error away from the styled box.
+            if h == H::Left {
+                mirror_attribute(&mut unstyled, &axis, false, created.source());
+                let off = styled_extent(&unstyled, styled);
+                assert!((off[0] - (14. - before[2])).abs() > 1., "{case}: {off:?}");
+            }
+        }
+    }
+}
+
+// `attach` reads the value with the style of its definition, so a negatively scaled
+// INSERT places a rebar label at the reflection of the box `query` reports.
+#[cfg(feature = "domain-packs")]
+#[test]
+fn attach_reflects_a_styled_value_by_its_styled_advance() {
+    let place = |sx: f64| {
+        let mut doc = rebar_document();
+        doc.header.mirror_text = false;
+        let mut block = BlockRecord::new("BAR");
+        block.handle = doc.allocate_handle();
+        let mut def = AttributeDefinition::new("NO".into(), "NO".into(), "X".into())
+            .with_position(Vector3::new(2., 3., 0.))
+            .with_height(2.5);
+        def.common.owner_handle = block.handle;
+        def.text_style = "REBAR".into();
+        doc.block_records.add(block).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        let mut ins = Insert::new("BAR", Vector3::new(20., 30., 0.)).with_scale(sx, 1., 1.);
+        let values = Values::from([("NO".to_owned(), "%%13012@150".to_owned())]);
+        attach(&mut doc, &mut ins, values).unwrap();
+        let decode = DocDecodeCtx::from_doc(&doc, None);
+        styled_extent(&ins.attributes[0], TextSource { doc: &doc, decode: &decode })
+    };
+    let (plain, flipped) = (place(1.), place(-1.));
+    // The code really decodes wider under the style, so the font decides the move.
+    let mut unstyled = AttributeEntity::simple("NO", "%%13012@150");
+    unstyled.height = 2.5;
+    unstyled.insertion_point = Vector3::new(20., 30., 0.);
+    let narrow = styled_extent(&unstyled, created_text().source());
+    assert!(plain[2] - plain[0] > narrow[2] - narrow[0] + 0.1, "{plain:?} vs {narrow:?}");
+    // The INSERT at x = 20 reflects across its local Y axis, the line x = 20.
+    same_extent(flipped, [40. - plain[2], plain[1], 40. - plain[0], plain[3]], "rebar label");
 }
