@@ -1683,6 +1683,8 @@ struct RichBuildCtx<'a> {
     in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    /// Where text is stroked from: the registry the backends draw SHX text with.
+    text_shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
@@ -5168,9 +5170,17 @@ impl<'a> RichBuildCtx<'a> {
             super::text_layout::MTEXT_DEFAULT_WIDTH,
         );
         let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+        let (pf, bf) = self.style_font_pair(&m.style);
+        // Runs are stroked from this registry, so their SHX advances also place and wrap them.
+        let shx = super::text_layout::StyleShx {
+            registry: &self.text_shx_reg,
+            primary: &pf,
+            big_font: &bf,
+        };
         let opts = super::text_layout::LayoutOpts::new(
             self.layout_font,
             self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+            Some(shx),
         );
         let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
         if layout.incomplete {
@@ -5181,7 +5191,6 @@ impl<'a> RichBuildCtx<'a> {
         let (sr, cr) = rotation.sin_cos();
         // Use the same WCS baseline and parent transform as the run anchors below.
         let mrot = effective_text_rot(rotation, 1.0, &mat);
-        let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
             self.next_label_group
@@ -6357,17 +6366,14 @@ fn normalize_layout<'a>(
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let shx_reg = if opts.expand_complex_linetypes {
-        Some(crate::render::cached_shx_registry_for_drawing(
-            opts.shx_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new),
-            Some(parent_path),
-        ))
-    } else {
-        None
-    };
+    let text_shx_reg = crate::render::cached_shx_registry_for_drawing(
+        opts.shx_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new),
+        Some(parent_path),
+    );
+    let shx_reg = opts.expand_complex_linetypes.then(|| Arc::clone(&text_shx_reg));
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);
     let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
@@ -6392,6 +6398,7 @@ fn normalize_layout<'a>(
         in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
+        text_shx_reg,
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
@@ -8082,6 +8089,7 @@ mod tests {
 
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
         let parent_path = Path::new("test.dxf");
         let layer_states = Arc::new(build_layer_states(doc));
         let sort_index = Arc::new(SortOrderIndex::build(doc));
@@ -8110,6 +8118,7 @@ mod tests {
             in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
+            text_shx_reg,
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,

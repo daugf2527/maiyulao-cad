@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
-use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
+use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, StyleShx, MTEXT_DEFAULT_WIDTH};
 use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
@@ -766,9 +766,15 @@ pub fn checked_mtext_value_corners_2d(
             .0
         },
     );
-    let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
-    let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
-    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let style = doc.text_styles.get(entity_text_style_name(&m.style));
+    let (base_wf, base_h) = resolve_wf_h(style.map(text_style_wf_h), None, m.height, MTEXT_DEFAULT_WIDTH);
+    // The fonts the backends stroke this text with, so the box holds what they draw.
+    let shx = style.map(|st| StyleShx {
+        registry: &decode_ctx.shx_registry,
+        primary: &st.font_file,
+        big_font: &st.big_font_file,
+    });
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None, shx };
     let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
     if layout.incomplete {
         return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
