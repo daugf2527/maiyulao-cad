@@ -3,7 +3,7 @@
 use super::decompiler::{decompile_document, decompile_document_with_opts, DecompileOpts};
 use super::geometry_audit::{
     entity_to_rich_json, extract_dimensions, extract_inserts, extract_segments,
-    find_duplicate_segments, point_in_polygon, scene_bbox,
+    find_duplicate_segments, layout_placements, point_in_polygon, scene_bbox,
 };
 use crate::doc_loader::CachedCadDoc;
 use crate::drawing::lineage::Index;
@@ -461,10 +461,25 @@ impl OpenDocHandle {
                 .map(|s| s.to_ascii_lowercase())
                 .collect();
         match method {
+            // Both list what the active layout shows, by the same top-level entities as
+            // `entities()` and `summary()`, never the whole drawing database.
             "dimensions" => {
                 let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.entities
+                        .iter()
+                        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
+                        .map(|e| (e.source_document_id, e.handle, e.space.as_str(), e.bbox)),
+                );
                 Ok(Value::Array(extract_dimensions(
                     &self.cached.doc,
+                    &placements,
                     &sc,
                     &layers,
                     include_hidden,
@@ -475,9 +490,21 @@ impl OpenDocHandle {
                 let block = opts
                     .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
                     .and_then(Value::as_str);
+                let own = self
+                    .top_level_space_entities()
+                    .map_err(crate::CadError::runtime)?;
+                let placements = layout_placements(
+                    &self.cached.doc,
+                    &own,
+                    &sc,
+                    sc.block_instances
+                        .iter()
+                        .map(|r| (r.source_document_id, r.handle, r.space.as_str(), r.bbox)),
+                );
                 Ok(Value::Array(extract_inserts(
                     &self.cached.doc,
                     &self.path,
+                    &placements,
                     &sc,
                     block,
                     &layers,

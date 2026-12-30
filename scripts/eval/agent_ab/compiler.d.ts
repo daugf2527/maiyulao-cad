@@ -199,12 +199,15 @@ declare namespace cad {
     vertices_omitted?: VerticesOmitted;
     hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
+  /** One row per placement in the opened layout: its own top-level entity, or on a sheet a model entity
+   * once per viewport that shows it (`space` ends in `:VP<id>`), with `bbox` in that layout's coordinates. */
   interface DimInfo {
-    handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
+    handle: string; type: string; layer: string; space: string; display_text: string; numeric_text: number | null;
     actual_measurement: number; is_overridden: boolean; mismatch_delta: number; bbox: [number, number, number, number];
   }
+  /** Same placements as `DimInfo`; references nested in block definitions are not rows. */
   interface InsertInfo {
-    handle: string; block: string; layer: string; x: number; y: number; scale: Pt; rotation: number;
+    handle: string; block: string; layer: string; space: string; x: number; y: number; scale: Pt; rotation: number;
     bbox: [number, number, number, number]; attrs: Record<string, string>;
   }
   interface LoopInfo {

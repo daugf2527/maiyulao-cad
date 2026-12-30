@@ -86,21 +86,103 @@ pub(super) fn parse_numeric_dim_text(raw: &str) -> Option<f64> {
     s[..end].parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// A top-level entity as the active layout shows it: drawn in the layout itself, or a
+/// model-space entity seen through one of the sheet's viewports. `bbox` is its extent in the
+/// layout's scene, so every placement of one layout shares one coordinate system.
+pub(super) struct LayoutPlacement<'a> {
+    pub entity: &'a EntityType,
+    pub space: String,
+    pub bbox: Option<[f64; 4]>,
+}
+
+/// The placements of the active layout, in the order `doc.entities()` lists them: its own
+/// top-level entities (`own`, in draw order), then on a sheet each model-space top-level entity
+/// once per viewport whose scene shows it. A scene row matches only by the handle of a host
+/// top-level entity, so entities inside block definitions (a dimension's arrowheads, an INSERT
+/// nested in a block), entities of other layouts, and XREF rows never become placements, and a
+/// model entity no viewport shows stays off the sheet.
+///
+/// `scene_rows` yields `(source_document_id, handle, space, bbox)` for the scene rows of the
+/// entity kind being listed; rows of one handle in one space (MINSERT cells) merge into one
+/// extent.
+pub(super) fn layout_placements<'a, 's>(
+    doc: &'a CadDocument,
+    own: &[&'a EntityType],
+    scene: &NormalizedScene,
+    scene_rows: impl Iterator<Item = (usize, u64, &'s str, [f64; 4])>,
+) -> Vec<LayoutPlacement<'a>> {
+    let own_handles: HashSet<u64> = own.iter().map(|e| e.common().handle.value()).collect();
+    let model_by_handle: HashMap<u64, &'a EntityType> = if scene.is_model_space {
+        HashMap::new()
+    } else {
+        doc.block_records
+            .get("*Model_Space")
+            .map(|br| {
+                crate::layout_entities(doc, br.handle)
+                    .into_iter()
+                    .map(|e| (e.common().handle.value(), e))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let mut own_extent: HashMap<u64, (String, [f64; 4])> = HashMap::new();
+    let mut seen_through_viewports: Vec<(u64, String, [f64; 4])> = Vec::new();
+    let mut viewport_slot: HashMap<(u64, &'s str), usize> = HashMap::new();
+    for (source_document_id, handle, space, bbox) in scene_rows {
+        if source_document_id != 0 {
+            continue;
+        }
+        if own_handles.contains(&handle) {
+            own_extent
+                .entry(handle)
+                .and_modify(|(_, b)| *b = union_bbox(*b, bbox))
+                .or_insert_with(|| (space.to_owned(), bbox));
+        } else if model_by_handle.contains_key(&handle) {
+            match viewport_slot.get(&(handle, space)) {
+                Some(&slot) => {
+                    let row = &mut seen_through_viewports[slot];
+                    row.2 = union_bbox(row.2, bbox);
+                }
+                None => {
+                    viewport_slot.insert((handle, space), seen_through_viewports.len());
+                    seen_through_viewports.push((handle, space.to_owned(), bbox));
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(own.len() + seen_through_viewports.len());
+    for &entity in own {
+        let (space, bbox) = match own_extent.remove(&entity.common().handle.value()) {
+            Some((space, bbox)) => (space, Some(bbox)),
+            None => (scene.active_layout.clone(), None),
+        };
+        out.push(LayoutPlacement { entity, space, bbox });
+    }
+    for (handle, space, bbox) in seen_through_viewports {
+        if let Some(&entity) = model_by_handle.get(&handle) {
+            out.push(LayoutPlacement { entity, space, bbox: Some(bbox) });
+        }
+    }
+    out
+}
+
+fn union_bbox(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+/// The dimensions the active layout shows, one row per placement (see [`layout_placements`]).
 pub(super) fn extract_dimensions(
     doc: &CadDocument,
+    placements: &[LayoutPlacement<'_>],
     scene: &NormalizedScene,
     layer_filter: &HashSet<String>,
     include_hidden: bool,
 ) -> Vec<Value> {
-    let scene_bbox_by_handle: HashMap<u64, [f64; 4]> = scene
-        .entities
-        .iter()
-        .filter(|e| e.etype.eq_ignore_ascii_case("DIMENSION"))
-        .map(|e| (e.handle, e.bbox))
-        .collect();
-
     let mut out = Vec::new();
-    for e in doc.entities() {
+    for placement in placements {
+        let e = placement.entity;
         let EntityType::Dimension(d) = e else {
             continue;
         };
@@ -152,17 +234,17 @@ pub(super) fn extract_dimensions(
             acadrust::entities::Dimension::Arc(_) => "ARC",
             acadrust::entities::Dimension::LargeRadial(_) => "LARGE_RADIAL",
         };
-        let bbox = scene_bbox_by_handle
-            .get(&c.handle.value())
-            .copied()
-            .unwrap_or_else(|| {
-                crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
-            });
+        // Only a dimension of the layout itself can lack a scene row, and its own coordinates
+        // are this layout's: a model dimension on a sheet is placed only by a viewport row.
+        let bbox = placement.bbox.unwrap_or_else(|| {
+            crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
+        });
         out.push(json!({
             "handle": format!("{:X}", c.handle.value()),
             "type": dim_type,
             "layer": scene.layers.canonical_name(&c.layer),
             "layer_hidden": layer_hidden,
+            "space": placement.space,
             "display_text": display_text,
             "raw_text": raw_override,
             "numeric_text": numeric_text,
@@ -175,25 +257,23 @@ pub(super) fn extract_dimensions(
     out
 }
 
+/// The block references the active layout shows, one row per placement (see
+/// [`layout_placements`]).
 pub(super) fn extract_inserts(
     doc: &CadDocument,
     parent_path: &Path,
+    placements: &[LayoutPlacement<'_>],
     scene: &NormalizedScene,
     block_filter: Option<&str>,
     layer_filter: &HashSet<String>,
     include_hidden: bool,
 ) -> Vec<Value> {
     let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
-    let bbox_by_handle: HashMap<u64, [f64; 4]> = scene
-        .block_instances
-        .iter()
-        .map(|row| (row.handle, row.bbox))
-        .collect();
     let blk_pat = block_filter.map(str::to_ascii_lowercase);
 
     let mut out = Vec::new();
-    for e in doc.entities() {
-        let Some(ins) = cad_kernel::as_insert(e) else {
+    for placement in placements {
+        let Some(ins) = cad_kernel::as_insert(placement.entity) else {
             continue;
         };
         let c = &ins.common;
@@ -222,15 +302,13 @@ pub(super) fn extract_inserts(
         }
         let x = ins.insert_point.x;
         let y = ins.insert_point.y;
-        let bbox = bbox_by_handle
-            .get(&c.handle.value())
-            .copied()
-            .unwrap_or([x, y, x, y]);
+        let bbox = placement.bbox.unwrap_or([x, y, x, y]);
         out.push(json!({
             "handle": format!("{:X}", c.handle.value()),
             "block": ins.block_name,
             "layer": scene.layers.canonical_name(&c.layer),
             "layer_hidden": layer_hidden,
+            "space": placement.space,
             "x": x,
             "y": y,
             "scale": [ins.x_scale(), ins.y_scale()],
