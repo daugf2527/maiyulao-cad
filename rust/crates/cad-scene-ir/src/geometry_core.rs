@@ -640,6 +640,13 @@ pub fn text_visual_corners_2d(
     text_visual_corners_2d_with_font(t, decode_ctx, "")
 }
 
+/// Visual corners of a TEXT, its value decoded with the font of its text style, as `query`
+/// reports them: a style font such as a rebar SHX decodes `%%130..134` to other glyphs.
+pub fn text_corners_2d(t: &acadrust::entities::Text, source: TextSource<'_>) -> Option<[(f64, f64); 4]> {
+    let font = doc_style_primary_font(source.doc, &t.style);
+    text_visual_corners_2d_with_font(t, source.decode, font)
+}
+
 /// Non-mutating visual corner estimator using the resolved style font name so
 /// rebar glyphs decode accurately and secondary bbox passes never inflate
 /// `decode_ctx`'s `undecodable_percent_codes` telemetry.
