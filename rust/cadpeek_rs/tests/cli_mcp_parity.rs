@@ -207,3 +207,70 @@ fn a_masked_unit_note_cannot_rescale_model_or_viewport_areas() {
     assert_eq!(manual["scale_source"], "explicit_override");
     assert_eq!(manual["total_net_area_m2"], 100.0);
 }
+
+#[test]
+fn an_attached_unit_note_cannot_rescale_host_geometry() {
+    use acadrust::{
+        entities::{Insert, Text},
+        tables::BlockRecord,
+        CadDocument, DxfReader, DxfWriter, EntityType, Vector3,
+    };
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("plain.dxf");
+    let spec = json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6}
+        ]
+    });
+    _rust_core::drawing::create(&spec, path_str(&path)).unwrap();
+    let mut host = DxfReader::from_file(&path).unwrap().read().unwrap();
+    let mut child = CadDocument::new();
+    child.header.insertion_units = 4;
+    let note = "ALL DIMENSIONS ARE IN MM";
+    let text = Text::with_value(note.to_owned(), Vector3::ZERO).with_height(1.);
+    child.add_entity(EntityType::Text(text)).unwrap();
+    DxfWriter::new(&child)
+        .write_to_file(tmp.path().join("child.dxf"))
+        .unwrap();
+    let mut block = BlockRecord::new("NOTE");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("NOTE", Vector3::new(20., 20., 0.));
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+    let attached = tmp.path().join("attached.dxf");
+    DxfWriter::new(&host).write_to_file(&attached).unwrap();
+    let run = |verb: &str, flags: &[&str]| {
+        let args = [&[verb, path_str(&attached), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, tmp.path()))
+    };
+    // Prove the child was actually loaded. It remains available for queries.
+    let texts = run("query", &["--type", "TEXT"]);
+    assert!(texts["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["text"] == note));
+    for flags in [
+        &[][..],
+        &["--loops"],
+        &["--include-occluded"],
+        &["--only", "lengths"],
+    ] {
+        let report = run("measure", flags);
+        assert_eq!(report["meters_per_scaled_unit"], 1.0, "{flags:?}");
+        assert_eq!(report["scale_source"], "insunits");
+        if !flags.contains(&"lengths") {
+            assert_eq!(report["total_net_area_m2"], 100.0);
+        }
+    }
+    assert_eq!(
+        run("audit", &["--layout", "Model"])["top_loops"][0]["area_m2"],
+        100.0
+    );
+}

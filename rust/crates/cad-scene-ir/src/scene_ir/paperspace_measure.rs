@@ -1095,12 +1095,7 @@ pub fn paperspace_measure_with_opts(
         model_scene.unit_note_texts(include_occluded),
         false,
     );
-    let model_scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &model_scene.entities,
-        None,
-        include_occluded,
-        false,
-    );
+    let model_scene_evidence = model_scene.host_scale_evidence(None, include_occluded);
     let (model_to_m, _cal_scale, model_scale_source, model_m2_reason, _emit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             explicit_to_m,

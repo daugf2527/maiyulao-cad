@@ -365,16 +365,7 @@ fn resolve_length_units(
         return (explicit_to_m, "explicit_override".into(), None, false);
     }
 
-    // Read already-normalized drawing text, not just text on the measured layers.
-    // An attached document's note does not describe the host's insertion units.
-    let texts = scene.entities.iter().filter_map(|ent| {
-        if ent.source_document_id == 0 && (include_occluded || !ent.occluded_by_wipeout) {
-            ent.text.as_deref()
-        } else {
-            None
-        }
-    });
-    let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
+    let vote = detect_declared_unit_vote_from_texts(scene.unit_note_texts(include_occluded), bounds.is_some());
     let samples = scene.dim_samples_view(bounds);
     // Samples do not carry source or occlusion metadata. Do not mix in evidence
     // from another drawing or from hidden dimensions when resolving host units.
@@ -384,12 +375,7 @@ fn resolve_length_units(
                 && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
         });
     let header = scene.units.to_meters;
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        bounds,
-        include_occluded,
-        true,
-    );
+    let scene_evidence = scene.host_scale_evidence(bounds, include_occluded);
     let (to_m, _, source, mut reason, mut conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
