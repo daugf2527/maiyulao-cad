@@ -17,15 +17,7 @@ from ezdxf.xclip import XClip
 pytest.importorskip("PIL")
 from PIL import Image
 
-from cadpeek import (
-    _rust_core,
-    clear_doc_cache,
-    crop_cad,
-    inspect_cad,
-    probe_drawing,
-    query_entities,
-    stats_drawing,
-)
+from cadpeek import _rust_core, clear_doc_cache, render, inspect, probe, query, measure
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST_BIN = Path(common.cad_bin())
@@ -58,7 +50,7 @@ def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.Mo
     p = tmp_path / "h01_rebar.dxf"
     doc.saveas(str(p))
 
-    info = inspect_cad(p)
+    info = inspect(p)
     assert "text_rows" not in info
     assert "entity_rows" not in info
     joined = " ".join(t["text"] for t in info["texts"])
@@ -68,7 +60,7 @@ def test_h01_rebar_and_control_codes_rust(tmp_path: Path, monkeypatch: pytest.Mo
     std_texts = [t["text"] for t in info["texts"] if t["text"].startswith("STD_D")]
     assert std_texts and all("Φ(Ⅰ)" not in t for t in std_texts), f"Standard font must not map rebar: {std_texts}"
 
-    hits = query_entities(p, types=["TEXT"])
+    hits = query(p, types=["TEXT"])
     assert any("Φ(Ⅲ)25" in (h.get("text") or "") for h in hits["entities"])
 
 
@@ -265,7 +257,7 @@ def test_h12_h13_h17_h18_tianzheng_leader_vertical_cjk_rust(tmp_path: Path, monk
     tz_doc.modelspace().add_line((0, 0), (100, 0), dxfattribs={"layer": "TCH_WALL_OBJECT"})
     tz_dxf = tmp_path / "tz.dxf"
     tz_doc.saveas(str(tz_dxf))
-    tz_probe = probe_drawing(tz_dxf)
+    tz_probe = probe(tz_dxf)
     assert tz_probe["tianzheng_suspected"] is True
 
     # H13 (LEADER) + H17 (Vertical CJK) + H18 (3DFACE warning)
@@ -278,10 +270,10 @@ def test_h12_h13_h17_h18_tianzheng_leader_vertical_cjk_rust(tmp_path: Path, monk
     p = tmp_path / "h13_h17.dxf"
     doc.saveas(str(p))
 
-    info = inspect_cad(p)
+    info = inspect(p)
     assert any("搅拌机组" in v["text"] for v in info["vertical_labels"])
     assert info["visible_entities"] >= 6
-    crop_cad(p, tmp_path / "h13.jpg")
+    render(p, tmp_path / "h13.jpg")
     assert (tmp_path / "h13.jpg").is_file()
 
 
@@ -308,10 +300,10 @@ def test_h14_h15_utime_cache_immunity_and_deleted_first_source_crop(tmp_path: Pa
     assert r2["doc_cache_hit"] is True
 
     # H15: inspect p1 -> delete p1 -> crop p2 (different path) succeeds independently!
-    inspect_cad(p1)
+    inspect(p1)
     p1.unlink()
     crop_out = tmp_path / "p2_crop.jpg"
-    crop_cad(p2, crop_out, bbox=(0.0, 0.0, 200.0, 120.0))
+    render(p2, crop_out, bbox=(0.0, 0.0, 200.0, 120.0))
     assert crop_out.is_file() and crop_out.stat().st_size > 1000
 
 
@@ -346,7 +338,7 @@ def test_h10_h19_cli_pure_json_negative_bbox_and_bad_files_rust(tmp_path: Path):
     empty = tmp_path / "empty.dwg"
     empty.write_bytes(b"")
     with pytest.raises((ValueError, RuntimeError)):
-        inspect_cad(empty)
+        inspect(empty)
 
 
 # ---------------------------------------------------------------------------
@@ -364,7 +356,7 @@ def test_h20_h21_stats_bulge_parity_and_mixed_cext_stability(tmp_path: Path, mon
     p = tmp_path / "h20_bulge.dxf"
     doc.saveas(str(p))
 
-    st_rs = stats_drawing(p)
+    st_rs = measure(p)
     # Stadium area (400 + 100*pi) + ellipse area (pi*10*5)
     expected_area = 400.0 + 100.0 * math.pi + math.pi * 10.0 * 5.0
     expected_len = 40.0 + 20.0 * math.pi + math.pi * (3 * 15.0 - math.sqrt((30.0 + 5.0) * (10.0 + 15.0)))

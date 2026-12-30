@@ -85,7 +85,7 @@ Linux 下使用 GNU time 和 timeout，按进程记录耗时、峰值 RSS、构�
 
 `test_divider_preserves_each_face` 独立计算横切样条后每个小面的面积、周长及总面积。仅在交点、源区间和边界连续性通过核验时使用原曲线积分。属于同一已核验分区、共享边界但内部不重叠的面可以累加；独立相交图元仍须求并集。`integrated_edges` 描述积分方法，不代表拓扑已证明精确。
 
-CLI 和 MCP 的 `query`、Python 的 `query_entities` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `stats_drawing(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
+CLI 和 MCP 的 `query`、Python 的 `query` 先以 `source` 选择十六进制句柄，再以返回行的完整 `source_ref` 读取指定实例。保持文件、布局和旋转选项一致。`definition` 是放置前的解码记录，`display_text` 是场景显示文字；不能从解码默认值推断文件是否显式写入了字段。`HATCH` 的 `pattern_lines` 是原生图案线，不含渲染器补出的图案。`TEXT` 和 `MTEXT` 分别保留宽度比例和换行宽度。用 `measure --source` 或 `measure(source=...)` 读取原生标注时，`definition.measurement` 按 `measurement_unit` 解释，既不是覆盖文字，也不是非等比变换后的曲线长度。来源失效时须重新查询，不能沿用旧的 `source_ref`。
 
 ## 上游问题和官方用例
 

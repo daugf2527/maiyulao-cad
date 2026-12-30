@@ -1,6 +1,6 @@
 # Documentation Index (`docs/`)
 
-Start here for active architecture standards, specifications, benchmarks, and release operations. Completed phase plans and historical snapshots live under [`archive/`](./archive/).
+Start here for active architecture standards, specifications, benchmarks, and release operations.
 
 ## Architecture & Engineering Governance
 - [`RUST_ENGINEERING_STANDARDS.md`](./RUST_ENGINEERING_STANDARDS.md) — Industrial Rust engineering standards & P2 ratchet gates
@@ -24,6 +24,3 @@ Start here for active architecture standards, specifications, benchmarks, and re
 ## Release & Distribution
 - [`release_and_marketplace_sync.md`](./release_and_marketplace_sync.md) — Release & marketplace sync runbook
 - [`distribution_channels_status.md`](./distribution_channels_status.md) — Distribution channel snapshot checklist
-
-## Historical Archive
-Completed wave plans, module refactor logs, and old promotion drafts are preserved in [`docs/archive/`](./archive/) so active docs stay focused.
