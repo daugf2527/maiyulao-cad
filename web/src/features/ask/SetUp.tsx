@@ -1,9 +1,9 @@
-import { useState, type ReactNode } from 'react'
-import { CheckIcon, CopyIcon, LoaderCircleIcon } from 'lucide-react'
+import type { ReactNode } from 'react'
+import { LoaderCircleIcon } from 'lucide-react'
 import { SIGN_INS, type AiStatus, type SignIn } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { errorText } from '../../lib/api'
-import { IconButton } from '../../ui/Buttons'
+import { CopyButton } from '../../ui/CopyButton'
 import { takeLostKeyboard } from './keyboard'
 import type { SigningIn } from './useSignIn'
 
@@ -65,19 +65,12 @@ export function SignInChoice({ title, signIn: { way, problem, start, cancel }, c
   )
 }
 
-function Command({ text }: { text: string }) {
-  const { t } = useI18n()
-  const [isCopied, setIsCopied] = useState(false)
-  const Icon = isCopied ? CheckIcon : CopyIcon
-  return (
-    <div className="flex w-full items-center gap-1 rounded-md bg-track pl-2">
-      <code tabIndex={0} className="min-w-0 flex-1 overflow-x-auto font-mono text-xs whitespace-nowrap text-ink select-all">{text}</code>
-      <IconButton label={isCopied ? t.ask.ai.copied : t.ask.ai.copy} onClick={() => void navigator.clipboard.writeText(text).then(() => setIsCopied(true), () => {})}>
-        <Icon className="size-3.5" />
-      </IconButton>
-    </div>
-  )
-}
+const Command = ({ text }: { text: string }) => (
+  <div className="flex w-full items-center gap-1 rounded-md bg-track pl-2">
+    <code tabIndex={0} className="min-w-0 flex-1 overflow-x-auto font-mono text-xs whitespace-nowrap text-ink select-all">{text}</code>
+    <CopyButton text={text} />
+  </div>
+)
 
 /** Said before the first question, because the rest of the page sends nothing anywhere. */
 export function Notice({ service, pays, onAgree }: { service: string; pays: AiStatus['pays']; onAgree: () => void }) {
