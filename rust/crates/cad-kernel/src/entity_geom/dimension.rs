@@ -430,9 +430,11 @@ fn extract_dimension_graphics(
         return out;
     };
     let placement = dimension_block_transform(doc, d);
-    let project = |x, y| {
-        let (u, v) = placement.apply_xy(x, y);
-        xform_pt(u, v)
+    // A tilted dimension can map block Z onto the sheet. Compose each child's
+    // coordinate system with the block placement before dropping that axis.
+    let project = |plane: &Mat4, p: Vector3| {
+        let (x, y) = plane.apply_xyz_xy(p.x, p.y, p.z);
+        xform_pt(x, y)
     };
 
     for &bh in dbr.entity_handles.iter().take(256) {
@@ -444,26 +446,26 @@ fn extract_dimension_graphics(
         }
         match be {
             EntityType::Line(ln) => {
-                if let (Some(a), Some(b)) = (
-                    project(ln.start.x, ln.start.y),
-                    project(ln.end.x, ln.end.y),
-                ) {
+                if let (Some(a), Some(b)) = (project(&placement, ln.start), project(&placement, ln.end)) {
                     out.lines.push([a, b]);
                 }
             }
             EntityType::LwPolyline(pl) => {
                 let n = pl.vertices.len();
-                if n >= 2 {
-                    let count = if pl.is_closed { n } else { n - 1 };
-                    for i in 0..count {
-                        let v0 = &pl.vertices[i];
-                        let v1 = &pl.vertices[(i + 1) % n];
-                        if let (Some(a), Some(b)) = (
-                            project(v0.location.x, v0.location.y),
-                            project(v1.location.x, v1.location.y),
-                        ) {
-                            out.lines.push([a, b]);
-                        }
+                if n < 2 {
+                    continue;
+                }
+                let Some(plane) = super::polyline::ocs_plane_matrix(&placement, pl.normal, pl.elevation) else {
+                    continue;
+                };
+                let vertex = |i: usize| {
+                    let v = pl.vertices[i].location;
+                    project(&plane, Vector3::new(v.x, v.y, 0.0))
+                };
+                let count = if pl.is_closed { n } else { n - 1 };
+                for i in 0..count {
+                    if let (Some(a), Some(b)) = (vertex(i), vertex((i + 1) % n)) {
+                        out.lines.push([a, b]);
                     }
                 }
             }
@@ -475,9 +477,9 @@ fn extract_dimension_graphics(
                     so.third_corner,
                 ];
                 let mut poly: Vec<[f64; 2]> = Vec::with_capacity(4);
+                let plane = placement.mul(&Mat4::from_ocs_arbitrary_axis(so.normal));
                 for p in raw {
-                    let (ox_p, oy_p) = crate::transform::ocs_to_wcs_2d(so.normal, p.x, p.y, p.z);
-                    if let Some(pt) = project(ox_p, oy_p) {
+                    if let Some(pt) = project(&plane, p) {
                         if poly
                             .last()
                             .is_none_or(|&prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-9)
@@ -595,6 +597,56 @@ mod tests {
         dl.base.common.extended_data.add_record(rec);
         let dim_ov = Dimension::Linear(dl);
         assert_eq!(resolve_dimlfac(&doc, &dim_ov), Some(5.0));
+    }
+
+    #[test]
+    fn dimension_graphics_compose_child_planes_before_xy_projection() {
+        use acadrust::entities::LwPolyline;
+        use acadrust::types::Vector2;
+
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("*D1");
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        block.flags.anonymous = true;
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+
+        let mut line = Line::from_coords(20., 30., 80., 25., 30., 81.);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut poly = LwPolyline::new();
+        poly.common.owner_handle = owner;
+        poly.normal = Vector3::new(0., 0., -1.);
+        poly.elevation = 7.;
+        poly.add_point(Vector2::new(100., 20.));
+        poly.add_point(Vector2::new(125., 20.));
+        doc.add_entity(EntityType::LwPolyline(poly)).unwrap();
+        let mut solid = Solid::new(
+            Vector3::new(1., 4., 0.),
+            Vector3::new(2., 6., 0.),
+            Vector3::new(3., 4., 0.),
+            Vector3::new(3., 4., 0.),
+        );
+        solid.common.owner_handle = owner;
+        solid.normal = Vector3::UNIT_Y;
+        doc.add_entity(EntityType::Solid(solid)).unwrap();
+
+        let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::UNIT_X);
+        dim.base.block_name = "*D1".into();
+        let mut dim = Dimension::Linear(dim);
+        let identity = |x, y| Some([x, y]);
+        let flat = extract_dimension_graphics(&doc, &dim, &identity, &identity);
+        assert_eq!(flat.lines[0], [[20., 30.], [25., 30.]]);
+        assert_eq!(flat.lines[1], [[-100., 20.], [-125., 20.]]);
+
+        // The dimension's +X normal maps a block point (x, y, z) to (z, x) on paper.
+        dim.base_mut().normal = Vector3::UNIT_X;
+        let tilted = extract_dimension_graphics(&doc, &dim, &identity, &identity);
+        assert_eq!(tilted.lines[0], [[80., 20.], [81., 25.]]);
+        assert_eq!(tilted.lines[1], [[-7., -100.], [-7., -125.]]);
+        assert_eq!(tilted.solids[0], [[4., -1.], [6., -2.], [4., -3.]]);
     }
 
     #[test]
