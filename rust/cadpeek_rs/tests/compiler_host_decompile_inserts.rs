@@ -222,6 +222,64 @@ fn replay_reports_defaults_added_for_missing_attributes() {
     }
 }
 
+/// A misplaced ATTRIB still replays its value, so a default replay adds for a
+/// missing tag is a second, separate loss; neither is reported for a grid
+/// that is dropped before replay creates it (#1013, #1149).
+#[test]
+fn misplaced_attributes_and_added_defaults_are_reported_separately() {
+    let defs = || -> Vec<AttributeDefinition> {
+        ["A", "B"]
+            .into_iter()
+            .map(|tag| {
+                AttributeDefinition::new(tag.into(), tag.into(), format!("default-{tag}"))
+                    .with_position(Vector3::new(5., 7., 0.))
+                    .with_height(2.5)
+            })
+            .collect()
+    };
+    let dropped = cad_kernel::MAX_SAFE_COORD * 0.75;
+    // (A offset from where replay derives it, B supplied, column spacing,
+    // expected reasons). The block base (5, 7) maps to the origin, so an
+    // in-place ATTRIB sits at the insertion point.
+    for (offset, with_b, spacing, reasons) in [
+        (0., false, None, serde_json::json!({"Insert(attribute_set)": 1})),
+        (
+            3.,
+            false,
+            None,
+            serde_json::json!({"Insert(attribute_placement)": 1, "Insert(attribute_set)": 1}),
+        ),
+        (3., true, None, serde_json::json!({"Insert(attribute_placement)": 1})),
+        (0., true, None, serde_json::json!({})),
+        (3., false, Some(dropped), serde_json::json!({"Insert(invalid_transform)": 1})),
+    ] {
+        let mut ins = Insert::new("UNIT", Vector3::ZERO);
+        if let Some(spacing) = spacing {
+            ins.column_count = 3;
+            ins.column_spacing = spacing;
+        }
+        for def in defs().iter().take(if with_b { 2 } else { 1 }) {
+            let mut attr = AttributeEntity::from_definition(def, Some(format!("given-{}", def.tag)));
+            attr.insertion_point = if def.tag == "A" { Vector3::new(offset, 0., 0.) } else { Vector3::ZERO };
+            ins.attributes.push(attr);
+        }
+        let ws = fixture_with_defs(ins, defs());
+        let dec = eval(ws.path(), r#"return cad.open("source.dxf").decompile();"#);
+        let report = &dec["loss_report"];
+        assert_eq!(report["skipped_by_type"], reasons, "offset {offset} with_b {with_b}: {report}");
+        let total: u64 = reasons.as_object().unwrap().values().filter_map(Value::as_u64).sum();
+        assert_eq!(report["skipped_count"], total, "{report}");
+        assert_eq!(report["lossy"], total > 0, "{report}");
+        let code = dec["code"].as_str().unwrap();
+        if spacing.is_none() {
+            // A misplaced value still replays; only its placement is lost.
+            assert!(code.contains("\"A\":\"given-A\""), "{code}");
+        } else {
+            assert!(!code.contains(".insert("), "{code}");
+        }
+    }
+}
+
 #[test]
 fn attribute_loss_is_reported_only_for_an_emitted_grid() {
     let defs = || -> Vec<AttributeDefinition> {

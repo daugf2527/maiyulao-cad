@@ -37,6 +37,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
        - `[P2-NO-NEW-TOO-MANY-ARGS]` (#266)
        - `[P2-MAX-NEW-FN-LINES]` (#266)
        - `[P2-STRING-ERROR-BUDGET-RATCHET]` (#263)
+       - `[P2-MAP-ERR-STRING-ERASURE-RATCHET]` (#263)
        - `[P2-ERROR-CLASSIFY-GUESS-RATCHET]` (#263)
        - `[P2-NO-NEW-SCORE-MAGIC]` (#278)
        - `[P2-PUBLIC-REPO-HYGIENE]` (MIT public hygiene)
@@ -1452,6 +1453,50 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
 ERROR_CLASSIFY_FILE = "rust/crates/cad-runtime/src/error_classify.rs"
 LEGACY_ERROR_CLASSIFY_GUESSES: dict[str, int] = {ERROR_CLASSIFY_FILE: 85}
 
+# Tracking issue #263 (36 files / 96 hits; bare `.map_err(|e| e.to_string())` erases typed error codes)
+MAP_ERR_TO_STRING_RE = re.compile(
+    r"\.map_err\s*\(\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*\1\.to_string\(\s*\)\s*\)"
+)
+LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 2,
+    "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 4,
+    "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 1,
+    "rust/cadpeek_rs/src/compiler_host/mod.rs": 17,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 3,
+    "rust/cadpeek_rs/src/compiler_host/render_call.rs": 1,
+    "rust/cadpeek_rs/src/drawing/associative.rs": 2,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 1,
+    "rust/cadpeek_rs/src/drawing/batch/dispatch.rs": 1,
+    "rust/cadpeek_rs/src/drawing/derive.rs": 2,
+    "rust/cadpeek_rs/src/drawing/dim_links/display/solid.rs": 2,
+    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
+    "rust/cadpeek_rs/src/drawing/draw_order.rs": 1,
+    "rust/cadpeek_rs/src/drawing/entities.rs": 2,
+    "rust/cadpeek_rs/src/drawing/layouts.rs": 3,
+    "rust/cadpeek_rs/src/drawing/mod.rs": 1,
+    "rust/cadpeek_rs/src/drawing/parameters.rs": 4,
+    "rust/cadpeek_rs/src/drawing/properties.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink.rs": 3,
+    "rust/cadpeek_rs/src/drawing/relink/adjust.rs": 5,
+    "rust/cadpeek_rs/src/drawing/relink/merge.rs": 1,
+    "rust/cadpeek_rs/src/drawing/relink/rebind.rs": 4,
+    "rust/cadpeek_rs/src/drawing/relink/repair.rs": 5,
+    "rust/cadpeek_rs/src/drawing/session.rs": 2,
+    "rust/cadpeek_rs/src/drawing/snap.rs": 3,
+    "rust/cadpeek_rs/src/drawing/transforms.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
+    "rust/cadpeek_rs/src/measure_search.rs": 1,
+    "rust/cadpeek_rs/src/pdf_export/publication.rs": 3,
+    "rust/cadpeek_rs/src/pyo3_bindings.rs": 7,
+    "rust/cadpeek_rs/src/render.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
+    "rust/crates/cad-render-assets/src/ctb.rs": 3,
+    "rust/crates/cad-scene-ir/src/scene_ir.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/paperspace_measure.rs": 1,
+    "rust/crates/cad-scene-ir/src/scene_ir/query_engine.rs": 1,
+    "rust/crates/cad-standards/src/dws_importer.rs": 1,
+}
+
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
@@ -1993,6 +2038,29 @@ def check_string_error_budget(
         "P2-STRING-ERROR-BUDGET-RATCHET",
         "#263",
         "`Result<_, String>` types (return a typed error such as `CadError`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_map_err_to_string(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_MAP_ERR_TO_STRING_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = read_prod_blob(p)
+        if ".map_err" not in blob or ".to_string(" not in blob:
+            continue
+        c = len(MAP_ERR_TO_STRING_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-MAP-ERR-STRING-ERASURE-RATCHET",
+        "#263",
+        "bare `.map_err(|e| e.to_string())` error-code erasures (preserve typed `CadError`)",
         counts,
         legacy_allowlist,
         notices=notices,
@@ -2661,6 +2729,7 @@ def check_p2_standards_ratchets(
     errors.extend(check_no_new_too_many_args(repo_root, notices=notices))
     errors.extend(check_max_new_fn_lines(repo_root, notices=notices))
     errors.extend(check_string_error_budget(repo_root, notices=notices))
+    errors.extend(check_no_new_map_err_to_string(repo_root, notices=notices))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
