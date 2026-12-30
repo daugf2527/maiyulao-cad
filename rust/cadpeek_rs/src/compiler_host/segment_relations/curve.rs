@@ -17,7 +17,9 @@
 //! deduplicated against the same support (parametric overlap of one ellipse) and reported
 //! as `affine_arc_len`; it is never paired or matched across layers.
 
-use super::{merge_intervals, subtract_intervals, RelationsCfg, SegVec, MIN_MATCH_LEN};
+use super::{
+    merge_intervals, subtract_intervals, ClipWindow, RelationsCfg, SegVec, MIN_MATCH_LEN,
+};
 use crate::curves::shallow::ChordArc;
 use crate::scene_ir::PolyCurveSeg;
 use crate::transform::ProjectedArc;
@@ -183,8 +185,24 @@ fn projected(part: &PolyCurveSeg) -> Option<ProjectedArc> {
     }
 }
 
-/// Parameter intervals of `part` inside the (normalized) analysis window.
-fn visible_params(part: &PolyCurveSeg, bb: [f64; 4]) -> Vec<ProjectedArc> {
+/// Point of `part` at the middle of its sub-interval `(start, sweep)`, evaluated in the same
+/// frame the window cut used (chord frame for a shallow arc, so its sagitta survives).
+fn piece_midpoint(part: &PolyCurveSeg, start: f64, sweep: f64) -> Option<[f64; 2]> {
+    match part {
+        PolyCurveSeg::Arc(arc) => Some(arc.point(start + 0.5 * sweep).into()),
+        PolyCurveSeg::Shallow(arc, ends) => {
+            // `ChordArc::sample` takes the fraction of the full sweep from its start.
+            let rel = start + 0.5 * sweep - (arc.start + 0.5 * arc.sweep);
+            Some(ChordArc::new(*arc, *ends).sample(0.5 + rel / arc.sweep))
+        }
+        PolyCurveSeg::Line(..) => None,
+    }
+}
+
+/// Parameter intervals of `part` owned by the analysis window: cut at the closed rectangle,
+/// then each piece kept only when the half-open window owns it, the same seam rule as lines.
+fn visible_params(part: &PolyCurveSeg, win: &ClipWindow) -> Vec<ProjectedArc> {
+    let bb = win.rect();
     let intervals = match part {
         PolyCurveSeg::Arc(arc) => arc.intervals_in_rect(bb),
         PolyCurveSeg::Shallow(arc, ends) => ChordArc::new(*arc, *ends).intervals_in_rect(bb),
@@ -195,12 +213,26 @@ fn visible_params(part: &PolyCurveSeg, bb: [f64; 4]) -> Vec<ProjectedArc> {
     };
     intervals
         .into_iter()
+        .filter(|&(start, sweep)| {
+            piece_midpoint(part, start, sweep).is_some_and(|p| win.owns_point(p))
+        })
         .map(|(start, sweep)| ProjectedArc {
             start,
             sweep,
             ..arc
         })
         .collect()
+}
+
+/// Bounding boxes `[xmin, ymin, xmax, ymax]` of the unclipped source arcs, the curved part of
+/// the far extent that window edge ownership is resolved against.
+pub(super) fn source_bounds(sources: &[SourceArc]) -> impl Iterator<Item = [f64; 4]> + '_ {
+    sources.iter().filter_map(|src| {
+        let arc = projected(&src.part)?;
+        ArcGeom::from_param(arc)
+            .and_then(|g| ArcSpan::new(&src.layer, g))
+            .map(|a| a.bbox)
+    })
 }
 
 /// Arcs of one side of the analysis, split by role.
@@ -231,7 +263,7 @@ pub(super) fn collect(
         };
         let pieces: Vec<ArcSpan> = match cfg.bbox {
             None => vec![full.clone()],
-            Some(bb) => visible_params(&src.part, bb)
+            Some(win) => visible_params(&src.part, &win)
                 .into_iter()
                 .filter_map(|p| ArcGeom::from_param(p).and_then(|g| ArcSpan::new(&src.layer, g)))
                 .collect(),
