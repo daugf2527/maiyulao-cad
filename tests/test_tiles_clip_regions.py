@@ -113,6 +113,26 @@ def test_geojson_cuts_model_content_at_the_viewport_window(tmp_path):
                for f in frames), frames
 
 
+def test_geojson_keeps_the_drawn_vertices_of_a_long_line_cut_by_the_window(tmp_path):
+    # A polyline some 2e7 paper mm long with two vertices inside the 200 mm window: only its
+    # ends are cut, and the drawn vertices come out at the 4-decimal output precision.
+    def add_model(msp, m):
+        msp.add_lwpolyline([(-1e9, 5012.34), (3001.23, 5012.34), (7000.37, 6000.91), (1e9, 6000.91)],
+                           dxfattribs=m)
+
+    drawing = _viewport_sheet(tmp_path, add_model)
+    out_dir = _tiles(tmp_path, drawing, "SheetA", "geojson", "gj")
+    features = json.loads((out_dir / "features.geojson").read_text())["features"]
+    paths = [f["geometry"]["coordinates"] for f in features
+             if f["properties"]["layer"] == "M" and f["geometry"]["type"] == "LineString"
+             and len(f["geometry"]["coordinates"]) > 2]
+    assert len(paths) == 1, features
+    want = [(50.0, 150.1234), (130.0123, 150.1234), (170.0037, 160.0091), (250.0, 160.0091)]
+    assert len(paths[0]) == len(want), paths
+    for got, exp in zip(paths[0], want):
+        assert got == pytest.approx(exp, abs=1e-4), paths
+
+
 def _segments(geometry):
     if geometry["type"] == "LineString":
         paths = [geometry["coordinates"]]

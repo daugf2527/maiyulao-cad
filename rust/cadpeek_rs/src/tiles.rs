@@ -2332,7 +2332,10 @@ fn collect_text_label_points_from_ir(
             if !*is_label {
                 continue;
             }
-            // Index only labels the tiles show: the anchor must lie inside its clip chain.
+            // Index only labels the tiles show, judged at the anchor the index records: a search
+            // hit jumps to that point, so a label whose anchor is clipped away would land on hidden
+            // drawing. This is deliberately stricter than the SVG text layer (`svg_labels.rs`),
+            // which keeps a label while any part of its estimated text box shows (#1251).
             let a = group_anchor_world.unwrap_or(*anchor_world);
             if !clip.shows_point(*clip_id, a) {
                 continue;
