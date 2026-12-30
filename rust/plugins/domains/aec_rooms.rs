@@ -10,6 +10,9 @@
 //!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_components`,
 //!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
+#[cfg(test)]
+mod annotations;
+
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
     cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
@@ -196,6 +199,7 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_score: i32,
     xy: [f64; 2],
 }
 
@@ -215,10 +219,30 @@ fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 
     room_sample(&polygon).map(|p| [p.x() + origin[0], p.y() + origin[1]])
 }
 
+#[cfg(test)]
 fn is_room_name_candidate(s: &str) -> i32 {
+    room_label_score(s, LabelUse::Name(None))
+}
+
+enum LabelUse<'a> {
+    Name(Option<&'a cad_plugin_api::RoomLabelRules>),
+    PlanEvidence,
+}
+
+// A level or finish can support single-line room detection without
+// becoming the name of the room. Keep the original geometric gate.
+fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > 24 {
         return -10;
+    }
+    // Project rules are explicit, so they run before the built-in shape heuristics
+    // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
+    // Never use a name preference to admit or discard room geometry.
+    if let LabelUse::Name(Some(rules)) = usage {
+        if let Some(prefer) = rules.name_preference(t) {
+            return if prefer { 100 } else { -5 };
+        }
     }
     // Reject pure numbers, dimensions, area strings like "12.5m2", or axis single letters
     if t.chars()
@@ -420,8 +444,8 @@ fn island_obstructs_room(
 const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
 
 struct PrecompIsland<'a> {
-    sources: &'a RingSources,
     poly: &'a [[f64; 2]],
+    sources: Option<&'a RingSources>,
     area: f64,
     bb: [f64; 4],
     centroid: [f64; 2],
@@ -478,10 +502,10 @@ fn is_duplicate_island(a: &PrecompIsland<'_>, b: &PrecompIsland<'_>, pos_tol: f6
         && poly_vertices_near_boundary(b.poly, a.poly, pos_tol)
 }
 
-/// Filter valid islands and deduplicate multi-source copies (closed polylines, solid hatches,
-/// stitched `col_segs` faces) by continuous geometric tolerances instead of `round()` bucketing.
-fn build_deduped_islands<'a>(
-    island_polys: &'a [(Vec<[f64; 2]>, RingSources)],
+/// Shared continuous-tolerance deduplication core used by both source-tracked
+/// room islands and the geometric unit tests.
+fn dedup_island_entries<'a>(
+    entries: impl IntoIterator<Item = (&'a [f64; 2], &'a [[f64; 2]], Option<&'a RingSources>)>,
     min_island_area_cad: f64,
     snap_tol: f64,
 ) -> Vec<PrecompIsland<'a>> {
@@ -492,7 +516,7 @@ fn build_deduped_islands<'a>(
     };
     let mut kept: Vec<PrecompIsland<'a>> = Vec::new();
     let mut centroid_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::new();
-    for (ipoly, sources) in island_polys {
+    for (_first, ipoly, sources) in entries {
         if ipoly.len() < 3
             || ipoly
                 .iter()
@@ -518,8 +542,8 @@ fn build_deduped_islands<'a>(
             poly_interior_point(ipoly)
         };
         let cand = PrecompIsland {
+            poly: ipoly,
             sources,
-            poly: ipoly.as_slice(),
             area: iarea,
             bb: ibb,
             centroid,
@@ -545,6 +569,21 @@ fn build_deduped_islands<'a>(
         ));
     }
     kept
+}
+
+/// Filter valid islands and deduplicate multi-source copies (closed polylines, solid hatches,
+/// stitched `col_segs` faces) by continuous geometric tolerances instead of `round()` bucketing.
+#[cfg(test)]
+fn build_deduped_islands<'a>(
+    island_polys: &'a [(Vec<[f64; 2]>, bool)],
+    min_island_area_cad: f64,
+    snap_tol: f64,
+) -> Vec<PrecompIsland<'a>> {
+    dedup_island_entries(
+        island_polys.iter().filter_map(|(p, _)| Some((p.first()?, p.as_slice(), None))),
+        min_island_area_cad,
+        snap_tol,
+    )
 }
 
 #[inline]
@@ -1278,7 +1317,7 @@ fn bind_room_texts_in_poly(
         if !point_in_poly(rt.xy, pts) {
             continue;
         }
-        let sc = is_room_name_candidate(&rt.text);
+        let sc = rt.name_score;
         let dist = (rt.xy[0] - anchor[0]).hypot(rt.xy[1] - anchor[1]);
         inside.push((rt, sc, dist));
     }
@@ -2029,10 +2068,9 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
-                    room_texts.push(RoomText {
-                        text: txt.to_string(),
-                        xy,
-                    });
+                    let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
+                    let name_score = room_label_score(txt, LabelUse::Name(rules));
+                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
                 }
             }
             continue;
@@ -2878,7 +2916,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| is_room_name_candidate(&rt.text) > 0)
+                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -4067,10 +4105,16 @@ fn extract_rooms_on_layers_with_budget(
             })
             .collect::<Vec<_>>(),
     );
-    // Exact duplicate rings merge their provenance first; near-duplicate copies
-    // (oblique rounding, stitched faces) are then collapsed by geometric tolerance.
+    // Merge exact duplicate rings (preserving combined provenance), then apply
+    // continuous-tolerance boundary confirmation (#1136) for near-duplicates.
     let island_polys = obstacles::unique(island_polys);
-    let precomp_islands = build_deduped_islands(&island_polys, min_island_area_cad, snap_tol);
+    let precomp_islands = dedup_island_entries(
+        island_polys.iter().filter_map(|(ipoly, sources)| {
+            Some((ipoly.first()?, ipoly.as_slice(), Some(sources)))
+        }),
+        min_island_area_cad,
+        snap_tol,
+    );
     let island_tree = RTree::bulk_load(
         precomp_islands
             .iter()
@@ -4173,7 +4217,7 @@ fn extract_rooms_on_layers_with_budget(
         // its interior point need lie in the room: such islands are admitted by the area of their
         // in-room part, and the canonical difference subtracts only that part, which keeps the
         // net area continuous as the column slides from flush-with-the-inner-face into the wall.
-        // Exact duplicate rings were already merged by `obstacles::unique`.
+        // Exact duplicates were merged by `obstacles::unique`, near-duplicates by boundary check.
         let mut enclosed_islands: Vec<&[[f64; 2]]> = Vec::new();
         let mut island_sources = Vec::new();
         let mut island_cands: Vec<usize> = island_tree
@@ -4209,13 +4253,14 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 }
             } else {
-                // Embedded / straddling / corner island. Cull islands proven to lie outside
-                // the net room before charging overlay work (#1065), then measure the
-                // in-room part.
+                // Reject islands strictly outside the room or inside an already-subtracted child
+                // face before charging the overlay budget (#1069).
                 let Some(&vertex) = ipoly.first() else { continue };
                 if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb) {
                     continue;
                 }
+                // Embedded / straddling / corner island: measure its in-room part while keeping
+                // the unmodified source ring for canonical difference and evidence replay.
                 let Some(left) = overlay_remaining(&[ipoly, cf.pts.as_slice()], remaining) else {
                     degradation.push(format!(
                         "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
@@ -4228,8 +4273,9 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 }
             }
+            let Some(sources) = isl.sources else { continue };
             enclosed_islands.push(ipoly);
-            island_sources.push(isl.sources);
+            island_sources.push(sources);
         }
 
         let total_clip_count = pre_clip_count + enclosed_islands.len();
@@ -4346,7 +4392,7 @@ fn extract_rooms_on_layers_with_budget(
             }) {
                 continue;
             }
-            let sc = is_room_name_candidate(&rt.text);
+            let sc = rt.name_score;
             let dist = (rt.xy[0] - centroid[0]).hypot(rt.xy[1] - centroid[1]);
             inside_texts.push((rt, sc, dist));
         }
@@ -5170,6 +5216,62 @@ mod tests {
             others: entities.len(),
             entities,
             unit_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn an_elevation_note_keeps_single_line_room_geometry_without_naming_it() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for (x0, y0, x1, y1) in [
+            (0., 0., 4000., 0.), (4000., 0., 4000., 3000.),
+            (4000., 3000., 0., 3000.), (0., 3000., 0., 0.),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0., x1, y1, 0.))).unwrap();
+        }
+        let report = |doc: &CadDocument| extract_virtual_rooms_from_doc(doc, "cell.dxf", "Model", false, None).unwrap();
+        assert!(report(&doc).virtual_rooms.is_empty());
+        let note = "LDH:2.450";
+        let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        let original = report(&doc).virtual_rooms;
+        assert_eq!(original[0].name.as_deref(), Some(note));
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "cell.dxf", "Model", false, None, Some(&pack),
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].area_m2, Some(12.));
+        assert_eq!(rooms[0].labels, [note]);
+        assert_eq!(rooms[0].name, None);
+    }
+
+    #[test]
+    fn room_name_keeps_interior_annotations_only_as_labels() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 12240., 3240.), true, "WALL");
+        let notes = ["LDH:2.450", "下沉3公分", "蒸烤箱"];
+        for ((left, right), note) in [(0., 4000.), (4200., 8000.), (8200., 12000.)].into_iter().zip(notes) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let mut text = Text::with_value(note.to_owned(), at).with_height(200.);
+            text.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let report = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "room_notes.dxf", "Model", false, None, Some(&pack),
+        ).unwrap();
+        assert_eq!(report.virtual_rooms.len(), notes.len());
+        for note in notes {
+            let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
+            assert_eq!(room.name, None, "{note}");
         }
     }
 
@@ -6030,7 +6132,10 @@ mod tests {
         assert_eq!(m_rep.virtual_rooms.len(), 1);
         let mr = &m_rep.virtual_rooms[0];
         assert_eq!(mr.subtracted_islands, 2, "{mr:?}");
-        assert_eq!(mr.holes.len(), 2, "{mr:?}");
+        // Canonical unmodified-source subtraction notches the wall-embedded column into `exterior`
+        // (8 vertices), leaving only the interior column as a hole while keeping exact 79.6 m^2.
+        assert_eq!(mr.holes.len(), 1, "{mr:?}");
+        assert!(mr.vertices.len() > 4, "{mr:?}");
         assert!(
             (mr.area_m2.unwrap() - (80.0 - 0.25 - 0.15)).abs() < 0.005,
             "{mr:?}"
@@ -6051,11 +6156,16 @@ mod tests {
             (near, RingSources::entity(8)),
             (far, RingSources::entity(9)),
         ];
-        let kept = build_deduped_islands(&polys, 20_000.0, snap_tol);
+        let kept = dedup_island_entries(
+            polys.iter().filter_map(|(p, s)| Some((p.first()?, p.as_slice(), Some(s)))),
+            20_000.0,
+            snap_tol,
+        );
+        let rows = |i: usize| kept[i].sources.unwrap().scene_rows.iter().copied().collect::<Vec<_>>();
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0].poly, ring.as_slice());
-        assert_eq!(kept[0].sources.scene_rows.iter().copied().collect::<Vec<_>>(), [7]);
-        assert_eq!(kept[1].sources.scene_rows.iter().copied().collect::<Vec<_>>(), [9]);
+        assert_eq!(rows(0), [7]);
+        assert_eq!(rows(1), [9]);
     }
 
     #[test]
@@ -6081,7 +6191,7 @@ mod tests {
             b.reverse();
             let mid = [0.5 * (b[0][0] + b[1][0]), 0.5 * (b[0][1] + b[1][1])];
             b.insert(1, mid);
-            let polys = [(a, RingSources::default()), (b, RingSources::default())];
+            let polys = [(a, true), (b, true)];
             let kept = build_deduped_islands(&polys, min_area, snap_tol);
             assert_eq!(kept.len(), 1, "off={off}: half-boundary copies must collapse");
         }
@@ -6096,7 +6206,7 @@ mod tests {
             [0.0, 600.0],
         ];
         let l_jitter: Vec<[f64; 2]> = l_shape.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
-        let l_polys = [(l_shape, RingSources::default()), (l_jitter, RingSources::default())];
+        let l_polys = [(l_shape, true), (l_jitter, true)];
         let kept_l = build_deduped_islands(&l_polys, min_area, snap_tol);
         assert_eq!(kept_l.len(), 1, "concave L-column duplicate must collapse");
 
@@ -6112,7 +6222,7 @@ mod tests {
             };
             let horiz = rot_poly(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]);
             let vert = rot_poly(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]);
-            let cross_polys = [(horiz, RingSources::default()), (vert, RingSources::default())];
+            let cross_polys = [(horiz, true), (vert, true)];
             let kept = build_deduped_islands(&cross_polys, min_area, snap_tol);
             assert_eq!(kept.len(), 2, "rot={rot_deg}: distinct cross bars must not collapse");
         }
@@ -6122,7 +6232,7 @@ mod tests {
         let inner = square(3000.0, 3000.0, 250.0);
         let outer = square(3000.0, 3000.0, 255.0);
         let shifted = square(3000.0 + snap_tol + 1.0, 3000.0, 250.0);
-        let conc_polys = [(inner, RingSources::default()), (outer, RingSources::default()), (shifted, RingSources::default())];
+        let conc_polys = [(inner, true), (outer, true), (shifted, true)];
         let kept_conc = build_deduped_islands(&conc_polys, min_area, snap_tol);
         assert_eq!(kept_conc.len(), 3, "distinct area or shifted > snap_tol must not collapse");
 
@@ -6158,7 +6268,7 @@ mod tests {
             100,
         );
         assert_eq!(horiz.len(), 400);
-        let dense_cross = [(horiz.clone(), RingSources::default()), (vert, RingSources::default())];
+        let dense_cross = [(horiz.clone(), true), (vert, true)];
         assert_eq!(
             build_deduped_islands(&dense_cross, min_area, snap_tol).len(),
             2,
@@ -6167,7 +6277,7 @@ mod tests {
         let mut copy: Vec<[f64; 2]> = horiz.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
         copy.reverse();
         copy.rotate_left(137);
-        let dense_dup = [(horiz, RingSources::default()), (copy, RingSources::default())];
+        let dense_dup = [(horiz, true), (copy, true)];
         assert_eq!(
             build_deduped_islands(&dense_dup, min_area, snap_tol).len(),
             1,

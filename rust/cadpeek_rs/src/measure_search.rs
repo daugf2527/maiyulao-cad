@@ -1509,3 +1509,38 @@ pub fn search_file_rs(
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
+
+#[cfg(test)]
+mod layer_rows_tests {
+    use super::*;
+
+    fn walls_layer() -> HashMap<String, LyAcc> {
+        HashMap::from([(
+            "Walls".to_owned(),
+            LyAcc { entity_count: 2, total_length: 10.0, types: BTreeMap::new() },
+        )])
+    }
+
+    /// Fast Web stats skip polygonization; per-layer rows must withhold area, never report 0.
+    #[test]
+    fn skipped_loops_withhold_layer_closed_area() {
+        let skipped = skipped_loop_summary();
+        let rows = layer_rows(walls_layer(), &skipped, 2.0, skipped.total_net_area.is_some());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].closed_area, None);
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Unavailable);
+        assert_eq!(rows[0].total_length, 20.0);
+    }
+
+    /// Reliable loops keep the per-layer net area, scaled by the squared length factor.
+    #[test]
+    fn reliable_loops_scale_layer_net_area() {
+        let mut loops = skipped_loop_summary();
+        loops.total_net_area = Some(3.0);
+        loops.area_certainty = scene_ir::AreaCertainty::Exact;
+        loops.by_layer_net_area.insert("walls".to_owned(), 3.0);
+        let rows = layer_rows(walls_layer(), &loops, 2.0, loops.total_net_area.is_some());
+        assert_eq!(rows[0].closed_area, Some(12.0));
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Exact);
+    }
+}

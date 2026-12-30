@@ -77,6 +77,8 @@ export function runCli(args: string[], { signal, input }: RunOptions = {}): Prom
     )
     running.add(child)
     child.once('close', () => running.delete(child))
+    // It may end before it has read everything. The answer above then says why, and an error that nobody hears would end the helper.
+    child.stdin?.on('error', () => {})
     if (input !== undefined) child.stdin?.end(input)
   })
 }

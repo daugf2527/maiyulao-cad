@@ -76,7 +76,18 @@ Just tell your AI in plain words; it picks the right command. For example:
 
 What it does: open and read DWG/DXF without CAD, automatic quantity takeoff (block counts, line lengths, net areas to CSV/JSON), faked-dimension checks, revision diff with redlines, DWG to searchable vector PDF/SVG/JPG, and AI drawing/editing that always writes a new file and never overwrites your original. GB, ISO, DIN, JIS and KS title blocks, `.shx` rebar fonts and TianZheng entities are supported.
 
-Using the command line yourself? One command shows everything: `maiyulao-cad --help`. Python (`pip install maiyulao-cad`), Node.js and Docker are available too.
+### Four Core API Modules
+
+All four entry surfaces — **CLI** (`maiyulao-cad`), **MCP** (`cad_eval`), **embedded JS/TS** (`cad.*` — 40 exports, call `cad.dts()` for full types), and **Python** (`cadpeek` PyO3 thin wrapper) — share one pure-Rust kernel organized around four modules:
+
+| Module | What it covers | CLI | JS/TS (`cad_eval`) |
+| --- | --- | --- | --- |
+| **1. Viewing & Inspection** | Read structure, title blocks, tables, layers, spatial R-tree query, render JPG/PNG/SVG, local browser WebUI | `inspect`, `query`, `render`, `web` | `cad.open()`, `cad.inspect()`, `cad.query()`, `cad.render()` |
+| **2. Drafting & Editing** | Non-destructive draw/edit transactions, history, snaps, 2D constraint solver, parametric IR | `annotate`, `eval` | `cad.Drawing`, `cad.EditTransaction`, `cad.EditHistory`, `cad.snap`, `cad.sketch()`, `cad.ir()`, `cad.create()`, `cad.edit()`, `cad.note()` |
+| **3. PDF ↔ DWG Round-Trip** | Vector PDF → DWG/DXF (scanned/hybrid pages hand off to VLM); DWG → searchable OCG PDF & split frames | `render -o *.pdf` (`--split-frames`) | `cad.importPdf()`, `cad.render()` |
+| **4. Quantity Takeoff & QA** | BOM counts, lengths, net areas, formula `.xlsx`, fake-dimension/standards audit, 3-tier revision diff | `measure`, `audit`, `diff` | `cad.measure()`, `cad.audit()`, `cad.diff()`, `cad.exportXlsx()`, `cad.booleanPolygons()`, `cad.offsetPolygon()`, `cad.layoutLabels()`, `cad.place()`, `cad.match()` |
+
+Using the command line yourself? Run `maiyulao-cad --help` (also `doctor`, `mcp`, `eval`, `web`). Python (`pip install maiyulao-cad`), Node.js and Docker are available too.
 
 ## Accuracy and limitations
 
