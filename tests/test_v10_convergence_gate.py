@@ -188,12 +188,12 @@ def test_thin_python_wrapper_and_mcp_and_adversarial_gates(tmp_path: Path):
 
     # 2. Verify thin PyO3 wrapper covers core verbs end-to-end
     dxf_p = _build_multi_layout_and_subview_dxf(tmp_path / "sdk_cov.dxf")
-    ins = cadpeek.inspect_cad(dxf_p)
+    ins = cadpeek.inspect(dxf_p)
     assert ins["active_layout"] and ins["bbox"] is not None
     out_jpg = tmp_path / "sdk_render.jpg"
-    cadpeek.crop_cad(dxf_p, out_jpg)
+    cadpeek.render(dxf_p, out_jpg)
     assert out_jpg.is_file() and out_jpg.stat().st_size > 1000
-    st_scaled = cadpeek.stats_drawing(dxf_p, unit="mm", scale=100.0)
+    st_scaled = cadpeek.measure(dxf_p, unit="mm", scale=100.0)
     assert (st_scaled.get("total_net_area_m2") or 0.0) > 0.0
 
     # 3. Verify native `maiyulao-cad mcp` stdio exposes only `cad_eval` and rejects legacy `--profile`
@@ -289,7 +289,7 @@ def test_v10_real_title_block_35deg_attrib_audit_schematic_and_mline(tmp_path: P
 
     # 1. Real public xref_office/title-block.dwg geometry rotated 35 deg with --no-rotate
     tb_dwg = REPO_ROOT / "tests" / "fixtures" / "public_dwgs" / "xref_office" / "title-block.dwg"
-    q_real = cadpeek.query_entities(tb_dwg, include_points=True, limit=5000, auto_rotate=False)
+    q_real = cadpeek.query(tb_dwg, include_points=True, limit=5000, auto_rotate=False)
     a35 = math.radians(35.0)
     c35, s35 = math.cos(a35), math.sin(a35)
 

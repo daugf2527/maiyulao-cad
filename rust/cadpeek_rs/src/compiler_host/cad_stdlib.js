@@ -1382,7 +1382,7 @@ class Drawing {
 
   stroke(pathObj, opts) {
     if (!__isPath(pathObj)) {
-      throw new CoachError("COACH_INVALID_PATH", "stroke requires a cad.path(...) instance");
+      throw new CoachError("COACH_INVALID_PATH", "stroke requires a new cad.Path(...) instance");
     }
     const o = opts || {};
     const onlyLineBulge = pathObj._segments.every(function (s) { return s.type === "line" || s.type === "bulge"; });
@@ -2705,7 +2705,7 @@ class DrawingDoc {
   audit(opts) { return this._h.audit(__countOptions(opts, ["max_files"])); }
   render(out, opts) { return this._h.render(out, opts || {}); }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
-  note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
+  annotate(out, notes, opts) { return this._h.annotate(out, notes, opts || {}); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
 }
@@ -3488,7 +3488,7 @@ return {
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
   importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
-  note: function (path, out, notes, opts) { return __native.note(path, out, notes, opts || {}); },
+  annotate: function (path, out, notes, opts) { return __native.annotate(path, out, notes, opts || {}); },
   assert: coachAssert,
   checkAll: checkAll,
   assertProtected: function (beforePath, afterPath, opts) {
@@ -3496,17 +3496,14 @@ return {
   },
   polarPoints: polarPoints,
   axisGrid: axisGrid,
-  sketch: function (opts) { return new Sketch(opts); },
   solveSketch: function (spec) { return __native.solveSketch(spec); },
-  ir: function (opts) { return new ConstructionIR(opts); },
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
-  path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
   place: place,
   match: match,
   exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },
-  help: function () { return __native.dts(); },
+  help: function (topic) { return __native.help(topic === undefined || topic === null ? "" : String(topic)); },
 };

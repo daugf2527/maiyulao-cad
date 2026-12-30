@@ -76,13 +76,13 @@ https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI �
 
 ### 四大核心 API 模块
 
-四个入口——**CLI**（`maiyulao-cad`）、**MCP**（单工具 `cad_eval`）、**内嵌 JS/TS**（`cad.*`，共 40 个导出，调 `cad.dts()` 查完整声明）和 **Python**（`cadpeek` 薄 PyO3 封装）——共用同一套纯 Rust 内核，按四大模块对齐：
+四个入口——**CLI**（`maiyulao-cad`）、**MCP**（单工具 `cad_eval`）、**内嵌 JS/TS**（`cad.*`，共 37 个导出，调 `cad.help()` 查 ≤2 KiB 四大模块目录，`cad.dts()` 查完整声明）和 **Python**（`cadpeek` 薄 PyO3 封装）——共用同一套纯 Rust 内核，按四大模块对齐：
 
 | 模块 | 核心能力 | CLI | JS/TS（`cad_eval`） |
 | --- | --- | --- | --- |
 | **1. 看图与查询渲染** | 图纸结构/图签/表格提取、空间 R 树查询、JPG/PNG/SVG 渲染、本地浏览器 WebUI | `inspect`、`query`、`render`、`web` | `cad.open()`、`cad.inspect()`、`cad.query()`、`cad.render()` |
-| **2. 画图改图与参数化** | 非破坏性新建/事务改图、历史回溯、对象捕捉、2D 约束求解、参数化依赖图 | `annotate`、`eval` | `cad.Drawing`、`cad.EditTransaction`、`cad.EditHistory`、`cad.snap`、`cad.sketch()`、`cad.ir()`、`cad.create()`、`cad.edit()`、`cad.note()` |
-| **3. PDF ↔ DWG 双向转换** | 矢量 PDF 转 DWG/DXF（扫描/混合页交 VLM）；DWG 导可搜索分层 PDF 与图框拆分 | `render -o *.pdf`（`--split-frames`） | `cad.importPdf()`、`cad.render()` |
+| **2. 画图改图与参数化** | 非破坏性新建/事务改图、历史回溯、对象捕捉、2D 约束求解、参数化依赖图 | `annotate`、`eval` | `cad.Drawing`、`cad.EditTransaction`、`cad.EditHistory`、`cad.snap`、`new cad.Sketch()`、`new cad.ConstructionIR()`、`new cad.Path()`、`cad.create()`、`cad.edit()`、`cad.annotate()` |
+| **3. PDF ↔ DWG 双向转换** | 矢量 PDF 转 DWG/DXF（默认 `mode='recover'`、`useSourceIdentity=true`；扫描/混合页交 VLM）；DWG 导可搜索分层 PDF 与图框拆分 | `import-pdf`、`render -o *.pdf`（`--split-frames`） | `cad.importPdf()`、`cad.render()` |
 | **4. 算量、审图与对比** | 图块计数、线长/净面积、活公式 `.xlsx`、假尺寸与国标审计、三层版本红线对比 | `measure`、`audit`、`diff` | `cad.measure()`、`cad.audit()`、`cad.diff()`、`cad.exportXlsx()`、`cad.booleanPolygons()`、`cad.offsetPolygon()`、`cad.layoutLabels()`、`cad.place()`、`cad.match()` |
 
 想自己敲命令行的，跑 `maiyulao-cad --help`（另有 `doctor`、`mcp`、`eval`、`web`）。也有 Python（`pip install maiyulao-cad`）、Node.js 和 Docker。
