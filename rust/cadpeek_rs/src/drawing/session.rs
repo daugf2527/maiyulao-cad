@@ -1439,7 +1439,7 @@ mod tests {
         for (max, size) in [(2, 60.), (6, -60.)] {
             let mut b = builder(max);
             let err = b.push_chunk(vec![line.clone(), mark(size)]).unwrap_err();
-            assert!(err.contains("max_entities"), "{max}: {err}");
+            assert_eq!(err, format!("drawing exceeds max_entities ({max})"));
             assert_eq!((b.immediate_count, b.deferred.len()), (1, 0));
         }
         // A mark that takes its radius from `of` counts only its two mark lines when

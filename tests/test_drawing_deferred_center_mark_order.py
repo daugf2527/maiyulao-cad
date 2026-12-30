@@ -118,27 +118,52 @@ def eval_raw(tmp_path, body):
     return json.loads(proc.stdout or "{}")
 
 
-def limited(max_entities, size):
+def limited(max_entities, size, mark_first=False):
+    mark = f"d.centerMark([0, 0], {{ radius: 300, size: {size} }});\n"
+    line = "d.line(0, 0, 10, 0);\n"
     return (
         f"const d = new cad.Drawing({{ units: 'mm', max_entities: {max_entities} }});\n"
-        "d.line(0, 0, 10, 0);\n"
-        f"d.centerMark([0, 0], {{ radius: 300, size: {size} }});\n"
-        "return d.save('out.dxf').entities_created;\n"
+        + (mark + line if mark_first else line + mark)
+        + "return d.save('out.dxf').entities_created;\n"
     )
 
 
+@pytest.mark.parametrize("mark_first", [False, True])
 @pytest.mark.parametrize("max_entities, size", [(3, 60), (7, -60)])
-def test_center_mark_exactly_at_max_entities_saves(tmp_path, max_entities, size):
+def test_center_mark_exactly_at_max_entities_saves(tmp_path, max_entities, size, mark_first):
     # The limit reserves the lines a mark draws, not six for every mark.
-    data = eval_raw(tmp_path, limited(max_entities, size))
+    data = eval_raw(tmp_path, limited(max_entities, size, mark_first))
     assert data.get("ok") is True, data
     assert data["result"] == max_entities
     assert len(ezdxf.readfile(tmp_path / "out.dxf").modelspace()) == max_entities
 
 
+@pytest.mark.parametrize("mark_first", [False, True])
 @pytest.mark.parametrize("max_entities, size", [(2, 60), (6, -60)])
-def test_center_mark_one_over_max_entities_is_refused(tmp_path, max_entities, size):
-    data = eval_raw(tmp_path, limited(max_entities, size))
+def test_center_mark_one_over_max_entities_is_refused_at_push(tmp_path, max_entities, size, mark_first):
+    # Size and radius are known when pushed, so push refuses the session before save
+    # builds it, whether the line comes before the deferred mark or after it.
+    data = eval_raw(tmp_path, limited(max_entities, size, mark_first))
     assert data.get("ok") is False, data
-    assert f"maximum {max_entities} generated Model entities" in data.get("message", ""), data
+    assert data.get("message") == f"drawing exceeds max_entities ({max_entities})", data
     assert not (tmp_path / "out.dxf").exists()
+
+
+@pytest.mark.parametrize("max_entities, ok", [(3, False), (7, True)])
+def test_center_mark_of_circle_is_counted_by_save(tmp_path, max_entities, ok):
+    # With the radius taken from `of`, push counts only the two mark lines; save,
+    # which resolves the radius, counts the four center lines too.
+    data = eval_raw(
+        tmp_path,
+        f"const d = new cad.Drawing({{ units: 'mm', max_entities: {max_entities} }});\n"
+        "d.circle(0, 0, 300, { id: 'c' });\n"
+        "d.centerMark('c', { size: -60 });\n"
+        "return d.save('out.dxf').entities_created;\n",
+    )
+    assert data.get("ok") is ok, data
+    if ok:
+        assert data["result"] == max_entities
+        assert len(ezdxf.readfile(tmp_path / "out.dxf").modelspace()) == max_entities
+    else:
+        assert data.get("message") == f"entities[1]: maximum {max_entities} generated Model entities", data
+        assert not (tmp_path / "out.dxf").exists()
