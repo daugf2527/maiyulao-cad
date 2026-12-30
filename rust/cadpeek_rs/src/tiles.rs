@@ -2998,7 +2998,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
 
     if fmt == "geojson" {
         let out_root = Path::new(out_dir);
-        fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+        crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+            .map_err(String::from)?;
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
@@ -3262,7 +3263,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         cull_tiles_with_rtree(&rtree, candidates, 0.06, MAX_TILES_HARD_CAP);
 
     let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+    crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+        .map_err(String::from)?;
 
     let mut dirs = HashSet::new();
     for job in &jobs {
