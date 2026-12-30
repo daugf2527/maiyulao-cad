@@ -235,12 +235,8 @@ pub fn collect_linked_mtext_column_widths(doc: &CadDocument) -> HashMap<Handle, 
     out
 }
 
-/// Direction of the text baseline: the X axis stored in a DWG, otherwise the angle.
-pub fn mtext_rotation(m: &MText) -> f64 {
-    m.dwg_x_direction
-        .filter(|dir| dir.x.abs() + dir.y.abs() > 1e-12)
-        .map_or(m.rotation, |dir| dir.y.atan2(dir.x))
-}
+/// Direction of the text baseline. Defined once in `cad-kernel`.
+pub use cad_kernel::mtext_rotation;
 
 struct LayoutParams<'a> {
     opts: LayoutOpts<'a>,
