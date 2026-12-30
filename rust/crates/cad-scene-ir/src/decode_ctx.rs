@@ -346,19 +346,20 @@ impl DocDecodeCtx {
             return None;
         };
         let field_h = xd.get("ACAD_FIELD")?;
-        // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle (overrides stale "####" cache).
+        // O(1) live DIESEL/AcVar/AcExpr evaluation for this exact field handle; `select_field_text`
+        // decides when it overrides the cache (always for context fields, only an empty or
+        // `####` cache for table formulas).
         let target_field_h = match doc.objects.get(&field_h) {
             Some(ObjectType::Dictionary(fd)) => {
                 fd.get("TEXT").or_else(|| fd.values().next()).unwrap_or(field_h)
             }
             _ => field_h,
         };
-        let raw = crate::host_evaluate_field_handle(doc, target_field_h, xd.owner)
-            .filter(|s| {
-                let t = s.trim();
-                !t.is_empty() && t != "####"
-            })
-            .unwrap_or_else(|| resolve_field_handle_recursive(doc, field_h, 0));
+        let raw = select_field_text(
+            field_tree_has_evaluator(doc, target_field_h, ACEXPR_EVALUATOR),
+            || crate::host_evaluate_field_handle(doc, target_field_h, xd.owner),
+            || resolve_field_handle_recursive(doc, field_h, 0),
+        );
         if raw.trim().is_empty() {
             return None;
         }
@@ -448,6 +449,77 @@ impl DocDecodeCtx {
         }
         self.decode_text(raw_fallback, font_name).trim().to_string()
     }
+}
+
+/// Evaluator id AutoCAD gives a table formula field (`\AcExpr (Sum(I3:I8))`).
+const ACEXPR_EVALUATOR: &str = "AcExpr";
+
+/// A field text is usable when it is neither empty nor AutoCAD's `####` error mark.
+fn usable_field_text(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t != "####"
+}
+
+/// Choose between a field's live evaluation and the text AutoCAD cached for it.
+///
+/// Live evaluation wins for context fields (date, file name, sheet set, DIESEL) whose
+/// cache freezes the moment of the last save. A table formula (`AcExpr`) is a pure
+/// function of the drawing's own cells, and AutoCAD cached its result with the cells'
+/// number formats (currency, thousands separators) applied, which the live engine only
+/// partly reads: a `$378.00` cell counts as blank and `Sum` comes out `$0.00`. So when
+/// the field holds a formula, a usable cache stays authoritative and the live value only
+/// repairs an empty or `####` cache. Either way an unusable live value keeps the cache.
+fn select_field_text(
+    holds_formula: bool,
+    live: impl FnOnce() -> Option<String>,
+    cached: impl FnOnce() -> String,
+) -> String {
+    if !holds_formula {
+        return live().filter(|s| usable_field_text(s)).unwrap_or_else(cached);
+    }
+    let cached = cached();
+    if usable_field_text(&cached) {
+        cached
+    } else {
+        live().filter(|s| usable_field_text(s)).unwrap_or(cached)
+    }
+}
+
+/// Whether the field tree under `root` (a FIELD, or an `ACAD_FIELD` dictionary) holds a
+/// field evaluated by `evaluator`, following child fields and dictionary entries.
+fn field_tree_has_evaluator(doc: &CadDocument, root: Handle, evaluator: &str) -> bool {
+    const MAX_FIELD_TREE_NODES: usize = 256;
+    let mut stack = vec![root];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(h) = stack.pop() {
+        if h.is_null() || !seen.insert(h) {
+            continue;
+        }
+        if seen.len() > MAX_FIELD_TREE_NODES {
+            break;
+        }
+        let def = doc.fields.get(&h);
+        if def.is_some_and(|f| f.evaluator == evaluator) {
+            return true;
+        }
+        let child_list: &[Handle] = match doc.objects.get(&h) {
+            Some(ObjectType::Dictionary(d)) => {
+                stack.extend(d.entries.iter().map(|(_, fh)| *fh));
+                continue;
+            }
+            Some(ObjectType::Field(f)) if f.evaluator_id == evaluator => return true,
+            Some(ObjectType::Field(f)) => &f.child_fields,
+            _ if def.is_some() => &[],
+            _ => continue,
+        };
+        if child_list.is_empty() {
+            // A FIELD without a child list owns its children by handle.
+            stack.extend(doc.fields.values().filter(|c| c.owner == h).map(|c| c.handle));
+        } else {
+            stack.extend(child_list.iter().copied());
+        }
+    }
+    false
 }
 
 fn resolve_field_handle_recursive(doc: &CadDocument, handle: Handle, depth: usize) -> String {
@@ -590,6 +662,116 @@ mod host_text_syntax_tests {
         let ad = AttributeDefinition::new("PATH".into(), String::new(), PATH.into());
         assert_eq!(HostTextSyntax::of_attdef(&ad), HostTextSyntax::SingleLine);
         assert_eq!(c.extract_attdef_text(&doc, &ad, "", &ad.default_value), PATH);
+    }
+
+    /// Attach a table-cell style field tree to a new xdictionary: an `ACAD_FIELD`
+    /// dictionary whose `TEXT` entry is a `_text` container holding one child field
+    /// evaluated by `child_evaluator`, with `cached` as the container's saved value.
+    fn container_xdict(doc: &mut CadDocument, child_evaluator: &str, cached: &str) -> Handle {
+        let xdict_h = doc.allocate_handle();
+        let fdict_h = doc.allocate_handle();
+        let container_h = doc.allocate_handle();
+        let child_h = doc.allocate_handle();
+        let mut child = Field::default();
+        child.handle = child_h;
+        child.owner = container_h;
+        child.evaluator_id = child_evaluator.into();
+        child.code = r#"\AcExpr (Sum(I3:I8)) \f "%lu2%pr2%ps[$,]""#.into();
+        child.value_string = cached.into();
+        doc.objects.insert(child_h, ObjectType::Field(Box::new(child)));
+        let mut container = Field::default();
+        container.handle = container_h;
+        container.owner = fdict_h;
+        container.evaluator_id = "_text".into();
+        container.code = r"%<\_FldIdx 0>%".into();
+        container.value_string = cached.into();
+        container.child_fields = vec![child_h];
+        doc.objects.insert(container_h, ObjectType::Field(Box::new(container)));
+        let mut fdict = Dictionary::new();
+        fdict.handle = fdict_h;
+        fdict.owner = xdict_h;
+        fdict.entries.push(("TEXT".into(), container_h));
+        doc.objects.insert(fdict_h, ObjectType::Dictionary(fdict));
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.entries.push(("ACAD_FIELD".into(), fdict_h));
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+        xdict_h
+    }
+
+    #[test]
+    fn formula_cache_outranks_a_conflicting_live_value() {
+        // #1324: a `Sum` over currency cells evaluates to `$0.00` live, AutoCAD saved `$3024.00`.
+        let got = select_field_text(true, || Some("$0.00".into()), || "$3024.00".into());
+        assert_eq!(got, "$3024.00");
+    }
+
+    #[test]
+    fn formula_live_value_still_repairs_an_unusable_cache() {
+        for stale in ["####", "", "   "] {
+            let got = select_field_text(true, || Some("$3024.00".into()), || stale.into());
+            assert_eq!(got, "$3024.00", "cache {stale:?} must be repaired by the live value");
+        }
+        let kept = select_field_text(true, || Some("####".into()), || "####".into());
+        assert_eq!(kept, "####", "nothing usable on either side keeps the cache");
+        let none = select_field_text(true, || None, String::new);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn formula_with_usable_cache_never_evaluates_live() {
+        let got = select_field_text(
+            true,
+            || panic!("a usable formula cache must not run the live engine"),
+            || "$8028.00".into(),
+        );
+        assert_eq!(got, "$8028.00");
+    }
+
+    #[test]
+    fn context_field_live_value_still_overrides_its_cache() {
+        let got = select_field_text(false, || Some("2026-12-31".into()), || "2020-01-01".into());
+        assert_eq!(got, "2026-12-31", "a date/file-name field keeps live-first semantics");
+        let kept = select_field_text(false, || Some("####".into()), || "2020-01-01".into());
+        assert_eq!(kept, "2020-01-01", "an unusable live value keeps the cache");
+        let unresolved = select_field_text(false, || None, || "C:\\a.dwg".into());
+        assert_eq!(unresolved, "C:\\a.dwg");
+    }
+
+    #[test]
+    fn field_tree_walk_finds_a_formula_child_but_not_a_context_field() {
+        let mut doc = CadDocument::new();
+        let formula = container_xdict(&mut doc, "AcExpr", "$3024.00");
+        let context = container_xdict(&mut doc, "AcVar", "Sheet1");
+        let plain = field_xdict(&mut doc, PATH);
+        assert!(field_tree_has_evaluator(&doc, formula, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, context, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, plain, ACEXPR_EVALUATOR));
+        assert!(!field_tree_has_evaluator(&doc, Handle::NULL, ACEXPR_EVALUATOR));
+    }
+
+    #[test]
+    fn field_tree_walk_survives_a_cyclic_child_list() {
+        let mut doc = CadDocument::new();
+        let a = doc.allocate_handle();
+        let b = doc.allocate_handle();
+        for (h, kid) in [(a, b), (b, a)] {
+            let mut f = Field::default();
+            f.handle = h;
+            f.evaluator_id = "_text".into();
+            f.child_fields = vec![kid];
+            doc.objects.insert(h, ObjectType::Field(Box::new(f)));
+        }
+        assert!(!field_tree_has_evaluator(&doc, a, ACEXPR_EVALUATOR));
+    }
+
+    #[test]
+    fn formula_host_text_comes_from_the_saved_cache() {
+        let mut doc = CadDocument::new();
+        let xd = container_xdict(&mut doc, "AcExpr", "$3024.00");
+        let c = ctx(&doc);
+        let got = c.resolve_entity_field_text(&doc, Some(xd), "", HostTextSyntax::MText);
+        assert_eq!(got.as_deref(), Some("$3024.00"));
     }
 
     #[test]
