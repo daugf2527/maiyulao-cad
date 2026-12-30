@@ -152,7 +152,12 @@ declare namespace cad {
   interface HatchLoopInfo {
     index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
     closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+    /** The stored edges of a loop with a circular or elliptic arc or a bulge. `points` chords those arcs for display;
+     * booleanPolygons() samples `curve` as finely as `area`, so the union of one row measures the row's area.
+     * An arc is `center + u·cos(t) + v·sin(t)` for t from `start_angle` through `start_angle + sweep`. */
+    curve?: Array<{ lines: { points: Pt[] } } | { arc: HatchLoopArc }>;
   }
+  interface HatchLoopArc { center: Pt; u: Pt; v: Pt; start_angle: number; sweep: number; start: Pt; end: Pt; }
   interface HatchInfo {
     pattern: Record<string, any>;
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
