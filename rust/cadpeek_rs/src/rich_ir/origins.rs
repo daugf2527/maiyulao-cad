@@ -549,7 +549,7 @@ mod tests {
             let (a, b) = (5.0_f64 * x, 105.0_f64 * x);
             assert_eq!(rich.primitives.len(), 1);
             assert_eq!(rich.primitives[0].world_bbox(), Some([a.min(b), y0, a.max(b), y1]));
-            let bounds = cad_scene_ir::dimension_bounds_2d(&doc, entity, d, |u, v| (u, v));
+            let bounds = cad_scene_ir::dimension_bounds_2d(&doc, entity, d, |u, v| (u, v)).unwrap();
             assert_eq!(bounds, Some((b.min(0.), 0., b.max(0.), y1)));
             let identity = |u, v| Some([u, v]);
             let geometry = extract_dimension_geometry(&doc, d, 90., None, true, identity, identity);

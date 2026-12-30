@@ -732,6 +732,13 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
             .unwrap();
         remove_from_model_space(&mut doc, h_m);
         outer_br.entity_handles.push(h_m);
+        // Rotated MTEXT goes through the fallible bounds path merged from main (#1107);
+        // its height must still come from the baseline normal, not the mean scale.
+        let mut m_rot = make_mtext("nu_multi_vertical", 0.0, 30.0, 2.5);
+        m_rot.rotation = FRAC_PI_2;
+        let h_m_rot = doc.add_entity(EntityType::MText(Box::new(m_rot))).unwrap();
+        remove_from_model_space(&mut doc, h_m_rot);
+        outer_br.entity_handles.push(h_m_rot);
 
         let mut def = AttributeDefinition::default();
         def.tag = "NU_LABEL".into();
@@ -771,6 +778,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
             ("nu_vertical", sx.abs()),
             ("nu_diagonal", diagonal),
             ("nu_multi", sy.abs()),
+            ("nu_multi_vertical", sx.abs()),
             ("nu_constant", sx.abs()),
             ("nu_nested", sy.abs()),
         ] {
