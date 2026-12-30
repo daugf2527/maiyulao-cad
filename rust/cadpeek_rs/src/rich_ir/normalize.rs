@@ -8304,12 +8304,12 @@ mod tests {
         def.set_alignment(AttHAlign::Right, AttVAlign::Top);
         let mut att = AttributeEntity::from_definition(&def, Some("VALUE".into()));
         let mut stack = Vec::new();
-        ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
-        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeDefinition(Box::new(def)), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att.clone())), walk, &mut stack);
         att.alignment_point = Vector3::ZERO;
-        ctx.visit_entity(&EntityType::AttributeEntity(att.clone()), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att.clone())), walk, &mut stack);
         att.flags.invisible = true;
-        ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+        ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att)), walk, &mut stack);
         assert_eq!(ctx.primitives.len(), 3);
         let labels: Vec<_> = ctx.primitives.iter().filter_map(|primitive| {
             if let RichPrimitive::PositionedText(label) = primitive {
@@ -8365,8 +8365,8 @@ mod tests {
             t.alignment_point = Some(p1);
             t.normal = normal;
             let mut stack = Vec::new();
-            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
-            ctx.visit_entity(&EntityType::Text(t), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeEntity(Box::new(att)), walk, &mut stack);
+            ctx.visit_entity(&EntityType::Text(Box::new(t)), walk, &mut stack);
             let drawn: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
                 RichPrimitive::PositionedText(l) => {
                     Some((l.anchor_world, l.align_x, l.width_factor, l.height_world, l.rotation_rad))
@@ -8564,7 +8564,7 @@ mod tests {
             ins.set_x_scale(sx);
             ins.set_y_scale(sy);
             ins.rotation = deg.to_radians();
-            inner = EntityType::Insert(ins);
+            inner = EntityType::Insert(Box::new(ins));
             let (sin, cos) = deg.to_radians().sin_cos();
             corners = corners.map(|[x, y]| {
                 let (x, y) = (x * sx, y * sy);
@@ -8655,16 +8655,16 @@ mod tests {
 
         let mut sub_far = Insert::new("INNER_SUB", Vector3::new(0.0, 0.0, 0.0));
         sub_far.common.owner_handle = outer_h;
-        doc.add_entity(EntityType::Insert(sub_far)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(sub_far))).unwrap();
 
         let mut sub_pt = Insert::new("PT_SUB", Vector3::new(0.0, 0.0, 0.0));
         sub_pt.common.owner_handle = outer_h;
-        doc.add_entity(EntityType::Insert(sub_pt)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(sub_pt))).unwrap();
 
-        doc.add_entity(EntityType::Insert(Insert::new(
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(
             "OUTER_WRAP",
             Vector3::new(0.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
 
         // 1. Crop bbox covering only [0..100, 0..100]: OUTER_WRAP intersects at depth 0,
@@ -8703,10 +8703,10 @@ mod tests {
         out_ln.common.owner_handle = fbh;
         far_leaf_doc.add_entity(EntityType::Line(out_ln)).unwrap();
         far_leaf_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "XCLIP_SUB",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         let fprep = PreparedLayout::prepare(&far_leaf_doc, Path::new("leaf.dxf"), "Model", false, true)
             .expect("leaf prep");
@@ -8726,10 +8726,10 @@ mod tests {
         // 3. Point protection under aggressive subpixel culling (`px_per_unit = 0.001`)
         let sc = prepared.spatial_cache(&doc);
         assert!(
-            !sc.bbox_index.entity_subpixel_safe(&EntityType::Insert(Insert::new(
+            !sc.bbox_index.entity_subpixel_safe(&EntityType::Insert(Box::new(Insert::new(
                 "OUTER_WRAP",
                 Vector3::new(0.0, 0.0, 0.0),
-            ))),
+            )))),
             "block containing a nested POINT must not be marked subpixel_safe"
         );
     }
@@ -8771,7 +8771,7 @@ mod tests {
             let mut ins = Insert::new("WIDGET_20", Vector3::new((k as f64) * 100.0, 0.0, 0.0));
             ins.common.layer = "A-SYM".into();
             ins.common.color = Color::from_index(1);
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         }
 
         let arc_doc = Arc::new(doc);
@@ -8827,10 +8827,10 @@ mod tests {
             hlod_doc.add_entity(EntityType::Line(ln)).unwrap();
         }
         hlod_doc
-            .add_entity(EntityType::Insert(Insert::new(
+            .add_entity(EntityType::Insert(Box::new(Insert::new(
                 "WIDGET_20",
                 Vector3::new(0.0, 0.0, 0.0),
-            )))
+            ))))
             .unwrap();
         for _ in 0..60_010 {
             hlod_doc
@@ -8872,7 +8872,7 @@ mod tests {
             depth: 3,
         };
         let mut stack = Vec::new();
-        ctx.visit_entity(&EntityType::RasterImage(img), walk, &mut stack);
+        ctx.visit_entity(&EntityType::RasterImage(Box::new(img)), walk, &mut stack);
     }
 
     /// `(pixel world size, pixel count)` spanning micro (sub-nanometre) to mega (1e9 unit) images.

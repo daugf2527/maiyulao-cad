@@ -92,7 +92,7 @@ fn reports_explicit_names_without_inventing_a_class_or_semantics() {
     add_proxy(&mut doc, wall, "ForeignCustom");
     add_proxy(&mut doc, 0, "");
     for name in ["AEC_NEW_ENTITY", "ACAD_PROXY_ENTITY", "DWG_TYPE_867"] {
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new(name)))
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new(name))))
             .unwrap();
     }
     let value = serde_json::to_value(inspect_vertical_classes(&doc)).unwrap();

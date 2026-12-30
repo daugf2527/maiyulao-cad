@@ -368,7 +368,7 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
     let head = |tip: Vector3, toward: Vector3| {
         let u = (toward - tip).normalize() * size;
         let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
-        EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
+        EntityType::Solid(Box::new(Solid::triangle(tip, tip + u + v, tip + u - v)))
     };
     let radial = match dim.as_ref() {
         Dimension::Radius(d) => Some((d.angle_vertex, d.definition_point, d.leader_length)),

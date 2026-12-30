@@ -65,7 +65,7 @@ fn doc_with_lines() -> (CadDocument, Vec<Handle>) {
 fn fixture_with_unencodable_records() -> Fixture {
     let (mut doc, lines) = doc_with_lines();
     let custom_entity = doc
-        .add_entity(EntityType::Unknown(UnknownEntity::new(CUSTOM_ENTITY)))
+        .add_entity(EntityType::Unknown(Box::new(UnknownEntity::new(CUSTOM_ENTITY))))
         .expect("add custom entity");
     let root = doc.header.named_objects_dict_handle;
     let custom_object = doc.allocate_handle();

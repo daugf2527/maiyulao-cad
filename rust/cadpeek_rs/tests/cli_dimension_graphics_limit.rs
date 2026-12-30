@@ -43,7 +43,7 @@ fn drawing(children: usize, nested: bool, referenced: bool) -> CadDocument {
     }
     doc.add_entity(entity).unwrap();
     if nested && referenced {
-        doc.add_entity(EntityType::Insert(Insert::new("PARENT", Vector3::ZERO)))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("PARENT", Vector3::ZERO))))
             .unwrap();
     }
     doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 1., 0.)))

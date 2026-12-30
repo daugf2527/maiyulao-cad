@@ -250,7 +250,7 @@ fn static_hatch_reference_moves_without_touching_its_members() {
     doc.block_records.add(br).unwrap();
     let member = doc.add_entity(EntityType::Line(line)).unwrap();
     let id = doc
-        .add_entity(EntityType::Insert(Insert::new("*X1", Vector3::ZERO)))
+        .add_entity(EntityType::Insert(Box::new(Insert::new("*X1", Vector3::ZERO))))
         .unwrap();
     DwgWriter::write_to_file(&src, &doc).unwrap();
     let source = read(&src);
@@ -302,7 +302,7 @@ fn moving_a_block_preserves_its_attribute_identity_and_alignment() {
     i.attributes.push(a);
     i.attributes.push(center);
     i.seqend_handle = Some(doc.allocate_handle());
-    let id = doc.add_entity(EntityType::Insert(i)).unwrap();
+    let id = doc.add_entity(EntityType::Insert(Box::new(i))).unwrap();
     DwgWriter::write_to_file(&src, &doc).unwrap();
     let op = json!([{"op":"move","handle_hex":format!("{:X}", id.value()),"etype":"INSERT","block":"VALVE","delta":[12,-7]}]);
     edit(&src, &out, op.clone()).unwrap();

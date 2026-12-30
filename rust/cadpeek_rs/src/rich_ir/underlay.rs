@@ -360,7 +360,7 @@ mod tests {
         underlay.definition_handle = handle;
         underlay.common.layer = "SITE".to_owned();
         edit(&mut underlay);
-        doc.add_entity(EntityType::Underlay(underlay)).unwrap()
+        doc.add_entity(EntityType::Underlay(Box::new(underlay))).unwrap()
     }
 
     type Bounds = (f64, f64, f64, f64);
@@ -412,7 +412,7 @@ mod tests {
         for primitive in &ir.primitives {
             assert_eq!(ir.styles.get(primitive.style_id()).unwrap().layer_name, "SITE");
         }
-        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _))| (span.clone(), *h)).collect();
+        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _, _))| (span.clone(), *h)).collect();
         assert_eq!(runs, [(0..2, handle.value())]);
     }
 
@@ -614,7 +614,7 @@ mod tests {
                 insert.set_x_scale(sx);
                 insert.set_y_scale(sy);
                 insert.rotation = rotation;
-                doc.add_entity(EntityType::Insert(insert)).unwrap();
+                doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
                 let (_, bounds) = draw(&doc, dir.path());
                 // Not the attachment point alone, and not the page on the wrong side of it.
                 assert_bounds(bounds, want);
@@ -637,7 +637,7 @@ mod tests {
         if let Some(owner) = owner {
             insert.common.owner_handle = owner;
         }
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
 
     #[track_caller]
@@ -802,7 +802,7 @@ mod tests {
         let mut spoof =
             acadrust::entities::RasterImage::new(&key, Vector3::new(10.0, 0.0, 0.0), 2.0, 1.0);
         spoof.flags = acadrust::entities::raster_image::ImageDisplayFlags::SHOW_IMAGE;
-        doc.add_entity(EntityType::RasterImage(spoof)).unwrap();
+        doc.add_entity(EntityType::RasterImage(Box::new(spoof))).unwrap();
 
         let (ir, _) = draw(&doc, dir.path());
         let quads = ir.primitives.iter().filter(|p| matches!(p, RichPrimitive::RasterQuad(_))).count();

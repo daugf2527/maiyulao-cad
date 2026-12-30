@@ -48,7 +48,7 @@ fn dwg_anonymous_insert_requires_same_family_identity_and_transform() {
         br.handle = acadrust::Handle::from(id);
         br.flags.anonymous = true;
         d.block_records.add(br).unwrap();
-        (d, EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+        (d, EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
     };
     let (doc, a) = make("*U12", 500);
     for (name, h, ok) in [
@@ -203,7 +203,7 @@ fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     doc.block_records.add(block).unwrap();
     let mut insert = Insert::new("TAG", Vector3::ZERO);
     insert.seqend_handle = Some(doc.allocate_handle());
-    let owner = doc.add_entity(EntityType::Insert(insert)).unwrap();
+    let owner = doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
     let original = acadrust::DwgReader::from_file(&src).unwrap().read().unwrap();
     inventory::source(&src, &original).unwrap();
@@ -234,7 +234,7 @@ fn native_3d_polyline_marker_cannot_be_renumbered() {
     let src = dir.path().join("polyline.dwg");
     let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1032);
     let line = acadrust::entities::Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
-    let h = doc.add_entity(EntityType::Polyline3D(line)).unwrap();
+    let h = doc.add_entity(EntityType::Polyline3D(Box::new(line))).unwrap();
     fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
     let mut loaded = acadrust::DwgReader::from_file(&src).unwrap().read().unwrap();
     inventory::source(&src, &loaded).unwrap();

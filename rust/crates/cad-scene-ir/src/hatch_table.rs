@@ -83,15 +83,7 @@ impl MergedTableLayout {
                     ObjectType::TableStyle(st) if st.flow_direction == TableFlowDirection::Up
                 )
             });
-        let flow_up = if tb
-            .legacy_style_override
-            .as_ref()
-            .is_some_and(|o| o.flow_direction.is_some())
-        {
-            tb.rows_flow_up()
-        } else {
-            tb.rows_flow_up() || style_flow_up
-        };
+        let flow_up = tb.own_flow_direction().map_or(style_flow_up, |dir| dir == 1);
         let row_sign = if flow_up { 1.0 } else { -1.0 };
 
         let avg_rh = tb

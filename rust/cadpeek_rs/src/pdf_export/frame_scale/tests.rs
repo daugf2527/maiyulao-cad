@@ -15,8 +15,8 @@ fn sheets() -> CadDocument {
     )))
     .unwrap();
     doc.add_entity(EntityType::Text(
-        Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
-            .with_height(500.),
+        Box::new(Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
+            .with_height(500.)),
     ))
     .unwrap();
     for (id, x, label) in [(2, 0., "SHEET-A"), (3, 1000., "SHEET-B")] {
@@ -36,7 +36,7 @@ fn sheets() -> CadDocument {
         for (y, value) in [(20., "1:100"), (45., label), (70., "PLAN")] {
             let text =
                 Text::with_value(value.to_string(), Vector3::new(x + 620., y, 0.)).with_height(10.);
-            doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
                 .unwrap();
         }
     }
@@ -247,7 +247,7 @@ fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
             .unwrap();
         let text =
             Text::with_value(label.to_string(), Vector3::new(x + 620., 45., 0.)).with_height(10.);
-        doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+        doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
             .unwrap();
     }
     let tmp = tempfile::tempdir().unwrap();

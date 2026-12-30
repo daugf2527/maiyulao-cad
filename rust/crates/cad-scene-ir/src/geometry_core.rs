@@ -3303,7 +3303,7 @@ mod leaf_bbox_tests {
             el.minor_axis_ratio = 0.5;
             el.start_parameter = 0.0;
             el.end_parameter = std::f64::consts::TAU;
-            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)]
+            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(Box::new(el))]
         };
         let empty = ExactInsertBbox::Computed(None);
         // The probe and every extractor call these undefined; the INSERT extent must not keep
@@ -3397,12 +3397,12 @@ mod leaf_bbox_tests {
             Vector3::new(10.0, 50.0, 0.0),
         );
         face.invisible_edges = InvisibleEdgeFlags::from_bits(0x0F);
-        let ent = EntityType::Face3D(face);
+        let ent = EntityType::Face3D(Box::new(face));
         let bb = entity_raw_bbox_2d(&ent).expect("3DFACE bbox preserved");
         assert_eq!(bb, (10.0, 20.0, 40.0, 50.0));
 
         let zero_face = Face3D::new(Vector3::ZERO, Vector3::ZERO, Vector3::ZERO, Vector3::ZERO);
-        assert!(entity_raw_bbox_2d(&EntityType::Face3D(zero_face)).is_none());
+        assert!(entity_raw_bbox_2d(&EntityType::Face3D(Box::new(zero_face))).is_none());
     }
 
     #[test]

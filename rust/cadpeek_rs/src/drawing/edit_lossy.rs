@@ -1894,7 +1894,7 @@ mod tests {
         a.style = "Standard".to_owned();
         let mut b = a.clone();
         b.style = "STANDARD".to_owned();
-        let diff = describe_entity_diff(&doc, &doc, &EntityType::Text(a), &EntityType::Text(b));
+        let diff = describe_entity_diff(&doc, &doc, &EntityType::Text(Box::new(a)), &EntityType::Text(Box::new(b)));
         assert_eq!(diff.as_deref(), Some("text[style(Standard->STANDARD)]"));
     }
 
@@ -1913,7 +1913,7 @@ mod tests {
         let mut leaf = Line::from_coords(0.0, 0.0, 0.0, 9.0, 0.0, 0.0);
         leaf.common.owner_handle = door_handle;
         doc.add_entity(EntityType::Line(leaf)).unwrap();
-        doc.add_entity(EntityType::Insert(Insert::new("DOOR", acadrust::Vector3::ZERO)))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("DOOR", acadrust::Vector3::ZERO))))
             .unwrap();
         acadrust::DwgWriter::write_to_file(path, &doc).unwrap();
         line

@@ -813,7 +813,7 @@ mod tests {
             .add_entity({
                 let mut i = Insert::new("DYN_DOOR", Vector3::ZERO);
                 i.common.owner_handle = model_h;
-                EntityType::Insert(i)
+                EntityType::Insert(Box::new(i))
             })
             .expect("insert");
 
@@ -952,7 +952,7 @@ mod tests {
             .add_entity({
                 let mut i = Insert::new("DYN_MIX", Vector3::ZERO);
                 i.common.owner_handle = model_h;
-                EntityType::Insert(i)
+                EntityType::Insert(Box::new(i))
             })
             .expect("insert");
 

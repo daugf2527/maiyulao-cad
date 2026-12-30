@@ -29,10 +29,10 @@ fn fixture_with_defs(insert: Insert, defs: Vec<AttributeDefinition>) -> tempfile
     doc.block_records.add(block).unwrap();
     for mut def in defs {
         def.common.owner_handle = owner;
-        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
     }
     doc.add_entity(EntityType::Line(line)).unwrap();
-    doc.add_entity(EntityType::Insert(insert)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     DxfWriter::new(&doc)
         .write_to_file(ws.path().join("source.dxf"))
         .unwrap();

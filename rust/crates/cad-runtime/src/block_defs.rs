@@ -410,7 +410,7 @@ mod tests {
             .expect("add parent line");
         let nested_ins = Insert::new("CHILD_BLK", Vector3::new(3.0, 4.0, 0.0));
         let nested_ins_h = doc
-            .add_entity(EntityType::Insert(nested_ins))
+            .add_entity(EntityType::Insert(Box::new(nested_ins)))
             .expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles

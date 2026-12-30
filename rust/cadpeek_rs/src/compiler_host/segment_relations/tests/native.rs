@@ -82,7 +82,7 @@ fn native_closed_classic_polyline_keeps_its_closing_bulge_once() {
     for (x, y, bulge) in [(0., 0., 0.), (1000., 500., 0.), (2000., 0., 1.)] {
         path.add_vertex(Vertex2D::from_point(Vector2::new(x, y)).with_bulge(bulge));
     }
-    doc.add_entity(EntityType::Polyline2D(path)).unwrap();
+    doc.add_entity(EntityType::Polyline2D(Box::new(path))).unwrap();
     let r = report(&doc, json!({"max_cap_len": 300.}));
     assert_eq!(r["raw_count"], 3);
     assert_eq!(r["short_cap_count"], 0);

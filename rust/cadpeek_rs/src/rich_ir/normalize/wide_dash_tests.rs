@@ -39,7 +39,7 @@ fn equal_width_encodings_keep_the_same_dashed_stroke() {
     for entity in [
         EntityType::LwPolyline(constant),
         EntityType::LwPolyline(per_vertex),
-        EntityType::Polyline2D(classic),
+        EntityType::Polyline2D(Box::new(classic)),
     ] {
         let ir = dashed_scene(entity);
         assert!(ir.canonical_scene().diagnostics.degraded_reasons.is_empty());
@@ -264,7 +264,7 @@ fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
         }
         p.start_width = start;
         p.end_width = end;
-        dashed_scene(EntityType::Polyline2D(p))
+        dashed_scene(EntityType::Polyline2D(Box::new(p)))
     };
     let uniform = classic(5., 5.);
     assert!(uniform.canonical_scene().diagnostics.degraded_reasons.is_empty());

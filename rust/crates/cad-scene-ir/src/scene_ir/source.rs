@@ -1849,7 +1849,7 @@ mod tests {
 
     fn placed(sp: Spline) -> Vec<SceneEntity> {
         let mut doc = CadDocument::new();
-        doc.add_entity(EntityType::Spline(sp)).unwrap();
+        doc.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
         super::super::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
             .unwrap()
             .entities

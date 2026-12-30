@@ -851,7 +851,7 @@ mod tests {
     fn set_raw_value_rejects_text_entity() {
         let mut doc = CadDocument::new();
         let t = acadrust::entities::Text::with_value("Hello", acadrust::Vector3::ZERO);
-        let h = doc.add_entity(EntityType::Text(t)).unwrap();
+        let h = doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         let mut batch = Batch::new();
         let bad = json!({"op":"set","handle_hex":hex(h),"raw_value":r"{\C1;Hello}"});
         assert!(apply(&mut doc, &mut batch, bad, true).is_err());

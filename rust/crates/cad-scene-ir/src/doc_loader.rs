@@ -3021,11 +3021,11 @@ mod tests {
 
         let mut ins_on = acadrust::entities::Insert::new("MIXED_BLK", acadrust::Vector3::ZERO);
         ins_on.common.layer = "VISIBLE_CHILD".to_owned();
-        doc.add_entity(EntityType::Insert(ins_on)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins_on))).unwrap();
 
         let mut ins_off = acadrust::entities::Insert::new("MIXED_BLK", acadrust::Vector3::ZERO);
         ins_off.common.layer = "HIDDEN_INS".to_owned();
-        doc.add_entity(EntityType::Insert(ins_off)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins_off))).unwrap();
 
         let (total, _, _) = estimate_expanded_entities_with_clamped(&doc);
         // ON insert: 1 (insert) + 2 (h_zero + h_on) = 3
@@ -3047,13 +3047,13 @@ mod tests {
 
         let mut edge = Insert::new("cYcLe", Vector3::ZERO);
         edge.common.owner_handle = owner;
-        doc.add_entity(EntityType::Insert(edge)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(edge))).unwrap();
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 2.0, 0.0, 0.0);
         line.common.owner_handle = owner;
         doc.add_entity(EntityType::Line(line)).unwrap();
 
         for name in ["Cycle", "cYcLe"] {
-            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+            doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
                 .unwrap();
         }
         // Each root INSERT sees one line and a recursive child charged as INSERT + fallback.
@@ -3356,10 +3356,10 @@ mod tests {
         // Heavy leaf entity (Spline) inside a single-child block must never qualify for exemption.
         let mut sdoc = CadDocument::new();
         let mut br = acadrust::tables::BlockRecord::new("SP");
-        let sh = sdoc.add_entity(EntityType::Spline(acadrust::entities::Spline::new())).unwrap();
+        let sh = sdoc.add_entity(EntityType::Spline(Box::new(acadrust::entities::Spline::new()))).unwrap();
         br.entity_handles.push(sh);
         sdoc.block_records.add(br).unwrap();
-        let ih = sdoc.add_entity(EntityType::Insert(acadrust::entities::Insert::new("SP", acadrust::types::Vector3::ZERO))).unwrap();
+        let ih = sdoc.add_entity(EntityType::Insert(Box::new(acadrust::entities::Insert::new("SP", acadrust::types::Vector3::ZERO)))).unwrap();
         assert!(!is_lightweight_single_leaf_insert(&sdoc, sdoc.get_entity(ih).unwrap()));
     }
 

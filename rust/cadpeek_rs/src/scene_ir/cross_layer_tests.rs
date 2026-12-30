@@ -91,8 +91,8 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
     t_out.insertion_point = Vector3::new(60.0, 60.0, 0.0);
     t_out.height = 3.0;
     let l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
-    let _ = doc.add_entity(EntityType::Text(t1)).unwrap();
-    let _ = doc.add_entity(EntityType::Text(t_out)).unwrap();
+    let _ = doc.add_entity(EntityType::Text(Box::new(t1))).unwrap();
+    let _ = doc.add_entity(EntityType::Text(Box::new(t_out))).unwrap();
     let _ = doc.add_entity(EntityType::Line(l_in)).unwrap();
 
     let mut ins = Insert::new("PARITY_BLK", Vector3::new(100.0, 200.0, 0.0));
@@ -102,7 +102,7 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
     ins.column_count = 2;
     ins.row_spacing = 50.0;
     ins.column_spacing = 40.0;
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     add_xclip_to_insert(
         &mut doc,
@@ -286,7 +286,7 @@ fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
     ] {
         let mut obj = acadrust::entities::UnknownEntity::new(class);
         obj.raw_dxf_codes = Some(codes.into_iter().map(|(c, v)| (c, v.to_string())).collect());
-        let h = doc.add_entity(EntityType::Unknown(obj)).unwrap();
+        let h = doc.add_entity(EntityType::Unknown(Box::new(obj))).unwrap();
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|&eh| eh != h);
         }
@@ -295,7 +295,7 @@ fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
     doc.block_records.add(blk).unwrap();
     let mut ins = Insert::new("PROXY_BLK", Vector3::new(1000.0, 0.0, 0.0));
     ins.rotation = FRAC_PI_2;
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
 
     let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)

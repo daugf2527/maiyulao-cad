@@ -997,7 +997,7 @@ mod tests {
 
     #[test]
     fn extract_web_sheet_properties_and_layer_table_match_wire_contract() {
-        let (mut doc, wrap_ins): (_, fn(Insert) -> EntityType) = (CadDocument::new(), EntityType::Insert);
+        let (mut doc, wrap_ins): (_, fn(Insert) -> EntityType) = (CadDocument::new(), |i| EntityType::Insert(Box::new(i)));
         (doc.version, doc.header.lineweight_display, doc.header.current_dimstyle_name) = (DxfVersion::AC1032, true, "Plan 100".to_owned());
         let _ = doc.line_types.add(LineType::new("HIDDEN"));
         let mut ds = DimStyle::new("Plan 100");
@@ -1020,7 +1020,7 @@ mod tests {
         let h_ln = doc.add_entity(EntityType::Line(ln_own)).unwrap();
         let mut txt = Text::default();
         txt.value = "Dia \\U+00D8 12".to_owned();
-        let h_txt = doc.add_entity(EntityType::Text(txt)).unwrap();
+        let h_txt = doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
         let mut mtxt_plain = MText::new();
         mtxt_plain.value = "A\\PB".to_owned();
         let h_mtxt_plain = doc.add_entity(EntityType::MText(Box::new(mtxt_plain))).unwrap();
@@ -1128,7 +1128,7 @@ mod tests {
         // Unsupported entity in *Model_Space must report true.
         let mut unknown_doc = CadDocument::new();
         unknown_doc
-            .add_entity(EntityType::Unknown(UnknownEntity::new("CUSTOM_ENTITY")))
+            .add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("CUSTOM_ENTITY"))))
             .unwrap();
         assert!(raw_model_has_entities(&unknown_doc));
 
@@ -1145,7 +1145,7 @@ mod tests {
 
     #[test]
     fn build_web_sheet_index_preserves_exact_geometry_grouping_and_snap_binary_roundtrip() {
-        let (mut doc, wrap_ins): (_, fn(Insert) -> EntityType) = (CadDocument::new(), EntityType::Insert);
+        let (mut doc, wrap_ins): (_, fn(Insert) -> EntityType) = (CadDocument::new(), |i| EntityType::Insert(Box::new(i)));
         for name in ["L1", "L2", "L3"] { let _ = doc.layers.add(Layer::new(name)); }
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
         line.common.layer = "L1".to_owned();
@@ -1164,7 +1164,7 @@ mod tests {
         let h_poly = doc.add_entity(EntityType::LwPolyline(bulge_poly)).unwrap();
         let mut spline = Spline::from_control_points(3, vec![Vector3::new(0.0, 60.0, 0.0), Vector3::new(4.0, 65.0, 0.0), Vector3::new(8.0, 65.0, 0.0), Vector3::new(12.0, 60.0, 0.0)]);
         spline.common.layer = "0".to_owned();
-        let h_spline = doc.add_entity(EntityType::Spline(spline)).unwrap();
+        let h_spline = doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
 
         let (mut br, br_h) = (BlockRecord::new("SQUASH"), doc.allocate_handle());
         br.handle = br_h;
@@ -1182,7 +1182,7 @@ mod tests {
         let h_ins = doc.add_entity(wrap_ins(ins)).unwrap();
         let mut ell = Ellipse::from_center_axes(Vector3::new(0.0, 80.0, 0.0), Vector3::new(5.0, 0.0, 0.0), 0.5);
         (ell.start_parameter, ell.end_parameter, ell.common.layer) = (0.0, PI, "0".to_owned());
-        doc.add_entity(EntityType::Ellipse(ell)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(ell))).unwrap();
 
         let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
         let idx = build_web_sheet_index(&scene).unwrap();

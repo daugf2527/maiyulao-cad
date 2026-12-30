@@ -230,14 +230,14 @@ fn test_single_text_and_mtext_visual_bbox() {
     t.height = 10.0;
     t.width_factor = 0.85;
     t.rotation = 0.0;
-    let te = EntityType::Text(t.clone());
+    let te = EntityType::Text(Box::new(t.clone()));
     let tb = entity_bbox_rotated(&doc, &te, &blk_bboxes, 1.0, 0.0, false).unwrap();
     assert!(tb.2 - tb.0 > 40.0, "expected non-zero text width, got {:?}", tb);
     assert!((tb.3 - tb.1 - 10.0).abs() < 1e-6, "expected height 10, got {:?}", tb);
 
     // Rotated 90 deg: width becomes Y span, height becomes X span
     t.rotation = std::f64::consts::FRAC_PI_2;
-    let te_rot = EntityType::Text(t);
+    let te_rot = EntityType::Text(Box::new(t));
     let tb_rot = entity_bbox_rotated(&doc, &te_rot, &blk_bboxes, 1.0, 0.0, false).unwrap();
     assert!(tb_rot.3 - tb_rot.1 > 40.0, "expected rotated Y span > 40, got {:?}", tb_rot);
     assert!((tb_rot.2 - tb_rot.0 - 10.0).abs() < 1e-6, "expected rotated X span == 10, got {:?}", tb_rot);
@@ -895,7 +895,7 @@ fn test_rotated_35deg_sparse_frame_not_clipped_by_smart_bbox() {
             .unwrap();
         let (tx, ty) = rot(820.0, (k as f64) * 12.0 + 3.0);
         doc.add_entity(EntityType::Text(
-            Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0),
+            Box::new(Text::with_value(format!("ROW-{k}"), Vector3::new(tx, ty, 0.0)).with_height(4.0)),
         ))
         .unwrap();
     }
@@ -1181,7 +1181,7 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     let xdict_h = doc.allocate_handle();
     let rep_h = doc.allocate_handle();
     ins.common.xdictionary_handle = Some(xdict_h);
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let mut xdict = Dictionary::default();
     xdict.handle = xdict_h;
@@ -1250,7 +1250,7 @@ fn test_dynamic_block_name_recovery_acad_field_and_rotated_grid_table() {
     ] {
         let (tx, ty) = rot_pt(lx, ly);
         doc.add_entity(EntityType::Text(
-            Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0),
+            Box::new(Text::with_value(txt.to_string(), Vector3::new(tx, ty, 0.0)).with_height(8.0)),
         ))
         .unwrap();
     }
@@ -1336,8 +1336,8 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     );
 
     // 2. Empty-wire Solid3D & Region must return None (never (0,0,0,0) sentinel)
-    assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Solid3D::new())).is_none());
-    assert!(entity_raw_bbox_2d(&EntityType::Region(Region::new())).is_none());
+    assert!(entity_raw_bbox_2d(&EntityType::Solid3D(Box::new(Solid3D::new()))).is_none());
+    assert!(entity_raw_bbox_2d(&EntityType::Region(Box::new(Region::new()))).is_none());
 
     // 3. Recursive compute_block_bboxes on nested INSERT + empty-wire REGION inside block
     let mut doc = CadDocument::new();
@@ -1348,7 +1348,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
             100_000.0, 500.0, 0.0, 100_050.0, 520.0, 0.0,
         )))
         .unwrap();
-    let h_reg = doc.add_entity(EntityType::Region(Region::new())).unwrap();
+    let h_reg = doc.add_entity(EntityType::Region(Box::new(Region::new()))).unwrap();
     if let Some(br) = doc.block_records.get_mut("CHILD_OFFSET") {
         br.entity_handles.push(h_line);
         br.entity_handles.push(h_reg);
@@ -1357,7 +1357,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     parent_br.base_point = Vector3::ZERO;
     let _ = doc.block_records.add(parent_br);
     let nested_ins = Insert::new("CHILD_OFFSET", Vector3::new(-99_900.0, -400.0, 0.0));
-    let h_ins = doc.add_entity(EntityType::Insert(nested_ins)).unwrap();
+    let h_ins = doc.add_entity(EntityType::Insert(Box::new(nested_ins))).unwrap();
     if let Some(br) = doc.block_records.get_mut("PARENT_WRAP") {
         br.entity_handles.push(h_ins);
     }
@@ -1405,7 +1405,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     tx.insertion_point = Vector3::new(110.0, 150.0, 0.0);
     tx.height = 5.0;
     tx.width_factor = 1.0;
-    tdoc.add_entity(EntityType::Text(tx)).unwrap();
+    tdoc.add_entity(EntityType::Text(Box::new(tx))).unwrap();
 
     // Build an AcGi UnicodeText (rec_type 36) proxy payload
     let mut stream = Vec::new();
@@ -1682,7 +1682,7 @@ fn test_phase3_semantics_v11() {
         // Small arc near bottom (t in [4.5, 4.9], y around 80)
         el.start_parameter = 4.5;
         el.end_parameter = 4.9;
-        doc.add_entity(EntityType::Ellipse(el)).unwrap();
+        doc.add_entity(EntityType::Ellipse(Box::new(el))).unwrap();
         let mut attdef = AttributeDefinition::new(
             "TEMPLATE_ONLY".to_string(),
             "PROMPT".to_string(),
@@ -1690,7 +1690,7 @@ fn test_phase3_semantics_v11() {
         );
         attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
         attdef.height = 5.0;
-        doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(attdef))).unwrap();
         let p = dir.join("p31_ellipse.dxf");
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
 
@@ -2207,7 +2207,7 @@ fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invarian
         Vector3::new(100.0, 0.0, 0.0),
     ];
     sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
-    let sp_ent = EntityType::Spline(sp);
+    let sp_ent = EntityType::Spline(Box::new(sp));
     let doc_empty = CadDocument::new();
     let blk_empty = HashMap::new();
     let bb_norot = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, false)
@@ -2523,7 +2523,7 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     ctxt.value = "XREF_ROOM_A101".to_string();
     ctxt.insertion_point = Vector3::new(15.0, 25.0, 0.0);
     ctxt.height = 3.5;
-    cdoc.add_entity(EntityType::Text(ctxt)).unwrap();
+    cdoc.add_entity(EntityType::Text(Box::new(ctxt))).unwrap();
 
     let mut cmtxt = MText::default();
     cmtxt.value = "XREF_NOTE_ELEVATION_12M".to_string();
@@ -2549,10 +2549,10 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     ptxt.value = "PARENT_SHEET_TITLE".to_string();
     ptxt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
     ptxt.height = 5.0;
-    pdoc.add_entity(EntityType::Text(ptxt)).unwrap();
+    pdoc.add_entity(EntityType::Text(Box::new(ptxt))).unwrap();
 
     let ins = Insert::new("CHILD_ARCH", Vector3::new(100.0, 200.0, 0.0));
-    pdoc.add_entity(EntityType::Insert(ins)).unwrap();
+    pdoc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
 
     let pstr = parent_dxf.to_str().unwrap();
@@ -2825,7 +2825,7 @@ fn test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area() {
         (21, "0.0".into()),
         (40, "200.0".into()),
     ]);
-    doc.add_entity(EntityType::Unknown(twall)).unwrap();
+    doc.add_entity(EntityType::Unknown(Box::new(twall))).unwrap();
 
     // Proxy bounding boxes, proxy polygons, and unverified custom walls MUST contribute 0 net area
     let scene_proxy_only = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -2951,7 +2951,7 @@ fn test_issue117_index_table_header_not_promoted_to_drawing_title() {
         t.value = s.to_string();
         t.insertion_point = Vector3::new(x, y, 0.0);
         t.height = h;
-        d.add_entity(EntityType::Text(t)).unwrap();
+        d.add_entity(EntityType::Text(Box::new(t))).unwrap();
     };
     // Outer border (0..1000 x 0..700)
     add_line(&mut doc, 0.0, 0.0, 1000.0, 0.0);
@@ -3181,7 +3181,7 @@ fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
         t.value = s.to_string();
         t.insertion_point = Vector3::new(x, y, 0.0);
         t.height = h;
-        d.add_entity(EntityType::Text(t)).unwrap();
+        d.add_entity(EntityType::Text(Box::new(t))).unwrap();
     };
 
     // Frame 1 (x=0..1000, y=0..700): Drawing index sheet with 4-row grid table
@@ -3286,7 +3286,7 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
         txt.insertion_point = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
         txt.height = 3.0;
         txt.common.owner_handle = blk_handles[i];
-        doc.add_entity(EntityType::Text(txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(txt))).unwrap();
 
         let mut ln = Line::default();
         ln.start = Vector3::new(i as f64 * 10.0, 5.0, 0.0);
@@ -3297,10 +3297,10 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
         if i + 1 < depth_levels {
             let mut sub = Insert::new(format!("CHAIN_{}", i + 1), Vector3::ZERO);
             sub.common.owner_handle = blk_handles[i];
-            doc.add_entity(EntityType::Insert(sub)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(sub))).unwrap();
         }
     }
-    doc.add_entity(EntityType::Insert(Insert::new("CHAIN_0", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CHAIN_0", Vector3::ZERO))))
         .unwrap();
 
     // 2. Mutual 2-block cycle CYC_A <-> CYC_B
@@ -3318,14 +3318,14 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
     ct.insertion_point = Vector3::new(0.0, 100.0, 0.0);
     ct.height = 3.0;
     ct.common.owner_handle = cyc_a_h;
-    doc.add_entity(EntityType::Text(ct)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(ct))).unwrap();
     let mut a_to_b = Insert::new("CYC_B", Vector3::ZERO);
     a_to_b.common.owner_handle = cyc_a_h;
-    doc.add_entity(EntityType::Insert(a_to_b)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(a_to_b))).unwrap();
     let mut b_to_a = Insert::new("CYC_A", Vector3::ZERO);
     b_to_a.common.owner_handle = cyc_b_h;
-    doc.add_entity(EntityType::Insert(b_to_a)).unwrap();
-    doc.add_entity(EntityType::Insert(Insert::new("CYC_A", Vector3::ZERO)))
+    doc.add_entity(EntityType::Insert(Box::new(b_to_a))).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(Insert::new("CYC_A", Vector3::ZERO))))
         .unwrap();
 
     // 3. Frozen-layer INSERT must be excluded identically across pipelines
@@ -3338,10 +3338,10 @@ fn test_issue76_canonical_block_expand_parity_across_pipelines() {
     ft.insertion_point = Vector3::new(0.0, 200.0, 0.0);
     ft.height = 3.0;
     ft.common.owner_handle = fblk_h;
-    doc.add_entity(EntityType::Text(ft)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(ft))).unwrap();
     let mut fins = Insert::new("FROZEN_BLK", Vector3::ZERO);
     fins.common.layer = "FROZEN_LY".to_string();
-    doc.add_entity(EntityType::Insert(fins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(fins))).unwrap();
 
     DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
     let pstr = dxf_path.to_str().unwrap();
@@ -3458,7 +3458,7 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
             Vector2::new(-s, 11.0 * s),
             Vector2::new(-s, -s),
         ];
-        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.0)))
+        doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&ring, 0.0))))
             .unwrap();
 
         // Visible unoccluded square [30s, 40s] x [0, 10s], area = 100 * s^2

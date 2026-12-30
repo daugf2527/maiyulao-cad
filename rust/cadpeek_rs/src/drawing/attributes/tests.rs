@@ -14,7 +14,7 @@ fn placed(sx: f64, sy: f64, degrees: f64, mirror: bool) -> AttributeEntity {
     def.common.owner_handle = block.handle;
     def.width_factor = 0.75;
     doc.block_records.add(block).unwrap();
-    doc.add_entity(EntityType::AttributeDefinition(def))
+    doc.add_entity(EntityType::AttributeDefinition(Box::new(def)))
         .unwrap();
     let mut ins = Insert::new("PART", Vector3::new(20., 30., 0.))
         .with_scale(sx, sy, 1.)

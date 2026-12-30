@@ -6851,8 +6851,8 @@ mod tests {
                     format!("PLAN-{j}")
                 };
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(label, Vector3::new(x + 100.0 * s, y + (300.0 + j as f64 * 45.0) * s, 0.0))
-                        .with_height(24.0 * s),
+                    Box::new(Text::with_value(label, Vector3::new(x + 100.0 * s, y + (300.0 + j as f64 * 45.0) * s, 0.0))
+                        .with_height(24.0 * s)),
                 ))
                 .unwrap();
             }
@@ -6919,8 +6919,8 @@ mod tests {
             ];
             doc.add_entity(EntityType::LwPolyline(room)).unwrap();
             doc.add_entity(EntityType::Text(
-                Text::with_value(format!("ROOM-{i}"), Vector3::new(x + 1800.0, 1400.0, 0.0))
-                    .with_height(300.0),
+                Box::new(Text::with_value(format!("ROOM-{i}"), Vector3::new(x + 1800.0, 1400.0, 0.0))
+                    .with_height(300.0)),
             ))
             .unwrap();
         }
@@ -6958,7 +6958,7 @@ mod tests {
         }
         for &(t, x, y, h) in labels {
             doc.add_entity(EntityType::Text(
-                Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s),
+                Box::new(Text::with_value(t, Vector3::new(o + x * s, o + y * s, 0.0)).with_height(h * s)),
             ))
             .unwrap();
         }
@@ -7079,11 +7079,11 @@ mod tests {
         }
         for text_idx in 0..3 {
             doc.add_entity(EntityType::Text(
-                Text::with_value(
+                Box::new(Text::with_value(
                     format!("T{text_idx}"),
                     Vector3::new(500.0, 100.0 + text_idx as f64 * 20.0, 0.0),
                 )
-                .with_height(3.0),
+                .with_height(3.0)),
             ))
             .unwrap();
         }
@@ -7384,7 +7384,7 @@ mod tests {
             ("SCALE 1:100", 650.0, 60.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
             ))
             .unwrap();
         }
@@ -7402,7 +7402,7 @@ mod tests {
             ("SCALE 1:100", 1850.0, 60.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(15.0)),
             ))
             .unwrap();
         }
@@ -7493,11 +7493,11 @@ mod tests {
             }
             for text_idx in 0..3 {
                 doc.add_entity(EntityType::Text(
-                    Text::with_value(
+                    Box::new(Text::with_value(
                         format!("S{}-{text_idx}", sheet_idx + 1),
                         Vector3::new(x0 + 100.0, y0 + 100.0 + text_idx as f64 * 30.0, 0.0),
                     )
-                    .with_height(3.0),
+                    .with_height(3.0)),
                 ))
                 .unwrap();
             }
@@ -7559,7 +7559,7 @@ mod tests {
         dim_a.base.text = "30000".to_string(); // 100x
         dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
-        doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0)))).unwrap();
 
         // Right sub-view 键槽大样图 [600..900, 220..560] with 1:10 dim
         let mut rect_b = LwPolyline::new();
@@ -7577,7 +7577,7 @@ mod tests {
         dim_b.base.text = "3000".to_string(); // 10x
         dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
-        doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0)))).unwrap();
 
         let probe = crate::ProbeInfo::default();
         let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
@@ -7634,8 +7634,8 @@ mod tests {
         let dxf = in_dir.join("sheet_a.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("PHASE6_MANIFEST_TOKEN".to_string(), Vector3::new(10.0, 20.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("PHASE6_MANIFEST_TOKEN".to_string(), Vector3::new(10.0, 20.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -7707,7 +7707,7 @@ mod tests {
         fs::create_dir_all(&in_dir).unwrap();
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0),
+            Box::new(Text::with_value("GRAPH_GATE".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(in_dir.join("sheet.dxf")).unwrap();
@@ -7742,8 +7742,8 @@ mod tests {
         let dxf = in_dir.join("mb.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("MULTIBYTE_GUARD".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("MULTIBYTE_GUARD".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -7788,8 +7788,8 @@ mod tests {
         let dxf = in_dir.join("toctou.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("VERIFIED_GEN1_TOKEN".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("VERIFIED_GEN1_TOKEN".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
@@ -7839,8 +7839,8 @@ mod tests {
         let dxf = in_dir.join("inplace.dxf");
         let mut doc = CadDocument::new();
         doc.add_entity(EntityType::Text(
-            Text::with_value("IMMUTABLE_SNAPSHOT_OK".to_string(), Vector3::new(0.0, 0.0, 0.0))
-                .with_height(5.0),
+            Box::new(Text::with_value("IMMUTABLE_SNAPSHOT_OK".to_string(), Vector3::new(0.0, 0.0, 0.0))
+                .with_height(5.0)),
         ))
         .unwrap();
         acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();

@@ -111,7 +111,7 @@ pub(super) fn ellipse(spec: EllipseSpec) -> Result<EntityType, String> {
         el.start_parameter = s_rad;
         el.end_parameter = e_rad.min(s_rad + TAU);
     }
-    Ok(EntityType::Ellipse(el))
+    Ok(EntityType::Ellipse(Box::new(el)))
 }
 
 fn parse_parameterization(raw: Option<&str>) -> Result<i32, String> {
@@ -161,7 +161,7 @@ fn spline_from_fit_points(spec: SplineSpec) -> Result<EntityType, String> {
     sp.normal = Vector3::UNIT_Z;
     sp.knot_parameterization = param_code;
     sp.dwg_scenario = Some(1);
-    Ok(EntityType::Spline(sp))
+    Ok(EntityType::Spline(Box::new(sp)))
 }
 
 fn spline_from_control_points(spec: SplineSpec) -> Result<EntityType, String> {
@@ -222,7 +222,7 @@ fn spline_from_control_points(spec: SplineSpec) -> Result<EntityType, String> {
     sp.flags.planar = true;
     sp.normal = Vector3::UNIT_Z;
     sp.dwg_scenario = Some(1);
-    Ok(EntityType::Spline(sp))
+    Ok(EntityType::Spline(Box::new(sp)))
 }
 
 pub(super) fn spline(spec: SplineSpec) -> Result<EntityType, String> {

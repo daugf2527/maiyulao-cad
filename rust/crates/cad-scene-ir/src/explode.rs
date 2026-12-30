@@ -108,7 +108,7 @@ fn wire_to_polyline3d(wire: &Wire, common: &EntityCommon) -> Option<EntityType> 
     let mut pl = Polyline3D::from_points(pts);
     pl.common = common.clone();
     pl.common.handle = Handle::NULL;
-    Some(EntityType::Polyline3D(pl))
+    Some(EntityType::Polyline3D(Box::new(pl)))
 }
 
 fn push_wires_capped(wires: &[Wire], common: &EntityCommon, out: &mut Vec<EntityType>) {
@@ -192,7 +192,7 @@ fn decode_edge(
             ellipse.start_parameter = a;
             ellipse.end_parameter = b;
         }
-        return Some((EntityType::Ellipse(ellipse), reversed));
+        return Some((EntityType::Ellipse(Box::new(ellipse)), reversed));
     }
     let spline = SatIntCurve::from_record(curve)?;
     let (degree, knots, ctrl) = spline.bspline_in(sat)?;
@@ -220,7 +220,7 @@ fn decode_edge(
     sp.knots = knots;
     sp.weights = ctrl.iter().map(|p| p[3]).collect();
     sp.flags.rational = sp.weights.iter().any(|&w| w != 1.0);
-    Some((EntityType::Spline(sp), reversed))
+    Some((EntityType::Spline(Box::new(sp)), reversed))
 }
 
 // acadrust's face expansion visits shared edges twice and connects start vertices
@@ -862,17 +862,17 @@ mod tests {
         let line = EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0));
         assert!(explode_acis_or_mline(&line).is_empty());
 
-        let bad_solid = EntityType::Solid3D(Solid3D::from_sat("NOT_VALID_ACIS_GARBAGE\n\0\x01"));
+        let bad_solid = EntityType::Solid3D(Box::new(Solid3D::from_sat("NOT_VALID_ACIS_GARBAGE\n\0\x01")));
         let _ = explode_acis_or_mline(&bad_solid);
 
         let sat = build_box([0.0, 0.0, 0.0], 10.0, 10.0, 10.0);
-        let solid = EntityType::Solid3D(Solid3D::from_sat(&sat.to_sat_string()));
+        let solid = EntityType::Solid3D(Box::new(Solid3D::from_sat(&sat.to_sat_string())));
         let exploded = explode_acis_or_mline(&solid);
         assert!(!exploded.is_empty());
         assert!(exploded.len() <= MAX_EXPLODE_PRIMITIVES);
 
         let sab_bytes = acadrust::SabWriter::write(&sat);
-        let sab_solid = EntityType::Solid3D(Solid3D::from_sab(sab_bytes));
+        let sab_solid = EntityType::Solid3D(Box::new(Solid3D::from_sab(sab_bytes)));
         assert!(
             sab_solid.explode().is_empty(),
             "upstream explode() alone misses binary SAB"
@@ -893,7 +893,7 @@ mod tests {
         }
         assert!(total_polys > 0);
 
-        let mline = EntityType::MLine(MLine::new());
+        let mline = EntityType::MLine(Box::new(MLine::new()));
         assert!(explode_acis_or_mline(&mline).is_empty());
     }
 
@@ -1045,7 +1045,7 @@ mod tests {
                 let got = extract_face3d_edges(&face, &Mat4::IDENTITY);
                 assert_eq!(got, expected(stroke), "stroke: {what}");
 
-                let ent = EntityType::Face3D(face);
+                let ent = EntityType::Face3D(Box::new(face));
                 let got: Vec<_> = collect_mesh_wireframe_edges(&ent)
                     .into_iter()
                     .map(|((ax, ay), (bx, by))| ([ax, ay], [bx, by]))

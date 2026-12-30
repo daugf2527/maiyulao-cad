@@ -476,15 +476,15 @@ mod tests {
         // 1. CustomObjectEnabler (Civil3D AECC_TIN_SURFACE + TArch TCH_WALL)
         let mut u_civil = UnknownEntity::new("AECC_TIN_SURFACE");
         u_civil.common.layer = "C-TOPO".into();
-        doc.add_entity(EntityType::Unknown(u_civil)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(u_civil))).unwrap();
         let mut u_tarch = UnknownEntity::new("TCH_WALL");
         u_tarch.common.layer = "WALL".into();
-        doc.add_entity(EntityType::Unknown(u_tarch)).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(u_tarch))).unwrap();
 
         // 2. Underlay (PDFUNDERLAY)
         let mut pdf_u = Underlay::new(UnderlayType::Pdf);
         pdf_u.common.layer = "PDF-BG".into();
-        doc.add_entity(EntityType::Underlay(pdf_u)).unwrap();
+        doc.add_entity(EntityType::Underlay(Box::new(pdf_u))).unwrap();
 
         // 3. Embedded .las LayerState via cad_standards
         let las_path = std::env::temp_dir().join(format!(

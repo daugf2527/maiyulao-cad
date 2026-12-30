@@ -59,7 +59,7 @@ fn text(value: &str, x: f64, y: f64, rotation_deg: f64, layer: &str) -> EntityTy
     t.rotation = rotation_deg.to_radians();
     t.insertion_point = Vector3::new(x, y, 0.0);
     t.common.layer = layer.to_owned();
-    EntityType::Text(t)
+    EntityType::Text(Box::new(t))
 }
 
 /// Model holds a 100 x 100 rectangle and `Layout1` a 40 x 30 one. `$TILEMODE` is 1, so `auto`
@@ -376,7 +376,7 @@ fn all_layout_queries_honour_hidden_layers_for_block_instances() {
     for (layer, x) in [("0", 10.), ("FROZEN", 50.)] {
         let mut insert = Insert::new("TAG", Vector3::new(x, 0., 0.));
         insert.common.layer = layer.to_owned();
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     write_dxf(&doc, ws.path(), "blocks.dxf");
     let got = eval(
@@ -467,7 +467,7 @@ fn text_pages_apply_bounds_and_wipeout_visibility_before_offset() {
         Vector2::new(150.0, 20.0),
         Vector2::new(80.0, 20.0),
     ];
-    doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&boundary, 0.0)))
+    doc.add_entity(EntityType::Wipeout(Box::new(Wipeout::polygonal(&boundary, 0.0))))
         .expect("wipeout");
     write_dxf(&doc, ws.path(), "masked.dxf");
     let got = eval(

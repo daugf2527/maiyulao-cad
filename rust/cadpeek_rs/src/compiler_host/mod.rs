@@ -2417,7 +2417,7 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         let texts: Vec<&acadrust::Text> = doc
             .entities()
             .filter_map(|e| match e {
-                acadrust::EntityType::Text(t) => Some(t),
+                acadrust::EntityType::Text(t) => Some(t.as_ref()),
                 _ => None,
             })
             .collect();
@@ -2472,7 +2472,7 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         let mut doc = acadrust::CadDocument::new();
         let mut t = acadrust::Text::with_value("Z", acadrust::types::Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
         t.width_factor = 250.0;
-        doc.add_entity(acadrust::EntityType::Text(t)).expect("add text");
+        doc.add_entity(acadrust::EntityType::Text(Box::new(t))).expect("add text");
         let src = dir.join("wide.dxf");
         acadrust::DxfWriter::new(&doc).write_to_file(&src).expect("write dxf");
         let script = format!(
@@ -2546,27 +2546,27 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             t
         };
         let mut src = acadrust::CadDocument::new();
-        src.add_entity(acadrust::EntityType::Text(mk("NEG", Vector3::new(5.0, 30.0, 0.0), 10.0, neg_z))).expect("add NEG");
+        src.add_entity(acadrust::EntityType::Text(Box::new(mk("NEG", Vector3::new(5.0, 30.0, 0.0), 10.0, neg_z)))).expect("add NEG");
         let mut flip = mk("FLIP", Vector3::new(5.0, 40.0, 0.0), 0.0, Vector3::new(0.0, 0.0, -2.0));
         flip.generation_flags = 6;
         flip.oblique_angle = 15f64.to_radians();
-        src.add_entity(acadrust::EntityType::Text(flip)).expect("add FLIP");
+        src.add_entity(acadrust::EntityType::Text(Box::new(flip))).expect("add FLIP");
         let mut right = mk("RIGHT", Vector3::new(1e6, -2e6, 0.0), 359.5, neg_z);
         right.horizontal_alignment = TextHorizontalAlignment::Right;
         right.vertical_alignment = TextVerticalAlignment::Baseline;
         right.alignment_point = Some(Vector3::new(1e6, -2e6, 0.0));
-        src.add_entity(acadrust::EntityType::Text(right)).expect("add RIGHT");
-        src.add_entity(acadrust::EntityType::Text(mk("UP", Vector3::new(1e-6, 2e-6, 0.0), 30.0, Vector3::UNIT_Z))).expect("add UP");
-        src.add_entity(acadrust::EntityType::Text(mk("TILT", Vector3::new(5.0, 50.0, 0.0), 10.0, Vector3::new(0.6, 0.0, 0.8)))).expect("add TILT");
+        src.add_entity(acadrust::EntityType::Text(Box::new(right))).expect("add RIGHT");
+        src.add_entity(acadrust::EntityType::Text(Box::new(mk("UP", Vector3::new(1e-6, 2e-6, 0.0), 30.0, Vector3::UNIT_Z)))).expect("add UP");
+        src.add_entity(acadrust::EntityType::Text(Box::new(mk("TILT", Vector3::new(5.0, 50.0, 0.0), 10.0, Vector3::new(0.6, 0.0, 0.8))))).expect("add TILT");
         let mut br = acadrust::tables::BlockRecord::new("NEGBLK".to_owned());
         br.handle = src.allocate_handle();
         let br_handle = br.handle;
         src.block_records.add(br).expect("add block record");
         let mut inner = mk("INNER", Vector3::new(1.0, 2.0, 0.0), 10.0, neg_z);
         inner.common.owner_handle = br_handle;
-        src.add_entity(acadrust::EntityType::Text(inner)).expect("add INNER");
+        src.add_entity(acadrust::EntityType::Text(Box::new(inner))).expect("add INNER");
         let ins = acadrust::entities::Insert::new("NEGBLK", Vector3::new(100.0, 0.0, 0.0));
-        src.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        src.add_entity(acadrust::EntityType::Insert(Box::new(ins))).expect("add insert");
         acadrust::DxfWriter::new(&src).write_to_file(&dir.join("negz.dxf")).expect("write negz.dxf");
 
         let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
@@ -3865,7 +3865,7 @@ return dec.code;
         ray.common.owner_handle = br_handle;
         src.add_entity(acadrust::EntityType::Ray(ray)).expect("add ray");
         let ins = acadrust::entities::Insert::new("MIXED", acadrust::types::Vector3::new(20.0, 20.0, 0.0));
-        src.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        src.add_entity(acadrust::EntityType::Insert(Box::new(ins))).expect("add insert");
         let dxf_path = dir.join("block.dxf");
         acadrust::DxfWriter::new(&src).write_to_file(&dxf_path).expect("write block.dxf");
 
@@ -4130,7 +4130,7 @@ return dec.code;
         let emit = |el: &acadrust::entities::Ellipse| {
             let mut list = Some(Vec::new());
             let mut code = String::new();
-            let e = acadrust::EntityType::Ellipse(el.clone());
+            let e = acadrust::EntityType::Ellipse(Box::new(el.clone()));
             let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
             (done, list.unwrap_or_default(), code)
         };
@@ -4201,7 +4201,7 @@ return dec.code;
         let emit = |el: &acadrust::entities::Ellipse| {
             let mut list = Some(Vec::new());
             let mut code = String::new();
-            let e = acadrust::EntityType::Ellipse(el.clone());
+            let e = acadrust::EntityType::Ellipse(Box::new(el.clone()));
             let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
             assert_eq!(done, Ok(true), "{code}");
             code
@@ -4627,7 +4627,7 @@ return dec;
         hid_pl.common.owner_handle = dyn_h;
         src.add_entity(acadrust::EntityType::LwPolyline(hid_pl)).expect("add hidden");
         src.add_entity(acadrust::EntityType::Insert(
-            acadrust::entities::Insert::new("*U2", Vector3::ZERO),
+            Box::new(acadrust::entities::Insert::new("*U2", Vector3::ZERO)),
         ))
         .expect("insert *U2");
 
@@ -4649,7 +4649,7 @@ return dec;
             .with_scale(2.0, 1.0, 1.0)
             .with_rotation(30_f64.to_radians());
         mirrored_ins.normal = Vector3::new(0.0, 0.0, -1.0);
-        src.add_entity(acadrust::EntityType::Insert(mirrored_ins)).expect("add mirrored ins");
+        src.add_entity(acadrust::EntityType::Insert(Box::new(mirrored_ins))).expect("add mirrored ins");
 
         // 3. Top-level Polyline2D (Bug #7 partial)
         let mut p2 = acadrust::entities::Polyline2D::new();
@@ -4658,7 +4658,7 @@ return dec;
         p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(220.0, 0.0, 0.0)));
         p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(220.0, 20.0, 0.0)));
         p2.add_vertex(acadrust::entities::Vertex2D::new(Vector3::new(200.0, 20.0, 0.0)));
-        src.add_entity(acadrust::EntityType::Polyline2D(p2)).expect("add poly2d");
+        src.add_entity(acadrust::EntityType::Polyline2D(Box::new(p2))).expect("add poly2d");
 
         let src_dxf = dir.join("blocks_mirror_poly2d.dxf");
         acadrust::DxfWriter::new(&src).write_to_file(&src_dxf).expect("write dxf");
@@ -4784,9 +4784,9 @@ return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
             sp.flags.planar = true;
             sp.normal = acadrust::Vector3::UNIT_Z;
             sp.common.owner_handle = blk_h;
-            doc.add_entity(acadrust::EntityType::Spline(sp)).expect("add block spline");
+            doc.add_entity(acadrust::EntityType::Spline(Box::new(sp))).expect("add block spline");
             let ins = acadrust::entities::Insert::new("CHAIR_SP", acadrust::Vector3::new(200.0, 0.0, 0.0));
-            doc.add_entity(acadrust::EntityType::Insert(ins))
+            doc.add_entity(acadrust::EntityType::Insert(Box::new(ins)))
                 .expect("add insert");
             acadrust::DwgWriter::write_to_file(&src_path, &doc).expect("write src dwg");
         }

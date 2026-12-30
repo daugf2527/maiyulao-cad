@@ -2371,7 +2371,7 @@ mod tests {
         blk_txt.insertion_point = Vector3::new(10.0, 10.0, 0.0);
         blk_txt.height = 6.0;
         blk_txt.common.owner_handle = blk_h;
-        doc.add_entity(EntityType::Text(blk_txt)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(blk_txt))).unwrap();
 
         let mut l1 = Line::default();
         l1.start = Vector3::new(0.0, 0.0, 0.0);
@@ -2383,16 +2383,16 @@ mod tests {
         t1.insertion_point = Vector3::new(50.0, 40.0, 0.0);
         t1.height = 8.0;
         t1.width_factor = 0.85;
-        doc.add_entity(EntityType::Text(t1)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t1))).unwrap();
 
         let mut t_out = Text::default();
         t_out.value = "OUTSIDE_CROP".to_string();
         t_out.insertion_point = Vector3::new(500.0, 500.0, 0.0);
         t_out.height = 8.0;
-        doc.add_entity(EntityType::Text(t_out)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t_out))).unwrap();
 
         let ins = Insert::new("TAG_BLK", Vector3::new(20.0, 20.0, 0.0));
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
         DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
 
@@ -2491,7 +2491,7 @@ mod tests {
         t.insertion_point = Vector3::new(20.0, 30.0, 0.0);
         t.height = 6.0;
         t.rotation = 0.5;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
 
         let mut m = MText::default();
         m.common.layer = "ANNO & <TAGS>".to_string();
@@ -2578,14 +2578,14 @@ mod tests {
         t_cjk.insertion_point = Vector3::new(20.0, 150.0, 0.0);
         t_cjk.height = 10.0;
         t_cjk.width_factor = 0.70;
-        doc.add_entity(EntityType::Text(t_cjk)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t_cjk))).unwrap();
 
         let mut t_tiny = Text::default();
         t_tiny.value = "W10".to_string();
         t_tiny.insertion_point = Vector3::new(20.0, 110.0, 0.0);
         t_tiny.height = 0.7;
         t_tiny.width_factor = 0.85;
-        doc.add_entity(EntityType::Text(t_tiny)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t_tiny))).unwrap();
 
         let mut m_multi = MText::default();
         m_multi.value = "拌和楼生产\\P废水".to_string();

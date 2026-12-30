@@ -114,10 +114,10 @@ mod tests {
         assert_eq!(dxftype_name(&line), "LINE");
         let dim = Dimension::Linear(DimensionLinear::new(p, Vector3::UNIT_X));
         for (e, expected) in [
-            (EntityType::Insert(grid), "INSERT"),
+            (EntityType::Insert(Box::new(grid)), "INSERT"),
             (EntityType::Dimension(Box::new(dim)), "DIMENSION"),
-            (EntityType::PolyfaceMesh(PolyfaceMesh::new()), "POLYFACE"),
-            (EntityType::Underlay(Underlay::pdf()), "UNDERLAY"),
+            (EntityType::PolyfaceMesh(Box::new(PolyfaceMesh::new())), "POLYFACE"),
+            (EntityType::Underlay(Box::new(Underlay::pdf())), "UNDERLAY"),
             (EntityType::BlockEnd(BlockEnd::new()), "OTHER"),
         ] {
             assert_ne!(e.as_entity().entity_type(), expected);

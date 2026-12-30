@@ -24,7 +24,7 @@ fn sample_doc(width: f64) -> CadDocument {
         Vector3::new(width, 50.0, 10.0),
         Vector3::new(0.0, 50.0, 10.0),
     );
-    doc.add_entity(EntityType::Face3D(face)).unwrap();
+    doc.add_entity(EntityType::Face3D(Box::new(face))).unwrap();
     doc
 }
 

@@ -6,16 +6,17 @@
 //! - Civil 3D (`AECC_*` TIN surfaces, alignments, profiles, corridors, pipe networks, parcels)
 //! - AutoCAD Map 3D (`DMMAP*` / `MAP*` display management and feature-source schemas)
 
-use acadrust::classes::aec;
+use acadrust::classes::{aec, map3d, toolset_of, Toolset};
 use acadrust::classes::aec::{arch, civil};
-use acadrust::classes::map3d;
 use acadrust::entities::{EntityType, ExtendedEntityData};
 use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 
 fn is_architecture_name(dxf_name: &str) -> bool {
-    let upper = dxf_name.trim().to_ascii_uppercase();
-    upper.starts_with("AEC") || upper.starts_with("AAEC") || upper.starts_with("ABST_")
+    matches!(
+        toolset_of(dxf_name, "", ""),
+        Some(Toolset::Aec | Toolset::Arch | Toolset::Mep)
+    )
 }
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};

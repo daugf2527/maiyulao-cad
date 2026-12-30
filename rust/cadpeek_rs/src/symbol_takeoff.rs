@@ -1442,7 +1442,7 @@ mod tests {
             ("Recessed Downlight", 13200.0, 5400.0),
         ] {
             doc.add_entity(EntityType::Text(
-                Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(200.0),
+                Box::new(Text::with_value(txt.to_string(), Vector3::new(x, y, 0.0)).with_height(200.0)),
             ))
             .unwrap();
         }

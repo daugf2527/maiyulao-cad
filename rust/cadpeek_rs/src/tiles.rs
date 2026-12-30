@@ -3855,8 +3855,8 @@ mod tests {
         doc.add_entity(EntityType::Circle(Circle::from_coords(50.0, 30.0, 0.0, 5.0)))
             .unwrap();
         doc.add_entity(EntityType::Text(
-            Text::with_value("BUILDING-A".to_string(), Vector3::new(50.0, 30.0, 0.0))
-                .with_height(2.0),
+            Box::new(Text::with_value("BUILDING-A".to_string(), Vector3::new(50.0, 30.0, 0.0))
+                .with_height(2.0)),
         ))
         .unwrap();
         DxfWriter::new(&doc).write_to_file(&tmp_dxf).unwrap();

@@ -274,7 +274,7 @@ fn test_xclip_index_lookup_base_point_and_inverted() {
     let mut ins = Insert::new("BLK_CLIP", Vector3::new(100.0, 200.0, 0.0));
     ins.set_x_scale(2.0);
     ins.set_y_scale(2.0);
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     add_xclip_to_insert(
         &mut doc,
         ins_h,
@@ -283,7 +283,7 @@ fn test_xclip_index_lookup_base_point_and_inverted() {
     );
 
     let mut ins_inv = Insert::new("BLK_INV", Vector3::new(0.0, 0.0, 0.0));
-    let inv_h = doc.add_entity(EntityType::Insert(ins_inv.clone())).unwrap();
+    let inv_h = doc.add_entity(EntityType::Insert(Box::new(ins_inv.clone()))).unwrap();
     add_xclip_to_insert(
         &mut doc,
         inv_h,
@@ -383,12 +383,12 @@ fn test_mirrored_lwpolyline_bulge_arc_and_text_angle_no_double_negation() {
     blk_txt.value = "HELLO".to_string();
     blk_txt.insertion_point = Vector3::new(0.0, 0.0, 0.0);
     blk_txt.rotation = 30.0_f64.to_radians();
-    doc.add_entity(EntityType::Text(blk_txt)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(blk_txt))).unwrap();
 
     let mut ins = Insert::new("TXT_BLK", Vector3::new(0.0, 0.0, 0.0));
     ins.set_x_scale(-1.0);
     ins.rotation = 45.0_f64.to_radians();
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
 
@@ -444,7 +444,7 @@ fn query_text_height_is_perpendicular_to_the_transformed_baseline() {
             let mut text = Text::with_value(value, Vector3::new(0., 0., 0.)).with_height(2.5);
             text.common.owner_handle = owner;
             text.rotation = angle;
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         let mut m = MText::with_value("multi", Vector3::new(0., 10., 0.)).with_height(2.5);
         m.common.owner_handle = owner;
@@ -457,7 +457,7 @@ fn query_text_height_is_perpendicular_to_the_transformed_baseline() {
         def.flags.constant = true;
         def.height = 2.5;
         def.rotation = FRAC_PI_2;
-        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
 
         let mut nested = Insert::new("INNER", Vector3::new(0., 20., 0.));
         nested.common.owner_handle = owner;
@@ -466,13 +466,13 @@ fn query_text_height_is_perpendicular_to_the_transformed_baseline() {
         att.value = "nested".into();
         att.height = 2.5;
         nested.attributes.push(att);
-        doc.add_entity(EntityType::Insert(nested)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
 
         let mut ins = Insert::new("OUTER", Vector3::new(100., 50., 0.));
         ins.set_x_scale(sx);
         ins.set_y_scale(sy);
         ins.rotation = 0.3;
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
         let diagonal = (sx * sy).abs() * 2.0_f64.sqrt() / sx.hypot(sy);
         for (label, scale) in [
@@ -511,7 +511,7 @@ fn test_minsert_3x4_instances_and_attribs() {
     att.tag = "CODE".to_string();
     att.value = "C-01".to_string();
     ins.attributes.push(att);
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     assert_eq!(scene.block_instances.len(), 12);
@@ -640,7 +640,7 @@ fn block_instances_layer_filter_csv_equals_union_of_layers() {
             let x = i as f64 * 10.0 + k as f64 * 2.0;
             let mut ins = Insert::new("DOOR", Vector3::new(x, 0.0, 0.0));
             ins.common.layer = layer.to_string();
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         }
     }
     let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -712,7 +712,7 @@ fn scene_shx_explicit_dirs_supplement_the_drawing_registry() {
         doc.text_styles.add(style).unwrap();
         let mut text = Text::with_value("A", Vector3::new(i as f64, 0., 0.));
         text.style = name.to_string();
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     }
     let path = local.path().join("model.dxf");
     let scene = build_normalized_scene_with_opts(
@@ -768,7 +768,7 @@ fn spline_candidate_reports_directed_span_even_on_nonzero_knots() {
     );
     spline.knots = vec![2., 2., 2., 2., 7., 7., 7., 7.];
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Spline(spline)).unwrap();
+    doc.add_entity(EntityType::Spline(Box::new(spline))).unwrap();
     let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
     let row = scene.entities.iter().position(|e| e.etype == "SPLINE").unwrap();
     let sample = EdgeSource::whole(row, 0).portion(0.75, 0.875).oriented(true);
@@ -799,7 +799,7 @@ fn returning_spline_preserves_length_without_sliver_faces() {
     );
     sp.flags.closed = true;
     let mut doc = CadDocument::new();
-    doc.add_entity(EntityType::Spline(sp)).unwrap();
+    doc.add_entity(EntityType::Spline(Box::new(sp))).unwrap();
     let mut scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
     let row = scene.entities.iter().position(|e| e.etype == "SPLINE").unwrap();
     let e = &scene.entities[row];
@@ -1157,7 +1157,7 @@ fn test_extract_closed_loops_nested_and_adjacent_with_contained_texts() {
     let mut t_l = Text::default();
     t_l.value = "LivingRoom".to_string();
     t_l.insertion_point = Vector3::new(15.0, 5.0, 0.0);
-    doc.add_entity(EntityType::Text(t_l)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t_l))).unwrap();
 
     let mut t_notch = MText::default();
     t_notch.value = "StudyNotch".to_string();
@@ -1167,7 +1167,7 @@ fn test_extract_closed_loops_nested_and_adjacent_with_contained_texts() {
     let mut t_inner = Text::default();
     t_inner.value = "Closet".to_string();
     t_inner.insertion_point = Vector3::new(4.0, 4.0, 0.0);
-    doc.add_entity(EntityType::Text(t_inner)).unwrap();
+    doc.add_entity(EntityType::Text(Box::new(t_inner))).unwrap();
 
     let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     let res = extract_closed_loops_in_scene(&scene, &[], None, 1.0, true, 50);
@@ -1292,7 +1292,7 @@ fn test_xclip_child_pruning_cycle_guard_minsert_cap_and_lru_cache() {
     doc.add_entity(EntityType::Line(ln_out)).unwrap();
 
     let ins = Insert::new("CLIPPED_BLK", Vector3::new(0.0, 0.0, 0.0));
-    let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let ins_h = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     add_xclip_to_insert(
         &mut doc,
         ins_h,
@@ -1311,12 +1311,12 @@ fn test_xclip_child_pruning_cycle_guard_minsert_cap_and_lru_cache() {
     cyc_doc.block_records.add(cyc_br).unwrap();
     let mut self_ins = Insert::new("SELF_REF", Vector3::new(0.0, 0.0, 0.0));
     self_ins.common.owner_handle = cyc_h;
-    cyc_doc.add_entity(EntityType::Insert(self_ins)).unwrap();
+    cyc_doc.add_entity(EntityType::Insert(Box::new(self_ins))).unwrap();
     cyc_doc
-        .add_entity(EntityType::Insert(Insert::new(
+        .add_entity(EntityType::Insert(Box::new(Insert::new(
             "SELF_REF",
             Vector3::new(0.0, 0.0, 0.0),
-        )))
+        ))))
         .unwrap();
     let cyc_scene = build_normalized_scene(&cyc_doc, "Model", &[]).unwrap();
     assert!(cyc_scene.truncated);
@@ -1329,7 +1329,7 @@ fn test_xclip_child_pruning_cycle_guard_minsert_cap_and_lru_cache() {
     let mut big_ins = Insert::new("DOT", Vector3::new(0.0, 0.0, 0.0));
     big_ins.row_count = 205;
     big_ins.column_count = 1;
-    big_doc.add_entity(EntityType::Insert(big_ins)).unwrap();
+    big_doc.add_entity(EntityType::Insert(Box::new(big_ins))).unwrap();
     let big_scene = build_normalized_scene(&big_doc, "Model", &[]).unwrap();
     assert_eq!(big_scene.block_instances.len(), MAX_MINSERT_DIM as usize);
     assert!(big_scene.truncated);
@@ -1343,7 +1343,7 @@ fn the_text_index_is_built_on_the_first_lookup_and_already_counted_in_the_cache_
         let mut text = Text::default();
         text.value = value.to_string();
         text.insertion_point = Vector3::new(x, 5.0, 0.0);
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
     }
     doc.add_entity(EntityType::Line(acadrust::entities::Line::from_coords(0., 0., 0., 9., 0., 0.))).unwrap();
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
@@ -1560,7 +1560,7 @@ fn test_scene_mline_length_and_slanted_single_char_stitching() {
         acadrust::Vector3::new(100.0, 50.0, 0.0),
     ]);
     ml.scale_factor = 10.0;
-    doc.add_entity(EntityType::MLine(ml)).unwrap();
+    doc.add_entity(EntityType::MLine(Box::new(ml))).unwrap();
 
     // Slanted single-char MTEXT tokens like '784.000' with h=3.46
     let coords = [
@@ -2123,7 +2123,7 @@ fn array_faces_resolve_every_directed_contributor_in_its_snapshot() {
     let mut array = Insert::new("CROSS", Vector3::new(100., 20., 0.));
     array.column_count = 2;
     array.column_spacing = 30.;
-    doc.add_entity(EntityType::Insert(array)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(array))).unwrap();
     let mut scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
     scene.doc_id = Some("revision-a".into());
     let result = extract_closed_loops_in_scene(&scene, &[], None, 0., true, 0);
@@ -3202,7 +3202,7 @@ fn invalid_coordinate_leaves_are_skipped_and_counted_like_the_loader_probe() {
     sibling.common.owner_handle = br_h;
     doc.add_entity(EntityType::Line(sibling)).unwrap();
     for x in [300., 600.] {
-        doc.add_entity(EntityType::Insert(Insert::new("BAD_BULGE", Vector3::new(x, 0., 0.))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new("BAD_BULGE", Vector3::new(x, 0., 0.)))))
             .unwrap();
     }
 
@@ -3235,7 +3235,7 @@ fn stored_z_follows_one_rule_in_probe_and_scene() {
             p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
         }
         p.vertices[0].location.z = z;
-        EntityType::Polyline2D(p)
+        EntityType::Polyline2D(Box::new(p))
     };
     let p3 = |z: f64| {
         let mut p = Polyline3D::new();
@@ -3243,12 +3243,12 @@ fn stored_z_follows_one_rule_in_probe_and_scene() {
             Vertex3DPolyline::new(Vector3::new(0., 0., z)),
             Vertex3DPolyline::new(Vector3::new(30., 40., 0.)),
         ];
-        EntityType::Polyline3D(p)
+        EntityType::Polyline3D(Box::new(p))
     };
     let leader = |z: f64| {
         let mut ld = Leader::new();
         ld.vertices = vec![Vector3::new(0., 0., z), Vector3::new(30., 40., 0.)];
-        EntityType::Leader(ld)
+        EntityType::Leader(Box::new(ld))
     };
     let line = |z: f64| EntityType::Line(Line::from_coords(0., 0., z, 30., 40., 0.));
     let max = crate::MAX_SAFE_COORD;
@@ -3311,7 +3311,7 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
         for [x, y] in [[0., 0.], [10., 0.], [10., 10.]] {
             p.vertices.push(Vertex2D::new(Vector3::new(x, y, 0.)));
         }
-        EntityType::Polyline2D(p)
+        EntityType::Polyline2D(Box::new(p))
     };
     let ellipse = |start: f64, end: f64| {
         let mut el = Ellipse::new();
@@ -3319,7 +3319,7 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
         el.minor_axis_ratio = 0.5;
         el.start_parameter = start;
         el.end_parameter = end;
-        EntityType::Ellipse(el)
+        EntityType::Ellipse(Box::new(el))
     };
     let circle = |normal: Vector3| {
         let mut ci = acadrust::entities::Circle::new();
@@ -3343,7 +3343,7 @@ fn ocs_normal_and_ellipse_sweep_follow_one_rule_in_probe_and_scene() {
         el.minor_axis_ratio = 0.5;
         el.start_parameter = 0.;
         el.end_parameter = TAU;
-        EntityType::Ellipse(el)
+        EntityType::Ellipse(Box::new(el))
     };
     // The extractors always dropped these; the probe used to call them valid, so they
     // vanished from every total with `invalid_entities_skipped == 0` and no degradation.
@@ -3641,7 +3641,7 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
     doc.add_entity(EntityType::Line(blk_ln)).unwrap();
     let mut ins = Insert::new("SYM_BLK", Vector3::new(0.0, 20.0, 0.0));
     ins.common.layer = "A-WALL".to_string();
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 
     // 4. Plain MTEXT (raw_text = None) vs formatted MTEXT (raw_text = Some) vs TOLERANCE (raw_text = Some)
     let mut mt_plain = MText::new();
@@ -3659,7 +3659,7 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
     let mut tol = Tolerance::default();
     tol.text = r"{\Fgdt;j}%%v0.05%%vA".to_string();
     tol.insertion_point = Vector3::new(5.0, 50.0, 0.0);
-    let h_tol = doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+    let h_tol = doc.add_entity(EntityType::Tolerance(Box::new(tol))).unwrap();
 
     // 5. Two high-byte Latin-1 texts to trigger r14_high_byte_suspicion on AC1014/ANSI_1252
     for (idx, val) in ["\u{00C4}\u{00D6}", "\u{00DC}\u{00DF}"].iter().enumerate() {
@@ -3667,7 +3667,7 @@ fn wave5_ir_line_style_inheritance_raw_text_ole_and_doc_meta() {
         t.value = (*val).to_string();
         t.insertion_point = Vector3::new(10.0, 60.0 + idx as f64 * 5.0, 0.0);
         t.height = 2.5;
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
     }
 
     // 6. Lightweight OLE2FRAME entry

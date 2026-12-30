@@ -2228,7 +2228,7 @@ mod tests {
 
         let mut text = Text::default();
         text.style = "used".into();
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         assert_eq!(find_missing_render_shx_fonts_with_registry(&doc, &reg), ["missing_used.shx"]);
     }
 
@@ -2259,7 +2259,7 @@ mod tests {
         let mut dimension = DimensionLinear::new(Vector3::ZERO, Vector3::ZERO);
         dimension.base.style_name = "D1".into();
         for entity in [
-            EntityType::Text(text),
+            EntityType::Text(Box::new(text)),
             EntityType::Dimension(Box::new(Dimension::Linear(dimension))),
         ] {
             assert_eq!(missing_with(Some(entity.clone())), ["absent_bare"], "{entity:?}");
@@ -2389,12 +2389,12 @@ mod tests {
         doc.dim_styles.add(leader_child).unwrap();
         let mut leader = Leader::new();
         leader.dimension_style = "OK_DIM".into();
-        assert_eq!(add_and_check(&mut doc, EntityType::Leader(leader)), ["absent_bare"]);
+        assert_eq!(add_and_check(&mut doc, EntityType::Leader(Box::new(leader))), ["absent_bare"]);
 
         let (mut doc, _, _) = make_doc();
         let mut leader = Leader::new();
         leader.dimension_style = "OK_DIM".into();
-        assert!(add_and_check(&mut doc, EntityType::Leader(leader)).is_empty());
+        assert!(add_and_check(&mut doc, EntityType::Leader(Box::new(leader))).is_empty());
 
         // 5. MultiLeader via text_style_handle, context.text_style_handle, and MultiLeaderStyle.
         for (apply_missing, expected) in [

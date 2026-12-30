@@ -2566,7 +2566,7 @@ mod bounds_3d_tests {
 
         let mut ins = Insert::new("H3D", Vector3::new(10.0, 20.0, 30.0));
         ins.normal = Vector3::new(0.0, 0.8, 0.6);
-        let ins_ent = EntityType::Insert(ins.clone());
+        let ins_ent = EntityType::Insert(Box::new(ins.clone()));
         doc.add_entity(ins_ent.clone()).unwrap();
 
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -2601,7 +2601,7 @@ mod bounds_3d_tests {
         poly.vertices.push(acadrust::entities::Vertex2D::new(
             acadrust::types::Vector3::new(10.0, 0.0, 0.0),
         ));
-        let ent = EntityType::Polyline2D(poly);
+        let ent = EntityType::Polyline2D(Box::new(poly));
         doc.add_entity(ent.clone()).unwrap();
 
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");

@@ -2700,7 +2700,7 @@ fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
             );
             el.start_parameter = start_param;
             el.end_parameter = end_param;
-            EntityType::Ellipse(el)
+            EntityType::Ellipse(Box::new(el))
         }
         RawGeom::Spline { control_points, knots, closed } => {
             let mut sp = CadSpline::new();
@@ -2712,7 +2712,7 @@ fn build_cad_entity_from_raw(geom: RawGeom, coord_scale: f64) -> EntityType {
                 .map(|p| Vector3::new(p[0] * coord_scale, p[1] * coord_scale, 0.0))
                 .collect();
             sp.knots = knots;
-            EntityType::Spline(sp)
+            EntityType::Spline(Box::new(sp))
         }
         RawGeom::SolidHatch { loops } => {
             if let Some((pts, closed, cw_world)) =
@@ -2843,7 +2843,7 @@ fn append_decoded_page_to_doc(
         .with_height(h)
         .with_rotation(rt.angle_rad.rem_euclid(TAU));
         t.width_factor = rt.width_factor;
-        let mut ent = EntityType::Text(t);
+        let mut ent = EntityType::Text(Box::new(t));
         apply_text_style(&mut ent, &rt.layer, rt.rgb, rt.alpha);
         add_ent(doc, ent, seq, rt.source);
     }
