@@ -560,6 +560,7 @@ class WorkflowConsistencyTests(unittest.TestCase):
         ("ci.yml", "python-verify-layers"): "pytest",
         ("ci.yml", "python-eval-gates"): "eval",
         ("nightly.yml", "l4-public-oracle"): "nightly",
+        ("nightly.yml", "four-dim-shard"): "eval",
     }
 
     def test_install_steps_use_staged_installer_with_step_timeout_above_budget(self) -> None:

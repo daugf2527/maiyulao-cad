@@ -361,6 +361,34 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertEqual(len(notices), 1)
             self.assertIn("is now 2 (was 3); lower the allowlist", notices[0])
 
+    def test_p2_map_err_to_string_erasure_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "rust/cadpeek_rs/src/erase.rs"
+            _write(
+                root,
+                rel,
+                "pub fn f(r: Result<(), i32>) -> Result<(), String> {\n"
+                "    r.map_err(|e| e.to_string())?;\n"
+                "    r.map_err(|err| err.to_string())\n"
+                "}\n"
+                "pub fn ok(r: Result<(), i32>) -> Result<(), String> {\n"
+                "    r.map_err(|e| format!(\"ctx: {e}\"))\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t(r: Result<(), i32>) { let _ = r.map_err(|e| e.to_string()); } }\n",
+            )
+            self.assertEqual(vag.check_no_new_map_err_to_string(root, {rel: 2}), [])
+            errs = vag.check_no_new_map_err_to_string(root, {rel: 1})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-MAP-ERR-STRING-ERASURE-RATCHET]", errs[0])
+            self.assertEqual(len(vag.check_no_new_map_err_to_string(root, {})), 1)
+
+            notices: list[str] = []
+            self.assertEqual(vag.check_no_new_map_err_to_string(root, {rel: 3}, notices), [])
+            self.assertEqual(len(notices), 1)
+            self.assertIn("is now 2 (was 3); lower the allowlist", notices[0])
+
     def test_p2_error_classify_guesses_only_go_down(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
