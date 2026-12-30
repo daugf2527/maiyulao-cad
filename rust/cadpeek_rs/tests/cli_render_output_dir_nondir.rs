@@ -220,6 +220,93 @@ fn tiles_out_that_is_or_sits_under_a_file_is_invalid_args_before_rendering() {
     assert!(good.join("features.geojson").is_file());
 }
 
+/// The route-time check judges the literal `-o` / `--export-cad-dir` the writers create, blanks
+/// included: a file named `"padded "` is refused with exit 2 for every output argument, and
+/// `"occupied "` next to a file `occupied` is a distinct, creatable directory (unix names;
+/// Win32 strips trailing blanks itself).
+#[cfg(unix)]
+#[test]
+fn output_dirs_are_judged_by_their_literal_name_including_surrounding_blanks() {
+    let c = case();
+    let dxf = c.dxf.to_str().unwrap();
+    let padded = c.root.path().join("padded ");
+    std::fs::write(&padded, b"padded file").expect("write padded file");
+    let padded_s = padded.to_str().unwrap();
+
+    for (flag, format, label) in [
+        ("--split-frames", "png", "--split-frames out (-o)"),
+        ("--split-frames", "pdf", "--split-frames out (-o)"),
+        ("--tiles", "geojson", "--tiles out (-o)"),
+        ("--tiles", "png", "--tiles out (-o)"),
+    ] {
+        for target in [padded.clone(), padded.join("sub")] {
+            let out = run_raw(&[
+                "render",
+                dxf,
+                "-o",
+                target.to_str().unwrap(),
+                flag,
+                "--format",
+                format,
+                "--json",
+            ]);
+            assert_usage_error(&out, label, padded_s, "not a directory");
+        }
+    }
+    let frames_out = c.root.path().join("frames-out");
+    let out = run_raw(&[
+        "render",
+        dxf,
+        "-o",
+        frames_out.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        "png",
+        "--export-cad-dir",
+        padded_s,
+        "--json",
+    ]);
+    assert_usage_error(&out, "export-cad-dir", padded_s, "not a directory");
+    assert_eq!(std::fs::read(&padded).unwrap(), b"padded file", "file left untouched");
+
+    // `occupied` is a regular file, yet `occupied ` (and a leading-blank twin) is creatable.
+    let split_dir = c.root.path().join("occupied ");
+    let ok = run_raw(&[
+        "render",
+        dxf,
+        "-o",
+        split_dir.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        "png",
+        "--json",
+    ]);
+    assert!(
+        ok.status.success(),
+        "a padded sibling of a file is a valid split -o: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    assert!(split_dir.join("frames.json").is_file(), "manifest written under the literal name");
+    let tiles_dir = c.root.path().join(" occupied");
+    let ok = run_raw(&[
+        "render",
+        dxf,
+        "-o",
+        tiles_dir.to_str().unwrap(),
+        "--tiles",
+        "--format",
+        "geojson",
+        "--json",
+    ]);
+    assert!(
+        ok.status.success(),
+        "a leading-blank sibling of a file is a valid tiles -o: {}",
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    assert!(tiles_dir.join("features.geojson").is_file());
+    assert_eq!(std::fs::read(&c.occupied).unwrap(), b"regular file", "file left untouched");
+}
+
 #[test]
 fn catalog_out_that_is_or_sits_under_a_file_is_invalid_args() {
     let c = case();

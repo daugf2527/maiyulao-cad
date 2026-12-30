@@ -3834,15 +3834,20 @@ fn is_non_directory_entry(path: &Path) -> bool {
 /// already exists and is not a directory (`EEXIST`), or one of its ancestors is (`ENOTDIR`).
 /// Call it while routing, before any drawing is loaded, so a usage error exits 2 with
 /// `INVALID_ARGS` naming `label` rather than 1 with `RUNTIME_ERROR` after the work ran (#997).
+///
+/// The check inspects exactly the path the writers hand to `create_dir_all` / `Path::join`.
+/// Leading or trailing whitespace is part of a POSIX/NTFS file name, so trimming it here would
+/// judge a different entry than the one later created: `"out "` would be refused because a file
+/// `out` exists although `out ` is creatable, and a file named `out ` would slip past routing
+/// and fail at `mkdir` with exit 1. Only a whitespace-only value counts as "not given".
 pub fn validate_output_dir_path(label: &str, dir: &str) -> Result<(), crate::CadError> {
-    let trimmed = dir.trim();
-    if trimmed.is_empty() {
+    if dir.trim().is_empty() {
         return Ok(());
     }
-    let root = Path::new(trimmed);
+    let root = Path::new(dir);
     if is_non_directory_entry(root) {
         return Err(crate::CadError::invalid_args(format!(
-            "{label} '{trimmed}' must be a directory, but is not a directory"
+            "{label} '{dir}' must be a directory, but is not a directory"
         )));
     }
     if let Some(bad_parent) = root
@@ -3872,12 +3877,12 @@ pub fn create_output_dir(label: &str, dir: &str) -> Result<(), crate::CadError> 
     })
 }
 
-/// Rejects a split-frame manifest path `<dir>/frames.json` that is a directory.
+/// Rejects a split-frame manifest path `<dir>/frames.json` that is a directory. Like
+/// [`validate_output_dir_path`], it checks the literal `dir` the writer joins `frames.json` onto.
 fn validate_frames_manifest_slot(dir: &str, what: &str) -> Result<(), crate::CadError> {
-    let trimmed = dir.trim();
-    if !trimmed.is_empty() && Path::new(trimmed).join("frames.json").is_dir() {
+    if !dir.trim().is_empty() && Path::new(dir).join("frames.json").is_dir() {
         return Err(crate::CadError::invalid_args(format!(
-            "{what} '{trimmed}/frames.json' must be a file, but is a directory"
+            "{what} '{dir}/frames.json' must be a file, but is a directory"
         )));
     }
     Ok(())
@@ -8009,5 +8014,71 @@ mod tests {
         let nested = linked.join("a").join("b");
         create_output_dir(CATALOG_OUT_LABEL, nested.to_str().unwrap()).expect("through symlink");
         assert!(real.join("a").join("b").is_dir());
+    }
+
+    /// #997: the route-time check must judge the very path the writers create. Surrounding
+    /// whitespace is part of a POSIX file name, so `"occupied "` is a different (creatable)
+    /// entry from the file `occupied`, and a file literally named `"padded "` must be refused.
+    /// (Win32 strips trailing blanks itself, so these names are only exercised on unix.)
+    #[cfg(unix)]
+    #[test]
+    fn output_dir_validation_checks_the_literal_path_including_surrounding_whitespace() {
+        use crate::CadErrorCode;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().to_str().unwrap();
+        fs::write(dir.path().join("occupied"), b"x").expect("write file");
+        fs::write(dir.path().join("padded "), b"y").expect("write padded file");
+        fs::write(dir.path().join(" lead"), b"z").expect("write leading-blank file");
+
+        // Negative: an existing file whose own name carries blanks, as the path, as an ancestor
+        // (one level and 40 levels down), for every validator and for creation itself.
+        for name in ["padded ", " lead"] {
+            let file = format!("{base}/{name}");
+            let mut deep = format!("{file}/sub");
+            for level in 0..40 {
+                deep.push_str(&format!("/w{level}"));
+            }
+            for bad in [file.clone(), format!("{file}/sub"), deep] {
+                for result in [
+                    validate_output_dir_path(TILES_OUT_LABEL, &bad),
+                    create_output_dir(TILES_OUT_LABEL, &bad),
+                    validate_split_frames_out_dir(&bad),
+                    validate_cad_dir_path(&bad),
+                ] {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{bad:?}: {err}");
+                    assert!(err.to_string().contains(&format!("'{file}")), "{err}");
+                }
+            }
+        }
+
+        // Positive: padding a file's name yields a different, creatable directory; the file
+        // itself and the padded directory both survive side by side.
+        for good in [
+            format!("{base}/occupied "),
+            format!("{base}/ occupied"),
+            format!("{base}/occupied /n1/n2"),
+        ] {
+            validate_output_dir_path(SPLIT_FRAMES_OUT_LABEL, &good).expect("creatable padded");
+            validate_split_frames_out_dir(&good).expect("creatable padded split out");
+            validate_cad_dir_path(&good).expect("creatable padded cad dir");
+            create_output_dir(SPLIT_FRAMES_OUT_LABEL, &good).expect("create padded");
+            assert!(Path::new(&good).is_dir(), "{good:?}");
+        }
+        assert_eq!(fs::read(dir.path().join("occupied")).unwrap(), b"x");
+
+        // The manifest slot is judged under the literal directory too.
+        let slot = format!("{base}/slot ");
+        fs::create_dir_all(Path::new(&slot).join("frames.json")).unwrap();
+        let err = validate_split_frames_out_dir(&slot).unwrap_err();
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{err}");
+        assert!(err.to_string().contains(&format!("'{slot}/frames.json'")), "{err}");
+        validate_split_frames_out_dir(&format!("{base}/slot")).expect("unpadded slot is free");
+
+        // Whitespace-only values remain "not given" for the caller's own required-arg check.
+        for blank in ["", " ", "\t", "  \n "] {
+            assert!(validate_output_dir_path(TILES_OUT_LABEL, blank).is_ok(), "{blank:?}");
+            assert!(validate_split_frames_out_dir(blank).is_ok(), "{blank:?}");
+        }
     }
 }
