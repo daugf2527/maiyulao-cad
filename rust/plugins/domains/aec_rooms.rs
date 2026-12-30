@@ -342,7 +342,6 @@ fn room_clipped_island_parts<'p>(
 }
 
 const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
-const ISLAND_DEDUP_BOUNDARY_PAIR_LIMIT: usize = 4_096;
 
 struct PrecompIsland<'a> {
     poly: &'a [[f64; 2]],
@@ -352,13 +351,36 @@ struct PrecompIsland<'a> {
     ic: [f64; 2],
 }
 
+/// Whether every vertex of `src` lies within `tol` of the closed ring `target`.
+///
+/// Consecutive vertices of two copies of one ring sit on the same or neighbouring edges of the
+/// other (either winding), so each search starts at the previous hit and widens both ways. A
+/// matching pair therefore costs about `O(|src| + |target|)` and a mismatch stops after one full
+/// sweep, which keeps the check exact for densified (arc / spline) rings of any vertex count.
 fn poly_vertices_near_boundary(src: &[[f64; 2]], target: &[[f64; 2]], tol: f64) -> bool {
     let n = target.len();
     if n < 2 {
         return false;
     }
-    src.iter()
-        .all(|&p| (0..n).any(|i| dist_pt_seg(p, target[i], target[(i + 1) % n]) <= tol))
+    let near = |p: [f64; 2], i: usize| dist_pt_seg(p, target[i], target[(i + 1) % n]) <= tol;
+    let mut hint = 0usize;
+    src.iter().all(|&p| {
+        let hit = (0..=n / 2).find_map(|k| {
+            let fwd = (hint + k) % n;
+            if near(p, fwd) {
+                return Some(fwd);
+            }
+            let back = (hint + n - k) % n;
+            near(p, back).then_some(back)
+        });
+        match hit {
+            Some(i) => {
+                hint = i;
+                true
+            }
+            None => false,
+        }
+    })
 }
 
 fn is_duplicate_island(a: &PrecompIsland<'_>, b: &PrecompIsland<'_>, pos_tol: f64) -> bool {
@@ -373,12 +395,10 @@ fn is_duplicate_island(a: &PrecompIsland<'_>, b: &PrecompIsland<'_>, pos_tol: f6
     if (a.area - b.area).abs() > area_ref * ISLAND_DEDUP_REL_AREA_TOL {
         return false;
     }
-    if a.poly.len().saturating_mul(b.poly.len()) <= ISLAND_DEDUP_BOUNDARY_PAIR_LIMIT {
-        poly_vertices_near_boundary(a.poly, b.poly, pos_tol)
-            && poly_vertices_near_boundary(b.poly, a.poly, pos_tol)
-    } else {
-        true
-    }
+    // Centroid, bbox and area are only a signature: distinct shapes (e.g. orthogonal bars at
+    // 45 deg) can share all three, so a copy is confirmed on the boundaries themselves.
+    poly_vertices_near_boundary(a.poly, b.poly, pos_tol)
+        && poly_vertices_near_boundary(b.poly, a.poly, pos_tol)
 }
 
 /// Filter valid islands and deduplicate multi-source copies (closed polylines, solid hatches,
@@ -5272,5 +5292,53 @@ mod tests {
         let conc_polys = [(inner, true), (outer, true), (shifted, true)];
         let kept_conc = build_deduped_islands(&conc_polys, min_area, snap_tol);
         assert_eq!(kept_conc.len(), 3, "distinct area or shifted > snap_tol must not collapse");
+
+        // 5. Densified rings (arc / spline tessellation: 400 vertices each, far past any
+        //    vertex-pair budget) still get the boundary check. Orthogonal bars at 45 deg share
+        //    centroid, bbox and area, so only the boundaries tell them apart; a jittered,
+        //    reversed, re-started copy of one densified bar must still collapse.
+        let densify = |pts: &[[f64; 2]], per_edge: usize| -> Vec<[f64; 2]> {
+            let n = pts.len();
+            (0..n)
+                .flat_map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    (0..per_edge).map(move |k| {
+                        let t = k as f64 / per_edge as f64;
+                        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+                    })
+                })
+                .collect()
+        };
+        let rad = 45.0_f64.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let rot45 = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+            pts.iter()
+                .map(|&[x, y]| [5000.0 + x * c - y * s, 5000.0 + x * s + y * c])
+                .collect()
+        };
+        let horiz = densify(
+            &rot45(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]),
+            100,
+        );
+        let vert = densify(
+            &rot45(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]),
+            100,
+        );
+        assert_eq!(horiz.len(), 400);
+        let dense_cross = [(horiz.clone(), true), (vert, true)];
+        assert_eq!(
+            build_deduped_islands(&dense_cross, min_area, snap_tol).len(),
+            2,
+            "densified distinct cross bars must not collapse"
+        );
+        let mut copy: Vec<[f64; 2]> = horiz.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        copy.reverse();
+        copy.rotate_left(137);
+        let dense_dup = [(horiz, true), (copy, true)];
+        assert_eq!(
+            build_deduped_islands(&dense_dup, min_area, snap_tol).len(),
+            1,
+            "densified copy must collapse"
+        );
     }
 }
