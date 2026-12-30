@@ -837,15 +837,24 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
-/// A visible constant definition is the attribute instance for every block placement.
-/// Reuse ATTRIB placement and style decoding without materializing it in the document.
-fn constant_attribute_corners(
+/// A standalone ATTDEF can show its tag. An INSERT only shows constant defaults.
+fn attdef_corners(
     def: &acadrust::entities::AttributeDefinition,
     source: TextSource<'_>,
+    nested: bool,
 ) -> Option<[(f64, f64); 4]> {
-    crate::scene_ir::attdef_value(def, true).ok()?;
-    let att = acadrust::entities::AttributeEntity::from_definition(def, None);
+    let value = crate::scene_ir::attdef_value(def, nested).ok()?;
+    let att = acadrust::entities::AttributeEntity::from_definition(def, Some(value.to_owned()));
     attribute_corners_2d(&att, source)
+}
+
+/// Block members have instance semantics even when the INSERT transform is identity.
+fn block_leaf_bbox(e: &EntityType, source: TextSource<'_>) -> Option<(f64, f64, f64, f64)> {
+    match e {
+        EntityType::AttributeDefinition(def) => aabb_of_4(&attdef_corners(def, source, true)?),
+        EntityType::Dimension(d) => dimension_bounds_2d(source.doc, e, d, |x, y| (x, y)),
+        _ => entity_raw_bbox_2d_in_doc(e, source),
+    }
 }
 
 /// Keep the same finite-pair rule for attached and constant attributes.
@@ -1137,7 +1146,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
         EntityType::Ray(_)
         | EntityType::XLine(_)
         | EntityType::Viewport(_) => None,
-        EntityType::AttributeDefinition(def) => constant_attribute_corners(def, source).and_then(box_of_4),
+        EntityType::AttributeDefinition(def) => attdef_corners(def, source, false).and_then(box_of_4),
         EntityType::Point(p) => {
             let (wx, wy) = world.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
             let b = (wx, wy, wx, wy);
@@ -1371,6 +1380,7 @@ pub fn dimension_bbox_points_2d(
                     let font = doc_style_primary_font(doc, &m.style);
                     mtext_visual_corners_2d_with_font(m, source, font)
                 }
+                EntityType::AttributeDefinition(def) => attdef_corners(def, source, true),
                 EntityType::Line(line) => {
                     if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
                         push_valid(x0, y0);
@@ -1378,10 +1388,8 @@ pub fn dimension_bbox_points_2d(
                     }
                     continue;
                 }
-                EntityType::Point(_) => {
-                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
-                    continue;
-                }
+                // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
+                EntityType::Point(_) => continue,
                 _ => {
                     if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
                         be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
@@ -1703,8 +1711,7 @@ pub fn compute_block_bbox_rec(
                         None
                     }
                 }
-                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
-                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx }),
+                _ => block_leaf_bbox(e, TextSource { doc, decode: decode_ctx }),
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1869,10 +1876,7 @@ pub fn expand_insert_boxes_rec(
                     );
                 }
                 _ => {
-                    let raw_bb = match be {
-                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
-                    };
+                    let raw_bb = block_leaf_bbox(be, TextSource { doc, decode: decode_ctx });
                     if let Some((bx0, by0, bx1, by1)) = raw_bb {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                         let mut xmin = f64::INFINITY;
@@ -1994,6 +1998,9 @@ pub fn annotated_entity_bbox(
         EntityType::MText(m) => {
             let source = TextSource { doc, decode: &ctx };
             mtext_visual_corners_2d_with_font(m, source, doc_style_primary_font(doc, &m.style))
+        }
+        EntityType::AttributeDefinition(def) => {
+            attdef_corners(def, TextSource { doc, decode: &ctx }, false)
         }
         _ => {
             let (l, b, r, t) = entity_bbox_rotated_indexed(
@@ -2787,7 +2794,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         continue;
                     }
                     *leaf_budget = leaf_budget.saturating_sub(1);
-                    if let Some(pts) = constant_attribute_corners(def, text_source()) {
+                    if let Some(pts) = attdef_corners(def, text_source(), true) {
                         if let Some(b) = placed_attribute_bbox(pts, &cell_m) {
                             push_clipped_box!(b, &cell_clips);
                         }
@@ -3080,11 +3087,41 @@ mod leaf_bbox_tests {
     use acadrust::types::Vector3;
 
     #[test]
+    fn standalone_attdef_extents_follow_the_visible_value() {
+        use acadrust::entities::AttributeDefinition;
+        let doc = CadDocument::new();
+        let boxes = HashMap::new();
+        for (default, shown) in [("", "LONGTAGXYZ"), ("  ", "LONGTAGXYZ"), ("AB", "AB")] {
+            let mut def = AttributeDefinition::simple("LONGTAGXYZ");
+            def.default_value = default.into();
+            def.insertion_point = Vector3::new(120., 70., 0.);
+            def.height = 2.5;
+            let right = 120. + estimate_cad_text_width(shown, 2.5, 1.);
+            let e = EntityType::AttributeDefinition(def);
+            let bounds = Some((120., 70., right, 72.5));
+            assert_eq!(entity_raw_bbox_2d(&e), bounds);
+            assert_eq!(entity_bbox_rotated(&doc, &e, &boxes, 1., 0., false), bounds);
+            assert_eq!(
+                entity_bbox_rotated(&doc, &e, &boxes, 0., 1., true),
+                Some((-72.5, 120., -70., right))
+            );
+        }
+        let hidden = EntityType::AttributeDefinition(AttributeDefinition::invisible("KEY", "AB"));
+        assert_eq!(entity_raw_bbox_2d(&hidden), None);
+    }
+
+    #[test]
     fn constant_attribute_extents_follow_the_containing_insert() {
         use acadrust::entities::{AttributeDefinition, Insert};
-        for (constant, invisible, visible) in [(true, false, true), (false, false, false), (true, true, false)] {
+        for (constant, invisible, value, visible) in [
+            (true, false, "CONSTVAL", true),
+            (false, false, "CONSTVAL", false),
+            (false, false, "", false),
+            (true, false, "", false),
+            (true, true, "CONSTVAL", false),
+        ] {
             let mut doc = CadDocument::new();
-            let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
+            let mut def = AttributeDefinition::constant("KEY", value);
             def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
             def.height = 2.5;
             def.flags.constant = constant;
