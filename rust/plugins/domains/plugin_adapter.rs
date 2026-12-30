@@ -319,6 +319,9 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         truncated,
         rooms_count: total,
         rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
+        calibrated_m_per_unit: (!vr.unit_inferred)
+            .then_some(vr.unit_to_mm / 1000.0)
+            .filter(|m| m.is_finite() && *m > 0.0),
         rooms_meta,
         rooms,
         door_openings,

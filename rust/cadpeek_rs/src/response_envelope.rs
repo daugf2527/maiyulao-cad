@@ -1134,6 +1134,9 @@ pub struct MeasureRoomsBody {
     pub truncated: bool,
     pub rooms_count: usize,
     pub rooms_total_area_m2: Option<f64>,
+    /// Metres per CAD unit the room takeoff calibrated (`None` when it inferred the unit).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub rooms_meta: Value,
     pub rooms: Vec<Value>,
     pub door_openings: Vec<Value>,

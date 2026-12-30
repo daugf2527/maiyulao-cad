@@ -161,18 +161,19 @@ impl<'a> MeasureRequest<'a> {
         let o = &self.options;
         let bbox = region.bbox;
         let arr = bbox.map(Into::into);
-        let finish =
-            |layout: &str, unit: Option<&str>, skip| self.finalize.finish(Some(layout), unit, arr, skip);
+        let finish = |layout: &str, unit: Option<&str>, m_per_unit: Option<f64>, skip| {
+            self.finalize.finish(Some(layout), unit, m_per_unit, arr, skip)
+        };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) = finish(&body.active_layout, None, None, true)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if self.flags.rooms {
             let body = self.rooms(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, true)?;
+            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true)?;
             return output
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
@@ -193,7 +194,7 @@ impl<'a> MeasureRequest<'a> {
             )?;
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths")?;
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), None, mode == "lengths")?;
             let doc_id = id();
             return output.write(
                 "measure_only result",
@@ -204,7 +205,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.instances && !self.flags.loops {
             let page = self.instances(region)?;
             let result = page.instances()?;
-            let (native, context) = finish(&result.active_layout, Some(&result.units.name), self.finalize.skip_block_enrichments)?;
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), None, self.finalize.skip_block_enrichments)?;
             let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
                 region.reason,
                 o.unit_from_context,
@@ -218,7 +219,12 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.loops {
             let mut res = execute_loops(&self.loops(bbox))?;
             apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
-            let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+            let (a, b) = finish(
+                &res.active_layout,
+                Some(&res.units.name),
+                res.meters_per_scaled_unit,
+                self.finalize.skip_block_enrichments,
+            )?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
             let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -230,7 +236,12 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut res = execute_stats(&self.stats(bbox))?;
         apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
-        let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
+        let (a, b) = finish(
+            &res.active_layout,
+            Some(&res.units.name),
+            res.meters_per_scaled_unit,
+            self.finalize.skip_block_enrichments,
+        )?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
         let env = TypedAgentEnvelope::with_doc_id(&res, doc_id.as_deref(), Chain3 { a, b, c });
@@ -263,7 +274,10 @@ impl<'a> MeasureRequest<'a> {
         for layout in layouts {
             data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
-        let (native, context) = finalize_measure_enrichments(&self.finalize)?;
+        let (native, context) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+            calibrated_m_per_unit: agg.calibrated_m_per_unit,
+            ..self.finalize
+        })?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
         output.write(
             "multi-layout measure",

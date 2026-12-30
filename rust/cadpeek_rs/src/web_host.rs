@@ -592,6 +592,7 @@ fn measure_in_request(
             file,
             active_layout: Some("all"),
             unit_name: None,
+            calibrated_m_per_unit: None,
             region_bbox: None,
             skip_block_enrichments: true,
             unit_from_context,

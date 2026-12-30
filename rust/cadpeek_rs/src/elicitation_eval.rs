@@ -171,6 +171,7 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
+            res.meters_per_scaled_unit,
         )
     }
 
@@ -180,19 +181,28 @@ impl SceneSummarySignals {
             file_path,
             Some(&res.active_layout),
             Some(&res.units.name),
+            res.meters_per_scaled_unit,
         )
     }
 
-    /// Extract signals from a measure layout and unit name (e.g. `measure --only` or instances).
+    /// Extract signals from a measure layout, its header unit name, and the metres per CAD
+    /// unit the measure itself resolved (e.g. `measure --only`, instances, rooms, loops, stats).
+    ///
+    /// A `$INSUNITS = 0` drawing has no header unit, but the measure may still have calibrated
+    /// its scale from drawing evidence (`DIMLFAC` corroborated by an area label, a scale bar, or
+    /// a unit note). That calibration is the drawing's base unit, so it fills the hint too and
+    /// the `base_unit` question does not claim the drawing has no calibrated dimensions.
     pub fn from_measure_units(
         file_path: Option<&Path>,
         active_layout: Option<&str>,
         unit_name: Option<&str>,
+        calibrated_m_per_unit: Option<f64>,
     ) -> Self {
         let calibrated_unit_hint = unit_name
             .map(str::trim)
             .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("unitless"))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| calibrated_m_per_unit.and_then(calibrated_unit_label));
         Self {
             file_path: file_path.map(Path::to_path_buf),
             active_layout: active_layout
@@ -203,6 +213,20 @@ impl SceneSummarySignals {
             ..Self::default()
         }
     }
+}
+
+/// Name a scale the measure calibrated from drawing evidence (metres per CAD unit): the
+/// canonical unit whose exact length it is, otherwise the scale itself (`0.05 m/unit`).
+fn calibrated_unit_label(m_per_unit: f64) -> Option<String> {
+    if !m_per_unit.is_finite() || m_per_unit <= 0.0 {
+        return None;
+    }
+    let m = crate::round_sig12(m_per_unit);
+    let unit = ["mm", "cm", "m", "inch", "foot"].into_iter().find(|u| {
+        cad_plugin_api::unit_conversion_for(u, "")
+            .is_some_and(|c| crate::round_sig12(c.len_to_m) == m)
+    });
+    Some(unit.map_or_else(|| format!("{m} m/unit"), str::to_string))
 }
 
 fn extract_headerless_titleblock_cells(tb: &TitleBlockInfo) -> Vec<String> {
@@ -1355,6 +1379,47 @@ pub fn build_scene_summary(
 mod tests {
     use super::*;
     use acadrust::EntityType;
+
+    #[test]
+    fn measure_calibration_names_the_base_unit_of_a_unitless_drawing() {
+        let hint = |unit: Option<&str>, m: Option<f64>| {
+            SceneSummarySignals::from_measure_units(None, Some("Model"), unit, m).calibrated_unit_hint
+        };
+        assert_eq!(hint(Some("Unitless"), Some(0.01)).as_deref(), Some("cm"));
+        assert_eq!(hint(Some("Unitless"), Some(0.001)).as_deref(), Some("mm"));
+        assert_eq!(hint(Some("Unitless"), Some(0.0254)).as_deref(), Some("inch"));
+        assert_eq!(hint(None, Some(0.05)).as_deref(), Some("0.05 m/unit"));
+        assert_eq!(hint(Some("Millimeters"), Some(0.05)).as_deref(), Some("Millimeters"));
+        for uncalibrated in [None, Some(0.0), Some(-0.01), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(hint(Some("Unitless"), uncalibrated), None, "{uncalibrated:?}");
+        }
+    }
+
+    #[test]
+    fn calibrated_unitless_measure_is_not_asked_for_its_base_unit() {
+        use acadrust::entities::Line;
+
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 0;
+        for (a, b, c, d) in [
+            (0.0, 0.0, 600.0, 0.0),
+            (600.0, 0.0, 600.0, 400.0),
+            (600.0, 400.0, 0.0, 400.0),
+            (0.0, 400.0, 0.0, 0.0),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(a, b, 0.0, c, d, 0.0)))
+                .unwrap();
+        }
+        let pack = RulePack::default();
+        let asks_base_unit = |m: Option<f64>| {
+            let signals =
+                SceneSummarySignals::from_measure_units(None, Some("Model"), Some("Unitless"), m);
+            evaluate_elicitation(VerbKind::Measure, &doc, &signals, &pack)
+                .is_some_and(|out| out.questions.iter().any(|q| q.id == "base_unit"))
+        };
+        assert!(asks_base_unit(None), "an uncalibrated unitless drawing still needs its base unit");
+        assert!(!asks_base_unit(Some(0.01)), "a calibrated scale already answers base_unit");
+    }
 
     #[test]
     fn question_summaries_match_full_plugin_view_for_all_verbs() {

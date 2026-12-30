@@ -844,6 +844,9 @@ pub struct MeasureFinalizeOpts<'a> {
     pub file: &'a str,
     pub active_layout: Option<&'a str>,
     pub unit_name: Option<&'a str>,
+    /// Metres per CAD unit the measure resolved (`meters_per_scaled_unit`, or a room takeoff's
+    /// calibrated unit); a `$INSUNITS = 0` drawing with one is not asked for its base unit.
+    pub calibrated_m_per_unit: Option<f64>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
     pub unit_from_context: bool,
@@ -894,6 +897,7 @@ pub fn finalize_measure_enrichments(
         Some(Path::new(opts.file)),
         opts.active_layout,
         opts.unit_name,
+        opts.calibrated_m_per_unit,
     );
     let envelope = elicitation_eval::finalize_context_and_envelope(
         Some(VerbKind::Measure),
@@ -1408,6 +1412,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
+        calibrated_m_per_unit: res.meters_per_scaled_unit,
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
         unit_from_context,
@@ -3105,6 +3110,8 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
+    /// First calibrated metres per CAD unit any measured layout resolved.
+    pub calibrated_m_per_unit: Option<f64>,
 }
 
 impl MeasureFinalizeOpts<'_> {
@@ -3112,11 +3119,17 @@ impl MeasureFinalizeOpts<'_> {
         &self,
         active_layout: Option<&str>,
         unit_name: Option<&str>,
+        calibrated_m_per_unit: Option<f64>,
         region_bbox: Option<[f64; 4]>,
         skip_block_enrichments: bool,
     ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
         finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
+            active_layout,
+            unit_name,
+            calibrated_m_per_unit,
+            region_bbox,
+            skip_block_enrichments,
+            ..*self
         })
     }
 }
@@ -3161,6 +3174,7 @@ impl MultiLayoutMeasureAggregator {
             )?;
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, None);
+            self.note_calibration(res.meters_per_scaled_unit);
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
@@ -3169,6 +3183,7 @@ impl MultiLayoutMeasureAggregator {
             )?;
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
+            self.note_calibration(res.meters_per_scaled_unit);
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3181,6 +3196,13 @@ impl MultiLayoutMeasureAggregator {
             has_paper: false,
             net_area_acc: Some(0.0),
             linear_length_acc: 0.0,
+            calibrated_m_per_unit: None,
+        }
+    }
+
+    fn note_calibration(&mut self, m_per_unit: Option<f64>) {
+        if self.calibrated_m_per_unit.is_none() {
+            self.calibrated_m_per_unit = m_per_unit.filter(|m| m.is_finite() && *m > 0.0);
         }
     }
 
