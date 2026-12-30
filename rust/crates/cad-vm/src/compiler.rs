@@ -1,9 +1,9 @@
 use super::*;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::BTreeSet;
-use swc_common::{FileName, SourceMap, Span, Spanned, comments::SingleThreadedComments, sync::Lrc};
+use swc_common::{FileName, SourceMap, Span, Spanned, sync::Lrc};
 use swc_ecma_ast as ast;
-use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, TsSyntax, lexer::Lexer};
+use swc_ecma_parser::{EsSyntax, Parser, StringInput, Syntax, lexer::Lexer};
 use swc_ecma_visit::{Visit, VisitWith};
 
 #[path="compiler_properties.rs"]
@@ -12,6 +12,10 @@ mod properties;
 mod iteration;
 #[path="compiler_classes.rs"]
 mod classes;
+#[path = "compiler_generators.rs"]
+mod generators;
+#[path = "compiler_ts.rs"]
+mod ts;
 
 struct Compiler {
     map: Lrc<SourceMap>,
@@ -40,6 +44,7 @@ struct Compiler {
     virtuals: BTreeSet<String>,
     /// Top-level async functions, whose calls return a Promise.
     async_functions: BTreeSet<String>,
+    async_generator: bool,
     code: Vec<Instruction>,
     temp: usize,
     loops: Vec<LoopContext>,
@@ -72,7 +77,7 @@ fn required_name(call: &ast::CallExpr) -> Option<String> {
 /// A library name, optionally with /promises for its async methods.
 fn valid_library(spec: &str) -> bool {
     let name = spec.strip_suffix("/promises").unwrap_or(spec);
-    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
 }
 /// `host:` is a compatibility alias, independent of import/require syntax.
 /// A `node:` prefix is dropped too, so `require("node:fs")` gets the same
@@ -154,9 +159,11 @@ impl Visit for Bound {
 #[cfg(test)]
 pub fn required_libraries(source: &str) -> Vec<String> {
     let map: Lrc<SourceMap> = Default::default();
-    let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), source.to_owned());
-    let lexer = Lexer::new(Syntax::Es(EsSyntax::default()), Default::default(), StringInput::from(&*file), None);
-    let Ok(module) = Parser::new_from(lexer).parse_module() else { return Vec::new() };
+    let file = map.new_source_file(FileName::Custom("script.ts".into()).into(), source.to_owned());
+    let ts::ParseOutcome::Ok { mut module, .. } = ts::parse_module_ts_or_es(&file, true, false) else {
+        return Vec::new();
+    };
+    ts::strip_typescript(&mut module, false);
     let mut requires = Requires::default();
     module.visit_with(&mut requires);
     requires.libraries.into_iter().collect()
@@ -297,6 +304,7 @@ struct FunctionSource<'a> {
     params: Vec<&'a ast::Pat>,
     body: FunctionBody<'a>,
     is_async: bool,
+    is_generator: bool,
     lexical_this: bool,
     constructable: bool,
     span: Span,
@@ -324,6 +332,7 @@ impl<'a> FunctionSource<'a> {
                 None => FunctionBody::Missing,
             },
             is_async: f.is_async,
+            is_generator: f.is_generator,
             lexical_this: false,
             constructable: !f.is_async && !f.is_generator,
             span: f.span,
@@ -341,6 +350,7 @@ impl<'a> FunctionSource<'a> {
                 ast::ArrowFunctionBody::Expr(body) => FunctionBody::Expr(body),
             },
             is_async: a.is_async,
+            is_generator: a.is_generator,
             lexical_this: true,
             constructable: false,
             span: a.span,
@@ -449,15 +459,12 @@ pub fn compile_segment(
 pub fn uncalled_functions(source: &str, entry: Option<&str>) -> Result<()> {
     let preprocessed = preprocess_raw_triple_quotes(source).unwrap_or_else(|_| source.to_owned());
     let map: Lrc<SourceMap> = Default::default();
-    let file = map.new_source_file(FileName::Custom("agent-program.js".into()).into(), preprocessed.clone());
-    let comments = SingleThreadedComments::default();
-    let mut parser = Parser::new_from(Lexer::new(
-        Syntax::Es(EsSyntax { allow_return_outside_function: true, ..Default::default() }),
-        Default::default(),
-        StringInput::from(&*file),
-        Some(&comments),
-    ));
-    let Ok(module) = parser.parse_module() else { return Ok(()) };
+    let file = map.new_source_file(FileName::Custom("script.ts".into()).into(), preprocessed.clone());
+    let ts::ParseOutcome::Ok { mut module, comments } = ts::parse_module_ts_or_es(&file, true, false) else {
+        return Ok(());
+    };
+    let mut exported_top = ts::collect_exported_names(&module);
+    ts::strip_typescript(&mut module, false);
     /// Name, function span and body span of a declaration whose body holds no statement.
     type Empty = (String, Span, Span);
     struct Scan { declared: Vec<(String, Span)>, empty: Vec<Empty>, exported: BTreeSet<String>, uses: BTreeMap<String, usize> }
@@ -479,7 +486,7 @@ pub fn uncalled_functions(source: &str, entry: Option<&str>) -> Result<()> {
             *self.uses.entry(node.sym.to_string()).or_default() += 1;
         }
     }
-    let mut scan = Scan { declared: Vec::new(), empty: Vec::new(), exported: BTreeSet::new(), uses: BTreeMap::new() };
+    let mut scan = Scan { declared: Vec::new(), empty: Vec::new(), exported: std::mem::take(&mut exported_top), uses: BTreeMap::new() };
     module.visit_with(&mut scan);
     let (leading, trailing) = comments.take_all();
     let mut notes = leading.borrow().values().chain(trailing.borrow().values()).flat_map(|v| v.clone()).collect::<Vec<_>>();
@@ -836,7 +843,11 @@ pub(crate) fn preprocess_raw_triple_quotes(source: &str) -> Result<String> {
             && bytes[i + 1] == b'"'
             && bytes[i + 2] == b'"'
             && bytes[i + 3] == b'"'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'$'))
+            && (i == 0
+                || !source[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$')))
         {
             Some((1usize, true))
         } else {
@@ -1027,32 +1038,13 @@ fn compile_inner(
     let preprocessed = preprocess_raw_triple_quotes(source)?;
     let mut active_source = preprocessed;
     let mut repairs = 0usize;
-    let (map, file, comments, module) = loop {
+    let (map, file, comments, mut module) = loop {
         let map: Lrc<SourceMap> = Default::default();
         let file = map.new_source_file(
             FileName::Custom("script.ts".into()).into(),
             active_source.clone(),
         );
         let base_pos = file.start_pos.0;
-        let comments = SingleThreadedComments::default();
-        let syntax = if internal {
-            Syntax::Es(EsSyntax {
-                allow_return_outside_function: !refinement,
-                ..Default::default()
-            })
-        } else {
-            Syntax::Typescript(TsSyntax {
-                tsx: false,
-                ..Default::default()
-            })
-        };
-        let lexer = Lexer::new(
-            syntax,
-            Default::default(),
-            StringInput::from(&*file),
-            Some(&comments),
-        );
-        let mut parser = Parser::new_from(lexer);
         // Parser errors are named, not explained; the ones a flow meets get words.
         let describe = |kind: String| -> String {
             match kind.as_str() {
@@ -1112,71 +1104,25 @@ fn compile_inner(
                 ""
             }
         };
-        let module = match parser.parse_module() {
-            Ok(module) => module,
-            Err(e) => {
+        match ts::parse_module_ts_or_es(&file, !refinement, internal) {
+            ts::ParseOutcome::Ok { module, comments } => break (map, file, comments, module),
+            ts::ParseOutcome::Err { errors } => {
                 if repairs < 64 {
-                    if let Some(repaired) = repair_template_legacy_octals(
-                        &active_source,
-                        base_pos,
-                        std::slice::from_ref(&e),
-                    ) {
-                        if repaired != active_source {
-                            active_source = repaired;
-                            repairs += 1;
-                            continue;
-                        }
+                    if let Some(repaired) = repair_template_legacy_octals(&active_source, base_pos, &errors) {
+                        if repaired != active_source { active_source = repaired; repairs += 1; continue; }
                     }
                 }
+                let e = &errors[0];
                 let p = map.lookup_char_pos(e.span().lo);
                 let col = p.col.0 + 1;
                 let kind_str = format!("{:?}", e.kind());
-                bail!(
-                    "TS_PROGRAM {}:{}: {}{}{}",
-                    p.line,
-                    col,
-                    describe(kind_str.clone()),
-                    format_snippet(p.line, col),
-                    diagnostic_hint(p.line, &kind_str),
-                );
+                bail!("TS_PROGRAM {}:{}: {}{}{}", p.line, col, describe(kind_str.clone()), format_snippet(p.line, col), diagnostic_hint(p.line, &kind_str));
             }
-        };
-        let mut parse_errors = parser.take_errors();
-        if !refinement {
-            parse_errors.retain(|e| {
-                !matches!(
-                    e.kind(),
-                    swc_ecma_parser::error::SyntaxError::ReturnNotAllowed
-                )
-            });
         }
-        if !parse_errors.is_empty() {
-            if repairs < 64 {
-                if let Some(repaired) =
-                    repair_template_legacy_octals(&active_source, base_pos, &parse_errors)
-                {
-                    if repaired != active_source {
-                        active_source = repaired;
-                        repairs += 1;
-                        continue;
-                    }
-                }
-            }
-            let e = &parse_errors[0];
-            let p = map.lookup_char_pos(e.span().lo);
-            let col = p.col.0 + 1;
-            let kind_str = format!("{:?}", e.kind());
-            bail!(
-                "TS_PROGRAM {}:{}: {}{}{}",
-                p.line,
-                col,
-                describe(kind_str.clone()),
-                format_snippet(p.line, col),
-                diagnostic_hint(p.line, &kind_str),
-            );
-        }
-        break (map, file, comments, module);
     };
+    if !internal {
+        ts::strip_typescript(&mut module, !segment);
+    }
     if !internal {
         struct Reserved(bool);
         impl Visit for Reserved {
@@ -1678,6 +1624,7 @@ fn compile_inner(
             nested: Vec::new(),
             virtuals: virtuals.clone(),
             async_functions: async_functions.clone(),
+            async_generator: false,
             code: Vec::new(),
             temp: 0,
             loops: Vec::new(),
@@ -1790,6 +1737,7 @@ fn compile_inner(
                 lexical: module_lexical.into_iter().map(|(name, _)| name).collect(),
                 module: true,
                 is_async: implicit_entry,
+                is_generator: false,
                 lexical_this: false,
                 constructable: false,
                 length: 0,
@@ -1815,6 +1763,7 @@ fn compile_inner(
             nested: Vec::new(),
             virtuals: virtuals.clone(),
             async_functions: async_functions.clone(),
+            async_generator: f.function.is_async && f.function.is_generator,
             code: Vec::new(),
             temp: 0,
             loops: Vec::new(),
@@ -1869,7 +1818,10 @@ fn compile_inner(
             c.bind_value(pattern, Expr::Variable(argument), true)?;
         }
         if f.function.is_generator {
-            return c.error(f.function.span, "generator functions are not supported in cad-vm");
+            if virtual_task {
+                return c.error(f.function.span, "@module and @virtual must not be generators");
+            }
+            c.emit(f.function.span, Op::GeneratorStart);
         }
         let vars: Vec<String> = var_names(&body.stmts).into_iter()
             .filter(|name| patterned || !parameter_names.contains(name)).collect();
@@ -1948,8 +1900,9 @@ fn compile_inner(
                 lexical: lexical.into_iter().map(|(name, _)| name).collect(),
                 module: false,
                 is_async: f.function.is_async,
+                is_generator: f.function.is_generator,
                 lexical_this: false,
-                constructable: !f.function.is_async,
+                constructable: !f.function.is_async && !f.function.is_generator,
                 length: f.function.params.iter().take_while(|p|!matches!(&p.pat,ast::Pat::Assign(_) | ast::Pat::Rest(_))).count(),
                 self_name: None,
                 code: c.code,

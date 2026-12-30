@@ -234,6 +234,91 @@ fn wipeout_rejects_repeated_interior_vertex_but_accepts_explicit_closure() {
 
 /// Covering an old label with a WIPEOUT and writing the new one on top is a usual way to revise a
 /// drawing. The old text is still in the file, but nobody can see it.
+fn label_mask() -> EntityType {
+    use acadrust::{entities::Wipeout, Vector2};
+
+    let ring = [(-10., -10.), (30., -10.), (30., 10.), (-10., 10.)]
+        .map(|(x, y)| Vector2::new(x, y));
+    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+}
+
+#[test]
+fn masked_xref_text_cannot_remove_a_host_row_with_the_same_handle() {
+    use acadrust::{
+        entities::{Insert, Text},
+        tables::BlockRecord,
+        DxfWriter, Vector3,
+    };
+
+    let dir = temp_dir();
+    let mut host = CadDocument::new();
+    let mut block = BlockRecord::new("CHILD");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("CHILD", Vector3::ZERO);
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+    let text = Text::with_value("HOST", Vector3::ZERO).with_height(1.);
+    let handle = host.add_entity(EntityType::Text(text)).unwrap();
+
+    let mut child = CadDocument::new();
+    let mut label = Text::with_value("CHILD", Vector3::ZERO).with_height(1.);
+    label.common.handle = handle;
+    child.add_entity(EntityType::Text(label)).unwrap();
+    child.add_entity(label_mask()).unwrap();
+    DxfWriter::new(&child).write_to_file(dir.path().join("child.dxf")).unwrap();
+    let path = dir.path().join("host.dxf");
+    DxfWriter::new(&host).write_to_file(&path).unwrap();
+    let src = path_str(&path);
+    let all = run_json(&["inspect", src, "--include-occluded", "--json"]);
+    let items = all["inspect"]["texts"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["handle"], items[1]["handle"]);
+    let visible = run_json(&["inspect", src, "--json"]);
+    let texts = visible["inspect"]["texts"].as_array().unwrap();
+    assert_eq!(texts.len(), 1);
+    assert_eq!(texts[0]["text"], "HOST");
+}
+
+#[test]
+fn wipeout_only_hides_the_covered_insert_occurrence() {
+    use acadrust::{
+        entities::{Insert, Text},
+        tables::BlockRecord,
+        DxfWriter, Vector3,
+    };
+
+    let dir = temp_dir();
+    for x in [1., 0., 70.] {
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("LABEL");
+        block.handle = doc.allocate_handle();
+        let mut label = Text::with_value("HOST", Vector3::ZERO).with_height(1.);
+        label.common.owner_handle = block.handle;
+        doc.block_records.add(block).unwrap();
+        doc.add_entity(EntityType::Text(label)).unwrap();
+        let insert = |x| EntityType::Insert(Insert::new("LABEL", Vector3::new(x, 0., 0.)));
+        doc.add_entity(insert(0.)).unwrap();
+        doc.add_entity(label_mask()).unwrap();
+        doc.add_entity(insert(x)).unwrap();
+
+        let path = dir.path().join(format!("overlap-{x}.dxf"));
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let src = path_str(&path);
+        let all = run_json(&["inspect", src, "--include-occluded", "--json"]);
+        let items = all["inspect"]["texts"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["handle"], items[1]["handle"]);
+        let query = run_json(&["query", src, "--type", "ANY_TEXT", "--json"]);
+        assert_eq!(query["entities"].as_array().unwrap().len(), 1);
+        let visible = run_json(&["inspect", src, "--json"]);
+        let texts = visible["inspect"]["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), 1, "second insertion at {x}");
+        assert_eq!(texts[0]["text"], "HOST");
+        assert_eq!(texts[0]["x"], x);
+    }
+}
+
 #[test]
 fn loops_and_audit_ignore_text_covered_by_a_wipeout() {
     let dir = temp_dir();

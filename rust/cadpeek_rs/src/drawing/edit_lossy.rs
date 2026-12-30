@@ -1074,9 +1074,24 @@ fn try_auto_reconnect_ops(ops: &[Value]) -> Option<Vec<Value>> {
     None
 }
 
+/// A `set` of looks, hatch fill, or what moves no point of a curve. It never needs a link
+/// detached, even when another operation of the edit does.
+fn keeps_geometry(op: &Value) -> bool {
+    const LOOKS: [&str; 9] = [
+        "op", "handle_hex", "id", "layer", "lineweight", "color", "linetype", "transparency",
+        "linetype_scale",
+    ];
+    // Widths, linetype generation and the stored tolerance of a fit leave the curve in place.
+    const SHAPE_KEPT: [&str; 3] = ["constant_width", "plinegen", "fit_tolerance"];
+    let kept = |k: &str| {
+        LOOKS.contains(&k) || SHAPE_KEPT.contains(&k) || super::derive::FILL_FIELDS.contains(&k)
+    };
+    op["op"] == "set" && op.as_object().is_some_and(|o| o.keys().all(|k| kept(k)))
+}
+
 fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {
     let mut out = BTreeSet::new();
-    for op in ops {
+    for op in ops.iter().filter(|op| !keeps_geometry(op)) {
         if let Some(h) = op["handle_hex"].as_str().and_then(|s| handle(s).ok()) {
             out.insert(h);
         }

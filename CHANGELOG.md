@@ -4,11 +4,15 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
-- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
-
 ### 新增
 
+- **原地编辑已有填充 (`#818`,HATCHEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 HATCH 的图案名(含与 `SOLID`、渐变互换)、`pattern_scale`、`pattern_angle`、`pattern_lines`、`gradient`,并可替换非关联填充的边界。比例和角度为最终值,重复设置结果不变;仅存在于图纸中的自定义图案同样可缩放和旋转。关联填充改图案时保留关联;改边界时按现有规则解除关联并在 `degraded_reasons` 中报告,`strict` 编辑则拒绝。
 - **原地编辑已有多段线和样条 (`#818`,PEDIT / SPLINEDIT 部分)**: 编辑操作 `set` 可按句柄修改 LWPOLYLINE、2D POLYLINE 和 SPLINE:闭合/打开、反向;多段线的统一宽度、分段宽度、凸度、插入/移动/删除顶点与 PLINEGEN(`vertex_edits`,凸度和宽度随各自线段);样条的拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。顶点编号从 0 起,按该操作执行前的顺序计数。反向精确翻转已存储的曲线;拟合样条重新拟合若替换了不同的已存储曲线,记入 `degraded_reasons`(`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。关联填充和标注按现有规则跟随,或解除并在 `degraded_reasons` 中报告(`strict` 则拒绝)。不含 PEDIT 拟合/样条曲线平滑、三维多段线和样条转多段线。
+
+### 修复
+
+- **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
+- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
 
 ## [13.5.0] - 2026-12-29
 

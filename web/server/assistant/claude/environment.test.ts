@@ -39,11 +39,33 @@ test('says where the words go when it is not Anthropic', () => {
   assert.equal(serviceHost(clean({ CLAUDE_CODE_USE_BEDROCK: '0' })), undefined)
 })
 
+test('a cloud behind another address is another service', () => {
+  const address = 'https://me:secret@gateway.example.com:8443/v1?key=secret'
+  const clouds = { BEDROCK: 'Amazon Bedrock', VERTEX: 'Google Vertex AI', FOUNDRY: 'Microsoft Foundry' }
+  for (const [cloud, name] of Object.entries(clouds)) {
+    const [on, itsAddress] = [{ [`CLAUDE_CODE_USE_${cloud}`]: '1' }, `ANTHROPIC_${cloud}_BASE_URL`]
+    // It can come from the shell and from the settings.
+    for (const environment of [clean({ ...on, [itsAddress]: address }), clean(on, { [itsAddress]: address })]) {
+      assert.equal(serviceHost(environment), `${name} (gateway.example.com:8443)`)
+    }
+    for (const none of ['', ' ', 'gateway.example.com']) assert.equal(serviceHost(clean({ ...on, [itsAddress]: none })), name)
+  }
+  // The address of a cloud that is not in use leads nowhere.
+  assert.equal(serviceHost(clean({ CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_VERTEX_BASE_URL: address })), 'Amazon Bedrock')
+  assert.equal(serviceHost(clean({ ANTHROPIC_BEDROCK_BASE_URL: address })), undefined)
+})
+
+test('names the cloud that Claude Code picks when more than one is on', () => {
+  const [bedrock, vertex, foundry] = ['BEDROCK', 'VERTEX', 'FOUNDRY'].map((cloud) => ({ [`CLAUDE_CODE_USE_${cloud}`]: '1' }))
+  assert.equal(serviceHost(clean({ ...foundry, ...vertex, ...bedrock })), 'Amazon Bedrock')
+  assert.equal(serviceHost(clean({ ...vertex, ...foundry })), 'Microsoft Foundry')
+})
+
 test('a cloud that is chosen in the settings comes along with what it needs', () => {
   const settings = { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-west-1', ANTHROPIC_BEDROCK_BASE_URL: 'https://b.example.com', EDITOR: 'vi' }
   writeFileSync(path.join(folder, 'settings.json'), JSON.stringify({ env: settings }))
   const environment = cleanEnvironment({ CLAUDE_CONFIG_DIR: folder })
-  assert.equal(serviceHost(environment), 'Amazon Bedrock')
+  assert.equal(serviceHost(environment), 'Amazon Bedrock (b.example.com)')
   assert.deepEqual([environment.AWS_REGION, environment.ANTHROPIC_BEDROCK_BASE_URL, environment.EDITOR], ['eu-west-1', 'https://b.example.com', undefined])
 })
 

@@ -173,22 +173,37 @@ impl DocStore {
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| WebError::unprocessable("BAD_NAME", "Invalid file name."))?;
-        let doc = self.create_doc(
-            name,
-            DocPlan {
-                planned_bytes: meta.len(),
-                family: None,
+        let _ext = check_file_name(name)?;
+        let canonical = fs::canonicalize(source)
+            .map_err(|err| WebError::unprocessable("FILE_NOT_FOUND", format!("Cannot open file: {err}")))?;
+        let id = generate_uuid_v4()?;
+        let base_dir = self.ensure_work_dir()?;
+        let dir = base_dir.join(&id);
+        fs::create_dir_all(&dir)
+            .map_err(|err| WebError::internal(format!("Failed creating doc directory: {err}")))?;
+        let now_ms = self.now_ms();
+        let doc = StoredDoc {
+            id: id.clone(),
+            name: name.to_string(),
+            bytes: meta.len(),
+            is_new: false,
+            file: canonical,
+            dir,
+            jobs: JobCoordinator::new(),
+            family: Arc::new(DocFamily {
+                last_used_ms: AtomicI64::new(now_ms),
                 is_new: false,
-            },
-            |target| {
-                fs::copy(source, target)
-                    .map(|_| ())
-                    .map_err(|err| WebError::internal(format!("Failed copying file: {err}")))
-            },
-        )?;
+            }),
+            // Zero copied bytes in the temporary workspace; `remove_doc` only removes `dir`.
+            room_id: 0,
+        };
+        let summary = doc.summary();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.preloaded_id = Some(doc.id.clone());
-        Ok(doc.summary())
+        guard.docs.insert(id.clone(), doc);
+        guard.lru_order.push(id.clone());
+        guard.preloaded_id = Some(id);
+        enforce_warm_limit(&mut guard);
+        Ok(summary)
     }
 
     pub fn create_doc<F>(&self, name: &str, plan: DocPlan, write_fn: F) -> Result<StoredDoc, WebError>

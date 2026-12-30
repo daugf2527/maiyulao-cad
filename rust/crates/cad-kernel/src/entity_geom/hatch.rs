@@ -11,7 +11,7 @@ use crate::geom2d::{contour_signed_area, point_in_polygon};
 use crate::mat2d::effective_bulge;
 use crate::transform::{positive_sweep, Mat4};
 use acadrust::entities::{BoundaryEdge, BoundaryPath, Hatch, HatchPatternType, HatchStyleType};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Project only after applying the full block placement. Boundary coordinates
 /// and pattern origins share the same object plane.
@@ -206,6 +206,58 @@ pub struct HatchBoundaryLoop {
     pub bulges: Option<Vec<f64>>,
     pub area: f64,
     pub bbox: [f64; 4],
+    /// The stored edges of the loop in the plane of `points`, present when one of them is a
+    /// circular or elliptic arc or a bulge. `points` samples those arcs with display chords;
+    /// Boolean operations sample `curve` as finely as the row's `area`, so they measure it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub curve: Vec<HatchLoopEdge>,
+}
+
+/// One stored edge of a `HATCH` loop, or a run of straight ones, in the plane of `points`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HatchLoopEdge {
+    /// Straight edges joined end to end: lines, unbulged polyline sides, or spline samples.
+    Lines { points: Vec<[f64; 2]> },
+    /// The points `center + u·cos(t) + v·sin(t)` for `t` from `start_angle` through
+    /// `start_angle + sweep`, an ellipse when `u` and `v` differ in length or are not
+    /// perpendicular. `start` and `end` are its exact ends, which the fill joins to the
+    /// neighbouring edges.
+    Arc {
+        center: [f64; 2],
+        u: [f64; 2],
+        v: [f64; 2],
+        start_angle: f64,
+        sweep: f64,
+        start: [f64; 2],
+        end: [f64; 2],
+    },
+}
+
+impl HatchLoopEdge {
+    /// Where the edge starts, `None` for a run without points.
+    pub fn start(&self) -> Option<[f64; 2]> {
+        match self {
+            Self::Lines { points } => points.first().copied(),
+            Self::Arc { start, .. } => Some(*start),
+        }
+    }
+
+    /// Apply `p' = s·p + (tx, ty)`, the similarity that places a model row on a sheet.
+    pub fn scale_shift(&mut self, s: f64, tx: f64, ty: f64) {
+        let place = |p: &mut [f64; 2]| *p = [p[0] * s + tx, p[1] * s + ty];
+        match self {
+            Self::Lines { points } => points.iter_mut().for_each(place),
+            Self::Arc { center, u, v, start, end, .. } => {
+                for p in [center, start, end] {
+                    place(p);
+                }
+                for axis in [u, v] {
+                    *axis = [axis[0] * s, axis[1] * s];
+                }
+            }
+        }
+    }
 }
 
 /// Canonical structured geometry for a `HATCH` entity (returned under `query --include-points`).
@@ -572,6 +624,7 @@ pub fn extract_hatch_geometry(
             bulges,
             area: info.area,
             bbox: info.bbox,
+            curve: Vec::new(),
         });
     }
     HatchGeometry {
@@ -610,6 +663,7 @@ pub fn derived_boundary_loops(rings: &[Vec<[f64; 2]>]) -> Vec<HatchBoundaryLoop>
                 bulges: None,
                 area: info.area,
                 bbox: info.bbox,
+                curve: Vec::new(),
             })
         })
         .collect()

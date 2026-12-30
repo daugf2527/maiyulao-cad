@@ -111,6 +111,7 @@ pub(super) struct Batch {
     pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
+    pub late_fills: HashMap<Handle, super::associative::LateFill>,
     touch_counts: HashMap<Handle, usize>,
     pub pending_hatches: Vec<super::associative::NewHatch>,
     pub new_hatches: super::associative::Created,
@@ -222,6 +223,11 @@ impl Batch {
     pub(super) fn record_immediate(&mut self, i: usize, kind: String, h: Handle) {
         self.created.push((i, kind, None, h));
     }
+    /// The session writes two ordered runs. Restore receipt order before appending operations.
+    pub(super) fn restore_input_order(&mut self) {
+        self.created.sort_unstable_by_key(|row| row.0);
+    }
+
     pub(super) fn created_handles(&self) -> Vec<Handle> {
         self.created.iter().map(|(_, _, _, h)| *h).collect()
     }

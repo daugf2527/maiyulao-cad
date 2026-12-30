@@ -62,6 +62,21 @@ fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
 }
 
+/// Relative bound for two Bézier nets of one curve that come from different
+/// linear solves. The fit side interpolates its points with the kernel's
+/// diagonally dominant tridiagonal solve, which stays within an ULP of the
+/// exact interpolant; a DXF writer that materializes the curve as a B-spline
+/// (acadrust's dense collocation elimination), or a transform applied before
+/// instead of after the solve, reaches the same net through another
+/// elimination. Their rounding grows with the magnitude of the absolute
+/// coordinates they solve in, not with the size of the curve, and with the
+/// count and spacing of the fit points: issue #1108 measured 66 to 137 ULP
+/// near 2.5e3, beyond the 64 ULP of [`close`], and ordinary fits of up to 40
+/// points reach about 6e-10 of that magnitude. A difference above 1e-9 of it
+/// is a net that really departs from the stored definition, so it stays a
+/// readback mismatch.
+const SPLINE_SOLVE_REL: f64 = 1e-9;
+
 /// A writer may materialize a fit-only curve as explicit control points.
 /// Matching fit vertices alone cannot establish the shape between them.
 pub(crate) fn same_spline_shape(
@@ -71,11 +86,27 @@ pub(crate) fn same_spline_shape(
 ) -> bool {
     let Ok(a) = crate::curves::spline_controls(before, place) else { return false };
     let Ok(b) = crate::curves::spline_controls(after, std::convert::identity) else { return false };
+    // Compare against the largest absolute coordinate of both nets: the
+    // solvers' rounding scales with it, also for a small curve far from the
+    // origin, while a curve near the origin keeps a purely relative bound.
+    let magnitude = a
+        .iter()
+        .chain(&b)
+        .flatten()
+        .flat_map(|p| &p[..3])
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tol = SPLINE_SOLVE_REL * magnitude;
+    let same = |p: &[f64; 4], q: &[f64; 4]| {
+        p[..3]
+            .iter()
+            .zip(&q[..3])
+            .all(|(&v, &w)| close(v, w) || (v - w).abs() <= tol)
+            && close_tol(p[3], q[3], SPLINE_SOLVE_REL)
+    };
     !a.is_empty()
+        && magnitude.is_finite()
         && crate::curves::spline_closed(before, a.len()) == crate::curves::spline_closed(after, b.len())
-        && paired(&a, &b, |x, y| {
-            paired(x, y, |p, q| p.iter().zip(q).all(|(&v, &w)| close(v, w)))
-        })
+        && paired(&a, &b, |x, y| paired(x, y, &same))
 }
 
 fn same_hatch(x: &acadrust::entities::Hatch, y: &acadrust::entities::Hatch) -> bool {
@@ -914,6 +945,237 @@ mod tests {
         let original = EntityType::Spline(fit);
         assert!(same_payload(&original, &original));
         assert!(!same_payload(&original, &EntityType::Spline(changed)));
+    }
+
+    fn fit_spline(points: &[Vector3], start: Vector3, end: Vector3) -> Spline {
+        let mut sp = Spline::from_fit_points(points.to_vec());
+        sp.begin_tangent = start;
+        sp.end_tangent = end;
+        sp
+    }
+
+    /// The control net another solver reaches for `fit`, as a clamped B-spline.
+    fn materialized(fit: &Spline) -> Spline {
+        let [start, end] = crate::curves::fit_end_tangents(fit);
+        let net = crate::curves::fit_cubic_to_clamped_nurbs(
+            &fit.fit_points, false, start, end, fit.knot_parameterization,
+        )
+        .unwrap();
+        let mut sp = Spline::from_control_points(3, net.control_points);
+        sp.knots = net.knots;
+        sp
+    }
+
+    fn magnitude(sp: &Spline) -> f64 {
+        sp.control_points
+            .iter()
+            .flat_map(|p| [p.x, p.y, p.z])
+            .fold(0.0, |m: f64, v| m.max(v.abs()))
+    }
+
+    // Issue #1108: AutoCAD-style DXF writers materialize a fit-only SPLINE with
+    // their own (dense) interpolation solve; the readback guard must accept the
+    // same shape instead of the last bits of a different solver.
+    #[test]
+    fn dxf_materialized_fit_splines_pass_the_readback_guard() {
+        let v = |x: f64, y: f64| Vector3::new(x, y, 0.);
+        let cases = [
+            fit_spline(
+                &[
+                    v(2521.1200961143654, 2606.422210490942),
+                    v(2531.1647787773345, 2519.892755516985),
+                    v(2554.677729053519, 2588.2333121173815),
+                    v(2576.3378591174483, 2518.731444464234),
+                    v(2582.1762576526985, 2538.1584857540374),
+                    v(2600.5319288882843, 2612.6122258730024),
+                    v(2604.686254354265, 2583.16273652143),
+                    v(2613.013216547401, 2573.717929211777),
+                    v(2617.486222968594, 2546.91580211228),
+                ],
+                Vector3::ZERO,
+                v(0.7753524557033948, 0.35001554240240473),
+            ),
+            fit_spline(
+                &[
+                    v(102643.66262152113, 104566.18434878846),
+                    v(102785.60784287045, 100051.69891179379),
+                    v(102879.11757496832, 101218.29085625241),
+                    v(103075.99623572173, 100348.90446110228),
+                    v(104650.42887649887, 102756.43123509496),
+                    v(104675.65568427183, 101136.693163725),
+                ],
+                v(0.36915470451754895, 0.1332689332093675),
+                v(0.027722315730673186, 0.398827240205502),
+            ),
+            fit_spline(
+                &[
+                    v(100077.87529340066, 104966.48570346135),
+                    v(100738.35310234429, 101160.51182048158),
+                    v(101002.83827024442, 103968.16630631332),
+                    v(104224.2893939894, 101583.23941513775),
+                    v(104770.01816746498, 104350.05167623352),
+                ],
+                v(0.6818824027528148, 0.675883843273954),
+                v(0.9001338087353326, -0.07550481311216273),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        for (i, fit) in cases.into_iter().enumerate() {
+            let mut doc = CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1015;
+            let h = doc.add_entity(EntityType::Spline(fit)).unwrap();
+            let path = temp.path().join(format!("fit{i}.dxf"));
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+            let after = reread.get_entity(h).unwrap();
+            let EntityType::Spline(sp) = after else { panic!("{after:?}") };
+            assert!(!sp.control_points.is_empty(), "case {i}: writer kept the curve fit-only");
+            assert!(same_payload(doc.get_entity(h).unwrap(), after), "case {i}");
+        }
+    }
+
+    #[test]
+    fn dxf_writer_fit_materialization_stays_inside_the_solver_bound() {
+        // Deterministic sweep over evenly and unevenly spaced fits with every
+        // tangent combination at four magnitudes, through the real writer.
+        let mut seed = 0x1108_u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut doc = CadDocument::new();
+        doc.version = acadrust::DxfVersion::AC1015;
+        let mut handles = Vec::new();
+        for i in 0..96 {
+            let base = [12.5, 2.5e3, 1e5, 3e6][i % 4];
+            let n = [3, 5, 9, 40][(i / 4) % 4];
+            // Even spacing, then neighbouring chords that differ up to tenfold.
+            let spread = [0., 1.][(i / 16) % 2];
+            let (mut x, mut y) = (base, base);
+            let points: Vec<_> = (0..n)
+                .map(|_| {
+                    let step = base * 1e-3 * 10f64.powf(spread * rnd());
+                    let turn = std::f64::consts::TAU * rnd();
+                    x += step * turn.cos();
+                    y += step * turn.sin();
+                    Vector3::new(x, y, 0.)
+                })
+                .collect();
+            let tangent = |on: bool, a: f64| {
+                if on { Vector3::new(a.cos(), a.sin(), 0.) } else { Vector3::ZERO }
+            };
+            let mut fit = fit_spline(
+                &points,
+                tangent(i % 3 != 2, std::f64::consts::TAU * rnd()),
+                tangent(i % 3 != 1, std::f64::consts::TAU * rnd()),
+            );
+            if i % 8 == 7 && n > 3 {
+                // A closed fit without end tangents is periodic on both sides.
+                fit.flags.closed = true;
+                fit.begin_tangent = Vector3::ZERO;
+                fit.end_tangent = Vector3::ZERO;
+            }
+            handles.push(doc.add_entity(EntityType::Spline(fit)).unwrap());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sweep.dxf");
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+        let mut worst: f64 = 0.;
+        for h in handles {
+            let (EntityType::Spline(a), EntityType::Spline(b)) =
+                (doc.get_entity(h).unwrap(), reread.get_entity(h).unwrap())
+            else {
+                panic!()
+            };
+            assert!(!b.control_points.is_empty());
+            let ca = crate::curves::spline_controls(a, std::convert::identity).unwrap();
+            let cb = crate::curves::spline_controls(b, std::convert::identity).unwrap();
+            assert_eq!(ca.len(), cb.len());
+            let m = ca.iter().flatten().flat_map(|p| &p[..3]).fold(0f64, |m, v| m.max(v.abs()));
+            for (p, q) in ca.iter().flatten().zip(cb.iter().flatten()) {
+                for k in 0..3 {
+                    worst = worst.max((p[k] - q[k]).abs() / m);
+                }
+            }
+            assert!(same_payload(doc.get_entity(h).unwrap(), reread.get_entity(h).unwrap()));
+        }
+        eprintln!("worst relative solver difference: {worst:e} ({:.0} ULP)", worst / f64::EPSILON);
+        assert!(worst > 64. * f64::EPSILON, "the sweep must exceed the old ULP bound");
+        assert!(worst < SPLINE_SOLVE_REL, "{worst:e}");
+    }
+
+    #[test]
+    fn spline_shape_tolerates_solver_rounding_at_every_scale_but_not_a_changed_shape() {
+        let shape = [(0., 0.), (1., 3.), (3., 2.), (4., -1.), (6., 0.5)];
+        let mut refused = 0;
+        for scale in [1e-6, 1e-3, 1., 2.5e3, 1e6] {
+            for offset in [0., 1e3, 1e6] {
+                let points: Vec<_> = shape
+                    .iter()
+                    .map(|&(x, y)| Vector3::new(offset + x * scale, offset - y * scale, 0.))
+                    .collect();
+                let fit = fit_spline(&points, Vector3::new(0., 1., 0.), Vector3::new(-1., 0., 0.));
+                let exact = materialized(&fit);
+                assert!(same_spline_shape(&fit, &exact, std::convert::identity));
+                let m = magnitude(&exact);
+                // Independent solvers differ by hundreds of ULP of the
+                // coordinates' magnitude; 1e-13 is about 450 ULP of it.
+                let jitter = 1e-13 * m;
+                if m > 1. {
+                    assert!(!close(m, m + jitter), "jitter must exceed the 64-ULP bound");
+                }
+                let mut rounded = exact.clone();
+                for (k, p) in rounded.control_points.iter_mut().enumerate() {
+                    let sign = if k % 2 == 0 { 1. } else { -1. };
+                    p.x += sign * jitter;
+                    p.y -= sign * jitter;
+                }
+                assert!(
+                    same_spline_shape(&fit, &rounded, std::convert::identity),
+                    "scale {scale} offset {offset}"
+                );
+                // A one-millionth change of the curve's own size is a real edit,
+                // also for a micro curve and for a small curve far from origin.
+                // (A change below the coordinates' own resolution cannot be
+                // stored at all, so only representable edits are asserted.)
+                let edit = 1e-6 * 6. * scale;
+                if edit >= 10. * SPLINE_SOLVE_REL * m {
+                    let mut moved = exact.clone();
+                    moved.control_points[2].y += edit;
+                    assert!(
+                        !same_spline_shape(&fit, &moved, std::convert::identity),
+                        "scale {scale} offset {offset}"
+                    );
+                    refused += 1;
+                }
+                let mut nan = exact.clone();
+                nan.control_points[1].x = f64::NAN;
+                assert!(!same_spline_shape(&fit, &nan, std::convert::identity));
+            }
+        }
+        assert!(refused >= 9, "{refused}");
+    }
+
+    #[test]
+    fn transformed_fit_spline_compares_a_fresh_solve_by_shape() {
+        // MOVE/COPY: the guard solves the source and then places it, while the
+        // moved entity is solved at its new place. Both orders must agree.
+        let points: Vec<_> = [(0., 0.), (10., 30.), (40., 20.), (60., 50.), (80., 10.)]
+            .iter()
+            .map(|&(x, y)| Vector3::new(2500. + x, 2500. + y, 0.))
+            .collect();
+        let fit = fit_spline(&points, Vector3::new(0., 1., 0.), Vector3::new(-1., 0., 0.));
+        for delta in [Vector3::new(1e-7, -3e-7, 0.), Vector3::new(123456.789, -98765.4321, 0.)] {
+            let moved_fit = fit_spline(
+                &points.iter().map(|&p| p + delta).collect::<Vec<_>>(),
+                Vector3::new(0., 1., 0.),
+                Vector3::new(-1., 0., 0.),
+            );
+            assert!(same_spline_shape(&fit, &moved_fit, |p| p + delta));
+            assert!(same_spline_shape(&fit, &materialized(&moved_fit), |p| p + delta));
+            assert!(!same_spline_shape(&fit, &moved_fit, |p| p + delta + Vector3::new(1e-3, 0., 0.)));
+        }
     }
 
     fn check(doc: &CadDocument, actual: &CadDocument, name: &str) {

@@ -152,7 +152,12 @@ declare namespace cad {
   interface HatchLoopInfo {
     index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
     closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+    /** The stored edges of a loop with a circular or elliptic arc or a bulge. `points` chords those arcs for display;
+     * booleanPolygons() samples `curve` as finely as `area`, so the union of one row measures the row's area.
+     * An arc is `center + u·cos(t) + v·sin(t)` for t from `start_angle` through `start_angle + sweep`. */
+    curve?: Array<{ lines: { points: Pt[] } } | { arc: HatchLoopArc }>;
   }
+  interface HatchLoopArc { center: Pt; u: Pt; v: Pt; start_angle: number; sweep: number; start: Pt; end: Pt; }
   interface HatchInfo {
     pattern: Record<string, any>;
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
@@ -176,7 +181,8 @@ declare namespace cad {
     area: number; closed: boolean;
     /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
      * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
-     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * Collapsed straight loops add no length. Collapsed or very thin loops, spline edges, gaps,
+     * reversed edges, overlaps and crossings set `exact` to false. The total may then differ from the visible outline.
      * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
     perimeter?: HatchPerimeter | null;
     perimeter_unavailable_reason?: "viewport_clipped";
@@ -351,7 +357,7 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
-    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
@@ -435,7 +441,7 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
+    table(at: PtLike, cells: string[][], opts: ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
     linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
     alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
@@ -469,7 +475,9 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
-    /** A polyline or a spline also takes `closed`, `reverse`; a polyline `constant_width`, `plinegen`,
+    /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors.
+     * A polyline or a spline also takes `closed`, `reverse`; a polyline `constant_width`, `plinegen`,
      * `vertex_edits: {index, move?, insert?, remove?, bulge?, width?}[]`; a spline `fit_point_edits`,
      * `control_point_edits: {index, move?, weight?}[]`, `fit_tolerance`. Numbers count from 0 in the order before the operation. */
     set(target: TargetRef, patch: Opts): this;
