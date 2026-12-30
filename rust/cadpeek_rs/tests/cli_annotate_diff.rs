@@ -589,6 +589,70 @@ fn diff_line_to_micro_bulged_lwpoly_uses_sagitta_tolerance() {
     }
 }
 
+/// A single open zigzag and its equivalent LINE entities.
+fn polyline_segments(path: &Path, segments: usize, exploded: bool) {
+    use acadrust::entities::{Line, LwPolyline};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2};
+
+    let mut doc = CadDocument::new();
+    let vertex = |i: usize| Vector2::new(i as f64, (i % 2) as f64);
+    if exploded {
+        for i in 0..segments {
+            let (a, b) = (vertex(i), vertex(i + 1));
+            let line = Line::from_coords(a.x, a.y, 0., b.x, b.y, 0.);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+    } else {
+        let mut polyline = LwPolyline::new();
+        for i in 0..=segments {
+            polyline.add_point(vertex(i));
+        }
+        doc.add_entity(EntityType::LwPolyline(polyline)).unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(path).unwrap();
+}
+
+#[test]
+fn diff_representation_list_caps_only_the_reported_rows() {
+    let tmp = hermetic_tempdir();
+    for count in [500, 501] {
+        let a = tmp.path().join(format!("poly-{count}.dxf"));
+        let b = tmp.path().join(format!("lines-{count}.dxf"));
+        polyline_segments(&a, count, false);
+        polyline_segments(&b, count, true);
+        for (out, total) in [(diff_json(&a, &b), count), (diff_json(&b, &a), 1)] {
+            assert_eq!(representation_only(&out).len(), total.min(500));
+            assert_eq!(out["representation_only_total"], total);
+            assert_eq!(out["representation_only_truncated"], total > 500);
+            assert_eq!(out["total_changes"], 0);
+            assert_eq!(out["changes_truncated"], false);
+            assert_eq!(out["degraded"], false);
+        }
+    }
+}
+
+#[test]
+fn diff_representation_budget_is_per_layer_on_either_side() {
+    let tmp = hermetic_tempdir();
+    let line = tmp.path().join("line.dxf");
+    polyline_segments(&line, 1, true);
+    for count in [20_000, 20_001] {
+        let poly = tmp.path().join(format!("poly-{count}.dxf"));
+        polyline_segments(&poly, count, false);
+        for out in [diff_json(&poly, &line), diff_json(&line, &poly)] {
+            assert!(representation_only(&out).is_empty());
+            assert_eq!(out["total_changes"], 2);
+            assert_eq!(out["degraded"], count > 20_000);
+            if count > 20_000 {
+                assert_eq!(
+                    out["degraded_reasons"],
+                    json!(["resource_limit_exceeded(diff_representation_segment_limit=20000,layers=1,max_segments=20001)"])
+                );
+            }
+        }
+    }
+}
+
 /// One reference to a 50 m truss, and one to a door drawn in millimetres inside a drawing in metres.
 fn block_drawing(dir: &Path, name: &str, truss_deg: f64, door_scale: f64) -> PathBuf {
     let spec = dir.join(format!("{name}.json"));
