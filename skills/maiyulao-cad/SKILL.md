@@ -1,11 +1,11 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.5.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v14.0.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v13.5.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v14.0.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
-> **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
+> **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 8 Orthogonal CLI Verbs**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`new cad.Sketch()`), `petgraph` parametric dependency graph (`new cad.ConstructionIR()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
 ## 0. Installation & Auto-Setup (安装与环境自检)
 
@@ -44,11 +44,11 @@ type -a maiyulao-cad        # Windows: where.exe maiyulao-cad
 maiyulao-cad --version
 ```
 
-> **MCP Server Registration (default JS/TS compiler)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** The MCP server exposes only **`cad_eval`**; call `cad.dts()` (or run `maiyulao-cad eval --dts`) for the current TypeScript declarations.
+> **MCP Server Registration (default JS/TS compiler)**: Generic MCP clients can use `{"mcpServers":{"maiyulao-cad":{"command":"maiyulao-cad","args":["mcp"]}}}`. **Codex CLI users should run `codex mcp add maiyulao-cad -- maiyulao-cad mcp` instead of pasting that JSON into `config.toml`.** The MCP server exposes only **`cad_eval`**; start with `cad.help()` (<=2 KiB 4-module index) or `cad.help("<module|symbol>")`, and fetch `cad.dts()` only when you need the full TypeScript declaration.
 
 ## 1. Core Invariants
 1. **Default to `cad_eval` (MCP) / `maiyulao-cad eval` (CLI) for multi-step CAD workflows** — run `cad.open(path)` once to reuse the in-memory document cache, filter/compute in Rust, and return compact summaries (zero wasted round-trips or image tokens).
-2. **Call `cad.dts()` first when unsure of the JS/TS API** (`{"code":"return cad.dts();"}` or `maiyulao-cad eval --dts`).
+2. **Start with `cad.help()` first when unsure of the JS/TS API** (`cad.help()` -> <=2 KiB 4-module index; `cad.help("pdf")` / `cad.help("Drawing.circle")` -> slice from `compiler.d.ts`; `cad.dts()` or `maiyulao-cad eval --dts` -> full declaration).
 3. **Always inspect/query structured data before rendering pixels** — `doc.summary()`, `doc.entities()`, `doc.texts()`, `doc.dimensions()`, `doc.inserts()`, `doc.loops()` return exact CAD world coordinates. A HATCH row joins its loops in `vertices`; draw each entry of `loops` (`vertices.slice(start, start + count)`) separately. For the outline length of a HATCH read `perimeter.total`, not `length` (also on `query` rows); with `exact: false` it may differ from the visible outline. A row with `vertices_omitted` has more than 512 points; call `doc.entities({ ..., include_points: true })` with a narrow filter.
 4. **Never dump full drawings raw into context**:
    - In CLI mode, `inspect <file> --json` defaults to `summary_mode: true` (`entity_rows` omitted, `texts`/`text_rows`/`dims` capped at 80). Use `--fields` or `--budget-tokens`.
@@ -146,9 +146,9 @@ const diff = cad.diff("apartment.dwg", "apartment-moved.dwg");
 return { res, diff };
 ```
 
-### Constraint sketch & parametric dependency IR (`cad.sketch` / `cad.ir`)
+### Constraint sketch & parametric dependency IR (`new cad.Sketch` / `new cad.ConstructionIR`)
 ```js
-const s = cad.sketch()
+const s = new cad.Sketch()
   .point("a", 0, 0, { fixed: true })
   .point("b", 120, 0)
   .line("ab", "a", "b")
@@ -173,11 +173,12 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | `0-100` health score, dimension tamper checks, `--spec`, `--standards <.dws|.dwt|.toml>`, `--domain aec|mcad`, `--with-axes`. |
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier diff with `--auto-align` (RANSAC + Umeyama), `--with-axes`, `-o redline.jpg|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Markup / CLI JSON create & edit** | Review notes/clouds, or legacy file-based `--create plan.json` / `--edit ops.json`. |
+| 8 | `maiyulao-cad import-pdf <in.pdf> -o <out.dwg\|dxf>` | **PDF -> CAD import** | Imports one whole page (`--page N` / `--layout "Page N"`); defaults match JS `cad.importPdf` (`--mode recover`, `useSourceIdentity=true`). Pass `--mode visual` or `--no-source-identity` to opt out. |
 
-> **System & Shortcuts**: `eval` (in-process JS/TS CLI; use `eval --dts` for declarations), `doctor --json`, `mcp`. The 16 hidden legacy aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) were removed in v13.5.0: use `render` (`-o *.pdf|*.svg`, `--tiles`, `--split-frames`), `query --text`, `measure --loops`, `inspect <dir>`, `audit`, or `eval`.
+> **System & Shortcuts**: `eval` (in-process JS/TS CLI; use `eval --dts` for declarations), `doctor --json`, `mcp`, `web`. The 16 hidden legacy aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) were removed in v13.5.0: use `render` (`-o *.pdf|*.svg`, `--tiles`, `--split-frames`), `query --text`, `measure --loops`, `inspect <dir>`, `audit`, or `eval`.
 
 ## 4. MCP Profiles, Sandboxes & Context Persistence
-- **Default compiler server (1 tool)**: `maiyulao-cad mcp` exposes only **`cad_eval`**. Call `{"code":"return cad.dts();"}` for the full TypeScript declarations, or run `maiyulao-cad eval --dts` in CLI mode.
+- **Default compiler server (1 tool)**: `maiyulao-cad mcp` exposes only **`cad_eval`**. Start with `{"code":"return cad.help();"}` (<=2 KiB 4-module index), drill down with `cad.help("<module|symbol>")`, or fetch `cad.dts()` / `maiyulao-cad eval --dts` for the full declaration.
 - **No MCP profile switch**: do not use the retired `--profile` variants; the current server contract is the single `cad_eval` tool.
 - **API stability**: `cad.*` exports, CLI verbs and `cad_eval` follow the [API stability and deprecation policy](https://github.com/daugf2527/maiyulao-cad/blob/main/docs/api_stability.md). Deprecated APIs carry `@deprecated since X.Y.Z, removal N.0.0; use ...` in `cad.dts()`; migrate before that major release.
 - **External XREF Sandbox**: defaults to `SameDirOrSubdir`; pass `--allow-external-xrefs` for `AllowLocal`.
