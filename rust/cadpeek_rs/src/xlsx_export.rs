@@ -1660,6 +1660,11 @@ pub fn write_measure_stats_xlsx(
         })
         .collect();
 
+    let closed_area_total = layers_closed_area_total_spec(
+        stats.total_closed_area,
+        stats.by_layer.iter().map(|l| l.closed_area),
+    );
+
     let subtitle = format!(
         "File: {source_file} | Layout: {} | Units: {} ({}) | Scale source: {}",
         stats.active_layout, stats.units.name, stats.units_source, stats.scale_source
@@ -1688,7 +1693,7 @@ pub fn write_measure_stats_xlsx(
                     { "label": "Layer", "key": "layer", "total": "Total" },
                     { "label": "Entity Count", "key": "entity_count", "num_format": "#,##0", "total": "sum" },
                     { "label": "Total Length", "key": "total_length", "num_format": "#,##0.000", "total": "sum" },
-                    { "label": "Closed Area", "key": "closed_area", "num_format": "#,##0.000", "total": "sum" },
+                    { "label": "Closed Area", "key": "closed_area", "num_format": "#,##0.000", "total": closed_area_total },
                     { "label": "Area Certainty", "key": "area_certainty" },
                     { "label": "Entity Types", "key": "types" },
                 ],
@@ -1716,6 +1721,27 @@ pub fn write_measure_stats_xlsx(
         )))
     })
     .map(|_| ())
+}
+
+/// Footer label of the Layers sheet's `Closed Area` column when the measured area is unavailable.
+const CLOSED_AREA_UNAVAILABLE: &str = "unavailable";
+
+/// `total` spec for the Layers sheet's `Closed Area` column (#1193).
+///
+/// `=SUM` skips blank cells, so summing a column whose layer areas were withheld (`None`, written
+/// blank) would report a definite `0` — or only the reliable layers' subtotal — as the drawing's
+/// closed area, while JSON says `total_closed_area: null` and the CSV leaves it empty. The column
+/// is only summed when the run reports a total and every layer carries its area; otherwise the
+/// footer is a static `unavailable` label, never a number.
+fn layers_closed_area_total_spec(
+    total_closed_area: Option<f64>,
+    mut layer_areas: impl Iterator<Item = Option<f64>>,
+) -> &'static str {
+    if total_closed_area.is_some() && layer_areas.all(|a| a.is_some()) {
+        "sum"
+    } else {
+        CLOSED_AREA_UNAVAILABLE
+    }
 }
 
 /// A live formula together with the value it evaluates to.
@@ -2137,6 +2163,55 @@ mod tests {
         let r = wb.worksheet_range("Unknown").unwrap();
         assert_ne!(r.get((3, 3)), Some(&Data::Float(0.0)));
         assert_eq!(r.get((3, 4)), Some(&Data::Float(2.0)));
+    }
+
+    #[test]
+    fn layers_closed_area_footer_is_summed_only_when_every_area_is_known() {
+        // Positive: a reported total with every layer measured (incl. a real zero) stays a live SUM.
+        assert_eq!(
+            layers_closed_area_total_spec(Some(1.5), [Some(1.5), Some(0.0)].into_iter()),
+            "sum"
+        );
+        assert_eq!(layers_closed_area_total_spec(Some(0.0), std::iter::empty()), "sum");
+        // Negative (#1193): withheld areas must never fold into a numeric 0 / partial subtotal.
+        assert_eq!(
+            layers_closed_area_total_spec(None, [None, None].into_iter()),
+            CLOSED_AREA_UNAVAILABLE
+        );
+        assert_eq!(
+            layers_closed_area_total_spec(Some(1.0), [Some(1.0), None].into_iter()),
+            CLOSED_AREA_UNAVAILABLE,
+            "a mix of reliable and withheld layers must not report the reliable subtotal"
+        );
+        assert_eq!(
+            layers_closed_area_total_spec(None, std::iter::empty()),
+            CLOSED_AREA_UNAVAILABLE,
+            "no layers and no total is not a literal 0"
+        );
+        assert!(AggregateFn::parse(CLOSED_AREA_UNAVAILABLE).is_none());
+
+        // The label is written as a static text footer: no formula, no cached 0.
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("closed_area.xlsx");
+        let spec = json!({
+            "sheets": [{
+                "name": "Layers",
+                "headers": [
+                    { "label": "Layer", "key": "layer", "total": "Total" },
+                    { "label": "Closed Area", "key": "closed_area", "total": CLOSED_AREA_UNAVAILABLE }
+                ],
+                "rows": [
+                    { "layer": "B", "closed_area": null },
+                    { "layer": "C", "closed_area": null }
+                ]
+            }]
+        });
+        export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        assert!(!xml.contains("SUM("), "{xml}");
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let r = wb.worksheet_range("Layers").unwrap();
+        assert_eq!(r.get((3, 1)), Some(&Data::String(CLOSED_AREA_UNAVAILABLE.to_owned())));
     }
 
     #[test]
