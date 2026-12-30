@@ -896,17 +896,24 @@ impl AttribPlacement {
         attrib_justification(self.horizontal, self.vertical)
     }
 
-    /// The effective OCS anchor in WCS XY: a finite group 11 whenever the justification
-    /// places the text by it, at the block origin too; group 10 otherwise.
-    pub fn anchor_xy(&self) -> (f64, f64) {
+    /// The effective anchor in the entity's OCS, elevation included: a finite group 11
+    /// whenever the justification places the text by it, at the block origin too; group
+    /// 10 otherwise. Callers that map it through a full 3D transform (an INSERT cell)
+    /// keep the elevation [`Self::anchor_xy`] folds in.
+    pub fn anchor_ocs(&self) -> acadrust::Vector3 {
         let use_align = self.justification().anchor_is_alignment_point
             && self.alignment_point.x.is_finite()
             && self.alignment_point.y.is_finite();
-        let pt = if use_align {
+        if use_align {
             self.alignment_point
         } else {
             self.insertion_point
-        };
+        }
+    }
+
+    /// The effective OCS anchor ([`Self::anchor_ocs`]) in WCS XY.
+    pub fn anchor_xy(&self) -> (f64, f64) {
+        let pt = self.anchor_ocs();
         cad_kernel::transform::ocs_to_wcs_2d(self.normal, pt.x, pt.y, pt.z)
     }
 

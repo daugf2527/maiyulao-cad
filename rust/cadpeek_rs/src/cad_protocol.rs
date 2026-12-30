@@ -936,12 +936,9 @@ pub fn extract_protocol_title_block(
             if val.is_empty() {
                 continue;
             }
-            let (ox, oy) = crate::transform::ocs_to_wcs_2d(
-                att.normal,
-                att.insertion_point.x,
-                att.insertion_point.y,
-                att.insertion_point.z,
-            );
+            // Same DXF 72/73 anchor scene geometry and inspect draw the ATTRIB at: group 11
+            // for Center/Middle/Right and Left with 73 != Baseline, not the cached group 10.
+            let (ox, oy) = crate::geometry_core::attrib_anchor_xy(att);
             let xy = if do_rot { rot_xy(ox, oy, cos_a, sin_a) } else { (ox, oy) };
             let slot = classify_attrib_slot(&tag, &prompt, field_code.as_deref());
             seen_tags_lower.insert(tag.to_ascii_uppercase());
@@ -983,12 +980,10 @@ pub fn extract_protocol_title_block(
                 let prompt = decode_ctx.decode_text(&ad.prompt, font)
                     .trim()
                     .to_string();
-                let (wx, wy) = child_mat.apply_ocs_xy(
-                    ad.normal,
-                    ad.insertion_point.x,
-                    ad.insertion_point.y,
-                    ad.insertion_point.z,
-                );
+                // A constant ATTDEF draws at the justified anchor an ATTRIB of its
+                // justification uses, mapped with its elevation through the INSERT cell.
+                let anchor = crate::geometry_core::AttribPlacement::from(ad).anchor_ocs();
+                let (wx, wy) = child_mat.apply_ocs_xy(ad.normal, anchor.x, anchor.y, anchor.z);
                 let xy = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
                 let slot = classify_attrib_slot(&tag, &prompt, None);
                 joined.push(JoinedAttrib {
@@ -3828,6 +3823,134 @@ mod tests {
         assert!(title.contains("Φ(Ⅰ)12"), "expected rebar glyph via primary font, got: {title}");
         assert!(title.contains("梁配筋图"), "expected CJK text via codepage, got: {title}");
         assert_eq!(tb.drawing_no.as_deref(), Some("S-101"));
+    }
+
+    /// Builds a title block whose ATTRIB DRAWING_TITLE and constant ATTDEF DRAWING_NO
+    /// carry a stale group 10 far outside the sheet, and joins it against a sheet
+    /// around the INSERT at (1000, 0).
+    fn justified_title_block_932(
+        title: impl FnOnce(&mut acadrust::entities::AttributeEntity),
+    ) -> Option<TitleBlockInfo> {
+        use acadrust::entities::{
+            AttributeDefinition, AttributeEntity, HorizontalAlignment as H, Insert,
+            VerticalAlignment as V,
+        };
+        use acadrust::types::Vector3;
+        let mut doc = CadDocument::new();
+        let mut br = acadrust::tables::BlockRecord::new("TB_JUSTIFIED");
+        br.handle = doc.allocate_handle();
+        let _ = doc.block_records.add(br);
+        // Constant Center ATTDEF: group 11 at (20, 5) in the block, group 10 cached far away.
+        let mut def = AttributeDefinition::constant("DRAWING_NO", "S-101");
+        def.common.layer = "0".to_string();
+        assert!(def.flags.constant && !def.flags.invisible);
+        def.height = 3.5;
+        def.set_alignment(H::Center, V::Baseline);
+        def.insertion_point = Vector3::new(-500.0, -500.0, 0.0);
+        def.alignment_point = Vector3::new(20.0, 5.0, 0.0);
+        let h = doc.add_entity(EntityType::AttributeDefinition(def)).expect("add ATTDEF");
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&eh| eh != h);
+        }
+        doc.block_records.get_mut("TB_JUSTIFIED").expect("block").entity_handles.push(h);
+
+        let mut ins = Insert::new("TB_JUSTIFIED", Vector3::new(1000.0, 0.0, 0.0));
+        ins.common.handle = doc.allocate_handle();
+        ins.common.layer = "0".to_string();
+        let mut att = AttributeEntity::simple("DRAWING_TITLE", "PLAN");
+        att.common.handle = doc.allocate_handle();
+        att.common.layer = "0".to_string();
+        att.height = 5.0;
+        title(&mut att);
+        ins.attributes.push(att);
+        let ent = EntityType::Insert(ins);
+
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+        let layer_states = crate::build_layer_states(&doc);
+        let text_style_fonts = crate::render::build_text_style_font_map(&doc);
+        let sheet = BBoxDict {
+            xmin: 900.0,
+            ymin: -50.0,
+            xmax: 1200.0,
+            ymax: 100.0,
+            width: 300.0,
+            height: 150.0,
+        };
+        extract_protocol_title_block(
+            &doc,
+            &decode_ctx,
+            &[&ent],
+            &layer_states,
+            &text_style_fonts,
+            &HashMap::new(),
+            false,
+            1.0,
+            0.0,
+            Some(&sheet),
+        )
+    }
+
+    #[test]
+    fn protocol_title_block_joins_attributes_at_their_justified_anchor_932() {
+        use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+        use acadrust::types::Vector3;
+        // Right and Left/Top ATTRIBs anchor at group 11; the stale group 10 at the
+        // origin, joined with the stale constant ATTDEF, would leave the sheet.
+        for v in [V::Baseline, V::Top] {
+            for h in [H::Right, H::Center, H::Middle] {
+                let tb = justified_title_block_932(|att| {
+                    att.set_alignment(h, v);
+                    att.insertion_point = Vector3::ZERO;
+                    att.alignment_point = Vector3::new(1050.0, 10.0, 0.0);
+                })
+                .unwrap_or_else(|| panic!("{h:?} {v:?}: title block anchored at group 11"));
+                assert_eq!(tb.drawing_title.as_deref(), Some("PLAN"));
+                assert_eq!(tb.drawing_no.as_deref(), Some("S-101"));
+                assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]), "{h:?} {v:?}");
+            }
+        }
+        let tb = justified_title_block_932(|att| {
+            att.set_alignment(H::Left, V::Top);
+            att.insertion_point = Vector3::ZERO;
+            att.alignment_point = Vector3::new(1050.0, 10.0, 0.0);
+        })
+        .expect("Left/Top anchors at group 11");
+        assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]));
+    }
+
+    #[test]
+    fn protocol_title_block_keeps_group_10_where_it_is_the_anchor_932() {
+        use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+        use acadrust::types::Vector3;
+        // Left/Baseline, Aligned and Fit start at group 10: a stray group 11 far
+        // outside the sheet moves nothing.
+        for h in [H::Left, H::Aligned, H::Fit] {
+            let tb = justified_title_block_932(|att| {
+                att.set_alignment(h, V::Baseline);
+                att.insertion_point = Vector3::new(1050.0, 10.0, 0.0);
+                att.alignment_point = Vector3::new(-9_000.0, -9_000.0, 0.0);
+            })
+            .unwrap_or_else(|| panic!("{h:?}: title block anchored at group 10"));
+            assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]), "{h:?}");
+        }
+        // A non-finite group 11 cannot anchor a Right ATTRIB: it falls back to group 10.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let tb = justified_title_block_932(|att| {
+                att.set_alignment(H::Right, V::Baseline);
+                att.insertion_point = Vector3::new(1050.0, 10.0, 0.0);
+                att.alignment_point = Vector3::new(bad, 10.0, 0.0);
+            })
+            .unwrap_or_else(|| panic!("{bad}: falls back to group 10"));
+            assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]), "{bad}");
+        }
+        // Group 11 really drives the join: a Right ATTRIB anchored outside the sheet is
+        // rejected even though its stale group 10 lies inside it.
+        assert!(justified_title_block_932(|att| {
+            att.set_alignment(H::Right, V::Baseline);
+            att.insertion_point = Vector3::new(1050.0, 10.0, 0.0);
+            att.alignment_point = Vector3::new(-9_000.0, -9_000.0, 0.0);
+        })
+        .is_none());
     }
 
     #[test]
