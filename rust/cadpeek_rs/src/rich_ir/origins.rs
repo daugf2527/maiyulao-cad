@@ -513,6 +513,52 @@ mod tests {
     }
 
     #[test]
+    fn dimension_block_ocs_places_render_bounds_and_query_graphics_together() {
+        use cad_kernel::entity_geom::dimension::extract_dimension_geometry;
+
+        // The definition points are already in WCS. Only the anonymous block
+        // takes the OCS insertion offset and its block base point.
+        for (normal, x, y0, y1) in [
+            (Vector3::new(0., 0., -1.), -1., 7., 27.),
+            (Vector3::UNIT_Z, 1., 7., 27.),
+            (Vector3::UNIT_Y, -1., 13., 13.),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("*D1");
+            br.handle = doc.allocate_handle();
+            br.flags.anonymous = true;
+            br.base_point = Vector3::new(2., 3., 0.);
+            let mut line = Line::from_points(br.base_point, Vector3::new(102., 23., 0.));
+            line.common.owner_handle = br.handle;
+            doc.block_records.add(br).unwrap();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+
+            let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::new(90. * x, 0., 0.));
+            dim.base.block_name = "*D1".into();
+            dim.base.normal = normal;
+            dim.base.insertion_point = Vector3::new(5., 7., 3.);
+            dim.base.text_middle_point = Vector3::new(50., 20., 10.);
+            let handle = doc
+                .add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+                .unwrap();
+            let entity = doc.get_entity(handle).unwrap();
+            let EntityType::Dimension(d) = entity else { unreachable!() };
+            let path = Path::new("dim.dxf");
+            let prepared = PreparedLayout::prepare(&doc, path, "Model", false, false).unwrap();
+            let rich = build_rich_scene_ir_prepared(&doc, path, &prepared, &RichBuildOptions::default());
+            let (a, b) = (5.0_f64 * x, 105.0_f64 * x);
+            assert_eq!(rich.primitives.len(), 1);
+            assert_eq!(rich.primitives[0].world_bbox(), Some([a.min(b), y0, a.max(b), y1]));
+            let bounds = cad_scene_ir::dimension_bounds_2d(&doc, entity, d, |u, v| (u, v)).unwrap();
+            assert_eq!(bounds, Some((b.min(0.), 0., b.max(0.), y1)));
+            let identity = |u, v| Some([u, v]);
+            let geometry = extract_dimension_geometry(&doc, d, 90., None, true, identity, identity);
+            assert_eq!(geometry.defpoint2, Some([90. * x, 0.]));
+            assert_eq!(geometry.graphics.unwrap().lines, [[[a, y0], [b, y1]]]);
+        }
+    }
+
+    #[test]
     fn pdf_origin_dimension_owns_its_graphics_in_both_outputs() {
         let mut doc = CadDocument::new();
         let anonymous = block(&mut doc, "*D1");

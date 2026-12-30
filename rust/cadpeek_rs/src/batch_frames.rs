@@ -4103,7 +4103,6 @@ pub fn write_frame_cad_files(
     let (doc_arc, _probe, _hit) =
         load_cached_doc(Path::new(job.path_str)).map_err(crate::CadError::from)?;
     let layer_states = build_layer_states(&doc_arc);
-    let blk_bboxes = compute_block_bboxes(&doc_arc, &layer_states);
     let (raw_layout, active_br_h, layout_ents, _) =
         resolve_active_layout(&doc_arc, job.layout_arg, &layer_states)
             .map_err(crate::CadError::from)?;
@@ -4112,10 +4111,15 @@ pub fn write_frame_cad_files(
     let rad = -job.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    // CAD membership must survive thawing or switching layers on after export.
+    // An empty lookup hides no layers. Passing None to the exact INSERT walk
+    // would reapply the source layer table, unlike the cache and viewport index.
+    let export_layers = HashMap::new();
+    let blk_bboxes = compute_block_bboxes(&doc_arc, &export_layers);
     let views = crate::frame_viewports::FrameViews::build(
         &doc_arc,
         &layout_ents,
-        &layer_states,
+        &export_layers,
         if do_rot { (cos_a, sin_a) } else { (1., 0.) },
     );
     let mut paper_defaults = Vec::new();
@@ -4130,9 +4134,21 @@ pub fn write_frame_cad_files(
             }
             continue;
         }
-        let rot_b = crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, cos_a, sin_a, do_rot);
+        let bounds = |cos, sin, rotate| {
+            crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+                &doc_arc,
+                e,
+                &blk_bboxes,
+                Some(&export_layers),
+                None,
+                cos,
+                sin,
+                rotate,
+            )
+        };
+        let rot_b = bounds(cos_a, sin_a, do_rot);
         let raw_b = if do_rot {
-            crate::entity_bbox_rotated(&doc_arc, e, &blk_bboxes, 1.0, 0.0, false)
+            bounds(1.0, 0.0, false)
         } else {
             rot_b
         };

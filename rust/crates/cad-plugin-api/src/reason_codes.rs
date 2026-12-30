@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 9;
+pub const REASON_CODES_VERSION: u32 = 10;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -309,6 +309,8 @@ reason_codes! {
         "A wide polyline was drawn solid because cutting its dashes exceeded the subdivision budget.";
     WideDashPatternUnresolved => "wide_dash_pattern_unresolved", Unsupported,
         "A wide polyline was drawn solid because its dash pattern could not be resolved at the output scale.";
+    SkippedSceneInputs => "skipped_scene_inputs", Unsupported,
+        "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -334,7 +336,10 @@ pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 pub const FROZEN_V8: &[&str] = FROZEN_V9.split_at(107).0;
 
 /// V9 appended the two wide polyline dash fallback reasons.
-pub const FROZEN_V9: &[&str] = &[
+pub const FROZEN_V9: &[&str] = FROZEN_V10.split_at(109).0;
+
+/// V10 appended the scene traversal loss reason.
+pub const FROZEN_V10: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -444,6 +449,7 @@ pub const FROZEN_V9: &[&str] = &[
     "underlay_extent_unknown",
     "wide_dash_cut_budget",
     "wide_dash_pattern_unresolved",
+    "skipped_scene_inputs",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

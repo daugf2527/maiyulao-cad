@@ -7,6 +7,7 @@
 //! across the entire drawing with exact center, bbox, rotation, scale, mirror flag, and score.
 
 use crate::doc_loader::load_cached_doc;
+use crate::error_classify::CadError;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
@@ -668,7 +669,7 @@ pub fn match_symbol_in_ir(
     allow_mirror: bool,
     layers: &[String],
     limit: usize,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
     let matches = ranked_matches(ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;
     Ok(matches.into_page(0, limit).outcome)
 }
@@ -680,7 +681,7 @@ fn ranked_matches(
     allow_scale: bool,
     allow_mirror: bool,
     layers: &[String],
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
     let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
         None
     } else {
@@ -706,9 +707,9 @@ pub(crate) fn match_bbox_in_index(
     index: &SceneGeomIndex,
     sample_bbox: [f64; 4],
     opts: MatchOptions<'_>,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
     if !sample_bbox.iter().all(|v| v.is_finite()) {
-        return Err("InvalidBBox: sample_bbox must contain finite coordinates".to_string());
+        return Err(CadError::invalid_bbox("sample_bbox must contain finite coordinates"));
     }
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),
@@ -719,7 +720,7 @@ pub(crate) fn match_bbox_in_index(
     let sb_w = sb[2] - sb[0];
     let sb_h = sb[3] - sb[1];
     if sb_w < 1e-6 && sb_h < 1e-6 {
-        return Err("InvalidBBox: sample_bbox has zero area".to_string());
+        return Err(CadError::invalid_bbox("sample_bbox has zero area"));
     }
     let pad = sb_w.max(sb_h) * 0.02;
     let tpl_segs: Vec<Seg2> = index
@@ -747,22 +748,22 @@ pub(crate) fn match_template_from_geoms_with_budget(
     mut tpl_circs: Vec<Circ2>,
     opts: MatchOptions<'_>,
     budget: &MatchWorkBudget,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),
         sample_bbox[1].min(sample_bbox[3]),
         sample_bbox[0].max(sample_bbox[2]),
         sample_bbox[1].max(sample_bbox[3]),
     ];
-    let min_score = crate::error_classify::validate_min_score(opts.min_score)?;
+    let min_score = crate::error_classify::validate_min_score_typed(opts.min_score)?;
     let allow_scale = opts.allow_scale;
     let allow_mirror = opts.allow_mirror;
 
     if tpl_segs.is_empty() && tpl_circs.is_empty() {
-        return Err(format!(
+        return Err(CadError::invalid_args(format!(
             "EmptyTemplate: no vector segments or circles found inside sample_bbox {:?}",
             sb
-        ));
+        )));
     }
 
     // Keep longest segments / largest circles if template is overly dense
@@ -803,7 +804,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
         .collect();
     let local_samples = sample_geometry_points(&local_segs, &local_circs, MAX_TEMPLATE_SAMPLES);
     if local_samples.is_empty() {
-        return Err("EmptyTemplate: failed to sample template geometry".to_string());
+        return Err(CadError::invalid_args("EmptyTemplate: failed to sample template geometry"));
     }
 
     let all_segs = &index.segs;
@@ -1307,7 +1308,7 @@ pub fn match_symbol_file_rs(
     allow_mirror: bool,
     layers: &[String],
     limit: usize,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
     let page = match_symbol_file_paged_rs(
         path_str, sample_bbox, layout_arg, auto_rotate, min_score, allow_scale, allow_mirror,
         layers, 0, limit,
@@ -1328,7 +1329,7 @@ pub fn match_symbol_file_paged_rs(
     layers: &[String],
     offset: usize,
     limit: usize,
-) -> Result<SymbolMatchPage, String> {
+) -> Result<SymbolMatchPage, CadError> {
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
@@ -1555,5 +1556,86 @@ mod tests {
         let res = match_symbol_in_ir(&ir, [36.0, 48.0, 64.0, 77.0], 0.88, false, false, &[], 0)
             .unwrap();
         assert_eq!(res.total_matches, 3, "stalls={:?}", res.matches);
+    }
+
+    fn assert_match_err(res: Result<SymbolMatchOutcome, CadError>, code: &str, msg: &str) {
+        let err = res.unwrap_err();
+        assert_eq!((err.code().as_str(), err.to_string().as_str()), (code, msg));
+    }
+
+    #[test]
+    fn unusable_sample_box_reports_typed_errors() {
+        let mut doc = CadDocument::new();
+        add_exploded_valve(&mut doc, 50.0, 50.0, 0.0, 1.0, false);
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let run = |bbox, min_score, layers: &[String]| {
+            match_symbol_in_ir(&ir, bbox, min_score, false, false, layers, 0)
+        };
+        let valve = [38.0, 42.0, 64.0, 64.0];
+        assert_match_err(
+            run([0.0, 0.0, f64::NAN, 1.0], 0.85, &[]),
+            "INVALID_BBOX",
+            "InvalidBBox: sample_bbox must contain finite coordinates",
+        );
+        assert_match_err(
+            run([5.0, 5.0, 5.0, 5.0], 0.85, &[]),
+            "INVALID_BBOX",
+            "InvalidBBox: sample_bbox has zero area",
+        );
+        assert_match_err(
+            run(valve, 1.5, &[]),
+            "INVALID_ARGS",
+            "InvalidArgs: --min-score must be finite and in [0.0..1.0] (got 1.5)",
+        );
+        assert_match_err(
+            run([900.0, 900.0, 901.0, 901.0], 0.85, &[]),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: no vector segments or circles found inside sample_bbox [900.0, 900.0, 901.0, 901.0]",
+        );
+        // The same box is fine without the layer filter, so the box itself is not at fault.
+        assert_eq!(run(valve, 0.85, &[]).unwrap().total_matches, 1);
+        assert_match_err(
+            run(valve, 0.85, &["NO-SUCH-LAYER".to_string()]),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: no vector segments or circles found inside sample_bbox [38.0, 42.0, 64.0, 64.0]",
+        );
+    }
+
+    #[test]
+    fn zero_length_template_reports_invalid_args() {
+        let mut doc = CadDocument::new();
+        add_exploded_valve(&mut doc, 50.0, 50.0, 0.0, 1.0, false);
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let point = Seg2 {
+            a: [50.0, 50.0],
+            b: [50.0, 50.0],
+            len: 0.0,
+            mid: [50.0, 50.0],
+            entity_idx: None,
+            in_block: false,
+        };
+        let opts = MatchOptions {
+            min_score: 0.85,
+            allow_scale: false,
+            scale_band: (0.25, 4.0),
+            allow_mirror: false,
+            strict_local_precision: false,
+            legend_bboxes: &[],
+        };
+        assert_match_err(
+            match_template_from_geoms_with_budget(
+                &index,
+                [49.0, 49.0, 51.0, 51.0],
+                vec![point],
+                Vec::new(),
+                opts,
+                &MatchWorkBudget::default(),
+            ),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: failed to sample template geometry",
+        );
     }
 }

@@ -3,6 +3,14 @@ use anyhow::{Context, Result, bail, ensure};
 use super::heap::{HeapId, HeapNode, VmValue, JsNumber};
 use super::vm_eval::{Locals, eval, is_temp};
 use std::collections::{BTreeSet, VecDeque};
+#[path = "runtime_generators.rs"]
+mod generators;
+pub(crate) use generators::Generator;
+
+/// Prefix that `finalize_bootstrap_snapshot` gives every non-prelude function
+/// of a module bootstrap, so bootstrap and user programs share one function
+/// table without colliding. User programs may not declare names under it.
+pub(crate) const BOOT_FUNCTION_PREFIX: &str = "__boot$";
 
 /// Capture is program memory, bounded to prevent runaway console loops.
 pub const CONSOLE_CAPTURE_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -102,6 +110,11 @@ pub struct Frame {
     derived_env: Option<HeapId>,
     #[serde(default)]
     super_env: Option<HeapId>,
+    /// Root of a generator invocation, including call-time initialization.
+    #[serde(default)]
+    generator: Option<HeapId>,
+    #[serde(default)]
+    generator_function: Option<VmValue>,
 }
 impl Frame {
     fn locals(&self) -> Result<Locals<'_>> {
