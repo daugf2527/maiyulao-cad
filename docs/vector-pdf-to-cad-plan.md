@@ -1,6 +1,6 @@
 # 矢量 `PDF -> CAD` 与三入口统一主干实施方案（经独立证伪评审定版）
 
-> 基线提交：`main @ 08b499e`（`v12.1.0` + `#378..#388`）。
+> 状态：历史设计文档（基线 `main @ 08b499e`，`v12.1.0` + `#378..#388`）；核心管线已在 `pdf_ingest` 与 `cad.importPdf()` 落地。
 > 上游依赖核实：`hayro-interpret` crates.io 最新版为 `0.10.0`（2026-12-07 更新）；参考算法源为 `mlightcad/cad-viewer/packages/cad-pdf-plugin`（MIT，与本仓库 `AGPL-3.0-only` 兼容）。
 
 ---
