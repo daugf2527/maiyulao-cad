@@ -921,12 +921,17 @@ impl AttribPlacement {
             estimate_cad_text_width(trimmed, h, self.width_factor).max(h * 0.25)
         });
         let (ox, oy) = self.anchor_xy();
+        // As for TEXT (`text_visual_corners_2d_with_font`): reversing a mirrored OCS
+        // baseline for readability swaps its ends, so the share of the advance before
+        // the anchor swaps too and the box keeps the same physical anchor.
+        let mirrored =
+            cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(self.normal).is_mirrored_2d();
+        let align_x = if mirrored { 1.0 - align_x } else { align_x };
         let lx0 = -align_x * w;
         let lx1 = (1.0 - align_x) * w;
         let ly0 = -align_y * h;
         let ly1 = (1.0 - align_y) * h;
-        let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(self.normal);
-        let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+        let mir = if mirrored { -1.0 } else { 1.0 };
         let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
             self.normal,
             self.rotation.cos(),
@@ -3755,5 +3760,56 @@ mod attrib_justification_tests {
         }
         // Blank text has no box.
         assert_eq!(attdef_visual_corners_2d(&def, " \t"), None);
+    }
+
+    #[test]
+    fn mirrored_ocs_attrib_and_attdef_reflect_their_box_like_text_932() {
+        // Same contract as `mirrored_text_keeps_its_ocs_anchor_and_baseline_extent`
+        // (#1086): a 210 = (0, 0, -1) OCS reflects the readable box about the world
+        // Y axis, so each corner swaps ends with its baseline partner.
+        use acadrust::entities::AttributeDefinition;
+        let decode = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+        let mut att = AttributeEntity::simple("TAG", "ABC123");
+        let mut def = AttributeDefinition::constant("TAG", "ABC123");
+        (att.height, def.height) = (2.0, 2.0);
+        for angle in [0.0, std::f64::consts::FRAC_PI_6] {
+            let start = Vector3::new(50.0, 10.0, 0.0);
+            let end = Vector3::new(50.0 + 12.0 * angle.cos(), 10.0 + 12.0 * angle.sin(), 0.0);
+            (att.rotation, def.rotation) = (angle, angle);
+            (att.insertion_point, def.insertion_point) = (start, start);
+            (att.alignment_point, def.alignment_point) = (end, end);
+            for v in VERTICAL {
+                for h in [H::Left, H::Center, H::Middle, H::Right, H::Fit, H::Aligned] {
+                    att.set_alignment(h, v);
+                    def.set_alignment(h, v);
+                    att.normal = Vector3::new(0.0, 0.0, 1.0);
+                    let forward = attrib_visual_corners_2d(&att, &decode).expect("forward");
+                    att.normal.z = -1.0;
+                    def.normal = att.normal;
+                    let reflected = attrib_visual_corners_2d(&att, &decode).expect("reflected");
+                    assert_eq!(attdef_visual_corners_2d(&def, "ABC123"), Some(reflected));
+                    for (i, (x, y)) in forward.into_iter().enumerate() {
+                        let (rx, ry) = reflected[i ^ 1];
+                        let tolerance = 32.0 * f64::EPSILON * x.hypot(y);
+                        assert!(
+                            (rx + x).hypot(ry - y) <= tolerance,
+                            "{h:?} {v:?} {angle}: {forward:?} vs {reflected:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // The upright OCS is untouched: Right still ends at its group 11 anchor.
+        att.normal = Vector3::new(0.0, 0.0, 1.0);
+        att.rotation = 0.0;
+        att.set_alignment(H::Right, V::Baseline);
+        att.alignment_point = Vector3::new(50.0, 10.0, 0.0);
+        let c = attrib_visual_corners_2d(&att, &decode).expect("upright");
+        assert!(same(c[1], (50.0, 10.0)) && c[0].0 < 50.0, "{c:?}");
+        // Mirrored, group 11 sits at world (-50, 10) and the text runs toward OCS -X,
+        // which is world +X: the readable box starts at the anchor and extends right.
+        att.normal.z = -1.0;
+        let c = attrib_visual_corners_2d(&att, &decode).expect("mirrored");
+        assert!(same(c[0], (-50.0, 10.0)) && c[1].0 > -50.0, "{c:?}");
     }
 }

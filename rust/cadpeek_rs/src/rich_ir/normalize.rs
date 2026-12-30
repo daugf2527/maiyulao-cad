@@ -3743,6 +3743,10 @@ impl<'a> RichBuildCtx<'a> {
         };
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
+        // As for TEXT (#1086): a mirrored OCS reverses the readable baseline, which
+        // swaps its ends, so the anchor keeps its physical side of the text.
+        let (rotation_rad, mirrored) = readable_text_rotation(label.rotation, label.normal, &mat);
+        let align_x = if mirrored { 1.0 - align_x } else { align_x };
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
         self.primitives.push(RichPrimitive::PositionedText(Box::new(
             crate::rich_ir::PositionedTextData {
@@ -3750,7 +3754,7 @@ impl<'a> RichBuildCtx<'a> {
                 anchor_world: [wx, wy],
                 height_world: height * mat_scale,
                 width_factor,
-                rotation_rad: effective_text_rot_wcs(label.rotation, label.normal, &mat),
+                rotation_rad,
                 align_x,
                 align_y,
                 underlined: label.underlined,
@@ -7893,6 +7897,48 @@ mod tests {
             };
             assert_eq!(label.anchor_world, anchor, "{h:?} {v:?}");
             assert_eq!((label.align_x, label.align_y), align, "{h:?} {v:?}");
+        }
+    }
+
+    #[test]
+    fn mirrored_ocs_attribute_label_keeps_its_anchor_side_932() {
+        let doc = CadDocument::new();
+        let transform = Mat4::translation(100., 200., 0.);
+        // 210 = (0, 0, -1) maps OCS X to world -X. The readable label is drawn the
+        // right way round, so its share of the advance before the anchor swaps,
+        // exactly as for TEXT (#1086); an upright OCS keeps the DXF share.
+        // (justification, upright anchor, mirrored anchor, DXF share before the anchor)
+        let cases = [
+            (AttHAlign::Left, AttVAlign::Baseline, [84., 195.], [116., 195.], 0.),
+            (AttHAlign::Left, AttVAlign::Top, [100., 200.], [100., 200.], 0.),
+            (AttHAlign::Center, AttVAlign::Baseline, [100., 200.], [100., 200.], 0.5),
+            (AttHAlign::Middle, AttVAlign::Baseline, [100., 200.], [100., 200.], 0.5),
+            (AttHAlign::Right, AttVAlign::Baseline, [100., 200.], [100., 200.], 1.),
+            (AttHAlign::Aligned, AttVAlign::Baseline, [84., 195.], [116., 195.], 0.),
+        ];
+        for (h, v, upright, mirrored, share) in cases {
+            for (z, anchor, align_x) in [(1., upright, share), (-1., mirrored, 1. - share)] {
+                let mut ctx = test_context(&doc);
+                let walk = WalkCtx {
+                    mat: &transform,
+                    parent_color: ResolvedColor::Aci(7),
+                    parent_lt: "continuous",
+                    parent_layer: "0",
+                    clip_id: None,
+                    depth: 1,
+                };
+                let mut att = AttributeEntity::simple("TAG", "AAAA");
+                att.set_alignment(h, v);
+                att.normal = Vector3::new(0., 0., z);
+                att.insertion_point = Vector3::new(-16., -5., 0.);
+                att.alignment_point = Vector3::ZERO;
+                ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
+                let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
+                    panic!("expected a single attribute label for {h:?} {z}");
+                };
+                assert_eq!(label.anchor_world, anchor, "{h:?} {v:?} {z}");
+                assert_eq!(label.align_x, align_x as f32, "{h:?} {v:?} {z}");
+            }
         }
     }
 

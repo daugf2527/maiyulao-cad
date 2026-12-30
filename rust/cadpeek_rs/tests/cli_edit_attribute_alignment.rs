@@ -355,3 +355,92 @@ fn constant_attdef_is_placed_by_its_justification_in_scene_and_inspect_932() {
     }
     assert!(advances.iter().all(|&w| edge(w, advances[0])), "{advances:?}");
 }
+
+/// An ATTRIB in a 210 = (0, 0, -1) OCS reads its X axis reversed. Like TEXT (#1084),
+/// its scene box and its rendered ink stay on the anchored side of the world anchor.
+#[test]
+fn mirrored_ocs_attrib_keeps_its_anchored_side_in_query_and_render_932() {
+    use acadrust::entities::{AttributeEntity, Insert};
+    let dir = hermetic_tempdir();
+    let tmp = dir.path();
+    let edge = |a: f64, b: f64| (a - b).abs() <= 0.02 + 1e-9 * b.abs();
+    for z in [1., -1.] {
+        for (h, offset) in [
+            (HorizontalAlignment::Left, 0.),
+            (HorizontalAlignment::Center, 20.),
+            (HorizontalAlignment::Right, 40.),
+        ] {
+            let name = format!("{h:?}_{z}");
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            let mut block = BlockRecord::new("OCS");
+            block.handle = doc.allocate_handle();
+            let owner = block.handle;
+            doc.block_records.add(block).unwrap();
+            let mut def = AttributeDefinition::simple("TAG").with_height(10.);
+            def.common.owner_handle = owner;
+            doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+            // The world anchor is always (100, 40). Only the OCS X axis reverses.
+            let anchor = Vector3::new(z * 100., 40., 0.);
+            let mut att = AttributeEntity::new("TAG".into(), "HHHHHH".into());
+            att.height = 10.;
+            att.normal = Vector3::new(0., 0., z);
+            att.horizontal_alignment = h;
+            att.insertion_point = Vector3::new(anchor.x - offset, anchor.y, 0.);
+            if h != HorizontalAlignment::Left {
+                att.alignment_point = anchor;
+            }
+            att.common.handle = doc.allocate_handle();
+            let mut ins = Insert::new("OCS", Vector3::ZERO);
+            ins.attributes.push(att);
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            let src = tmp.join(format!("{name}.dwg"));
+            DwgWriter::write_to_file(&src, &doc).unwrap();
+
+            let file = path_str(&src);
+            let query = run_json(&["query", file, "--type", "ATTRIB", "--json"], tmp, "query");
+            let rows = query["entities"].as_array().expect("scene rows");
+            assert_eq!(rows.len(), 1, "{name}: {query}");
+            let [x0, y0, x1, y1]: [f64; 4] =
+                std::array::from_fn(|i| rows[0]["bbox"][i].as_f64().unwrap());
+            assert!(x0 < x1 && edge(y0, 40.) && edge(y1, 50.), "{name}: {query}");
+            // Left runs along +OCS X from the anchor and Right ends there.
+            let side = match h {
+                HorizontalAlignment::Left => z,
+                HorizontalAlignment::Right => -z,
+                _ => 0.,
+            };
+            let x_anchor = if side > 0. {
+                x0
+            } else if side < 0. {
+                x1
+            } else {
+                (x0 + x1) / 2.
+            };
+            assert!(edge(x_anchor, 100.), "{name}: {query}");
+
+            // A fixed window keeps the anchor on the centre column even if the bbox is wrong.
+            let png = src.with_extension("png");
+            let args = [
+                "render", file, "--bbox", "0,0,200,100", "--theme", "bw", "--max-px", "480",
+                "-o", path_str(&png), "--json",
+            ];
+            run_json(&args, tmp, "render");
+            let image = image::open(&png).unwrap().to_luma8();
+            let mut ink = [0, 0];
+            for (x, _, pixel) in image.enumerate_pixels() {
+                if pixel.0[0] < 128 {
+                    ink[usize::from(x >= image.width() / 2)] += 1;
+                }
+            }
+            let [left, right] = ink;
+            let correct = if side > 0. {
+                right > 4 * left
+            } else if side < 0. {
+                left > 4 * right
+            } else {
+                left < 2 * right && right < 2 * left
+            };
+            assert!(correct, "{name}: left/right ink {ink:?}");
+        }
+    }
+}
