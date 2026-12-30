@@ -208,7 +208,7 @@ impl ClosedLoopRow {
         }));
         Box::new(LoopMeasurement {
             source_plane: plane.err().unwrap_or("horizontal"),
-            scope: if scene.active_layout.eq_ignore_ascii_case("Model") {
+            scope: if scene.is_model_space {
                 "model_xy_before_union"
             } else {
                 "paper_xy_before_union"
