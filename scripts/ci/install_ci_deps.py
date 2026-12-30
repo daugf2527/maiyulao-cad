@@ -45,7 +45,7 @@ from typing import Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tex
 # ---------------------------------------------------------------------------
 # 时间预算
 #
-# 历史基线：python-eval-gates 的安装步骤正常为 26–29 s（#882 为 26 s，#914 同一提交
+# 历史基线：python-eval-core / python-eval-corpus 的安装步骤正常为 26–29 s（#882 为 26 s，#914 同一提交
 # 重跑为 29 s），其余 Linux 作业同类步骤同量级。整步预算取 15 分钟，约为正常耗时的
 # 30 倍，足够覆盖冷缓存、镜像慢与一次完整重试；而 #914 那次无记录停顿持续了 17 分
 # 32 秒，新预算保证在那之前就带着证据失败。工作流 ``timeout-minutes`` 必须严格大于
@@ -724,7 +724,7 @@ PROFILES: Dict[str, Profile] = {
         pip=_PYTEST_PIP,
     ),
     "eval": Profile(
-        description="python-eval-gates：L1–L3、四维与 DXF 规范评测门禁",
+        description="python-eval-core / python-eval-corpus：L1–L3、四维与 DXF 规范评测门禁",
         apt_required=("fonts-noto-cjk", "poppler-utils", "ghostscript", "time", "util-linux"),
         apt_optional=(LIBREDWG,),
         pip=tuple(PIP[k] for k in ("ezdxf", "pikepdf", "pymupdf", "Pillow", "numpy", "scipy", "shapely", "pyyaml")),

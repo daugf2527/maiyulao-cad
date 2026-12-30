@@ -558,7 +558,8 @@ class WorkflowConsistencyTests(unittest.TestCase):
         ("ci.yml", "python-pytest-parallel"): "pytest-parallel",
         ("ci.yml", "python-pytest-serial"): "pytest",
         ("ci.yml", "python-verify-layers"): "pytest",
-        ("ci.yml", "python-eval-gates"): "eval",
+        ("ci.yml", "python-eval-core"): "eval",
+        ("ci.yml", "python-eval-corpus"): "eval",
         ("nightly.yml", "l4-public-oracle"): "nightly",
     }
 
