@@ -5316,10 +5316,13 @@ mod tests {
                 |d: f64| [(-d, -d), (6000. + d, -d), (6000. + d, 4000. + d), (-d, 4000. + d)];
             add_poly(&mut doc, &border(0.), true, "WALL");
             add_poly(&mut doc, &border(240.), true, "WALL");
+            // `MText::new` defaults to a 10-unit wrap box, which wraps a 250-high label
+            // one glyph per line and hangs it below the room. A drawing's room label is
+            // unwrapped, as DXF writes it when group 41 is absent or zero.
             let mut mt = acadrust::entities::MText::with_value(
                 value.to_owned(),
                 Vector3::new(3000., 2000., 0.),
-            ).with_height(250.);
+            ).with_height(250.).with_width(0.);
             mt.common.layer = "TEXT".into();
             doc.add_entity(EntityType::MText(Box::new(mt))).expect("add room label");
             let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None)
