@@ -185,13 +185,7 @@ impl<'a> PreparedLayout<'a> {
                 let ordered_ents = sort_index
                     .entity_view(cached.block_record_handle, raw_ents.into())
                     .into_owned();
-                let ps_viewports: Vec<&'a acadrust::entities::Viewport> = ordered_ents
-                    .iter()
-                    .filter_map(|e| match e {
-                        EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
-                        _ => None,
-                    })
-                    .collect();
+                let ps_viewports = paper_viewports(&cached.raw_layout, &ordered_ents);
                 return Ok(Self {
                     raw_layout: cached.raw_layout.clone(),
                     decoded_layout: cached.decoded_layout.clone(),
@@ -336,18 +330,11 @@ impl<'a> PreparedLayout<'a> {
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
-        let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+        let ps_viewports = paper_viewports(&raw_layout, &ordered_ents);
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         for &e in &ordered_ents {
-            // In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
-            // frame — the ModelSpace contents projected through the viewport MUST still render!
-            if let EntityType::Viewport(vpe) = e {
-                if is_renderable_ps_viewport(vpe) {
-                    ps_viewports.push(vpe);
-                }
-            }
             if !entity_is_visible(e, &layer_states) {
                 continue;
             }
@@ -578,6 +565,27 @@ fn union_box_opt(
         Some((x0, y0, x1, y1)) => (x0.min(b.0), y0.min(b.1), x1.max(b.2), y1.max(b.3)),
         None => b,
     }
+}
+
+/// The VIEWPORTs through which a paper layout shows Model, in draw order. A VIEWPORT stored in
+/// Model shows nothing there (it is never walked), so it must not scale the page either (#1308).
+/// In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
+/// frame — the ModelSpace contents projected through the viewport MUST still render, so the
+/// layer state is deliberately not consulted here.
+fn paper_viewports<'a>(
+    raw_layout: &str,
+    ordered_ents: &[&'a EntityType],
+) -> Vec<&'a acadrust::entities::Viewport> {
+    if raw_layout.eq_ignore_ascii_case("Model") {
+        return Vec::new();
+    }
+    ordered_ents
+        .iter()
+        .filter_map(|e| match e {
+            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn append_ps_viewport_boxes(
