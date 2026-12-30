@@ -2030,6 +2030,25 @@ mod tests {
     }
 
     #[test]
+    fn dimension_insert_scale_uses_planar_radial_spans_for_calibration() {
+        use acadrust::entities::DimensionRadius;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mat = cad_kernel::KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let mut r = DimensionRadius::new(Vector3::new(5., 7., 4.), Vector3::new(105., 7., 4.));
+        r.base.text = "2 m".into();
+        let dim = Dimension::Radius(r.clone());
+        let scale = dimension_insert_scale(&dim, &mat);
+        let sample = cad_scene_ir::extract_dim_scale_sample(
+            &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+        ).unwrap();
+        assert_eq!(sample.explicit_m_per_cad, Some(2. / 200.));
+
+        r.definition_point.z += 1.;
+        assert_eq!(dimension_insert_scale(&Dimension::Radius(r), &mat), mat.scale_est());
+    }
+
+    #[test]
     fn dimension_insert_scale_respects_rotated_ordinate_axes() {
         use acadrust::entities::DimensionOrdinate;
         use cad_kernel::KernelMat2D;
