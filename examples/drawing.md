@@ -13,13 +13,13 @@ maiyulao-cad eval --file examples/apartment.js --json
 maiyulao-cad eval --file examples/flange-sketch-ir.js --json
 ```
 
-The first command prints the API declarations. In MCP, pass `{"code":"return cad.dts();"}` to `cad_eval`.
+The first command prints the API declarations. In MCP, pass `{"code":"return cad.help();"}` (<=2 KiB index) or `{"code":"return cad.dts();"}` (full declarations) to `cad_eval`.
 For the other two commands, run from the repository root or pass the contents of each script as the tool's `code` string.
 
 - `new cad.Drawing({ units: "mm" })` for building geometry with methods such as `.ellipse()`, `.spline()` and `.hatch()`. Use `.raw(entitySpec)` for an individual declarative entity.
 - `cad.create(fullSpec, out)` for a whole drawing specification, including `linetypes`, `dimension_styles`, `text_styles`, `layouts` and `operations`.
 - `cad.open(path)` + `.beginEdit().move(...).protect(...).commit(out)` for safe transactional edits.
-- `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs with rollback assertions.
+- `new cad.Sketch()` for 2D constraint solving and `new cad.ConstructionIR()` for parametric dependency graphs with rollback assertions.
 
 ## Move a door and both wall ends
 
@@ -982,9 +982,9 @@ Use the CLI above or Python for link suggestions and physical plotting.
 In `cad_eval`, use `cad.edit("plan.dwg", reviewedRequest, "bound.dwg")`
 with the reviewed proposal. `cad.query` does not implement `suggest_links`,
 and `cad.render` rejects `plot: true`.
-Python uses `cadpeek.query_entities(path, suggest_links=h)`,
-`cadpeek.edit_drawing(path, reviewed_request, out)` and
-`cadpeek.export_pdf(out, "revised.pdf", layout="A4", plot=True)`.
+Python uses `cadpeek.query(path, suggest_links=h)`,
+`cadpeek.edit(path, reviewed_request, out)` and
+`cadpeek.render(out, "revised.pdf", layout="A4", plot=True)`.
 Bindings are one-way XDATA evaluated by this engine, not constraints
 executed by other CAD applications.
 

@@ -6,7 +6,7 @@ import pytest
 
 ezdxf = pytest.importorskip("ezdxf")
 
-from cadpeek import clear_doc_cache, crop_cad, export_pdf, inspect_cad, query_entities, version
+from cadpeek import clear_doc_cache, render, inspect, query, version
 
 
 def test_decode_chinese_and_rebar_via_rust(tmp_path: Path):
@@ -22,7 +22,7 @@ def test_decode_chinese_and_rebar_via_rust(tmp_path: Path):
     p = tmp_path / "decode.dxf"
     doc.saveas(str(p))
 
-    info = inspect_cad(p)
+    info = inspect(p)
     texts = [t["text"] for t in info.get("texts", [])]
     joined = " ".join(texts)
     assert "爆破" in joined
@@ -44,19 +44,19 @@ def test_ocs_mirrored_and_sdk_end_to_end(tmp_path: Path):
     dxf_path = tmp_path / "sample.dxf"
     doc.saveas(dxf_path)
 
-    info = inspect_cad(dxf_path)
+    info = inspect(dxf_path)
     bb = info["bbox"]
     assert 95 <= bb["xmin"] <= 105 and 515 <= bb["xmax"] <= 525, f"Mirrored OCS broke bbox: {bb}"
 
     jpg_path = tmp_path / "preview.jpg"
-    crop_cad(dxf_path, jpg_path)
+    render(dxf_path, jpg_path)
     assert jpg_path.stat().st_size > 2000
 
-    hits = query_entities(dxf_path, types=["TEXT"])
+    hits = query(dxf_path, types=["TEXT"])
     assert any("Φ(Ⅲ)20@150" in (e.get("text") or "") for e in hits.get("entities", []))
 
     pdf_out = tmp_path / "sample.pdf"
-    export_pdf(dxf_path, pdf_out)
+    render(dxf_path, pdf_out)
     assert pdf_out.exists() and pdf_out.stat().st_size > 1000
 
 

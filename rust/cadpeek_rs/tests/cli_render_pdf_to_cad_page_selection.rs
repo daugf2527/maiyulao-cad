@@ -1,10 +1,10 @@
 #![cfg(feature = "cli")]
-//! `render <in>.pdf -o <out>.dwg|.dxf` converts exactly one whole page (#898).
+//! `import-pdf <in>.pdf -o <out>.dwg|.dxf` converts exactly one whole page (#898).
 //!
 //! Positive cases check the page the JSON reports, the page that was really written (by geometry)
-//! and the `flow.trajectory` steps; negative cases check that a page or option the import cannot
-//! honour exits 2 before anything is written, instead of silently converting page 1 or the whole
-//! page.
+//! and the `flow.trajectory` steps; negative cases check that invalid page selections and
+//! unsupported options exit 2 before anything is written, and that `render` redirects PDF->CAD
+//! callers to `import-pdf`.
 
 use std::path::Path;
 
@@ -50,18 +50,18 @@ struct Run {
     stderr: String,
 }
 
-fn render(dir: &Path, pdf: &Path, out: &Path, extra: &[&str]) -> Run {
+fn import_pdf(dir: &Path, pdf: &Path, out: &Path, extra: &[&str]) -> Run {
     let trace = dir.join(format!(
         "{}.trace.jsonl",
         out.file_name().and_then(|n| n.to_str()).expect("out name")
     ));
-    let mut args = vec!["render", path_str(pdf), "-o", path_str(out), "--json"];
+    let mut args = vec!["import-pdf", path_str(pdf), "-o", path_str(out), "--json"];
     args.extend_from_slice(extra);
     let output = hermetic_cmd()
         .args(&args)
         .env("CADPEEK_TRACE_JSONL", &trace)
         .output()
-        .expect("run maiyulao-cad render");
+        .expect("run maiyulao-cad import-pdf");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let json = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
     let trace = std::fs::read_to_string(&trace)
@@ -137,7 +137,7 @@ fn pdf_to_cad_writes_the_requested_whole_page_for_dwg_and_dxf() {
 
     for ext in ["dwg", "dxf"] {
         let default_out = ws.path().join(format!("default.{ext}"));
-        let default = render(ws.path(), &pdf, &default_out, &[]);
+        let default = import_pdf(ws.path(), &pdf, &default_out, &[]);
         assert_eq!(default.code, Some(0), "default {ext}: {}", default.stderr);
         assert_eq!(default.json["page"], 1);
         assert_eq!(default.json["page_count"], 2);
@@ -151,7 +151,7 @@ fn pdf_to_cad_writes_the_requested_whole_page_for_dwg_and_dxf() {
 
         for (i, layout) in ["Page 2", "2", "page_2"].into_iter().enumerate() {
             let out = ws.path().join(format!("page2_{i}.{ext}"));
-            let run = render(ws.path(), &pdf, &out, &["--layout", layout]);
+            let run = import_pdf(ws.path(), &pdf, &out, &["--layout", layout]);
             assert_eq!(run.code, Some(0), "{layout} {ext}: {}", run.stderr);
             assert_eq!(run.json["page"], 2, "{layout} {ext}");
             let page2 = stroke_length(&out);
@@ -179,39 +179,50 @@ fn pdf_to_cad_refuses_pages_and_options_it_cannot_honour_without_writing() {
     let pdf = ws.path().join("pages.pdf");
     write_two_page_pdf(&pdf);
 
-    let cases: [(&str, &[&str]); 13] = [
+    let json_cases: [(&str, &[&str]); 6] = [
         ("page_3_out_of_range", &["--layout", "Page 3"]),
         ("page_0", &["--layout", "Page 0"]),
         ("bare_0", &["--layout", "0"]),
         ("page_x", &["--layout", "Page X"]),
         ("all", &["--layout", "all"]),
         ("model", &["--layout", "Model"]),
+    ];
+    let unknown_flag_cases: [(&str, &[&str]); 5] = [
         ("bbox", &["--layout", "Page 2", "--bbox", "0,0,1,1"]),
         ("norm", &["--layout", "Page 2", "--norm", "0,0,0.1,0.1"]),
-        ("bbox_bad", &["--layout", "Page 2", "--bbox", "bad"]),
-        ("norm_bad", &["--layout", "Page 2", "--norm", "bad"]),
         ("layer", &["--layout", "Page 2", "--layer", "A-WALL"]),
         ("grid", &["--layout", "Page 2", "--grid"]),
         ("save_context", &["--layout", "Page 2", "--save-context"]),
     ];
     for ext in ["dwg", "dxf"] {
-        for (case, extra) in cases {
+        for (case, extra) in json_cases {
             let out = ws.path().join(format!("{case}.{ext}"));
-            let run = render(ws.path(), &pdf, &out, extra);
+            let run = import_pdf(ws.path(), &pdf, &out, extra);
             assert_refused(&run, &out, &format!("{case} {ext}"));
             if case != "page_3_out_of_range" {
-                let want = if case.ends_with("_bad") { "INVALID_BBOX" } else { "INVALID_ARGS" };
-                assert_eq!(run.json["error_code"], want, "{case} {ext}: {}", run.json);
+                assert_eq!(run.json["error_code"], "INVALID_ARGS", "{case} {ext}: {}", run.json);
             }
+        }
+        for (case, extra) in unknown_flag_cases {
+            let out = ws.path().join(format!("{case}.{ext}"));
+            let run = import_pdf(ws.path(), &pdf, &out, extra);
+            assert_eq!(run.code, Some(2), "{case} {ext}: expected clap exit 2, stderr={}", run.stderr);
+            assert!(!out.exists(), "{case} {ext}: refused import must not write {}", out.display());
         }
     }
     assert!(
         !ws.path().join(".maiyulao-context.toml").exists(),
         "a refused import must not persist a context file"
     );
-    // The region refusal names why, so callers do not mistake it for a bad coordinate.
-    let out = ws.path().join("region_message.dwg");
-    let run = render(ws.path(), &pdf, &out, &["--layout", "Page 2", "--bbox", "0,0,1,1"]);
-    let message = run.json["message"].as_str().unwrap_or_default();
-    assert!(message.contains("does not crop"), "{message}");
+    // `render` no longer accepts PDF -> CAD output and directs callers to `import-pdf`.
+    let out = ws.path().join("redirect.dwg");
+    let output = hermetic_cmd()
+        .args(["render", path_str(&pdf), "-o", path_str(&out), "--json"])
+        .output()
+        .expect("run render redirect");
+    assert_eq!(output.status.code(), Some(2));
+    let json: Value = serde_json::from_slice(&output.stdout).expect("redirect json");
+    assert_eq!(json["error_code"], "INVALID_ARGS", "{json}");
+    assert!(json["message"].as_str().unwrap_or_default().contains("import-pdf"), "{json}");
+    assert!(!out.exists());
 }
