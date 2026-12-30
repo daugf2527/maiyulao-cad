@@ -12,7 +12,8 @@ use crate::drawing::{
     transforms::{unlocked_on_layout, validate_owner},
 };
 use crate::CadError;
-use acadrust::{CadDocument, EntityType};
+use acadrust::{CadDocument, EntityType, Vector3};
+use cad_kernel::ScaleContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +40,66 @@ const UNSUPPORTED: [&str; 5] = [
 
 /// Arrays longer than this are cut short in the before and after facts of the impact report.
 const FACT_LIMIT: usize = 32;
+
+/// Values that agree this far, relative to the extent of what is compared, are the same after
+/// another program wrote them.
+const SAME: f64 = 1e-9;
+/// Values that differ by no more than the round-off `writeback::close` allows for their own
+/// magnitude are the same however small the curve: the last bits a read back may change.
+const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
+
+/// Sameness of the coordinates of one curve or polyline, or of the values of one knot vector.
+/// The tolerance follows the extent of what is compared rather than its distance from 0, so a
+/// curve far from the origin keeps its fine detail and a tiny curve is not judged at the size of
+/// one unit.
+#[derive(Clone, Copy)]
+struct Coincide(f64);
+
+impl Coincide {
+    /// For values that run over `span`.
+    fn over(span: f64) -> Self {
+        Self(ScaleContext::relative_span_eps(span, SAME))
+    }
+
+    /// For points given by their coordinates: the longest side of their bounding box.
+    fn spanning<const N: usize>(points: impl IntoIterator<Item = [f64; N]>) -> Self {
+        let mut low = [f64::INFINITY; N];
+        let mut high = [f64::NEG_INFINITY; N];
+        for p in points {
+            for (axis, v) in p.into_iter().enumerate() {
+                if v.is_finite() {
+                    low[axis] = low[axis].min(v);
+                    high[axis] = high[axis].max(v);
+                }
+            }
+        }
+        let span = (0..N)
+            .map(|axis| high[axis] - low[axis])
+            .filter(|side| side.is_finite())
+            .fold(0.0, f64::max);
+        Self::over(span)
+    }
+
+    /// For points in space: the longest side of their bounding box.
+    fn of<'a>(points: impl IntoIterator<Item = &'a Vector3>) -> Self {
+        Self::spanning(points.into_iter().map(|p| [p.x, p.y, p.z]))
+    }
+
+    fn value(self, a: f64, b: f64) -> bool {
+        a.is_finite()
+            && b.is_finite()
+            && (a - b).abs() <= self.0.max(ROUND_OFF * a.abs().max(b.abs()))
+    }
+
+    fn point(self, a: &Vector3, b: &Vector3) -> bool {
+        self.value(a.x, b.x) && self.value(a.y, b.y) && self.value(a.z, b.z)
+    }
+
+    /// Whether two points in the plane of a polyline are at the same place.
+    fn at(self, a: [f64; 2], b: [f64; 2]) -> bool {
+        self.value(a[0], b[0]) && self.value(a[1], b[1])
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

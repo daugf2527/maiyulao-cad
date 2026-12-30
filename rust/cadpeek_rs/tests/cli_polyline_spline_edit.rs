@@ -1945,3 +1945,94 @@ fn fit_ends_that_differ_by_round_off_are_one_point_at_any_size_and_place() {
         assert_eq!(s.fit_points[4], s.fit_points[0], "{extreme:?}");
     }
 }
+
+/// An open square whose last vertex is at the place of the first one, up to `last`.
+fn back_to_start(extreme: (f64, f64), last: impl Fn(f64) -> f64) -> LwPolyline {
+    let square = [[10., 10.], [110., 10.], [110., 110.], [10., 10.]];
+    let mut points = square.map(|p| at(p, extreme));
+    points[3][0] = last(points[3][0]);
+    LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec())
+}
+
+#[test]
+fn a_last_vertex_that_repeats_the_first_up_to_round_off_goes_away_on_close_at_any_size_and_place(
+) {
+    for extreme in EXTREMES {
+        for format in FORMATS {
+            let case = format!("{format:?} {extreme:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let p = back_to_start(extreme, |x| ulps(x, 3));
+            let (doc, h) = one(EntityType::LwPolyline(p));
+            let src = save(dir.path(), doc, format);
+            let before = light(&read(&src), h);
+            assert_ne!(
+                before.vertices[3].location, before.vertices[0].location,
+                "{case}"
+            );
+            let (closed, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+            assert_eq!(
+                report["changes"][0]["removed_closing_vertex"], true,
+                "{case} {report}"
+            );
+            // Closed through the first vertex: no segment is left between the two copies.
+            let p = light(&read(&closed), h);
+            assert!(p.is_closed, "{case}");
+            assert_eq!(rows(&p), rows(&before)[..3].to_vec(), "{case}");
+            refused(
+                &src,
+                json!([set(
+                    h,
+                    json!({"closed": true, "vertex_edits": [{"index": 3, "bulge": 1}]})
+                )]),
+                "repeats the first",
+            );
+        }
+    }
+}
+
+#[test]
+fn a_last_vertex_apart_from_the_first_by_more_than_round_off_stays_on_close_at_any_size_and_place(
+) {
+    for extreme in EXTREMES {
+        // A millionth of the size of the polyline: far more than round-off, so a real segment.
+        let gap = 1e-6 * 100. * extreme.0;
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::LwPolyline(back_to_start(extreme, |x| x + gap)));
+        let src = save(dir.path(), doc, DXF);
+        let before = light(&read(&src), h);
+        let (closed, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+        assert_ne!(
+            report["changes"][0]["removed_closing_vertex"], true,
+            "{extreme:?} {report}"
+        );
+        let p = light(&read(&closed), h);
+        assert!(p.is_closed, "{extreme:?}");
+        assert_eq!(rows(&p), rows(&before), "{extreme:?}");
+    }
+}
+
+#[test]
+fn a_vertex_moved_onto_its_neighbour_up_to_round_off_is_refused_at_any_size_and_place() {
+    let route = [[10., 10.], [110., 10.], [110., 110.], [210., 110.]];
+    for extreme in EXTREMES {
+        let points = route.map(|p| at(p, extreme));
+        let p = LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec());
+        let (doc, h) = one(EntityType::LwPolyline(p));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, DXF);
+        let [x, y] = points[1];
+        let move_to = |to: [f64; 2]| {
+            json!([set(
+                h,
+                json!({"vertex_edits": [{"index": 2, "move": to}]})
+            )])
+        };
+        refused(&src, move_to([ulps(x, 3), y]), "zero length");
+        // A millionth of the size of the polyline away, it is a segment of its own.
+        let gap = 1e-6 * 100. * extreme.0;
+        let (out, _) = edit(&src, "near", move_to([x + gap, y]));
+        let p = light(&read(&out), h);
+        assert_eq!(p.vertices.len(), 4, "{extreme:?}");
+        assert_eq!(p.vertices[2].location, Vector2::new(x + gap, y), "{extreme:?}");
+    }
+}

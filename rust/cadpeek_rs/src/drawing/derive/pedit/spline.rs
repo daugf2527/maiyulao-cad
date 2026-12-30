@@ -1,64 +1,16 @@
 //! SPLINEDIT on a SPLINE. Fit points are interpolated by the same kernel code that `add` uses.
 //! A spline keeps its storage form: control points are computed again only if it has some.
-use super::{check_actions, finite, invalid, Action, ControlEdit, FitEdit, Outcome, Request};
+use super::{
+    check_actions, finite, invalid, Action, Coincide, ControlEdit, FitEdit, Outcome, Request, SAME,
+};
 use crate::{
     writeback::{close, close_tol},
     CadError,
 };
 use acadrust::{entities::Spline, Vector3};
-use cad_kernel::ScaleContext;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MAX_POINTS: usize = 4096;
-/// Values that agree this far, relative to the extent of what is compared, are the same after
-/// another program wrote them.
-const SAME: f64 = 1e-9;
-/// Values that differ by no more than the round-off `writeback::close` allows for their own
-/// magnitude are the same however small the curve: the last bits a read back may change.
-const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
-
-/// Sameness of the coordinates of one curve, or of the values of one knot vector. The tolerance
-/// follows the extent of what is compared rather than its distance from 0, so a curve far from
-/// the origin keeps its fine detail and a tiny curve is not judged at the size of one unit.
-#[derive(Clone, Copy)]
-struct Coincide(f64);
-
-impl Coincide {
-    /// For values that run over `span`.
-    fn over(span: f64) -> Self {
-        Self(ScaleContext::relative_span_eps(span, SAME))
-    }
-
-    /// For points: the longest side of their bounding box.
-    fn of<'a>(points: impl IntoIterator<Item = &'a Vector3>) -> Self {
-        let mut low = [f64::INFINITY; 3];
-        let mut high = [f64::NEG_INFINITY; 3];
-        for p in points {
-            for (axis, v) in [p.x, p.y, p.z].into_iter().enumerate() {
-                if v.is_finite() {
-                    low[axis] = low[axis].min(v);
-                    high[axis] = high[axis].max(v);
-                }
-            }
-        }
-        let span = (0..3)
-            .map(|axis| high[axis] - low[axis])
-            .filter(|side| side.is_finite())
-            .fold(0.0, f64::max);
-        Self::over(span)
-    }
-
-    fn value(self, a: f64, b: f64) -> bool {
-        a.is_finite()
-            && b.is_finite()
-            && (a - b).abs() <= self.0.max(ROUND_OFF * a.abs().max(b.abs()))
-    }
-
-    fn point(self, a: &Vector3, b: &Vector3) -> bool {
-        self.value(a.x, b.x) && self.value(a.y, b.y) && self.value(a.z, b.z)
-    }
-}
-
 /// Whether the last of `points` is at the place of the first one, judged at the size of them all.
 fn ends_meet(points: &[Vector3]) -> bool {
     match (points.first(), points.last()) {

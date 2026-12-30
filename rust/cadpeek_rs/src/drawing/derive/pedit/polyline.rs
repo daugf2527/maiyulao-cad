@@ -1,6 +1,8 @@
 //! PEDIT on an LWPOLYLINE or a 2D POLYLINE. A vertex carries the bulge and the widths of the
 //! segment that starts at it, so they stay with their segment.
-use super::{check_actions, finite, invalid, Action, Outcome, Request, Splice, VertexEdit};
+use super::{
+    check_actions, finite, invalid, Action, Coincide, Outcome, Request, Splice, VertexEdit,
+};
 use crate::CadError;
 use acadrust::{
     entities::{LwPolyline, LwVertex, Polyline2D, Vertex2D},
@@ -128,10 +130,24 @@ impl Outline {
         }
     }
 
+    /// The sameness of places along this outline, judged at its size rather than its place.
+    fn coincide(&self) -> Coincide {
+        Coincide::spanning(self.verts.iter().map(|v| v.at))
+    }
+
+    /// Whether the last vertex is at the place of the first one.
+    fn ends_meet(&self) -> bool {
+        match (self.verts.first(), self.verts.last()) {
+            (Some(first), Some(last)) => self.coincide().at(first.at, last.at),
+            _ => false,
+        }
+    }
+
     fn zero_segments(&self) -> usize {
         let n = self.verts.len();
+        let same = self.coincide();
         (0..self.segments())
-            .filter(|&i| self.verts[i].at == self.verts[(i + 1) % n].at)
+            .filter(|&i| same.at(self.verts[i].at, self.verts[(i + 1) % n].at))
             .count()
     }
 
@@ -392,7 +408,7 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
     let places = edit_vertices(outline, &req.vertex_edits)?;
     outline.closed = req.closed.unwrap_or(outline.closed);
     let n = outline.verts.len();
-    if outline.closed && !was_closed && n > 2 && outline.verts[0].at == outline.verts[n - 1].at {
+    if outline.closed && !was_closed && n > 2 && outline.ends_meet() {
         if shapes_last(outline, &req.vertex_edits, &places) {
             return Err(invalid(
                 "the last vertex repeats the first one and goes away on close, so it takes no bulge or width",
