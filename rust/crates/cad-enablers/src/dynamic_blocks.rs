@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use acadrust::document::DynamicBlockProperty;
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
     BlockEvalValue, BlockEvaluationGraph, BlockLookupAction, BlockLookupParameter,
@@ -20,7 +21,6 @@ use acadrust::objects::{
 use acadrust::tables::BlockRecord;
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
-use acadrust::document::DynamicBlockProperty;
 use acadrust::CadDocument;
 use cad_kernel::DynamicBlockIndex;
 
