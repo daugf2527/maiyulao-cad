@@ -6,16 +6,24 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
+use flate2::{Decompress, FlushDecompress, Status};
+use hayro_interpret::hayro_syntax::object::{Array, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
-use hayro_interpret::hayro_syntax::Pdf;
+use hayro_interpret::hayro_syntax::{Filter, Pdf};
 use hayro_interpret::kurbo::{Affine, Point, Rect};
 
 use crate::error_classify::CadError;
 
 /// Hard ceiling for PDF input files mapped or read into memory (256 MiB).
 pub(crate) const MAX_PDF_INGEST_BYTES: u64 = 256 * 1024 * 1024;
-/// Hard ceiling for a single decoded PDF page content stream (64 MiB).
+/// Hard ceiling for the private `MaiyulaoPlacementsV1` origin table that `pdf_origin` writes and
+/// reads back (64 MiB). Page content streams are not bound by it: they are admitted against the
+/// process working-set budget by [`preflight_page_content`] (#1008).
 pub(crate) const MAX_PDF_CONTENT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+/// Page dictionary key holding one content stream or an array of them (ISO 32000-2 §7.7.3.3).
+const CONTENTS_KEY: &[u8] = b"Contents";
+/// Fixed output window used to measure inflated content without materializing it.
+const INFLATE_COUNT_WINDOW: usize = 32 * 1024;
 /// Hard ceiling for nested graphics-state `q` pushes in a page content stream (`hayro#1392`).
 pub(crate) const MAX_PDF_Q_STACK_DEPTH: usize = 512;
 
@@ -127,19 +135,89 @@ fn is_pdf_delim_or_ws(b: u8) -> bool {
     )
 }
 
-/// Guard against `hayro-interpret` `Context::save_state()` unbounded `q` stack growth
-/// (`LaurenzV/hayro#1392`), which can abort via allocator OOM outside `catch_unwind`.
-pub(crate) fn preflight_page_q_depth(page: &Page<'_>) -> Result<(), CadError> {
-    let Some(stream) = page.page_stream() else {
-        return Ok(());
+/// Admit a page's decoded content against the process working-set budget, then guard against
+/// `hayro-interpret` `Context::save_state()` unbounded `q` stack growth (`LaurenzV/hayro#1392`),
+/// which can abort via allocator OOM outside `catch_unwind`.
+///
+/// `hayro-syntax` `Page::page_stream()` inflates every `/Contents` stream into one cached buffer
+/// with no size limit, so a fixed ceiling checked after that call neither stops a decompression
+/// bomb from allocating nor admits large legitimate pages such as our own krilla `render` output
+/// (#1008). The decoded size is measured first in a fixed window and charged to `memory_budget`;
+/// keep the returned reservation alive while the page is interpreted.
+pub(crate) fn preflight_page_content(
+    page: &Page<'_>,
+) -> Result<crate::memory_budget::Reservation<'static>, CadError> {
+    let decoded = page_content_decoded_len(page, crate::memory_budget::effective_limit())?;
+    let reservation = crate::memory_budget::reserve_typed("PDF page content stream", decoded)?;
+    if let Some(stream) = page.page_stream() {
+        scan_content_stream_q_depth(stream)?;
+    }
+    Ok(reservation)
+}
+
+/// Decoded length of a page's `/Contents`, mirroring `Page::page_stream()` (one separator byte
+/// after each array element, undecodable elements skipped) without retaining the bytes. Fails
+/// with a memory `ResourceLimitExceeded` naming the byte count once the total passes `cap`.
+pub(crate) fn page_content_decoded_len(page: &Page<'_>, cap: usize) -> Result<usize, CadError> {
+    let dict = page.raw();
+    let total = if let Some(stream) = dict.get::<Stream<'_>>(CONTENTS_KEY) {
+        stream_decoded_len(&stream, cap).unwrap_or(0)
+    } else if let Some(array) = dict.get::<Array<'_>>(CONTENTS_KEY) {
+        let mut total = 0usize;
+        for stream in array.filter_iter::<Stream<'_>>() {
+            if let Some(len) = stream_decoded_len(&stream, cap.saturating_sub(total)) {
+                total = total.saturating_add(len).saturating_add(1);
+            }
+            if total > cap {
+                break;
+            }
+        }
+        total
+    } else {
+        0
     };
-    if stream.len() > MAX_PDF_CONTENT_STREAM_BYTES {
+    if total > cap {
         return Err(CadError::resource_memory_limit(format!(
-            "PDF content stream is {} bytes, exceeding MAX_PDF_CONTENT_STREAM_BYTES ({MAX_PDF_CONTENT_STREAM_BYTES})",
-            stream.len()
+            "PDF page content stream decodes to at least {total} bytes, exceeding the {cap}-byte working-set budget"
         )));
     }
-    scan_content_stream_q_depth(stream)
+    Ok(total)
+}
+
+/// Decoded length of one content stream. `FlateDecode`, the encoding real writers (krilla,
+/// lopdf, Acrobat) emit and the only one that expands without a small fixed ratio, is counted in a
+/// fixed window; every other chain is decoded once by `hayro-syntax`, exactly as
+/// `Page::page_stream()` would. `None` mirrors a stream `hayro-syntax` cannot decode.
+fn stream_decoded_len(stream: &Stream<'_>, cap: usize) -> Option<usize> {
+    match stream.filters().as_slice() {
+        [Filter::FlateDecode] => inflated_len_capped(&stream.raw_data(), cap)
+            .or_else(|| stream.decoded_data().ok().map(|d| d.len())),
+        _ => stream.decoded_data().ok().map(|d| d.len()),
+    }
+}
+
+/// Count the bytes a zlib (RFC 1950) or bare DEFLATE (RFC 1951) payload inflates to, using a fixed
+/// window so a decompression bomb is measured without being materialized. Like `hayro-syntax`, it
+/// accepts a missing zlib wrapper and keeps the output produced before a truncated or corrupt tail.
+/// Stops as soon as more than `cap` bytes have been produced; `None` when nothing inflates.
+fn inflated_len_capped(raw: &[u8], cap: usize) -> Option<usize> {
+    let mut window = vec![0u8; INFLATE_COUNT_WINDOW];
+    [true, false].into_iter().find_map(|zlib_header| {
+        let mut inflater = Decompress::new(zlib_header);
+        loop {
+            let before = (inflater.total_in(), inflater.total_out());
+            let input = raw.get(usize::try_from(before.0).ok()?..)?;
+            let step = inflater.decompress(input, &mut window, FlushDecompress::None);
+            let produced = usize::try_from(inflater.total_out()).unwrap_or(usize::MAX);
+            let progressed = before != (inflater.total_in(), inflater.total_out());
+            match step {
+                Ok(Status::StreamEnd) => return Some(produced),
+                _ if produced > cap => return Some(produced),
+                Ok(_) if progressed => {}
+                _ => return (produced > 0).then_some(produced),
+            }
+        }
+    })
 }
 
 /// Scan raw PDF content-stream operator tokens outside comments, literal strings, hex strings,
@@ -443,6 +521,171 @@ pub(crate) fn is_near_white_rgb(rgb: [u8; 3]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    const MIB: usize = 1024 * 1024;
+
+    enum Enc {
+        Raw,
+        Zlib,
+        BareDeflate,
+    }
+
+    fn encode(data: &[u8], enc: &Enc) -> (Vec<u8>, &'static str) {
+        let level = flate2::Compression::fast();
+        match enc {
+            Enc::Raw => (data.to_vec(), ""),
+            Enc::Zlib => {
+                let mut e = flate2::write::ZlibEncoder::new(Vec::new(), level);
+                e.write_all(data).expect("zlib");
+                (e.finish().expect("zlib"), " /Filter /FlateDecode")
+            }
+            Enc::BareDeflate => {
+                let mut e = flate2::write::DeflateEncoder::new(Vec::new(), level);
+                e.write_all(data).expect("deflate");
+                (e.finish().expect("deflate"), " /Filter /FlateDecode")
+            }
+        }
+    }
+
+    /// One-page PDF whose `/Contents` is absent, one stream, or an array of streams.
+    fn one_page_pdf(contents: &[(&[u8], Enc)], as_array: bool) -> Pdf {
+        let refs: Vec<String> = (0..contents.len()).map(|i| format!("{} 0 R", i + 4)).collect();
+        let entry = match (contents.is_empty(), as_array) {
+            (true, _) => String::new(),
+            (false, true) => format!(" /Contents [{}]", refs.join(" ")),
+            (false, false) => format!(" /Contents {}", refs[0]),
+        };
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >>{entry} >>")
+                .into_bytes(),
+        ];
+        for (data, enc) in contents {
+            let (payload, filter) = encode(data, enc);
+            let mut obj = format!("<< /Length {}{filter} >>\nstream\n", payload.len()).into_bytes();
+            obj.extend_from_slice(&payload);
+            obj.extend_from_slice(b"\nendstream");
+            objects.push(obj);
+        }
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(obj);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1)
+                .as_bytes(),
+        );
+        Pdf::new(Arc::new(pdf)).expect("synthetic PDF parses")
+    }
+
+    fn page_stream_len(pdf: &Pdf) -> usize {
+        pdf.pages()[0].page_stream().map_or(0, <[u8]>::len)
+    }
+
+    #[test]
+    fn content_len_matches_page_stream_for_absent_empty_single_and_mixed_arrays() {
+        let body = b"0 0 m 10 10 l S\n".repeat(1000);
+        let cases: Vec<(Pdf, usize)> = vec![
+            (one_page_pdf(&[], false), 0),
+            (one_page_pdf(&[(&b""[..], Enc::Raw)], false), 0),
+            (one_page_pdf(&[(&b"q"[..], Enc::Zlib)], false), 1),
+            (one_page_pdf(&[(body.as_slice(), Enc::Zlib)], false), body.len()),
+            (one_page_pdf(&[(body.as_slice(), Enc::BareDeflate)], false), body.len()),
+            // Array elements are joined with one separator byte each, like `Page::page_stream()`.
+            (
+                one_page_pdf(
+                    &[(&b"q"[..], Enc::Raw), (body.as_slice(), Enc::Zlib), (&b"Q"[..], Enc::BareDeflate)],
+                    true,
+                ),
+                body.len() + 2 + 3,
+            ),
+        ];
+        for (pdf, expected) in cases {
+            let counted = page_content_decoded_len(&pdf.pages()[0], usize::MAX).expect("within budget");
+            assert_eq!(counted, expected);
+            assert_eq!(counted, page_stream_len(&pdf), "count must mirror hayro's decoded page stream");
+            let content_budget = preflight_page_content(&pdf.pages()[0]).expect("small page is admitted");
+            assert_eq!(content_budget.bytes(), expected, "reservation must charge exactly the decoded page stream");
+        }
+    }
+
+    #[test]
+    fn content_flate_bomb_is_rejected_with_byte_count_before_materialization() {
+        // 32 MiB of spaces deflates to ~32 KiB: a classic bomb shape.
+        let bomb = vec![b' '; 32 * MIB];
+        for enc in [Enc::Zlib, Enc::BareDeflate] {
+            let pdf = one_page_pdf(&[(bomb.as_slice(), enc)], false);
+            let err = page_content_decoded_len(&pdf.pages()[0], MIB).unwrap_err();
+            assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
+            let msg = err.message();
+            assert!(msg.contains("PDF page content stream decodes to at least"), "{msg}");
+            assert!(msg.contains(&format!("{MIB}-byte working-set budget")), "{msg}");
+            // Counting stops within one inflate window past the cap instead of inflating 32 MiB.
+            let counted: usize = msg
+                .split_whitespace()
+                .find_map(|w| w.parse().ok())
+                .expect("byte count in message");
+            assert!(counted > MIB && counted <= MIB + INFLATE_COUNT_WINDOW, "{msg}");
+
+            let err = crate::memory_budget::with_test_limit(4 * MIB, || {
+                preflight_page_content(&pdf.pages()[0]).unwrap_err()
+            });
+            assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
+            assert!(err.message().contains("bytes"), "{}", err.message());
+        }
+        // The cap is inclusive: a page decoding to exactly the budget is admitted.
+        let exact = vec![b' '; MIB];
+        let pdf = one_page_pdf(&[(exact.as_slice(), Enc::Zlib)], false);
+        assert_eq!(page_content_decoded_len(&pdf.pages()[0], MIB).expect("exact fit"), MIB);
+        assert!(page_content_decoded_len(&pdf.pages()[0], MIB - 1).is_err());
+    }
+
+    #[test]
+    fn content_admits_self_export_scale_page_beyond_legacy_64mib_cap() {
+        // krilla `render` writes a whole sheet into one FlateDecode stream (~240 B per visible
+        // entity); 70 MiB is past the removed fixed 64 MiB ceiling that rejected it (#1008).
+        let line = b"12.345 67.890 m 98.765 43.210 l S\n";
+        let body = line.repeat(70 * MIB / line.len() + 1);
+        assert!(body.len() > MAX_PDF_CONTENT_STREAM_BYTES);
+        let pdf = one_page_pdf(&[(body.as_slice(), Enc::Zlib)], false);
+        let content_budget = preflight_page_content(&pdf.pages()[0]).expect("large self-export page is admitted");
+        assert_eq!(content_budget.bytes(), body.len());
+        // The charge stays held while hayro materializes the same decoded stream.
+        assert_eq!(page_stream_len(&pdf), content_budget.bytes());
+    }
+
+    #[test]
+    fn content_preflight_keeps_q_depth_guard_including_across_array_elements() {
+        let depth = MAX_PDF_Q_STACK_DEPTH;
+        let balanced = format!("{}0 0 m 1 1 l S\n{}", "q ".repeat(depth), "Q ".repeat(depth));
+        let pdf = one_page_pdf(&[(balanced.as_bytes(), Enc::Zlib)], false);
+        let content_budget = preflight_page_content(&pdf.pages()[0]).expect("depth at the limit is admitted");
+        assert_eq!(content_budget.bytes(), balanced.len());
+        drop(content_budget);
+
+        let over = "q ".repeat(depth + 1);
+        let pdf = one_page_pdf(&[(over.as_bytes(), Enc::Zlib)], false);
+        let err = preflight_page_content(&pdf.pages()[0]).unwrap_err();
+        assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit);
+        assert!(err.message().contains("stack depth"), "{}", err.message());
+
+        // Nesting split across `/Contents` array elements still counts as one stack.
+        let (head, tail) = ("q ".repeat(depth / 2), "q ".repeat(depth / 2 + 1));
+        let pdf = one_page_pdf(&[(head.as_bytes(), Enc::Raw), (tail.as_bytes(), Enc::Zlib)], true);
+        let err = preflight_page_content(&pdf.pages()[0]).unwrap_err();
+        assert!(err.message().contains("stack depth"), "{}", err.message());
+    }
 
     #[test]
     fn q_depth_guard_rejects_flood_and_ignores_strings_comments_and_names() {

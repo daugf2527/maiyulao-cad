@@ -252,7 +252,7 @@ fn append_document_diagnostics(scene: &mut NormalizedScene, probe: &crate::Probe
     let blocked = scene.xref_issues.iter().filter(|i| matches!(
         i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
     )).count();
-    let model = scene.active_layout.eq_ignore_ascii_case("Model");
+    let model = scene.is_model_space;
     let probe = probe.for_layout(&scene.active_layout);
     if !model && !probe.pdf_layout_scales.is_empty() {
         // The root XRecord in a whole PDF describes page one, even on an NTS sheet.
@@ -345,7 +345,7 @@ pub(super) fn load_snapshot_with_hidden(
             Some(&mut deps), Some(&mut failures),
         );
         let mut scene = build_scene_with_diagnostics(
-            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+            &cached.doc, Some(path), &key.layout, auto_rotate, &[], &xrefs,
             Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);

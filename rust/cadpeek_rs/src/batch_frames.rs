@@ -3375,7 +3375,7 @@ fn assemble_split_frame_items(
                     layers: None,
                     physical: false,
                     stb_layers: None,
-                    shx_dir: None,
+                    shx_dir: opts.shx_dir,
                     lines_merge: false,
                 },
                 Some((frame.bbox[0], frame.bbox[1], frame.bbox[2], frame.bbox[3])),
@@ -3426,6 +3426,7 @@ fn finalize_split_frames_manifest(
     let frames_json = out_root.join("frames.json");
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
+    let mut ok = items.iter().all(|item| item.error.is_none());
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         match export_pdf_frame_crops(&PdfFrameCropsOpts {
@@ -3437,13 +3438,19 @@ fn finalize_split_frames_manifest(
             frames: pdf_frame_args,
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
+            shx_dir: opts.shx_dir,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
                 pdf_degraded_reasons = outcome.degraded_reasons.clone();
                 Some(all_pdf_str)
             }
-            Err(_) => None,
+            Err(e) => {
+                // A custom combined destination makes this legacy copy optional.
+                ok &= !opts.require_default_combined_pdf;
+                pdf_degraded_reasons.push(format!("frames_all.pdf: {e}"));
+                None
+            }
         }
     } else {
         None
@@ -3451,7 +3458,7 @@ fn finalize_split_frames_manifest(
 
     let frames_json_str = frames_json.to_string_lossy().into_owned();
     let outcome = SplitFramesOutcome {
-        ok: true,
+        ok,
         file: opts.path_str.to_string(),
         out_dir: opts.out_dir.to_string(),
         active_layout: detected.active_layout,
@@ -3624,6 +3631,10 @@ struct UnifiedPdfCtx<'a> {
     theme: &'a str,
     ctb_path: Option<&'a str>,
     font_path: Option<&'a str>,
+    /// Same SHX search directory the per-frame raster/PDF export uses, so a
+    /// custom combined PDF resolves the same compiled fonts and reports the
+    /// same `missing_shx_fonts(N)` diagnostics as `frames_all.pdf`.
+    shx_dir: Option<&'a str>,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3644,6 +3655,7 @@ impl UnifiedPdfCtx<'_> {
             frames,
             font_path: self.font_path,
             ctb_path: self.ctb_path,
+            shx_dir: self.shx_dir,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3654,6 +3666,11 @@ impl UnifiedPdfCtx<'_> {
 }
 
 /// Unified sheet-frame detection + optional JPEG/PDF export backed by `detect_frames_rs`.
+///
+/// `shx_dir` is the explicit SHX search directory (`--shx-dir`); `None` keeps the
+/// renderer's default SHX lookup (`MAIYULAO_SHX_DIR` / `CADPEEK_SHX_DIR`).
+/// It is honoured by every artifact of the run: per-frame JPG/PDF, `frames_all.pdf`
+/// and the custom combined PDF, together with their `missing_shx_fonts` diagnostics.
 #[allow(clippy::too_many_arguments)]
 pub fn export_frames_unified_rs(
     path_str: &str,
@@ -3667,6 +3684,7 @@ pub fn export_frames_unified_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let custom_pdf = export_pdf_path.filter(|s| !s.trim().is_empty());
     if let Some(target) = custom_pdf.filter(|s| Path::new(s).is_dir()) {
@@ -3681,6 +3699,7 @@ pub fn export_frames_unified_rs(
         theme,
         ctb_path,
         font_path,
+        shx_dir,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
@@ -3698,7 +3717,7 @@ pub fn export_frames_unified_rs(
             ctb_path,
             font_path,
             grid,
-            None,
+            shx_dir,
             default_combined_required,
         )?;
         let mut combined_pdf_path = split.combined_pdf_path.clone();
@@ -4162,6 +4181,7 @@ pub fn export_frames_unified_with_cad_rs(
     ctb_path: Option<&str>,
     font_path: Option<&str>,
     grid: bool,
+    shx_dir: Option<&str>,
 ) -> Result<UnifiedFramesOutcome, String> {
     let mut outcome = export_frames_unified_rs(
         path_str,
@@ -4175,6 +4195,7 @@ pub fn export_frames_unified_with_cad_rs(
         ctb_path,
         font_path,
         grid,
+        shx_dir,
     )?;
 
     let Some(cad_dir_str) = export_cad_dir.filter(|s| !s.trim().is_empty()) else {
@@ -7324,6 +7345,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(res.frame_count, 2);
