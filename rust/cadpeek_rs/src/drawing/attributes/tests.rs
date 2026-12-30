@@ -88,7 +88,7 @@ fn insert_metrics_preserve_tilt_and_mirror_policy() {
 fn insert_metrics_reject_overflow_before_creating_a_child() {
     let mut attr = AttributeEntity::simple("ID", "A");
     let ins = Insert::new("PART", Vector3::ZERO).with_scale(1., f64::MAX, 1.);
-    assert!(place_attribute(&mut attr, &ins, false).is_err());
+    assert!(place_attribute(&mut attr, &ins, &CadDocument::new()).is_err());
 }
 
 #[test]
@@ -457,4 +457,92 @@ fn template_start_recovers_through_the_scaled_insert_frame_932() {
     ins.attributes[0].set_value("AAAA");
     let ins = ins.with_scale(1., f64::MAX, 1.);
     assert!(template_starts(&doc, &ins, &values).is_empty());
+}
+
+/// The ATTRIB a block with one `h`/`v` ATTDEF shows in an INSERT mirrored in X.
+fn mirrored_child(
+    h: HorizontalAlignment,
+    v: VerticalAlignment,
+    flags: i16,
+    [start, anchor]: [Vector3; 2],
+    mirror_text: bool,
+) -> AttributeEntity {
+    let mut doc = CadDocument::new();
+    doc.header.mirror_text = mirror_text;
+    let mut block = BlockRecord::new("PART");
+    block.handle = doc.allocate_handle();
+    // Two CJK glyphs: the estimate advances two text heights, 8 units.
+    let mut def = AttributeDefinition::new("ID".into(), "ID".into(), "标签".into())
+        .with_position(start)
+        .with_height(4.);
+    def.set_alignment(h, v);
+    def.alignment_point = anchor;
+    def.text_generation_flags = flags;
+    def.common.owner_handle = block.handle;
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+    let mut ins = Insert::new("PART", Vector3::ZERO).with_scale(-1., 1., 1.);
+    attach(&mut doc, &mut ins, Values::new()).unwrap();
+    ins.attributes.remove(0)
+}
+
+/// MIRRTEXT 0 keeps text readable and moves it by its advance. The stored group 10
+/// to group 11 offset calibrates that advance (10 here, where the estimate says
+/// 8), so a justified start keeps its share of it before the mirrored anchor.
+#[test]
+fn readable_mirror_keeps_the_calibrated_advance_before_group_11_932() {
+    use HorizontalAlignment::{Center, Middle, Right};
+    use VerticalAlignment::Baseline;
+    let p = |x: f64, y: f64| Vector3::new(x, y, 0.);
+    let anchor = p(10., 0.);
+    let cases = [
+        // (72, 73, flags, group 10 in the block, readable group 10, group 11)
+        (Center, Baseline, 0, p(5., 0.), p(-15., 0.), p(-10., 0.)),
+        (Middle, Baseline, 0, p(5., -2.), p(-15., -2.), p(-10., 0.)),
+        // Right covers the mirrored box, so its end moves to the old start.
+        (Right, Baseline, 0, p(0., 0.), p(-10., 0.), p(0., 0.)),
+        // Backwards (flag 2) runs the advance from group 10 towards -X.
+        (Center, Baseline, 2, p(15., 0.), p(-5., 0.), p(-10., 0.)),
+    ];
+    for (h, v, flags, start, readable, end) in cases {
+        let a = mirrored_child(h, v, flags, [start, anchor], false);
+        assert_eq!(a.text_generation_flags & 2, flags & 2, "{h:?} {flags}");
+        assert!(near(a.insertion_point, readable), "{h:?} {flags}: {:?}", a.insertion_point);
+        assert!(near(a.alignment_point, end), "{h:?} {flags}: {:?}", a.alignment_point);
+        // The readable start still sits at the justification's share of the advance.
+        let sign = if flags & 2 != 0 { -1. } else { 1. };
+        let offset = (a.alignment_point.x - a.insertion_point.x) * sign;
+        let share = attrib_justification(h, v).align_x;
+        assert!((offset - share * 10.).abs() < 1e-9, "{h:?} {flags}: {offset}");
+        // MIRRTEXT 1 reflects the glyphs instead and moves neither point.
+        let reflected = mirrored_child(h, v, flags, [start, anchor], true);
+        assert_eq!(reflected.text_generation_flags & 2, (flags ^ 2) & 2, "{h:?}");
+        assert!(near(reflected.insertion_point, p(-start.x, start.y)), "{h:?} {flags}");
+        assert!(near(reflected.alignment_point, p(-anchor.x, 0.)), "{h:?} {flags}");
+    }
+}
+
+/// Without a stored offset (Left, or both groups at the anchor) the advance is the
+/// deterministic estimate at the entity's own height, never acadrust's 0.6 per glyph.
+/// A Left ATTRIB anchored at group 11 keeps group 11 on the start's side of the text.
+#[test]
+fn readable_mirror_moves_a_left_attribute_and_its_anchor_by_the_estimate_932() {
+    use HorizontalAlignment::Left;
+    use VerticalAlignment::{Baseline, Bottom, Middle, Top};
+    let p = |x: f64, y: f64| Vector3::new(x, y, 0.);
+    let estimate = cad_kernel::estimate_cad_text_width("标签", 4., 1.);
+    assert!((estimate - 8.).abs() < 1e-9, "{estimate}");
+    for (v, below) in [(Top, 4.), (Middle, 2.), (Bottom, 0.)] {
+        let a = mirrored_child(Left, v, 0, [p(10., -below), p(10., 0.)], false);
+        assert!(near(a.insertion_point, p(-18., -below)), "{v:?}: {:?}", a.insertion_point);
+        assert!(near(a.alignment_point, p(-18., 0.)), "{v:?}: {:?}", a.alignment_point);
+        // MIRRTEXT 1 keeps both points where the reflection puts them.
+        let reflected = mirrored_child(Left, v, 0, [p(10., -below), p(10., 0.)], true);
+        assert!(near(reflected.insertion_point, p(-10., -below)), "{v:?}");
+        assert!(near(reflected.alignment_point, p(-10., 0.)), "{v:?}");
+    }
+    // Left/Baseline has no group 11 to carry.
+    let a = mirrored_child(Left, Baseline, 0, [p(10., 0.), Vector3::ZERO], false);
+    assert!(near(a.insertion_point, p(-18., 0.)), "{:?}", a.insertion_point);
+    assert_eq!(a.alignment_point, Vector3::ZERO);
 }

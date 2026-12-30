@@ -177,10 +177,27 @@ fn mirrored_rotated_insert_scales_the_local_start_once() {
         "scale_x":-2, "scale_y":3, "rotation_deg":90, "attributes":{"CENTER":"A"}
     }]);
     let added = edit(&src, &dir.path().join("placed.dwg"), ops);
+    assert!(!added.header.mirror_text, "the template keeps MIRRTEXT 0");
     let ins = added.entities().find_map(cad_kernel::as_insert).unwrap();
-    let center = ins.attributes.iter().find(|a| a.tag == "CENTER").unwrap();
+    let tag = |t: &str| ins.attributes.iter().find(|a| a.tag == t).unwrap();
+    // The block frame scales "A" to height 30 and group 41 2/3, an advance of
+    // 16 by the template's own calibration. MIRRTEXT 0 keeps it readable along
+    // +Y, so its start sits half that advance before group 11, and 15 to the
+    // right of it: the start's -5 below the baseline, scaled by 3 and turned.
+    let center = tag("CENTER");
+    assert_eq!(center.text_generation_flags & 2, 0);
     assert_eq!(center.alignment_point, ins.insert_point);
-    assert_eq!(center.insertion_point, Vector3::new(10_000_015., 10_000_008., 0.));
+    assert_eq!(center.insertion_point, Vector3::new(10_000_015., 9_999_992., 0.));
+    // A readable Right default covers the mirrored box: its start takes the
+    // place of group 11 and group 11 moves to the far end of the 32-unit advance.
+    let right = tag("RIGHT");
+    assert_eq!(right.insertion_point, Vector3::new(10_000_015., 10_000_000., 0.));
+    assert_eq!(right.alignment_point, Vector3::new(10_000_000., 10_000_032., 0.));
+    // Left has no stored advance, so it moves by the deterministic estimate.
+    let advance = cad_kernel::estimate_cad_text_width("AA", 30., 2. / 3.);
+    let left = tag("LEFT").insertion_point;
+    assert!((left.x - 10_000_015.).abs() < 1e-6, "{left:?}");
+    assert!((left.y - (10_000_016. - advance)).abs() < 1e-6, "{left:?} {advance}");
 }
 
 #[test]

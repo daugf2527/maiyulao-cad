@@ -78,6 +78,58 @@ fn regenerated_scale(
     (width_factor, height)
 }
 
+/// The advance of `value` in text heights at width factor 1. Use the same
+/// deterministic relative advances as scene geometry: a STYLE may name a font
+/// that is unavailable or substituted on the writing host.
+fn relative_advance(
+    decode: &crate::decode_ctx::DocDecodeCtx,
+    style: Option<&acadrust::tables::TextStyle>,
+    value: &str,
+) -> f64 {
+    let font = style.map_or("", |s| s.font_file.as_str());
+    let text = decode.decode_text(value, font);
+    cad_kernel::estimate_cad_text_width(&text, 1., 1.)
+}
+
+/// The advance, in the entity's own units, a reader regenerates `attr`'s value
+/// with. When group 11 holds part of the advance before it, the stored offset
+/// from group 10 carries the drawing's own font calibration, as in
+/// `anchored_start`; otherwise the deterministic estimate at the entity's own
+/// group 40 and group 41 (`regenerated_scale`). `None` when the advance does not
+/// run along the baseline: a vertical STYLE or a multiline attribute.
+fn regenerated_advance(doc: &CadDocument, attr: &AttributeEntity) -> Option<f64> {
+    use crate::writeback::close;
+    if attr.is_multiline || attr.embedded_mtext.is_some() {
+        return None;
+    }
+    let style = doc.text_styles.get(&attr.text_style);
+    if style.is_some_and(|s| s.is_vertical) {
+        return None;
+    }
+    // Text generation flag 2 runs the advance backwards from group 10.
+    let direction = if attr.text_generation_flags & 2 != 0 {
+        -1.
+    } else {
+        1.
+    };
+    let (start, anchor) = (attr.insertion_point, attr.alignment_point);
+    if let Some(justification) = anchor_fraction(attr) {
+        let (sin, cos) = attr.rotation.sin_cos();
+        let delta = anchor - start;
+        let advance = direction * (delta.x * cos + delta.y * sin) / justification.align_x;
+        // Coincident points and a purely vertical offset carry no advance.
+        let coincident = close(start.x, anchor.x) && close(start.y, anchor.y);
+        let vertical_only = close(delta.x * cos, -delta.y * sin);
+        if !coincident && !vertical_only && advance.is_finite() && advance > 0. {
+            return Some(advance);
+        }
+    }
+    let (wf, height) = regenerated_scale(style, attr);
+    let decode = crate::decode_ctx::DocDecodeCtx::from_code_page(&doc.header.code_page);
+    let advance = relative_advance(&decode, style, &attr.value) * height * wf;
+    (advance.is_finite() && advance >= 0.).then_some(advance)
+}
+
 /// Group 11 is the anchor, but a DWG reader may draw from the cached group 10
 /// until the first edit. Replace the component along the text baseline, and
 /// keep the one across it: the original offset carries the drawing's own font
@@ -100,15 +152,8 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
     // Group 11 above group 10, across the baseline.
     let rise = delta.y * cos - delta.x * sin;
     let decode = crate::decode_ctx::DocDecodeCtx::from_code_page(&doc.header.code_page);
-    let font = style.map_or("", |s| s.font_file.as_str());
-    let advance = |value: &str| {
-        let text = decode.decode_text(value, font);
-        cad_kernel::estimate_cad_text_width(&text, 1., 1.)
-    };
-    // Use the same deterministic relative advances as scene geometry. A STYLE
-    // may name a font that is unavailable or substituted on the writing host.
-    let before = advance(old);
-    let after = advance(new);
+    let before = relative_advance(&decode, style, old);
+    let after = relative_advance(&decode, style, new);
     // A purely vertical displacement may project to round-off at a rotated baseline.
     let vertical_only = crate::writeback::close(delta.x * cos, -delta.y * sin);
     // Writers such as ezdxf store the anchor in both groups. That start has
@@ -165,7 +210,7 @@ fn placed(
     let base = cad_kernel::block_base_point(doc, &ins.block_name);
     attr.insertion_point = anchored_start(doc, &attr, &def.default_value, &attr.value) - base;
     attr.alignment_point = attr.alignment_point - base;
-    place_attribute(&mut attr, ins, doc.header.mirror_text)?;
+    place_attribute(&mut attr, ins, doc)?;
     if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
         attr.alignment_point = Vector3::ZERO;
     }
@@ -324,7 +369,7 @@ fn scale_text(attr: &mut AttributeEntity, sx: f64, sy: f64) {
 fn place_attribute(
     attr: &mut AttributeEntity,
     ins: &Insert,
-    mirror_text: bool,
+    doc: &CadDocument,
 ) -> Result<(), crate::CadError> {
     use acadrust::{
         entities::{Entity, MirrorOptions},
@@ -347,13 +392,30 @@ fn place_attribute(
         } else {
             Vector3::UNIT_X
         };
+        let mirror = Transform::from_mirror_line(Vector3::ZERO, axis);
+        // With MIRRTEXT 0 readable text moves by its whole advance to cover the
+        // mirrored box. Give it the advance `anchored_start` and scene geometry
+        // use, not acadrust's generic per-glyph estimate, or a justified start
+        // no longer sits at its share of the advance from group 11.
+        let text_width = regenerated_advance(doc, attr);
+        let (start, anchor) = (attr.insertion_point, attr.alignment_point);
         attr.apply_mirror_with_options(
-            &Transform::from_mirror_line(Vector3::ZERO, axis),
+            &mirror,
             MirrorOptions {
-                mirror_text,
+                mirror_text: doc.header.mirror_text,
+                text_width,
                 ..Default::default()
             },
         );
+        // Left text with a top, middle or bottom anchor hangs from group 11, so
+        // group 11 follows the readable start along the baseline, as TEXT does
+        // in the MIRROR operation. Otherwise the box is drawn on the far side.
+        let justification =
+            attrib_justification(attr.horizontal_alignment, attr.vertical_alignment);
+        if justification.anchor_is_alignment_point && justification.align_x == 0. {
+            attr.alignment_point =
+                mirror.apply(anchor) + (attr.insertion_point - mirror.apply(start));
+        }
         attr.oblique_angle = -attr.oblique_angle;
     }
     attr.apply_insert_transform(ins.insert_point, Vector3::new(1., 1., 1.), rotation);
