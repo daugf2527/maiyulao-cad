@@ -195,27 +195,17 @@ fn anchored_start(doc: &CadDocument, attr: &AttributeEntity, old: &str, new: &st
     }
 }
 
-/// The ATTRIB an INSERT shows for `def`: the value's start is anchored in
-/// definition coordinates, then the text frame follows the INSERT through
-/// `place_attribute`, the one transform `attach` and `template_starts` share, so a
-/// recovered start is compared against exactly the child `attach` would write.
+/// The ATTRIB an INSERT of `doc` shows for `def`: `derived_attribute` off the
+/// block's own base point, in `doc` itself, so a recovered start is compared
+/// against exactly the child `attach` would write.
 fn placed(
     doc: &CadDocument,
     ins: &Insert,
     def: &AttributeDefinition,
     value: Option<String>,
 ) -> Result<AttributeEntity, crate::CadError> {
-    let mut attr = AttributeEntity::from_definition(def, value);
-    // Adjust in definition coordinates, before the signed INSERT transform.
     let base = cad_kernel::block_base_point(doc, &ins.block_name);
-    attr.insertion_point = anchored_start(doc, &attr, &def.default_value, &attr.value) - base;
-    attr.alignment_point = attr.alignment_point - base;
-    place_attribute(&mut attr, ins, doc)?;
-    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
-        attr.alignment_point = Vector3::ZERO;
-    }
-    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
-    Ok(attr)
+    derived_attribute(doc, def, value, base, ins)
 }
 
 /// A file written before #932 can still have the default start with a different
@@ -344,6 +334,48 @@ pub(super) fn attach(
         fresh_identity(doc, ins);
     }
     Ok(())
+}
+
+/// The ATTRIB `attach` derives from one definition for `ins` in `doc`: the
+/// value's start is anchored in definition coordinates (`anchored_start`), the
+/// definition is taken off the block base point, then placed along its own text
+/// axes by the INSERT transform (`place_attribute`). `doc` supplies MIRRTEXT and
+/// the text styles and code page the value's advance is regenerated with. An
+/// error is the same refusal `attach` reports, so no child is created.
+/// Decompile checks source instances against this same derivation in the
+/// document replay creates, because replaying `d.insert(..., { attrs })` can
+/// restore nothing else (#1013).
+pub(crate) fn derived_attribute(
+    doc: &CadDocument,
+    d: &AttributeDefinition,
+    value: Option<String>,
+    block_bp: Vector3,
+    ins: &Insert,
+) -> Result<AttributeEntity, crate::CadError> {
+    let mut attr = AttributeEntity::from_definition(d, value);
+    // Adjust in definition coordinates, before the signed INSERT transform.
+    attr.insertion_point = anchored_start(doc, &attr, &d.default_value, &attr.value) - block_bp;
+    attr.alignment_point = attr.alignment_point - block_bp;
+    place_attribute(&mut attr, ins, doc)?;
+    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
+        attr.alignment_point = Vector3::ZERO;
+    }
+    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+    Ok(attr)
+}
+
+/// The document `cad.Drawing` creates before any decompiled code runs.
+/// Decompile emits no MIRRTEXT, so replay attaches each ATTRIB of a mirrored
+/// INSERT under this document's MIRRTEXT and regenerates its value with this
+/// document's code page.
+pub(crate) fn created_document() -> CadDocument {
+    CadDocument::new()
+}
+
+/// MIRRTEXT of the document `cad.Drawing` creates.
+#[cfg(test)]
+pub(crate) fn created_mirror_text() -> bool {
+    created_document().header.mirror_text
 }
 
 // Decompose the scaled text frame, before rotating it with the INSERT. The

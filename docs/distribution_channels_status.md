@@ -2,6 +2,7 @@
 
 > 版本以 GitHub [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 与 `scripts/ci/sync_versions.py --check` 为准（当前工作区 `v13.5.0`；旧版 `v11.4.0` / `v12.4.0` 等网页缓存已过期）。其他渠道保留历史快照，未随本次同步重新验证。
 > 配合发版操作指南使用：[release_and_marketplace_sync.md](./release_and_marketplace_sync.md)
+> 各渠道实时跟版状态请运行 `python3 scripts/channel_version_watch.py --tag vX.Y.Z` 查询；本表只记录渠道机制与人工渠道快照。
 > 推荐 Agent / 绘图入口：使用 JS 编译器 `maiyulao-cad eval --file <script.js>`（或默认 MCP `cad_eval`）；旧 JSON `annotate --create` 仍保留兼容但不再作为主入口。
 
 ---
@@ -15,7 +16,7 @@
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |
 | **Docker** | ✅ 已配置 | — | `Dockerfile` | 本地按需构建镜像（约 80 MB 无头运行镜像） |
-| **npm** (`maiyulao-cad`) | ❌ 未上架 | — | `package.json`, `npm/`, `.github/workflows/release.yml` | 包装脚本与 Workflow 已就绪，需配置 `NPM_TOKEN` 并启用发布开关 |
+| **npm** (`maiyulao-cad`) | ✅ 已上架（2026-12-30 实测） | [当前版本](https://www.npmjs.com/package/maiyulao-cad) | `package.json`, `npm/`, `.github/workflows/release.yml` | 由 `ENABLE_NPM_PUBLISH` 开关控制；跟版状态以 `scripts/channel_version_watch.py` 实测为准 |
 | **crates.io** (`maiyulao-cad`) | ❌ 未上架 | — | `rust/cadpeek_rs/Cargo.toml`, `.github/workflows/release.yml` | Workflow 已就绪，需配置 `CARGO_REGISTRY_TOKEN` |
 
 ---

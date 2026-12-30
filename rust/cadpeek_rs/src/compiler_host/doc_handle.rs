@@ -583,21 +583,21 @@ impl OpenDocHandle {
                 let s_opts = args.get(1).and_then(Value::as_object);
                 super::pdf_import::save_doc_as_in_process(self, &out_path, s_opts)
             }
-            "note" => {
+            "annotate" => {
                 let out_raw = args
                     .first()
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "InvalidArgs: note(out, notes, opts?) requires output path".to_owned())?;
+                    .ok_or_else(|| "InvalidArgs: annotate(out, notes, opts?) requires output path".to_owned())?;
                 let notes_val = args
                     .get(1)
-                    .ok_or_else(|| "InvalidArgs: note(out, notes, opts?) requires notes array".to_owned())?;
+                    .ok_or_else(|| "InvalidArgs: annotate(out, notes, opts?) requires notes array".to_owned())?;
                 let out_path = resolve_path(out_raw)?;
                 self.dispatch_in_view(args.get(2).and_then(Value::as_object), |o| {
                     super::call_note_in_process(&self.path_str, &out_path.to_string_lossy(), notes_val, Some(o))
                 })
             }
             _ => Err(format!(
-                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, lineage, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, segmentRelations, viewports, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, note (call cad.dts() for signatures)"
+                "TypeError: DrawingDoc has no method '{method}'. Available methods: summary, hiddenLayers, snapshotVersion, entities, rawEntities, lineage, texts, dimensions, inserts, loops, pointInLoop, segments, duplicateSegments, segmentRelations, viewports, decompile, decompileIR, beginEdit, inspect, query, measure, audit, render, saveAs, annotate (call cad.help('DrawingDoc') for signatures)"
             )),
         }
     }

@@ -21,7 +21,7 @@ fn eval(script: &str) -> Result<Value, String> {
 fn edit_adds_every_entity_of_a_stroke_and_a_split_hatch() {
     let got = eval(
         r#"
-const outline = cad.path([0, 0]).lineTo([100, 0]).cubicTo([150, 0], [150, 50], [100, 50]).lineTo([0, 50]);
+const outline = new cad.Path([0, 0]).lineTo([100, 0]).cubicTo([150, 0], [150, 50], [100, 50]).lineTo([0, 50]);
 const rect = [[0, 100], [100, 100], [100, 110], [0, 110]];
 const cut = [[40, 90], [60, 90], [60, 120], [40, 120]];
 const split = cad.booleanPolygons("difference", rect, cut);

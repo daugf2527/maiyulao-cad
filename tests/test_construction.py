@@ -24,7 +24,7 @@ def test_foreign_dxf_renumber_and_place_from_nonzero_base(tmp_path):
     original = doc.modelspace().add_blockref("Door", (0, 0))
     original.add_auto_attribs({"NO": "D1"})
     doc.saveas(src)
-    r = cadpeek.query_entities(src, types=["INSERT"])
+    r = cadpeek.query(src, types=["INSERT"])
     ops = [
         {"op": "set", "handle_hex": original.dxf.handle, "attributes": {"NO": "D2"}},
         {
@@ -36,7 +36,7 @@ def test_foreign_dxf_renumber_and_place_from_nonzero_base(tmp_path):
             "attributes": {"NO": "D3"},
         },
     ]
-    cadpeek.edit_drawing(
+    cadpeek.edit(
         src, {"snapshot_version": r["snapshot_version"], "operations": ops}, out
     )
     a, b = ezdxf.readfile(out).modelspace()
@@ -58,8 +58,8 @@ def test_mirrored_door_gets_independent_children(tmp_path, ext):
         {"op": "set", "ref": "copy", "attributes": {"NUMBER": "R"}},
     ]
     p = tmp_path / f"mirror.{ext}"
-    r = cadpeek.create_drawing(spec, p)
-    rows = cadpeek.query_entities(p, types=["INSERT"], auto_rotate=False)["instances"]
+    r = cadpeek.create(spec, p)
+    rows = cadpeek.query(p, types=["INSERT"], auto_rotate=False)["instances"]
     assert r["entities_created"] == len(rows) == 2
     original, mirrored = sorted(rows, key=lambda row: row["x"])
     assert original["attribs"]["NUMBER"] == "D-01"
@@ -97,7 +97,7 @@ def test_independent_door_numbers(tmp_path, ext):
     assert edited["readback_verified"] and not edited["entities"]
     assert edited["changes"][0]["result_handles"] == [ids[4]]
     for path in (src, out):
-        rows = cadpeek.query_entities(path, types=["INSERT"], auto_rotate=False)[
+        rows = cadpeek.query(path, types=["INSERT"], auto_rotate=False)[
             "instances"
         ]
         assert len(rows) == 6
@@ -150,17 +150,17 @@ def test_nested_and_rotated_placements(tmp_path, ext):
         {"type": "insert", "block": "Bay", "at": [x, 0]} for x in [0, 3000]
     ]
     src = tmp_path / f"bay.{ext}"
-    r = cadpeek.create_drawing(spec, src)
+    r = cadpeek.create(spec, src)
     assert (
-        cadpeek.query_entities(src, types=["DIMENSION"], count_only=True)["total"] == 2
+        cadpeek.query(src, types=["DIMENSION"], count_only=True)["total"] == 2
     )
-    rows = cadpeek.query_entities(src, types=["INSERT"], auto_rotate=False)["instances"]
+    rows = cadpeek.query(src, types=["INSERT"], auto_rotate=False)["instances"]
     children = [e for e in rows if e["block_name"] == "DOOR_900"]
     assert sorted(e["x"] for e in children) == [10, 3010]
     assert len({e["handle_hex"] for e in children}) == 1
     out = tmp_path / f"bad.{ext}"
     with pytest.raises(ValueError, match="top-level"):
-        cadpeek.edit_drawing(
+        cadpeek.edit(
             src,
             {
                 "snapshot_version": r["snapshot_version"],
@@ -186,7 +186,7 @@ def test_nested_and_rotated_placements(tmp_path, ext):
 @pytest.mark.parametrize("ext", ["dwg", "dxf"])
 def test_corner_break_mirror_chain(tmp_path, ext):
     src, out = tmp_path / f"corner.{ext}", tmp_path / f"parts.{ext}"
-    r = cadpeek.create_drawing(
+    r = cadpeek.create(
         {
             "units": "mm",
             "entities": [line("x", [0, 0], [10, 0]), line("y", [10, 0], [10, 8])],
@@ -231,7 +231,7 @@ def test_corner_break_mirror_chain(tmp_path, ext):
     )
     assert len(result["entities"]) == 5
     assert result["changes"][1]["removed_length"] == pytest.approx(2)
-    assert cadpeek.query_entities(out, group_by="type")["groups"] == [
+    assert cadpeek.query(out, group_by="type")["groups"] == [
         {"type": "ARC", "count": 2},
         {"type": "LINE", "count": 5},
     ]
@@ -276,7 +276,7 @@ def test_chamfer_and_zero_radius_preserve_source_direction(tmp_path):
             },
         ],
     }
-    r = cadpeek.create_drawing(spec, p)
+    r = cadpeek.create(spec, p)
     assert r["entities_created"] == 5
     a, b, c, d, edge = ezdxf.readfile(p).modelspace()
     assert a.dxf.start == edge.dxf.start == (-2, 0, 0)
@@ -301,5 +301,5 @@ def test_ambiguous_or_invalid_batch_is_not_published(tmp_path, operation):
     spec["entities"].extend([line("a", [-5, 0], [5, 0]), line("b", [0, -5], [0, 5])])
     spec["operations"].append(operation)
     with pytest.raises(ValueError, match="operations"):
-        cadpeek.create_drawing(spec, tmp_path / "bad.dxf")
+        cadpeek.create(spec, tmp_path / "bad.dxf")
     assert not list(tmp_path.iterdir())

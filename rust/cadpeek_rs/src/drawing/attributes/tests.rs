@@ -8,6 +8,10 @@ use acadrust::{
 };
 
 fn placed(sx: f64, sy: f64, degrees: f64, mirror: bool) -> AttributeEntity {
+    placed_value(sx, sy, degrees, mirror, Values::new())
+}
+
+fn placed_value(sx: f64, sy: f64, degrees: f64, mirror: bool, values: Values) -> AttributeEntity {
     let mut doc = CadDocument::new();
     doc.header.mirror_text = mirror;
     let mut block = BlockRecord::new("PART");
@@ -24,7 +28,7 @@ fn placed(sx: f64, sy: f64, degrees: f64, mirror: bool) -> AttributeEntity {
     let mut ins = Insert::new("PART", Vector3::new(20., 30., 0.))
         .with_scale(sx, sy, 1.)
         .with_rotation(std::f64::consts::FRAC_PI_2);
-    attach(&mut doc, &mut ins, Values::new()).unwrap();
+    attach(&mut doc, &mut ins, values).unwrap();
     ins.attributes.remove(0)
 }
 
@@ -545,4 +549,199 @@ fn readable_mirror_moves_a_left_attribute_and_its_anchor_by_the_estimate_932() {
     let a = mirrored_child(Left, Baseline, 0, [p(10., 0.), Vector3::ZERO], false);
     assert!(near(a.insertion_point, p(-18., 0.)), "{:?}", a.insertion_point);
     assert_eq!(a.alignment_point, Vector3::ZERO);
+}
+
+/// A document `cad.Drawing` creates, under MIRRTEXT `mirror`.
+fn created_with_mirrtext(mirror: bool) -> CadDocument {
+    let mut doc = created_document();
+    doc.header.mirror_text = mirror;
+    doc
+}
+
+fn part_definition(degrees: f64) -> AttributeDefinition {
+    let mut def = AttributeDefinition::new("ID".into(), "ID".into(), "A".into())
+        .with_position(Vector3::new(2., 3., 0.))
+        .with_height(2.5)
+        .with_rotation_degrees(degrees);
+    def.width_factor = 0.75;
+    def
+}
+
+// Decompile predicts replay with `derived_attribute` (#1013), so it must be
+// exactly what `attach` places, mirrored or not, under either MIRRTEXT.
+#[test]
+fn derived_attribute_is_what_attach_places_under_either_mirrtext() {
+    for mirror in [false, true] {
+        let doc = created_with_mirrtext(mirror);
+        for (sx, sy) in [(2., 0.5), (-2., 0.5), (2., -0.5), (-2., -0.5), (-1e4, 1e-3)] {
+            for degrees in [0., 30., 90., 271.] {
+                let attached = placed(sx, sy, degrees, mirror);
+                let ins = Insert::new("PART", Vector3::new(20., 30., 0.))
+                    .with_scale(sx, sy, 1.)
+                    .with_rotation(std::f64::consts::FRAC_PI_2);
+                let derived =
+                    derived_attribute(&doc, &part_definition(degrees), None, Vector3::ZERO, &ins)
+                        .unwrap();
+                let case = format!("scale ({sx}, {sy}) at {degrees} deg, MIRRTEXT={mirror}");
+                assert_eq!(derived.value, attached.value, "{case}");
+                assert_eq!(derived.insertion_point, attached.insertion_point, "{case}");
+                assert_eq!(derived.alignment_point, attached.alignment_point, "{case}");
+                assert_eq!(derived.rotation, attached.rotation, "{case}");
+                assert_eq!(derived.height, attached.height, "{case}");
+                assert_eq!(derived.width_factor, attached.width_factor, "{case}");
+                assert_eq!(derived.oblique_angle, attached.oblique_angle, "{case}");
+                assert_eq!(
+                    derived.text_generation_flags & 6,
+                    attached.text_generation_flags & 6,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+// A reflection that keeps text readable (MIRRTEXT=0) moves the start point
+// back by the text's own advance, so the value is part of what `attach`
+// places. Decompile derives with the value replay passes (#1013).
+#[test]
+fn derived_attribute_places_the_value_attach_places() {
+    let wide = "W".repeat(255);
+    let values = ["", "A", "x", "图号A", wide.as_str()];
+    for mirror in [false, true] {
+        let doc = created_with_mirrtext(mirror);
+        for (sx, sy) in [(-2., 0.5), (-1., 1.), (-1e4, 1e-3), (-1e-3, 1e4), (2., -0.5), (-2., -0.5)] {
+            for degrees in [0., 90., 271.] {
+                for value in values {
+                    let given = Values::from([("id".to_owned(), value.to_owned())]);
+                    let attached = placed_value(sx, sy, degrees, mirror, given);
+                    let ins = Insert::new("PART", Vector3::new(20., 30., 0.))
+                        .with_scale(sx, sy, 1.)
+                        .with_rotation(std::f64::consts::FRAC_PI_2);
+                    let derived = derived_attribute(
+                        &doc,
+                        &part_definition(degrees),
+                        Some(value.to_owned()),
+                        Vector3::ZERO,
+                        &ins,
+                    )
+                    .unwrap();
+                    let case = format!("{value:?} at scale ({sx}, {sy}), {degrees} deg, MIRRTEXT={mirror}");
+                    assert_eq!(derived.value, value, "{case}");
+                    assert_eq!(derived.insertion_point, attached.insertion_point, "{case}");
+                    assert_eq!(derived.alignment_point, attached.alignment_point, "{case}");
+                    assert_eq!(derived.rotation, attached.rotation, "{case}");
+                }
+            }
+        }
+    }
+    // The advance only moves a readable text reflected across its baseline
+    // direction; a glyph reflection or a reflection along it keeps the start.
+    let start = |sx: f64, sy: f64, mirror: bool, value: &str| {
+        let ins = Insert::new("PART", Vector3::new(20., 30., 0.)).with_scale(sx, sy, 1.);
+        derived_attribute(&created_with_mirrtext(mirror), &part_definition(0.), Some(value.into()), Vector3::ZERO, &ins)
+            .unwrap()
+            .insertion_point
+    };
+    assert_ne!(start(-2., 0.5, false, "A"), start(-2., 0.5, false, "AAAA"));
+    assert_ne!(start(-2., 0.5, false, ""), start(-2., 0.5, false, "A"));
+    assert_eq!(start(-2., 0.5, true, "A"), start(-2., 0.5, true, "AAAA"));
+    assert_eq!(start(2., -0.5, false, "A"), start(2., -0.5, false, "AAAA"));
+    assert_eq!(start(2., 0.5, false, "A"), start(2., 0.5, false, "AAAA"));
+    // With no value `attach` places the definition's default.
+    let ins = Insert::new("PART", Vector3::ZERO).with_scale(-2., 0.5, 1.);
+    let default = derived_attribute(&created_with_mirrtext(false), &part_definition(0.), None, Vector3::ZERO, &ins).unwrap();
+    let given = derived_attribute(&created_with_mirrtext(false), &part_definition(0.), Some("A".into()), Vector3::ZERO, &ins).unwrap();
+    assert_eq!(default.insertion_point, given.insertion_point);
+}
+
+#[test]
+fn derived_attribute_refuses_frames_attach_refuses() {
+    let def = part_definition(15.);
+    for (sx, sy) in [(1., f64::MAX), (-f64::MAX, 1.), (f64::MAX, -f64::MAX)] {
+        let ins = Insert::new("PART", Vector3::ZERO).with_scale(sx, sy, 1.);
+        for mirror in [false, true] {
+            assert!(
+                derived_attribute(&created_with_mirrtext(mirror), &def, None, Vector3::ZERO, &ins).is_err(),
+                "scale ({sx}, {sy}), MIRRTEXT={mirror}"
+            );
+        }
+    }
+}
+
+// `attach` anchors a justified value at group 11 (#932), and decompile predicts
+// replay with the same derivation (#1013): both move a Center or Right start
+// with the value, keep a Left one unless a readable mirror moves it by the
+// advance, and agree on every point, mirrored or not, under either MIRRTEXT.
+#[test]
+fn derived_attribute_anchors_a_new_value_where_attach_does_932() {
+    use HorizontalAlignment::{Center, Left, Right};
+    for (h, justified) in [(Center, true), (Right, true), (Left, false)] {
+        for mirror in [false, true] {
+            for (sx, sy) in [(1., 1.), (2., 0.5), (-2., 0.5), (2., -0.5)] {
+                let mut doc = created_with_mirrtext(mirror);
+                let mut block = BlockRecord::new("PART");
+                block.handle = doc.allocate_handle();
+                let mut def = AttributeDefinition::new("ID".into(), "ID".into(), "AA".into())
+                    .with_position(Vector3::new(-16., -2., 0.))
+                    .with_height(4.);
+                def.set_alignment(h, VerticalAlignment::Baseline);
+                def.alignment_point = Vector3::ZERO;
+                def.common.owner_handle = block.handle;
+                let template = def.clone();
+                doc.block_records.add(block).unwrap();
+                doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+                let mut ins = Insert::new("PART", Vector3::new(20., 30., 0.))
+                    .with_scale(sx, sy, 1.)
+                    .with_rotation(std::f64::consts::FRAC_PI_2);
+                let given = Values::from([("ID".to_owned(), "AAAA".to_owned())]);
+                attach(&mut doc, &mut ins, given).unwrap();
+                let attached = ins.attributes.remove(0);
+                let replay = created_with_mirrtext(mirror);
+                let derive = |value: Option<&str>| {
+                    derived_attribute(&replay, &template, value.map(str::to_owned), Vector3::ZERO, &ins)
+                        .unwrap()
+                };
+                let (derived, default) = (derive(Some("AAAA")), derive(None));
+                let case = format!("{h:?} at scale ({sx}, {sy}), MIRRTEXT={mirror}");
+                assert_eq!(derived.insertion_point, attached.insertion_point, "{case}");
+                assert_eq!(derived.alignment_point, attached.alignment_point, "{case}");
+                assert_eq!(derived.text_generation_flags, attached.text_generation_flags, "{case}");
+                // Only the readable mirror (MIRRTEXT=0 across the baseline)
+                // moves a Left start, by the advance it covers.
+                let readable_mirror = sx < 0. && !mirror;
+                let moved = !near(default.insertion_point, derived.insertion_point);
+                assert_eq!(moved, justified || readable_mirror, "{case}");
+                // Group 11 is the anchor, so the value never moves it, except
+                // where a readable mirror sets it from the mirrored text box.
+                if justified && !readable_mirror {
+                    assert!(near(default.alignment_point, derived.alignment_point), "{case}");
+                }
+            }
+        }
+    }
+}
+
+// Decompile derives mirrored ATTRIBs under `created_mirror_text`, so it must be
+// the MIRRTEXT a drawing replay creates and saves.
+#[test]
+fn created_mirror_text_is_the_mirrtext_a_created_drawing_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = CompilerEvalOpts {
+        workspace: Some(dir.path().to_owned()),
+        ..Default::default()
+    };
+    eval_cad_script(
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.line(0, 0, 1, 1);
+d.save("created.dxf");
+d.save("created.dwg");
+"#,
+        &opts,
+    )
+    .unwrap();
+    let dxf = DxfReader::from_file(dir.path().join("created.dxf")).unwrap().read().unwrap();
+    let dwg = DwgReader::from_file(dir.path().join("created.dwg")).unwrap().read().unwrap();
+    assert_eq!(dxf.header.mirror_text, created_mirror_text());
+    assert_eq!(dwg.header.mirror_text, created_mirror_text());
 }
