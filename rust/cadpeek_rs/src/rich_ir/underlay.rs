@@ -802,7 +802,7 @@ mod tests {
             "Model",
             &ents,
             &layer_states,
-            &HashMap::new(),
+            &crate::geometry_core::compute_block_bboxes(&doc, &layer_states),
             &crate::scene_ir::XClipIndex::default(),
             1.0,
             0.0,

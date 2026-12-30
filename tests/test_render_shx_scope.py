@@ -3,7 +3,9 @@
 import cmath
 import json
 import math
+import os
 import re
+import struct
 import subprocess
 from pathlib import Path
 
@@ -12,8 +14,21 @@ import pytest
 from common import cad_bin
 
 
+# These tests pin the fonts a drawing brings with it and the built-in shapes, so a font
+# directory of the machine must not stand in for them.
+_ENV = {k: v for k, v in os.environ.items() if k not in ("MAIYULAO_SHX_DIR", "CADPEEK_SHX_DIR")}
+
+
 def _cli(*args):
-    return json.loads(subprocess.check_output([cad_bin(), *args, "--json"], timeout=60))
+    return json.loads(subprocess.check_output([cad_bin(), *args, "--json"], timeout=60, env=_ENV))
+
+
+def _write_shapes(path: Path, shapes: dict[int, bytes]):
+    """A compiled shape file: header, index of (number, length), then each `name\\0 bytes 0`."""
+    bodies = {number: b"S%d\0" % number + spec + b"\0" for number, spec in sorted(shapes.items())}
+    out = b"AutoCAD-86 shapes 1.0\r\n\x1a" + struct.pack("<HHH", min(bodies), max(bodies), len(bodies))
+    out += b"".join(struct.pack("<HH", number, len(body)) for number, body in bodies.items())
+    path.write_bytes(out + b"".join(bodies.values()))
 
 
 @pytest.mark.parametrize("ext", ["png", "pdf", "svg"])
@@ -98,6 +113,29 @@ def test_linetype_shape_stands_in_its_gap(tmp_path: Path):
     unit = (dashes[1][0] - dashes[0][0]) / 20
     marks = sorted({round((x - dashes[0][0]) / unit, 1) for x in sides})
     assert marks[:4] == [13, 17, 33, 37], (marks, data)
+
+
+def test_a_shape_file_beside_the_drawing_wins_over_the_built_in_shapes(tmp_path: Path):
+    """Only a missing ltypeshp.shx is replaced by the built-in outlines (#803)."""
+    # Shape 132 of this file is one stroke of 1 unit straight up (vector byte 0x14).
+    _write_shapes(tmp_path / "ltypeshp.shx", {132: b"\x14"})
+    path = tmp_path / "own.dxf"
+    _shape_line(path, "ltypeshp.shx", 132)
+    svg = path.with_suffix(".svg")
+    out = _cli("render", path, "-o", svg)
+    assert not out["degraded"], out
+    data = re.search(r' d="([^"]+)"', svg.read_text())[1]
+    axis = re.match(r"M[-\d.]+ ([-\d.]+)H", data)[1]
+    dashes = [(float(x), float(end)) for x, y, end in re.findall(r"M([-\d.]+) ([-\d.]+)H([-\d.]+)", data)]
+    unit = (dashes[1][0] - dashes[0][0]) / 20
+    strokes = re.findall(r"M([-\d.]+) ([-\d.]+)V([-\d.]+)", data)
+    # Every mark is the file's single upward stroke of s=2 units at the mark's origin: no box.
+    assert strokes, data
+    assert all(y == axis for _, y, _ in strokes), data
+    assert {round((float(y) - float(end)) / unit, 1) for _, y, end in strokes} == {2.0}, data
+    marks = sorted({round((float(x) - dashes[0][0]) / unit, 1) for x, _, _ in strokes})
+    assert marks[:2] == [13, 33], (marks, data)
+    assert all(y == axis for x, y, end in re.findall(r"M([-\d.]+) ([-\d.]+)H([-\d.]+)", data)), data
 
 
 @pytest.mark.parametrize(
