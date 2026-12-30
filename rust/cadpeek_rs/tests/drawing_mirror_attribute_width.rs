@@ -21,9 +21,14 @@ fn bbox(v: &Value) -> [f64; 4] {
     [0, 1, 2, 3].map(|i| b[i].as_f64().unwrap())
 }
 
+/// An absolute tolerance from the smallest glyph height here (80): far above the
+/// rounding of these coordinates (up to 1e4) and far below the 24..99 the
+/// per-character estimate missed by, never scaled by the coordinates themselves.
+const TOL: f64 = 80. * 1e-9;
+
 fn same(actual: [f64; 4], expected: [f64; 4], case: &str) {
     for (a, e) in actual.into_iter().zip(expected) {
-        assert!((a - e).abs() <= 1e-6 * e.abs().max(1.), "{case}: {actual:?} != {expected:?}");
+        assert!((a - e).abs() <= TOL, "{case}: {actual:?} != {expected:?}");
     }
 }
 
@@ -74,6 +79,31 @@ fn a_mirrored_tag_attribute_lands_where_the_same_text_does() {
     let rows = mirrored(&setup, "[[0, 0], [0, 1]]");
     assert_eq!(rows.len(), 2 * VALUES.len(), "{rows:?}");
     for (key, before, after) in rows {
+        same(after, [-before[2], before[1], -before[0], before[3]], &key);
+    }
+}
+
+/// A style whose SHX font decodes rebar codes (`%%130` draws "Φ(Ⅰ)") is the font
+/// `query` measures with, so a TEXT and an ATTRIB of that style move by the
+/// styled advance, never by the narrower advance the same code has without it.
+#[test]
+fn styled_rebar_labels_move_by_the_advance_query_reports() {
+    let mut setup = String::from(
+        r#"d.textStyle("REBAR", { font_file: "tssdeng.shx" });
+d.block("BAR", b => { b.attdef("NO", 0, 0, { height: 120, default: "X", style: "REBAR" }); });"#,
+    );
+    let values = ["%%13012@150", "2%%13225", "%%13416@200(4)"];
+    for (i, v) in values.iter().enumerate() {
+        let y = i as f64 * 1000.;
+        setup += &format!(
+            "\nids.push(d.addInsert(\"BAR\", 100, {y}, {{ attrs: {{ NO: {v:?} }} }}));\nids.push(d.addText(100, {}, {v:?}, {{ height: 120, style: \"REBAR\" }}));",
+            y + 400.
+        );
+    }
+    let rows = mirrored(&setup, "[[0, 0], [0, 1]]");
+    assert_eq!(rows.len(), 2 * values.len(), "{rows:?}");
+    for (key, before, after) in rows {
+        assert!(key.contains('Φ'), "{key} must decode with the rebar font");
         same(after, [-before[2], before[1], -before[0], before[3]], &key);
     }
 }

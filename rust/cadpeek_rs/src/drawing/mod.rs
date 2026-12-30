@@ -1,7 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
-pub(crate) use attributes::{created_decode_ctx, created_mirror_text, derived_attribute};
+pub(crate) use attributes::{created_mirror_text, created_text, derived_attribute, CreatedText};
 mod batch;
 mod blocked;
 mod block_ops;

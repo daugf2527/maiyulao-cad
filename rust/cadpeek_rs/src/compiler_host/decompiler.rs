@@ -172,9 +172,9 @@ struct EmitCtx {
     /// MIRRTEXT of the document replay creates, which `attach` places the
     /// ATTRIBs of a mirrored INSERT under.
     replay_mirror_text: bool,
-    /// How the document replay creates reads text: a readable reflection moves
-    /// each ATTRIB by its value's measured advance (#1331).
-    replay_decode: std::sync::Arc<crate::decode_ctx::DocDecodeCtx>,
+    /// The text styles and decoder of the document replay creates: a readable
+    /// reflection moves each ATTRIB by its value's measured advance (#1331).
+    replay_text: crate::drawing::CreatedText,
     bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
@@ -2049,7 +2049,7 @@ fn attributes_replay(
     for (tag, d) in defs {
         let value = values.get(tag.as_str()).map(|v| (*v).to_owned());
         let mirror = ctx.replay_mirror_text;
-        match crate::drawing::derived_attribute(d, value, base, &replayed, mirror, &ctx.replay_decode) {
+        match crate::drawing::derived_attribute(d, value, base, &replayed, mirror, ctx.replay_text.source()) {
             Ok(attr) => {
                 derived.insert(tag.as_str(), attr);
             }
@@ -2544,7 +2544,7 @@ pub(super) fn decompile_document_with_opts(
         block_attdefs: HashMap::new(),
         block_bases: HashMap::new(),
         replay_mirror_text: crate::drawing::created_mirror_text(),
-        replay_decode: crate::drawing::created_decode_ctx(),
+        replay_text: crate::drawing::created_text(),
         bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),
