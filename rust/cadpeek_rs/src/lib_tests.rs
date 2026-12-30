@@ -1674,6 +1674,25 @@ fn test_phase3_semantics_v11() {
 
     // 3.1: Partial ELLIPSE arc bbox matches SceneIR query union (not acadrust full-radius box)
     {
+        let extents_and_query = |p: &std::path::Path| {
+            let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
+            let q = scene_ir::query_scene_entities_rs(
+                p.to_str().unwrap(),
+                "Model",
+                &scene_ir::SceneQueryFilter::default(),
+                false,
+                100,
+            )
+            .expect("query p31");
+            (ins.extents_bbox.expect("extents_bbox"), q.entities)
+        };
+        let close = |eb: &BBoxDict, qb: [f64; 4]| {
+            (eb.xmin - qb[0]).abs() < 0.05
+                && (eb.ymin - qb[1]).abs() < 0.05
+                && (eb.xmax - qb[2]).abs() < 0.05
+                && (eb.ymax - qb[3]).abs() < 0.05
+        };
+
         let mut doc = CadDocument::with_version(DxfVersion::AC1027);
         let mut el = Ellipse::new();
         el.center = Vector3::new(100.0, 100.0, 0.0);
@@ -1683,42 +1702,55 @@ fn test_phase3_semantics_v11() {
         el.start_parameter = 4.5;
         el.end_parameter = 4.9;
         doc.add_entity(EntityType::Ellipse(el)).unwrap();
-        let mut attdef = AttributeDefinition::new(
-            "TEMPLATE_ONLY".to_string(),
+        // An invisible standalone ATTDEF draws nothing, so it must not pollute extents.
+        let mut hidden = AttributeDefinition::new(
+            "HIDDEN_TAG".to_string(),
             "PROMPT".to_string(),
             "SHOULD_NOT_POLLUTE".to_string(),
         );
-        attdef.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
-        attdef.height = 5.0;
-        doc.add_entity(EntityType::AttributeDefinition(attdef)).unwrap();
+        hidden.insertion_point = Vector3::new(-5000.0, -5000.0, 0.0);
+        hidden.height = 5.0;
+        hidden.flags.invisible = true;
+        doc.add_entity(EntityType::AttributeDefinition(hidden)).unwrap();
         let p = dir.join("p31_ellipse.dxf");
         DxfWriter::new(&doc).write_to_file(&p).unwrap();
 
-        let ins = inspect_impl(p.to_str().unwrap(), "Model", false).expect("inspect p31");
-        let q = scene_ir::query_scene_entities_rs(
-            p.to_str().unwrap(),
-            "Model",
-            &scene_ir::SceneQueryFilter::default(),
-            false,
-            100,
-        )
-        .expect("query p31");
-        let eb = ins.extents_bbox.as_ref().expect("extents_bbox");
-        let ents: Vec<_> = q
-            .entities
+        let (eb, ents) = extents_and_query(p.as_path());
+        let ents: Vec<_> = ents
             .iter()
-            .filter(|e| !matches!(e.etype.as_str(), "ATTDEF" | "STITCHED_TOKEN" | "RAY" | "XLINE"))
+            .filter(|e| !matches!(e.etype.as_str(), "STITCHED_TOKEN" | "RAY" | "XLINE"))
             .collect();
-        assert_eq!(ents.len(), 1);
+        assert_eq!(ents.len(), 1, "hidden ATTDEF must not reach query: {ents:?}");
+        assert_eq!(ents[0].etype, "ELLIPSE");
         let qb = ents[0].bbox;
-        assert!(
-            (eb.xmin - qb[0]).abs() < 0.05
-                && (eb.ymin - qb[1]).abs() < 0.05
-                && (eb.xmax - qb[2]).abs() < 0.05
-                && (eb.ymax - qb[3]).abs() < 0.05,
-            "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}"
-        );
+        assert!(close(&eb, qb), "3.1 partial ellipse mismatch: extents={eb:?} vs query={qb:?}");
         assert!(eb.ymax < 90.0, "partial ellipse must not expand to center+major_r (140): {eb:?}");
+
+        // A visible standalone ATTDEF draws its value, so extents must grow exactly as query does.
+        let mut shown = AttributeDefinition::new(
+            "STANDALONE_TAG".to_string(),
+            "PROMPT".to_string(),
+            "VISIBLE_DEFAULT".to_string(),
+        );
+        shown.insertion_point = Vector3::new(5000.0, 5000.0, 0.0);
+        shown.height = 5.0;
+        doc.add_entity(EntityType::AttributeDefinition(shown)).unwrap();
+        let p = dir.join("p31_ellipse_attdef.dxf");
+        DxfWriter::new(&doc).write_to_file(&p).unwrap();
+
+        let (eb, ents) = extents_and_query(p.as_path());
+        let attdef = ents
+            .iter()
+            .find(|e| e.etype == "ATTDEF")
+            .unwrap_or_else(|| panic!("standalone ATTDEF missing from query: {ents:?}"));
+        assert_eq!(attdef.text.as_deref(), Some("VISIBLE_DEFAULT"));
+        let ab = attdef.bbox;
+        assert!(ab[0] >= 5000.0 && ab[2] > ab[0] && ab[3] > ab[1], "bad ATTDEF box: {ab:?}");
+        let union = [qb[0].min(ab[0]), qb[1].min(ab[1]), qb[2].max(ab[2]), qb[3].max(ab[3])];
+        assert!(
+            close(&eb, union),
+            "3.1 standalone ATTDEF extents mismatch: extents={eb:?} vs query union={union:?}"
+        );
     }
 
     // 3.2: Even-Odd hole + island subtraction & duplicate-contour non-cancellation across measure/loops/audit
