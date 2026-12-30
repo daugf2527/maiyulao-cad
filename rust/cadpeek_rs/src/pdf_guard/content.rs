@@ -15,33 +15,77 @@ const DEFLATE_WINDOW: usize = 32 * 1024;
 /// NLEN in little-endian order (RFC 1951 §3.2.4).
 const STORED_WINDOW_HEADER: [u8; 5] = [0x00, 0x00, 0x80, 0xFF, 0x7F];
 
-/// Why a stream has no measured length.
+/// Filter names quoted in an unmeasurable-chain error. Every chain the preflight measures has at
+/// most three entries (a leading Crypt, one wrapper and one codec), so this shows any rejected
+/// chain's distinguishing part while keeping an adversarial `/Filter` array out of the error text.
+const QUOTED_FILTERS: usize = 8;
+
+/// Why a stream has no exact measured length.
 #[derive(Clone, Copy)]
 enum Stop {
     /// The page reader cannot decode it either, so it drops the stream.
     Undecodable,
-    /// Its decoding cost cannot be bounded here.
+    /// Its filter chain has no bounded counter here, so its decoding cost cannot be bounded.
     Unmeasurable,
+    /// An intermediate filter output the page reader materializes whole already holds more than
+    /// the budget: at least this many bytes.
+    Exceeds(usize),
 }
 
-fn unmeasurable() -> CadError {
-    CadError::resource_memory_limit(
-        "PDF page content stream cannot be measured safely within the working-set budget",
-    )
+/// The chain shape is outside what this module counts. This is a property of the file, not of
+/// the working-set budget: raising `CADPEEK_WORKING_SET_MB` never admits it, so it is reported as
+/// a safety limit naming the chain rather than as memory exhaustion.
+fn unmeasurable(stream: &Stream<'_>) -> CadError {
+    let dict = stream.dict();
+    let mut names: Vec<String> = match dict
+        .get::<Name<'_>>(b"F")
+        .or_else(|| dict.get::<Name<'_>>(b"Filter"))
+    {
+        Some(name) => vec![quote_name(name)],
+        None => dict
+            .get::<Array<'_>>(b"F")
+            .or_else(|| dict.get::<Array<'_>>(b"Filter"))
+            .map(|array| {
+                array
+                    .iter::<Name<'_>>()
+                    .take(QUOTED_FILTERS + 1)
+                    .map(quote_name)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    if names.len() > QUOTED_FILTERS {
+        names.truncate(QUOTED_FILTERS);
+        names.push("...".to_owned());
+    }
+    CadError::resource_limit(format!(
+        "PDF page content stream filter chain [{}] cannot be measured safely before decoding. \
+         The bounded preflight measures no filter, one ASCII85Decode, ASCIIHexDecode, \
+         RunLengthDecode, FlateDecode or LZWDecode filter, or one ASCII85Decode, ASCIIHexDecode or \
+         RunLengthDecode wrapper followed by FlateDecode or LZWDecode; re-save the PDF with a \
+         single FlateDecode filter per content stream",
+        names.join(" ")
+    ))
+}
+
+fn quote_name(name: Name<'_>) -> String {
+    format!("/{}", String::from_utf8_lossy(name.as_ref()))
 }
 
 /// Decoded length of one content stream. `Ok(None)` means the page reader fails to decode it, so
 /// `Page::page_stream()` skips it as an array element and opens the page empty when it is the only
 /// stream. A length above `cap` is returned as soon as it is known, because the page reader would
 /// have materialized at least that much before reaching any later failure.
+/// That includes an intermediate wrapper output above `cap`. A chain with no bounded counter
+/// fails with a safety `ResourceLimit` naming the chain.
 pub(super) fn stream_decoded_len(
     stream: &Stream<'_>,
     cap: usize,
 ) -> Result<Option<usize>, CadError> {
     match measure_stream(stream, cap) {
-        Ok(len) => Ok(Some(len)),
+        Ok(len) | Err(Stop::Exceeds(len)) => Ok(Some(len)),
         Err(Stop::Undecodable) => Ok(None),
-        Err(Stop::Unmeasurable) => Err(unmeasurable()),
+        Err(Stop::Unmeasurable) => Err(unmeasurable(stream)),
     }
 }
 
@@ -261,9 +305,12 @@ impl<'a> Payload<'a> {
             }
         }
         self.emitted = self.emitted.saturating_add(n);
+        // The page reader holds the whole wrapper output before the codec runs, so once it passes
+        // the budget that many bytes are already charged, whatever the codec would do next.
         if self.emitted > self.max_prefix {
-            self.fault = Some(Stop::Unmeasurable);
-            return Err(Stop::Unmeasurable);
+            let stop = Stop::Exceeds(self.emitted);
+            self.fault = Some(stop);
+            return Err(stop);
         }
         Ok(n)
     }

@@ -615,17 +615,97 @@ mod tests {
 
     #[test]
     fn content_unmeasurable_filters_fail_closed_before_decoding() {
+        // Deliberate tightening (#1036): hayro decodes these chains, but the preflight has no
+        // bounded counter for a codec feeding another filter or for stacked wrappers, so the page
+        // is refused with the chain named instead of being decoded unbounded.
         let (zlib, _) = encode(b"q Q", &Enc::Zlib);
-        for (data, filter) in [
-            (&b"3731>"[..], " /Filter [/ASCIIHexDecode /ASCIIHexDecode]"),
-            (&b"3731>"[..], " /Filter [/ASCII85Decode /ASCIIHexDecode /FlateDecode]"),
-            (&zlib[..], " /Filter [/FlateDecode /ASCIIHexDecode]"),
-        ] {
-            let pdf = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
-            let err = preflight_page_content(&pdf.pages()[0]).unwrap_err();
-            assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
-            assert!(err.message().contains("cannot be measured"), "{filter}: {}", err.message());
+        let (zlib_zlib, _) = encode(&zlib, &Enc::Zlib);
+        let hex_zlib: String = zlib.iter().map(|b| format!("{b:02x}")).collect();
+        let (zlib_hex_zlib, _) = encode(format!("{hex_zlib}>").as_bytes(), &Enc::Zlib);
+        let hex_hex_zlib: String = format!("{hex_zlib}>").bytes().map(|b| format!("{b:02x}")).collect();
+        let hex_hex_zlib = format!("{hex_hex_zlib}>");
+        let lzw = [128u8, 28, 68, 5, 24, 8]; // clear, 'q', space, 'Q', EOD
+        let (zlib_lzw, _) = encode(&lzw, &Enc::Zlib);
+        let deep = format!(" /Filter [{}/FlateDecode]", "/ASCIIHexDecode ".repeat(20));
+        let deep: &'static str = Box::leak(deep.into_boxed_str());
+        let cases: &[(&[u8], &'static str, &str, Option<usize>)] = &[
+            (b"3731>", " /Filter [/ASCIIHexDecode /ASCIIHexDecode]", "[/ASCIIHexDecode /ASCIIHexDecode]", None),
+            (b"3731>", " /Filter [/ASCII85Decode /ASCIIHexDecode /FlateDecode]", "[/ASCII85Decode /ASCIIHexDecode /FlateDecode]", None),
+            (&zlib, " /Filter [/FlateDecode /ASCIIHexDecode]", "[/FlateDecode /ASCIIHexDecode]", None),
+            // Chains real writers occasionally emit and the page reader decodes in full.
+            (&zlib_zlib, " /Filter [/FlateDecode /FlateDecode]", "[/FlateDecode /FlateDecode]", Some(3)),
+            (&zlib_zlib, " /Filter [/Fl /Fl]", "[/Fl /Fl]", None),
+            (&zlib_hex_zlib, " /Filter [/FlateDecode /ASCIIHexDecode /FlateDecode]", "[/FlateDecode /ASCIIHexDecode /FlateDecode]", Some(3)),
+            (hex_hex_zlib.as_bytes(), " /Filter [/ASCIIHexDecode /ASCIIHexDecode /FlateDecode]", "[/ASCIIHexDecode /ASCIIHexDecode /FlateDecode]", Some(3)),
+            (&zlib_lzw, " /Filter [/FlateDecode /LZWDecode]", "[/FlateDecode /LZWDecode]", Some(3)),
+            // An adversarial chain is quoted in part, never in full.
+            (b"", deep, "[/ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode /ASCIIHexDecode ...]", None),
+        ];
+        for &(data, filter, quoted, hayro_len) in cases {
+            for pdf in [
+                one_page_pdf(&[(data, Enc::Filtered(filter))], false),
+                one_page_pdf(&[(b"q", Enc::Raw), (data, Enc::Filtered(filter))], true),
+            ] {
+                let page = &pdf.pages()[0];
+                let err = preflight_page_content(page).unwrap_err();
+                assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter}");
+                let msg = err.message();
+                assert!(msg.contains("cannot be measured"), "{filter}: {msg}");
+                assert!(msg.contains(&format!("filter chain {quoted} ")), "{filter}: {msg}");
+                // A property of the file: no working-set setting admits it.
+                assert!(!err.to_string().contains("available budget"), "{filter}: {err}");
+                assert!(!err.hint().contains("CADPEEK_WORKING_SET_MB"), "{filter}");
+                let err = page_content_decoded_len(page, usize::MAX).unwrap_err();
+                assert!(err.message().contains("cannot be measured"), "{filter}");
+            }
+            if let Some(len) = hayro_len {
+                let pdf = one_page_pdf(&[(data, Enc::Filtered(filter))], false);
+                assert_eq!(page_stream_len(&pdf), len, "{filter}: hayro decodes it");
+            }
         }
+    }
+
+    #[test]
+    fn content_oversized_wrapper_output_reports_its_byte_count_not_unmeasurable() {
+        // Incompressible bytes, so the hex envelope's decoded zlib payload, which hayro holds
+        // whole before inflating, is itself above the budget.
+        let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+        let noise: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        let (zlib, _) = encode(&noise, &Enc::Zlib);
+        let hex: String = zlib.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = format!("{hex}>");
+        for filter in [
+            " /Filter [/ASCIIHexDecode /FlateDecode]",
+            " /Filter [/ASCIIHexDecode /LZWDecode]",
+        ] {
+            let pdf = one_page_pdf(&[(hex.as_bytes(), Enc::Filtered(filter))], false);
+            let page = &pdf.pages()[0];
+            for cap in [1, 1024, INFLATE_COUNT_WINDOW, INFLATE_COUNT_WINDOW + 1, 128 * 1024] {
+                let err = page_content_decoded_len(page, cap).unwrap_err();
+                assert_eq!(err.code(), crate::CadErrorCode::ResourceLimit, "{filter} {cap}");
+                let msg = err.message();
+                assert!(msg.contains("decodes to at least"), "{filter} {cap}: {msg}");
+                let counted: usize = msg
+                    .split_whitespace()
+                    .find_map(|w| w.parse().ok())
+                    .expect("byte count in message");
+                let ceiling = cap.max(INFLATE_COUNT_WINDOW) + INFLATE_COUNT_WINDOW;
+                assert!(counted > cap && counted <= ceiling, "{filter} {cap}: {msg}");
+            }
+        }
+        // With room for the envelope's output the same Flate stream is admitted at hayro's exact
+        // length.
+        let pdf = one_page_pdf(&[(hex.as_bytes(), Enc::Filtered(" /Filter [/ASCIIHexDecode /FlateDecode]"))], false);
+        let cap = zlib.len().max(noise.len());
+        assert_eq!(page_content_decoded_len(&pdf.pages()[0], cap).unwrap(), noise.len());
+        assert_eq!(page_stream_len(&pdf), noise.len());
     }
 
     /// Predictor rows as hayro reads them: PNG (10-15) drops one tag byte per `row_len + 1` bytes
