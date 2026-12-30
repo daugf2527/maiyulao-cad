@@ -936,26 +936,27 @@ fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     }
 }
 
+/// Map a decoded OCG name onto a valid extended LAYER record name: the illegal
+/// set and the length limit are the ones `spec_audit` enforces on the output.
 fn sanitize_layer_name(raw: &str) -> Option<String> {
+    use crate::writeback::spec_audit::{is_illegal_symbol_char, SYMBOL_LEN_EXTNAMES};
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(c, '<' | '>' | '/' | '\\' | '"' | ':' | ';' | '?' | '*' | '|' | '=' | '`')
-            {
-                '_'
-            } else {
-                c
-            }
+        .map(|c| if is_illegal_symbol_char(c) { '_' } else { c })
+        .collect();
+    let mut units = 0;
+    let bounded: String = cleaned
+        .trim()
+        .trim_matches('_')
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= SYMBOL_LEN_EXTNAMES
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('_');
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.chars().take(128).collect())
-    }
+    let name = bounded.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn normalize_ps_font_key(raw: &str) -> String {
@@ -5043,6 +5044,63 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert!(page.doc.entities().any(|e| e.common().layer == "云"));
         assert_eq!(decode_pdf_text_bytes(b"mm").as_deref(), Some("mm"));
         assert_eq!(decode_pdf_text_bytes(b"Caf\xE9").as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn pdf_ocg_layer_names_pass_spec_audit_symbol_rules_1287() {
+        let audit_symbol_findings = |doc: &CadDocument| -> Vec<String> {
+            crate::writeback::spec_audit::audit_dxf_spec(doc)
+                .findings
+                .into_iter()
+                .filter(|f| f.code.starts_with("symbol_name"))
+                .map(|f| f.message)
+                .collect()
+        };
+        let stream = "/OC /L1 BDC 20 20 m 40 40 l S 60 60 m 80 20 l S EMC";
+        // Positive: comma/apostrophe are replaced; negative: legal names stay,
+        // and a name made only of illegal characters falls back to layer 0.
+        let cases = [
+            ("A,B", "A_B"),
+            ("Owner's", "Owner_s"),
+            ("A-WALL 2", "A-WALL 2"),
+            (",'", "0"),
+        ];
+        for (ocg, want) in cases {
+            let page = export_page(build_minimal_pdf(300., 200., 0, stream, Some(ocg), false), 1);
+            let layers: Vec<_> =
+                page.doc.entities().map(|e| e.common().layer.clone()).collect();
+            assert!(!layers.is_empty(), "ocg={ocg:?}");
+            assert!(layers.iter().all(|l| l == want), "ocg={ocg:?} layers={layers:?}");
+            assert!(page.doc.layers.iter().any(|l| l.name == want), "ocg={ocg:?}");
+            assert_eq!(audit_symbol_findings(&page.doc), Vec::<String>::new(), "ocg={ocg:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_layer_name_matches_spec_audit_charset_and_utf16_limit_1287() {
+        use crate::writeback::spec_audit::{ILLEGAL_SYMBOL_CHARS, SYMBOL_LEN_EXTNAMES};
+        for c in ILLEGAL_SYMBOL_CHARS.chars() {
+            let got = sanitize_layer_name(&format!("A{c}B"));
+            assert_eq!(got.as_deref(), Some("A_B"), "char {c:?}");
+        }
+        // Legal CJK, spaces, hyphens, dollar and other extended-name characters stay intact.
+        for keep in ["云 墙-1", "A-WALL 2", "$PLAN_01", "Café-€", "#1 (B)"] {
+            assert_eq!(sanitize_layer_name(keep).as_deref(), Some(keep));
+        }
+        for gone in ["", "   ", ",'", "\u{1}\u{7f}", "_,_"] {
+            assert_eq!(sanitize_layer_name(gone), None, "{gone:?}");
+        }
+        let ascii = sanitize_layer_name(&"a".repeat(SYMBOL_LEN_EXTNAMES + 45)).unwrap();
+        assert_eq!(ascii.encode_utf16().count(), SYMBOL_LEN_EXTNAMES);
+        let exact = "云".repeat(SYMBOL_LEN_EXTNAMES);
+        assert_eq!(sanitize_layer_name(&exact).as_deref(), Some(exact.as_str()));
+        // Astral characters count as two code units and are never split.
+        let astral = sanitize_layer_name(&"\u{1F600}".repeat(200)).unwrap();
+        assert_eq!(astral.encode_utf16().count(), SYMBOL_LEN_EXTNAMES - 1);
+        assert_eq!(astral.chars().count(), (SYMBOL_LEN_EXTNAMES - 1) / 2);
+        // Old cap was 128 chars; names between 128 and 255 units now survive whole.
+        let mid = "b".repeat(200);
+        assert_eq!(sanitize_layer_name(&mid).as_deref(), Some(mid.as_str()));
     }
 
     #[test]

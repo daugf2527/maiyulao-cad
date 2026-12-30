@@ -261,7 +261,7 @@ pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Pa
 
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || r#"<>/\":;?*|,=`"#.contains(ch) {
+        if crate::writeback::spec_audit::is_illegal_symbol_char(ch) {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
@@ -396,6 +396,24 @@ pub fn build_xref_overlay_document(
 mod tests {
     use super::*;
     use acadrust::{DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Line};
+
+    #[test]
+    fn sanitize_xref_block_name_uses_spec_audit_illegal_charset_1287() {
+        let src = Path::new("plan.dwg");
+        assert_eq!(sanitize_xref_block_name(Some("Owner's,plan"), src), "Owner_s_plan");
+        assert_eq!(sanitize_xref_block_name(Some("底图 A-1"), src), "底图 A-1");
+        let report = {
+            let mut doc = CadDocument::new();
+            let name = sanitize_xref_block_name(Some("a'b,c"), src);
+            doc.layers.add(acadrust::tables::Layer::new(name)).expect("add layer");
+            crate::writeback::spec_audit::audit_dxf_spec(&doc)
+        };
+        assert!(
+            report.findings.iter().all(|f| f.code != "symbol_name_illegal_char"),
+            "{:?}",
+            report.findings
+        );
+    }
 
     #[test]
     fn compute_relative_xref_path_handles_same_parent_child_cjk_and_cross_drive() {
