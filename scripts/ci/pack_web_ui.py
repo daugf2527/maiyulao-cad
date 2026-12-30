@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import re
 import struct
 import sys
 from pathlib import Path
@@ -38,6 +39,11 @@ MIME_BY_EXT: dict[str, str] = {
 }
 
 GZIP_EXTS = frozenset({"html", "htm", "js", "mjs", "css", "svg", "json", "txt"})
+
+# Root-absolute asset references emitted by Vite: `src="/assets/.."` / `href="/assets/.."`
+# in index.html and `url(/assets/..)` (fonts, images) in CSS.
+_HTML_ASSET_REF_RE = re.compile(r"""(?:src|href)\s*=\s*["'](/assets/[^"'?#\s]+)""")
+_CSS_ASSET_REF_RE = re.compile(r"""url\(\s*["']?(/assets/[^"')?#\s]+)""")
 
 
 def _sha256_etag(raw: bytes) -> str:
@@ -128,6 +134,28 @@ def _decode_pack(blob: bytes) -> list[tuple[str, str, str, bool, bytes, bytes]]:
     return out
 
 
+def _dangling_asset_refs(entries: list[tuple[str, str, str, bool, bytes, bytes]]) -> list[str]:
+    """Return `referrer -> /assets/..` links whose target is not embedded in the pack.
+
+    Catches half-updated packs (e.g. a font dependency bump that rewrote the CSS
+    `@font-face` URLs but left the new `.woff2` files out) even when no `web/dist`
+    is present to diff against (sdist / pure-Rust builds).
+    """
+    present = {item[0] for item in entries}
+    dangling: list[str] = []
+    for url_path, _mime, _etag, _gz, _payload, raw in entries:
+        if url_path.endswith((".html", ".htm")):
+            pattern = _HTML_ASSET_REF_RE
+        elif url_path.endswith(".css"):
+            pattern = _CSS_ASSET_REF_RE
+        else:
+            continue
+        for ref in pattern.findall(raw.decode("utf-8", errors="replace")):
+            if ref not in present:
+                dangling.append(f"{url_path} -> {ref}")
+    return sorted(set(dangling))
+
+
 def _write_pack(dist_dir: Path, pack_path: Path) -> int:
     entries = _collect_dist_entries(dist_dir)
     pack_bytes = _encode_pack(entries)
@@ -147,6 +175,13 @@ def _check_pack(dist_dir: Path, pack_path: Path) -> int:
     paths = [item[0] for item in packed]
     if "/index.html" not in paths:
         print("ERROR: web-ui.pack missing /index.html", file=sys.stderr)
+        return 1
+    dangling = _dangling_asset_refs(packed)
+    if dangling:
+        print(
+            "ERROR: web-ui.pack references assets it does not embed: " + ", ".join(dangling),
+            file=sys.stderr,
+        )
         return 1
     if (dist_dir / "index.html").is_file():
         expected = _collect_dist_entries(dist_dir)

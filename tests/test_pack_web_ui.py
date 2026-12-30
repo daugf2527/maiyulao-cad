@@ -114,6 +114,33 @@ class TestPackWebUiPositive(unittest.TestCase):
         for token in index_html.decode("utf-8").split('"'):
             if token.startswith("/assets/"):
                 self.assertIn(token, paths)
+        # Every `/assets/..` link from HTML *and* CSS `url()` (fonts) must be embedded.
+        self.assertEqual(pwu._dangling_asset_refs(packed), [])
+        css_refs = [
+            ref
+            for (p, _m, _e, _gz, _pl, raw) in packed
+            if p.endswith(".css")
+            for ref in pwu._CSS_ASSET_REF_RE.findall(raw.decode("utf-8"))
+        ]
+        self.assertTrue(any(ref.endswith(".woff2") for ref in css_refs), css_refs)
+
+    def test_css_font_urls_that_resolve_pass_check_without_dist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dist = _make_dist(root)
+            _write(
+                dist,
+                "assets/index-BBBB.css",
+                "@font-face{font-family:Geist Mono Variable;src:url(/assets/font.woff2) format('woff2')}"
+                "@font-face{src:url( '/assets/font.woff2?v=1#x' )}"
+                ".a{background:url(data:image/png;base64,AAAA)}.b{background:url(https://x.test/a.png)}",
+            )
+            pack = root / "web-ui.pack"
+            _run(pwu._write_pack, dist, pack)
+            self.assertEqual(pwu._dangling_asset_refs(pwu._decode_pack(pack.read_bytes())), [])
+            rc, out, err = _run(pwu._check_pack, root / "no-dist", pack)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("verified (4 entries)", out)
 
 
 class TestPackWebUiNegative(unittest.TestCase):
@@ -160,6 +187,32 @@ class TestPackWebUiNegative(unittest.TestCase):
             rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack)
             self.assertEqual(rc, 1)
             self.assertIn("missing /index.html", err)
+
+    def _pack_without(self, root: Path, dist: Path, drop: str) -> Path:
+        entries = [e for e in pwu._collect_dist_entries(dist) if e[0] != drop]
+        pack = root / "web-ui.pack"
+        pack.write_bytes(pwu._encode_pack(entries))
+        return pack
+
+    def test_css_font_url_missing_from_pack_fails_check_without_dist(self) -> None:
+        # A font bump that rewrote `@font-face` URLs but shipped a half-updated pack.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dist = _make_dist(root)
+            _write(dist, "assets/index-BBBB.css", "@font-face{src:url(/assets/font.woff2)}")
+            pack = self._pack_without(root, dist, "/assets/font.woff2")
+            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack)
+            self.assertEqual(rc, 1)
+            self.assertIn("/assets/index-BBBB.css -> /assets/font.woff2", err)
+
+    def test_html_script_missing_from_pack_fails_check_without_dist(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dist = _make_dist(root)
+            pack = self._pack_without(root, dist, "/assets/index-AAAA.js")
+            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack)
+            self.assertEqual(rc, 1)
+            self.assertIn("/index.html -> /assets/index-AAAA.js", err)
 
     def test_write_without_built_dist_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
