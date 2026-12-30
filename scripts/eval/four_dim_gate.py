@@ -270,7 +270,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=None, help="Path to maiyulao-cad binary")
     ap.add_argument("--mode", choices=("pr", "full"), default="pr")
-    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg or 'all'")
+    ap.add_argument("--dims", default="all", help="Comma-separated subset of draw,render,takeoff,pdf-dwg,perf or 'all'")
     ap.add_argument("--corpus-dir", action="append", default=[], help="Corpus root(s) to scan (repeatable)")
     ap.add_argument("--pr-budget", type=int, default=30, help="Tiered CAD sample budget in --mode pr")
     ap.add_argument("--jobs", type=int, default=4, help="Worker concurrency hint")
@@ -337,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="cad_reforged_4dim_") as tmp_str:
         work = Path(tmp_str)
         if "draw" in dims:
+            dim_t0 = time.monotonic()
             draw_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
             results["draw"] = run_draw_suite(
                 bin_path=cfg.bin_path,
@@ -349,7 +350,9 @@ def main(argv: list[str] | None = None) -> int:
                 corpus_sample=draw_sample,
                 work_dir=work / "draw",
             )
+            results["draw"]["elapsed_s"] = round(time.monotonic() - dim_t0, 2)
         if "render" in dims:
+            dim_t0 = time.monotonic()
             render_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 12)
             results["render"] = run_render_suite(
                 runner=runner,
@@ -357,7 +360,9 @@ def main(argv: list[str] | None = None) -> int:
                 corpus_sample=render_sample,
                 work_dir=work / "render",
             )
+            results["render"]["elapsed_s"] = round(time.monotonic() - dim_t0, 2)
         if "takeoff" in dims:
+            dim_t0 = time.monotonic()
             takeoff_sample = cad_items if cfg.mode == "full" else stride_slice(cad_items, 14)
             results["takeoff"] = run_takeoff_suite(
                 bin_path=cfg.bin_path,
@@ -367,7 +372,9 @@ def main(argv: list[str] | None = None) -> int:
                 corpus_sample=takeoff_sample,
                 work_dir=work / "takeoff",
             )
+            results["takeoff"]["elapsed_s"] = round(time.monotonic() - dim_t0, 2)
         if "pdf-dwg" in dims:
+            dim_t0 = time.monotonic()
             pdf_sample = (pdf_items + cad_items) if cfg.mode == "full" else (pdf_items[:10] + stride_slice(cad_items, 8))
             results["pdf-dwg"] = run_pdf_dwg_suite(
                 bin_path=cfg.bin_path,
@@ -378,7 +385,9 @@ def main(argv: list[str] | None = None) -> int:
                 corpus_sample=pdf_sample,
                 work_dir=work / "pdf_dwg",
             )
+            results["pdf-dwg"]["elapsed_s"] = round(time.monotonic() - dim_t0, 2)
         if "perf" in dims:
+            dim_t0 = time.monotonic()
             results["perf"] = run_perf_suite(
                 bin_path=cfg.bin_path,
                 repo_root=REPO_ROOT,
@@ -386,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
                 shx_dir=cfg.shx_dir,
                 work_dir=work / "perf",
             )
+            results["perf"]["elapsed_s"] = round(time.monotonic() - dim_t0, 2)
 
     baseline = Path(ns.baseline) if ns.baseline else (
         DEFAULT_REPO_RATCHET if cfg.mode == "pr" and not cfg.bricscad_bin else None

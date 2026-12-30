@@ -10,6 +10,7 @@ mod drawing_session;
 mod edit_history;
 mod geometry_audit;
 mod geometry_ops;
+mod help_catalog;
 mod label_layout;
 mod log_guard;
 mod pdf_ai_handoff;
@@ -77,19 +78,16 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "create",
     "importPdf",
     "edit",
-    "note",
+    "annotate",
     "assert",
     "assertProtected",
     "checkAll",
     "polarPoints",
     "axisGrid",
-    "sketch",
     "solveSketch",
-    "ir",
     "loadIR",
     "offsetPolygon",
     "booleanPolygons",
-    "path",
     "layoutLabels",
     "place",
     "match",
@@ -113,7 +111,7 @@ const NATIVE_METHODS: &[&str] = &[
     "checkSavePath",
     "commitEdit",
     "historyOp",
-    "note",
+    "annotate",
     "assertProtected",
     "solveSketch",
     "irCreate",
@@ -126,6 +124,7 @@ const NATIVE_METHODS: &[&str] = &[
     "match",
     "exportXlsx",
     "dts",
+    "help",
     "sourceLine",
     "checkHatch",
     "checkLineweight",
@@ -221,7 +220,7 @@ fn compact_telemetry_json(t: &VmPhaseTelemetry) -> Value {
 fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
     let hint = match err.code.as_str() {
         "PREFLIGHT_ERROR" => {
-            "Static preflight caught an invalid API member or blocked host module before execution; inspect `diagnostics` and call `cad.dts()` for valid `cad.*` exports."
+            "Static preflight caught an invalid API member or blocked host module before execution; inspect `diagnostics` and call `cad.help()` (or `cad.dts()` for full types) for valid `cad.*` exports."
         }
         "SOURCE_TOO_LARGE" => {
             "Script exceeds the 4 MiB source cap; split large generated drawings into modules or use ConstructionIR / batch files."
@@ -245,7 +244,7 @@ fn vm_error_to_json(err: &VmError, host: &CadCompilerHost) -> Value {
         "COACH_IR_ASSERT_FAILED" => {
             "IR geometric/parametric assertion failed and the patch was rolled back; adjust parameters or constraints to satisfy the assertion."
         }
-        _ => "Inspect the error message, stack trace, and call `cad.dts()` (or `cad.help()`) for the full TypeScript API reference, then retry.",
+        _ => "Inspect the error message, stack trace, and call `cad.help()` (or `cad.help('<module|symbol>')` / `cad.dts()`) for API reference, then retry.",
     };
     let mut obj = Map::new();
     obj.insert("ok".into(), Value::Bool(false));
@@ -570,12 +569,12 @@ impl CadCompilerHost {
                     commit_edit_in_process(&src_path, tx_val, &out_path, protect, preloaded)?;
                 Ok(HostReturn::Json(res))
             }
-            "note" => {
-                let src_raw = req_arg_str(args, 0, "note(path, out, notes, opts?)")?;
-                let out_raw = req_arg_str(args, 1, "note(path, out, notes, opts?)")?;
+            "annotate" => {
+                let src_raw = req_arg_str(args, 0, "annotate(path, out, notes, opts?)")?;
+                let out_raw = req_arg_str(args, 1, "annotate(path, out, notes, opts?)")?;
                 let notes_val = args
                     .get(2)
-                    .ok_or_else(|| "InvalidArgs: note(path, out, notes, opts?) requires notes array".to_owned())?;
+                    .ok_or_else(|| "InvalidArgs: annotate(path, out, notes, opts?) requires notes array".to_owned())?;
                 let src_path = self.resolve_str(src_raw)?;
                 let out_path = self.resolve_str(out_raw)?;
                 call_note_in_process(
@@ -627,6 +626,13 @@ impl CadCompilerHost {
             "irLoad" => self.handle_ir_load(args),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
+            "help" => {
+                let topic = args.first().and_then(Value::as_str);
+                Ok(HostReturn::Json(Value::String(help_catalog::render_help(
+                    topic,
+                    COMPILER_DTS,
+                ))))
+            }
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
             "checkHatch" | "checkLineweight" => {
                 Self::check_drawing_argument(method, args).map_err(String::from)
@@ -634,7 +640,7 @@ impl CadCompilerHost {
             _ => match dispatch_geometry_kernel(method, args) {
                 Some(result) => result.map(HostReturn::Json).map_err(String::from),
                 None => Err(format!(
-                    "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+                    "ReferenceError: unknown native method '{method}' (call cad.help() or cad.dts() for the API declaration)"
                 )),
             },
         }
@@ -3705,7 +3711,7 @@ return { savedDxf, savedDwg, moved };
             ..CompilerEvalOpts::default()
         };
         let script = r#"
-const openPath = cad.path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]);
+const openPath = new cad.Path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]);
 let threwOpen = false;
 try {
   new cad.Drawing({ units: "mm" }).hatch(openPath, { pattern: "SOLID" });
@@ -3713,7 +3719,7 @@ try {
   threwOpen = e.code === "COACH_OPEN_HATCH_BOUNDARY";
 }
 const bp = openPath.toBulgePolyline({ maxError: 0.25 });
-const closedPath = cad.path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]).close();
+const closedPath = new cad.Path([0, 0]).lineTo([100, 0]).cubicTo([100, 50], [50, 100], [0, 100]).close();
 const d = new cad.Drawing({ units: "mm" });
 d.hatch(closedPath, { pattern: "ANSI31", scale: 2 });
 d.polyline(bp.points, { bulges: bp.bulges, closed: false });

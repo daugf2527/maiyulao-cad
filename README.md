@@ -78,13 +78,13 @@ What it does: open and read DWG/DXF without CAD, automatic quantity takeoff (blo
 
 ### Four Core API Modules
 
-All four entry surfaces — **CLI** (`maiyulao-cad`), **MCP** (`cad_eval`), **embedded JS/TS** (`cad.*` — 40 exports, call `cad.dts()` for full types), and **Python** (`cadpeek` PyO3 thin wrapper) — share one pure-Rust kernel organized around four modules:
+All four entry surfaces — **CLI** (`maiyulao-cad`), **MCP** (`cad_eval`), **embedded JS/TS** (`cad.*` — 37 exports; call `cad.help()` for a ≤2 KiB 4-module index or `cad.dts()` for full types), and **Python** (`cadpeek` PyO3 thin wrapper) — share one pure-Rust kernel organized around four modules:
 
 | Module | What it covers | CLI | JS/TS (`cad_eval`) |
 | --- | --- | --- | --- |
 | **1. Viewing & Inspection** | Read structure, title blocks, tables, layers, spatial R-tree query, render JPG/PNG/SVG, local browser WebUI | `inspect`, `query`, `render`, `web` | `cad.open()`, `cad.inspect()`, `cad.query()`, `cad.render()` |
-| **2. Drafting & Editing** | Non-destructive draw/edit transactions, history, snaps, 2D constraint solver, parametric IR | `annotate`, `eval` | `cad.Drawing`, `cad.EditTransaction`, `cad.EditHistory`, `cad.snap`, `cad.sketch()`, `cad.ir()`, `cad.create()`, `cad.edit()`, `cad.note()` |
-| **3. PDF ↔ DWG Round-Trip** | Vector PDF → DWG/DXF (scanned/hybrid pages hand off to VLM); DWG → searchable OCG PDF & split frames | `render -o *.pdf` (`--split-frames`) | `cad.importPdf()`, `cad.render()` |
+| **2. Drafting & Editing** | Non-destructive draw/edit transactions, history, snaps, 2D constraint solver, parametric IR | `annotate`, `eval` | `cad.Drawing`, `cad.EditTransaction`, `cad.EditHistory`, `cad.snap`, `new cad.Sketch()`, `new cad.ConstructionIR()`, `new cad.Path()`, `cad.create()`, `cad.edit()`, `cad.annotate()` |
+| **3. PDF ↔ DWG Round-Trip** | Vector PDF → DWG/DXF (`mode='recover'`, `useSourceIdentity=true` by default; scanned/hybrid pages hand off to VLM); DWG → searchable OCG PDF & split frames | `import-pdf`, `render -o *.pdf` (`--split-frames`) | `cad.importPdf()`, `cad.render()` |
 | **4. Quantity Takeoff & QA** | BOM counts, lengths, net areas, formula `.xlsx`, fake-dimension/standards audit, 3-tier revision diff | `measure`, `audit`, `diff` | `cad.measure()`, `cad.audit()`, `cad.diff()`, `cad.exportXlsx()`, `cad.booleanPolygons()`, `cad.offsetPolygon()`, `cad.layoutLabels()`, `cad.place()`, `cad.match()` |
 
 Using the command line yourself? Run `maiyulao-cad --help` (also `doctor`, `mcp`, `eval`, `web`). Python (`pip install maiyulao-cad`), Node.js and Docker are available too.

@@ -361,6 +361,88 @@ class TestStandardsRatchetGatesP2(unittest.TestCase):
             self.assertEqual(len(notices), 1)
             self.assertIn("is now 2 (was 3); lower the allowlist", notices[0])
 
+    def test_p2_map_err_to_string_erasure_ratchet(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "rust/cadpeek_rs/src/erase.rs"
+            _write(
+                root,
+                rel,
+                "pub fn f(r: Result<(), i32>) -> Result<(), String> {\n"
+                "    r.map_err(|e| e.to_string())?;\n"
+                "    r.map_err(|err| err.to_string())\n"
+                "}\n"
+                "pub fn ok(r: Result<(), i32>) -> Result<(), String> {\n"
+                "    r.map_err(|e| format!(\"ctx: {e}\"))\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests { fn t(r: Result<(), i32>) { let _ = r.map_err(|e| e.to_string()); } }\n",
+            )
+            self.assertEqual(vag.check_no_new_map_err_to_string(root, {rel: 2}), [])
+            errs = vag.check_no_new_map_err_to_string(root, {rel: 1})
+            self.assertEqual(len(errs), 2, errs)
+            self.assertIn("[P2-MAP-ERR-STRING-ERASURE-RATCHET]", errs[0])
+            self.assertIn("total 2 > 1", errs[1])
+            self.assertEqual(len(vag.check_no_new_map_err_to_string(root, {})), 2)
+
+            notices: list[str] = []
+            self.assertEqual(vag.check_no_new_map_err_to_string(root, {rel: 3}, notices), [])
+            self.assertEqual(len(notices), 1)
+            self.assertIn("is now 2 (was 3); lower the allowlist", notices[0])
+
+            # Submodule split (`batch.rs` -> `batch/dispatch.rs`) passes when module total holds.
+            batch = "rust/cadpeek_rs/src/drawing/batch.rs"
+            dispatch = "rust/cadpeek_rs/src/drawing/batch/dispatch.rs"
+            _write(root, batch, "pub fn a(r: Result<(), i32>) -> Result<(), String> { r.map_err(|e| e.to_string()) }\n")
+            _write(root, dispatch, "pub fn b(r: Result<(), i32>) -> Result<(), String> { r.map_err(|e| e.to_string()) }\n")
+            self.assertEqual(vag.check_no_new_map_err_to_string(root, {rel: 2, batch: 2}), [])
+            # Adding a second erasure in the split submodule exceeds the module cap.
+            _write(
+                root,
+                dispatch,
+                "pub fn b(r: Result<(), i32>) -> Result<(), String> { r.map_err(|e| e.to_string())?; r.map_err(|e| e.to_string()) }\n",
+            )
+            self.assertEqual(len(vag.check_no_new_map_err_to_string(root, {rel: 2, batch: 2})), 2)
+            # An unrelated sibling file is still rejected at limit 0.
+            _write(root, dispatch, "pub fn b(r: Result<(), i32>) -> Result<(), String> { r.map_err(|e| e.to_string()) }\n")
+            _write(root, "rust/cadpeek_rs/src/drawing/other.rs", "pub fn c(r: Result<(), i32>) -> Result<(), String> { r.map_err(|e| e.to_string()) }\n")
+            errs = vag.check_no_new_map_err_to_string(root, {rel: 2, batch: 2})
+            self.assertTrue(any("other.rs" in e for e in errs), errs)
+
+    def test_p2_overlay_ogc_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rel = "rust/crates/cad-scene-ir/src/scene_ir/overlay_ops.rs"
+            _write(
+                root,
+                rel,
+                "pub fn ok() { let _ = FloatOverlay::<[f64; 2], i32>::new_empty(OverlayOptions::ogc(), s, 0); }\n"
+                "#[cfg(test)]\nmod tests { fn t() { let _ = FloatOverlay::new_empty(Default::default(), s, 0); } }\n",
+            )
+            self.assertEqual(vag.check_overlay_ogc_only(root, {}), [])
+            _write(root, rel, "pub fn bad() { let _ = FloatOverlay::<[f64; 2], i32>::new_empty(Default::default(), s, 0); }\n")
+            errs = vag.check_overlay_ogc_only(root, {})
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-OVERLAY-OGC-ONLY]", errs[0])
+            _write(root, rel, "pub fn bad2() { let _ = FloatOverlay::new_empty(i_overlay::float::overlay::OverlayOptions::default(), s, 0); }\n")
+            self.assertEqual(len(vag.check_overlay_ogc_only(root, {})), 1)
+
+    def test_p2_kernel_no_shadow_solver(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "rust/crates/cad-kernel/src/geom.rs", "pub fn orient2d_ok() {}\n")
+            self.assertEqual(vag.check_kernel_no_shadow_solver(root), [])
+            _write(
+                root,
+                "rust/crates/cad-kernel/src/even_odd.rs",
+                "pub fn even_odd_area() -> f64 { 0.0 }\n"
+                "#[cfg(test)]\nmod tests { fn slab_bounds() {} }\n",
+            )
+            errs = vag.check_kernel_no_shadow_solver(root)
+            self.assertEqual(len(errs), 1)
+            self.assertIn("[P2-KERNEL-NO-SHADOW-SOLVER]", errs[0])
+            self.assertIn("even_odd_area", errs[0])
+
     def test_p2_error_classify_guesses_only_go_down(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
