@@ -2872,6 +2872,8 @@ pub fn generate_tiles_with_opts_rs(
     )
 }
 
+mod stale_purge;
+
 #[allow(clippy::too_many_arguments)]
 pub fn generate_tiles_with_opts_and_layers_rs(
     path_str: &str,
@@ -3000,6 +3002,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let out_root = Path::new(out_dir);
         crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
             .map_err(String::from)?;
+        let prior_export = stale_purge::PriorExport::read(out_root);
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
@@ -3029,6 +3032,14 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 gj_stats.truncated_segment_features
             ));
         }
+        let no_tiles = HashSet::new();
+        let next = stale_purge::NewExport {
+            tiles: &no_tiles,
+            tile_ext: None,
+            writes_geojson: true,
+            writes_index_html: false,
+        };
+        degradation.extend(prior_export.purge_superseded(out_root, &next).degraded_reason());
         let outcome = TilePyramidOutcome {
             ok: true,
             out_dir: out_dir.to_string(),
@@ -3265,6 +3276,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let out_root = Path::new(out_dir);
     crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
         .map_err(String::from)?;
+    // Read before any tile is written: it lists what the previous export owns here (#1293).
+    let prior_export = stale_purge::PriorExport::read(out_root);
 
     let mut dirs = HashSet::new();
     for job in &jobs {
@@ -3447,6 +3460,15 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             skipped_after_render += 1;
         }
     }
+    let kept_tiles: HashSet<(u32, u32, u32)> =
+        generated_tiles.iter().map(|&(z, x, y, _)| (z, x, y)).collect();
+    let next = stale_purge::NewExport {
+        tiles: &kept_tiles,
+        tile_ext: Some(fmt),
+        writes_geojson: false,
+        writes_index_html: true,
+    };
+    tile_degraded_reasons.extend(prior_export.purge_superseded(out_root, &next).degraded_reason());
     let tile_count = generated_tiles.len();
     let tiles_index = build_tiles_index(&label_points, &label_rtree, &generated_tiles, fmt);
 
