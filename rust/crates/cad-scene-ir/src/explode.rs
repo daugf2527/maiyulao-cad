@@ -1052,15 +1052,24 @@ mod tests {
         use acadrust::tables::DimStyle;
         use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 
+        // acadrust stores the exploded label as MTEXT (`\A1;` alignment prefix, `\U+00B0` degree
+        // sign, `\X` → `\P`), so compare what the renderer and query show: decode it with the same
+        // `DocDecodeCtx::strip_mtext` the #1146 parity test uses instead of pinning one encoding.
         let mtext_of = |doc: &CadDocument, dim: DimensionAngular3Pt| -> Option<String> {
             let ent = EntityType::Dimension(Box::new(Dimension::Angular3Pt(dim)));
-            explode_blockless_dimension(doc, &ent)
+            let raw = explode_blockless_dimension(doc, &ent)
                 .into_iter()
                 .find_map(|p| match p {
                     EntityType::MText(m) => Some(m.value),
                     EntityType::Text(t) => Some(t.value),
                     _ => None,
-                })
+                })?;
+            Some(
+                crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
+                    .strip_mtext(&raw, "")
+                    .trim()
+                    .to_string(),
+            )
         };
         let make_reflex = || {
             let mut d = DimensionAngular3Pt::new(
@@ -1076,7 +1085,7 @@ mod tests {
         for (override_text, expected) in [
             ("", Some("270\u{00B0}")),
             ("<>", Some("270\u{00B0}")),
-            ("<>\\Xref", Some("270\u{00B0}\\Pref")),
+            ("<>\\Xref", Some("270\u{00B0}\nref")),
             ("TYP", Some("TYP")),
             (" ", None),
         ] {
