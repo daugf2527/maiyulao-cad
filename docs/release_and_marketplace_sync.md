@@ -6,7 +6,18 @@
 
 ## 一、发版前必改版本号清单（本地仓库）
 
-先运行 `python3 scripts/ci/sync_versions.py --bump X.Y.Z` 更新源码和插件清单，再同步工作区锁文件、`rust/cadpeek_rs/pyproject.toml`、技能说明与 Docker 示例。检查中英文 README、`CHANGELOG.md` 和分发状态。发布工作流按 `## [X.Y.Z]` 提取该版本的更新记录。
+先运行 `python3 scripts/ci/sync_versions.py --bump X.Y.Z`（或 `--bump major|minor|patch` 由当前版本自动推算）更新源码和插件清单，再同步工作区锁文件、`rust/cadpeek_rs/pyproject.toml`、技能说明与 Docker 示例。检查中英文 README、`CHANGELOG.md` 和分发状态。发布工作流按 `## [X.Y.Z]` 提取该版本的更新记录。
+
+### 版本号判定（`--bump` 机器强制，依据 [SemVer 2.0.0](https://semver.org/lang/zh-CN/)）
+
+| 变更类型 | 递增位 | 示例（自 `13.5.0`） |
+|---|---|---|
+| 不兼容变更：`cad_eval` / CLI 动词 / MCP 工具 / 输出字段不兼容、许可证变更 | major（minor、patch 归零） | `--bump major` → `14.0.0` |
+| 向后兼容的新功能、新实体支持、新平台 | minor（patch 归零） | `--bump minor` → `13.6.0` |
+| 仅向后兼容的缺陷修复 | patch | `--bump patch` → `13.5.1` |
+| 预发布 | 任意位加 `-rc.N` | `14.0.0-rc.1` → `14.0.0` |
+
+`--bump` 会拒绝非递增版本（降级、同版本、`13.5.0 → 13.5.0-rc.1`）以及未归零的进位（`13.5.0 → 14.1.0` / `13.6.1`），文件保持不变并以退出码 2 失败；仅在修复误操作时使用 `--force` 跳过该检查。
 
 1. **核心工程与包清单**
    - `rust/cadpeek_rs/Cargo.toml`
@@ -26,6 +37,8 @@
    - `npm/scripts/postinstall.js`（`BUILTIN_SHA256`）
 
 发布资产齐全后，核对 `SHA256SUMS.txt`，确认包含 Linux x86_64 MCPB、各平台 CLI、wheel 与源码包的校验值，再运行 `python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version X.Y.Z`。用 `--check --require-tag-match` 核对安装器与源码版本。
+
+各渠道是否跟上本次 tag，用 `python3 scripts/channel_version_watch.py --tag vX.Y.Z`（省略 `--tag` 则对比 GitHub Releases latest；加 `--json` 输出机器可读报告）实时探测 npm、PyPI、crates.io、Scoop、winget、Homebrew tap、Official MCP Registry、LobeHub、mcprush。版本按 SemVer 2.0.0 优先级比较（`13.6.0-rc.1` 视为落后于 `13.6.0`）；退出码 0 = 全部对齐，1 = 有渠道过期或未上架，2 = 仅探针失败（含 GitHub 不可达），探针失败绝不当作已同步。CI 中设置 `GITHUB_TOKEN` 可避免 GitHub API 匿名限流。
 
 ---
 
