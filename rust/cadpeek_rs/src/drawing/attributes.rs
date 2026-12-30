@@ -398,15 +398,45 @@ fn scale_text(attr: &mut AttributeEntity, sx: f64, sy: f64) {
     attr.rotation = dy.atan2(dx);
 }
 
+/// Reflect one ATTRIB of `doc` by `mirror`. With MIRRTEXT 0 readable text
+/// moves by its whole advance to cover the mirrored box: give it the advance
+/// `anchored_start` and scene geometry use (`regenerated_advance`), not
+/// acadrust's generic per-glyph estimate, or a justified start no longer sits
+/// at its share of the advance from group 11. acadrust applies one width to
+/// every ATTRIB of an INSERT, so each is reflected on its own. `attach`
+/// reflects in the block frame and the MIRROR command in the world, so a
+/// mirrored INSERT and the INSERT replay derives for it agree (#932, #1013).
+pub(super) fn reflect_attribute(
+    doc: &CadDocument,
+    attr: &mut AttributeEntity,
+    mirror: &acadrust::types::Transform,
+) {
+    use acadrust::entities::{Entity, MirrorOptions};
+    let text_width = regenerated_advance(doc, attr);
+    let (start, anchor) = (attr.insertion_point, attr.alignment_point);
+    attr.apply_mirror_with_options(
+        mirror,
+        MirrorOptions {
+            mirror_text: doc.header.mirror_text,
+            text_width,
+            ..Default::default()
+        },
+    );
+    // Left text with a top, middle or bottom anchor hangs from group 11, so
+    // group 11 follows the readable start along the baseline, as TEXT does
+    // in the MIRROR operation. Otherwise the box is drawn on the far side.
+    let justification = attrib_justification(attr.horizontal_alignment, attr.vertical_alignment);
+    if justification.anchor_is_alignment_point && justification.align_x == 0. {
+        attr.alignment_point = mirror.apply(anchor) + (attr.insertion_point - mirror.apply(start));
+    }
+}
+
 fn place_attribute(
     attr: &mut AttributeEntity,
     ins: &Insert,
     doc: &CadDocument,
 ) -> Result<(), crate::CadError> {
-    use acadrust::{
-        entities::{Entity, MirrorOptions},
-        types::Transform,
-    };
+    use acadrust::types::Transform;
     let (sx, sy) = (ins.x_scale(), ins.y_scale());
     let (x, y) = (sx.abs(), sy.abs());
     // Scale both anchors in the block frame. Apply the reflection before
@@ -425,29 +455,7 @@ fn place_attribute(
             Vector3::UNIT_X
         };
         let mirror = Transform::from_mirror_line(Vector3::ZERO, axis);
-        // With MIRRTEXT 0 readable text moves by its whole advance to cover the
-        // mirrored box. Give it the advance `anchored_start` and scene geometry
-        // use, not acadrust's generic per-glyph estimate, or a justified start
-        // no longer sits at its share of the advance from group 11.
-        let text_width = regenerated_advance(doc, attr);
-        let (start, anchor) = (attr.insertion_point, attr.alignment_point);
-        attr.apply_mirror_with_options(
-            &mirror,
-            MirrorOptions {
-                mirror_text: doc.header.mirror_text,
-                text_width,
-                ..Default::default()
-            },
-        );
-        // Left text with a top, middle or bottom anchor hangs from group 11, so
-        // group 11 follows the readable start along the baseline, as TEXT does
-        // in the MIRROR operation. Otherwise the box is drawn on the far side.
-        let justification =
-            attrib_justification(attr.horizontal_alignment, attr.vertical_alignment);
-        if justification.anchor_is_alignment_point && justification.align_x == 0. {
-            attr.alignment_point =
-                mirror.apply(anchor) + (attr.insertion_point - mirror.apply(start));
-        }
+        reflect_attribute(doc, attr, &mirror);
         attr.oblique_angle = -attr.oblique_angle;
     }
     attr.apply_insert_transform(ins.insert_point, Vector3::new(1., 1., 1.), rotation);

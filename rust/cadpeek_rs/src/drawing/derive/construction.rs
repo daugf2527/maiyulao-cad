@@ -140,8 +140,19 @@ pub(super) fn mirror(
             text_width: text_width(source, &ctx),
             ..MirrorOptions::default()
         };
+        // acadrust gives every ATTRIB of an INSERT one width; reflect each with
+        // its own advance, as `attach` derives the ATTRIBs replay restores.
+        let attributes = as_insert_mut(&mut image)
+            .map(|ins| std::mem::take(&mut ins.attributes))
+            .unwrap_or_default();
         image.apply_mirror_with_options(&transform, options);
         keep_left_anchor(source, &mut image, &transform);
+        if let Some(ins) = as_insert_mut(&mut image) {
+            ins.attributes = attributes;
+            for attr in &mut ins.attributes {
+                super::super::attributes::reflect_attribute(doc, attr, &transform);
+            }
+        }
         if keep {
             batch.reserve(1, cost)?;
             out.push(insert(doc, image)?);

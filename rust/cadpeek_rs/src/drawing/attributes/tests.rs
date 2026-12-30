@@ -669,13 +669,20 @@ fn derived_attribute_refuses_frames_attach_refuses() {
 }
 
 // `attach` anchors a justified value at group 11 (#932), and decompile predicts
-// replay with the same derivation (#1013): both move a Center or Right start
-// with the value, keep a Left one unless a readable mirror moves it by the
-// advance, and agree on every point, mirrored or not, under either MIRRTEXT.
+// replay with the same derivation (#1013): both agree on every point, mirrored
+// or not, under either MIRRTEXT. Group 10 moves with the value by the share of
+// the advance before it: the justification's share (Center 1/2, Right all,
+// Left none), or, where a readable mirror (MIRRTEXT=0 across the baseline)
+// covers the mirrored box, the share after it. That box keeps the definition's
+// pinned edge, so a readable Right keeps group 10 there and its group 11, the
+// box's far end, moves with the value instead.
 #[test]
 fn derived_attribute_anchors_a_new_value_where_attach_does_932() {
     use HorizontalAlignment::{Center, Left, Right};
-    for (h, justified) in [(Center, true), (Right, true), (Left, false)] {
+    use std::collections::BTreeMap;
+    // The distance each case moves group 10 or group 11, by frame.
+    let mut moves: BTreeMap<(bool, u64, u64), Vec<(HorizontalAlignment, f64)>> = BTreeMap::new();
+    for (h, share) in [(Center, 0.5), (Right, 1.), (Left, 0.)] {
         for mirror in [false, true] {
             for (sx, sy) in [(1., 1.), (2., 0.5), (-2., 0.5), (2., -0.5)] {
                 let mut doc = created_with_mirrtext(mirror);
@@ -707,15 +714,115 @@ fn derived_attribute_anchors_a_new_value_where_attach_does_932() {
                 assert_eq!(derived.alignment_point, attached.alignment_point, "{case}");
                 assert_eq!(derived.text_generation_flags, attached.text_generation_flags, "{case}");
                 // Only the readable mirror (MIRRTEXT=0 across the baseline)
-                // moves a Left start, by the advance it covers.
+                // covers the mirrored box, which flips the share before group 10.
                 let readable_mirror = sx < 0. && !mirror;
-                let moved = !near(default.insertion_point, derived.insertion_point);
-                assert_eq!(moved, justified || readable_mirror, "{case}");
+                let before_start = if readable_mirror { 1. - share } else { share };
+                let start_moved = !near(default.insertion_point, derived.insertion_point);
+                assert_eq!(start_moved, before_start > 0., "{case}");
                 // Group 11 is the anchor, so the value never moves it, except
-                // where a readable mirror sets it from the mirrored text box.
-                if justified && !readable_mirror {
-                    assert!(near(default.alignment_point, derived.alignment_point), "{case}");
-                }
+                // a readable Right's, the far end of the box pinned at group 10.
+                let anchor_moved = !near(default.alignment_point, derived.alignment_point);
+                assert_eq!(anchor_moved, readable_mirror && h == Right, "{case}");
+                // One point moves per case, never both.
+                assert!(!start_moved || !anchor_moved, "{case}");
+                let shift = if anchor_moved {
+                    (derived.alignment_point - default.alignment_point).length()
+                } else {
+                    (derived.insertion_point - default.insertion_point).length()
+                };
+                moves.entry((mirror, sx.to_bits(), sy.to_bits())).or_default().push((h, shift));
+            }
+        }
+    }
+    // Center and Right share the stored group 10 to group 11 offset of the
+    // definition, so the calibrated advance moves each by the same distance in
+    // every frame, readable or not; only the uncalibrated Left differs.
+    for (frame, shifts) in moves {
+        let of = |h| shifts.iter().find(|(k, _)| *k == h).map(|(_, d)| *d).unwrap();
+        let (center, right) = (of(Center), of(Right));
+        assert!(center > 0., "{frame:?}: {shifts:?}");
+        assert!(crate::writeback::close(center, right), "{frame:?}: {shifts:?}");
+    }
+}
+
+// The MIRROR command reflects each ATTRIB of an INSERT with its own advance,
+// as `attach` derives the ATTRIBs of the reflected INSERT replay emits: one
+// INSERT with ATTRIBs of different advances, Center, Right and a Left one
+// hanging from group 11, lands where replay puts it under either MIRRTEXT,
+// and the readable one differs from acadrust's generic estimate (#932, #1013).
+#[test]
+fn mirror_command_reflects_each_attribute_where_attach_derives_it_932() {
+    use super::super::batch::Batch;
+    use acadrust::entities::{Entity, MirrorOptions};
+    use HorizontalAlignment::{Center, Left, Right};
+    use VerticalAlignment::{Baseline, Top};
+    let values = [("CENTER", "A"), ("RIGHT", "WWWWWW"), ("LTOP", "图号A")];
+    for mirror in [false, true] {
+        let mut doc = created_with_mirrtext(mirror);
+        let mut block = BlockRecord::new("PART");
+        block.handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        let mut defs = Vec::new();
+        for (tag, h, v, start) in [
+            ("CENTER", Center, Baseline, Vector3::new(-8., -2., 0.)),
+            ("RIGHT", Right, Baseline, Vector3::new(-16., -9., 0.)),
+            ("LTOP", Left, Top, Vector3::new(0., -18., 0.)),
+        ] {
+            // Group 11 on the baseline, or one text height above a Left/Top start.
+            let rise = if v == Top { 4. } else { 0. };
+            let mut def = AttributeDefinition::new(tag.into(), tag.into(), "AA".into())
+                .with_position(start)
+                .with_height(4.);
+            def.set_alignment(h, v);
+            def.alignment_point = Vector3::new(0., start.y + rise, 0.);
+            def.common.owner_handle = owner;
+            defs.push(def.clone());
+            doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        }
+        let attrs: serde_json::Map<_, _> =
+            values.iter().map(|(t, v)| ((*t).to_owned(), serde_json::json!(v))).collect();
+        let mut batch = Batch::new();
+        let ops = vec![
+            serde_json::json!({"op": "add", "id": "tag", "type": "insert", "block": "PART",
+                "at": [200, 10], "rotation_deg": 30, "attributes": attrs}),
+            serde_json::json!({"op": "mirror", "refs": ["tag"], "axis": [[300, 0], [300, 1]]}),
+        ];
+        batch.run(&mut doc, ops, true).unwrap();
+        let handle = batch.reference("tag").unwrap();
+        let inserts: Vec<Insert> = doc.entities().filter_map(cad_kernel::as_insert).cloned().collect();
+        assert_eq!(inserts.len(), 2, "MIRRTEXT={mirror}");
+        let source = inserts.iter().find(|i| i.common.handle == handle).unwrap().clone();
+        let ins = inserts.iter().find(|i| i.common.handle != handle).unwrap().clone();
+        assert!(ins.x_scale() * ins.y_scale() < 0., "MIRRTEXT={mirror}: {ins:?}");
+        // acadrust's own reflection, with its generic per-glyph estimate.
+        let mut generic = source.clone();
+        generic.apply_mirror_with_options(
+            &acadrust::types::Transform::from_mirror_line(
+                Vector3::new(300., 0., 0.),
+                Vector3::new(300., 1., 0.),
+            ),
+            MirrorOptions { mirror_text: mirror, ..Default::default() },
+        );
+        for def in &defs {
+            let value = values.iter().find(|(t, _)| *t == def.tag).unwrap().1;
+            let case = format!("{} under MIRRTEXT={mirror}", def.tag);
+            let got = ins.attributes.iter().find(|a| a.tag == def.tag).unwrap();
+            let want = derived_attribute(&doc, def, Some(value.to_owned()), Vector3::ZERO, &ins).unwrap();
+            assert_eq!(got.value, value, "{case}");
+            assert!(near(got.insertion_point, want.insertion_point), "{case}: {got:?} != {want:?}");
+            assert!(near(got.alignment_point, want.alignment_point), "{case}: {got:?} != {want:?}");
+            assert_eq!(got.text_generation_flags, want.text_generation_flags, "{case}");
+            assert!(crate::writeback::close(got.height, want.height), "{case}");
+            let turn = (got.rotation - want.rotation).rem_euclid(std::f64::consts::TAU);
+            assert!(turn.min(std::f64::consts::TAU - turn) < 1e-12, "{case}: {turn}");
+            let old = generic.attributes.iter().find(|a| a.tag == def.tag).unwrap();
+            if mirror {
+                // Reflected glyphs move by no advance, so the estimate is moot.
+                assert!(near(got.insertion_point, old.insertion_point), "{case}");
+            } else if def.tag == "RIGHT" {
+                // Six wide glyphs: the regenerated advance is not 0.6 per glyph.
+                assert!(!near(got.alignment_point, old.alignment_point), "{case}: {old:?}");
             }
         }
     }
