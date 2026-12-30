@@ -138,3 +138,19 @@ fn touches_that_split_the_interior_still_give_separate_simple_shells() {
     assert_eq!((kept.polygons.len(), kept.polygons[0].holes.len(), kept.area), (1, 1, 91.));
     assert_ogc_valid(&kept);
 }
+
+#[test]
+fn nested_island_in_hole_and_reverse_winding_holes_stay_ogc_valid() {
+    let mut cw_hole = rect(2., 2., 6., 6.);
+    cw_hole.reverse();
+    let outer = square(vec![cw_hole]);
+    let island = OverlayPolygon {
+        exterior: rect(3., 3., 4., 4.),
+        holes: vec![rect(4., 4., 2., 2.)],
+    };
+    let result = boolean_polygons_i_overlay(Union, &[outer, island], &[]).unwrap();
+    // Outer (100 - 36 = 64) + island-in-hole (16 - 4 = 12) = 76; two separate shells.
+    assert_eq!(result.polygons.len(), 2);
+    assert_eq!(result.area, 76.);
+    assert_ogc_valid(&result);
+}

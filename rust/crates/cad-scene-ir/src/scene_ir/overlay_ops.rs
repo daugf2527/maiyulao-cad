@@ -190,7 +190,7 @@ pub fn polygon_difference_net_and_largest_shell(
     // `i32` preserves 28+ bits of relative precision across the local bbox (~60 nm on
     // a 16.5 m room) while converging in milliseconds.
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -267,7 +267,7 @@ pub fn polygon_intersection_shapes(
         return IntersectionOutcome::default();
     }
     let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
-        Default::default(),
+        polygon_output_options(),
         SINGLE_THREAD_OVERLAY_SOLVER,
         0,
     );
@@ -623,7 +623,7 @@ fn material_rings(
         // i64 grid can stall on near-collinear clips, while i32 loses thin cuts.
         let scale = 2_f64.powf(-eps.log2().floor());
         let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip_fixed_scale_custom(
-            &exterior, &holes, Default::default(), SINGLE_THREAD_OVERLAY_SOLVER, scale,
+            &exterior, &holes, polygon_output_options(), SINGLE_THREAD_OVERLAY_SOLVER, scale,
         ).map_err(|e| CadError::runtime(format!("Cannot scale polygon holes: {e:?}")))?;
         let shapes = overlay.overlay(OverlayRule::Difference, FillRule::NonZero);
         rings.extend(shapes.into_iter().flatten());
