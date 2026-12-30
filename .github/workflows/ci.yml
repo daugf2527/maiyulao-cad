@@ -35,9 +35,11 @@ jobs:
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
           python3 scripts/ci/verify_ci_path_filters.py
+          python3 scripts/ci/verify_docs_identity.py
           python3 -m unittest tests/test_visual_audit.py
           python3 -m unittest tests/test_ci_install_deps.py
           python3 -m unittest tests/test_ci_path_filters.py
+          python3 -m unittest tests/test_docs_identity.py
           python3 -m unittest tests/test_ratchet_propose.py
 
   changes:
