@@ -2,25 +2,38 @@
 """maiyulao-cad channel version watchdog.
 
 Probes public, unauthenticated endpoints for each distribution channel and
-compares the listed version against the latest GitHub release.
-Reports only channels that are stale (behind latest) or missing.
-Exit code 0 = all aligned, 1 = stale/missing found, 2 = probe errors only.
+compares the listed version against the latest GitHub release (or `--tag`).
+Versions are compared with SemVer 2.0.0 precedence from scripts/ci/sync_versions.py,
+so a prerelease such as 13.6.0-rc.1 is stale against 13.6.0.
+Exit code 0 = all aligned, 1 = stale/missing found, 2 = probe errors only
+(including an unreachable GitHub release when no `--tag` is given).
 
-Usage: python3 channel_version_watch.py [--json]
+Usage: python3 channel_version_watch.py [--json] [--tag vX.Y.Z]
 No third-party dependencies.
 """
+import argparse
+import functools
 import json
+import os
 import re
 import sys
-import urllib.request
 import urllib.error
+import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
+import sync_versions  # single source of truth for SemVer parsing/precedence
 
 REPO = "daugf2527/maiyulao-cad"
 UA = {"User-Agent": "maiyulao-cad-channel-watchdog/1.0"}
 
 
 def fetch(url, timeout=20):
-    req = urllib.request.Request(url, headers=UA)
+    headers = dict(UA)
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"  # lifts the 60 req/h anonymous limit in CI
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read().decode("utf-8", "replace")
 
@@ -31,14 +44,29 @@ def fetch_json(url):
 
 
 def norm(v):
-    return v.lstrip("v").strip() if v else None
+    return v.strip().removeprefix("v") if v else None
 
 
-def ver_tuple(v):
-    parts = []
-    for p in re.split(r"[.\-+]", norm(v) or ""):
-        parts.append(int(p) if p.isdigit() else 0)
-    return tuple(parts)
+def is_semver(v):
+    try:
+        sync_versions.parse_semver(norm(v) or "")
+    except ValueError:
+        return False
+    return True
+
+
+def max_semver(versions):
+    valid = [norm(v) for v in versions if is_semver(v)]
+    return max(valid, key=functools.cmp_to_key(sync_versions.compare_semver)) if valid else None
+
+
+def classify(version, latest):
+    """ok / stale / missing / unknown for one probed channel version."""
+    if version is None:
+        return "missing"
+    if version == "?" or not is_semver(version):
+        return "unknown"
+    return "ok" if sync_versions.compare_semver(norm(version), norm(latest)) >= 0 else "stale"
 
 
 def latest_github():
@@ -117,8 +145,7 @@ def probe_winget():
             "https://api.github.com/repos/microsoft/winget-pkgs/contents/"
             "manifests/d/daugf2527/MaiyulaoCAD"
         )
-        versions = [x["name"] for x in d if x["type"] == "dir"]
-        return max(versions, key=ver_tuple) if versions else None
+        return max_semver(x["name"] for x in d if x["type"] == "dir")
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -149,27 +176,45 @@ CHANNELS = [
 ]
 
 
-def main():
-    as_json = "--json" in sys.argv
-    latest = latest_github()
-    rows, stale = [], []
-    for name, probe, fix in CHANNELS:
+def evaluate(latest, channels):
+    rows = []
+    for name, probe, fix in channels:
         try:
             v = probe()
-            if v is None:
-                status = "missing"
-            elif v == "?":
-                status = "unknown"
-            elif ver_tuple(v) >= ver_tuple(latest):
-                status = "ok"
-            else:
-                status = "stale"
+            status = classify(v, latest)
         except Exception as e:  # probe failure != stale
             v, status = f"ERR {type(e).__name__}", "error"
         rows.append({"channel": name, "version": v, "latest": latest,
                      "status": status, "fix": fix})
-        if status in ("stale", "missing"):
-            stale.append(rows[-1])
+    return rows
+
+
+def exit_code(rows):
+    if any(r["status"] in ("stale", "missing") for r in rows):
+        return 1
+    return 2 if any(r["status"] == "error" for r in rows) else 0
+
+
+def main(argv=None, channels=None, github_latest=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--tag")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 2
+    as_json = args.json
+    tag = args.tag
+    if tag is not None and not is_semver(tag):
+        print(f"invalid --tag {tag!r}: not SemVer 2.0.0", file=sys.stderr)
+        return 2
+    try:
+        latest = norm(tag) if tag else (github_latest or latest_github)()
+    except Exception as e:
+        print(f"GitHub latest release probe failed: {type(e).__name__}: {e}", file=sys.stderr)
+        return 2
+    rows = evaluate(latest, CHANNELS if channels is None else channels)
     if as_json:
         print(json.dumps({"latest": latest, "channels": rows},
                          ensure_ascii=False, indent=2))
@@ -180,7 +225,7 @@ def main():
                     "unknown": "❓ 未探到", "error": "🔌 探针失败"}[r["status"]]
             print(f"{mark} {r['channel']}: {r['version']} (latest {latest})"
                   + (f" — {r['fix']}" if r["status"] in ("stale", "missing") else ""))
-    return 1 if stale else 0
+    return exit_code(rows)
 
 
 if __name__ == "__main__":
