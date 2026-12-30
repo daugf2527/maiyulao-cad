@@ -48,12 +48,12 @@ fn resolve_wipeout_scene(
     opts: &WipeoutXrefOpts<'_>,
     has_xrefs: bool,
     deps: &mut fidelity_ext::XrefDependencies,
-) -> Option<std::sync::Arc<scene_ir::NormalizedScene>> {
+) -> Result<Option<std::sync::Arc<scene_ir::NormalizedScene>>, crate::CadError> {
     if !has_xrefs {
         if let Some(sc) =
             crate::doc_loader::request_cached_scene(opts.path_str, opts.raw_layout, opts.auto_rotate)
         {
-            return Some(sc);
+            return Ok(Some(sc));
         }
         if !opts.path_str.is_empty() && Path::new(opts.path_str).is_file() {
             if let Ok(arc) = scene_ir::load_or_build_scene_with_rotate(
@@ -68,11 +68,11 @@ fn resolve_wipeout_scene(
                     opts.auto_rotate,
                     &arc,
                 );
-                return Some(arc);
+                return Ok(Some(arc));
             }
         }
     }
-    let sc = scene_ir::build_normalized_scene_tracked(
+    let scene = scene_ir::build_normalized_scene_tracked(
         ctx.doc,
         opts.host,
         opts.raw_layout,
@@ -80,12 +80,18 @@ fn resolve_wipeout_scene(
         &[],
         opts.policy,
         deps,
-    )
-    .ok()?;
+    );
+    // A failed scene would drop all XREF rows and skip every mask. Preserve
+    // best-effort handling for unrelated errors, but surface exhausted budgets.
+    let sc = match scene.map_err(crate::CadError::from) {
+        Ok(scene) => scene,
+        Err(err) if err.code() == crate::CadErrorCode::ResourceLimit => return Err(err),
+        Err(_) => return Ok(None),
+    };
     let arc = std::sync::Arc::new(sc);
     crate::doc_loader::record_request_doc_scene(ctx.doc, opts.raw_layout, &arc);
     crate::doc_loader::record_request_scene(opts.path_str, opts.raw_layout, opts.auto_rotate, &arc);
-    Some(arc)
+    Ok(Some(arc))
 }
 
 /// Bound the match to the same neighborhood as the original WIPEOUT filter.
@@ -169,7 +175,7 @@ pub(crate) fn apply_wipeout_and_xref_texts(
     opts: &WipeoutXrefOpts<'_>,
     deps: &mut fidelity_ext::XrefDependencies,
     texts: &mut Vec<TextItem>,
-) -> WipeoutXrefResult {
+) -> Result<WipeoutXrefResult, crate::CadError> {
     let mut occluded_entities_count = 0usize;
     let mut xref_cycle_cnt = 0usize;
     let xref_names_lower: HashSet<String> = ctx
@@ -181,13 +187,13 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         .collect();
 
     if !scene_ir::doc_has_any_wipeout_or_xref(ctx.doc) {
-        return WipeoutXrefResult {
+        return Ok(WipeoutXrefResult {
             occluded_entities_count,
             xref_cycle_cnt,
-        };
+        });
     }
 
-    if let Some(scene) = resolve_wipeout_scene(ctx, opts, !xref_names_lower.is_empty(), deps) {
+    if let Some(scene) = resolve_wipeout_scene(ctx, opts, !xref_names_lower.is_empty(), deps)? {
         occluded_entities_count = scene.occluded_entities_count;
         xref_cycle_cnt = scene.xref_cycle_count();
         if !opts.include_occluded && occluded_entities_count > 0 {
@@ -261,10 +267,10 @@ pub(crate) fn apply_wipeout_and_xref_texts(
         }
     }
 
-    WipeoutXrefResult {
+    Ok(WipeoutXrefResult {
         occluded_entities_count,
         xref_cycle_cnt,
-    }
+    })
 }
 
 /// Precomputed upright layout artifacts reused when an upright title block or outer border
