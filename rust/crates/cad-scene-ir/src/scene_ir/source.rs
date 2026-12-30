@@ -100,6 +100,65 @@ pub fn identity(e: &SceneEntity) -> Value {
     row
 }
 
+/// A snapshot row, including the full instance path. Never infer a placement
+/// from a handle shared by several INSERTs or by two clipped viewports.
+pub fn instance_evidence(scene: &NormalizedScene, index: usize) -> Option<Value> {
+    let e = scene.entities.get(index)?;
+    let mut row = identity(e);
+    row["scene_row"] = json!(index);
+    row["layer"] = json!(e.layer);
+    row["block_path"] = json!(e.block_path);
+    row["inherited_parent_layer"] = json!(e.inherited_parent_layer);
+    row["source_ref"] = json!(super::LoopOrigins::source_ref(scene, index));
+    row["placement"] = json!(e.spatial.as_ref().map(|s| s.matrix().0));
+    if let Some(spatial) = &e.spatial {
+        row["native_geometry"] = json!(spatial.geometry);
+    }
+    if let Some(Geometry::HatchPlane { normal, elevation }) =
+        e.spatial.as_ref().map(|s| s.geometry.as_ref())
+    {
+        row["hatch_plane"] = json!({ "normal": normal, "elevation": elevation });
+    }
+    if let Some(vp) = viewport(scene, index) {
+        row["viewport"] = json!({
+            "handle_hex": format!("{:X}", vp.handle),
+            "scale": vp.scale,
+            "model_to_paper": vp.model_to_paper,
+            "masks":vp.masks, "rectangular":vp.rectangular,
+            "visible_path":e.points, "closed":e.closed,
+        });
+    }
+    Some(row)
+}
+
+/// Use the same polygon and stroke clipping rules as viewport finalization.
+pub fn viewport_path_matches(
+    input: &[[f64; 2]], closed: bool, rings: &[Vec<[f64; 2]>],
+    rectangular: bool, visible: &[[f64; 2]],
+) -> bool {
+    if rings.is_empty() || rings.iter().any(|r| r.len() < 3) || visible.len() < 2 {
+        return false;
+    }
+    if rectangular {
+        let [rect] = rings else { return false };
+        let Some([x0, y0, x1, y1]) = super::bbox_from_points(rect) else { return false };
+        if rect.as_slice() != [[x0,y0],[x1,y0],[x1,y1],[x0,y1]] {
+            return false;
+        }
+        if input.iter().all(|p| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) {
+            return input == visible;
+        }
+    }
+    let masks: Vec<_> = rings.iter().map(Vec::as_slice).collect();
+    if closed {
+        super::clip_polygon_shapes_by_contours(input, &masks)
+            .iter().any(|shape| shape.first().is_some_and(|outer| outer == visible))
+    } else {
+        super::clip_open_polyline_by_contours(input, &masks)
+            .iter().any(|path| path == visible)
+    }
+}
+
 fn unit_evidence(units: &super::DrawingUnits) -> Value {
     let status = match units.units_source.as_str() {
         "missing_plot_settings" => "missing_plot_settings",
@@ -634,7 +693,7 @@ fn hatch_paths(source: &[acadrust::entities::BoundaryPath]) -> Result<Vec<Value>
     Ok(paths)
 }
 
-fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
+pub fn hatch_boundary(entity: &acadrust::EntityType) -> Result<Value, String> {
     let acadrust::EntityType::Hatch(h) = entity else {
         return Err("MissingSource: hatch definition unavailable".into());
     };
@@ -674,7 +733,8 @@ fn presentation_detail(
             }),
             acadrust::EntityType::MText(t) => json!({
                 "value":t.value, "normal":point(t.normal), "height":t.height,
-                "insertion_wcs":point(t.insertion_point), "rotation_rad":t.rotation,
+                "insertion_wcs":point(t.insertion_point),
+                "rotation_rad":crate::mtext_layout::mtext_rotation(t),
             }),
             acadrust::EntityType::Dimension(d) => json!({
                 "text_override":d.base().text, "normal":point(d.base().normal),
@@ -847,7 +907,9 @@ fn viewport_action(
     match action {
         Action::Query { .. } => {
             presentation_detail(file, scene.doc_id().ok_or(stale)?, e, &mut result)?;
-            let model = load_or_build_scene_with_rotate(file, "Model", false)?;
+            let (cached, _, snapshot) = crate::doc_loader::load_versioned_doc(file, None)?;
+            let name = crate::model_layout_name(&cached.doc).ok_or(stale)?;
+            let model = super::load_scene_snapshot(file, &name, false, Some((&cached, snapshot)))?;
             let version = scene.doc_id().ok_or(stale)?;
             if model.doc_id() != Some(version) {
                 return Err("InputChanged: viewport and model use different snapshots".into());
@@ -865,7 +927,7 @@ fn viewport_action(
             if !model.xref_issues.is_empty() {
                 result["model_xref_issues"] = json!(model.xref_issues);
             }
-            result["model_layout"] = json!("Model");
+            result["model_layout"] = json!(model.active_layout);
             result["model_no_rotate"] = json!(true);
             result["model_entity"] = Value::Null;
             match (matches.next(), matches.next()) {
@@ -1047,7 +1109,7 @@ fn entity_action(
     mut result: Value,
 ) -> Result<Value, crate::CadError> {
     let version = scene.doc_id().ok_or("InputChanged: missing drawing snapshot")?;
-    let model = scene.active_layout.eq_ignore_ascii_case("Model");
+    let model = scene.is_model_space;
     if matches!(action, Action::Query { .. }) {
         use super::spatial::Representation::*;
         if matches!(e.representation, DecodedProxy | ProxyStroke | ProxyText | ProxyExtent) {
@@ -1477,7 +1539,7 @@ impl<'a> ModelClipTotals<'a> {
         scene: &'a NormalizedScene,
         policy: super::length::LengthPolicy,
     ) -> Option<Self> {
-        if scene.model_clips.is_empty() || !scene.active_layout.eq_ignore_ascii_case("Model") {
+        if scene.model_clips.is_empty() || !scene.is_model_space {
             return None;
         }
         Some(Self {

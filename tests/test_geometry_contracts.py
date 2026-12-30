@@ -520,6 +520,50 @@ def test_presentation_source_diff_and_roundtrip(tmp_path, in_block, kind, tag, f
     assert actual == pytest.approx(value)
 
 
+@pytest.mark.parametrize("nesting", [0, 1, 2])
+@pytest.mark.parametrize("size", [1e-3, 1e6])
+@pytest.mark.parametrize("change", ["loops", "families", "derived_flag"])
+def test_hatch_storage_order_is_not_a_diff(tmp_path, nesting, size, change):
+    """Loops and pattern families are sets; only a real flag change is a change."""
+    outer = [(0, 0), (4 * size, 0), (4 * size, 3 * size), (0, 3 * size)]
+    hole = [(size, size), (2 * size, size), (2 * size, 2 * size), (size, 2 * size)]
+    island = [(1.25 * size, 1.25 * size), (1.75 * size, 1.25 * size),
+              (1.75 * size, 1.75 * size), (1.25 * size, 1.75 * size)]
+
+    def build(path, reorder):
+        doc = ezdxf.new("R2010", units=4)
+        space = doc.modelspace()
+        for depth in range(nesting):
+            block = doc.blocks.new(f"HATCH{depth}")
+            space.add_blockref(block.name, (10 * size, 0), dxfattribs={"rotation": 30})
+            space = block
+        h = space.add_hatch(color=1)
+        h.set_pattern_fill("ANSI37", scale=size)
+        loops = [(outer, 1 | 2), (hole, 16 | 2), (island, 16 | 2)]
+        if reorder == "loops":
+            loops = loops[::-1]
+        elif reorder == "families":
+            h.pattern.lines.reverse()
+        elif reorder == "derived_flag":
+            loops[1] = (hole, 16 | 4 | 2)
+        for pts, flags in loops:
+            h.paths.add_polyline_path(pts, is_closed=True, flags=flags)
+        doc.modelspace().add_line((0, -size), (4 * size, -size))
+        doc.saveas(path)
+
+    a, b = tmp_path / "a.dxf", tmp_path / "b.dxf"
+    build(a, None)
+    build(b, change)
+    diff = cli("diff", a, b)
+    if change == "derived_flag":
+        change_row, = diff["changes"]
+        assert change_row["status"] == "modified"
+        assert change_row["entity_type"] == ("INSERT" if nesting else "HATCH")
+    else:
+        assert diff["total_changes"] == 0, diff["changes"]
+        assert diff["unchanged"] == 2
+
+
 def test_style_definition_and_inline_format_are_not_plain_text(tmp_path):
     doc = ezdxf.new("R2013", units=4)
     style = doc.styles.new("LAB", dxfattribs={"font": "a.ttf"})

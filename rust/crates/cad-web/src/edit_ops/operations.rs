@@ -257,21 +257,32 @@ fn for_one(action: &EachAction, target: &EditTarget, id: &str) -> Vec<Value> {
     }
 }
 
+/// Lower one target after the other, so a caller can stop before all of them exist.
+fn operation_steps<'a>(
+    action: &'a EachAction,
+    targets: &'a [EditTarget],
+) -> impl Iterator<Item = OperationStep> + 'a {
+    targets.iter().enumerate().flat_map(move |(i, target)| {
+        let id = format!("copy{i}");
+        for_one(action, target, &id)
+            .into_iter()
+            .map(move |operation| OperationStep {
+                owner: target.handle_hex.clone(),
+                operation,
+            })
+    })
+}
+
 /// Expand an [`EachAction`] across `targets` into ordered [`OperationStep`] entries.
 pub fn each_operation(action: &EachAction, targets: &[EditTarget]) -> Vec<OperationStep> {
-    targets
-        .iter()
-        .enumerate()
-        .flat_map(|(i, target)| {
-            let id = format!("copy{i}");
-            for_one(action, target, &id)
-                .into_iter()
-                .map(move |operation| OperationStep {
-                    owner: target.handle_hex.clone(),
-                    operation,
-                })
-        })
-        .collect()
+    operation_steps(action, targets).collect()
+}
+
+/// Whether `action` needs more than `limit` operations, without lowering the targets
+/// after the one that passes it: 1,024 texts in a 10,000-cell array are ten million
+/// operations (`web/server/editing/operations.ts::needsMoreThan`).
+pub fn needs_more_than(limit: usize, action: &EachAction, targets: &[EditTarget]) -> bool {
+    operation_steps(action, targets).nth(limit).is_some()
 }
 
 /// Lower a [`CurveAction`] into a single CLI operation JSON object.

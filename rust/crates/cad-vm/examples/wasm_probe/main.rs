@@ -14,7 +14,10 @@ struct ProbeHost;
 
 impl CadVmHost for ProbeHost {
     fn modules(&self) -> BTreeMap<String, Vec<String>> {
-        BTreeMap::from([("__cad_native".into(), vec!["sourceLine".into()])])
+        BTreeMap::from([(
+            "__cad_native".into(),
+            vec!["sourceLine".into(), "traceEnabled".into()],
+        )])
     }
 
     fn call_module(
@@ -25,6 +28,7 @@ impl CadVmHost for ProbeHost {
     ) -> Result<HostReturn, String> {
         match (module, method) {
             ("__cad_native", "sourceLine") => Ok(HostReturn::Json(Value::Null)),
+            ("__cad_native", "traceEnabled") => Ok(HostReturn::Json(Value::Bool(false))),
             _ => Err(format!("unsupported probe call: {module}.{method}")),
         }
     }

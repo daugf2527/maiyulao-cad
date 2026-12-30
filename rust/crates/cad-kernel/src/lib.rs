@@ -30,15 +30,17 @@ pub use ablation::{
     AblationSwitches,
 };
 pub use canonical_scene::{
-    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
-    CanonicalVisualStyle,
+    canonical_fill_rings, canonical_geometry_metrics, canonical_polygons_area, canonical_polygons_from_rings,
+    canonical_polygons_perimeter,
+    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalGeometry, CanonicalPolygon,
+    CanonicalScene, CanonicalVisualStyle,
 };
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
 pub use geom2d::{
     bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
     orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
-    round_sig12, signed_walk_area, union_box, MAX_SAFE_COORD,
+    round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
 };
 pub use layer_table::{
     build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
@@ -47,13 +49,13 @@ pub use layer_table::{
 };
 pub use mat2d::{
     effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
-    KernelMat2D,
+    KernelMat2D, ReadableTextBaseline,
 };
 pub use mtext::{
     cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
     estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
-    is_cjk_break_char, map_unicode_subscript, map_unicode_superscript,
-    parse_mtext_keeping_carets,
+    is_cjk_break_char, map_unicode_subscript, map_unicode_superscript, mtext_rotation,
+    mtext_rotation_deg, parse_mtext_keeping_carets,
     parse_mtext_spans_with_decoder, plain_mtext,
     preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes,
     MTextStackMappers,
@@ -72,7 +74,8 @@ pub use format_units::{
     parse_explicit_unit_to_meters, DeclaredUnitVote,
 };
 pub use transform::{
-    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d, OrthoCamera3D,
+    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_normal_is_defined,
+    ocs_to_wcs_2d, OrthoCamera3D,
 };
 
 /// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).

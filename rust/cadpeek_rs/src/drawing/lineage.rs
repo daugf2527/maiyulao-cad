@@ -9,6 +9,7 @@ use xxhash_rust::xxh3::xxh3_128;
 
 #[cfg(feature = "agent-compiler")]
 mod query;
+pub(crate) mod area;
 mod compare;
 pub(crate) use compare::compare;
 pub use compare::LineageDiff;
@@ -352,6 +353,7 @@ pub(crate) fn verify(expected: &CadDocument, saved: &CadDocument) -> Result<(), 
         return Err(bad("record changed after saving"));
     }
     pdf::verify(expected, saved)?;
+    area::verify(expected, saved)?;
     Index::persisted(saved)?;
     Ok(())
 }
