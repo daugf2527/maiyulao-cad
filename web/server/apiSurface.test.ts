@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 
 // The scripts the page runs through the real program use `cad.*`. They must use the
 // names the program has today (docs/api_surface.json), not names it has taken away.
+// Every .ts/.tsx file under web/ is checked (server, src, shared and tests alike; not
+// node_modules), since a script can be written anywhere the page or its tests build one.
 const here = path.dirname(fileURLToPath(import.meta.url))
 const surface = JSON.parse(readFileSync(path.join(here, '../../docs/api_surface.json'), 'utf8')) as {
   stable: { cad_export: string[] }
@@ -19,12 +21,25 @@ const gone = new Map(surface.removed.filter(({ kind }) => kind === 'cad_export')
 // through `.call`, `?.()` or stored first): `cad.x`, `cad?.x`, `cad["x"]`, `cad?.["x"]`, with any
 // spaces or line breaks around the dot. `cad` has to be the binding itself: not part of a longer
 // name (`cadence`, `$cad`) and not a property of something else (`other.cad`, `this.#cad`), while
-// a spread `...cad` still is the binding. A file name is not a read either: `cad` inside a path
-// (`testing/cad.mjs`, `maiyulao-cad.exe`) or a dotted name that closes its quote right away
-// (`'cad.mjs'`), which a script never does since a member is not followed by a string.
+// a spread `...cad` still is the binding. `cad` inside a path is a file name, not a read
+// (`testing/cad.mjs`, `maiyulao-cad.exe`).
+// A member written as `${...}` inside a template (`cad.${n}`, `cad["${n}"]`) is built while the
+// script runs, so no name can be checked: it comes back as `dynamic` and the check below fails on it.
+const dynamic = '${…}'
 const member =
-  /(?<![\w$#/\\-])(?<!(?:^|[^.])\.)cad\s*(?:(?:\?\.|\.)\s*([A-Za-z_$][\w$]*)(?![\w$'"])|(?:\?\.)?\s*\[\s*(['"])([A-Za-z_$][\w$]*)\2\s*\])/g
-const uses = (source: string) => [...source.matchAll(member)].map((match) => (match[1] ?? match[3])!)
+  /(?<![\w$#/\\-])(?<!(?:^|[^.])\.)cad\s*(?:(?:\?\.|\.)\s*(?:(?<dotDynamic>\$\{)|(?<dot>[A-Za-z_$][\w$]*)(?![\w$]))|(?:\?\.)?\s*\[\s*(?<q>['"`])(?:(?<keyDynamic>\$\{[^}]*\})|(?<key>[A-Za-z_$][\w$]*))\k<q>\s*\])/g
+const quotes = new Set([`'`, `"`])
+const uses = (source: string) =>
+  [...source.matchAll(member)].flatMap((match) => {
+    const { dot, key, dotDynamic, keyDynamic } = match.groups!
+    if (dotDynamic ?? keyDynamic) return [dynamic]
+    // A string that holds nothing but `cad.x` (`'cad.mjs'`) is a file name: a script never closes
+    // its quote right after a member. A script with more around it (`'return cad.note'`) is read.
+    const before = source[match.index - 1]
+    const after = source[match.index + match[0].length]
+    if (dot !== undefined && before !== undefined && quotes.has(before) && after === before) return []
+    return [(dot ?? key)!]
+  })
 
 const sources = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -55,6 +70,10 @@ test('a removed name is found however the script reaches it', () => {
     `const f = cad.${name}; f("a")`,
     `f(...cad.${name}("a"))`,
     '`return cad.' + name + '`',
+    `'return cad.${name}'`,
+    `"return cad.${name}"`,
+    `'cad.${name}("a")'`,
+    `cad[\`${name}\`]("a")`,
   ]
   for (const script of written) assert.deepEqual(uses(script), [name], script)
 })
@@ -76,17 +95,34 @@ test('a cad that is not the namespace is left alone', () => {
     `path.join(temp, 'cad.mjs')`,
     `"maiyulao-cad.exe"`,
     'C:\\bin\\cad.exe',
+    `'cad.mjs'`,
+    `"cad.mjs"`,
+    // The one script this can not tell from a file name: a string that is only the member read.
+    `"cad.${name}"`,
   ]
   for (const script of written) assert.deepEqual(uses(script), [], script)
 })
 
-test('the server only uses cad names the program still has', () => {
+test('a member built while the script runs is reported, not read as a name', () => {
+  const written = ['`return cad.${n}("a")`', '`cad?.${n}`', '`cad["${n}"]("a")`', '`cad[`${n}`]`', '`cad.${"note"}`']
+  for (const script of written) assert.deepEqual(uses(script), [dynamic], script)
+  // `$` alone, or a name that starts with it, is a plain name and is still checked as one.
+  assert.deepEqual(uses('cad.$("a"); cad.$x; cad["$y"]'), ['$', '$x', '$y'])
+})
+
+test('nothing under web/ uses a cad name the program no longer has', () => {
+  const problem = (name: string) =>
+    name === dynamic
+      ? ' builds the member name while the script runs, so it can not be checked against docs/api_surface.json: write the name out'
+      : gone.has(name)
+        ? ` was removed, use ${gone.get(name)}`
+        : ' is not in docs/api_surface.json'
   const files = sources(path.join(here, '..'))
   assert.ok(files.length > 0)
   const wrong = files.flatMap((file) =>
     uses(readFileSync(file, 'utf8'))
       .filter((name) => !known.has(name))
-      .map((name) => `${path.relative(here, file)}: cad.${name}${gone.has(name) ? ` was removed, use ${gone.get(name)}` : ' is not in docs/api_surface.json'}`),
+      .map((name) => `${path.relative(here, file)}: cad.${name}${problem(name)}`),
   )
   assert.deepEqual(wrong, [])
 })
