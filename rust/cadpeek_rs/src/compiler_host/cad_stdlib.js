@@ -292,6 +292,16 @@ class EntityRef {
   quadrant(index, offset) {
     return snap.quadrant(this, index, offset !== undefined ? { offset: offset } : undefined);
   }
+  // A request that makes several objects, such as a center mark, names object N `id.N`.
+  part(index) {
+    if (!Number.isInteger(index) || index < 0) {
+      throw new CoachError("COACH_INVALID_REF", "part(index) expects a non-negative integer index", {
+        actual: index,
+        expected: "integer >= 0",
+      });
+    }
+    return new EntityRef(this.id + "." + index, "entity");
+  }
 }
 
 function __checkPos(v, label) {
@@ -1616,7 +1626,7 @@ class Drawing {
 
   alignedDim(p1, p2, opts) {
     const o = opts || {};
-    __checkKeys("alignedDim", opts, ["of", "offset", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("alignedDim", opts, ["of", "offset", "dim_line_point", "jog_at", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = { type: "dimension", mode: "aligned" };
     if (o.of !== undefined) {
       ent.of = __refId(o.of);
@@ -1626,6 +1636,7 @@ class Drawing {
     }
     if (__isFiniteNum(o.offset)) ent.offset = o.offset;
     if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
     if (o.text !== undefined) ent.text_override = String(o.text);
     if (o.text_override !== undefined) ent.text_override = String(o.text_override);
     if (o.style) ent.style = String(o.style);
@@ -1675,6 +1686,80 @@ class Drawing {
     if (__isFiniteNum(o.offset)) ent.offset = o.offset;
     if (o.text !== undefined) ent.text_override = String(o.text);
     if (o.text_override !== undefined) ent.text_override = String(o.text_override);
+    if (o.style) ent.style = String(o.style);
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  _finishDim(ent, o) {
+    if (o.text !== undefined) ent.text_override = String(o.text);
+    if (o.text_override !== undefined) ent.text_override = String(o.text_override);
+    if (o.style) ent.style = String(o.style);
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  ordinateDim(feature, leaderEnd, opts) {
+    const o = opts || {};
+    __checkKeys("ordinateDim", opts, ["axis", "datum", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    const ent = {
+      type: "dimension",
+      mode: "ordinate",
+      from: __checkPt(feature, "ordinateDim.from"),
+      to: __checkPt(leaderEnd, "ordinateDim.to"),
+      axis: o.axis,
+    };
+    if (o.datum !== undefined) ent.datum = __checkPt(o.datum, "ordinateDim.datum");
+    return this._finishDim(ent, o);
+  }
+
+  arcLengthDim(targetOrCenter, optsOrFrom, to, opts) {
+    const ent = { type: "dimension", mode: "arc_length" };
+    let o;
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.vertex = __checkPt(targetOrCenter, "arcLengthDim.vertex");
+      ent.from = __checkPt(optsOrFrom, "arcLengthDim.from");
+      ent.to = __checkPt(to, "arcLengthDim.to");
+      o = opts || {};
+    } else {
+      ent.of = __refId(targetOrCenter);
+      o = optsOrFrom || {};
+    }
+    __checkKeys("arcLengthDim", o, ["offset", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    if (o.offset !== undefined) ent.offset = o.offset;
+    return this._finishDim(ent, o);
+  }
+
+  joggedRadiusDim(targetOrCenter, optsOrRim, opts) {
+    const ent = { type: "dimension", mode: "jogged_radius" };
+    let o;
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.from = __checkPt(targetOrCenter, "joggedRadiusDim.from");
+      ent.to = __checkPt(optsOrRim, "joggedRadiusDim.to");
+      o = opts || {};
+    } else {
+      ent.of = __refId(targetOrCenter);
+      o = optsOrRim || {};
+    }
+    __checkKeys("joggedRadiusDim", o, ["parameter", "center_override", "jog_at", "jog_angle_deg", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    if (o.parameter !== undefined) ent.parameter = o.parameter;
+    if (o.center_override !== undefined) ent.center_override = __checkPt(o.center_override, "center_override");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
+    if (o.jog_angle_deg !== undefined) ent.jog_angle_deg = o.jog_angle_deg;
+    return this._finishDim(ent, o);
+  }
+
+  centerMark(targetOrCenter, opts) {
+    const o = opts || {};
+    __checkKeys("centerMark", opts, ["radius", "size", "style"].concat(__COMMON_OPT_KEYS));
+    const ent = { type: "center_mark" };
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.center = __checkPt(targetOrCenter, "centerMark.center");
+    } else {
+      ent.of = __refId(targetOrCenter);
+    }
+    if (o.radius !== undefined) ent.radius = o.radius;
+    if (o.size !== undefined) ent.size = o.size;
     if (o.style) ent.style = String(o.style);
     this._pushEntity(this._applyCommon(ent, o));
     return this;
@@ -1849,7 +1934,7 @@ class Drawing {
       toPt = __checkPt([optsOrX2, y2], "linearDim.to");
       o = opts || {};
     }
-    __checkKeys("linearDim", o, ["offset", "axis", "mode", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("linearDim", o, ["offset", "axis", "mode", "dim_line_point", "jog_at", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "dimension",
       from: fromPt,
@@ -1900,6 +1985,7 @@ class Drawing {
     }
     if (o.style) ent.style = o.style;
     if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -2326,6 +2412,10 @@ class EditTransaction {
   radialDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.radialDim(targetOrCenter, optsOrRim, opts); }); }
   diameterDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.diameterDim(targetOrCenter, optsOrRim, opts); }); }
   angularDim(vertex, p1, p2, opts) { return this._collect(function (t) { t.angularDim(vertex, p1, p2, opts); }); }
+  ordinateDim(feature, leaderEnd, opts) { return this._collect(function (t) { t.ordinateDim(feature, leaderEnd, opts); }); }
+  arcLengthDim(targetOrCenter, optsOrFrom, to, opts) { return this._collect(function (t) { t.arcLengthDim(targetOrCenter, optsOrFrom, to, opts); }); }
+  joggedRadiusDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.joggedRadiusDim(targetOrCenter, optsOrRim, opts); }); }
+  centerMark(targetOrCenter, opts) { return this._collect(function (t) { t.centerMark(targetOrCenter, opts); }); }
   insert(blockName, x, y, opts) { return this._collect(function (t) { t.insert(blockName, x, y, opts); }); }
 
   addLine(x1, y1, x2, y2, opts) { return this._collectRef(function (t) { t.line(x1, y1, x2, y2, opts); }); }
