@@ -471,3 +471,72 @@ fn whole_sheet_export_without_views_is_left_as_it_was() {
     assert!(!page_dict_has(&pdf, page, b"VP"));
     assert!(!page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
 }
+
+/// #1308: a VIEWPORT left in Model (a malformed or converted file) shows nothing on the Model
+/// page, so neither the whole Model page nor a --bbox crop of it may take that view's ratio.
+fn model_with_stray_view(stray: bool) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10000., 0., 0.)))
+        .unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(5000., 3000., 0., 1000.)))
+        .unwrap();
+    if stray {
+        // 1:200 if it were believed: 80000 model units across 400 paper units.
+        let mut vp = Viewport::with_size(Vector3::new(5000., 3000., 0.), 380., 400.);
+        vp.id = 2;
+        vp.view_center = Vector3::new(5000., 3000., 0.);
+        vp.view_height = 80000.;
+        doc.add_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+    }
+    doc
+}
+
+#[test]
+fn model_page_ignores_a_viewport_stored_in_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    for bbox in [None, Some((-500., -500., 10500., 4500.))] {
+        let mut ratios = Vec::new();
+        for stray in [false, true] {
+            let src = tmp.path().join(format!("m-{stray}-{}.dxf", bbox.is_some()));
+            let pdf = src.with_extension("pdf");
+            DxfWriter::new(&model_with_stray_view(stray))
+                .write_to_file(&src)
+                .unwrap();
+            let outcome = super::super::export_pdf_impl(
+                src.to_str().unwrap(),
+                pdf.to_str().unwrap(),
+                "Model",
+                false,
+                "color",
+                bbox,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let info = &outcome.pages[0];
+            assert!(!info.ambiguous_frame_scale, "stray={stray} bbox={bbox:?}");
+            assert!(!page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"));
+            ratios.push(info.model_mm_per_paper_mm.expect("Model page ratio"));
+            let back =
+                load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
+                    .unwrap();
+            assert_eq!(back.scale_source, "pdf_vp_measure", "stray={stray} bbox={bbox:?}");
+            let lines: Vec<_> = back
+                .doc
+                .entities()
+                .filter_map(|e| match e {
+                    EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                    _ => None,
+                })
+                .collect();
+            // Believing the stray 1:200 view would restore the 10 m line as 2 km.
+            assert!(
+                lines.iter().any(|l| (l - 10000.).abs() < 1.),
+                "stray={stray} bbox={bbox:?}: {lines:?}"
+            );
+        }
+        assert_eq!(ratios[0], ratios[1], "bbox={bbox:?}");
+    }
+}
