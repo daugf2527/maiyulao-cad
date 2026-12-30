@@ -71,9 +71,16 @@ export type AiSettings = {
 /** Only what changes. Null takes the choice back. */
 export type SettingsChange = { agree?: string; search?: boolean; model?: string; effort?: string | null }
 
+/** The page names this many of the questions before. The newest one that the helper knows is enough. */
+export const MAX_KEPT = 100
+
 export type Question = {
   /** Made by the page, one for each chat. */
   chat: string
+  /** Made by the page, a new one for each time that a question is sent. */
+  turn: string
+  /** The turns before this question that still count, oldest first. The AI remembers nothing of any other. */
+  after: string[]
   /** The service the person agreed to use for this question. */
   service: string
   question: string
