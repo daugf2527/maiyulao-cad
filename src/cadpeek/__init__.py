@@ -66,7 +66,10 @@ def block_instances(
     bbox: tuple[float, float, float, float] | None = None, layer_filter: str | None = None,
     offset: int = 0, limit: int = 500, auto_rotate: bool = True,
 ) -> dict[str, Any]:
-    """List INSERT block instances with world bbox and decoded attributes."""
+    """List INSERT block instances with world bbox and decoded attributes.
+
+    layer_filter is a comma-separated, case-insensitive layer list (same as CLI --layer).
+    """
     return _call_json(
         _rust_core.block_instances_file, str(path), layout=layout, block_filter=block_filter,
         bbox=bbox, layer_filter=layer_filter, limit=limit, auto_rotate=auto_rotate, offset=offset,
