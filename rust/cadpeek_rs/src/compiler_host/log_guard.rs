@@ -614,11 +614,11 @@ pub(super) fn build_module_trace(
             let out = arg_basename_limit(args, 1, 14);
             ("render", format!("render({src}->{out})"))
         }
-        "note" => {
+        "annotate" => {
             let src = arg_basename_limit(args, 0, 12);
             let out = arg_basename_limit(args, 1, 12);
             let n = args.get(2).and_then(Value::as_array).map_or(0, Vec::len);
-            ("note", format!("note({src}->{out},n={n})"))
+            ("annotate", format!("annotate({src}->{out},n={n})"))
         }
         "audit" => ("audit", format!("audit({})", arg_basename(args, 0))),
         "diff" => {
@@ -714,10 +714,10 @@ pub(super) fn build_handle_trace(
     let doc_base = doc_path.map(|p| compact_basename_limit(p, 14)).unwrap_or_default();
     let input_label = match method {
         "render" => format!("render({doc_base}->{})", arg_basename_limit(args, 0, 14)),
-        "note" => {
+        "annotate" => {
             let out = arg_basename_limit(args, 0, 12);
             let n = args.get(1).and_then(Value::as_array).map_or(0, Vec::len);
-            format!("note({doc_base}->{out},n={n})")
+            format!("annotate({doc_base}->{out},n={n})")
         }
         "audit" => format!("audit({doc_base})"),
         "decompileIR" => format!("decompileIR({doc_base})"),
