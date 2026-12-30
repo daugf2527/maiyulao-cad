@@ -349,47 +349,136 @@ pub fn query_entity_view<'a>(
     )
 }
 
-/// The one meaning of `--block` in both query modes: a case-insensitive substring of the
-/// instance's resolved block name (the dynamic block's own name, e.g. `Window`) or of its raw
-/// block reference (the anonymous `*U40` representation). `pat` is already lower-case.
-fn block_instance_matches(inst: &BlockInstanceRow, pat: &str) -> bool {
-    inst.block_name.to_ascii_lowercase().contains(pat)
-        || inst.raw_block_name.to_ascii_lowercase().contains(pat)
+/// How a `--block` pattern is matched against block names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockMatchMode {
+    /// Entity mode `--block`: exact Unicode case-insensitive match by default (or when the pattern
+    /// equals an actual block name in the scene, such as `*U7`), otherwise `*`/`?` glob.
+    /// An empty pattern matches nothing.
+    ExactOrWildcard { exact_only: bool },
+    /// Instance mode `--instances --block` (kept compatible with `measure --instances --block`
+    /// help text and existing callers/tests): Unicode case-insensitive substring match against
+    /// either the resolved or raw block name.
+    Substring,
 }
 
-/// Entity-mode `--block`, selecting exactly the entities placed by the instances that
-/// [`block_instance_page`] lists for the same pattern.
+/// Match `text` against a glob `pattern` where `*` matches any sequence of characters and `?`
+/// matches any single character. Both inputs must already be lower-cased.
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            pi = sp + 1;
+            ti = st + 1;
+            star = Some((sp, ti));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn name_matches_block_pattern(name: &str, pat: &str, mode: BlockMatchMode) -> bool {
+    if pat.is_empty() {
+        return matches!(mode, BlockMatchMode::Substring);
+    }
+    let low = name.to_lowercase();
+    match mode {
+        BlockMatchMode::Substring => low.contains(pat),
+        BlockMatchMode::ExactOrWildcard { exact_only: true } => low == pat,
+        BlockMatchMode::ExactOrWildcard { exact_only: false } => wildcard_matches(pat, &low),
+    }
+}
+
+/// Match a [`BlockInstanceRow`] against a lower-cased `--block` pattern on either its resolved
+/// name (a dynamic block's own name, e.g. `Window`) or its raw block reference (e.g. `*U40`).
+fn block_instance_matches(inst: &BlockInstanceRow, pat: &str, mode: BlockMatchMode) -> bool {
+    name_matches_block_pattern(&inst.block_name, pat, mode)
+        || name_matches_block_pattern(&inst.raw_block_name, pat, mode)
+}
+
+/// Entity-mode `--block`, resolving dynamic block names via [`BlockInstanceRow`] placements
+/// without silently widening entity mode to substring matching.
 ///
 /// `SceneEntity::block_path` carries only raw reference names, so a dynamic block's children
 /// read `*U40` there and its resolved name lives on the instance row alone. An entity belongs to
 /// every instance whose complete placement path prefixes its own `insert_handle_path`, which also
 /// reaches entities nested any depth below a matching ancestor. Rows without an instance (no
 /// placement row was produced for them) still match on their raw `block_path` names.
+///
+/// Combined filtering notes:
+/// - `placements` is collected from all `scene.block_instances` rows before `--layer` and `--bbox`
+///   are applied to individual entities in [`entity_page`]. Thus `--block Window --layer A-TEXT`
+///   matches a child entity on `A-TEXT` even when its enclosing `Window` INSERT resides on
+///   `A-WALL`, and `--bbox` tests individual entity envelopes via `entity_rtree` rather than
+///   instance envelopes via `block_rtree`.
+/// - Under an enclosing XCLIP (`model_vp_cache.rs`), an empty/fully-clipped insert cell whose
+///   origin falls outside the clip boundary is dropped from `scene.block_instances` (and emits no
+///   entities); any entity still present without an instance row falls back to raw `block_path`.
 struct BlockFilter<'a> {
     pat: String,
+    exact_only: bool,
     placements: HashSet<&'a [String]>,
 }
 
 impl<'a> BlockFilter<'a> {
     fn new(scene: &'a NormalizedScene, pattern: &str) -> Self {
-        let pat = pattern.to_ascii_lowercase();
+        let pat = pattern.to_lowercase();
+        if pat.is_empty() {
+            return Self {
+                pat,
+                exact_only: true,
+                placements: HashSet::new(),
+            };
+        }
+        let exact_only = !pat.contains(['*', '?'])
+            || scene.block_instances.iter().any(|inst| {
+                inst.block_name.to_lowercase() == pat || inst.raw_block_name.to_lowercase() == pat
+            })
+            || scene
+                .entities
+                .iter()
+                .any(|ent| ent.block_path.iter().any(|name| name.to_lowercase() == pat));
+        let mode = BlockMatchMode::ExactOrWildcard { exact_only };
         let placements = scene
             .block_instances
             .iter()
-            .filter(|inst| block_instance_matches(inst, &pat))
+            .filter(|inst| block_instance_matches(inst, &pat, mode))
             .map(|inst| &*inst.insert_handle_path)
             .collect();
-        Self { pat, placements }
+        Self {
+            pat,
+            exact_only,
+            placements,
+        }
     }
 
     fn matches_entity(&self, ent: &SceneEntity) -> bool {
+        if self.pat.is_empty() {
+            return false;
+        }
+        let mode = BlockMatchMode::ExactOrWildcard {
+            exact_only: self.exact_only,
+        };
         let path = &*ent.insert_handle_path;
         (!self.placements.is_empty()
             && (1..=path.len()).any(|depth| self.placements.contains(&path[..depth])))
             || ent
                 .block_path
                 .iter()
-                .any(|name| name.to_ascii_lowercase().contains(&self.pat))
+                .any(|name| name_matches_block_pattern(name, &self.pat, mode))
     }
 }
 
@@ -869,7 +958,7 @@ pub fn block_instance_page<'a, Row>(
     project: impl Fn(&'a BlockInstanceRow) -> Row,
 ) -> BlockInstancesResult<Row> {
     let PageCursor { offset, limit } = cursor;
-    let blk_pat = block_filter.map(str::to_ascii_lowercase);
+    let blk_pat = block_filter.map(str::to_lowercase);
     let wanted: HashSet<_> = layers
         .iter()
         .map(|s| s.as_ref().to_ascii_lowercase())
@@ -878,7 +967,7 @@ pub fn block_instance_page<'a, Row>(
     let mut total = 0;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
-            if !block_instance_matches(inst, pat) {
+            if !block_instance_matches(inst, pat, BlockMatchMode::Substring) {
                 return;
             }
         }
@@ -1042,5 +1131,26 @@ mod type_filter_tests {
         assert_eq!(closest_entity_type("LWPOLYLIN"), Some("lwpolyline"));
         assert_eq!(closest_entity_type("NOPE_TYPE"), None);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+}
+
+#[cfg(test)]
+mod block_match_tests {
+    use super::wildcard_matches;
+
+    #[test]
+    fn wildcard_matches_star_and_question_without_regex() {
+        assert!(wildcard_matches("window*", "window"));
+        assert!(wildcard_matches("window*", "window2"));
+        assert!(wildcard_matches("window*", "window_frame"));
+        assert!(!wildcard_matches("window", "window2"));
+        assert!(wildcard_matches("win?ow", "window"));
+        assert!(!wildcard_matches("win?ow", "win12ow"));
+        assert!(!wildcard_matches("*u4", "*u40"));
+        assert!(wildcard_matches("*u4*", "*u40"));
+        assert!(wildcard_matches("a*b*c", "axbbybzbc"));
+        // As a raw glob, `*u7` matches `my_u7`; BlockFilter suppresses globbing when `*U7` exists.
+        assert!(wildcard_matches("*u7", "my_u7"));
+        assert!(wildcard_matches("tür*", "tür_900"));
     }
 }

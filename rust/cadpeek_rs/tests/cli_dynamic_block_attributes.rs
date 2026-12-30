@@ -261,36 +261,88 @@ fn handle_path(row: &Value) -> Vec<String> {
 }
 
 /// Issue #1325: on a real drawing whose `Window` dynamic block is placed through 14 anonymous
-/// `*U` representations, entity-mode `--block` returns exactly the entities of the instances that
-/// `--instances --block` lists, by the dynamic block's own name or its raw `*U` name.
+/// `*U` representations, entity-mode `--block` resolves dynamic block names via instance
+/// placements with exact matching by default (so `Door` excludes `Door - Bifold`/`Door - French`
+/// and `*U4` does not match `*U40`..`*U49`), explicit `*`/`?` wildcards, and empty-matches-nothing.
 #[test]
 fn entity_block_filter_follows_dynamic_block_names_like_instance_mode() {
     let src = fixture("blocks_and_tables_-_metric.dwg");
     assert!(src.is_file(), "missing fixture {src:?}");
     let all = query_rows(&src, &[]);
     let all = all["entities"].as_array().expect("entities");
-    for pattern in ["Window", "window", "Door", "Sink", "*U4", "NoSuchBlock_1325"] {
-        let listed = query_rows(&src, &["--instances", "--block", pattern]);
-        let placements: std::collections::HashSet<Vec<String>> = listed["instances"]
-            .as_array()
-            .expect("instances")
+    let all_inst = query_rows(&src, &["--instances"]);
+    let all_inst = all_inst["instances"].as_array().expect("instances");
+
+    let owned_by = |placements: &std::collections::HashSet<Vec<String>>, row: &Value| {
+        let path = handle_path(row);
+        (1..=path.len()).any(|depth| placements.contains(&path[..depth].to_vec()))
+    };
+    let check_case = |pattern: &str, pred: &dyn Fn(&str, &str) -> bool, expect_nonempty: bool| {
+        let placements: std::collections::HashSet<Vec<String>> = all_inst
             .iter()
+            .filter(|i| {
+                let bn = i["block_name"].as_str().unwrap_or_default();
+                let raw = i["raw_block_name"].as_str().unwrap_or_default();
+                pred(bn, raw)
+            })
             .map(handle_path)
             .collect();
-        let owned = |row: &Value| {
-            let path = handle_path(row);
-            (1..=path.len()).any(|depth| placements.contains(&path[..depth].to_vec()))
-        };
-        let expected = all.iter().filter(|row| owned(row)).count();
+        let expected = all.iter().filter(|row| owned_by(&placements, row)).count();
         let got = query_rows(&src, &["--block", pattern]);
         assert_eq!(got["total"].as_u64(), Some(expected as u64), "{pattern}");
         assert_eq!(got["degraded"], json!(false), "{pattern}");
-        assert!(got["entities"].as_array().unwrap().iter().all(owned), "{pattern}");
-        if pattern == "NoSuchBlock_1325" {
-            assert_eq!((listed["total"].as_u64(), expected), (Some(0), 0));
-        } else {
+        assert!(
+            got["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| owned_by(&placements, row)),
+            "{pattern}"
+        );
+        if expect_nonempty {
             assert!(expected > 0, "{pattern}: fixture has no matching rows");
+        } else {
+            assert_eq!(expected, 0, "{pattern}: expected zero rows");
         }
+        expected
+    };
+
+    for pattern in ["Window", "window", "Sink", "*U40"] {
+        let pat_low = pattern.to_lowercase();
+        check_case(
+            pattern,
+            &|bn, raw| bn.to_lowercase() == pat_low || raw.to_lowercase() == pat_low,
+            true,
+        );
+    }
+    let door_exact = check_case(
+        "Door",
+        &|bn, raw| bn.eq_ignore_ascii_case("Door") || raw.eq_ignore_ascii_case("Door"),
+        true,
+    );
+    let door_glob = check_case(
+        "Door*",
+        &|bn, raw| {
+            bn.to_lowercase().starts_with("door") || raw.to_lowercase().starts_with("door")
+        },
+        true,
+    );
+    assert!(door_glob > door_exact, "Door* must include Door - Bifold/French");
+    check_case(
+        "*U4*",
+        &|bn, raw| bn.to_lowercase().contains("*u4") || raw.to_lowercase().contains("*u4"),
+        true,
+    );
+    for pattern in ["NoSuchBlock_1325", "*U4", ""] {
+        let pat_low = pattern.to_lowercase();
+        check_case(
+            pattern,
+            &|bn, raw| {
+                !pat_low.is_empty()
+                    && (bn.to_lowercase() == pat_low || raw.to_lowercase() == pat_low)
+            },
+            false,
+        );
     }
 
     // The dynamic block's rows carry only anonymous names in `block_path`, yet match `Window`.
