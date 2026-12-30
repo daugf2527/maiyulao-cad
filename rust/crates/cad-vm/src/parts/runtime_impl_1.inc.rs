@@ -338,7 +338,11 @@ impl Runtime {
                 let mut next = true;
                 match &code[pc].op {
                     Op::Set(_, e) | Op::Declare(_, e) => expression(e, &mut live),
-                    Op::EnterScope(_) | Op::EnterFunctionBody | Op::LeaveScope | Op::CopyScope => {}
+                    Op::EnterScope(_) | Op::EnterFunctionBody | Op::LeaveScope | Op::CopyScope | Op::GeneratorStart => {}
+                    Op::Yield { value, return_target, delegated, .. } => {
+                        expression(value, &mut live);
+                        if !delegated { pending.push(*return_target); }
+                    }
                     Op::SetMember { object, key, value } => { expression(object, &mut live); expression(key, &mut live); expression(value, &mut live); }
                     Op::Await { value, .. } => expression(value, &mut live),
                     Op::Return(e) | Op::Throw(e) => {
@@ -423,6 +427,26 @@ impl Runtime {
             }
         }
     }
+    /// Node's per-module `module` / `exports` pair (`module.exports === exports`),
+    /// as an environment directly above `parent`. Installed for every program
+    /// the compiler marked `commonjs`, whichever way the runtime is built, so a
+    /// user program sees the same bindings under `Runtime::new` and when it is
+    /// mounted on a bootstrap snapshot.
+    fn commonjs_environment(
+        heap: &mut super::heap::Heap,
+        parent: Option<HeapId>,
+    ) -> Result<HeapId> {
+        let exports = heap.allocate(HeapNode::Object(Vec::new()))?;
+        let module = heap.allocate(HeapNode::Object(vec![(
+            "exports".into(),
+            VmValue::Reference(exports),
+        )]))?;
+        let bindings = [
+            ("module".to_owned(), VmValue::Reference(module)),
+            ("exports".to_owned(), VmValue::Reference(exports)),
+        ];
+        heap.new_environment(parent, bindings.into(), BTreeSet::new())
+    }
     pub fn new(program: Program, entry: &str, args: Vec<Value>) -> Result<Self> {
         Self::new_with_scope(program, entry, args, BTreeMap::new())
     }
@@ -439,7 +463,7 @@ impl Runtime {
         ensure!(program.prelude_hash == super::prelude::hash(), "program prelude changed");
         let mut heap = super::heap::Heap::default();
         super::js_functions::install(&mut heap)?;
-        for (id,function) in &program.functions {heap.register_function_length(id,function.length);heap.register_constructor(id,function.constructable);}
+        for (id,function) in &program.functions {heap.register_function_length(id,function.length);heap.register_constructor(id,function.constructable);heap.register_generator(id,function.is_generator,function.is_async);}
         heap.initialize_intrinsics()?;
         let inherited = if inherited_scope.is_empty() {
             None
@@ -451,10 +475,7 @@ impl Runtime {
             Some(heap.new_environment(None, bindings, BTreeSet::new())?)
         };
         let inherited = if program.commonjs {
-            let exports = heap.allocate(HeapNode::Object(Vec::new()))?;
-            let module = heap.allocate(HeapNode::Object(vec![("exports".into(), VmValue::Reference(exports))]))?;
-            let bindings = [("module".to_owned(), VmValue::Reference(module)), ("exports".to_owned(), VmValue::Reference(exports))];
-            Some(heap.new_environment(inherited, bindings.into(), BTreeSet::new())?)
+            Some(Self::commonjs_environment(&mut heap, inherited)?)
         } else {
             inherited
         };
@@ -550,18 +571,36 @@ impl Runtime {
         }
     }
 
-    /// Prefix all non-prelude functions from the completed bootstrap program,
-    /// register `boot_obj_id` both as `globalThis[module_name]` / outer global
-    /// binding and in the live `required` module cache, then mount `user_program`
-    /// onto the same `Heap` with independent 1-based source locations.
-    pub(crate) fn install_bootstrap_and_load_user(
+    /// Prefix all non-prelude functions from the completed bootstrap program
+    /// with [`BOOT_FUNCTION_PREFIX`] (in the function table, in heap closures
+    /// and metadata, and in every suspended frame that resumes into bootstrap
+    /// code), register `boot_obj_id` in `required` and `globalThis[module_name]`,
+    /// and clear transient bootstrap state so the resulting `Runtime` can be
+    /// cloned across invocations. A bootstrap can be finalized only once.
+    ///
+    /// Finalizing is all-or-nothing: every step that can fail runs before the
+    /// first one that cannot be undone (the rename, `boot_source`, `required`),
+    /// so a rejected finalize leaves the bootstrap unfinalized and a mount on
+    /// it is still refused, instead of looking finalized while half renamed.
+    pub(crate) fn finalize_bootstrap_snapshot(
         &mut self,
         module_name: &str,
         boot_obj_id: HeapId,
-        user_program: Program,
-        config: &crate::CadVmConfig,
     ) -> Result<()> {
-        const BOOT_PREFIX: &str = "__boot$";
+        // Finalizing twice would prefix every bootstrap function a second time
+        // and orphan the closures already renamed once.
+        ensure!(
+            self.boot_source.is_none(),
+            "bootstrap for module '{module_name}' is already finalized"
+        );
+        self.heap.get(boot_obj_id).with_context(|| {
+            format!("bootstrap export object for module '{module_name}' is not on the heap")
+        })?;
+        // `globalThis[module_name]` is the only fallible publication step: the
+        // bootstrap may have frozen `globalThis`, made the name read-only or an
+        // accessor, or left no heap headroom for the new property.
+        self.expose_bootstrap_global(module_name, boot_obj_id)?;
+
         let renamed: BTreeSet<String> = self
             .program
             .functions
@@ -574,22 +613,137 @@ impl Runtime {
         for (id, mut func) in old_functions {
             if renamed.contains(&id) {
                 for inst in &mut func.code {
-                    rewrite_op_fn_ids(&mut inst.op, &renamed, BOOT_PREFIX);
+                    rewrite_op_fn_ids(&mut inst.op, &renamed, BOOT_FUNCTION_PREFIX);
                 }
                 self.program
                     .functions
-                    .insert(format!("{BOOT_PREFIX}{id}"), func);
+                    .insert(format!("{BOOT_FUNCTION_PREFIX}{id}"), func);
             } else {
                 self.program.functions.insert(id, func);
             }
         }
+        // Every place that names a bootstrap function by id must follow the
+        // rename: closures and per-function metadata on the heap, and the
+        // suspended frames that resume into bootstrap code later (generators
+        // paused at a `yield`, async functions paused at an `await` on a
+        // promise the user phase settles, and pending `.then` reactions).
         self.heap
-            .rename_closures_and_metadata(&renamed, BOOT_PREFIX);
+            .rename_closures_and_metadata(&renamed, BOOT_FUNCTION_PREFIX);
+        self.rename_suspended_boot_frames(&renamed);
+        self.boot_source = Some(std::mem::take(&mut self.program.source));
 
-        self.boot_source = Some(std::mem::replace(
-            &mut self.program.source,
-            user_program.source,
-        ));
+        // Live module cache: `require(module_name)` and `import ... from "<module_name>"`.
+        self.required.insert(module_name.to_owned(), boot_obj_id);
+
+        // Transient execution state of the finished bootstrap phase.
+        self.frames.clear();
+        self.module_env = None;
+        self.retain_root_vm_value = false;
+        self.last_root_vm_value = None;
+        self.root_result = None;
+        self.finished = false;
+        self.result = Value::Null;
+        self.error = None;
+        self.pending = None;
+        // The job queue (and the bookkeeping each queued job owns) is drained
+        // before the bootstrap returns. Reactions and suspended coroutines are
+        // not transient: they hang off promises still pending on the heap, and
+        // the user phase may settle those promises, so they are kept (renamed
+        // above) instead of being silently dropped.
+        self.promises.clear_pending_jobs();
+        self.microtasks.clear();
+        self.forwarding.clear();
+        self.adopting.clear();
+        self.async_promises.clear();
+        self.throw_sites.clear();
+        self.async_actions.clear();
+        self.active_async_action = None;
+        self.active_reaction = None;
+        self.active_async_batch.clear();
+        self.inflight_async.clear();
+        self.loop_guard.clear();
+        self.line_instructions.clear();
+        self.logs.clear();
+        self.log_bytes = 0;
+        self.rejected_console = None;
+        // `skip_gc_on_suspend` is the embedding host's GC policy, not
+        // bootstrap state, so it is deliberately left as the host set it.
+        Ok(())
+    }
+
+    /// Publish the bootstrap export as `globalThis[module_name]` with ordinary
+    /// assignment semantics, so a bootstrap that froze `globalThis` or made the
+    /// name read-only gets the same `TypeError` a script assignment would.
+    fn expose_bootstrap_global(&mut self, module_name: &str, boot_obj_id: HeapId) -> Result<()> {
+        self.heap.initialize_intrinsics()?;
+        let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") else {
+            bail!("globalThis is not initialized; cannot expose bootstrap module '{module_name}'");
+        };
+        self.heap
+            .set_property(global_id, module_name.to_owned(), VmValue::Reference(boot_obj_id))
+            .with_context(|| {
+                format!("cannot expose bootstrap module '{module_name}' as globalThis.{module_name}")
+            })
+    }
+
+    /// Rename the function ids of frames suspended inside the bootstrap, which
+    /// live outside `self.frames`: paused generators, async continuations
+    /// waiting on a pending promise, and the call sites pending reactions
+    /// attribute their work to.
+    fn rename_suspended_boot_frames(&mut self, renamed: &BTreeSet<String>) {
+        let generator_frames = self
+            .heap
+            .generators
+            .values_mut()
+            .flat_map(|generator| generator.suspended_frames_mut().iter_mut());
+        let coroutine_frames = self
+            .continuations
+            .values_mut()
+            .flat_map(|coroutine| coroutine.frames.iter_mut());
+        for frame in generator_frames.chain(coroutine_frames) {
+            rename_boot_function_id(&mut frame.function, renamed);
+            if let Some((function, _)) = &mut frame.work_origin {
+                rename_boot_function_id(function, renamed);
+            }
+        }
+        for reaction in self.reactions.values_mut() {
+            if let Some((function, _)) = &mut reaction.work_origin {
+                rename_boot_function_id(function, renamed);
+            }
+        }
+    }
+
+    /// Mount `user_program` onto a finalized (or freshly cloned) bootstrap
+    /// `Runtime` with independent 1-based source locations and a fresh
+    /// per-call instruction budget. Heap limit, PRNG position and clock are
+    /// inherited from the bootstrap, which ran (or was snapshotted) under the
+    /// same `config`, so `Math.random()` continues exactly where the
+    /// bootstrap left it, as in an uncached run.
+    pub(crate) fn mount_user_on_bootstrap(
+        &mut self,
+        module_name: &str,
+        boot_obj_id: HeapId,
+        user_program: Program,
+        config: &crate::CadVmConfig,
+    ) -> Result<()> {
+        // Validate before touching `self`, so a rejected mount leaves the
+        // finalized bootstrap exactly as it was.
+        ensure!(
+            self.boot_source.is_some(),
+            "bootstrap for module '{module_name}' must be finalized before mounting user code"
+        );
+        if let Some(id) = user_program
+            .functions
+            .keys()
+            .find(|id| id.starts_with(BOOT_FUNCTION_PREFIX))
+        {
+            bail!(
+                "SyntaxError: function '{id}' uses the prefix '{BOOT_FUNCTION_PREFIX}' reserved for module bootstrap code"
+            );
+        }
+        // Read before `user_program` is taken apart below.
+        let commonjs = user_program.commonjs;
+        self.program.source = user_program.source;
 
         let mut user_hoisted = Vec::new();
         for (id, func) in user_program.functions {
@@ -601,24 +755,13 @@ impl Runtime {
             }
             self.heap.register_function_length(&id, func.length);
             self.heap.register_constructor(&id, func.constructable);
+            self.heap
+                .register_generator(&id, func.is_generator, func.is_async);
             self.program.functions.insert(id, func);
         }
 
-        // 1. Live module cache: `require(module_name)` and `import ... from "<module_name>"`
-        self.required.insert(module_name.to_owned(), boot_obj_id);
-
-        // 2. `globalThis[module_name]`
-        self.heap.initialize_intrinsics()?;
-        if let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") {
-            self.heap.set_property(
-                global_id,
-                module_name.to_owned(),
-                VmValue::Reference(boot_obj_id),
-            )?;
-        }
-
-        // 3. Outer global scope binding for bare `cad.*` / `new cad.Drawing()` that
-        //    user `const cad = require("cad")` or `import * as cad from "cad"` can shadow.
+        // Outer global scope binding for bare `cad.*` / `new cad.Drawing()` that
+        // user `const cad = require("cad")` or `import * as cad from "cad"` can shadow.
         let mut global_bindings = BTreeMap::new();
         if super::libraries::identifier(module_name) {
             global_bindings.insert(module_name.to_owned(), VmValue::Reference(boot_obj_id));
@@ -626,11 +769,20 @@ impl Runtime {
         let global_env = self
             .heap
             .new_environment(None, global_bindings, BTreeSet::new())?;
+        // A user program the compiler marked `commonjs` (it reads `module` /
+        // `exports`, or lowers ESM `export`s into `exports[...]`) gets its own
+        // fresh pair between the global scope and its module scope, exactly as
+        // `Runtime::new_with_scope` installs it.
+        let user_scope = if commonjs {
+            Self::commonjs_environment(&mut self.heap, Some(global_env))?
+        } else {
+            global_env
+        };
 
         let entry_frame = Self::vm_frame(
             &self.program,
             &mut self.heap,
-            Some(global_env),
+            Some(user_scope),
             super::ENTRY,
             Vec::new(),
             None,
@@ -638,8 +790,7 @@ impl Runtime {
         let user_module_env = entry_frame.env.context("entry frame has no scope")?;
         // Hoist prelude `$$*` helpers alongside top-level user functions into
         // `user_module_env` (matching `Runtime::new_with_scope`), because prelude
-        // frames invoked via `self.module_env` (e.g. `$$objectAssign` -> `$$toPropertyKey`
-        // -> `$$stringBuiltin` -> `$$stringConvert`) resolve sibling `$$*` closures here.
+        // frames invoked via `self.module_env` resolve sibling `$$*` closures here.
         let prelude_hoisted: Vec<String> = self
             .program
             .functions
@@ -656,32 +807,9 @@ impl Runtime {
                 .define_binding(user_module_env, &id, VmValue::Reference(closure))?;
         }
         self.module_env = Some(user_module_env);
-
         self.frames = vec![entry_frame];
-        self.retain_root_vm_value = false;
-        self.last_root_vm_value = None;
-        self.root_result = None;
-        self.finished = false;
-        self.result = Value::Null;
-        self.error = None;
-        self.pending = None;
-        self.promises.clear_pending_jobs();
-        self.microtasks.clear();
-        self.forwarding.clear();
-        self.adopting.clear();
-        self.reactions.clear();
-        self.async_promises.clear();
-        self.throw_sites.clear();
-        self.async_actions.clear();
-        self.active_async_action = None;
-        self.active_reaction = None;
-        self.active_async_batch.clear();
-        self.inflight_async.clear();
         self.loop_guard.clear();
         self.line_instructions.clear();
-        self.logs.clear();
-        self.log_bytes = 0;
-        self.rejected_console = None;
         self.fuel = config.max_instructions;
         self.segment_limit = config.max_instructions;
         self.total_instructions = 0;
@@ -887,6 +1015,7 @@ impl Runtime {
             }
             self.heap.register_function_length(&id, fn_def.length);
             self.heap.register_constructor(&id, fn_def.constructable);
+            self.heap.register_generator(&id, fn_def.is_generator, fn_def.is_async);
             self.program.functions.insert(id, fn_def);
         }
 
@@ -950,6 +1079,7 @@ impl Runtime {
         self.root_result = None;
         self.rejected_console = None;
         self.refresh_instruction_segment();
+        self.loop_guard.clear();
         self.next_segment = self.next_segment.saturating_add(1);
         self.active_segment_rollback = rollback;
         self.frames.push(Frame {
@@ -970,6 +1100,8 @@ impl Runtime {
             work_origin: None,
             derived_env: None,
             super_env: None,
+            generator: None,
+            generator_function: None,
         });
         Ok(entry)
     }
@@ -1056,6 +1188,13 @@ impl Runtime {
     }
 }
 
+/// Give a bootstrap function id its [`BOOT_FUNCTION_PREFIX`], exactly once.
+fn rename_boot_function_id(id: &mut String, renamed: &BTreeSet<String>) {
+    if renamed.contains(id.as_str()) {
+        *id = format!("{BOOT_FUNCTION_PREFIX}{id}");
+    }
+}
+
 fn rewrite_op_fn_ids(op: &mut Op, renamed: &BTreeSet<String>, prefix: &str) {
     match op {
         Op::Set(_, expr)
@@ -1074,11 +1213,12 @@ fn rewrite_op_fn_ids(op: &mut Op, renamed: &BTreeSet<String>, prefix: &str) {
                 rewrite_expr_fn_ids(item, renamed, prefix);
             }
         }
-        Op::Await { value, .. } => rewrite_expr_fn_ids(value, renamed, prefix),
+        Op::Await { value, .. } | Op::Yield { value, .. } => rewrite_expr_fn_ids(value, renamed, prefix),
         Op::EnterScope(_)
         | Op::EnterFunctionBody
         | Op::LeaveScope
         | Op::CopyScope
+        | Op::GeneratorStart
         | Op::Jump(_)
         | Op::ForNext { .. }
         | Op::Catch { .. }

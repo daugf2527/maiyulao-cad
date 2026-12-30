@@ -46,14 +46,20 @@ impl Compiler {
             .map
             .new_source_file(FileName::Custom("<iterator lowering>".into()).into(), text);
         let lexer = Lexer::new(
-            Syntax::Es(EsSyntax::default()),
+            Syntax::Es(EsSyntax {
+                allow_return_outside_function: true,
+                ..Default::default()
+            }),
             Default::default(),
             StringInput::from(&*file),
             None,
         );
-        let mut stmt = Parser::new_from(lexer)
-            .parse_stmt()
+        let module = Parser::new_from(lexer)
+            .parse_module()
             .map_err(|e| anyhow::anyhow!("internal iterator lowering: {:?}", e.kind()))?;
+        let Some(ast::ModuleItem::Stmt(mut stmt)) = module.body.into_iter().next() else {
+            bail!("internal iterator lowering produced non-statement");
+        };
         struct Rewrite<'a> {
             f: &'a ast::ForOfStmt,
             step: String,

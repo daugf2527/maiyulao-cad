@@ -309,6 +309,55 @@ fn explicit_rule_packs_do_not_bleed_across_parallel_rayon_threads() {
 }
 
 #[test]
+fn explicit_joint_does_not_split_rooms_or_hide_other_layer_zero_walls() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4; // mm
+    let mut line = |x1, y1, x2, y2, color| {
+        let mut edge = Line::from_coords(x1, y1, 0., x2, y2, 0.);
+        edge.common.layer = "0".into();
+        edge.common.color = Color::Index(color);
+        doc.add_entity(EntityType::Line(edge)).expect("add edge");
+    };
+    // 12 x 6 m interior, 200 mm outer walls and partition, 100 mm expansion joint.
+    for pad in [0., 200.] {
+        let (lo, right, top) = (-pad, 12000. + pad, 6000. + pad);
+        for y in [lo, top] {
+            line(lo, y, right, y, 7);
+        }
+        for x in [lo, right] {
+            line(x, lo, x, top, 7);
+        }
+    }
+    for (x, color) in [(3900., 1), (4000., 1), (7900., 7), (8100., 7)] {
+        line(x, 0., x, 6000., color);
+    }
+
+    let areas = |pack| {
+        let report = domains::aec_rooms::extract_virtual_rooms_from_doc_with_pack(
+            &doc, "joint.dxf", "Model", false, None, pack,
+        )
+        .expect("measure rooms");
+        assert!(!report.degradation.degraded, "{:?}", report.degradation);
+        let mut areas: Vec<_> = report
+            .virtual_rooms
+            .iter()
+            .map(|room| room.area_m2.expect("known millimetre units"))
+            .collect();
+        areas.sort_by(f64::total_cmp);
+        areas
+    };
+    let joint = RulePack::from_toml_str(
+        r#"[[semantic_layers.joint]]
+layer = "0"
+aci_color = 1"#,
+    )
+    .expect("joint rule");
+    assert_eq!(areas(None), [23.4, 23.4, 23.4]);
+    assert_eq!(areas(Some(&joint)), [23.4, 47.4]);
+    assert_eq!(areas(None), [23.4, 23.4, 23.4]);
+}
+
+#[test]
 fn load_or_build_scene_and_count_only_do_not_eagerly_materialize_query_enrich() {
     let (_tmp, dxf_path) = build_temp_dxf_with_model_and_layout();
     let path_str = dxf_path.to_str().expect("utf8 path");

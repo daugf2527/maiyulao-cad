@@ -443,7 +443,7 @@ pub fn classify_entity_role(
                     return EntityRole::NonWall;
                 }
                 "non_wall" | "ignore" | "furniture" | "table" | "schedule" | "annotation"
-                | "dim" | "text" | "border" => {
+                | "dim" | "text" | "border" | "joint" => {
                     crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_non_wall");
                     return EntityRole::NonWall;
                 }

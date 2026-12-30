@@ -72,6 +72,31 @@ fn filters_that_a_query_cannot_apply_are_refused() {
     }
 }
 
+/// The host passes errors on as text, so a script sees exactly what the command prints.
+#[test]
+fn query_failures_keep_their_text() {
+    let got = eval_plan(
+        r#"
+const caught = (run) => { try { run(); return null; } catch (e) { return String(e.message); } };
+return [
+  caught(() => cad.query("plan.dxf", { type: "LINE", instances: true })),
+  caught(() => cad.query("plan.dxf", { layout: "FileNotFound" })),
+  caught(() => doc.query({ layout: "FileNotFound", count_only: true })),
+];
+"#,
+    )
+    .expect("query script");
+    let layout = "Layout 'FileNotFound' not found. Available: [\"Model\", \"Layout1\"]";
+    assert_eq!(
+        got,
+        json!([
+            "InvalidArgs: query INSERT instances separately from expanded entity types",
+            layout,
+            layout,
+        ])
+    );
+}
+
 #[test]
 fn room_mode_returns_evidence_on_both_measure_entry_points() {
     let result = eval_plan(

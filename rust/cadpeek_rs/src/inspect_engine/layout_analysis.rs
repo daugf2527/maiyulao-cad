@@ -186,8 +186,7 @@ pub(crate) fn apply_wipeout_and_xref_texts(
                     continue;
                 }
                 let (ax, ay) = se
-                    .points
-                    .first()
+                    .text_anchor()
                     .map(|p| (p[0], p[1]))
                     .unwrap_or_else(|| {
                         (
