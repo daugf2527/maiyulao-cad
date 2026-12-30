@@ -1,4 +1,4 @@
-"""#1270: a deferred center mark (several LINEs) followed by immediate entities saves in script order."""
+"""#1270: a deferred center mark (several LINEs) saves in script order and counts each line against max_entities."""
 
 import json
 import os
@@ -105,3 +105,40 @@ def test_center_mark_inside_block_is_not_counted_in_model(tmp_path):
     doc = ezdxf.readfile(tmp_path / "out.dxf")
     assert [e.dxf.handle for e in doc.modelspace()] == [r["handle_hex"] for r in rows]
     assert [e.dxftype() for e in doc.blocks.get("B")] == ["CIRCLE", *["LINE"] * 6]
+
+
+def eval_raw(tmp_path, body):
+    (tmp_path / ".git").mkdir(exist_ok=True)
+    script = tmp_path / "limit.js"
+    script.write_text(body, encoding="utf-8")
+    proc = subprocess.run(
+        [BIN, "eval", "--file", str(script), "--workspace", str(tmp_path), "--json"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    return json.loads(proc.stdout or "{}")
+
+
+def limited(max_entities, size):
+    return (
+        f"const d = new cad.Drawing({{ units: 'mm', max_entities: {max_entities} }});\n"
+        "d.line(0, 0, 10, 0);\n"
+        f"d.centerMark([0, 0], {{ radius: 300, size: {size} }});\n"
+        "return d.save('out.dxf').entities_created;\n"
+    )
+
+
+@pytest.mark.parametrize("max_entities, size", [(3, 60), (7, -60)])
+def test_center_mark_exactly_at_max_entities_saves(tmp_path, max_entities, size):
+    # The limit reserves the lines a mark draws, not six for every mark.
+    data = eval_raw(tmp_path, limited(max_entities, size))
+    assert data.get("ok") is True, data
+    assert data["result"] == max_entities
+    assert len(ezdxf.readfile(tmp_path / "out.dxf").modelspace()) == max_entities
+
+
+@pytest.mark.parametrize("max_entities, size", [(2, 60), (6, -60)])
+def test_center_mark_one_over_max_entities_is_refused(tmp_path, max_entities, size):
+    data = eval_raw(tmp_path, limited(max_entities, size))
+    assert data.get("ok") is False, data
+    assert f"maximum {max_entities} generated Model entities" in data.get("message", ""), data
+    assert not (tmp_path / "out.dxf").exists()

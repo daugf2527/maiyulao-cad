@@ -558,6 +558,8 @@ pub(crate) struct NativeDrawingBuilder {
     deferred: Arc<Vec<Value>>,
     /// Number of immediate items preceding each deferred item across all chunks.
     deferred_after: Arc<Vec<usize>>,
+    /// The fewest Model objects the deferred items add at save (a center mark is several lines).
+    deferred_objects: usize,
     operations: Vec<Value>,
     /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
@@ -629,6 +631,7 @@ impl NativeDrawingBuilder {
             layouts: Vec::new(),
             deferred: Arc::default(),
             deferred_after: Arc::default(),
+            deferred_objects: 0,
             operations: Vec::new(),
             operation_lines: Vec::new(),
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
@@ -926,10 +929,17 @@ impl NativeDrawingBuilder {
                             .is_none_or(|b| !self.batch.costs.contains_key(&b.to_lowercase()))
                 });
             let idx = self.entity_count();
-            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities {
+            // Requests kept with block contents, and the Model objects `save` counts
+            // (`Batch::reserve`): a request may add several, such as a center mark.
+            let objects = super::center_mark::planned_objects(&raw);
+            let model = self.immediate_count.saturating_add(self.deferred_objects);
+            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities
+                || model.saturating_add(objects) > self.max_entities
+            {
                 return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
             }
             if is_deferred_raw(&raw) || deferred_insert {
+                self.deferred_objects += objects;
                 self.batch.source_lines.extend(line.map(|line| (idx, line)));
                 Arc::make_mut(&mut self.deferred_after).push(self.immediate_count);
                 Arc::make_mut(&mut self.deferred).push(raw);
@@ -1406,6 +1416,59 @@ mod tests {
         let before = model(&b);
         assert!(b.restore_model_order(&[6]).is_err());
         assert_eq!(model(&b), before);
+    }
+
+    /// The Model limit counts each center-mark line, when pushed and when saved alike.
+    #[test]
+    fn max_entities_counts_center_mark_lines_at_push_and_save() {
+        let builder = |max: usize| {
+            NativeDrawingBuilder::new(json!({"max_entities": max}).as_object().unwrap()).unwrap()
+        };
+        let line = json!({"type":"line", "from":[0,0], "to":[10,0]});
+        let mark = |size: f64| json!({"type":"center_mark", "center":[0,0], "radius":300, "size": size});
+        let tmp = tempfile::tempdir().unwrap();
+        let out = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        // Exactly at the limit: a line and two mark lines fit three; with four center lines, seven.
+        for (max, size, name) in [(3, 60., "two.dxf"), (7, -60., "six.dxf")] {
+            let mut b = builder(max);
+            b.push_chunk(vec![line.clone(), mark(size)]).unwrap();
+            let res = b.save(&out(name), None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(res["entities_created"], max, "{name}");
+        }
+        // One over: refused when pushed, not only after the whole session was built.
+        for (max, size) in [(2, 60.), (6, -60.)] {
+            let mut b = builder(max);
+            let err = b.push_chunk(vec![line.clone(), mark(size)]).unwrap_err();
+            assert!(err.contains("max_entities"), "{max}: {err}");
+            assert_eq!((b.immediate_count, b.deferred.len()), (1, 0));
+        }
+        // A mark that takes its radius from `of` counts only its two mark lines when
+        // pushed; save, which knows the radius, stays the authority for its center lines.
+        let of = vec![
+            json!({"type":"circle", "id":"c", "center":[0,0], "radius":300}),
+            json!({"type":"center_mark", "of":"c", "size":-60}),
+        ];
+        let mut b = builder(3);
+        b.push_chunk(of.clone()).unwrap();
+        let err = b.save(&out("of3.dxf"), None).unwrap_err();
+        assert!(err.contains("maximum 3 generated Model entities"), "{err}");
+        let mut b = builder(7);
+        b.push_chunk(of).unwrap();
+        assert_eq!(b.save(&out("of7.dxf"), None).unwrap()["entities_created"], 7);
+    }
+
+    #[test]
+    fn planned_objects_never_exceed_what_a_center_mark_draws() {
+        use super::super::center_mark::planned_objects as planned;
+        assert_eq!(planned(&json!({"type":"line", "from":[0,0], "to":[1,0]})), 1);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300, "size":-60})), 6);
+        // No room for center lines inside a circle no larger than the mark.
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":60, "size":-60})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300, "size":60})), 2);
+        // Unknown until save: the radius of `of`, or the size from the style.
+        assert_eq!(planned(&json!({"type":"center_mark", "of":"c", "size":-60})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":300})), 2);
+        assert_eq!(planned(&json!({"type":"center_mark", "radius":f64::MAX, "size":f64::MIN})), 2);
     }
 
     #[test]
