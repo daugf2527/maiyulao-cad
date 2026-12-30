@@ -114,9 +114,12 @@ fn sheets_that_are_drawn_are_not_named() {
     let src = drawing(dir.path(), "dxf", &[]);
     let result = render(&src, &["--layout=all"]);
     assert_eq!(pages(&result), ["Model", "A", "B", "C"]);
-    for page in result["pages"].as_array().unwrap() {
-        assert_eq!(page["model_mm_per_paper_mm"].is_number(), page["layout"] == "Model");
-    }
+    // #1308: each sheet is fitted to the page like a --bbox crop, so its one viewport scale
+    // calibrates it. The three sheets are the same, and so is their scale.
+    let pages = result["pages"].as_array().unwrap();
+    let scales: Vec<_> = pages.iter().map(|p| p["model_mm_per_paper_mm"].as_f64()).collect();
+    assert!(scales.iter().all(Option::is_some), "{result}");
+    assert!(scales[1] == scales[2] && scales[2] == scales[3], "{scales:?}");
     assert_eq!(result["skipped_layouts"], json!(["Layout1"]));
     assert_eq!(render(&src, &["--layout=A"]).get("skipped_layouts"), None);
 }
