@@ -226,6 +226,7 @@ struct BuildCtx<'a> {
     missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
     projection_errors: BTreeMap<&'static str, usize>,
+    layout_status: Result<(), crate::CadError>,
     dim_samples: Vec<crate::DimScaleSample>,
     hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
 }
@@ -634,7 +635,8 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let raw_pts = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
             .map(|(px, py)| {
@@ -902,6 +904,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
@@ -1422,6 +1425,7 @@ fn build_scene_with_diagnostics(
         missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
         projection_errors: Default::default(),
+        layout_status: Ok(()),
         dim_samples: Vec::new(),
         hatch_overlay: None,
     };
@@ -1829,6 +1833,7 @@ fn build_scene_with_diagnostics(
     }
 
     crate::cache_version::check_cancelled()?;
+    ctx.layout_status.map_err(|error| error.to_string())?;
     let mut entities = ctx.entities;
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);
