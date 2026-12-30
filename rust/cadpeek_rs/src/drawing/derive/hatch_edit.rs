@@ -33,7 +33,7 @@ const BOUNDARY_FIELDS: [&str; 6] = [
     "edges",
     "hole_edges",
 ];
-const FILL_FIELDS: [&str; 5] = [
+pub(in crate::drawing) const FILL_FIELDS: [&str; 5] = [
     "pattern",
     "pattern_scale",
     "pattern_angle",

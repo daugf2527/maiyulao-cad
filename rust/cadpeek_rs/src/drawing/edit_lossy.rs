@@ -1077,12 +1077,12 @@ fn try_auto_reconnect_ops(ops: &[Value]) -> Option<Vec<Value>> {
 /// A `set` of looks or hatch fill only. It never needs a link detached, even when another
 /// operation of the edit does.
 fn keeps_geometry(op: &Value) -> bool {
-    const KEPT: [&str; 14] = [
+    const LOOKS: [&str; 9] = [
         "op", "handle_hex", "id", "layer", "lineweight", "color", "linetype", "transparency",
-        "linetype_scale", "pattern", "pattern_scale", "pattern_angle", "pattern_lines", "gradient",
+        "linetype_scale",
     ];
-    op["op"] == "set"
-        && op.as_object().is_some_and(|o| o.keys().all(|k| KEPT.contains(&k.as_str())))
+    let kept = |k: &str| LOOKS.contains(&k) || super::derive::FILL_FIELDS.contains(&k);
+    op["op"] == "set" && op.as_object().is_some_and(|o| o.keys().all(|k| kept(k)))
 }
 
 fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {

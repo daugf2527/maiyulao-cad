@@ -279,9 +279,11 @@ layers, annotative hatches and MPOLYGON are refused. `expected_old` cannot be
 combined with these fields.
 
 A mirrored hatch keeps its old `pattern_angle` while its lines run elsewhere: to
-change its angle or pattern, pass both `pattern` and `pattern_angle`. A hatch
-with a normal other than +Z accepts only `pattern_scale`. A linked hatch added
-in the same edit takes no new boundary.
+change its angle or pattern, pass both `pattern` and `pattern_angle`. A mirrored
+library pattern with symmetric angles (such as `ANSI37` or `NET`) cannot be
+recognised this way. A hatch with a normal other than +Z accepts only
+`pattern_scale` or `"pattern":"SOLID"`. A linked hatch added in the same edit
+takes no new boundary. A gradient needs a drawing of version AC1018 or later.
 
 ### Join LINEs into one LINE
 

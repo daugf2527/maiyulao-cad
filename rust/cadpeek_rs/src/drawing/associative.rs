@@ -314,14 +314,22 @@ impl Batch {
         let (Some(late), EntityType::Hatch(h)) = (self.late_fills.get(&id), &mut old) else {
             return old;
         };
+        // A solid fill has no lines to turn or scale.
+        if h.is_solid {
+            return old;
+        }
         match sim {
             Similarity::Rotate { angle_deg, .. } if late.angle => {
                 h.rotate_pattern_about_origin(-angle_deg.to_radians());
                 h.pattern_angle -= angle_deg.to_radians();
             }
             Similarity::Scale { factor, .. } if late.scale => {
-                h.scale_pattern_about_origin(factor.recip());
-                h.pattern_scale /= factor;
+                let (back, scale) = (factor.recip(), h.pattern_scale / factor);
+                // Out of range: leave the hatch for the coordinate check to refuse.
+                if back.is_finite() && back > 0.0 && scale.is_finite() && scale > 0.0 {
+                    h.scale_pattern_about_origin(back);
+                    h.pattern_scale = scale;
+                }
             }
             _ => {}
         }

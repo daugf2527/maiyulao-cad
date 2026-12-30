@@ -19,6 +19,7 @@ mod construction;
 pub(super) mod cut;
 mod endpoint;
 mod hatch_edit;
+pub(in crate::drawing) use hatch_edit::FILL_FIELDS;
 mod join;
 mod poly_corner;
 mod rect_edge;
