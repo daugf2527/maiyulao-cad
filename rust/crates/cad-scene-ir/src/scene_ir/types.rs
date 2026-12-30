@@ -1100,6 +1100,39 @@ pub struct CachedAllLoops {
 }
 
 impl CachedAllLoops {
+    /// Empty summary used when a fast Web request intentionally skips closed-loop polygonization.
+    pub fn empty_skipped() -> Self {
+        Self {
+            overlay_error: OverlayError::default(),
+            clip_area: None,
+            #[cfg(any(test, feature = "test-probes"))]
+            traces: Vec::new(),
+            rows: Vec::new(),
+            total_net_area: None,
+            total_gross_area: None,
+            total_net_area_lower_bound: None,
+            total_gross_area_lower_bound: None,
+            area_certainty: AreaCertainty::Unavailable,
+            hatch_area: 0.0,
+            total_net_area_m2: None,
+            overlay_shapes_count: 0,
+            open_segments_processed: 0,
+            stitched_open_cycles: 0,
+            by_layer_net_area: HashMap::new(),
+            by_layer_certainty: HashMap::new(),
+            loops_incomplete: true,
+            degraded: true,
+            degraded_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            partial_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            loop_work_used: None,
+            loop_work_limit: None,
+            loop_elapsed_ms: None,
+            excluded_nonplot_layers: Vec::new(),
+            gap_tol_applied: None,
+            gap_snapped_count: 0,
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         let loops = self;
         storage(&loops.rows)

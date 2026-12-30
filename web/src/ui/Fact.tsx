@@ -1,5 +1,7 @@
+import type { ReactNode } from 'react'
+
 /** One line with a name on the left and its value on the right. */
-export function Fact({ name, value, mono = false }: { name: string; value: string; mono?: boolean }) {
+export function Fact({ name, value, mono = false }: { name: string; value: ReactNode; mono?: boolean }) {
   return (
     <div className="flex justify-between gap-3 text-xs">
       <span className="shrink-0 text-muted">{name}</span>

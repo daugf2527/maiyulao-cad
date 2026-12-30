@@ -22,6 +22,7 @@ pub struct MeasureStatsOpts<'a> {
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
+    pub skip_closed_loops: bool,
 }
 
 impl Default for MeasureStatsOpts<'_> {
@@ -35,6 +36,7 @@ impl Default for MeasureStatsOpts<'_> {
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,
+            skip_closed_loops: false,
         }
     }
 }
@@ -627,6 +629,7 @@ pub fn stats_impl_with_all_opts(
             include_nonplot_layers,
             gap_tol,
             include_occluded,
+            skip_closed_loops: false,
         },
     )
 }
@@ -672,6 +675,10 @@ fn layer_rows(
     by_layer
 }
 
+fn skipped_loop_summary() -> scene_ir::LoopOverlaySummary {
+    scene_ir::LoopOverlaySummary::empty_skipped()
+}
+
 pub fn stats_impl_with_opts(
     path_str: &str,
     layout_arg: &str,
@@ -686,6 +693,7 @@ pub fn stats_impl_with_opts(
         include_nonplot_layers,
         gap_tol,
         include_occluded,
+        skip_closed_loops,
     } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let norm_region = region_bbox
@@ -740,6 +748,9 @@ pub fn stats_impl_with_opts(
         )?;
         drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
+    } else if skip_closed_loops {
+        drop(cached);
+        (None, std::borrow::Cow::Owned(skipped_loop_summary()))
     } else {
         // Model topology consumes only the immutable scene. Do not pin the
         // decoded document (or its working-set lease) during noding.
@@ -1497,4 +1508,39 @@ pub fn search_file_rs(
     limit: usize,
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
+}
+
+#[cfg(test)]
+mod layer_rows_tests {
+    use super::*;
+
+    fn walls_layer() -> HashMap<String, LyAcc> {
+        HashMap::from([(
+            "Walls".to_owned(),
+            LyAcc { entity_count: 2, total_length: 10.0, types: BTreeMap::new() },
+        )])
+    }
+
+    /// Fast Web stats skip polygonization; per-layer rows must withhold area, never report 0.
+    #[test]
+    fn skipped_loops_withhold_layer_closed_area() {
+        let skipped = skipped_loop_summary();
+        let rows = layer_rows(walls_layer(), &skipped, 2.0, skipped.total_net_area.is_some());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].closed_area, None);
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Unavailable);
+        assert_eq!(rows[0].total_length, 20.0);
+    }
+
+    /// Reliable loops keep the per-layer net area, scaled by the squared length factor.
+    #[test]
+    fn reliable_loops_scale_layer_net_area() {
+        let mut loops = skipped_loop_summary();
+        loops.total_net_area = Some(3.0);
+        loops.area_certainty = scene_ir::AreaCertainty::Exact;
+        loops.by_layer_net_area.insert("walls".to_owned(), 3.0);
+        let rows = layer_rows(walls_layer(), &loops, 2.0, loops.total_net_area.is_some());
+        assert_eq!(rows[0].closed_area, Some(12.0));
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Exact);
+    }
 }
