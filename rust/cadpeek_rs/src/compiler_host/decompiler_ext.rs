@@ -384,16 +384,15 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Value {
 /// the widths cannot be written as stored (a non-finite width, or repeated
 /// vertices that `polyline` would merge), so the caller counts the loss.
 pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
-    const THIN: f64 = 1e-6;
     let cw = lp.constant_width;
     if cw.is_nan() {
         return Ok(String::new());
     }
-    if cw.is_finite() && cw.abs() > THIN {
+    if cw.is_finite() && cw.abs() > crate::rich_ir::THIN_WIDTH {
         let w = finite_parameter(cw.abs()).ok_or(())?;
         return Ok(format!(", width: {}", fmt_num(w)));
     }
-    if lp.vertices.iter().all(|v| v.start_width.abs() <= THIN && v.end_width.abs() <= THIN) {
+    if lp.vertices.iter().all(|v| v.start_width.abs() <= crate::rich_ir::THIN_WIDTH && v.end_width.abs() <= crate::rich_ir::THIN_WIDTH) {
         return Ok(String::new());
     }
     let pts: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.location.x, v.location.y]).collect();
