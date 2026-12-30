@@ -29,7 +29,6 @@ fn select_corners(
     n: usize,
     opts: &PolyCornerOpts,
 ) -> Result<Vec<usize>, crate::CadError> {
-    let seg_count = if closed { n } else { n - 1 };
     if opts.all && opts.picks.is_some() {
         return Err(crate::CadError::invalid_args(
             "specify either all=true or picks, not both",
@@ -53,18 +52,12 @@ fn select_corners(
             "polyline fillet/chamfer requires picks=[p1, p2] or all=true",
         ));
     };
-    let s0 = path
-        .nearest(P::new(picks[0][0], picks[0][1]))
-        .map_err(crate::CadError::invalid_args)?
-        .0
-        .floor() as usize
-        % seg_count;
-    let s1 = path
-        .nearest(P::new(picks[1][0], picks[1][1]))
-        .map_err(crate::CadError::invalid_args)?
-        .0
-        .floor() as usize
-        % seg_count;
+    let segment = |pick: Point| {
+        path.nearest(P::new(pick[0], pick[1]))
+            .map(|(t, _)| path.segment(t))
+            .map_err(crate::CadError::invalid_args)
+    };
+    let (s0, s1) = (segment(picks[0])?, segment(picks[1])?);
     let v = if closed && (s0 + 1) % n == s1 {
         s1
     } else if closed && (s1 + 1) % n == s0 {

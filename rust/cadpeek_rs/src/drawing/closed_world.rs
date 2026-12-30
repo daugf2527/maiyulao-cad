@@ -163,7 +163,7 @@ impl DiffEvidence {
             modified_total: outcome.modified,
             listed_changes: outcome.changes.len(),
             total_changes: outcome.total_changes,
-            representation_only: outcome.representation_only_changes.len(),
+            representation_only: outcome.representation_only_total,
             unresolved: outcome.unresolved_a + outcome.unresolved_b,
         }
     }

@@ -82,7 +82,7 @@ fn resolve_opt_point_or_snap(
 fn record(sources: &mut Vec<Value>, e: &EntityType, path: &Path, t: Option<f64>) {
     let mut src = json!({"handle_hex":hex(e.common().handle)});
     if let Some(t) = t {
-        let index = (t.floor() as usize).min(path.spans.len() - 1);
+        let index = path.segment(t);
         src["segment_index"] = json!(index);
         src["parameter"] = json!(t - index as f64);
     }

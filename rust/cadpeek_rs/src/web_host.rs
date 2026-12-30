@@ -9,7 +9,7 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use cad_kernel::request_ctx::request_cancelled;
@@ -52,12 +52,11 @@ use crate::{
 };
 
 const MAX_WEB_SHEET_CACHE: usize = 8;
-const MAX_WEB_PINNED_SCENES: usize = 1;
 const MAX_PINNED_SCENE_ENTITIES: usize = 250_000;
-const WEB_FAST_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 const WEB_INFO_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,title_block,design_notes,native_tables,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static WEB_BACKENDS: OnceLock<Mutex<Vec<Weak<NativeWebBackend>>>> = OnceLock::new();
 
 /// Set once the server has joined its workers and removed its work directory, so the Windows
 /// console-close handler can hold the process open until cleanup has finished.
@@ -84,132 +83,159 @@ struct CachedSheetEntry {
     index: Arc<WebSheetIndex>,
 }
 
-struct PinnedWebScene {
+struct PinnedWebDoc {
     file: PathBuf,
-    layout: String,
     version: FileVersion,
-    scene: Arc<cad_scene_ir::scene_ir::NormalizedScene>,
+    _doc: Arc<doc_loader::CachedCadDoc>,
 }
 
 /// Pure-Rust in-process [`WebCadBackend`] wired directly into L1..L5 CAD engines.
 pub struct NativeWebBackend {
     sheet_cache: Mutex<VecDeque<CachedSheetEntry>>,
-    pinned_scenes: Mutex<VecDeque<PinnedWebScene>>,
-    scene_locks: cad_scene_ir::cache_version::KeyLocks,
+    sheet_locks: cad_scene_ir::cache_version::KeyLocks,
+    active_doc: Mutex<Option<PinnedWebDoc>>,
 }
 
-impl Default for NativeWebBackend {
-    fn default() -> Self {
-        Self::new()
+fn evict_idle_web_backends() {
+    let Some(reg) = WEB_BACKENDS.get() else {
+        return;
+    };
+    let live: Vec<Arc<NativeWebBackend>> = {
+        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut dropped_any = false;
+    for backend in live {
+        if backend.active_doc.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            dropped_any = true;
+        }
+        let mut sheets = backend.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !sheets.is_empty() {
+            sheets.clear();
+            dropped_any = true;
+        }
+    }
+    if dropped_any {
+        cad_scene_ir::maybe_trim_heap(60_000);
     }
 }
 
 impl NativeWebBackend {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
-            pinned_scenes: Mutex::new(VecDeque::with_capacity(MAX_WEB_PINNED_SCENES)),
-            scene_locks: cad_scene_ir::cache_version::KeyLocks::new(),
+            sheet_locks: cad_scene_ir::cache_version::KeyLocks::new(),
+            active_doc: Mutex::new(None),
         }
     }
 
-    fn resolve_and_pin_scene(
+    fn evict_doc(&self, doc_path: &Path) {
+        {
+            let mut guard = self.active_doc.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|cur| cur.file == doc_path) {
+                guard.take();
+            }
+        }
+        let mut sheets = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+        sheets.retain(|entry| entry.file != doc_path);
+    }
+
+    fn clear_all(&self) {
+        self.active_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn new_shared() -> Arc<Self> {
+        let backend = Arc::new(Self::new());
+        let reg = WEB_BACKENDS.get_or_init(|| {
+            cad_runtime::memory_budget::register_cache_eviction_hook(evict_idle_web_backends);
+            Mutex::new(Vec::new())
+        });
+        let mut guard = reg.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(&backend));
+        backend
+    }
+
+    fn pin_active_doc(
         &self,
         doc_path: &Path,
-        layout: &str,
-    ) -> Result<(String, Arc<cad_scene_ir::scene_ir::NormalizedScene>), CadError> {
-        ensure_not_cancelled()?;
+        version: FileVersion,
+        doc: &Arc<doc_loader::CachedCadDoc>,
+    ) {
+        let mut guard = self.active_doc.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = guard.as_ref() {
+            if cur.file == doc_path && cur.version.same_content(version) {
+                return;
+            }
+        }
+        *guard = Some(PinnedWebDoc {
+            file: doc_path.to_path_buf(),
+            version,
+            _doc: Arc::clone(doc),
+        });
+    }
+
+    fn resolve_layout_version(&self, doc_path: &Path, layout: &str) -> Result<(String, FileVersion), CadError> {
         let file = path_str(doc_path)?;
         let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+        self.pin_active_doc(doc_path, version, &cached);
         let (resolved, _, _, _) =
             cad_scene_ir::geometry_core::resolve_active_layout(&cached.doc, layout, cached.layer_states())
                 .map_err(|e| CadError::from_message(&e))?;
-        let key_lock = self.scene_locks.acquire(&format!("{}:{resolved}", doc_path.display()));
-        let _guard = cad_scene_ir::cache_version::wait_for_key(&key_lock).map_err(CadError::from)?;
-        {
-            let mut guard = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
-            {
-                if let Some(hit) = guard.remove(pos) {
-                    let scene = Arc::clone(&hit.scene);
-                    guard.push_back(hit);
-                    doc_loader::record_request_scene(file, &resolved, true, &scene);
-                    if resolved != layout {
-                        doc_loader::record_request_scene(file, layout, true, &scene);
-                    }
-                    return Ok((resolved, scene));
-                }
-            }
-        }
-        ensure_not_cancelled()?;
-        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, &resolved, true)
-            .map_err(CadError::from)?;
-        doc_loader::record_request_scene(file, &resolved, true, &scene);
-        if resolved != layout {
-            doc_loader::record_request_scene(file, layout, true, &scene);
-        }
-        let max_bytes = RuntimeConfig::from_env().working_set_bytes().saturating_mul(2) / 3;
-        let est = scene.entities.len().saturating_mul(1024);
-        if est <= max_bytes {
-            let mut guard = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|e| !(e.file == doc_path && e.layout == resolved));
-            while guard.len() >= MAX_WEB_PINNED_SCENES {
-                if let Some(pos) = guard.iter().position(|e| e.file != doc_path) {
-                    guard.remove(pos);
-                } else {
-                    guard.pop_front();
-                }
-            }
-            guard.push_back(PinnedWebScene {
-                file: doc_path.to_path_buf(),
-                layout: resolved.clone(),
-                version,
-                scene: Arc::clone(&scene),
-            });
-        }
-        Ok((resolved, scene))
+        Ok((resolved, version))
+    }
+
+    fn lookup_sheet_cache(
+        &self,
+        doc_path: &Path,
+        resolved: &str,
+        version: FileVersion,
+    ) -> Option<Arc<WebSheetIndex>> {
+        let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard
+            .iter()
+            .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))?;
+        let hit = guard.remove(pos)?;
+        let index = Arc::clone(&hit.index);
+        guard.push_back(hit);
+        Some(index)
     }
 
     fn sheet_index(&self, doc_path: &Path, layout: &str) -> Result<Arc<WebSheetIndex>, CadError> {
         ensure_not_cancelled()?;
         let file = path_str(doc_path)?;
-        let (_cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
-        let (resolved, scene) = self.resolve_and_pin_scene(doc_path, layout)?;
-        {
-            let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = guard
-                .iter()
-                .position(|e| e.file == doc_path && e.layout == resolved && e.version.same_content(version))
-            {
-                if let Some(hit) = guard.remove(pos) {
-                    let index = Arc::clone(&hit.index);
-                    guard.push_back(hit);
-                    return Ok(index);
-                }
-            }
+        // Drop `cached` immediately before looking up `sheet_cache` or allocating a scene/index.
+        let (resolved, version) = self.resolve_layout_version(doc_path, layout)?;
+        if let Some(hit) = self.lookup_sheet_cache(doc_path, &resolved, version) {
+            return Ok(hit);
+        }
+        let key_lock = self.sheet_locks.acquire(&format!("{}:{resolved}", doc_path.display()));
+        let _guard = cad_scene_ir::cache_version::wait_for_key(&key_lock).map_err(CadError::from)?;
+        if let Some(hit) = self.lookup_sheet_cache(doc_path, &resolved, version) {
+            return Ok(hit);
         }
         ensure_not_cancelled()?;
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, &resolved, true)
+            .map_err(CadError::from)?;
         let index = build_web_sheet_index(&scene)?;
-        let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| !(e.file == doc_path && e.layout == resolved));
-        if guard.len() >= MAX_WEB_SHEET_CACHE {
-            guard.pop_front();
-        }
         let release_mega = scene.entities.len() > MAX_PINNED_SCENE_ENTITIES;
-        guard.push_back(CachedSheetEntry {
-            file: doc_path.to_path_buf(),
-            layout: resolved.clone(),
-            version,
-            index: Arc::clone(&index),
-        });
-        drop(guard);
+        drop(scene);
+        {
+            let mut guard = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|e| !(e.file == doc_path && e.layout == resolved));
+            if guard.len() >= MAX_WEB_SHEET_CACHE {
+                guard.pop_front();
+            }
+            guard.push_back(CachedSheetEntry {
+                file: doc_path.to_path_buf(),
+                layout: resolved,
+                version,
+                index: Arc::clone(&index),
+            });
+        }
         if release_mega {
-            let mut pinned = self.pinned_scenes.lock().unwrap_or_else(|e| e.into_inner());
-            pinned.retain(|e| !(e.file == doc_path && e.layout == resolved));
-            drop(pinned);
-            drop(scene);
             cad_scene_ir::maybe_trim_heap(MAX_PINNED_SCENE_ENTITIES);
         }
         Ok(index)
@@ -228,7 +254,181 @@ fn path_str(path: &Path) -> Result<&str, CadError> {
         .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
 }
 
-fn inspect_in_request(doc_path: &Path, layout: &str, full_info: bool) -> Result<Value, CadError> {
+#[derive(Default, Clone)]
+struct FastEntityStats {
+    visible: usize,
+    solid_3d: usize,
+    ole2frame: usize,
+    heights: Vec<f64>,
+}
+
+fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
+    out.visible = out.visible.saturating_add(1);
+    match e {
+        acadrust::EntityType::Solid3D(_)
+        | acadrust::EntityType::Surface(_)
+        | acadrust::EntityType::Mesh(_)
+        | acadrust::EntityType::PolyfaceMesh(_)
+        | acadrust::EntityType::PolygonMesh(_) => out.solid_3d = out.solid_3d.saturating_add(1),
+        acadrust::EntityType::Ole2Frame(_) => out.ole2frame = out.ole2frame.saturating_add(1),
+        _ => {}
+    }
+    if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+        let ht = match e {
+            acadrust::EntityType::Text(t) => Some(t.height),
+            acadrust::EntityType::MText(m) => Some(m.height),
+            _ => None,
+        };
+        if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+            out.heights.push(v);
+        }
+    }
+}
+
+fn block_visible_stats(
+    cached: &doc_loader::CachedCadDoc,
+    block_name: &str,
+    memo: &mut rustc_hash::FxHashMap<String, FastEntityStats>,
+    stack: &mut Vec<String>,
+) -> (FastEntityStats, bool) {
+    if let Some(hit) = memo.get(block_name) {
+        return (hit.clone(), false);
+    }
+    if stack.len() >= cad_kernel::expander::MAX_BLOCK_DEPTH
+        || stack.iter().any(|s| s.eq_ignore_ascii_case(block_name))
+    {
+        return (FastEntityStats::default(), true);
+    }
+    let Some(br) = cached.doc.block_records.get(block_name) else {
+        return (FastEntityStats::default(), false);
+    };
+    stack.push(block_name.to_owned());
+    let mut stats = FastEntityStats::default();
+    let mut incomplete = false;
+    for &h in &br.entity_handles {
+        let Some(e) = cached.doc.get_entity(h) else { continue };
+        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
+            continue;
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            let (sub, sub_inc) = block_visible_stats(cached, &ins.block_name, memo, stack);
+            incomplete |= sub_inc;
+            stats.visible = stats.visible.saturating_add(sub.visible);
+            stats.solid_3d = stats.solid_3d.saturating_add(sub.solid_3d);
+            stats.ole2frame = stats.ole2frame.saturating_add(sub.ole2frame);
+            for ht in sub.heights {
+                if stats.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+                    stats.heights.push(ht);
+                }
+            }
+        } else {
+            push_fast_leaf_stats(e, &mut stats);
+        }
+    }
+    stack.pop();
+    if !incomplete {
+        memo.insert(block_name.to_owned(), stats.clone());
+    }
+    (stats, incomplete)
+}
+
+/// Fast Web opening summary reading strictly from `CachedCadDoc` (zero `NormalizedScene`,
+/// zero PaperSpace PSLG table/titleblock passes). Preserves exact `v2:` XREF `doc_id`.
+fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+    ensure_not_cancelled()?;
+    let file = path_str(doc_path)?;
+    let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
+    backend.pin_active_doc(doc_path, version, &cached);
+    let doc_id = crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)?;
+    let (raw_layout, _br_h, ents, layouts, _reason) =
+        cad_scene_ir::geometry_core::resolve_active_layout_with_reason(
+            &cached.doc,
+            layout,
+            cached.layer_states(),
+        )
+        .map_err(CadError::from)?;
+    let active_layout = cached.decode_ctx.decode_text(&raw_layout, "");
+    let other_layouts: Vec<Value> = layouts
+        .iter()
+        .filter(|l| l.raw_name != raw_layout && l.entities > 0)
+        .map(|l| {
+            json!({
+                "name": l.name,
+                "entities": l.entities,
+                "texts": l.annotations,
+                "direct_native_tables": l.direct_native_tables,
+                "drawing_title": Value::Null,
+                "hint": format!("Switch sheet to \"{}\"", l.name),
+            })
+        })
+        .collect();
+    let mut totals = FastEntityStats::default();
+    let mut block_memo = rustc_hash::FxHashMap::default();
+    let mut stack = Vec::new();
+    for e in &ents {
+        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
+            continue;
+        }
+        if let Some(ins) = cad_kernel::as_insert(e) {
+            let (sub, _) = block_visible_stats(&cached, &ins.block_name, &mut block_memo, &mut stack);
+            totals.visible = totals.visible.saturating_add(sub.visible);
+            totals.solid_3d = totals.solid_3d.saturating_add(sub.solid_3d);
+            totals.ole2frame = totals.ole2frame.saturating_add(sub.ole2frame);
+            for ht in sub.heights {
+                if totals.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+                    totals.heights.push(ht);
+                }
+            }
+        } else {
+            push_fast_leaf_stats(e, &mut totals);
+        }
+    }
+    let text_heights: Vec<Value> = totals.heights.into_iter().map(|ht| json!({ "height": ht })).collect();
+    let xrefs: Vec<String> = cached
+        .doc
+        .block_records
+        .iter()
+        .filter(|b| cad_scene_ir::fidelity_ext::is_xref_block(b))
+        .map(|b| b.name.clone())
+        .collect();
+    let solid_3d = crate::inspect_engine::diagnostics::solid_3d_dominance_from_counts(
+        totals.solid_3d,
+        totals.visible,
+        text_heights.len(),
+    );
+    let (needs_oda_fallback, oda_fallback_reason) = crate::inspect_engine::diagnostics::resolve_oda_fallback(
+        &solid_3d,
+        cached.probe.tianzheng_suspected,
+        crate::inspect_engine::diagnostics::UnresolvedCounts {
+            unrendered_ole: totals.ole2frame,
+            unknown_entities: cached.probe.unknown_entities,
+            unextracted_proxy: 0,
+            proxy_banners: 0,
+        },
+    );
+    Ok(json!({
+        "doc_id": doc_id,
+        "snapshot_version": doc_id,
+        "inspect": {
+            "doc_id": doc_id,
+            "active_layout": active_layout,
+            "layouts": layouts,
+            "other_layouts": other_layouts,
+            "visible_entities": totals.visible,
+            "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+            "probe": cached.probe,
+            "texts": text_heights,
+            "missing_shx_fonts": [],
+            "missing_shx_fonts_deferred": true,
+            "xrefs": xrefs,
+            "needs_oda_fallback": needs_oda_fallback,
+            "oda_fallback_reason": oda_fallback_reason,
+            "oda_fallback_provisional": true,
+        }
+    }))
+}
+
+fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
@@ -239,10 +439,8 @@ fn inspect_in_request(doc_path: &Path, layout: &str, full_info: bool) -> Result<
         auto_rotate: true,
         fields: if layout.eq_ignore_ascii_case("all") {
             None
-        } else if full_info {
-            Some(WEB_INFO_INSPECT_FIELDS)
         } else {
-            Some(WEB_FAST_INSPECT_FIELDS)
+            Some(WEB_INFO_INSPECT_FIELDS)
         },
         full: false,
         include_entities: false,
@@ -333,7 +531,7 @@ fn layers_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
 }
 
 enum WebMeasureMode<'a> {
-    Stats,
+    Stats { fast: bool },
     Rooms,
     Instances(&'a str),
 }
@@ -348,11 +546,11 @@ fn measure_in_request(
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(None, None, &pack);
-    let (rooms, instances, block_opt, limit) = match mode {
-        WebMeasureMode::Stats => (false, false, None, DEFAULT_QUERY_LIMIT),
-        WebMeasureMode::Rooms => (true, false, None, 0),
+    let (rooms, instances, block_opt, limit, fast) = match mode {
+        WebMeasureMode::Stats { fast } => (false, false, None, DEFAULT_QUERY_LIMIT, fast),
+        WebMeasureMode::Rooms => (true, false, None, 0, false),
         // Every placed block of a takeoff row: a capped page would highlight fewer than the row counts (#867).
-        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 0),
+        WebMeasureMode::Instances(blk) => (false, true, (!blk.is_empty()).then_some(blk), 0, false),
     };
     let request = MeasureRequest {
         flags: MeasureFlagSpec {
@@ -388,6 +586,7 @@ fn measure_in_request(
             gap_tol: None,
             include_occluded: false,
             unit_from_context,
+            skip_closed_loops: fast,
         },
         finalize: MeasureFinalizeOpts {
             file,
@@ -734,13 +933,19 @@ impl WebCadBackend for NativeWebBackend {
         full_info: bool,
     ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || inspect_in_request(doc_path, layout, full_info))
+        with_request_layout_snapshot(file, layout, || {
+            if !full_info && !layout.eq_ignore_ascii_case("all") {
+                inspect_web_fast(self, doc_path, layout)
+            } else {
+                inspect_in_request(doc_path, layout)
+            }
+        })
     }
 
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
-            let (resolved, _) = self.resolve_and_pin_scene(doc_path, layout)?;
+            let (resolved, _) = self.resolve_layout_version(doc_path, layout)?;
             layers_in_request(doc_path, &resolved)
         })
     }
@@ -771,17 +976,24 @@ impl WebCadBackend for NativeWebBackend {
     }
 
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.measure_with_opts(doc_path, layout, false)
+    }
+
+    fn measure_with_opts(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        fast: bool,
+    ) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
-            let _ = self.resolve_and_pin_scene(doc_path, layout);
-            measure_in_request(doc_path, layout, WebMeasureMode::Stats)
+            measure_in_request(doc_path, layout, WebMeasureMode::Stats { fast })
         })
     }
 
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
         with_request_layout_snapshot(file, layout, || {
-            let _ = self.resolve_and_pin_scene(doc_path, layout);
             measure_in_request(doc_path, layout, WebMeasureMode::Rooms)
         })
     }
@@ -793,10 +1005,7 @@ impl WebCadBackend for NativeWebBackend {
 
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || {
-            let _ = self.resolve_and_pin_scene(doc_path, layout);
-            audit_in_request(doc_path, layout)
-        })
+        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout))
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
@@ -837,7 +1046,7 @@ impl WebCadBackend for NativeWebBackend {
         query: cad_web::WebPickQuery<'_>,
     ) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, query.layout)?;
-        let res = index.query_at_ref(query.bbox, query.limit, query.inside_only)?;
+        let res = index.query_at_with_mode(query.bbox, query.limit, query.inside_only)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing picked entities: {e}")))
     }
@@ -849,25 +1058,25 @@ impl WebCadBackend for NativeWebBackend {
         handles: &[String],
     ) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        let res = index.query_handles_ref(handles);
+        let res = index.query_handles(handles)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
     }
 
-    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<cad_web::SharedBytes>, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        Ok(Some(index.pick_binary()?.to_vec()))
+        Ok(Some(index.pick_binary_shared()?))
     }
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        serde_json::to_value(index.to_snap_json())
+        serde_json::to_value(index.to_snap_json()?)
             .map_err(|e| CadError::runtime(format!("Failed serializing snap geometry: {e}")))
     }
 
-    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError> {
+    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<cad_web::SharedBytes, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        Ok(index.snap_binary().to_vec())
+        Ok(index.snap_binary_shared())
     }
 
     fn render_svg(
@@ -898,7 +1107,7 @@ impl WebCadBackend for NativeWebBackend {
                 elements: outcome.elements_written,
                 can_order: true,
                 unseen: false,
-                svg_bytes,
+                svg_bytes: svg_bytes.into(),
             }),
             Err(CadError::EmptyDrawing(msg)) => blank_model_svg_fallback(file, layout, msg),
             Err(err) => Err(err),
@@ -933,7 +1142,7 @@ impl WebCadBackend for NativeWebBackend {
                 elements: outcome.elements_written,
                 can_order: true,
                 unseen: false,
-                svg_bytes: bytes,
+                svg_bytes: bytes.into(),
             })),
             Ok(None) => Ok(None),
             Err(CadError::EmptyDrawing(msg)) => {
@@ -1044,6 +1253,14 @@ impl WebCadBackend for NativeWebBackend {
             crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)
         })
     }
+
+    fn on_doc_removed(&self, doc_path: &Path) {
+        self.evict_doc(doc_path);
+    }
+
+    fn on_clear_docs(&self) {
+        self.clear_all();
+    }
 }
 
 fn blank_model_svg_fallback(
@@ -1087,7 +1304,7 @@ fn blank_model_svg_fallback(
         elements: 0,
         can_order: true,
         unseen: cad_scene_ir::scene_ir::raw_model_has_entities(&cached.doc),
-        svg_bytes: svg.into_bytes(),
+        svg_bytes: svg.into_bytes().into(),
     })
 }
 
@@ -1398,7 +1615,7 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
         "none"
     };
 
-    let backend = Arc::new(NativeWebBackend::new());
+    let backend = NativeWebBackend::new_shared();
     let handle = start_server(config, backend)?;
     emit_startup_banner(&handle, ui_source, &opts)?;
 

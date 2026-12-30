@@ -127,6 +127,7 @@ const NATIVE_METHODS: &[&str] = &[
     "exportXlsx",
     "dts",
     "sourceLine",
+    "traceEnabled",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -623,30 +624,17 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            "offsetPolygon" => geometry_ops::eval_offset_polygon(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "booleanPolygons" => geometry_ops::eval_boolean_polygons(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "layoutLabels" => label_layout::eval_layout_labels(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "place" => geometry_ops::eval_place(args)
-                .map(HostReturn::Json)
-                .map_err(String::from),
-            "match" => geometry_ops::eval_match(args)
-                .map(HostReturn::Json)
-                .map_err(String::from),
+            // Run-level, so the stdlib can decide line tracing on its first draw.
+            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
-            _ => Err(format!(
-                "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
-            )),
+            _ => match dispatch_geometry_kernel(method, args) {
+                Some(result) => result.map(HostReturn::Json).map_err(String::from),
+                None => Err(format!(
+                    "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+                )),
+            },
         }
     }
 
@@ -843,6 +831,25 @@ impl CadCompilerHost {
     }
 }
 
+/// The stateless geometry kernels of the `cad` module: each one reads only its
+/// arguments, never host state, and reports a typed [`crate::CadError`].
+/// `None` for any other method.
+fn dispatch_geometry_kernel(
+    method: &str,
+    args: &[Value],
+) -> Option<Result<Value, crate::CadError>> {
+    let result = match method {
+        "offsetPolygon" => geometry_ops::eval_offset_polygon(args),
+        "booleanPolygons" => geometry_ops::eval_boolean_polygons(args),
+        "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args),
+        "layoutLabels" => label_layout::eval_layout_labels(args),
+        "place" => geometry_ops::eval_place(args),
+        "match" => geometry_ops::eval_match(args),
+        _ => return None,
+    };
+    Some(result)
+}
+
 fn dispatch_ir_mutation(
     ir: &mut ConstructionIr,
     method: &str,
@@ -963,7 +970,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -1459,6 +1466,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        skip_closed_loops: false,
     };
     let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
     let mut layouts_data = Vec::with_capacity(layout_names.len());
@@ -2919,8 +2927,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         );
         let mut entities_json = Vec::new();
         let mut code = String::new();
-        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code));
-        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code));
+        assert_eq!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code), Ok(()));
+        assert_eq!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code), Ok(()));
         assert!(code.contains("mode: \"radius\""));
         assert!(code.contains("from: [10, 20], to: [15, 20]"));
         assert!(code.contains("color: 1"));
@@ -2928,6 +2936,229 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert!(code.contains("from: [30, 0], to: [40, 0]"));
         assert_eq!(entities_json[0]["color"], json!(1));
         assert!(entities_json[1].get("color").is_none());
+    }
+
+    /// Linear dimension (0,0)-(-10,5) stored with OCS rotation `deg` on `normal`,
+    /// its dimension line through (4.33, 7.5): the X mirror of (0,0)-(10,5) at 30°.
+    fn linear_dim_on(deg: f64, normal: acadrust::Vector3) -> acadrust::entities::Dimension {
+        let mut dl = acadrust::entities::DimensionLinear::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(-10.0, 5.0, 0.0),
+        );
+        dl.rotation = deg.to_radians();
+        dl.definition_point = acadrust::Vector3::new(4.330127018922192, 7.500000000000002, 0.0);
+        dl.base.normal = normal;
+        acadrust::entities::Dimension::Linear(dl)
+    }
+
+    fn decompile_one_dim(d: &acadrust::entities::Dimension) -> (Result<(), &'static str>, Vec<Value>, String) {
+        let (mut entities_json, mut code) = (Vec::new(), String::new());
+        let style = decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" };
+        let res = decompiler::decompile_dimension_entity(d, "1", "DIM", &style, &mut entities_json, &mut code);
+        (res, entities_json, code)
+    }
+
+    fn written_rotation_deg(code: &str) -> f64 {
+        let tail = &code[code.find("rotation_deg: ").unwrap_or_else(|| panic!("no rotation_deg: {code}")) + 14..];
+        tail[..tail.find(',').expect("number ends")].parse().expect("rotation_deg number")
+    }
+
+    #[test]
+    fn minus_z_linear_dimension_writes_its_plan_view_angle() {
+        let neg_z = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let measure = |deg: f64| (-10.0 * deg.to_radians().cos() + 5.0 * deg.to_radians().sin()).abs();
+        // DXF 50 is an OCS angle: θ = 30° on -Z runs along WCS 150°, measuring
+        // |(-10,5)·(cos150°, sin150°)| = 11.1603, not the 6.1603 of WCS 30°.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, neg_z));
+        assert_eq!(res, Ok(()), "{code}");
+        let rot = written_rotation_deg(&code);
+        assert!((rot - 150.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{ents:?}");
+        assert!(ents[0].get("normal").is_none(), "{ents:?}");
+        assert!((measure(rot) - 11.160254037844387).abs() < 1e-9, "{rot}");
+        assert!(code.contains("from: [0, 0], to: [-10, 5]"), "defining points stay in WCS: {code}");
+        // A non-unit -Z normal mirrors the same way.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::new(0.0, 0.0, -2.0)));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 150.0).abs() < 1e-9, "{code}");
+        // Angles a hair either side of 180° wrap to plan-view ~0, never 360.
+        for deg in [180.00000000000003_f64, 179.99999999999997] {
+            let mut d = linear_dim_on(deg, neg_z);
+            if let acadrust::entities::Dimension::Linear(dl) = &mut d {
+                dl.second_point = acadrust::Vector3::new(-10.0, 0.0, 0.0);
+                dl.definition_point = acadrust::Vector3::new(-10.0, 5.0, 0.0);
+            }
+            let (res, ents, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{deg}: {code}");
+            let r = ents[0]["rotation_deg"].as_f64().expect("deg");
+            assert!((0.0..360.0).contains(&r) && r.min(360.0 - r) < 1e-9, "{deg}: {r}");
+        }
+        // +Z keeps the stored angle.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 30.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tilted_dimensions_are_refused_as_tilted_ocs_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.0, -0.6427876096865393, 0.766044443118978);
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, tilt));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty(), "a tilted dimension must not be flattened: {code}");
+        assert_eq!(ents.len(), 1, "{ents:?}");
+        assert_eq!(ents[0]["normal"], json!([tilt.x, tilt.y, tilt.z]));
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {ents:?}");
+        let mut aligned = acadrust::entities::DimensionAligned::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+        );
+        aligned.definition_point = acadrust::Vector3::new(10.0, 5.0, 0.0);
+        aligned.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty() && ents[0]["normal"] == json!([tilt.x, tilt.y, tilt.z]), "{code} {ents:?}");
+        // The same aligned dimension on a -Z plane measures along its WCS points and is kept.
+        aligned.base.normal = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned));
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("mode: \"aligned\"") && ents[0].get("normal").is_none(), "{code}");
+        // A degenerate plan-view dimension is still reported as unsupported, not tilted.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(63.43494882292201, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
+    }
+
+    #[test]
+    fn tilted_radial_and_angular_dimensions_are_refused_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.6, 0.0, 0.8);
+        let mut rad = acadrust::entities::DimensionRadius::new(
+            acadrust::Vector3::new(10.0, 20.0, 0.0),
+            acadrust::Vector3::new(15.0, 20.0, 0.0),
+        );
+        let mut dia = acadrust::entities::DimensionDiameter::new(
+            acadrust::Vector3::new(40.0, 0.0, 0.0),
+            acadrust::Vector3::new(20.0, 0.0, 0.0),
+        );
+        let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.definition_point = acadrust::Vector3::new(8.0, 3.0, 0.0);
+        let mut degenerate = ang.clone();
+        degenerate.definition_point = degenerate.angle_vertex;
+        for (n, tilted) in [(tilt, true), (acadrust::Vector3::new(0.0, 0.0, 1.0), false), (acadrust::Vector3::new(0.0, 0.0, -1.0), false)] {
+            rad.base.normal = n;
+            dia.base.normal = n;
+            ang.base.normal = n;
+            for (d, subtype) in [
+                (acadrust::entities::Dimension::Radius(rad.clone()), "radius"),
+                (acadrust::entities::Dimension::Diameter(dia.clone()), "diameter"),
+                (acadrust::entities::Dimension::Angular3Pt(ang.clone()), "angular"),
+            ] {
+                let (res, ents, code) = decompile_one_dim(&d);
+                assert_eq!(ents.len(), 1, "{subtype} {n:?}: {ents:?}");
+                assert_eq!(ents[0]["subtype"], json!(subtype), "{ents:?}");
+                if tilted {
+                    assert_eq!(res, Err("Dimension(tilted_ocs)"), "{subtype}: {code}");
+                    assert!(code.is_empty(), "a tilted {subtype} dimension must not be flattened: {code}");
+                    assert_eq!(ents[0]["normal"], json!([0.6, 0.0, 0.8]), "{subtype}: {ents:?}");
+                } else {
+                    // Radial and angular points are WCS: a +Z or -Z plane is written as stored.
+                    assert_eq!(res, Ok(()), "{subtype} {n:?}: {code}");
+                    assert!(code.contains(&format!("mode: \"{subtype}\"")), "{subtype}: {code}");
+                    assert!(ents[0].get("normal").is_none(), "{subtype} is in plan view: {ents:?}");
+                }
+            }
+        }
+        // The tilted angular record keeps its stored points, and a tilted plane is
+        // refused before a degenerate arc could read as merely unsupported.
+        ang.base.normal = tilt;
+        let (_, ents, _) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(ang));
+        assert_eq!((&ents[0]["vertex"], &ents[0]["dim_line_point"]), (&json!([0.0, 0.0]), &json!([8.0, 3.0])), "{ents:?}");
+        degenerate.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"), "{code}");
+        assert!(code.is_empty() && ents[0]["normal"] == json!([0.6, 0.0, 0.8]), "{code} {ents:?}");
+        degenerate.base.normal = acadrust::Vector3::new(0.0, 0.0, 1.0);
+        let (res, _, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
+    }
+
+    #[test]
+    fn decompile_counts_tilted_dimensions_in_loss_report_and_keeps_their_normal() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn dim(layer: &str, kind: u8, pts: &[(u16, [f64; 2])], n: [f64; 3], extra: &str) -> String {
+            let mut s = [g(0, "DIMENSION"), g(8, layer), g(70, kind)].concat();
+            for &(code, [x, y]) in pts {
+                s += &[g(code, x), g(code + 10, y), g(code + 20, 0)].concat();
+            }
+            s + extra + &[g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_tilted_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tilt, neg, up) = ([0.6, 0.0, 0.8], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+        // Written by hand so the 210 normals reach the reader as an AutoCAD DXF
+        // carries them: 70 = 0 rotated, 4 radius, 5 three-point angular.
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            dim("LTILT", 0, &[(10, [10.0, 5.0]), (13, [0.0, 0.0]), (14, [10.0, 0.0])], tilt, &g(50, 30)),
+            dim("LNEG", 0, &[(10, [4.330127018922192, 7.500000000000002]), (13, [0.0, 0.0]), (14, [-10.0, 5.0])], neg, &g(50, 30)),
+            dim("RTILT", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], tilt, &g(40, 2)),
+            dim("ATILT", 5, &[(10, [8.0, 3.0]), (13, [10.0, 0.0]), (14, [10.0, 10.0]), (15, [0.0, 0.0])], tilt, ""),
+            dim("RUP", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], up, &g(40, 2)),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("tilted_dims.dxf"), entities).expect("write tilted_dims.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("tilted_dims.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let loss = &res["loss"];
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        for gone in ["LTILT", "RTILT", "ATILT"] {
+            assert!(!code.contains(&format!("layer: \"{gone}\"")), "{gone} must not be flattened: {code}");
+        }
+        let neg_line = code.lines().find(|l| l.contains("layer: \"LNEG\"")).unwrap_or_else(|| panic!("no LNEG: {code}"));
+        assert!(neg_line.contains("rotation_deg: 150,") && neg_line.contains("from: [0, 0], to: [-10, 5]"), "{neg_line}");
+        assert!(code.contains("mode: \"radius\", layer: \"RUP\""), "{code}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |layer: &str| ents.iter().find(|e| e["layer"] == json!(layer)).unwrap_or_else(|| panic!("no {layer} in {ents:?}"));
+        // Numbers come back through the script VM, so integral ones arrive as JSON integers.
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        for (layer, subtype) in [("LTILT", "linear"), ("RTILT", "radius"), ("ATILT", "angular")] {
+            assert_eq!(ent(layer)["subtype"], json!(subtype), "{}", ent(layer));
+            assert_eq!(nums(&ent(layer)["normal"]), [0.6, 0.0, 0.8], "{}", ent(layer));
+        }
+        assert!((ent("LTILT")["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {}", ent("LTILT"));
+        assert_eq!(nums(&ent("ATILT")["vertex"]), [0.0, 0.0]);
+        assert!((ent("LNEG")["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{}", ent("LNEG"));
+        for layer in ["LNEG", "RUP"] {
+            assert!(ent(layer).get("normal").is_none(), "{layer} is in plan view: {}", ent(layer));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
