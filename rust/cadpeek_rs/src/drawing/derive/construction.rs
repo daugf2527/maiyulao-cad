@@ -1,7 +1,9 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::super::geometry::{crossing, translated};
 use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
-use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut, CadError};
+use crate::{
+    decode_ctx::DocDecodeCtx, expander::as_insert_mut, geometry_core::TextSource, CadError,
+};
 use acadrust::{
     entities::{Arc, EntityCommon, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
     types::Transform,
@@ -84,12 +86,13 @@ pub(super) fn array(
     Ok(out)
 }
 
-/// The width of the box `query` reports. Readable text moves by it when its start and end swap.
-fn text_width(e: &EntityType, ctx: &DocDecodeCtx) -> Option<f64> {
+/// The width of the box `query` reports, its value decoded with the font of its style.
+/// Readable text moves by it when its start and end swap.
+fn text_width(e: &EntityType, source: TextSource<'_>) -> Option<f64> {
     let EntityType::Text(text) = e else {
         return None;
     };
-    let [a, b, ..] = crate::geometry_core::text_visual_corners_2d(text, ctx)?;
+    let [a, b, ..] = crate::geometry_core::text_corners_2d(text, source)?;
     Some((b.0 - a.0).hypot(b.1 - a.1))
 }
 
@@ -135,13 +138,22 @@ pub(super) fn mirror(
         let source = super::super::attributes::placement(doc, h)?;
         let cost = weight(doc, batch, source)?;
         let mut image = source.clone();
+        let styled = TextSource { doc: &*doc, decode: &ctx };
         let options = MirrorOptions {
             mirror_text,
-            text_width: text_width(source, &ctx),
+            text_width: text_width(source, styled),
             ..MirrorOptions::default()
         };
+        // An INSERT would hand its one width to every ATTRIB; each moves by its own.
+        let attributes = as_insert_mut(&mut image).map(|ins| std::mem::take(&mut ins.attributes));
         image.apply_mirror_with_options(&transform, options);
         keep_left_anchor(source, &mut image, &transform);
+        if let (Some(mut attributes), Some(ins)) = (attributes, as_insert_mut(&mut image)) {
+            for a in &mut attributes {
+                super::super::attributes::mirror_attribute(a, &transform, mirror_text, styled);
+            }
+            ins.attributes = attributes;
+        }
         if keep {
             batch.reserve(1, cost)?;
             out.push(insert(doc, image)?);
