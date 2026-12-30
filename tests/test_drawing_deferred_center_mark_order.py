@@ -57,3 +57,51 @@ def test_single_handle_dimension_between_immediates_unchanged(tmp_path):
     ents = save(tmp_path, "d.linearDim([0,0],[6000,0],{offset:-500});")
     assert [k for k, _ in ents] == ["LWPOLYLINE", "CIRCLE", "DIMENSION", "LINE"]
     assert is_last_line(ents[-1][1])
+
+
+
+def run_eval(tmp_path, body):
+    (tmp_path / ".git").mkdir(exist_ok=True)
+    script = tmp_path / "probe.js"
+    script.write_text(body, encoding="utf-8")
+    proc = subprocess.run(
+        [BIN, "eval", "--file", str(script), "--workspace", str(tmp_path), "--json"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    data = json.loads(proc.stdout or "{}")
+    assert data.get("ok") is True, data
+    return data["result"]
+
+
+def test_dwg_readback_and_receipts_keep_center_mark_lines_together(tmp_path):
+    # DWG writes the same Model order, and the receipt rows follow it with each mark's lines in one run.
+    rows = run_eval(
+        tmp_path,
+        HEAD
+        + "d.centerMark([1500, 2000], { radius: 300, size: -60, id: 'cm' });\n"
+        + "d.line(0, 2000, 6000, 2000);\n"
+        + "return d.save('out.dwg', { include_entities: true }).entities;\n",
+    )
+    assert [r["index"] for r in rows] == [0, 1, *[2] * 6, 3]
+    assert [r["id"] for r in rows[2:8]] == [f"cm.{k}" for k in range(6)]
+    assert [r["etype"] for r in rows] == ["LWPOLYLINE", "CIRCLE", *["LINE"] * 7]
+    model = run_eval(tmp_path, "return cad.open('out.dwg').rawEntities({ limit: 50 }).map(e => e.handle);")
+    assert model == [r["handle_hex"] for r in rows]
+
+
+def test_center_mark_inside_block_is_not_counted_in_model(tmp_path):
+    # Cross-block control: the block's six lines stay in the block; only Model handles are reordered.
+    rows = run_eval(
+        tmp_path,
+        "const d = new cad.Drawing({ units: 'mm' });\n"
+        "d.block('B', b => { b.circle(0, 0, 10); b.centerMark([0, 0], { radius: 10, size: -2 }); });\n"
+        "d.rect(0, 0, 100, 100);\n"
+        "d.centerMark([20, 20], { radius: 5, size: -1 });\n"
+        "d.insert('B', [50, 50]);\n"
+        "d.line(0, 0, 100, 100);\n"
+        "return d.save('out.dxf', { include_entities: true }).entities;\n",
+    )
+    assert [r["index"] for r in rows] == [0, *[1] * 6, 2, 3]
+    doc = ezdxf.readfile(tmp_path / "out.dxf")
+    assert [e.dxf.handle for e in doc.modelspace()] == [r["handle_hex"] for r in rows]
+    assert [e.dxftype() for e in doc.blocks.get("B")] == ["CIRCLE", *["LINE"] * 6]
