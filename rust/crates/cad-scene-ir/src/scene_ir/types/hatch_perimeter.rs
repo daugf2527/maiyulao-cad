@@ -12,8 +12,8 @@ pub struct HatchPerimeter {
     pub holes: f64,
     /// Every counted loop in full. An edge that two loops share counts twice.
     pub total: f64,
-    /// False when a loop has a spline edge, a gap or a reversed edge, or when loops overlap or
-    /// cross. `total` may then differ from the outline of the filled area.
+    /// False for collapsed or very thin loops, spline edges, gaps, reversed edges, overlaps
+    /// or crossings. `total` may then differ from the outline of the filled area.
     pub exact: bool,
 }
 
@@ -32,6 +32,23 @@ pub(in crate::scene_ir) fn hatch_perimeter(
     let (mut net, mut gross) = (0.0, 0.0);
     for l in loops.iter().filter(|l| l.points.len() >= 3 && l.depth <= deepest) {
         let Some(path) = h.paths.get(l.index) else { continue };
+        // A collapsed ring can add length without changing the area check below.
+        // Use its own span so a small hole in a large fill is still measurable.
+        let [x0, y0, x1, y1] = l.bbox;
+        let diag = (x1 - x0).hypot(y1 - y0);
+        let (_, eps_area) = ring_tolerances(l.bbox, local_length_tolerance(diag));
+        if l.area <= eps_area.max(AREA_REL_ERROR * diag * diag) {
+            exact = false;
+            // A bow tie can have zero signed area, and sampled chords can hide a curve.
+            let straight = path.edges.iter().all(|edge| match edge {
+                BoundaryEdge::Line(_) => true,
+                BoundaryEdge::Polyline(line) => !line.has_bulge(),
+                _ => false,
+            });
+            if straight && !has_non_collinear_triple(&l.points, eps_area) {
+                continue;
+            }
+        }
         let (length, closed) = ring_perimeter(path, xy, &l.points);
         if l.depth % 2 == 0 {
             outer += length;
@@ -195,6 +212,35 @@ mod tests {
         let got = measure(HatchStyleType::Normal, paths, far);
         assert!(got.exact, "{got:?}");
         assert!((got.outer - 40.0).abs() < 1e-6 && (got.holes - 2.0 * TAU).abs() < 1e-6, "{got:?}");
+    }
+
+    #[test]
+    fn collapsed_rings_do_not_add_length_inside_or_outside_the_fill() {
+        for (start, end) in [(20., 80.), (200., 300.)] {
+            let middle = (start + end) * 0.5;
+            for rise in [0., f64::EPSILON * end] {
+                let line = polyline(&[[start, 50.], [end, 50.], [middle, 50. + rise]], 0.);
+                let paths = vec![square(0., 100.), line];
+                for style in [HatchStyleType::Normal, HatchStyleType::Outer, HatchStyleType::Ignore] {
+                    let got = measure(style, paths.clone(), Mat4::IDENTITY);
+                    // A positive-area interior ring is already excluded by Ignore.
+                    let ignored = matches!(style, HatchStyleType::Ignore) && start == 20. && rise > 0.;
+                    assert_eq!(got, perimeter(400., 0., ignored), "{style:?} at {start}, rise {rise}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_real_holes_and_self_crossings_are_not_collinear() {
+        let run = |path| measure(HatchStyleType::Normal, vec![square(0., 100.), path], Mat4::IDENTITY);
+        let small = run(square(1., 1. / 1024.));
+        assert_eq!(small, perimeter(400., 4. / 1024., true));
+        let thin = run(polyline(&[[20., 50.], [80., 50.], [50., 50.000_001]], 0.));
+        assert!(thin.total > 400. && !thin.exact, "{thin:?}");
+        // The lobes of a bow tie cancel in signed area, but both have edges.
+        let crossed = run(polyline(&[[20., 20.], [80., 80.], [20., 80.], [80., 20.]], 0.));
+        assert!(crossed.total > 400. && !crossed.exact, "{crossed:?}");
     }
 
     #[test]

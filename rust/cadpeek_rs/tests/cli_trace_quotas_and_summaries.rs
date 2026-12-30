@@ -278,3 +278,39 @@ return d.save("sources.dxf");
         expected.iter().map(|(n, kind)| (*n, format!("{kind:?}"))).collect();
     assert_eq!(sources, expected);
 }
+
+/// Tracing is a property of the run, decided lazily on the first draw so the
+/// stdlib bootstrap stays host-call free. A first draw with no script frame on
+/// the stack (a bound method run from a promise job) has no line of its own,
+/// but must not switch line attribution off for every draw after it.
+#[test]
+fn draw_saved_keeps_script_lines_after_a_first_draw_without_a_script_frame() {
+    let ws = hermetic_tempdir();
+    let log = ws.path().join("eval.jsonl");
+    let script = r#"const d = new cad.Drawing({ units: "mm" });
+await Promise.resolve().then(d.line.bind(d, [0, 0], [10, 0]));
+d.line([0, 0], [0, 10]);
+d.circle(0, 0, 5);
+return d.save("deferred.dxf");
+"#;
+    let out = hermetic_cmd()
+        .current_dir(ws.path())
+        .env("CADPEEK_TRACE_JSONL", &log)
+        .args(["eval", "--workspace", path_str(ws.path()), "--code", script, "--json"])
+        .output()
+        .expect("spawn eval");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let sources: Vec<(u64, Option<u64>)> = read_jsonl(&log)
+        .iter()
+        .filter(|e| e["data"]["stage"] == "draw.saved")
+        .map(|e| {
+            let d = &e["data"]["detail"];
+            (d["index"].as_u64().expect("index"), d["line"].as_u64())
+        })
+        .collect();
+    assert_eq!(sources, vec![(0, None), (1, Some(3)), (2, Some(4))]);
+}
