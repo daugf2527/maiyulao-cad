@@ -194,10 +194,10 @@ def _import_result(result: Any, missing: str) -> dict[str, Any]:
 
 
 def _cli_import(runner: Runner, pdf: Path, out: Path) -> dict[str, Any]:
-    rc, payload, err = runner(["render", str(pdf), "--layout", f"Page {STRUCTURE_PAGE}", "-o", str(out), "--json"])
+    rc, payload, err = runner(["import-pdf", str(pdf), "--layout", f"Page {STRUCTURE_PAGE}", "-o", str(out), "--json"])
     if rc != 0:
         return {"error": (err or f"exit {rc}")[:_ERR_CHARS]}
-    return _import_result(payload, "render returned no import result")
+    return _import_result(payload, "import-pdf returned no import result")
 
 
 def _failed_row(stage: str, error: str, **fields: Any) -> dict[str, Any]:
