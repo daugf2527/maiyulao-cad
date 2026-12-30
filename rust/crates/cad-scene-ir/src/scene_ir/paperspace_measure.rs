@@ -1430,11 +1430,7 @@ pub fn paperspace_measure_with_opts(
     };
     let mut combined_degraded_reasons = std::mem::take(&mut paper_summary.degraded_reasons);
     for vp in &viewport_entries {
-        for r in &vp.degraded_reasons {
-            if !combined_degraded_reasons.contains(r) {
-                combined_degraded_reasons.push(r.clone());
-            }
-        }
+        merge_viewport_reasons(&mut combined_degraded_reasons, &vp.degraded_reasons);
     }
     if any_vp_noding_degraded
         && !combined_degraded_reasons
@@ -1866,6 +1862,33 @@ pub fn extract_paperspace_viewports(
     collect_layout_viewports(doc, &layer_states, &canon_layers, &active_layout)
 }
 
+/// Name of a counted reason such as `unresolved_block_refs` in `unresolved_block_refs(2)`.
+fn counted_reason_name(reason: &str) -> Option<&str> {
+    let (name, rest) = reason.split_once('(')?;
+    let count = rest.strip_suffix(')')?;
+    (!name.is_empty() && !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(name)
+}
+
+/// Fold one viewport's reasons into the layout's reasons.
+///
+/// The paper scene walks the ModelSpace once per viewport, so its counted reasons
+/// (`unresolved_block_refs(N)`, `missing_xrefs(N)`, `block_cycle_refs(N)`, ...) already total
+/// every viewport. A viewport's model region reports the same kind with the count of a single
+/// ModelSpace walk; adding it beside the layout's total would publish two different counts for
+/// one cause. A counted kind the layout lacks, and every other reason, is still added once.
+fn merge_viewport_reasons(layout: &mut Vec<String>, viewport: &[String]) {
+    for reason in viewport {
+        let covered = match counted_reason_name(reason) {
+            Some(name) => layout.iter().any(|r| counted_reason_name(r) == Some(name)),
+            None => layout.contains(reason),
+        };
+        if !covered {
+            layout.push(reason.clone());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1883,6 +1906,58 @@ mod tests {
             LwVertex::from_coords(x0, y0 + h),
         ];
         doc.add_entity(EntityType::LwPolyline(p)).unwrap();
+    }
+
+    #[test]
+    fn counted_reason_name_accepts_only_whole_decimal_counts() {
+        assert_eq!(counted_reason_name("unresolved_block_refs(2)"), Some("unresolved_block_refs"));
+        assert_eq!(counted_reason_name("missing_xrefs(0)"), Some("missing_xrefs"));
+        assert_eq!(
+            counted_reason_name(&format!("block_cycle_refs({})", usize::MAX)),
+            Some("block_cycle_refs"),
+        );
+        for raw in [
+            "unresolved_block_refs",
+            "unresolved_block_refs()",
+            "unresolved_block_refs(-1)",
+            "unresolved_block_refs(2",
+            "unresolved_block_refs(2) ",
+            "(2)",
+            "ctb_unreadable(a.ctb: 404)",
+            "unresolved_block_refs(1e3)",
+            "viewport_model_loops_incomplete",
+        ] {
+            assert_eq!(counted_reason_name(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn viewport_reasons_keep_the_layout_count_of_each_counted_kind() {
+        let mut layout = vec!["unresolved_block_refs(2)".to_string(), "missing_xrefs(4)".to_string()];
+        let first = [
+            "unresolved_block_refs(1)".to_string(),
+            "missing_xrefs(2)".to_string(),
+            "block_cycle_refs(1)".to_string(),
+            "unresolved_curve_containment".to_string(),
+        ];
+        merge_viewport_reasons(&mut layout, &first);
+        merge_viewport_reasons(&mut layout, &first);
+        merge_viewport_reasons(&mut layout, &["block_cycle_refs(3)".to_string()]);
+        assert_eq!(
+            layout,
+            [
+                "unresolved_block_refs(2)",
+                "missing_xrefs(4)",
+                "block_cycle_refs(1)",
+                "unresolved_curve_containment",
+            ],
+        );
+
+        // Nothing from the paper scene: the viewport's own reasons are published once.
+        let mut empty = Vec::new();
+        merge_viewport_reasons(&mut empty, &first);
+        merge_viewport_reasons(&mut empty, &[]);
+        assert_eq!(empty, first);
     }
 
     fn ensure_layer(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
