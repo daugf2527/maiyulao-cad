@@ -160,6 +160,7 @@ pub(crate) fn valid_import_scale(scale: f64) -> bool {
 /// Result of decoding a single PDF page into a fresh `*Model_Space` `AC1027` `CadDocument`.
 #[derive(Debug)]
 pub(crate) struct PdfExportOutcome {
+    pub area_data: Option<Vec<u8>>,
     pub doc: CadDocument,
     pub placement_paths: HashMap<u128, Vec<u128>>,
     pub page_1based: usize,
@@ -418,6 +419,7 @@ impl ExactLineKey {
 }
 
 struct PdfVectorCollector<'b> {
+    preserve_area_vertices: bool,
     page_bbox_mm: Rect,
     page_area_mm2: f64,
     local_budget_remaining: usize,
@@ -494,6 +496,7 @@ impl<'b> PdfVectorCollector<'b> {
             separate_dimensions: false,
             dimension_depth: None,
             use_source_identity: false,
+            preserve_area_vertices: false,
             source: None,
             source_depth: None,
             source_error: None,
@@ -1206,6 +1209,33 @@ fn flatten_with_spacing(bez: &BezPath, tol: f64, dedup_eps: f64) -> Vec<[f64; 2]
     pts
 }
 
+// Evidence exports contain closed, linear fills. Check their actual vertex
+// sequence before display-oriented dedup removes collapsed spikes or corners.
+fn evidence_fill(path: &BezPath, ctx: &SubpathCtx) -> Option<RawGeom> {
+    if ctx.exact_clip.is_some() || !matches!(ctx.fill_rule, ClipRule::EvenOdd) {
+        return None;
+    }
+    let mut loops = Vec::new();
+    for (_, subpath) in split_raw_and_transformed_subpaths(path, ctx.transform) {
+        let [PathEl::MoveTo(first), lines @ .., PathEl::ClosePath] = subpath.as_slice() else {
+            return None;
+        };
+        let mut ring = vec![[first.x, first.y]];
+        for el in lines {
+            let PathEl::LineTo(p) = el else { return None };
+            ring.push([p.x, p.y]);
+        }
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 || ring.iter().any(|p| !ctx.clip.contains((p[0], p[1]))) {
+            return None;
+        }
+        loops.push(ring);
+    }
+    (!loops.is_empty()).then_some(RawGeom::SolidHatch { loops })
+}
+
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if ctx.is_fill_only {
@@ -1613,7 +1643,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 line_cap: Cap::Butt,
                 stroke_width_mm: None,
             };
-            for g in convert_subpaths(path, &ctx) {
+            let fills = if self.preserve_area_vertices && self.source.is_some()
+                && ctx.exact_clip.is_none() {
+                evidence_fill(path, &ctx).map_or_else(|| convert_subpaths(path, &ctx), |g| vec![g])
+            } else {
+                convert_subpaths(path, &ctx)
+            };
+            for g in fills {
                 self.push_geom(
                     g,
                     PathDrawStyle {
@@ -2489,12 +2525,27 @@ fn strip_pdfshx2_overlay_strokes(
 }
 
 struct PdfDecodeOpts<'a> {
+    preserve_area_vertices: bool,
     page_idx: usize,
     page_entity_budget: usize,
     shared_budget: Option<&'a AtomicUsize>,
     settings: &'a InterpreterSettings,
     curve_mode: PdfCurveMode,
     materialization: PdfMaterialization,
+}
+
+impl<'a> PdfDecodeOpts<'a> {
+    fn single(page_idx: usize, page_entity_budget: usize, settings: &'a InterpreterSettings) -> Self {
+        Self {
+            page_idx,
+            page_entity_budget,
+            settings,
+            shared_budget: None,
+            curve_mode: PdfCurveMode::Native,
+            materialization: PdfMaterialization::default(),
+            preserve_area_vertices: false,
+        }
+    }
 }
 
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
@@ -2534,6 +2585,7 @@ fn decode_single_pdf_page(
     collector.image_seen_keys = opts.materialization.image_seen_keys.clone();
     collector.separate_dimensions = opts.materialization.separate_dimensions;
     collector.use_source_identity = opts.materialization.use_source_identity;
+    collector.preserve_area_vertices = opts.preserve_area_vertices;
     collector.preserve_coincident_lines = opts.materialization.preserve_coincident_lines;
     interpret_page(page, &mut context, &mut collector);
     if let Some(err) = collector.source_error {
@@ -2857,6 +2909,7 @@ fn decode_all_pdf_pages_parallel(
                             pdf,
                             &pages[idx],
                             &PdfDecodeOpts {
+                                preserve_area_vertices: false,
                                 page_idx: idx,
                                 page_entity_budget: entity_budget,
                                 shared_budget: Some(&shared_budget),
@@ -2932,6 +2985,7 @@ fn decode_single_pdf_page_fold(
             pdf,
             page,
             &PdfDecodeOpts {
+                preserve_area_vertices: false,
                 page_idx: target_idx,
                 page_entity_budget: entity_budget,
                 shared_budget: None,
@@ -3227,18 +3281,18 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let separate_dimensions = materialization.separate_dimensions;
     let use_source_identity = materialization.use_source_identity;
     let recover_placements = use_source_identity && materialization.recover_placements;
-    let mut decoded = decode_single_pdf_page(
-        &pdf,
-        &pages[page_idx],
-        &PdfDecodeOpts {
-            page_idx,
-            page_entity_budget: entity_budget,
-            shared_budget: None,
-            settings: &settings,
-            curve_mode,
-            materialization,
-        },
-    )?;
+    let area_data = if use_source_identity && scale_mode == PdfScaleMode::Auto {
+        crate::pdf_origin::read_area_data(&pages[page_idx])?
+    } else {
+        None
+    };
+    let options = PdfDecodeOpts {
+        preserve_area_vertices: area_data.is_some(),
+        curve_mode,
+        materialization,
+        ..PdfDecodeOpts::single(page_idx, entity_budget, &settings)
+    };
+    let mut decoded = decode_single_pdf_page(&pdf, &pages[page_idx], &options)?;
 
     let placement_paths = if recover_placements {
         let paths = crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?;
@@ -3254,11 +3308,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
-    let dimension_layer = if separate_dimensions {
-        isolate_dimension_layer(&mut decoded)?
-    } else {
-        None
-    };
+    let dimension_layer = separate_dimensions.then(|| isolate_dimension_layer(&mut decoded)).transpose()?.flatten();
     let images = std::mem::take(&mut decoded.images);
     let skipped_raster_images = decoded.skipped_raster_images;
     let unsupported_shadings = decoded.unsupported_shadings;
@@ -3324,6 +3374,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     }
 
     Ok(PdfExportOutcome {
+        area_data,
         doc,
         placement_paths,
         page_1based,

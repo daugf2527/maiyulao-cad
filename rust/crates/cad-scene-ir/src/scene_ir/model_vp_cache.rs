@@ -1041,16 +1041,10 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             if !extend_bb(&mut bb, ix, iy) {
                 return ConservativeBounds::Unbounded;
             }
-            if let Some(ap) = t.alignment_point {
-                if ap.x.is_finite()
-                    && ap.y.is_finite()
-                    && ap.z.is_finite()
-                    && (ap.x.abs() > 1e-9 || ap.y.abs() > 1e-9)
-                {
-                    let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
-                    if !extend_bb(&mut bb, ax, ay) {
-                        return ConservativeBounds::Unbounded;
-                    }
+            if let Some(ap) = crate::text_decode::text_alignment_point(t) {
+                let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
+                if !extend_bb(&mut bb, ax, ay) {
+                    return ConservativeBounds::Unbounded;
                 }
             }
             let h = t.height.abs();
@@ -2280,6 +2274,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 pub(super) struct ViewportFinalizeSpec<'a> {
     pub(super) vp: &'a Viewport,
     pub(super) vp_scale: f64,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) vp_box: [f64; 4],
     pub(super) vp_clip_poly: Option<&'a [[f64; 2]]>,
     pub(super) before_len: usize,
@@ -2420,6 +2415,9 @@ pub(super) fn finalize_viewport_suffix(
     });
     if spec.before_len < ctx.entities.len() {
         viewport_rows.push(ViewportRows {
+            masks: effective_vp_clips,
+            rectangular: vp_clip.is_none(),
+            model_to_paper: spec.model_to_paper,
             rows: spec.before_len..ctx.entities.len(),
             handle: spec.vp.common.handle.value(),
             scale: spec.vp_scale,
@@ -2533,6 +2531,26 @@ mod bounds_3d_tests {
     };
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn text_at_the_origin_is_not_culled_by_a_distant_insertion_point() {
+        use acadrust::entities::{Text, TextHorizontalAlignment as Align};
+
+        let start = Vector3::new(-1000., 0., 0.);
+        let mut t = Text::with_value("ABC", start).with_height(1.);
+        t.horizontal_alignment = Align::Center;
+        for anchor in [None, Some(Vector3::new(0., 0., 0.))] {
+            t.alignment_point = anchor;
+            let x = anchor.unwrap_or(start).x;
+            let bounds = conservative_leaf_bounds(&EntityType::Text(t.clone()), &Mat4::IDENTITY);
+            assert!(matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x));
+            assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [x, 0.]);
+            assert_eq!(crate::text_anchor_ocs(&t), (x, 0.));
+        }
+        t.horizontal_alignment = Align::Fit;
+        assert_eq!(crate::text_anchor_ocs(&t), (-1000., 0.));
+        assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [-500., 0.]);
+    }
 
     #[test]
     fn tilted_3d_insert_with_elevated_hatch_is_never_falsely_culled() {

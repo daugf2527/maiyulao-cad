@@ -186,28 +186,6 @@ fn format_rooms_human_summary(
     out
 }
 
-fn filter_rooms_by_bbox(vr: &mut aec_rooms::VirtualRoomsReport, bbox: (f64, f64, f64, f64)) {
-    let (x0, y0, x1, y1) = bbox;
-    vr.virtual_rooms.retain(|r| {
-        r.centroid[0] >= x0 && r.centroid[0] <= x1 && r.centroid[1] >= y0 && r.centroid[1] <= y1
-    });
-    vr.door_openings
-        .retain(|d| d.xy[0] >= x0 && d.xy[0] <= x1 && d.xy[1] >= y0 && d.xy[1] <= y1);
-    vr.virtual_rooms_total_area_m2 = if vr.unit_inferred || vr.virtual_rooms.is_empty() {
-        None
-    } else {
-        Some(
-            (vr.virtual_rooms
-                .iter()
-                .filter_map(|r| r.area_m2)
-                .sum::<f64>()
-                * 1000.0)
-                .round()
-                / 1000.0,
-        )
-    };
-}
-
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
     let units = crate::rule_pack_ctx::MeasureUnits::new(args.unit, args.scale)?;
     let cached = crate::load_cad_doc_cached(args.file)?;
@@ -260,8 +238,8 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         },
     )
     .map_err(CadError::runtime)?;
-    if let Some(bbox) = args.bbox {
-        filter_rooms_by_bbox(&mut vr, bbox);
+    if let Some((x0, y0, x1, y1)) = args.bbox {
+        vr.retain_in_window([x0, y0, x1, y1]);
     }
     let rec = match (cached_inspect.as_ref(), cached_scene.as_ref()) {
         (Some(ins), Some(sc)) => {
@@ -296,6 +274,8 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         for r in &mut vr.virtual_rooms {
             r.vertices.clear();
             r.holes.clear();
+            r.net_polygons.clear();
+            r.area_evidence = None;
         }
     }
     let returned = vr.virtual_rooms.len();

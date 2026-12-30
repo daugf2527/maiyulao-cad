@@ -40,7 +40,7 @@ impl Job<'_> {
                 "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
                 "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
                 "recovered" => members.iter().filter(|n| matches!(n.sampled_bound, Some(Ok(_)))).count(),
-                "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
+                "points" => steps.estimated, "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
                 "unavailable" => bound.err());
         }
         if steps.estimated > MAX_OVERLAY_CONIC_POINTS {
@@ -190,7 +190,7 @@ pub(super) fn evaluate(
                     .iter()
                     .any(|n| n.is_curved || n.arc.is_some() || n.curve_segments.is_some());
             let steps = if multi {
-                compute_level_overlay_steps(&members)
+                union_overlay_steps(&members)
             } else {
                 OverlaySampling {
                     uniform: 0,
@@ -341,7 +341,7 @@ fn overlapping_instances_are_unioned_in_order_with_or_without_scratch() {
     assert_eq!(serial, run(4, usize::MAX));
     assert_eq!(serial, run(4, 0));
     let mut budget = OverlayBudget::default();
-    budget.limit = compute_level_overlay_steps(&refs[..2]).estimated;
+    budget.limit = union_overlay_steps(&refs[..2]).estimated;
     assert!(evaluate(&refs, &mut OverlayError::default(), &budget, None, 0).is_none());
     assert!(budget.exhausted());
 }

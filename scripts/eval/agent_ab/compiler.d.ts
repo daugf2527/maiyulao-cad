@@ -37,6 +37,8 @@ declare namespace cad {
     mid(index?: number, offset?: Pt): SnapExpr;
     center(offset?: Pt): SnapExpr;
     quadrant(index: number, offset?: Pt): SnapExpr;
+    /** Object `index` of a request that made several, such as one line of a center mark (`id.index`). A center mark's own ref stands for all its lines in `refs`. */
+    part(index: number): EntityRef;
   }
 
   interface SnapApi {
@@ -358,11 +360,19 @@ declare namespace cad {
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
     table(at: PtLike, cells: string[][], opts: CommonOpts & ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; style?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: CommonOpts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: CommonOpts & { radius?: number; size?: number; style?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     insert(blockName: string, x: number | PtLike, y?: number | (CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }), opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): this;
     add(specEntity: object): EntityRef;
@@ -442,11 +452,19 @@ declare namespace cad {
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
     table(at: PtLike, cells: string[][], opts: ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: Opts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (Opts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: Opts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: Opts & { radius?: number; size?: number; style?: string }): this;
     insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
     addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
     addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
@@ -475,6 +493,8 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
