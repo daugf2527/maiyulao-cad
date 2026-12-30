@@ -1840,9 +1840,21 @@ mod tests {
         use acadrust::tables::BlockRecord;
         use acadrust::Vector3;
 
-        for (normal, scale, expected_bbox) in [
-            (Vector3::new(0.0, 0.0, 1.0), 3.0, [15.0, 45.0, 45.0, 75.0]),
-            (Vector3::new(0.0, 0.0, -1.0), 2.0, [-30.0, 30.0, -10.0, 50.0]),
+        // Every factor here (unit/axis-aligned OCS basis, integer scales, half-size 5) is exact in
+        // binary floating point, so the anchor diamond and its bbox are compared bit-exactly.
+        for (normal, scale, expected_bbox, expected_pts) in [
+            (
+                Vector3::new(0.0, 0.0, 1.0),
+                3.0,
+                [15.0, 45.0, 45.0, 75.0],
+                vec![[30.0, 45.0], [45.0, 60.0], [30.0, 75.0], [15.0, 60.0]],
+            ),
+            (
+                Vector3::new(0.0, 0.0, -1.0),
+                2.0,
+                [-30.0, 30.0, -10.0, 50.0],
+                vec![[-20.0, 30.0], [-30.0, 40.0], [-20.0, 50.0], [-10.0, 40.0]],
+            ),
         ] {
             let mut doc = CadDocument::new();
             let mut block = BlockRecord::new("SHP_BLK");
@@ -1863,13 +1875,11 @@ mod tests {
 
             let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
             let row = scene.entities.iter().find(|e| e.etype == "SHAPE").unwrap();
-            for (got, want) in row.bbox.iter().zip(expected_bbox.iter()) {
-                assert!(
-                    (got - want).abs() < 1e-8,
-                    "normal={normal:?} scale={scale}: bbox {:?} vs expected {expected_bbox:?}",
-                    row.bbox
-                );
-            }
+            assert_eq!(row.bbox, expected_bbox, "normal={normal:?} scale={scale}: SHAPE bbox");
+            assert_eq!(
+                row.points, expected_pts,
+                "normal={normal:?} scale={scale}: SHAPE anchor diamond"
+            );
         }
     }
 }

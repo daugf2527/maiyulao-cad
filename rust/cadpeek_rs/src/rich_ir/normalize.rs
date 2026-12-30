@@ -8598,10 +8598,10 @@ mod tests {
         let (nx0, nx1) = x_bounds(&neg);
         assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
         assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
-        assert!(
-            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
-            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
-        );
+        // N = (0,0,-1) has the exact arbitrary-axis basis Ax = (-1,0,0), Ay = (0,1,0), so every
+        // stroke vertex must be the bit-exact mirror of its +Z counterpart: no tolerance needed.
+        let mirrored: Vec<[f64; 2]> = pos.iter().map(|p| [-p[0], p[1]]).collect();
+        assert_eq!(neg, mirrored, "-Z SHAPE strokes must mirror +Z exactly about the anchor");
         // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
         // not on the old WCS-plane rotation of the same offsets.
         let oblique = Vector3::new(0.6, 0.0, 0.8);
