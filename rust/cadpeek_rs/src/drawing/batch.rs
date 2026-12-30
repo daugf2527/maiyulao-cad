@@ -109,6 +109,7 @@ pub(super) struct Batch {
     pub dimension_parts: HashMap<Handle, Vec<Handle>>,
     pub deleted: HashSet<Handle>,
     pub similarities: HashMap<Handle, super::associative::Similarity>,
+    pub late_fills: HashMap<Handle, super::associative::LateFill>,
     touch_counts: HashMap<Handle, usize>,
     pub pending_hatches: Vec<super::associative::NewHatch>,
     pub new_hatches: super::associative::Created,

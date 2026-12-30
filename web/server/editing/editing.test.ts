@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { apply, flip } from '../../shared/matrix.ts'
 import { MAX_POINTS, MAX_TARGETS, type EachAction, type EditTarget, type Vec } from '../../shared/types.ts'
 import { CliError } from '../cli/run.ts'
-import { additions, curveOperation, eachOperation } from './operations.ts'
+import { additions, curveOperation, eachOperation, needsMoreThan } from './operations.ts'
 import { blamed, explain } from './refusal.ts'
 import { parseEdit } from './request.ts'
 
@@ -75,6 +75,22 @@ test('a circle of copies is made with two mirrors for each', () => {
   const [first, second] = turned.map((mirror) => flip(mirror.axis as [Vec, Vec]))
   const [x, y] = apply(second!, apply(first!, [11, 1]))
   assert.ok(Math.abs(x - 1) < 1e-9 && Math.abs(y - 11) < 1e-9)
+})
+
+test('a change with too many operations is refused without making all of them', () => {
+  const texts = (count: number): EditTarget[] => Array.from({ length: count }, (_, i) => ({ handle_hex: (i + 1).toString(16), etype: 'TEXT' }))
+  const grid = (rows: number, cols: number): EachAction => ({ op: 'array', rows, cols, spacing: [1, 1] })
+  const ring = (items: number): EachAction => ({ op: 'polar', center: [0, 0], items, step_deg: 1 })
+  // The limit itself is still allowed.
+  for (const [action, targets] of [[grid(1, 1025), 1], [grid(1, 1026), 1], [grid(3, 3), 128], [grid(3, 3), 129], [ring(513), 1], [ring(514), 1], [ring(2), 512], [ring(2), 513]] as const) {
+    assert.equal(needsMoreThan(MAX_TARGETS, action, texts(targets)), eachOperation(action, texts(targets)).length > MAX_TARGETS)
+  }
+  assert.equal(needsMoreThan(MAX_TARGETS, grid(100, 100), texts(MAX_TARGETS).map((text) => ({ ...text, etype: 'LINE' }))), false)
+  // Everything after the first object is never looked at.
+  let seen = 0
+  const watched = texts(MAX_TARGETS).map((text) => ({ ...text, get etype() { seen++; return 'TEXT' } }))
+  for (const action of [grid(100, 100), ring(10_000)]) assert.equal(needsMoreThan(MAX_TARGETS, action, watched), true)
+  assert.ok(seen <= 3, String(seen))
 })
 
 test('a change to lines is one operation, about one object or about all of them', () => {

@@ -73,14 +73,18 @@ def _room(tmp_path: Path, col: tuple[float, float] | None, unit_mm: float, insun
     return out
 
 
+# (column, net m², subtracted islands, canonical holes). A column that touches or crosses the
+# room ring notches the exterior of the canonical net polygon; only a free-standing interior
+# column opens a hole.
 CASES = [
-    pytest.param(None, 80.0, 0, id="no-column"),
-    pytest.param((0, 3000), 79.64, 1, id="flush-control"),
-    pytest.param((-50, 3000), 79.67, 1, id="embedded-50mm"),
-    pytest.param((-300, 3000), 79.82, 1, id="straddling-wall-face"),
-    pytest.param((-300, -300), 79.91, 1, id="corner"),
-    pytest.param((-595, 3000), 80.0, 0, id="5mm-drafting-overlap"),
-    pytest.param((-800, 3000), 80.0, 0, id="outside-building"),
+    pytest.param(None, 80.0, 0, 0, id="no-column"),
+    pytest.param((1000, 3000), 79.64, 1, 1, id="interior-control"),
+    pytest.param((0, 3000), 79.64, 1, 0, id="flush"),
+    pytest.param((-50, 3000), 79.67, 1, 0, id="embedded-50mm"),
+    pytest.param((-300, 3000), 79.82, 1, 0, id="straddling-wall-face"),
+    pytest.param((-300, -300), 79.91, 1, 0, id="corner"),
+    pytest.param((-595, 3000), 80.0, 0, 0, id="5mm-drafting-overlap"),
+    pytest.param((-800, 3000), 80.0, 0, 0, id="outside-building"),
 ]
 SCALES = [
     pytest.param(1.0, 4, 0.0, id="mm"),
@@ -90,12 +94,13 @@ SCALES = [
 
 
 @pytest.mark.parametrize(("unit_mm", "insunits", "off"), SCALES)
-@pytest.mark.parametrize(("col", "want_m2", "want_islands"), CASES)
+@pytest.mark.parametrize(("col", "want_m2", "want_islands", "want_holes"), CASES)
 def test_wall_embedded_column_subtracts_interior_part(
     tmp_path: Path,
     col: tuple[float, float] | None,
     want_m2: float,
     want_islands: int,
+    want_holes: int,
     unit_mm: float,
     insunits: int,
     off: float,
@@ -105,8 +110,16 @@ def test_wall_embedded_column_subtracts_interior_part(
     assert room["area_m2"] == pytest.approx(want_m2, abs=0.005), room
     assert room["subtracted_islands"] == want_islands, room
     assert not out.get("degraded", False), out.get("degraded_reasons")
-    # Holes are clipped to the room ring: vertices - holes == area_cad (subtraction conservation).
+    # The canonical net polygon conserves area: vertices - holes == area_cad.
     holes = room.get("holes", [])
-    assert len(holes) == want_islands
+    assert len(holes) == want_holes
     net = _shoelace(room["vertices"]) - sum(_shoelace(h) for h in holes)
     assert net == pytest.approx(room["area_cad"], rel=1e-6, abs=0.05)
+    # The evidence keeps each subtracted column as its unmodified source ring.
+    islands = room["area_evidence"]["islands"]
+    assert len(islands) == want_islands == len(room["area_evidence"]["island_sources"])
+    column = 600 * 600 * unit_mm * unit_mm
+    for ring in islands:
+        x0, y0 = ring[0]
+        local = [[x - x0, y - y0] for x, y in ring]
+        assert len(ring) == 4 and _shoelace(local) == pytest.approx(column, rel=1e-9), ring

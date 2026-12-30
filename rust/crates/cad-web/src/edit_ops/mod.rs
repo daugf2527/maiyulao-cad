@@ -17,7 +17,8 @@ pub use checks::{
 };
 pub use leave_out::{leave_out, Refusal};
 pub use operations::{
-    additions, additions_with_order, curve_operation, each_operation, OperationStep,
+    additions, additions_with_order, curve_operation, each_operation, needs_more_than,
+    OperationStep,
 };
 pub use refusal::{blamed, explain};
 pub use request::{parse_edit, EditAction, EditRequest, EditTarget};
@@ -283,7 +284,7 @@ fn change_each(
     action: &request::EachAction,
     targets: &[EditTarget],
 ) -> Result<EditOutcome, WebError> {
-    if each_operation(action, targets).len() > MAX_TARGETS {
+    if needs_more_than(MAX_TARGETS, action, targets) {
         return Err(WebError::unprocessable(
             "EDIT_TOO_MANY",
             "That is too many changes at once.",

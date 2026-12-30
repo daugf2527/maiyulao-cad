@@ -80,7 +80,7 @@ pub(in crate::drawing) fn verify_readback(
 ) -> Result<(), CadError> {
     writeback::verify_contexts(original, read, &batch.modified)?;
     dim_links::verify(original, working, read, batch)?;
-    verify_hatches(original, read, batch)?;
+    verify_hatches(original, working, read, batch)?;
     batch.new_hatches.verify(working, read)?;
     if let Some(links) = &batch.relink {
         links.verify(original, working, read)?;
