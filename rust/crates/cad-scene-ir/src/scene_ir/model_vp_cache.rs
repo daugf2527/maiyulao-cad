@@ -807,53 +807,71 @@ where
     }
 }
 
+struct AttributeTextBoundsInput {
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+    normal: acadrust::types::Vector3,
+    h_align: acadrust::entities::HorizontalAlignment,
+    v_align: acadrust::entities::VerticalAlignment,
+    height: f64,
+    width_factor: f64,
+    text_len: usize,
+}
+
 fn conservative_attrib_bounds(
     att: &acadrust::entities::AttributeEntity,
     mat: &Mat4,
 ) -> ConservativeBounds {
     conservative_attribute_text_bounds(
-        att.insertion_point,
-        att.alignment_point,
-        att.normal,
-        att.height,
-        att.width_factor,
-        att.value.len(),
+        &AttributeTextBoundsInput {
+            insertion: att.insertion_point,
+            alignment: att.alignment_point,
+            normal: att.normal,
+            h_align: att.horizontal_alignment,
+            v_align: att.vertical_alignment,
+            height: att.height,
+            width_factor: att.width_factor,
+            text_len: att.value.len(),
+        },
         mat,
     )
 }
 
-/// Conservative cull box of an ATTRIB or ATTDEF: both of its placement points grown by a
-/// generous glyph run. The alignment point is the anchor of every justified attribute and the
-/// far end of an Aligned/Fit one, and an explicit origin is as real as any other value, so it
-/// is always included when finite (#1233); covering both points keeps every anchor rule inside.
+/// Conservative cull box of an ATTRIB or ATTDEF: the insertion point (plus the alignment
+/// point whenever DXF groups 72/74 make it meaningful) grown by a generous glyph run.
+/// The alignment point is the anchor of every justified attribute and the far end of an
+/// Aligned/Fit one, and an explicit origin is as real as any other value, so it is included
+/// when `h_align != Left || v_align != Baseline` and all coordinates are finite (#1233).
+/// Left/baseline attributes ignore group 11 (often left at `(0, 0)`), avoiding stretched bounds.
 fn conservative_attribute_text_bounds(
-    insertion: acadrust::types::Vector3,
-    alignment: acadrust::types::Vector3,
-    normal: acadrust::types::Vector3,
-    height: f64,
-    width_factor: f64,
-    text_len: usize,
+    input: &AttributeTextBoundsInput,
     mat: &Mat4,
 ) -> ConservativeBounds {
-    if !height.is_finite() || !width_factor.is_finite() {
+    if !input.height.is_finite() || !input.width_factor.is_finite() {
         return ConservativeBounds::Unbounded;
     }
-    let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(normal));
+    let ocs = mat.mul(&Mat4::from_ocs_arbitrary_axis(input.normal));
     let (sx, sy) = mat_xy_l1_norms(&ocs);
     let mut bb: Option<[f64; 4]> = None;
-    let (ix, iy) = ocs.apply_xyz_xy(insertion.x, insertion.y, insertion.z);
+    let (ix, iy) = ocs.apply_xyz_xy(input.insertion.x, input.insertion.y, input.insertion.z);
     if !extend_bb(&mut bb, ix, iy) {
         return ConservativeBounds::Unbounded;
     }
-    if alignment.x.is_finite() && alignment.y.is_finite() && alignment.z.is_finite() {
-        let (ax, ay) = ocs.apply_xyz_xy(alignment.x, alignment.y, alignment.z);
+    let has_alignment = input.h_align != acadrust::entities::HorizontalAlignment::Left
+        || input.v_align != acadrust::entities::VerticalAlignment::Baseline;
+    if has_alignment
+        && input.alignment.x.is_finite()
+        && input.alignment.y.is_finite()
+        && input.alignment.z.is_finite()
+    {
+        let (ax, ay) = ocs.apply_xyz_xy(input.alignment.x, input.alignment.y, input.alignment.z);
         if !extend_bb(&mut bb, ax, ay) {
             return ConservativeBounds::Unbounded;
         }
     }
-    let h = height.abs();
-    let max_chars = text_len.max(1) as f64;
-    let span = max_chars * h * width_factor.abs().max(1.0) * 2.5 + h * 4.0;
+    let h = input.height.abs();
+    let max_chars = input.text_len.max(1) as f64;
+    let span = max_chars * h * input.width_factor.abs().max(1.0) * 2.5 + h * 4.0;
     let Some([x0, y0, x1, y1]) = bb else {
         return ConservativeBounds::Empty;
     };
@@ -1092,14 +1110,19 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             }
         }
         EntityType::AttributeEntity(att) => conservative_attrib_bounds(att, mat),
-        // Render draws a justified ATTDEF at its alignment point, so cull with both points.
+        // Render draws a justified ATTDEF at its alignment point, so cull with both points
+        // whenever groups 72/74 make the alignment point meaningful.
         EntityType::AttributeDefinition(def) => conservative_attribute_text_bounds(
-            def.insertion_point,
-            def.alignment_point,
-            def.normal,
-            def.height,
-            def.width_factor,
-            def.default_value.len().max(def.tag.len()),
+            &AttributeTextBoundsInput {
+                insertion: def.insertion_point,
+                alignment: def.alignment_point,
+                normal: def.normal,
+                h_align: def.horizontal_alignment,
+                v_align: def.vertical_alignment,
+                height: def.height,
+                width_factor: def.width_factor,
+                text_len: def.default_value.len().max(def.tag.len()),
+            },
             mat,
         ),
         // All other entity types (Spline, Dimension, MultiLeader, Table, Ray, XLine, Wipeout,
@@ -2583,6 +2606,12 @@ mod bounds_3d_tests {
             let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTRIB {h:?}/{v:?}: {bounds:?}");
             assert!(covers(bounds, -1000.), "ATTRIB {h:?}/{v:?}: {bounds:?}");
+            if h == H::Left && v == V::Baseline {
+                assert!(
+                    !covers(bounds, 0.),
+                    "ATTRIB Left/Baseline must not stretch bounds to origin: {bounds:?}"
+                );
+            }
 
             let mut def = AttributeDefinition::new("TAG".into(), "TAG".into(), "ABC".into());
             def.height = 1.;
@@ -2593,18 +2622,29 @@ mod bounds_3d_tests {
             def.alignment_point = origin;
             let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(def), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTDEF {h:?}/{v:?}: {bounds:?}");
+            if h == H::Left && v == V::Baseline {
+                assert!(
+                    !covers(bounds, 0.),
+                    "ATTDEF Left/Baseline must not stretch bounds to origin: {bounds:?}"
+                );
+            }
         }
 
-        // A non-finite alignment point never widens the box to infinity.
-        let mut att = AttributeEntity::default();
-        att.value = "ABC".into();
-        att.height = 1.;
-        att.horizontal_alignment = H::Center;
-        att.insertion_point = start;
-        att.alignment_point = Vector3::new(f64::NAN, 0., 0.);
-        assert_eq!(crate::attrib_anchor_xy(&att), (-1000., 0.));
-        let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
-        assert!(covers(bounds, -1000.) && !covers(bounds, 0.), "{bounds:?}");
+        // A non-finite alignment point (including z) never widens the box or poisons the anchor.
+        for bad in [
+            Vector3::new(f64::NAN, 0., 0.),
+            Vector3::new(0., 0., f64::NAN),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "ABC".into();
+            att.height = 1.;
+            att.horizontal_alignment = H::Center;
+            att.insertion_point = start;
+            att.alignment_point = bad;
+            assert_eq!(crate::attrib_anchor_xy(&att), (-1000., 0.), "{bad:?}");
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            assert!(covers(bounds, -1000.) && !covers(bounds, 0.), "{bad:?}: {bounds:?}");
+        }
     }
 
     #[test]

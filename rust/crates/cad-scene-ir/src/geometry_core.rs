@@ -821,7 +821,8 @@ pub fn attribute_anchor_ocs_point(
         && (h_align != acadrust::entities::HorizontalAlignment::Left
             || v_align != acadrust::entities::VerticalAlignment::Baseline)
         && alignment.x.is_finite()
-        && alignment.y.is_finite();
+        && alignment.y.is_finite()
+        && alignment.z.is_finite();
     if use_align {
         alignment
     } else {
@@ -3949,10 +3950,20 @@ mod attrib_fit_tests {
                 assert!(x0 <= 1e-9 && x1 >= -1e-9 && x1 - x0 < 100.0, "nz={nz} {h:?}: {x0} {x1}");
             }
         }
-        // Left/baseline has no alignment point, and a non-finite one has no defined anchor.
+        // Left/baseline has no alignment point, and a non-finite one (in x, y, or z) has no defined anchor.
         assert_eq!(attribute_anchor_ocs_point(H::Left, V::Baseline, ins, o), ins);
-        let nan = Vector3::new(f64::NAN, 0.0, 0.0);
-        assert_eq!(attribute_anchor_ocs_point(H::Center, V::Baseline, ins, nan), ins);
+        for bad in [
+            Vector3::new(f64::NAN, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, f64::NAN),
+        ] {
+            assert_eq!(attribute_anchor_ocs_point(H::Center, V::Baseline, ins, bad), ins, "{bad:?}");
+        }
+        let mut tilted = attrib(H::Center, ins, Vector3::new(0.0, 0.0, f64::NAN), 1.0);
+        tilted.normal = Vector3::new(0.0, 1.0, 0.0);
+        assert_eq!(
+            attrib_anchor_xy(&tilted),
+            cad_kernel::transform::ocs_to_wcs_2d(tilted.normal, ins.x, ins.y, ins.z)
+        );
         // Aligned/Fit keep starting at the insertion point (#1165).
         assert_eq!(attribute_anchor_ocs_point(H::Fit, V::Baseline, ins, o), ins);
         assert_eq!(attribute_anchor_ocs_point(H::Aligned, V::Baseline, ins, o), ins);
