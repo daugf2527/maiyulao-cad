@@ -1562,8 +1562,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "emit_tolerance_entity"): 332,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "normalize_layout"): 465,
     ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "prepare_for_block"): 180,
-    ("rust/cadpeek_rs/src/rich_ir/normalize.rs", "visit_block"): 161,
-    ("rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs", "decode_raster_image_from_bytes"): 157,
     ("rust/cadpeek_rs/src/svg_labels.rs", "emit_all"): 237,
     ("rust/cadpeek_rs/src/svg_labels.rs", "export_labels_from_scene_opts"): 249,
     ("rust/cadpeek_rs/src/svg_labels.rs", "measure_line_screen_bbox"): 177,
