@@ -12,7 +12,7 @@ use crate::scene_ir::{
     PageCursor, SceneQueryFilter,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +26,12 @@ pub(super) struct OpenDocHandle {
     pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
     lineage: std::sync::OnceLock<Result<Index, crate::CadError>>,
+    /// Layout `measure` picks for each `layout` argument, resolved once per handle.
+    measure_layouts: std::sync::Mutex<HashMap<String, MeasureLayout>>,
 }
+
+/// Raw layout name, `layout_selection_reason`, and the layout `$TILEMODE` would pick.
+type MeasureLayout = (String, String, Option<String>);
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
     match v {
@@ -357,6 +362,29 @@ fn build_summary_layers(
     layers_out
 }
 
+/// The scene a length or area method measured, with the layout choice `measure` also reports.
+struct MeasureScene {
+    scene: Arc<NormalizedScene>,
+    reason: String,
+    per_tilemode: Option<String>,
+}
+
+impl MeasureScene {
+    /// Name the measured layout on an object result, as `measure` does, so a sheet's
+    /// viewport-projected lengths are never mistaken for model lengths.
+    fn stamp(&self, out: &mut Value) {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("active_layout".into(), json!(self.scene.active_layout));
+            obj.insert("layout_selection_reason".into(), json!(self.reason));
+            obj.insert("active_layout_per_tilemode".into(), json!(self.per_tilemode));
+            obj.insert(
+                "space".into(),
+                json!(if self.scene.is_model_space { "model" } else { "paper" }),
+            );
+        }
+    }
+}
+
 impl OpenDocHandle {
     pub(super) fn open(
         path: PathBuf,
@@ -387,6 +415,7 @@ impl OpenDocHandle {
             cached,
             version,
             lineage: Default::default(),
+            measure_layouts: Default::default(),
         })
     }
 
@@ -398,6 +427,65 @@ impl OpenDocHandle {
             Some((&self.cached, self.version)),
             include_hidden,
         )
+    }
+
+    /// Scene for the length and area methods (`segments`, `duplicateSegments`,
+    /// `segmentRelations`, `loops`, `pointInLoop`). They take off quantities like `measure`, so
+    /// they pick their layout the way `measure` does (Scheme A, `resolve_measure_layout_with_reason`):
+    /// a method's own `layout` wins over the one passed to `cad.open`, and `auto` measures Model
+    /// whenever Model has visible entities instead of the `$TILEMODE` sheet, whose viewports
+    /// project one model line once per viewport at each viewport's own scale (#1333).
+    fn measure_scene(
+        &self,
+        opts: Option<&serde_json::Map<String, Value>>,
+        include_hidden: bool,
+    ) -> Result<MeasureScene, crate::CadError> {
+        let layout_arg = opts
+            .and_then(|o| o.get("layout"))
+            .and_then(Value::as_str)
+            .unwrap_or(&self.layout);
+        let other_view;
+        let cached = if layout_arg == self.layout {
+            &self.cached
+        } else {
+            // A multi-page PDF decodes only the page its layout names, so another layout needs its
+            // own load; a DWG or DXF hits the document cache. Both must be this handle's version.
+            let (loaded, _, version) = crate::doc_loader::load_versioned_doc_for_layout(
+                &self.path_str,
+                layout_arg,
+                Some(self.version),
+            )?;
+            if version != self.version {
+                return Err(crate::CadError::input_changed("drawing changed since cad.open"));
+            }
+            other_view = loaded;
+            &other_view
+        };
+        let memo = self.measure_layouts.lock().ok().and_then(|m| m.get(layout_arg).cloned());
+        let (layout, reason, per_tilemode) = match memo {
+            Some(hit) => hit,
+            None => {
+                let picked = crate::resolve_measure_layout_with_reason(
+                    &cached.doc,
+                    layout_arg,
+                    cached.layer_states(),
+                )
+                .map_err(crate::CadError::runtime)?;
+                if let Ok(mut m) = self.measure_layouts.lock() {
+                    m.insert(layout_arg.to_owned(), picked.clone());
+                }
+                picked
+            }
+        };
+        crate::ensure_domain_hooks_registered();
+        let scene = cad_scene_ir::scene_ir::load_scene_snapshot_with_hidden(
+            &self.path_str,
+            &layout,
+            self.auto_rotate,
+            Some((cached, self.version)),
+            include_hidden,
+        )?;
+        Ok(MeasureScene { scene, reason, per_tilemode })
     }
 
     /// Fill the view chosen in `cad.open(path, opts)` into a method's own options. An option given
@@ -485,12 +573,12 @@ impl OpenDocHandle {
                 )))
             }
             "segments" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let sc = self.measure_scene(opts, include_hidden)?.scene;
                 let segs = extract_segments(&sc, &layers);
                 Ok(Value::Array(segs.iter().map(|s| s.to_json()).collect()))
             }
             "duplicateSegments" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
+                let sc = self.measure_scene(opts, include_hidden)?.scene;
                 let tol = opts.and_then(|o| o.get("tol")).and_then(Value::as_f64);
                 let segs = extract_segments(&sc, &layers);
                 Ok(Value::Array(find_duplicate_segments(
@@ -500,8 +588,10 @@ impl OpenDocHandle {
                 )))
             }
             "segmentRelations" => {
-                let sc = self.scene(include_hidden).map_err(crate::CadError::runtime)?;
-                super::segment_relations::eval_segment_relations(&sc, opts)
+                let view = self.measure_scene(opts, include_hidden)?;
+                let mut out = super::segment_relations::eval_segment_relations(&view.scene, opts)?;
+                view.stamp(&mut out);
+                Ok(out)
             }
             "viewports" => {
                 let lay = opts
@@ -955,7 +1045,7 @@ impl OpenDocHandle {
     }
 
     fn method_loops(&self, opts: Option<&serde_json::Map<String, Value>>) -> Result<Value, String> {
-        let sc = self.scene(false)?;
+        let sc = self.measure_scene(opts, false).map_err(String::from)?.scene;
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
         let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
@@ -1008,7 +1098,8 @@ impl OpenDocHandle {
         let opts = args.get(2).and_then(Value::as_object);
         let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
         let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-        let sc = self.scene(false)?;
+        // Same scene as `loops`, so `loop_index` points into what `loops` returns.
+        let sc = self.measure_scene(opts, false).map_err(String::from)?.scene;
         let res = extract_closed_loops_in_scene_with_all_opts(
             &sc,
             &layers,

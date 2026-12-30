@@ -244,6 +244,8 @@ declare namespace cad {
     bbox?: BBox4 | string; parallel_gap?: [number, number];
     max_cap_len?: number; collinear_tol?: number; angle_tol_deg?: number;
     against_max_gap?: number; same_layer_only?: boolean; include_hidden?: boolean;
+    /** Layout to measure; overrides `cad.open`'s. `auto` picks it as `measure` does (Model unless empty). */
+    layout?: string;
   }
   interface SegmentRelationsResult extends SegmentRelationMetrics {
     parallel_gap_applied: [number, number] | null;
@@ -251,6 +253,12 @@ declare namespace cad {
     collinear_tol: number;
     against_max_gap: number;
     by_layer: Record<string, SegmentRelationMetrics>;
+    /** Layout measured, chosen as `measure` chooses it. */
+    active_layout: string;
+    layout_selection_reason: string;
+    active_layout_per_tilemode: string | null;
+    /** `paper`: lengths are viewport projections, each at its viewport's own scale. */
+    space: "model" | "paper";
   }
   interface ViewportInfo {
     layout: string; handle: string; id: number; scale_ratio: string; lambda: number;
@@ -282,10 +290,12 @@ declare namespace cad {
     texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
-    loops(opts?: { layer?: string | string[]; bbox?: number[] | string }): LoopInfo[];
-    pointInLoop(x: number, y: number, opts?: { layer?: string | string[] }): { inside: boolean; loop_index: number | null; area: number | null };
-    segments(opts?: { layer?: string | string[]; include_hidden?: boolean }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
-    duplicateSegments(opts?: { layer?: string | string[]; tol?: number }): DuplicateSegmentGroup[];
+    /** loops, pointInLoop, segments, duplicateSegments and segmentRelations measure the layout `measure` would:
+     *  their own `layout`, else `cad.open`'s, where `auto` means Model unless Model is empty. */
+    loops(opts?: { layer?: string | string[]; bbox?: number[] | string; layout?: string }): LoopInfo[];
+    pointInLoop(x: number, y: number, opts?: { layer?: string | string[]; layout?: string }): { inside: boolean; loop_index: number | null; area: number | null };
+    segments(opts?: { layer?: string | string[]; include_hidden?: boolean; layout?: string }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number }>;
+    duplicateSegments(opts?: { layer?: string | string[]; tol?: number; layout?: string }): DuplicateSegmentGroup[];
     /** Pure-geometric separation of short caps, collinear overlaps, parallel-paired bands, and cross-layer overlaps (no domain constants). */
     segmentRelations(opts?: SegmentRelationsOpts): SegmentRelationsResult;
     /** Fast PaperSpace viewport clip polygons (`clip_model_bbox`), scale ratios, and `frozen_layers_in_vp` (pass `{ layout: 'all' }` across all sheets). */

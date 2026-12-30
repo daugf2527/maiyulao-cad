@@ -485,3 +485,144 @@ fn text_pages_apply_bounds_and_wipeout_visibility_before_offset() {
     );
     assert_eq!(got, json!([["VISIBLE"], [], ["MASKED"], ["VISIBLE"]]));
 }
+
+/// `$TILEMODE` is 0, so `auto` resolves to `Sheet`. Model holds two identical 400-long `BAND`
+/// lines and a 100 x 100 `ROOM` square; `Sheet` shows all of it through two viewports, at
+/// 100/480 and 100/960, so each model line is projected twice at two scales (#1333).
+fn write_tilemode0_sheet(dir: &Path) {
+    use acadrust::entities::{Line, Viewport};
+    let mut doc = CadDocument::new();
+    doc.header.show_model_space = false;
+    for _ in 0..2 {
+        let mut band = Line::from_coords(0.0, 0.0, 0.0, 400.0, 0.0, 0.0);
+        band.common.layer = "BAND".to_owned();
+        doc.add_entity(EntityType::Line(band)).expect("band");
+    }
+    let mut room = LwPolyline::from_points(vec![
+        Vector2::new(0.0, 200.0),
+        Vector2::new(100.0, 200.0),
+        Vector2::new(100.0, 300.0),
+        Vector2::new(0.0, 300.0),
+    ]);
+    room.close();
+    room.common.layer = "ROOM".to_owned();
+    doc.add_entity(EntityType::LwPolyline(room)).expect("room");
+    doc.add_layout("Sheet").expect("add Sheet");
+    doc.add_entity_to_layout(text("SHEET", 10.0, 150.0, 0.0, "0"), "Sheet")
+        .expect("sheet title");
+    for (id, cx, view_height) in [(2_i16, 60.0, 480.0), (3, 200.0, 960.0)] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.dxf_status = Some(1);
+        vp.center = Vector3::new(cx, 60.0, 0.0);
+        vp.width = 100.0;
+        vp.height = 100.0;
+        vp.view_center = Vector3::ZERO;
+        vp.view_target = Vector3::new(200.0, 150.0, 0.0);
+        vp.view_direction = Vector3::UNIT_Z;
+        vp.view_height = view_height;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Sheet")
+            .expect("viewport");
+    }
+    write_dxf(&doc, dir, "tilemode0.dxf");
+}
+
+fn rel_row(got: &Value, key: &str) -> (f64, u64, Value, Value, Value) {
+    let r = &got[key];
+    (
+        r["raw_len"].as_f64().unwrap_or_else(|| panic!("{key}: {r}")),
+        r["raw_count"].as_u64().unwrap_or_else(|| panic!("{key}: {r}")),
+        r["active_layout"].clone(),
+        r["layout_selection_reason"].clone(),
+        r["space"].clone(),
+    )
+}
+
+#[test]
+fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
+    let ws = temp_ws();
+    write_tilemode0_sheet(ws.path());
+    let got = eval(
+        ws.path(),
+        r#"
+        const auto = cad.open("tilemode0.dxf");
+        const paper = cad.open("tilemode0.dxf", { layout: "Sheet" });
+        const rel = (d, o) => d.segmentRelations({ layer: "BAND", ...(o || {}) });
+        const areas = (d, o) => d.loops({ layer: "ROOM", ...(o || {}) }).map(l => Math.round(l.area));
+        const m = auto.measure();
+        return {
+            open_layout: auto.summary().layout,
+            measure: [m.active_layout, m.layout_selection_reason],
+            auto: rel(auto), auto_sheet: rel(auto, { layout: "Sheet" }),
+            paper: rel(paper), paper_model: rel(paper, { layout: "Model" }),
+            paper_null: rel(paper, { layout: null }),
+            segs: [auto.segments({ layer: "BAND" }).length,
+                   paper.segments({ layer: "BAND" }).length,
+                   paper.segments({ layer: "BAND", layout: "Model" }).length],
+            dups: [auto.duplicateSegments({ layer: "BAND" }).length,
+                   paper.duplicateSegments({ layer: "BAND", layout: "Model" }).length],
+            loops: [areas(auto), areas(paper, { layout: "Model" })],
+            inside: [auto.pointInLoop(50, 250, { layer: "ROOM" }).inside,
+                     paper.pointInLoop(50, 250, { layer: "ROOM", layout: "Model" }).inside],
+        };
+        "#,
+    );
+    assert_eq!(got["open_layout"], json!("Sheet"), "{got}");
+    assert_eq!(got["measure"], json!(["Model", "measure_defaults_to_model_space"]));
+    // `auto` measures Model like `measure`: each model line once, at its true length.
+    let model = (800.0, 2, json!("Model"), json!("measure_defaults_to_model_space"), json!("model"));
+    let auto = rel_row(&got, "auto");
+    assert!((auto.0 - model.0).abs() < 1e-9, "{got}");
+    assert_eq!((auto.1, auto.2, auto.3, auto.4), (model.1, model.2, model.3, model.4));
+    assert_eq!(got["auto"]["active_layout_per_tilemode"], json!("Sheet"));
+    // A sheet asked for by name is measured and labelled as paper: 2 x (400 x 100/480 + 400 x 100/960).
+    for key in ["auto_sheet", "paper", "paper_null"] {
+        let row = rel_row(&got, key);
+        assert!((row.0 - 250.0).abs() < 1e-6, "{key}: {got}");
+        assert_eq!((row.1, row.2, row.3, row.4), (4, json!("Sheet"), json!("explicit_arg"), json!("paper")), "{key}");
+    }
+    let over = rel_row(&got, "paper_model");
+    assert!((over.0 - 800.0).abs() < 1e-9, "{got}");
+    assert_eq!((over.1, over.2, over.3, over.4), (2, json!("Model"), json!("explicit_arg"), json!("model")));
+    assert_eq!(got["segs"], json!([2, 4, 2]));
+    assert_eq!(got["dups"], json!([1, 1]));
+    assert_eq!(got["loops"], json!([[10000], [10000]]));
+    assert_eq!(got["inside"], json!([true, true]));
+}
+
+#[test]
+fn length_methods_keep_a_paper_only_sheet_and_reject_an_unknown_layout() {
+    let ws = temp_ws();
+    let mut doc = CadDocument::new();
+    doc.header.show_model_space = false;
+    let mut line = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 50.0, 0.0, 0.0);
+    line.common.layer = "BAND".to_owned();
+    doc.add_entity_to_layout(EntityType::Line(line), "Layout1")
+        .expect("paper line");
+    write_dxf(&doc, ws.path(), "paper_only.dxf");
+    write_two_space_drawing(ws.path());
+    let got = eval(
+        ws.path(),
+        r#"
+        const r = cad.open("paper_only.dxf").segmentRelations({});
+        const tile1 = cad.open("spaces.dxf").segmentRelations({});
+        const fails = f => { try { f(); return null; } catch (e) { return String(e); } };
+        return {
+            paper_only_len: r.raw_len,
+            paper_only: [r.active_layout, r.layout_selection_reason, r.space],
+            tile1: [tile1.active_layout, tile1.layout_selection_reason, tile1.space],
+            unknown: ["segments", "duplicateSegments", "segmentRelations", "loops"]
+                .map(m => fails(() => cad.open("spaces.dxf")[m]({ layout: "NOPE" }))),
+            unknown_pil: fails(() => cad.open("spaces.dxf").pointInLoop(1, 1, { layout: "NOPE" })),
+        };
+        "#,
+    );
+    // Model is empty, so `auto` stays on the sheet as `measure` does, and says so.
+    assert!((got["paper_only_len"].as_f64().unwrap() - 50.0).abs() < 1e-9, "{got}");
+    assert_eq!(got["paper_only"], json!(["Layout1", "measure_fallback_empty_model", "paper"]), "{got}");
+    assert_eq!(got["tile1"], json!(["Model", "measure_defaults_to_model_space", "model"]));
+    for err in got["unknown"].as_array().unwrap().iter().chain([&got["unknown_pil"]]) {
+        let msg = err.as_str().unwrap_or_else(|| panic!("unknown layout accepted: {got}"));
+        assert!(msg.contains("NOPE"), "{msg}");
+    }
+}
