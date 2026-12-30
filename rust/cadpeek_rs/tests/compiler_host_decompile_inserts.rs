@@ -1,8 +1,8 @@
 #![cfg(all(feature = "cli", feature = "agent-compiler"))]
-//! Every planar MINSERT cell should reappear in the decompiled drawing.
+//! Check which INSERT cells and attributes survive decompilation and replay.
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
-    entities::{Insert, Line},
+    entities::{AttributeDefinition, AttributeEntity, Insert, Line},
     tables::BlockRecord,
     types::Vector3,
     CadDocument, DxfWriter, EntityType,
@@ -11,6 +11,10 @@ use serde_json::Value;
 use std::path::Path;
 
 fn fixture(insert: Insert) -> tempfile::TempDir {
+    fixture_with_defs(insert, vec![])
+}
+
+fn fixture_with_defs(insert: Insert, defs: Vec<AttributeDefinition>) -> tempfile::TempDir {
     let ws = tempfile::tempdir().unwrap();
     std::fs::create_dir(ws.path().join(".git")).unwrap();
     let mut doc = CadDocument::new();
@@ -21,7 +25,13 @@ fn fixture(insert: Insert) -> tempfile::TempDir {
     block.base_point = Vector3::new(5., 7., 0.);
     let mut line = Line::from_coords(5., 7., 0., 8., 11., 0.);
     line.common.owner_handle = block.handle;
+    let owner = block.handle;
     doc.block_records.add(block).unwrap();
+    for mut def in defs {
+        def.common.owner_handle = owner;
+        doc.add_entity(EntityType::AttributeDefinition(def))
+            .unwrap();
+    }
     doc.add_entity(EntityType::Line(line)).unwrap();
     doc.add_entity(EntityType::Insert(insert)).unwrap();
     DxfWriter::new(&doc)
@@ -159,6 +169,56 @@ fn tilted_and_oversized_grids_never_emit_one_misleading_insert() {
             assert_eq!(record["normal"][1].as_f64(), Some(0.6));
         } else {
             assert_eq!(record["row_count"], cad_kernel::MAX_MINSERT_DIM + 1);
+        }
+    }
+}
+
+#[test]
+fn replay_reports_defaults_added_for_missing_attributes() {
+    for supplied in 0..=2 {
+        let mut ins = Insert::new("UNIT", Vector3::ZERO);
+        let defs: Vec<_> = ["A", "B"]
+            .into_iter()
+            .map(|tag| {
+                AttributeDefinition::new(tag.into(), tag.into(), format!("default-{tag}"))
+                    .with_position(Vector3::new(5., 7., 0.))
+                    .with_height(2.5)
+            })
+            .collect();
+        for def in defs.iter().take(supplied) {
+            let mut attr =
+                AttributeEntity::from_definition(def, Some(format!("given-{}", def.tag)));
+            attr.tag = def.tag.to_ascii_lowercase();
+            attr.insertion_point = Vector3::ZERO;
+            ins.attributes.push(attr);
+        }
+        let ws = fixture_with_defs(ins, defs);
+        let dec = eval(ws.path(), r#"return cad.open("source.dxf").decompile();"#);
+        let script = format!(
+            r#"{}
+            d.save("copy.dxf");
+            return ["source.dxf", "copy.dxf"].map(path => cad.open(path).texts()
+                .filter(t => t.type === "ATTRIB").map(t => t.text).sort());"#,
+            dec["code"].as_str().unwrap()
+        );
+        let before_after = eval(ws.path(), &script);
+        let given = ["given-A", "given-B"];
+        assert_eq!(before_after[0], serde_json::json!(&given[..supplied]));
+        let expected = match supplied {
+            0 => ["default-A", "default-B"],
+            1 => ["default-B", "given-A"],
+            _ => given,
+        };
+        assert_eq!(before_after[1], serde_json::json!(expected));
+        let report = &dec["loss_report"];
+        assert_eq!(report["lossy"], supplied < 2, "{report}");
+        assert_eq!(
+            report["skipped_count"],
+            usize::from(supplied < 2),
+            "{report}"
+        );
+        if supplied < 2 {
+            assert_eq!(report["skipped_by_type"]["Insert(attribute_set)"], 1);
         }
     }
 }

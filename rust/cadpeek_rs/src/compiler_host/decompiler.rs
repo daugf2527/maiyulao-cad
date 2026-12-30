@@ -1987,6 +1987,14 @@ fn emit_insert_or_skip(
             String::new()
         }
     };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Rejected attrs were reported above.
+    if (attrs.is_empty() || !attrs_opt.is_empty())
+        && ctx.block_attdefs.get(&block_key).is_some_and(|defs| defs.len() > attr_upper.len())
+    {
+        ctx.skip("Insert(attribute_set)");
+    }
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
