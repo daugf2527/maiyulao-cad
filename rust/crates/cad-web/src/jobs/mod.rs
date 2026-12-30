@@ -139,9 +139,38 @@ impl JobCoordinator {
         T: Clone + Send + Sync + 'static,
         F: FnOnce() -> Result<T, CadError>,
     {
+        self.share_inner(key, asker, true, make)
+    }
+
+    /// Coalesce concurrent in-flight requests for `(doc, key)` without retaining the finished
+    /// payload in `entries` (avoids duplicating large binary caches already owned elsewhere).
+    pub fn share_inflight<T, F>(
+        &self,
+        key: &str,
+        asker: &CancelToken,
+        make: F,
+    ) -> Result<T, WebError>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Result<T, CadError>,
+    {
+        self.share_inner(key, asker, false, make)
+    }
+
+    fn share_inner<T, F>(
+        &self,
+        key: &str,
+        asker: &CancelToken,
+        retain_done: bool,
+        make: F,
+    ) -> Result<T, WebError>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: FnOnce() -> Result<T, CadError>,
+    {
         let (entry, is_runner) = self.acquire_entry(key)?;
         if is_runner {
-            return self.run_as_leader(key, &entry, asker, make);
+            return self.run_as_leader(key, &entry, asker, retain_done, make);
         }
         self.wait_for_entry(key, &entry, asker)
     }
@@ -245,6 +274,7 @@ impl JobCoordinator {
         key: &str,
         entry: &Arc<Mutex<JobEntry>>,
         asker: &CancelToken,
+        retain_done: bool,
         make: F,
     ) -> Result<T, WebError>
     where
@@ -264,7 +294,7 @@ impl JobCoordinator {
 
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let should_keep = guard.keeps && stored_result.is_ok();
+            let should_keep = retain_done && guard.keeps && stored_result.is_ok();
             {
                 let mut e = entry.lock().unwrap_or_else(|err| err.into_inner());
                 e.done = true;

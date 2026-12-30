@@ -110,6 +110,23 @@ impl Lease {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+    /// Resize this shared lease in place without transiently double-charging peak bytes.
+    pub fn resize(&mut self, stage: &str, new_bytes: usize) -> Result<(), CadError> {
+        if new_bytes <= self.bytes {
+            let release = self.bytes - new_bytes;
+            if release > 0 {
+                self.shared.fetch_sub(release, Relaxed);
+                self.total.fetch_sub(release, Relaxed);
+                self.bytes = new_bytes;
+            }
+            return Ok(());
+        }
+        let grow = new_bytes - self.bytes;
+        claim_with_eviction(stage, grow)?;
+        self.shared.fetch_add(grow, Relaxed);
+        self.bytes = new_bytes;
+        Ok(())
+    }
 }
 
 impl Drop for Lease {

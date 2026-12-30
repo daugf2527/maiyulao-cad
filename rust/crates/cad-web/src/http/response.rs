@@ -4,13 +4,75 @@
 use crate::backend::WebError;
 use serde_json::Value;
 use std::io::{self, BufWriter, ErrorKind, Write};
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// Immutable shared byte buffer for zero-copy HTTP binary responses.
+pub type SharedBytes = Arc<[u8]>;
+
+/// Outgoing HTTP body supporting owned `Vec<u8>` or zero-copy [`SharedBytes`].
+#[derive(Debug, Clone)]
+pub enum HttpBody {
+    Owned(Vec<u8>),
+    Shared(SharedBytes),
+}
+
+impl HttpBody {
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(s) => s.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_bytes().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_bytes().is_empty()
+    }
+}
+
+impl Deref for HttpBody {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_bytes()
+    }
+}
+
+impl AsRef<[u8]> for HttpBody {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_bytes()
+    }
+}
+
+impl From<Vec<u8>> for HttpBody {
+    #[inline]
+    fn from(value: Vec<u8>) -> Self {
+        Self::Owned(value)
+    }
+}
+
+impl From<SharedBytes> for HttpBody {
+    #[inline]
+    fn from(value: SharedBytes) -> Self {
+        Self::Shared(value)
+    }
+}
 
 /// Outgoing HTTP/1.1 response ready to serialize.
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: HttpBody,
     pub close_connection: bool,
 }
 
@@ -21,7 +83,7 @@ impl HttpResponse {
         Ok(Self {
             status,
             headers: vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())],
-            body,
+            body: body.into(),
             close_connection: false,
         })
     }
@@ -32,7 +94,7 @@ impl HttpResponse {
         Self {
             status: err.status,
             headers: vec![("Content-Type".to_string(), "application/json; charset=utf-8".to_string())],
-            body,
+            body: body.into(),
             close_connection,
         }
     }
