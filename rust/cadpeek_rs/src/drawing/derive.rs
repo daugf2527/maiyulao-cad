@@ -18,6 +18,8 @@ use std::collections::HashSet;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
+mod hatch_edit;
+pub(in crate::drawing) use hatch_edit::FILL_FIELDS;
 mod join;
 mod poly_corner;
 mod rect_edge;
@@ -432,6 +434,9 @@ pub(super) fn apply(
     mut raw: Value,
     single_edit: bool,
 ) -> Result<Applied, String> {
+    if hatch_edit::requested(&raw) {
+        return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+    }
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;
     if preserve {
