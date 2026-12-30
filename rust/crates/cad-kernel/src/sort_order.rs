@@ -159,6 +159,21 @@ pub fn canonical_traversal<T: Ord>(
     forward: impl Fn(usize) -> T,
     reverse: impl Fn(usize) -> T,
 ) -> impl Iterator<Item = T> {
+    let (offset, reversed) = canonical_start(n, closed, &forward, &reverse);
+    (0..n).map(move |i| {
+        let j = (offset + i) % n;
+        if reversed { reverse(j) } else { forward(j) }
+    })
+}
+
+/// Offset within the winning traversal and whether the reverse direction won.
+/// Also used when rotating per-edge provenance alongside ring coordinates.
+pub fn canonical_start<T: Ord>(
+    n: usize,
+    closed: bool,
+    forward: impl Fn(usize) -> T,
+    reverse: impl Fn(usize) -> T,
+) -> (usize, bool) {
     let (start, back) = if closed && n > 1 {
         let mut scratch = vec![-1; 2 * n];
         (
@@ -172,13 +187,7 @@ pub fn canonical_traversal<T: Ord>(
         .map(|i| reverse((back + i) % n))
         .cmp((0..n).map(|i| forward((start + i) % n)))
         .is_lt();
-    (0..n).map(move |i| {
-        if use_rev {
-            reverse((back + i) % n)
-        } else {
-            forward((start + i) % n)
-        }
-    })
+    (if use_rev { back } else { start }, use_rev)
 }
 
 #[cfg(test)]

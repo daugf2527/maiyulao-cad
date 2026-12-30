@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::explode::LocalGeometry;
+use cad_kernel::mat2d::effective_text_height_wcs;
 
 mod underlay;
 pub(super) use underlay::{split_reasons, unknown_extents_reason};
@@ -30,23 +31,6 @@ pub(super) struct NativeSpace<'b> {
 /// Probe builds that never emit native leaves.
 pub(super) const NO_NATIVE_SPACE: NativeSpace<'static> = NativeSpace { name: "", is_model: false };
 
-/// Distance between the transformed baseline and the top of a nominal glyph.
-/// Under anisotropic scaling the up vector may also move along the baseline.
-/// Project it onto the baseline normal instead of measuring the slanted edge.
-fn projected_text_height(mat: &SceneMat2D, normal: acadrust::Vector3, angle: f64, height: f64) -> f64 {
-    let plane = SceneMat2D::projected(Mat4::from_ocs_arbitrary_axis(normal));
-    let axes = mat.mul(&plane);
-    let (sin, cos) = angle.sin_cos();
-    let (bx, by) = axes.apply_vec(cos, sin);
-    let length = bx.hypot(by);
-    if length == 0.0 || !length.is_finite() {
-        return 0.0;
-    }
-    let (ux, uy) = axes.apply_vec(-sin, cos);
-    let world = height * ((bx / length) * uy - (by / length) * ux);
-    if world.is_finite() { world.abs() } else { 0.0 }
-}
-
 pub(super) struct LeafVisitCtx<'b> {
     pub(super) world: Mat4,
     pub(super) mat: SceneMat2D,
@@ -60,6 +44,17 @@ pub(super) struct LeafVisitCtx<'b> {
 }
 
 impl<'a> BuildCtx<'a> {
+    /// A visitor returns no box on failure, but its scene must not be published.
+    pub(super) fn require_layout<T>(&mut self, result: Result<T, crate::CadError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.layout_status = Err(error);
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_entity_line_style(
         &mut self,
         common: &EntityCommon,
@@ -389,7 +384,12 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(self.style_fonts, &t.style);
         let txt = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, t.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                t.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::SingleLine,
+            )
             .filter(|s| s != "####")
             .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
         if txt.is_empty() {
@@ -401,7 +401,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
-        let h = projected_text_height(&leaf.mat, t.normal, t.rotation, t.height);
+        let h = effective_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
         let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -442,11 +442,16 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(self.style_fonts, &m.style);
         let field = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                m.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::MText,
+            )
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
         let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
-        let bounds = crate::mtext_value_corners_2d(m, value, source, font);
+        let bounds = self.require_layout(crate::checked_mtext_value_corners_2d(m, value, source, font))?;
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;
@@ -463,7 +468,7 @@ impl<'a> BuildCtx<'a> {
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
         );
-        let h = projected_text_height(
+        let h = effective_text_height_wcs(
             &leaf.mat,
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
@@ -527,7 +532,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
-        let h = projected_text_height(&leaf.mat, att.normal, att.rotation, att.height);
+        let h = effective_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
         let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -595,7 +600,7 @@ impl<'a> BuildCtx<'a> {
         let bbox = [wx, wy, wx + w.max(box_height * 0.5), wy + h_eff];
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
-        let h = projected_text_height(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
+        let h = effective_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
@@ -1077,7 +1082,6 @@ impl<'a> BuildCtx<'a> {
                 && renderable.texts.len() == 1;
             let is_dim = dec.dimension_chain().is_some()
                 || matches!(dec.kind, crate::protocol::CustomEntityKind::Dimension);
-            let scale_est = leaf.mat.scale_est().max(1e-9);
             for (t_idx, span) in renderable.texts.iter().enumerate() {
                 let txt = span.text.trim();
                 if txt.is_empty()
@@ -1093,7 +1097,14 @@ impl<'a> BuildCtx<'a> {
                 if !wx.is_finite() || !wy.is_finite() {
                     continue;
                 }
-                let h = (span.height * scale_est).max(0.0);
+                // Same baseline as the rotation below, so height and bbox agree under a
+                // nonuniform INSERT (#1057).
+                let h = effective_text_height_wcs(
+                    &leaf.mat,
+                    acadrust::Vector3::UNIT_Z,
+                    span.rotation_rad,
+                    span.height,
+                );
                 let base_rot =
                     cad_kernel::mat2d::effective_text_rotation_rad(&leaf.mat, 1.0, span.rotation_rad);
                 let rot_rad = if is_dim {
@@ -1180,26 +1191,19 @@ impl<'a> BuildCtx<'a> {
             }
         }
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
-        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
-            let clean = self.decode_ctx.strip_mtext(raw_txt, "");
-            if clean.is_empty()
-                || !tx.is_finite()
-                || !ty.is_finite()
-                || self.proxy_banners.is_proxy_banner(&clean, &pf.class_name)
-            {
-                continue;
-            }
-            let (wx, wy) = leaf.mat.apply(*tx, *ty);
-            if !wx.is_finite() || !wy.is_finite() {
-                continue;
-            }
-            let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
-            let h_eff = h.max(1e-12);
-            let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
-            let tb = [wx, wy, wx + est_w, wy + h_eff];
+        // Render and inspect admit proxy texts by this same rule.
+        let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
+            let (tb, _) = custom_span_bbox_and_anchors(
+                &ann.text,
+                ann.anchor_world,
+                ann.height_world,
+                ann.rotation_rad,
+                (0.0, 0.0),
+            );
             res.bbox = merge_bbox_opt(res.bbox, Some(tb));
             res.emitted_texts = true;
-            let raw_text = raw_text_if_formatted(raw_txt, &clean);
+            let raw_text = raw_text_if_formatted(&pf.texts[ann.index].3, &ann.text);
             self.push_entity(
                 SceneEntity {
                     representation: Representation::ProxyText,
@@ -1209,16 +1213,16 @@ impl<'a> BuildCtx<'a> {
                     layer: leaf.layer.clone(),
                     space: leaf.space.to_string(),
                     block_path: Arc::clone(leaf.block_path),
-                    sub_id: Some(format!("t{t_idx}")),
+                    sub_id: Some(format!("t{}", ann.index)),
                     bbox: tb,
-                    text: Some(clean),
+                    text: Some(ann.text),
                     raw_text,
-                    points: vec![[wx, wy]],
+                    points: vec![ann.anchor_world],
                     length: 0.0,
                     area: 0.0,
                     closed: false,
-                    height: h,
-                    rotation_deg: 0.0,
+                    height: ann.height_world,
+                    rotation_deg: ann.rotation_rad.to_degrees(),
                     ..Default::default()
                 },
                 leaf.clips,
@@ -1693,12 +1697,14 @@ mod tests {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
