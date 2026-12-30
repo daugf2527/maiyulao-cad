@@ -11,6 +11,7 @@ Exit code 0 = all aligned, 1 = stale/missing found, 2 = probe errors only
 Usage: python3 channel_version_watch.py [--json] [--tag vX.Y.Z]
 No third-party dependencies.
 """
+import argparse
 import functools
 import json
 import os
@@ -43,7 +44,7 @@ def fetch_json(url):
 
 
 def norm(v):
-    return v.lstrip("v").strip() if v else None
+    return v.strip().removeprefix("v") if v else None
 
 
 def is_semver(v):
@@ -196,8 +197,15 @@ def exit_code(rows):
 
 def main(argv=None, channels=None, github_latest=None):
     argv = sys.argv[1:] if argv is None else argv
-    as_json = "--json" in argv
-    tag = argv[argv.index("--tag") + 1] if "--tag" in argv[:-1] else None
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--tag")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 2
+    as_json = args.json
+    tag = args.tag
     if tag is not None and not is_semver(tag):
         print(f"invalid --tag {tag!r}: not SemVer 2.0.0", file=sys.stderr)
         return 2

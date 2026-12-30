@@ -252,6 +252,14 @@ def test_main_reports_unreachable_github_instead_of_crashing(capsys: pytest.Capt
     assert "GitHub latest release probe failed" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("tag", ["not-a-version", "13.6"])
+@pytest.mark.parametrize("tag", ["not-a-version", "13.6", "vv13.5.0"])
 def test_main_rejects_invalid_tag(tag: str) -> None:
     assert cvw.main(["--tag", tag], channels=_channels(npm="13.5.0")) == 2
+
+
+def test_main_tag_equals_whitespace_and_missing_value() -> None:
+    def github_must_not_be_called():
+        raise AssertionError("--tag must not probe GitHub")
+
+    assert cvw.main(["--tag= v13.5.0"], channels=_channels(npm="13.5.0"), github_latest=github_must_not_be_called) == 0
+    assert cvw.main(["--tag"], channels=_channels(npm="13.5.0"), github_latest=github_must_not_be_called) == 2
