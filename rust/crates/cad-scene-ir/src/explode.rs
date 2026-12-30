@@ -916,16 +916,16 @@ mod tests {
         // (style setup, measured length, text override, expected shown text)
         type Setup = fn(&mut DimStyle);
         let cases: &[(&str, Setup, f64, &str, &str)] = &[
-            ("RND5", |s| { s.dimrnd = 5.0; s.dimdec = 0; }, 123.0, "", "125"),
-            ("DEC0", |s| { s.dimdec = 0; }, 12.6, "", "13"),
-            ("DEC2", |s| { s.dimdec = 2; }, 12.3456789, "", "12.35"),
-            ("DEC3_Z0", |s| { s.dimdec = 3; s.dimzin = 0; }, 100.0, "", "100.000"),
-            ("DEC4_Z8", |s| { s.dimdec = 4; s.dimzin = 8; }, 12.5, "", "12.5"),
-            ("DEC2_Z4", |s| { s.dimdec = 2; s.dimzin = 4; }, 0.5, "", ".50"),
-            ("COMMA", |s| { s.dimdec = 2; s.dimdsep = 44; }, 12.3456789, "", "12,35"),
-            ("U6", |s| { s.dimlunit = 6; s.dimdec = 1; }, 7.26, "", "7.3"),
-            ("POST", |s| { s.dimdec = 2; s.dimpost = "<> mm".to_string(); }, 12.3456789, "", "12.35 mm"),
-            ("WRAP", |s| { s.dimdec = 2; }, 12.3456789, "A<>B", "A12.35B"),
+            ("RND5", |s: &mut DimStyle| { s.dimrnd = 5.0; s.dimdec = 0; }, 123.0, "", "125"),
+            ("DEC0", |s: &mut DimStyle| { s.dimdec = 0; }, 12.6, "", "13"),
+            ("DEC2", |s: &mut DimStyle| { s.dimdec = 2; }, 12.3456789, "", "12.35"),
+            ("DEC3_Z0", |s: &mut DimStyle| { s.dimdec = 3; s.dimzin = 0; }, 100.0, "", "100.000"),
+            ("DEC4_Z8", |s: &mut DimStyle| { s.dimdec = 4; s.dimzin = 8; }, 12.5, "", "12.5"),
+            ("DEC2_Z4", |s: &mut DimStyle| { s.dimdec = 2; s.dimzin = 4; }, 0.5, "", ".50"),
+            ("COMMA", |s: &mut DimStyle| { s.dimdec = 2; s.dimdsep = 44; }, 12.3456789, "", "12,35"),
+            ("U6", |s: &mut DimStyle| { s.dimlunit = 6; s.dimdec = 1; }, 7.26, "", "7.3"),
+            ("POST", |s: &mut DimStyle| { s.dimdec = 2; s.dimpost = "<> mm".to_string(); }, 12.3456789, "", "12.35 mm"),
+            ("WRAP", |s: &mut DimStyle| { s.dimdec = 2; }, 12.3456789, "A<>B", "A12.35B"),
         ];
         for &(name, setup, len, text_override, expected) in cases {
             let mut doc = CadDocument::new();
