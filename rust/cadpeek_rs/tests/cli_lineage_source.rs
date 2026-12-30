@@ -508,7 +508,7 @@ fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
     }
     eval(
         dir,
-        "return cad.importPdf('in.pdf','plain.dwg',{mode:'recover'})",
+        "return cad.importPdf('in.pdf','plain.dwg',{mode:'recover',useSourceIdentity:false})",
     );
     let plain = eval(
         dir,
