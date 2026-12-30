@@ -35,6 +35,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use web_time::Instant;
 
+/// A number as a script sees it in text: `String(n)`, ECMA-262 `Number::toString` in
+/// radix 10. A host that reports a script's number back to it writes it with this, so the
+/// text is the one the script itself would print (`1e20` reads `100000000000000000000`,
+/// `Number.MAX_VALUE` reads `1.7976931348623157e+308`) whatever a JSON library would write.
+pub fn js_number_to_string(x: f64) -> String {
+    js_value::number_to_string(x)
+}
+
 /// Default deterministic instruction cap per execution (`5,000,000` instructions).
 pub const DEFAULT_MAX_INSTRUCTIONS: usize = 5_000_000;
 /// Default hard heap memory cap per execution (`64 MiB`).
