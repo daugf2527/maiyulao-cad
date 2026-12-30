@@ -2260,6 +2260,7 @@ where
         "#ffffff"
     };
     let byte_len = write_svg(&emitter, prep.vp, bg_hex)?;
+    prep.ir.hatch_limits.append_reason(&mut prep.degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut prep.degraded_reasons,
         &prep.doc,

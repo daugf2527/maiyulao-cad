@@ -438,6 +438,10 @@ pub fn classify_entity_role(
                     crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_axis");
                     return EntityRole::AxisGridline;
                 }
+                "symbol" | "door_swing" | "door_swing_symbol" => {
+                    crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_symbol");
+                    return EntityRole::NonWall;
+                }
                 "non_wall" | "ignore" | "furniture" | "table" | "schedule" | "annotation"
                 | "dim" | "text" | "border" | "joint" => {
                     crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_non_wall");
