@@ -16,7 +16,7 @@ use acadrust::{
     xdata::{ExtendedData, ExtendedDataRecord, XDataValue},
     CadDocument, DxfVersion, EntityType, Line, Vector3,
 };
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_4, TAU};
 
 /// The jog angles AutoCAD takes for DIMJOGANG, in degrees.
 const JOG_ANGLE_DEG: std::ops::RangeInclusive<f64> = 5.0..=90.0;
@@ -316,7 +316,9 @@ fn extension_ends(d: &DimensionArc, radius: f64) -> Option<[Vector3; 2]> {
     let meet = |from: Vector3| {
         let p = from - center;
         let along = p.dot(&bisector);
-        let square = along * along - p.length_squared() + radius * radius;
+        // `radius² - perp²`: the difference of the large squares has no digits left.
+        let perp = (p.x * bisector.y - p.y * bisector.x).abs();
+        let square = (radius - perp) * (radius + perp);
         (square >= 0.).then(|| from + bisector * (square.sqrt() - along))
     };
     Some([meet(d.first_extension_point)?, meet(d.second_extension_point)?])
@@ -367,7 +369,12 @@ fn jogged(r: &Request, style: &DimStyle, sizes: &Sizes) -> Result<Dimension, Cad
     }
     let frame = Frame::of(center, chord);
     let (shown_along, shown_across) = frame.coords(shown);
-    if shown_across.abs() <= super::path::EPS * radius {
+    // Rounding grows with the coordinates, not only with the radius.
+    let magnitude = [center, chord, shown]
+        .iter()
+        .fold(radius, |m, p| m.max(p.x.abs()).max(p.y.abs()));
+    let slack = super::path::EPS * magnitude;
+    if shown_across.abs() <= slack {
         return Err(CadError::invalid_args("center_override must lie off the radius line"));
     }
     let middle = r
@@ -388,7 +395,6 @@ fn jogged(r: &Request, style: &DimStyle, sizes: &Sizes) -> Result<Dimension, Cad
     // The jog lies between the arc point and the shown center, and the segment
     // at the arc point needs a length to carry its arrow.
     let [_, near_shown, near_chord, _] = jog_path(&d, angle);
-    let slack = super::path::EPS * radius.max(chord.length());
     let between = shown_along.min(radius) - slack..=shown_along.max(radius) + slack;
     let (first, last) = (frame.coords(near_shown).0, frame.coords(near_chord).0);
     if !between.contains(&first) || !between.contains(&last) || (last - radius).abs() <= slack {
@@ -438,6 +444,17 @@ fn set_dstyle_real(data: &mut ExtendedData, code: i16, value: f64) {
     data.add_record(record);
 }
 
+/// The angle an existing jogged radius is drawn with, in radians: its own, else
+/// the one of its style, else the 45 degrees of a new style. A value outside
+/// what AutoCAD takes would give endless lines.
+fn drawn_jog_angle(d: &DimensionLargeRadial, style: &DimStyle) -> f64 {
+    let allowed = JOG_ANGLE_DEG.start().to_radians()..=JOG_ANGLE_DEG.end().to_radians();
+    [d.jog_angle, style.dimjogang]
+        .into_iter()
+        .find(|angle| allowed.contains(angle))
+        .unwrap_or(FRAC_PI_4)
+}
+
 /// Shown center, both corners of the jog, arc point.
 fn jog_path(d: &DimensionLargeRadial, angle: f64) -> [Vector3; 4] {
     let frame = Frame::of(d.definition_point, d.chord_point);
@@ -454,17 +471,21 @@ fn jog_path(d: &DimensionLargeRadial, angle: f64) -> [Vector3; 4] {
     ]
 }
 
-/// A closed filled arrowhead, or the oblique tick of the style.
-fn head(tip: Vector3, toward: Vector3, sizes: &Sizes) -> EntityType {
+/// A closed filled arrowhead, or the oblique tick of the style; `None` for a
+/// style that has neither.
+fn head(tip: Vector3, toward: Vector3, sizes: &Sizes) -> Option<EntityType> {
     let u = (toward - tip).normalize();
     if sizes.tick > 0. {
         let v = Vector3::new(u.x - u.y, u.x + u.y, 0.)
             * (sizes.tick * std::f64::consts::FRAC_1_SQRT_2);
-        return EntityType::Line(Line::from_points(tip - v, tip + v));
+        return Some(EntityType::Line(Line::from_points(tip - v, tip + v)));
+    }
+    if sizes.arrow <= 0. {
+        return None;
     }
     let u = u * sizes.arrow;
     let v = Vector3::new(-u.y, u.x, 0.) * (1. / 6.);
-    EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v))
+    Some(EntityType::Solid(Solid::triangle(tip, tip + u + v, tip + u - v)))
 }
 
 fn segments(points: &[Vector3]) -> impl Iterator<Item = EntityType> + '_ {
@@ -503,8 +524,8 @@ fn arc_parts(d: &DimensionArc, style: &DimStyle, sizes: &Sizes) -> Option<Vec<En
     parts.push(EntityType::Arc(arc));
     // An arrow runs along the chord of its own length of the arc.
     let step = 2. * (sizes.arrow / (2. * radius)).min(1.).asin();
-    parts.push(head(center + polar(start) * radius, center + polar(start + step) * radius, sizes));
-    parts.push(head(center + polar(end) * radius, center + polar(end - step) * radius, sizes));
+    parts.extend(head(center + polar(start) * radius, center + polar(start + step) * radius, sizes));
+    parts.extend(head(center + polar(end) * radius, center + polar(end - step) * radius, sizes));
     Some(parts)
 }
 
@@ -567,7 +588,9 @@ pub(super) fn graphics(doc: &mut CadDocument, e: &EntityType) -> Option<Vec<Enti
     ) {
         return None;
     }
-    let style = doc.dim_styles.get(&dim.base().style_name)?.clone();
+    let base = dim.base();
+    let style = doc.dim_styles.get(&base.style_name)?;
+    let style = doc.dim_style_in_effect(style, &base.common.extended_data);
     let sizes = Sizes::of(&style);
     // A blank override draws no text; the linework stays.
     let mut text = label(doc, e);
@@ -588,10 +611,9 @@ pub(super) fn graphics(doc: &mut CadDocument, e: &EntityType) -> Option<Vec<Enti
             arc_parts(d, &style, &sizes)?
         }
         Dimension::LargeRadial(d) => {
-            let overridden = style.with_overrides(&dim.base().common.extended_data);
-            let path = jog_path(d, overridden.as_ref().unwrap_or(&style).dimjogang);
+            let path = jog_path(d, drawn_jog_angle(d, &style));
             let mut parts: Vec<_> = segments(&path).collect();
-            parts.push(head(path[3], path[2], &sizes));
+            parts.extend(head(path[3], path[2], &sizes));
             if let Some(text) = text.as_deref_mut() {
                 let up = upright((d.chord_point - d.definition_point).normalize());
                 text.insertion_point = dim.base().text_middle_point;
@@ -638,4 +660,185 @@ mod tests {
         }
         assert!(data.get_record("OTHER").is_some());
     }
+
+    fn drawing(jog_angle: f64) -> CadDocument {
+        let mut doc = CadDocument::new();
+        let mut style = DimStyle::new("D");
+        style.handle = doc.allocate_handle();
+        style.dimtxt = 2.5;
+        style.dimasz = 2.;
+        style.dimjogang = jog_angle;
+        doc.dim_styles.add(style).expect("style");
+        doc
+    }
+
+    fn jogged_entity(entity_angle: f64) -> EntityType {
+        let mut d = DimensionLargeRadial {
+            definition_point: Vector3::ZERO,
+            chord_point: Vector3::new(100., 0., 0.),
+            override_center: Vector3::new(40., 20., 0.),
+            jog_point: Vector3::new(70., 10., 0.),
+            jog_angle: entity_angle,
+            ..DimensionLargeRadial::default()
+        };
+        d.base.style_name = "D".into();
+        EntityType::Dimension(Box::new(Dimension::LargeRadial(d)))
+    }
+
+    fn arc_entity() -> EntityType {
+        let mut d = DimensionArc {
+            center_point: Vector3::ZERO,
+            first_extension_point: Vector3::new(100., 0., 0.),
+            second_extension_point: Vector3::new(0., 100., 0.),
+            arc_start_parameter: 0.,
+            arc_end_parameter: std::f64::consts::FRAC_PI_2,
+            definition_point: polar(std::f64::consts::FRAC_PI_4) * 120.,
+            ..DimensionArc::default()
+        };
+        d.base.style_name = "D".into();
+        EntityType::Dimension(Box::new(Dimension::Arc(d)))
+    }
+
+    fn with_arrow_size(mut e: EntityType, size: f64) -> EntityType {
+        let mut record = ExtendedDataRecord::new("ACAD");
+        for value in [
+            XDataValue::String("DSTYLE".into()),
+            XDataValue::ControlString("{".into()),
+            XDataValue::Integer16(41),
+            XDataValue::Real(size),
+            XDataValue::ControlString("}".into()),
+        ] {
+            record.add_value(value);
+        }
+        e.common_mut().extended_data.add_record(record);
+        e
+    }
+
+    fn arrows(parts: &[EntityType]) -> Vec<f64> {
+        parts
+            .iter()
+            .filter_map(|p| match p {
+                // The tip and the two barb corners.
+                EntityType::Solid(s) => Some(s.first_corner.distance(&((s.second_corner + s.third_corner) * 0.5))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Angle between the zigzag of the jog and the radius.
+    fn jog_of(parts: &[EntityType]) -> f64 {
+        let lines: Vec<_> = parts
+            .iter()
+            .filter_map(|p| match p {
+                EntityType::Line(l) => Some(l.end - l.start),
+                _ => None,
+            })
+            .collect();
+        (lines[1].y / lines[1].x).atan().abs().to_degrees()
+    }
+
+    #[test]
+    fn a_dstyle_override_sizes_the_graphics() {
+        let mut doc = drawing(std::f64::consts::FRAC_PI_4);
+        for e in [arc_entity(), jogged_entity(0.)] {
+            let parts = graphics(&mut doc, &with_arrow_size(e, 8.)).expect("graphics");
+            let sizes = arrows(&parts);
+            assert!(!sizes.is_empty() && sizes.iter().all(|a| (a - 8.).abs() < 1e-9), "{sizes:?}");
+        }
+    }
+
+    #[test]
+    fn the_jog_angle_of_the_dimension_wins_over_the_style() {
+        let mut doc = drawing(std::f64::consts::FRAC_PI_4);
+        for (own, want) in [(0., 45.), (30_f64.to_radians(), 30.)] {
+            let parts = graphics(&mut doc, &jogged_entity(own)).expect("graphics");
+            assert!((jog_of(&parts) - want).abs() < 1e-9, "{own}: {}", jog_of(&parts));
+        }
+    }
+
+    #[test]
+    fn an_unusable_jog_angle_draws_finite_lines() {
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            let parts = graphics(&mut drawing(bad), &jogged_entity(bad)).expect("graphics");
+            for p in &parts {
+                if let EntityType::Line(l) = p {
+                    assert!(l.start.length().is_finite() && l.end.length().is_finite(), "{bad}: {l:?}");
+                }
+            }
+            assert!((jog_of(&parts) - 45.).abs() < 1e-9, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_style_without_arrows_draws_none() {
+        let mut doc = drawing(std::f64::consts::FRAC_PI_4);
+        doc.dim_styles.get_mut("D").expect("style").dimasz = 0.;
+        for e in [arc_entity(), jogged_entity(0.)] {
+            let parts = graphics(&mut doc, &e).expect("graphics");
+            assert!(!parts.iter().any(|p| matches!(p, EntityType::Solid(_))));
+        }
+    }
+
+    /// A short arc of a huge circle: `along² - |p|²` loses every digit.
+    #[test]
+    fn extension_lines_of_a_huge_radius_meet_the_dimension_arc() {
+        let (big, half) = (1e9, 5e-9_f64.asin());
+        let d = DimensionArc {
+            center_point: Vector3::ZERO,
+            first_extension_point: polar(0.3 - half) * big,
+            second_extension_point: polar(0.3 + half) * big,
+            arc_start_parameter: 0.3 - half,
+            arc_end_parameter: 0.3 + half,
+            ..DimensionArc::default()
+        };
+        assert!(extension_ends(&d, 4.).is_none(), "4 is inside the lines, 5 apart from the bisector");
+        let ends = extension_ends(&d, 6.).expect("they meet");
+        for end in ends {
+            assert!((end.length() - 6.).abs() < 1e-3, "{}", end.length());
+        }
+    }
+
+    /// The dimension arc that only touches the extension lines is a half turn,
+    /// not an empty arc.
+    #[test]
+    fn a_tangent_dimension_arc_is_a_half_turn() {
+        let half = 0.4_f64;
+        let d = DimensionArc {
+            center_point: Vector3::ZERO,
+            first_extension_point: polar(-half) * 10.,
+            second_extension_point: polar(half) * 10.,
+            arc_start_parameter: -half,
+            arc_end_parameter: half,
+            ..DimensionArc::default()
+        };
+        let [a, b] = extension_ends(&d, 10. * half.sin() * (1. + 1e-15)).expect("tangent");
+        let turn = (angle_of(b) - angle_of(a)).rem_euclid(TAU);
+        assert!((turn - std::f64::consts::PI).abs() < 1e-6, "{turn}");
+    }
+
+    #[test]
+    fn a_center_on_the_radius_is_refused_far_from_the_origin() {
+        let (from, to) = ([1e8 + 0.1, 1e8 + 0.3], [1e8 + 70.2, 1e8 + 90.7]);
+        let on_line = [from[0] + (to[0] - from[0]) * 0.3, from[1] + (to[1] - from[1]) * 0.3];
+        let r = Request {
+            mode: DimensionMode::JoggedRadius,
+            from,
+            to,
+            vertex: None,
+            axis: None,
+            offset: 0.,
+            rotation_deg: None,
+            dim_line_point: None,
+            ext_line_rotation_deg: None,
+            datum: None,
+            center_override: Some(on_line),
+            jog_at: None,
+            jog_angle_deg: None,
+        };
+        let doc = drawing(std::f64::consts::FRAC_PI_4);
+        let style = doc.dim_styles.get("D").expect("style");
+        let err = jogged(&r, style, &Sizes::of(style)).expect_err("on the radius line");
+        assert!(err.message().contains("off the radius line"), "{}", err.message());
+    }
 }
+
