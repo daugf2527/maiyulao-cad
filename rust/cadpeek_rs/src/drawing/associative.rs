@@ -742,11 +742,22 @@ fn propagate_hatches(
     Ok(())
 }
 
+/// The pattern values that the line comparison of `writeback_differences` does
+/// not cover. A solid fill stores no scale or angle.
+fn same_fill(working: &Hatch, read: &Hatch) -> bool {
+    use crate::writeback::close;
+    working.pattern.name == read.pattern.name
+        && (working.is_solid
+            || close(working.pattern_scale, read.pattern_scale)
+                && close(working.pattern_angle, read.pattern_angle))
+}
+
 /// Verify on freshly re-read document that every propagated associative HATCH
 /// retained `is_associative`, exact `boundary_handles`, reciprocal `{ACAD_REACTORS}`,
 /// and scaled/conserved loop area.
 fn verify_hatches(
     original: &CadDocument,
+    working: &CadDocument,
     read: &CadDocument,
     batch: &Batch,
 ) -> Result<(), crate::CadError> {
@@ -797,10 +808,15 @@ fn verify_hatches(
         let sim = match update {
             HatchUpdate::Whole(sim) => sim,
             HatchUpdate::Loops { paths, seeds } => {
+                // A pattern edit in the same batch is checked against the working copy.
+                let filled = if batch.geometry_kept.contains(&h_hatch) {
+                    matches!(working.get_entity(h_hatch), Some(EntityType::Hatch(w)) if same_fill(w, read_h))
+                } else {
+                    read_h.pattern == orig_h.pattern
+                };
                 if read_h.paths != *paths
                     || read_h.seed_points != *seeds
-                    // A pattern edit in the same batch is checked against the working copy.
-                    || !batch.geometry_kept.contains(&h_hatch) && read_h.pattern != orig_h.pattern
+                    || !filled
                     || read_h.stored_pattern_origin() != orig_h.stored_pattern_origin()
                 {
                     return Err(crate::CadError::lossy_write_refused(format!("HATCH {h_hatch} loop changed on readback")));
@@ -1238,5 +1254,44 @@ mod tests {
         let ops = vec![hatch(outline, &[])];
         let err = Batch::new().run(&mut doc, ops, true).unwrap_err();
         assert!(err.contains("locked layer"), "{err}");
+    }
+
+    /// The loops of a partly moved hatch are rebuilt while the same batch sets
+    /// its pattern: readback must still check what the pattern edit wrote.
+    #[test]
+    fn readback_checks_the_fill_of_a_rebuilt_hatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, outline, hole) = saved_outlines(dir.path(), "dwg");
+        let mut linked = hatch(outline, &[hole]);
+        linked["pattern"] = json!("ANSI31");
+        let (hatched, impact) = edit(&src, "hatched", json!([linked])).unwrap();
+        let id = added(&impact);
+        let original = read(&hatched);
+        let mut working = original.clone();
+        let mut batch = Batch::new();
+        let ops = vec![
+            json!({"op": "set", "handle_hex": hex(id), "pattern_scale": 2}),
+            json!({"op": "move", "handle_hex": hex(hole), "etype": "LWPOLYLINE", "delta": [5, 0]}),
+        ];
+        batch.run(&mut working, ops, true).unwrap();
+        dispatch::reconcile_and_propagate(&original, &mut working, &mut batch, true).unwrap();
+        assert!(batch.geometry_kept.contains(&id), "fixture");
+        assert!(matches!(batch.propagated_hatches.get(&id), Some(HatchUpdate::Loops { .. })));
+        let check = |read: &CadDocument| dispatch::verify_readback(&original, &working, read, &batch);
+        check(&working).unwrap();
+        let changes: [(&str, fn(&mut acadrust::entities::Hatch)); 4] = [
+            ("name", |h| h.pattern.name = "ANSI37".into()),
+            ("scale", |h| h.pattern_scale = 3.),
+            ("angle", |h| h.pattern_angle = 1.),
+            ("seeds", |h| h.seed_points.push(acadrust::Vector2::new(1., 1.))),
+        ];
+        for (field, change) in changes {
+            let mut read = working.clone();
+            let Some(EntityType::Hatch(h)) = read.get_entity_mut(id) else {
+                panic!("missing hatch");
+            };
+            change(h);
+            assert!(check(&read).is_err(), "a changed {field} passed readback");
+        }
     }
 }
