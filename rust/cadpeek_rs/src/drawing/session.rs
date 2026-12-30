@@ -510,7 +510,7 @@ fn is_deferred_raw(raw: &Value) -> bool {
     }
     matches!(
         obj.get("type").and_then(Value::as_str),
-        Some("dimension" | "leader")
+        Some("dimension" | "leader" | "center_mark")
     )
 }
 
@@ -534,6 +534,7 @@ fn item_kind_label(item: &Item) -> &'static str {
         Shape::Multileader { .. } => "multileader",
         Shape::Table { .. } => "table",
         Shape::Dimension { .. } => "dimension",
+        Shape::CenterMark { .. } => "center_mark",
     }
 }
 
@@ -887,7 +888,7 @@ impl NativeDrawingBuilder {
             } else {
                 0
             };
-            entities::add_item(&mut self.doc, item, Some(owner), dim)
+            super::center_mark::add_items(&mut self.doc, item, Some(owner), dim)
                 .map_err(|e| CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name)))?;
         }
         Ok(())
