@@ -154,7 +154,7 @@ Static scanning of the entire `rust/` tree confirms that **both** features curre
 
 1. **`acadrust/render`** (live in 3 production files + 1 integration test):
    - `rust/crates/cad-shx/src/builtin_shx.rs` (moved from `rich_ir/builtin_shx.rs`): calls `acadrust::render::acadrust_shx()` for the built-in royalty-free Shapes 1.0 byte buffer.
-   - `rust/cadpeek_rs/src/rich_ir/explode_bridge.rs`: calls `acadrust::render::compile` (wireframe mode) as Stage-3 fallback for 3D ACIS `SOLID3D`/`REGION`/`SURFACE`/`BODY` B-rep tessellation and `PDF`/`DWF`/`DGN` Underlay compilation.
+   - `rust/cadpeek_rs/src/rich_ir/explode_bridge.rs`: calls `acadrust::render::compile` (wireframe mode) as Stage-3 fallback for 3D ACIS `SOLID3D`/`REGION`/`SURFACE`/`BODY` B-rep tessellation and `DWF`/`DGN` Underlay compilation. `PDF` underlays are read by `pdf_ingest` (`rich_ir/underlay.rs`).
    - `rust/cadpeek_rs/src/scene_ir/layer_probe.rs`: calls `acadrust::render::compile` for layer-probe geometry verification.
    - `rust/cadpeek_rs/tests/cli_render_missing_glyphs.rs`: writes `acadrust::render::acadrust_shx()` into a temp SHX fixture.
 2. **`acadrust/export`** (live in 1 production module + CLI & MCP):

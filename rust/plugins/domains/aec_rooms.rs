@@ -5653,6 +5653,7 @@ mod tests {
             end_pt: [0.0, 900.0],
         };
         let mut all_segs = vec![RawSeg {
+            scene_row: None,
             a: [900.0, 0.0],
             b: [879.0, 135.0],
             layer: "WALL".into(),
@@ -5679,6 +5680,7 @@ mod tests {
 
         // With a matching door leaf, both the arc sample and the leaf are pruned.
         all_segs.push(RawSeg {
+            scene_row: None,
             a: [0.0, 0.0],
             b: [0.0, 900.0],
             layer: "WALL".into(),
@@ -5711,6 +5713,7 @@ mod tests {
             end_pt: [1500.0, 900.0],
         };
         let seg = |a: [f64; 2], b: [f64; 2], from_line: bool| RawSeg {
+            scene_row: None,
             a,
             b,
             layer: "0".into(),
@@ -5759,6 +5762,7 @@ mod tests {
         let pt = |t: f64| [center[0] + r * t.cos(), center[1] + r * t.sin()];
         (0..n)
             .map(|k| RawSeg {
+                scene_row: None,
                 a: pt(a0 + sweep * k as f64 / n as f64),
                 b: pt(a0 + sweep * (k + 1) as f64 / n as f64),
                 layer: "WALL".into(),
@@ -5774,6 +5778,7 @@ mod tests {
 
     fn wall_line(a: [f64; 2], b: [f64; 2]) -> RawSeg {
         RawSeg {
+            scene_row: None,
             a,
             b,
             layer: "WALL".into(),

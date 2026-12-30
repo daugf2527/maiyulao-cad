@@ -285,6 +285,8 @@ fn materialization_options(
     let use_source_identity = import_flag(opts, "useSourceIdentity")?;
     Ok(PdfMaterialization {
         capture_images: image_mode == PdfImageMode::Sidecar,
+        image_byte_budget: None,
+        image_seen_keys: None,
         separate_dimensions: import_flag(opts, "separateDimensions")?,
         preserve_coincident_lines: import_flag(opts, "preserveCoincidentLines")?,
         use_source_identity,

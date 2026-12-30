@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -60,6 +60,8 @@ const DIMENSION_PREFIX: char = '\0';
 #[derive(Default)]
 pub(crate) struct PdfMaterialization {
     pub capture_images: bool,
+    pub image_byte_budget: Option<usize>,
+    pub image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
     pub separate_dimensions: bool,
     pub preserve_coincident_lines: bool,
     pub use_source_identity: bool,
@@ -163,6 +165,7 @@ pub(crate) struct PdfExportOutcome {
     pub placement_paths: HashMap<u128, Vec<u128>>,
     pub page_1based: usize,
     pub page_count: usize,
+    pub page_size_mm: [f64; 2],
     pub vector_entities: usize,
     pub text_entities: usize,
     pub source_entities: usize,
@@ -441,6 +444,10 @@ struct PdfVectorCollector<'b> {
     glyphs: Vec<RawGlyph>,
     images: Vec<crate::pdf_images::RawRasterImage>,
     capture_images: bool,
+    image_byte_budget: Option<usize>,
+    image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
+    image_bytes_used: usize,
+    image_reservations: Vec<cad_runtime::memory_budget::Reservation<'static>>,
     skipped_raster_images: usize,
     next_stream_seq: usize,
     short_strokes: usize,
@@ -505,6 +512,10 @@ impl<'b> PdfVectorCollector<'b> {
             glyphs: Vec::new(),
             images: Vec::new(),
             capture_images: false,
+            image_byte_budget: None,
+            image_seen_keys: None,
+            image_bytes_used: 0,
+            image_reservations: Vec::new(),
             skipped_raster_images: 0,
             next_stream_seq: 0,
             short_strokes: 0,
@@ -1883,13 +1894,25 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let seq = self.next_stream_seq;
             self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             let layer = self.current_layer();
-            match crate::pdf_images::extract_raw_raster_image(
+            let remaining = self
+                .image_byte_budget
+                .map(|cap| cap.saturating_sub(self.image_bytes_used));
+            let empty_seen = HashSet::new();
+            let budget = remaining.map(|cap| {
+                (cap, self.image_seen_keys.as_deref().unwrap_or(&empty_seen))
+            });
+            match crate::pdf_images::extract_raw_raster_image_budgeted(
                 image,
                 props.transform,
                 Some(clip_rect),
                 layer,
+                budget,
             ) {
-                Some(mut ri) => {
+                Some((mut ri, reservation, already_seen)) => {
+                    if !already_seen {
+                        self.image_bytes_used = self.image_bytes_used.saturating_add(ri.rgba.len());
+                    }
+                    self.image_reservations.push(reservation);
                     ri.stream_seq = seq;
                     self.seen_round_dots.clear();
                     self.seen_lines.clear();
@@ -2536,7 +2559,8 @@ fn decode_single_pdf_page(
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
-    let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+    let [w_mm, h_mm] = page_size_mm(page);
+    let page_bbox_mm = Rect::new(0.0, 0.0, w_mm, h_mm);
     let init_aff =
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
@@ -2557,6 +2581,8 @@ fn decode_single_pdf_page(
     );
     collector.curve_mode = opts.curve_mode;
     collector.capture_images = opts.materialization.capture_images;
+    collector.image_byte_budget = opts.materialization.image_byte_budget;
+    collector.image_seen_keys = opts.materialization.image_seen_keys.clone();
     collector.separate_dimensions = opts.materialization.separate_dimensions;
     collector.use_source_identity = opts.materialization.use_source_identity;
     collector.preserve_area_vertices = opts.preserve_area_vertices;
@@ -3206,6 +3232,21 @@ fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), 
     Ok(())
 }
 
+/// Width and height of a page as it is shown, with its rotation applied.
+fn page_size_mm(page: &Page<'_>) -> [f64; 2] {
+    let pt_to_mm = PT_TO_MM * read_page_user_unit(page);
+    let (w_pt, h_pt) = page.render_dimensions();
+    [f64::from(w_pt) * pt_to_mm, f64::from(h_pt) * pt_to_mm]
+}
+
+/// [`page_size_mm`] of one page of a file, without reading what is drawn on it.
+pub(crate) fn read_page_size_mm(path: &Path, page_1based: usize) -> Result<[f64; 2], CadError> {
+    let (pdf, _, _, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
+    let pages = pdf.pages();
+    let index = checked_page_index(path, page_1based, pages.len())?;
+    Ok(page_size_mm(&pages[index]))
+}
+
 fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {
     if total_pages == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
@@ -3229,10 +3270,11 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     curve_mode: PdfCurveMode,
     materialization: PdfMaterialization,
 ) -> Result<PdfExportOutcome, CadError> {
-    let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
+    let (pdf, _ver, _len, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
     let pages = pdf.pages();
     let total_pages = pages.len();
     let page_idx = checked_page_index(path, page_1based, total_pages)?;
+    let page_size = page_size_mm(&pages[page_idx]);
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
@@ -3319,16 +3361,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
         && allows_dimension_scale(scale_source)
     {
-        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
-        if let Some(r) = probe.ratio {
-            rescale_model_entities_in_place(&mut doc, r);
-            scale_ratio = Some(r);
-            scale_source = probe.source;
-            coord_scale = r;
-            insunits = 4_i16;
-        } else if probe.source == "multi_scale_pdf_uncalibrated" {
-            scale_source = probe.source;
-        }
+        apply_dimension_consensus_scale(&mut doc, &mut scale_ratio, &mut scale_source, &mut coord_scale, &mut insunits);
     }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
@@ -3346,6 +3379,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         placement_paths,
         page_1based,
         page_count: total_pages,
+        page_size_mm: page_size,
         vector_entities,
         text_entities,
         raster_images,
@@ -3368,6 +3402,25 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         entity_stream_order,
         source_entities,
     })
+}
+
+fn apply_dimension_consensus_scale(
+    doc: &mut CadDocument,
+    scale_ratio: &mut Option<f64>,
+    scale_source: &mut &'static str,
+    coord_scale: &mut f64,
+    insunits: &mut i16,
+) {
+    let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(doc);
+    if let Some(r) = probe.ratio {
+        rescale_model_entities_in_place(doc, r);
+        *scale_ratio = Some(r);
+        *scale_source = probe.source;
+        *coord_scale = r;
+        *insunits = 4_i16;
+    } else if probe.source == "multi_scale_pdf_uncalibrated" {
+        *scale_source = probe.source;
+    }
 }
 
 pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {

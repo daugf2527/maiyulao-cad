@@ -48,6 +48,24 @@ pub(crate) fn parse_pdf_header_version(bytes: &[u8]) -> Option<String> {
 /// Open a PDF from a single `File` descriptor using length-pinned `mmap` for regular files within
 /// [`MAX_PDF_INGEST_BYTES`], falling back to bounded `Read::take(MAX_PDF_INGEST_BYTES + 1)`.
 pub(crate) fn open_pdf_bounded(path: &Path) -> Result<(Pdf, Option<String>, u64), CadError> {
+    open_pdf_bounded_inner(path, false).map(|(pdf, ver, len, _)| (pdf, ver, len))
+}
+
+/// Same as [`open_pdf_bounded`], while also charging `memory_budget::reading_pdf` against the
+/// opened file descriptor's length (never a racy path-level `metadata().len()`).
+pub(crate) fn open_pdf_bounded_budgeted(
+    path: &Path,
+) -> Result<(Pdf, Option<String>, u64, crate::memory_budget::Reservation<'static>), CadError> {
+    let (pdf, ver, len, Some(res)) = open_pdf_bounded_inner(path, true)? else {
+        return Err(CadError::runtime("Missing PDF memory budget reservation"));
+    };
+    Ok((pdf, ver, len, res))
+}
+
+fn open_pdf_bounded_inner(
+    path: &Path,
+    reserve_budget: bool,
+) -> Result<(Pdf, Option<String>, u64, Option<crate::memory_budget::Reservation<'static>>), CadError> {
     let file = File::open(path)
         .map_err(|e| CadError::runtime(format!("Failed to open PDF {}: {e}", path.display())))?;
     let meta = file
@@ -71,6 +89,11 @@ pub(crate) fn open_pdf_bounded(path: &Path) -> Result<(Pdf, Option<String>, u64)
                 path.display()
             ))
         })?;
+        let reservation = if reserve_budget {
+            Some(crate::memory_budget::reading_pdf(len)?)
+        } else {
+            None
+        };
         // SAFETY: `doc_loader` verifies `FileVersion::unchanged(path)` before and after parsing,
         // `len` pins the mapping against concurrent appends, and the `Pdf` + `Mmap` handle is
         // dropped before returning an owned `CadDocument`.
@@ -83,7 +106,7 @@ pub(crate) fn open_pdf_bounded(path: &Path) -> Result<(Pdf, Option<String>, u64)
             }
             let pdf = Pdf::new(Arc::new(mmap))
                 .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
-            return Ok((pdf, pdf_version, len));
+            return Ok((pdf, pdf_version, len, reservation));
         }
     }
 
@@ -108,9 +131,14 @@ pub(crate) fn open_pdf_bounded(path: &Path) -> Result<(Pdf, Option<String>, u64)
         ));
     }
     let len = bytes.len() as u64;
+    let reservation = if reserve_budget {
+        Some(crate::memory_budget::reading_pdf(len)?)
+    } else {
+        None
+    };
     let pdf = Pdf::new(Arc::new(bytes))
         .map_err(|e| CadError::parse_error(format!("Failed to parse PDF: {e:?}")))?;
-    Ok((pdf, pdf_version, len))
+    Ok((pdf, pdf_version, len, reservation))
 }
 
 #[inline]

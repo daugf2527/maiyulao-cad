@@ -935,16 +935,35 @@ fn exact_insert_leaf_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
+    use cad_kernel::entity_geom::conic as conic_rule;
+    // Conics read the same defined-geometry rule as the loader probe and the scene/render
+    // extractors (like the polyline arms below, whose bbox helpers apply theirs): an undefined
+    // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
+    // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
-        EntityType::Circle(c) => Some(world.transform_circle_bbox_xy(c.center, c.radius, c.normal)),
-        EntityType::Arc(a) => Some(world.transform_arc_bbox_xy(
-            a.center,
-            a.radius,
-            a.start_angle,
-            a.end_angle,
-            a.normal,
-        )),
-        EntityType::Ellipse(el) => Some(world.project_ellipse(el).and_then(|arc| arc.bbox())),
+        EntityType::Circle(c) => Some(
+            conic_rule::circle_is_valid(c)
+                .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
+                .flatten(),
+        ),
+        EntityType::Arc(a) => Some(
+            conic_rule::arc_is_valid(a)
+                .then(|| {
+                    world.transform_arc_bbox_xy(
+                        a.center,
+                        a.radius,
+                        a.start_angle,
+                        a.end_angle,
+                        a.normal,
+                    )
+                })
+                .flatten(),
+        ),
+        EntityType::Ellipse(el) => Some(
+            conic_rule::ellipse_is_valid(el)
+                .then(|| world.project_ellipse(el).and_then(|arc| arc.bbox()))
+                .flatten(),
+        ),
         EntityType::LwPolyline(lp) => Some(
             cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(lp, world)
                 .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
@@ -1633,6 +1652,31 @@ pub fn transform_insert_local_box_rotated_with_layers(
     }
 }
 
+/// Bounds of an entity whose extent the drawing does not store, such as the page of an attached
+/// PDF, in the coordinates of its owner. `None` leaves the entity to its stored geometry.
+pub type ShownBounds<'a> = &'a dyn Fn(&EntityType) -> Option<(f64, f64, f64, f64)>;
+
+/// How the leaves of a block are measured.
+#[derive(Clone, Copy)]
+pub struct BlockLeafBounds<'a> {
+    pub decode: &'a crate::decode_ctx::DocDecodeCtx,
+    pub shown: Option<ShownBounds<'a>>,
+}
+
+impl BlockLeafBounds<'_> {
+    /// Bounds of a leaf that is neither an insert nor an attribute definition, in the
+    /// coordinates of its block.
+    pub fn leaf(&self, doc: &CadDocument, e: &EntityType) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+        if let Some(bounds) = self.shown.and_then(|shown| shown(e)) {
+            return Ok(Some(bounds));
+        }
+        match e {
+            EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
+            _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: self.decode }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CachedBlockBbox {
     pub bbox: Option<(f64, f64, f64, f64)>,
@@ -1642,7 +1686,7 @@ pub struct CachedBlockBbox {
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
@@ -1687,7 +1731,7 @@ pub fn compute_block_bbox_rec(
                     if let Some(sub) = cad_kernel::as_insert(other) {
                         let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
                             doc,
-                            decode_ctx,
+                            leaf,
                             &sub.block_name,
                             layer_states,
                             xclip_index,
@@ -1713,8 +1757,7 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y))?,
-                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx })?,
+                _ => leaf.leaf(doc, e)?,
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1758,6 +1801,7 @@ pub fn check_unresolved_cad_bounds(
     }
     let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let source = TextSource { doc, decode: &decode };
+    let leaf = BlockLeafBounds { decode: &decode, shown: None };
     let layers = HashMap::new();
     let mut memo = HashMap::new();
     let mut stack = Vec::new();
@@ -1774,7 +1818,7 @@ pub fn check_unresolved_cad_bounds(
                 if let Some(ins) = cad_kernel::as_insert(entity) {
                     // A hidden layer can be switched back on in the exported drawing.
                     let (_, _, incomplete) = compute_block_bbox_rec(
-                        doc, &decode, &ins.block_name, &layers, None, 0,
+                        doc, &leaf, &ins.block_name, &layers, None, 0,
                         &mut stack, &mut memo, &mut steps,
                     )?;
                     if incomplete && steps == 0 {
@@ -1792,7 +1836,19 @@ pub fn compute_block_bboxes_with_xclip(
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
+    compute_block_bboxes_with_shown(doc, layer_states, xclip_index, None)
+}
+
+/// Block bounds where `shown` measures the leaves whose extent the drawing does not store, such
+/// as attached PDF pages, so every insert of the block, at any depth, covers them.
+pub fn compute_block_bboxes_with_shown(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    shown: Option<ShownBounds<'_>>,
+) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
     let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
@@ -1806,7 +1862,7 @@ pub fn compute_block_bboxes_with_xclip(
         stack.clear();
         let result = compute_block_bbox_rec(
             doc,
-            &decode_ctx,
+            &leaf,
             &br.name,
             layer_states,
             xclip_index,
@@ -1853,7 +1909,7 @@ pub fn insert_xclip_box_wcs(
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     parent_layer: &str,
@@ -1912,7 +1968,7 @@ pub fn expand_insert_boxes_rec(
                     };
                     expand_insert_boxes_rec(
                         doc,
-                        decode_ctx,
+                        leaf,
                         sub,
                         layer_states,
                         eff_ins_layer,
@@ -1927,11 +1983,7 @@ pub fn expand_insert_boxes_rec(
                 }
                 EntityType::AttributeDefinition(_) => {}
                 _ => {
-                    let raw_bb = match be {
-                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
-                    };
-                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(raw_bb) {
+                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(leaf.leaf(doc, be)) {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                         let mut xmin = f64::INFINITY;
                         let mut ymin = f64::INFINITY;
@@ -1967,7 +2019,7 @@ pub fn expand_insert_boxes_rec(
         }
         if let Some(corners) = attrib_visual_corners_2d_with_font(
             att,
-            decode_ctx,
+            leaf.decode,
             doc_style_primary_font(doc, &att.text_style),
         ) {
             let mut xmin = f64::INFINITY;
@@ -2004,7 +2056,7 @@ pub fn expand_insert_boxes_for_smart_bbox(
     let mut stack = Vec::new();
     expand_insert_boxes_rec(
         doc,
-        &decode_ctx,
+        &BlockLeafBounds { decode: &decode_ctx, shown: None },
         ins,
         layer_states,
         "",
@@ -3214,6 +3266,74 @@ mod leaf_bbox_tests {
         assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
         assert!((bb.2 - 500_120.0).abs() < 1e-9);
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn insert_bbox_drops_conics_with_undefined_ocs_normal() {
+        use acadrust::entities::{Arc, Circle, Ellipse};
+        let insert_bbox = |child: EntityType| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("BLK");
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            doc.block_records.add(br).expect("add block record");
+            let ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
+            exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &ins,
+                &crate::transform::Mat4::IDENTITY,
+                None,
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 16,
+                0,
+            )
+        };
+        let conics = |n: Vector3| {
+            let mut ci = Circle::new();
+            ci.normal = n;
+            ci.radius = 5.0;
+            let mut ar = Arc::new();
+            ar.normal = n;
+            ar.radius = 5.0;
+            ar.end_angle = std::f64::consts::FRAC_PI_2;
+            let mut el = Ellipse::new();
+            el.normal = n;
+            el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = 0.0;
+            el.end_parameter = std::f64::consts::TAU;
+            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)]
+        };
+        let empty = ExactInsertBbox::Computed(None);
+        // The probe and every extractor call these undefined; the INSERT extent must not keep
+        // the +Z fallback geometry that nothing draws or measures.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut c = [0.0, 0.0, 1.0];
+                c[axis] = bad;
+                for e in conics(Vector3::new(c[0], c[1], c[2])) {
+                    assert!(crate::text_decode::entity_has_invalid_coords(&e), "{bad} @{axis}");
+                    assert_eq!(insert_bbox(e), empty, "{bad} @{axis}");
+                }
+            }
+        }
+        // Defined normals (flipped, huge, zero-length +Z default) keep their exact extent.
+        for n in [
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, 0.0, f64::MAX),
+            Vector3::new(0.0, 0.0, 0.0),
+        ] {
+            for e in conics(n) {
+                assert!(!crate::text_decode::entity_has_invalid_coords(&e), "{:?}", n.z);
+                match insert_bbox(e) {
+                    ExactInsertBbox::Computed(Some((x0, _, x1, _))) => {
+                        assert!(x1 - x0 > 4.9 && x0.is_finite() && x1.is_finite(), "{x0}..{x1}")
+                    }
+                    other => panic!("defined conic lost its extent: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
