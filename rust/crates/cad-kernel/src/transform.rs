@@ -564,8 +564,28 @@ pub fn positive_sweep(start: f64, end: f64) -> Option<f64> {
     Some(if delta == 0.0 { TAU } else { delta })
 }
 
+/// Whether an OCS extrusion `normal` names a direction the arbitrary-axis algorithm can use:
+/// every component finite.
+///
+/// Only the direction matters, so a finite magnitude is never range-checked:
+/// [`normalize_ocs_normal`] rescales huge components before normalizing, and a zero-length
+/// normal takes the kernel-wide `+Z` default (the DXF default extrusion). A NaN/Inf component
+/// names no direction at all: [`normalize_ocs_normal`] only falls back to `+Z` there so that a
+/// transform never carries `NaN`, which must not turn an undefined entity into a measured one.
+///
+/// Single defined-geometry rule for every OCS entity whose validity the loader probe
+/// (`entity_has_invalid_coords`) and the extractors share: `CIRCLE`/`ARC`/`ELLIPSE`
+/// ([`crate::entity_geom::conic`]) and `LWPOLYLINE`/`POLYLINE2D`
+/// ([`crate::entity_geom::polyline`]).
+#[inline]
+pub fn ocs_normal_is_defined(normal: &Vector3) -> bool {
+    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite()
+}
+
 /// Normalize a non-zero finite extrusion/normal vector `(nx, ny, nz)` (`len > 1e-12`) to unit length.
 /// Degenerate zero-length (`len <= 1e-12`) or non-finite vectors safely fall back to `+Z`, never producing `NaN`.
+/// The non-finite fallback only keeps transforms NaN-free; whether such an entity is defined
+/// geometry is decided by [`ocs_normal_is_defined`], which rejects it.
 #[inline]
 pub fn normalize_ocs_normal(normal: Vector3) -> Vector3 {
     let (nx, ny, nz) = (normal.x, normal.y, normal.z);

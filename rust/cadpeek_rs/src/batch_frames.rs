@@ -4123,6 +4123,7 @@ pub fn write_frame_cad_files(
         if do_rot { (cos_a, sin_a) } else { (1., 0.) },
     );
     let mut paper_defaults = Vec::new();
+    let mut unresolved = Vec::new();
     let mut ent_boxes: Vec<(Handle, Option<(f64, f64, f64, f64)>, Option<(f64, f64, f64, f64)>)> =
         Vec::with_capacity(layout_ents.len());
     for &e in &layout_ents {
@@ -4151,8 +4152,15 @@ pub fn write_frame_cad_files(
         } else {
             rot_b
         };
+        // An attached attribute can provide a box even when the block body failed.
+        if cad_kernel::as_insert(e).is_some_and(|ins| !blk_bboxes.contains_key(&ins.block_name))
+            || (rot_b.is_none() && matches!(e, EntityType::MText(_) | EntityType::Dimension(_)))
+        {
+            unresolved.push(e);
+        }
         ent_boxes.push((h, rot_b, raw_b));
     }
+    crate::geometry_core::check_unresolved_cad_bounds(&doc_arc, &unresolved)?;
     let inputs = FrameCadInputs {
         path_str: job.path_str,
         doc: &doc_arc,
@@ -4740,6 +4748,9 @@ fn process_single_catalog_file(
             return Err("InputChanged: drawing changed during request".into());
         }
         let project_probe = with_graph.then(|| probe.clone());
+        // The project graph keeps the book-level probe; the catalog row reports its own sheet.
+        let mut probe = probe;
+        probe.project_layout(layout_arg);
         let (catalog, project) = crate::doc_loader::with_request_version(&file_str, version, || {
             let catalog = inspect_doc_rs(&file_str, &doc, probe, layout_arg, auto_rotate);
             let project = project_probe

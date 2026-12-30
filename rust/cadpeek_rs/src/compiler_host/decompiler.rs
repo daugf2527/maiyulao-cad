@@ -977,13 +977,20 @@ struct DimEmitCtx<'a> {
     appearance: Appearance,
     /// `lineweight` / `linetype` options the dimension sets itself.
     stroke: &'a str,
+    /// The dimension's plane faces -Z (`ocs_mirrored`): its OCS angles read
+    /// mirrored in plan view.
+    mirrored: bool,
     entities_json: &'a mut Vec<Value>,
     code: &'a mut String,
 }
 
 fn emit_linear_dim(dl: &acadrust::entities::DimensionLinear, ctx: &mut DimEmitCtx<'_>) -> bool {
     let color_opt = ctx.appearance.js() + ctx.stroke;
-    let rot_deg = dl.rotation.to_degrees().rem_euclid(360.0);
+    // DXF keeps the defining points (10/13/14) in WCS but the rotation (50) in
+    // the dimension's OCS (210). On a -Z plane OCS x is WCS -x, so the OCS angle
+    // θ measures along WCS 180° - θ, the convention of `text_plan_pose`.
+    let ocs_deg = dl.rotation.to_degrees();
+    let rot_deg = if ctx.mirrored { wrap_deg(180.0 - ocs_deg) } else { ocs_deg.rem_euclid(360.0) };
     let theta = if rot_deg > 0.0 && rot_deg < 360.0 {
         rot_deg.to_radians()
     } else {
@@ -1112,23 +1119,47 @@ pub(super) fn decompile_dimension_entity(
     style: &super::decompiler_ext::ExtStyle<'_>,
     entities_json: &mut Vec<Value>,
     code: &mut String,
-) -> bool {
+) -> Result<(), &'static str> {
+    let normal = d.base().normal;
+    let mirrored = ocs_mirrored(normal);
+    let start = entities_json.len();
+    // A tilted dimension is only recorded: its code goes to a scratch buffer.
+    let mut scratch = String::new();
     let mut ctx = DimEmitCtx {
         handle,
         layer,
         appearance: Appearance::new(&d.base().common, style.color),
         stroke: style.stroke,
-        entities_json,
-        code,
+        mirrored: mirrored == Some(true),
+        entities_json: &mut *entities_json,
+        code: if mirrored.is_some() { &mut *code } else { &mut scratch },
     };
+    let ok = dispatch_dimension(d, &mut ctx);
+    if mirrored.is_none() {
+        // `cad.Drawing` writes dimensions in plan view only, and flattening a
+        // tilted one changes what it measures. Its record keeps the stored
+        // values and carries its `normal`, like `curve_to_json`.
+        for rec in &mut entities_json[start..] {
+            rec["normal"] = json!([normal.x, normal.y, normal.z]);
+        }
+        return Err("Dimension(tilted_ocs)");
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err("Dimension(unsupported)")
+    }
+}
+
+fn dispatch_dimension(d: &acadrust::entities::Dimension, ctx: &mut DimEmitCtx<'_>) -> bool {
     match d {
-        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, &mut ctx),
-        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, &mut ctx),
+        acadrust::entities::Dimension::Linear(dl) => emit_linear_dim(dl, ctx),
+        acadrust::entities::Dimension::Aligned(da) => emit_aligned_dim(da, ctx),
         acadrust::entities::Dimension::Radius(dr) => {
-            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, &mut ctx)
+            emit_radial_dim("radius", (dr.angle_vertex, dr.definition_point), dr.leader_length, ctx)
         }
         acadrust::entities::Dimension::Diameter(dd) => {
-            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, &mut ctx)
+            emit_radial_dim("diameter", (dd.center(), dd.angle_vertex), dd.leader_length, ctx)
         }
         acadrust::entities::Dimension::Angular3Pt(da) => {
             super::decompiler_ext::decompile_angular_3pt_dim(
@@ -1136,8 +1167,8 @@ pub(super) fn decompile_dimension_entity(
                 ctx.handle,
                 ctx.layer,
                 (ctx.appearance, ctx.stroke),
-                ctx.entities_json,
-                ctx.code,
+                &mut *ctx.entities_json,
+                &mut *ctx.code,
             )
         }
         _ => false,
@@ -1925,10 +1956,9 @@ fn emit_single_entity(
             if let Some(list) = entities_json.as_mut() {
                 list.extend(tmp);
             }
-            if ok {
-                ctx.emitted_count += 1;
-            } else {
-                ctx.skip("Dimension(unsupported)");
+            match ok {
+                Ok(()) => ctx.emitted_count += 1,
+                Err(reason) => ctx.skip(reason),
             }
         }
         other => {

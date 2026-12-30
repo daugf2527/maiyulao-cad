@@ -61,13 +61,11 @@ Run `tools/list` in your MCP client to see what the installed binary exposes.
 `cad_eval`. To discover the CAD API, call `cad_eval` with
 `{"code":"return cad.dts();"}`.
 
-Earlier releases (`v11.7.0` and prior) defaulted to the seven legacy JSON tools. On either
-build, integrations that call `cad_inspect`, `cad_query`, `cad_measure`,
-`cad_render`, `cad_audit`, `cad_diff`, or `cad_annotate` can pin the legacy
-profile with `"args": ["mcp", "--profile", "core"]`. Replace `core` with
-`aec` for `cad_axes`, `cad_cross_check`, and `cad_overlay_check`; with `mcad` for
-`cad_pmi`; `full` for the core and older utility tools; or `extended` for both the
-utility and domain tools.
+Releases `v11.7.0` and prior defaulted to seven legacy JSON tools. `v13.0.0` removed those tools and the `mcp --profile` switch.
+Removed tools: `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`, `cad_loops`, `cad_stats`, `cad_axes`, `cad_cross_check`, `cad_overlay_check` and `cad_pmi` (all removed in `v13.0.0`).
+Move each call into `cad_eval`: for example, the removed `cad_inspect` becomes `{"code":"return cad.inspect(\"plan.dwg\");"}`.
+Which `cad.*` APIs are stable, and how they are deprecated and removed, is described in the
+[API stability and deprecation policy](https://github.com/daugf2527/maiyulao-cad/blob/main/docs/api_stability.md).
 
 ## Community & Support
 - **交流 QQ 群 / Community QQ Group**: `450053762`

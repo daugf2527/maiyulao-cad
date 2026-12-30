@@ -38,12 +38,22 @@ pub fn loop_area_unavailable_reason(reasons: &[String], existing: Option<String>
 
 impl NormalizedScene {
     /// A drawing-wide unit note may be outside the selected layer or window.
-    /// Its visibility must still agree with the other calibration evidence.
+    /// Only a note from the host can describe the host's insertion units.
+    /// Including occluded text never changes which drawing owns a note.
     pub fn unit_note_texts(&self, include_occluded: bool) -> impl Iterator<Item = &str> {
         self.entities
             .iter()
-            .filter(move |e| include_occluded || !e.occluded_by_wipeout)
+            .filter(move |e| e.source_document_id == 0 && (include_occluded || !e.occluded_by_wipeout))
             .filter_map(|e| e.text.as_deref())
+    }
+
+    /// Keep scale bars, area labels and other witnesses scoped like the unit notes.
+    pub fn host_scale_evidence(
+        &self,
+        bbox: Option<[f64; 4]>,
+        include_occluded: bool,
+    ) -> crate::scale_consensus::SceneScaleEvidence {
+        crate::scale_consensus::SceneScaleEvidence::extract(&self.entities, bbox, include_occluded, true)
     }
 }
 
@@ -55,9 +65,7 @@ impl CachedAllLoops {
             bbox.is_some(),
         );
         let samples = scene.dim_samples_view(bbox);
-        let evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-            &scene.entities, bbox, include_occluded, false,
-        );
+        let evidence = scene.host_scale_evidence(bbox, include_occluded);
         let units = &scene.units;
         let (resolved_to_m, calibrated_scale, scale_source, mut reason, warn) =
             crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
@@ -75,7 +83,7 @@ impl CachedAllLoops {
         let model = scene.is_model_space;
         let scale_zones = if model && reason.as_deref() == Some("multi_scale_modelspace") {
             crate::compute_scale_zones_for_loops(
-                &samples, &self.rows, units.insunits_code, units.to_meters, &vote, area_scale,
+                &samples, &self.rows, units.insunits_code, units.to_meters, &vote, scale_arg,
             )
         } else {
             Vec::new()

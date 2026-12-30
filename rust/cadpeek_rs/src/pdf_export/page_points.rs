@@ -13,10 +13,10 @@ use cad_kernel::KernelMat2D;
 use krilla::geom::{PathBuilder, Transform};
 use kurbo::{CubicBez, ParamCurveArea, Point};
 
-pub(super) const STEPS_PER_PT: f64 = 1000.0;
+pub(crate) const STEPS_PER_PT: f64 = 1000.0;
 
 /// How far the area of a closed shape in the PDF may be from the area of the shape.
-pub(super) const AREA_TOLERANCE: f64 = 1e-3;
+pub(crate) const AREA_TOLERANCE: f64 = 1e-3;
 
 /// How to write the points of one shape.
 #[derive(Debug, Clone, Copy, PartialEq)]

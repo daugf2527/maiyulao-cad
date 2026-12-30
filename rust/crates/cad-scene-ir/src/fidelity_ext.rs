@@ -25,6 +25,11 @@ pub use cad_kernel::request_ctx::{
     ExternalXrefsGuard,
 };
 
+mod proxy_annotation;
+pub use proxy_annotation::{
+    cap_proxy_text_height, should_skip_proxy_stub_text, ProxyAnnotation, ProxyAnnotations,
+};
+
 /// Default maximum recursion depth when resolving nested external references.
 pub const DEFAULT_XREF_MAX_DEPTH: usize = 4;
 
@@ -150,6 +155,12 @@ fn is_allowed_xref_extension(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("dwt")
         })
         .unwrap_or(false)
+}
+
+fn is_allowed_underlay_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ["pdf", "dwf", "dwfx", "dgn"].iter().any(|known| ext.eq_ignore_ascii_case(known)))
 }
 
 fn is_allowed_image_extension(path: &Path) -> bool {
@@ -448,6 +459,12 @@ pub fn resolve_xref_path_with_policy(
 pub fn resolve_xref_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
     let policy = current_xref_sandbox_policy(parent_path);
     resolve_xref_path_with_policy(raw_path, parent_path, &policy)
+}
+
+/// Resolve the file of a PDF, DWF or DGN underlay by the same rules as an external reference.
+pub fn resolve_external_underlay_path(raw_path: &str, parent_path: &Path) -> Option<PathBuf> {
+    let policy = current_xref_sandbox_policy(parent_path);
+    resolve_external_path_inner(raw_path, parent_path, &policy, is_allowed_underlay_extension).ok()
 }
 
 /// Resolve an attached raster `IMAGE` path against `parent_path`, honoring `CADPEEK_XREF_SANDBOX`
