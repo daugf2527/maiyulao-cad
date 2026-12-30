@@ -279,10 +279,10 @@ return d.save("sources.dxf");
     assert_eq!(sources, expected);
 }
 
-/// Tracing is a property of the run, decided lazily on the first draw so the
-/// stdlib bootstrap stays host-call free. A first draw with no script frame on
-/// the stack (a bound method run from a promise job) has no line of its own,
-/// but must not switch line attribution off for every draw after it.
+/// Every draw records its own script line, so the stdlib bootstrap stays
+/// host-call free. A first draw with no script frame on the stack (a bound
+/// method run from a promise job) has no line of its own, but must not switch
+/// line attribution off for every draw after it.
 #[test]
 fn draw_saved_keeps_script_lines_after_a_first_draw_without_a_script_frame() {
     let ws = hermetic_tempdir();

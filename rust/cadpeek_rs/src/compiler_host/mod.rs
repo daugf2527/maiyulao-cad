@@ -129,7 +129,6 @@ const NATIVE_METHODS: &[&str] = &[
     "sourceLine",
     "checkHatch",
     "checkLineweight",
-    "traceEnabled",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -626,8 +625,6 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            // Run-level, so the stdlib can decide line tracing on its first draw.
-            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
@@ -985,7 +982,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled" | "checkHatch" | "checkLineweight") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }

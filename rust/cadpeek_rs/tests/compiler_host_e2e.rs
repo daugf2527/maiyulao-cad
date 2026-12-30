@@ -94,6 +94,36 @@ fn drawing_validation_retains_source_for_late_failures() {
     }
 }
 
+/// Untraced runs record each draw's own line, so a first draw run from a promise job
+/// (no script frame) neither borrows a line nor turns attribution off for later draws.
+#[test]
+fn drawing_validation_late_failure_lines_survive_a_frameless_first_draw() {
+    let ws = temp_ws();
+    let cases = [
+        (
+            "await Promise.resolve().then(d.line.bind(d, [0, 0], [10, 0]));\nd.add({type:'circle',center:[0,0],radius:-1});",
+            Some("entities[1]: radius must be positive (script line 3)"),
+        ),
+        (
+            "await Promise.resolve().then(d.add.bind(d, {type:'circle',center:[0,0],radius:-1}));\nd.line([0, 0], [0, 10]);",
+            None,
+        ),
+    ];
+    for (body, expected) in cases {
+        let code = format!("const d = new cad.Drawing();\n{body}\nd.save('late.dxf');");
+        let err = eval_cad_script(&code, &opts_in(ws.path())).unwrap_err();
+        let message = err["message"].as_str().unwrap();
+        match expected {
+            Some(text) => assert!(message.contains(text), "{err}"),
+            None => {
+                assert!(message.contains("entities[0]: radius must be positive"), "{err}");
+                assert!(!message.contains("script line"), "{err}");
+            }
+        }
+        assert!(!ws.path().join("late.dxf").exists());
+    }
+}
+
 /// Entities read from a drawing can be added to another one without renaming their fields (#243).
 #[test]
 fn e2e_read_fields_can_be_drawn_again() {
