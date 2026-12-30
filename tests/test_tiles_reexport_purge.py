@@ -169,3 +169,24 @@ def test_tampered_tilemap_cannot_reach_outside_the_export(work):
     }))
     _render(_corners(work / "b.dxf"), out, "--max-zoom", "1")
     assert outside.read_bytes() == b"x"
+
+
+def test_unremovable_stale_tile_is_a_registered_degradation(work):
+    out = work / "tiles"
+    _render(_grid(work / "a.dxf"), out, "--max-zoom", "2")
+    first = _listed(out)
+    probe = work / "probe"
+    _render(_corners(work / "b.dxf"), probe, "--max-zoom", "2")
+    culled = sorted(first - _listed(probe))
+    assert culled, "the corner drawing must cull a tile the grid drawing wrote"
+    squatter = out / culled[0]
+    squatter.unlink()
+    squatter.mkdir()
+    (squatter / "keep").write_text("never descended into")
+
+    second = _render(_corners(work / "b.dxf"), out, "--max-zoom", "2")
+    assert second["degraded"] is True
+    assert second["degraded_reasons"] == ["stale_tile_outputs_not_purged(1)"]
+    codes = [h["reason_code"] for h in second["degraded_hints"]]
+    assert codes == ["stale_tile_outputs_not_purged"], "must not fall back to unclassified"
+    assert (squatter / "keep").read_text() == "never descended into"
