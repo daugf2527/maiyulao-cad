@@ -240,7 +240,8 @@ export const api = {
       { layout, ...(handles !== undefined ? { handles: handles.join(',') } : {}) },
       signal,
     ),
-  measure: (id: string, layout: string, signal: AbortSignal) => get<Measure>(`/docs/${id}/measure`, { layout }, signal),
+  measure: (id: string, layout: string, signal: AbortSignal, fast = false) =>
+    get<Measure>(`/docs/${id}/measure`, fast ? { layout, fast: '1' } : { layout }, signal),
   rooms: async (id: string, layout: string, signal: AbortSignal): Promise<Rooms> => {
     const query = new URLSearchParams({ layout }).toString()
     if (canBinaryPick()) {

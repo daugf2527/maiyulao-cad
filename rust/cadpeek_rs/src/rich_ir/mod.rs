@@ -19,6 +19,7 @@ pub mod normalize;
 mod origins;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
+mod underlay;
 
 use origins::Origins;
 use std::collections::{BTreeMap, HashMap};
@@ -683,7 +684,6 @@ pub struct RichSceneIR {
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
-    pub has_underlay: bool,
     pub viewport_rendered: bool,
     pub(crate) wide_dash_fallbacks: normalize::WideDashFallbacks,
     pub unsupported_count: usize,

@@ -1596,13 +1596,16 @@ class Drawing {
 
   table(at, cells, opts) {
     const o = opts || {};
-    __checkKeys("table", opts, ["row_height", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("table", opts, ["row_height", "row_heights", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "table",
       at: __checkPt(at, "table.at"),
       cells: cells,
-      row_height: __checkPos(o.row_height, "table.row_height"),
     };
+    if (Array.isArray(o.row_heights)) {
+      if (o.row_height !== undefined) throw new CoachError("COACH_INVALID_OPTIONS", "table() takes row_height or row_heights, not both", { actual: { row_height: o.row_height, row_heights: o.row_heights } });
+      ent.row_heights = o.row_heights;
+    } else ent.row_height = __checkPos(o.row_height, "table.row_height");
     if (Array.isArray(o.column_widths)) ent.column_widths = o.column_widths;
     else ent.column_width = __checkPos(o.column_width, "table.column_width");
     if (o.text_height !== undefined) ent.text_height = __checkPos(o.text_height, "table.text_height");

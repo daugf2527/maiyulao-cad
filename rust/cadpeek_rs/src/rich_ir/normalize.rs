@@ -21,6 +21,7 @@ pub(crate) use wide_dash::WideDashFallbacks;
 
 use super::origins::{OriginPath, Sources};
 pub(crate) use super::origins::PdfPrimitives;
+use super::underlay::{self, PageKey, UnderlayPage, UnderlayPages, MAX_TOTAL_RASTER_DECODED_BYTES};
 use super::{
     explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
     ResolvedColor, RichBuildOptions,
@@ -38,9 +39,9 @@ use crate::render::{
 use crate::scene_ir::SceneMat2D;
 use crate::{
     build_layer_states, build_text_style_map, cad_text_has_underline,
-    compute_block_bboxes_with_xclip,
+    compute_block_bboxes_with_shown,
     detect_ucs_deg, entity_bbox_rotated_indexed, entity_is_visible,
-    expand_insert_boxes_for_smart_bbox, is_finite_box,
+    is_finite_box,
     resolve_active_layout, resolve_style_wf_h, resolve_table_cell_text,
     rot_xy, text_anchor_ocs, LayerState, SmartBBoxResult,
 };
@@ -52,8 +53,9 @@ use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
 };
 use crate::transform::Mat4;
+use cad_scene_ir::underlay::{clip_boundary, clip_is_inverted, page_to_owner};
 use acadrust::entities::hatch::HatchStyleType;
-use acadrust::entities::{AttributeEntity, LwPolyline};
+use acadrust::entities::{AttributeEntity, LwPolyline, Underlay, UnderlayType};
 use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
@@ -96,7 +98,7 @@ pub struct PreparedLayout<'a> {
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
-    pub has_underlay: bool,
+    pub(super) underlay_pages: UnderlayPages,
     /// Unpadded robust smart bounding box `(xmin, ymin, xmax, ymax)` in UCS-rotated space.
     pub smart_bbox: Option<(f64, f64, f64, f64)>,
     spatial_cache: Arc<std::sync::OnceLock<PreparedSpatialCache>>,
@@ -119,7 +121,6 @@ struct CachedPreparedArtifact {
     visible_entities: usize,
     visible_texts: usize,
     has_image: bool,
-    has_underlay: bool,
     smart_bbox: Option<(f64, f64, f64, f64)>,
     spatial_cache: Arc<std::sync::OnceLock<PreparedSpatialCache>>,
 }
@@ -202,7 +203,7 @@ impl<'a> PreparedLayout<'a> {
                     visible_entities: cached.visible_entities,
                     visible_texts: cached.visible_texts,
                     has_image: cached.has_image,
-                    has_underlay: cached.has_underlay,
+                    underlay_pages: UnderlayPages::new(),
                     smart_bbox: cached.smart_bbox,
                     spatial_cache: Arc::clone(&cached.spatial_cache),
                 });
@@ -210,6 +211,10 @@ impl<'a> PreparedLayout<'a> {
         }
         let prep = Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
             .map_err(crate::CadError::from)?;
+        if !prep.underlay_pages.is_empty() {
+            // Attached files change without the drawing, or turn up later.
+            return Ok(prep);
+        }
         let stored = Arc::new(CachedPreparedArtifact {
             doc_weak: Arc::downgrade(doc),
             path_key,
@@ -227,7 +232,6 @@ impl<'a> PreparedLayout<'a> {
             visible_entities: prep.visible_entities,
             visible_texts: prep.visible_texts,
             has_image: prep.has_image,
-            has_underlay: prep.has_underlay,
             smart_bbox: prep.smart_bbox,
             spatial_cache: Arc::clone(&prep.spatial_cache),
         });
@@ -292,7 +296,6 @@ impl<'a> PreparedLayout<'a> {
         let rad = -ucs_deg.to_radians();
         let (cos_a, sin_a) = (rad.cos(), rad.sin());
         let xclip_index = crate::scene_ir::build_xclip_index(doc);
-        let blk_bboxes = compute_block_bboxes_with_xclip(doc, &layer_states, Some(&xclip_index));
         let key = path.to_string_lossy();
         let resolved_xrefs = if let Some(version) = crate::doc_loader::request_host_version(&key) {
             let host = crate::scene_ir::scene_host_path(path);
@@ -311,8 +314,12 @@ impl<'a> PreparedLayout<'a> {
         } else {
             resolve_xrefs_rs(doc, path, 4)
         };
+        let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
+        let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
+        let shown = |e: &EntityType| local.of(e);
+        let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
-            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs)
+            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
         } else {
             HashMap::new()
         };
@@ -327,7 +334,6 @@ impl<'a> PreparedLayout<'a> {
         let mut box_is_text = Vec::new();
         let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
         let mut has_image = false;
-        let mut has_underlay = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         for &e in &ordered_ents {
@@ -348,7 +354,6 @@ impl<'a> PreparedLayout<'a> {
             match e {
                 EntityType::Text(_) | EntityType::MText(_) => visible_texts += 1,
                 EntityType::RasterImage(_) => has_image = true,
-                EntityType::Underlay(_) => has_underlay = true,
                 _ => {}
             }
             if need_bbox {
@@ -387,9 +392,14 @@ impl<'a> PreparedLayout<'a> {
                         continue;
                     }
                 }
-                if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
+                let page_box = underlay::shown_bounds(&underlay_pages, doc, e, path, |x, y| {
+                    let (x, y) = anno.apply(x, y);
+                    if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
+                });
+                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(
                     doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                ) {
+                ), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
+                if let Some(eb) = eb_opt {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
                 }
@@ -408,6 +418,7 @@ impl<'a> PreparedLayout<'a> {
                         blk_bboxes: &blk_bboxes,
                         xref_names_lower: &xref_names_lower,
                         rot: Rotation2D { do_rot, cos_a, sin_a },
+                        shown: Some(&shown),
                     },
                     &ordered_ents,
                     &mut boxes,
@@ -447,7 +458,7 @@ impl<'a> PreparedLayout<'a> {
             visible_entities,
             visible_texts,
             has_image,
-            has_underlay,
+            underlay_pages,
             smart_bbox,
             spatial_cache: Arc::new(std::sync::OnceLock::new()),
         })
@@ -609,6 +620,8 @@ struct BboxScanCtx<'a> {
     blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
     xref_names_lower: &'a HashSet<String>,
     rot: Rotation2D,
+    /// Measures the leaves whose extent the drawing does not store, such as attached PDF pages.
+    shown: Option<crate::geometry_core::ShownBounds<'a>>,
 }
 
 #[derive(Clone, Copy)]
@@ -632,7 +645,10 @@ fn expand_sparse_inserts_into_boxes(
         blk_bboxes,
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
+        shown,
     } = *ctx;
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -654,14 +670,18 @@ fn expand_sparse_inserts_into_boxes(
             }
             if xclip_index.get(ins).is_none() {
                 let before = expanded.len();
-                expand_insert_boxes_for_smart_bbox(
+                crate::geometry_core::expand_insert_boxes_rec(
                     doc,
+                    &leaf,
                     ins,
                     layer_states,
+                    "",
+                    cad_kernel::KernelMat2D::identity(),
                     cos_a,
                     sin_a,
                     do_rot,
                     0,
+                    &mut Vec::new(),
                     &mut expanded,
                 );
                 if expanded.len() > before {
@@ -828,6 +848,112 @@ fn tessellate_wide_lwpolyline_world(
     out
 }
 
+/// Adjust inspect entity boxes for resolved XREFs and PDF underlays (matching `PreparedLayout::prepare`).
+struct InspectOverlayCtx<'a> {
+    doc: &'a CadDocument,
+    path: &'a Path,
+    layer_states: &'a HashMap<String, LayerState>,
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    eff_blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    xclip_index: &'a crate::scene_ir::XClipIndex,
+    underlay_pages: &'a UnderlayPages,
+    prepared_xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'a>>,
+    anno_scale: &'a str,
+    rot: Rotation2D,
+}
+
+fn adjust_inspect_xref_and_underlay_boxes<'a>(
+    ctx: &InspectOverlayCtx<'a>,
+    ents: &[&'a EntityType],
+    is_ps: bool,
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
+) -> Vec<&'a acadrust::entities::Viewport> {
+    let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+    for &e in ents {
+        if is_ps {
+            if let EntityType::Viewport(vpe) = e {
+                if is_renderable_ps_viewport(vpe) {
+                    ps_viewports.push(vpe);
+                }
+            }
+        }
+        if !entity_is_visible(e, ctx.layer_states) {
+            continue;
+        }
+        let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
+            continue;
+        };
+        if let Some(page_box) = underlay::shown_bounds(ctx.underlay_pages, ctx.doc, e, ctx.path, |x, y| {
+            let (x, y) = anno.apply(x, y);
+            if ctx.rot.do_rot { rot_xy(x, y, ctx.rot.cos_a, ctx.rot.sin_a) } else { (x, y) }
+        }) {
+            boxes.push(page_box);
+            box_is_text.push(false);
+            continue;
+        }
+        let Some(ins) = cad_kernel::as_insert(e) else {
+            continue;
+        };
+        if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
+                ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+            ) {
+                if let Some(pos) = boxes.iter().position(|&b| {
+                    (b.0 - eb.0).abs() < 1e-9
+                        && (b.1 - eb.1).abs() < 1e-9
+                        && (b.2 - eb.2).abs() < 1e-9
+                        && (b.3 - eb.3).abs() < 1e-9
+                }) {
+                    boxes.swap_remove(pos);
+                    if pos < box_is_text.len() {
+                        box_is_text.swap_remove(pos);
+                    }
+                }
+            }
+            if let Some(att_bb) = xref_insert_attrib_only_bbox(
+                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot,
+            ) {
+                boxes.push(att_bb);
+                box_is_text.push(false);
+            }
+            let mut xboxes = Vec::new();
+            collect_prepared_xref_insert_boxes(
+                &XrefBoxWalk {
+                    parent_doc: ctx.doc,
+                    parent_xclip_index: Some(ctx.xclip_index),
+                    xref_map: ctx.prepared_xref_boxes,
+                    rot: ctx.rot,
+                },
+                ins,
+                anno.embedded(),
+                &[],
+                0,
+                &mut xboxes,
+            );
+            if !xboxes.is_empty() {
+                box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+                boxes.extend(xboxes);
+            }
+        } else if !ctx.underlay_pages.is_empty() {
+            if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
+                crate::geometry_core::annotated_entity_bbox(
+                    ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+                ),
+                crate::geometry_core::annotated_entity_bbox(
+                    ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+                ),
+            ) {
+                if old_eb != new_eb {
+                    boxes.push(new_eb);
+                    box_is_text.push(false);
+                }
+            }
+        }
+    }
+    ps_viewports
+}
+
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
 /// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
 #[allow(clippy::too_many_arguments)]
@@ -847,8 +973,23 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
+    let underlay_pages = underlay::load_bounds(doc, path, layer_states, &resolved_xrefs);
+    let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
+    let shown = |e: &EntityType| local.of(e);
+    let owned_blk_bboxes;
+    let eff_blk_bboxes = if !underlay_pages.is_empty() {
+        owned_blk_bboxes = compute_block_bboxes_with_shown(
+            doc,
+            layer_states,
+            Some(xclip_index),
+            Some(&shown),
+        );
+        &owned_blk_bboxes
+    } else {
+        blk_bboxes
+    };
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs)
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages)
     } else {
         HashMap::new()
     };
@@ -857,82 +998,31 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         .map(|x| x.block_name.to_ascii_lowercase())
         .collect();
     let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
-    let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
     let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+    let rot = Rotation2D { do_rot, cos_a, sin_a };
 
-    if !prepared_xref_boxes.is_empty() || is_ps {
-        for &e in ents {
-            if is_ps {
-                if let EntityType::Viewport(vpe) = e {
-                    if is_renderable_ps_viewport(vpe) {
-                        ps_viewports.push(vpe);
-                    }
-                }
-            }
-            if !entity_is_visible(e, layer_states) {
-                continue;
-            }
-            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
-                continue;
-            };
-            if let Some(ins) = cad_kernel::as_insert(e) {
-                if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                    if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
-                        doc,
-                        e,
-                        blk_bboxes,
-                        xclip_index,
-                        &anno,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                    ) {
-                        if let Some(pos) = boxes.iter().position(|&b| {
-                            (b.0 - eb.0).abs() < 1e-9
-                                && (b.1 - eb.1).abs() < 1e-9
-                                && (b.2 - eb.2).abs() < 1e-9
-                                && (b.3 - eb.3).abs() < 1e-9
-                        }) {
-                            boxes.swap_remove(pos);
-                            if pos < box_is_text.len() {
-                                box_is_text.swap_remove(pos);
-                            }
-                        }
-                    }
-                    let rot = Rotation2D { do_rot, cos_a, sin_a };
-                    if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                        doc,
-                        ins,
-                        layer_states,
-                        xclip_index,
-                        &anno,
-                        rot,
-                    ) {
-                        boxes.push(att_bb);
-                        box_is_text.push(false);
-                    }
-                    let mut xboxes = Vec::new();
-                    collect_prepared_xref_insert_boxes(
-                        &XrefBoxWalk {
-                            parent_doc: doc,
-                            parent_xclip_index: Some(xclip_index),
-                            xref_map: &prepared_xref_boxes,
-                            rot,
-                        },
-                        ins,
-                        anno.embedded(),
-                        &[],
-                        0,
-                        &mut xboxes,
-                    );
-                    if !xboxes.is_empty() {
-                        box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                        boxes.extend(xboxes);
-                    }
-                }
-            }
-        }
-    }
+    let ps_viewports = if !prepared_xref_boxes.is_empty() || !underlay_pages.is_empty() || is_ps {
+        adjust_inspect_xref_and_underlay_boxes(
+            &InspectOverlayCtx {
+                doc,
+                path,
+                layer_states,
+                blk_bboxes,
+                eff_blk_bboxes,
+                xclip_index,
+                underlay_pages: &underlay_pages,
+                prepared_xref_boxes: &prepared_xref_boxes,
+                anno_scale: &anno_scale,
+                rot,
+            },
+            ents,
+            is_ps,
+            boxes,
+            box_is_text,
+        )
+    } else {
+        Vec::new()
+    };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
     if visible_entities <= 4 {
         expand_sparse_inserts_into_boxes(
@@ -940,9 +1030,10 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 doc,
                 layer_states,
                 xclip_index,
-                blk_bboxes,
+                blk_bboxes: eff_blk_bboxes,
                 xref_names_lower: &xref_names_lower,
-                rot: Rotation2D { do_rot, cos_a, sin_a },
+                rot,
+                shown: (!underlay_pages.is_empty()).then_some(&shown),
             },
             ents,
             boxes,
@@ -1037,20 +1128,26 @@ struct PreparedXrefBboxNode<'a> {
 }
 
 impl<'a> PreparedXrefBboxNode<'a> {
+    /// `pages` holds the attached PDF pages, so a page inside an external reference, or inside a
+    /// block of one, counts with its whole outline.
     fn build_map(
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
+        pages: &UnderlayPages,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
             let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
-            let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_xclip(
+            let local = underlay::LocalBounds::new(pages, &xr.doc, &xr.resolved_path);
+            let shown = |e: &EntityType| local.of(e);
+            let blk_bboxes = compute_block_bboxes_with_shown(
                 &xr.doc,
                 &eff_layer_states,
                 Some(&xclip_index),
+                Some(&shown),
             );
-            let children = Self::build_map(&eff_layer_states, &xr.children);
+            let children = Self::build_map(&eff_layer_states, &xr.children, pages);
             let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
@@ -1102,7 +1199,12 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             _ => {}
                         }
                     }
-                    let bb_opt = if anno.is_identity() {
+                    let page_box = underlay::shown_bounds(pages, &xr.doc, xe, &xr.resolved_path, |x, y| {
+                        anno.apply(x, y)
+                    });
+                    let bb_opt = if page_box.is_some() {
+                        page_box
+                    } else if anno.is_identity() {
                         crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
                             &xr.doc,
                             xe,
@@ -1114,7 +1216,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             false,
                         )
                     } else {
-                        crate::geometry_core::annotated_entity_bbox(
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
                             &xr.doc,
                             xe,
                             &blk_bboxes,
@@ -1123,7 +1225,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             1.0,
                             0.0,
                             false,
-                        )
+                        ))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));
@@ -1465,39 +1567,60 @@ impl<'a> PreparedRichXref<'a> {
     ) -> Arc<HashMap<String, Arc<Self>>> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
-            let prep_id = *next_prep_id;
-            *next_prep_id += 1;
-            let eff_layer_states =
-                Arc::new(crate::effective_xref_layer_states(parent_layer_states, xr));
-            let (child_lt, child_lt_h) = build_linetype_tables(&xr.doc);
-            for (k, v) in child_lt {
-                merged_linetypes.entry(k).or_insert(v);
-            }
-            let child_complex_lt = build_complex_linetype_map(&xr.doc);
-            let children =
-                Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
-            out.insert(
-                xr.block_name.to_ascii_lowercase(),
-                Arc::new(Self {
-                    prep_id,
-                    xref: xr,
-                    eff_layer_states,
-                    sort_index: Arc::new(SortOrderIndex::build(&xr.doc)),
-                    text_styles: Arc::new(xr.text_styles.clone()),
-                    text_style_fonts: Arc::new(build_text_style_font_map(&xr.doc)),
-                    xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
-                    anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
-                    lt_by_handle: Arc::new(child_lt_h),
-                    linked_mtext_col_widths: Arc::new(
-                        super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
-                    ),
-                    complex_linetypes: Arc::new(child_complex_lt),
-                    proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
-                    children,
-                }),
-            );
+            let prep = Self::build(parent_layer_states, xr, merged_linetypes, next_prep_id);
+            out.insert(xr.block_name.to_ascii_lowercase(), Arc::new(prep));
         }
         Arc::new(out)
+    }
+
+    fn build(
+        parent_layer_states: &HashMap<String, LayerState>,
+        xr: &'a ResolvedXref,
+        merged_linetypes: &mut HashMap<String, Vec<f64>>,
+        next_prep_id: &mut usize,
+    ) -> Self {
+        let prep_id = *next_prep_id;
+        *next_prep_id += 1;
+        let eff_layer_states = Arc::new(crate::effective_xref_layer_states(parent_layer_states, xr));
+        let (child_lt, child_lt_h) = build_linetype_tables(&xr.doc);
+        for (k, v) in child_lt {
+            merged_linetypes.entry(k).or_insert(v);
+        }
+        let child_complex_lt = build_complex_linetype_map(&xr.doc);
+        let children =
+            Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
+        Self {
+            prep_id,
+            xref: xr,
+            eff_layer_states,
+            sort_index: Arc::new(SortOrderIndex::build(&xr.doc)),
+            text_styles: Arc::new(xr.text_styles.clone()),
+            text_style_fonts: Arc::new(build_text_style_font_map(&xr.doc)),
+            xclip_index: Arc::new(crate::scene_ir::build_xclip_index(&xr.doc)),
+            anno_active_scale_name: cad_enablers::document_annotation_scale(&xr.doc).name,
+            lt_by_handle: Arc::new(child_lt_h),
+            linked_mtext_col_widths: Arc::new(
+                super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
+            ),
+            complex_linetypes: Arc::new(child_complex_lt),
+            proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
+            children,
+        }
+    }
+
+    /// The pages of attached PDF files. They are drawn like external references.
+    fn build_pages(
+        pages: &'a UnderlayPages,
+        merged_linetypes: &mut HashMap<String, Vec<f64>>,
+        next_prep_id: &mut usize,
+    ) -> HashMap<PageKey, (&'a UnderlayPage, Arc<Self>)> {
+        let mut out = HashMap::new();
+        for (key, page) in pages {
+            let Some(page) = page else { continue };
+            let prep = Self::build(&HashMap::new(), &page.content, merged_linetypes, next_prep_id);
+            out.insert(key.clone(), (page, Arc::new(prep)));
+        }
+        out
     }
 
     fn collect_flat<'b>(
@@ -1523,6 +1646,10 @@ struct HatchBodyMeta<'w> {
     world: &'w cad_kernel::transform::Mat4,
 }
 
+fn placed_xy(world: &Mat4, points: &[Vector3]) -> Vec<[f64; 2]> {
+    points.iter().map(|p| world.apply_xyz_xy(p.x, p.y, p.z).into()).collect()
+}
+
 struct RichBuildCtx<'a> {
     curves: crate::curve_cache::CurveCache,
     doc: &'a CadDocument,
@@ -1533,6 +1660,7 @@ struct RichBuildCtx<'a> {
     text_styles: Arc<HashMap<String, (f64, f64)>>,
     text_style_fonts: Arc<HashMap<String, (String, String)>>,
     xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
+    underlay_pages: HashMap<PageKey, (&'a UnderlayPage, Arc<PreparedRichXref<'a>>)>,
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
     lt_by_handle: Arc<HashMap<Handle, String>>,
@@ -1540,6 +1668,7 @@ struct RichBuildCtx<'a> {
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
+    in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
@@ -2068,7 +2197,7 @@ impl<'a> RichBuildCtx<'a> {
         if !img.is_visible() {
             return;
         }
-        if self.decode_rasters && self.try_emit_decoded_raster(img, mat, alpha_u8, style_id, clip_id) {
+        if self.decode_rasters && self.emit_raster_quad(img, mat, alpha_u8, style_id, clip_id) {
             return;
         }
 
@@ -2174,8 +2303,9 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
-    /// Decodes a shown `IMAGE` into a `RasterQuad`; `false` when it cannot (missing file, budget, bad quad).
-    fn try_emit_decoded_raster(
+    /// Draw the pixels of `img`. False when they cannot be found or decoded, and the caller
+    /// draws the placeholder instead.
+    fn emit_raster_quad(
         &mut self,
         img: &acadrust::entities::RasterImage,
         mat: SceneMat2D,
@@ -2183,33 +2313,10 @@ impl<'a> RichBuildCtx<'a> {
         style_id: StyleId,
         clip_id: Option<u32>,
     ) -> bool {
-        const MAX_TOTAL_RASTER_DECODED_BYTES: usize = 384 * 1024 * 1024;
-        let Some(spec) =
-            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
-        else {
+        let Some(spec) = self.raster_quad_spec(img, mat, alpha_u8) else {
             return false;
         };
-        let decoded_opt = if let Some(cached) = self.raster_cache.get(&spec.resolved_path) {
-            cached.clone()
-        } else if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
-            self.raster_cache.insert(spec.resolved_path.clone(), None);
-            None
-        } else {
-            let loaded = raster_vpclip::decode_raster_image_safe(&spec.resolved_path)
-                .ok()
-                .map(Arc::new);
-            if let Some(ref d) = loaded {
-                let bytes = d
-                    .rgba_premul
-                    .len()
-                    .saturating_add(d.raw_jpeg.as_ref().map_or(0, |b| b.len()));
-                self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(bytes);
-            }
-            self.raster_cache
-                .insert(spec.resolved_path.clone(), loaded.clone());
-            loaded
-        };
-        let Some(decoded) = decoded_opt else {
+        let Some(decoded) = self.decoded_raster(&spec.resolved_path) else {
             return false;
         };
         self.raster_quads += 1;
@@ -2220,6 +2327,42 @@ impl<'a> RichBuildCtx<'a> {
             clip_id,
         })));
         true
+    }
+
+    /// Where `img` is drawn. An image of an attached PDF page names pixels that are already in
+    /// memory; every other name is looked up as a file.
+    fn raster_quad_spec(
+        &self,
+        img: &acadrust::entities::RasterImage,
+        mat: SceneMat2D,
+        alpha_u8: u8,
+    ) -> Option<raster_vpclip::RasterQuadSpec> {
+        let of_page = self.in_underlay_page
+            && img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
+            && matches!(self.raster_cache.get(Path::new(&img.file_path)), Some(Some(_)));
+        if of_page {
+            raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
+        } else {
+            raster_vpclip::build_raster_quad_spec(self.doc, img, self.parent_path, mat, alpha_u8)
+        }
+    }
+
+    /// The pixels of the image at `path`, decoded once per layout. Once the decoded images hold
+    /// [`MAX_TOTAL_RASTER_DECODED_BYTES`], images not yet read are left out.
+    fn decoded_raster(&mut self, path: &Path) -> Option<Arc<raster_vpclip::DecodedRasterImage>> {
+        if let Some(cached) = self.raster_cache.get(path) {
+            return cached.clone();
+        }
+        let loaded = if self.raster_decoded_bytes >= MAX_TOTAL_RASTER_DECODED_BYTES {
+            None
+        } else {
+            raster_vpclip::decode_raster_image_safe(path).ok().map(Arc::new)
+        };
+        if let Some(decoded) = &loaded {
+            self.raster_decoded_bytes = self.raster_decoded_bytes.saturating_add(decoded.held_bytes());
+        }
+        self.raster_cache.insert(path.to_path_buf(), loaded.clone());
+        loaded
     }
 
     fn emit_ole2frame_fallback(
@@ -3165,98 +3308,10 @@ impl<'a> RichBuildCtx<'a> {
                 let ib = xref.doc.header.model_space_insertion_base;
                 let eff_mat = eff_mat.mul(&Mat4::translation(-ib.x, -ib.y, -ib.z));
 
-                let old_doc = self.doc;
                 let old_origin = self.origin_path;
                 self.origin_path = self.sources.xref(old_origin, prep.prep_id, xref);
-                let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
-                let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
-                let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
-                self.vp_frozen_layers = old_frozen
-                    .iter()
-                    .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
-                    .collect();
-                let old_overrides = std::mem::take(&mut self.vp_layer_overrides);
-                if !old_overrides.is_empty() {
-                    self.vp_layer_overrides = (*prep.eff_layer_states).clone();
-                    for (key, value) in &old_overrides {
-                        if let Some(child) = key.strip_prefix(&prefix) {
-                            self.vp_layer_overrides.insert(child.to_owned(), value.clone());
-                        }
-                    }
-                }
-                let old_decode_ctx =
-                    std::mem::replace(&mut self.decode_ctx, Arc::clone(&xref.decode_ctx));
-                let old_ls = std::mem::replace(&mut self.layer_states, Arc::clone(&prep.eff_layer_states));
-                let old_sort = std::mem::replace(&mut self.sort_index, Arc::clone(&prep.sort_index));
-                let old_ts = std::mem::replace(&mut self.text_styles, Arc::clone(&prep.text_styles));
-                let old_ts_fonts =
-                    std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
-                let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
-                let old_linked_col_w = std::mem::replace(
-                    &mut self.linked_mtext_col_widths,
-                    Arc::clone(&prep.linked_mtext_col_widths),
-                );
-                let old_complex_lt =
-                    std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
-                let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
-                let old_xclip_index =
-                    std::mem::replace(&mut self.xclip_index, Arc::clone(&prep.xclip_index));
-                let old_anno_scale = std::mem::replace(
-                    &mut self.anno_active_scale_name,
-                    prep.anno_active_scale_name.clone(),
-                );
-                let old_proxy_banners =
-                    std::mem::replace(&mut self.proxy_banners, prep.proxy_banners.clone());
-                let old_lt_scale = self.global_lt_scale;
-                let old_in_xref = std::mem::replace(&mut self.in_xref, true);
-
-                self.doc = &xref.doc;
-                self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
-
-                if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
-                    let mut child_stack = Vec::new();
-                    let ordered = self.sort_index.handle_view(mbr.handle, &mbr.entity_handles);
-                    for &h in ordered.iter() {
-                        if let Some(xe) = xref.doc.get_entity(h) {
-                            self.visit_entity(
-                                xe,
-                                WalkCtx {
-                                    mat: &eff_mat,
-                                    parent_color,
-                                    parent_lt,
-                                    parent_layer,
-                                    clip_id,
-                                    depth: depth + 1,
-                                },
-                                &mut child_stack,
-                            );
-                        } else {
-                            self.skipped(h.value(), "UNKNOWN", "missing_block_child");
-                        }
-                    }
-                } else {
-                    skip_block("missing_xref_model_space");
-                }
-
-                self.doc = old_doc;
+                self.visit_attached_model_space(&prep, WalkCtx { mat: &eff_mat, ..ctx });
                 self.origin_path = old_origin;
-                self.parent_path = old_path;
-                self.vp_frozen_layers = old_frozen;
-                self.vp_layer_overrides = old_overrides;
-                self.decode_ctx = old_decode_ctx;
-                self.layer_states = old_ls;
-                self.sort_index = old_sort;
-                self.text_styles = old_ts;
-                self.text_style_fonts = old_ts_fonts;
-                self.lt_by_handle = old_lt_h;
-                self.linked_mtext_col_widths = old_linked_col_w;
-                self.complex_linetypes = old_complex_lt;
-                self.xref_map = old_xref_map;
-                self.xclip_index = old_xclip_index;
-                self.anno_active_scale_name = old_anno_scale;
-                self.proxy_banners = old_proxy_banners;
-                self.global_lt_scale = old_lt_scale;
-                self.in_xref = old_in_xref;
                 return;
             }
         }
@@ -3292,6 +3347,88 @@ impl<'a> RichBuildCtx<'a> {
             }
         }
         stack.pop();
+    }
+
+    /// Draw the model space of another drawing with its own tables, `ctx.mat` placing it.
+    fn visit_attached_model_space(&mut self, prep: &Arc<PreparedRichXref<'a>>, ctx: WalkCtx<'_>) {
+        let xref = prep.xref;
+        let old_doc = self.doc;
+        let old_path = std::mem::replace(&mut self.parent_path, &xref.resolved_path);
+        let prefix = format!("{}|", xref.block_name.to_ascii_lowercase());
+        let old_frozen = std::mem::take(&mut self.vp_frozen_layers);
+        self.vp_frozen_layers = old_frozen
+            .iter()
+            .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let old_overrides = std::mem::take(&mut self.vp_layer_overrides);
+        if !old_overrides.is_empty() {
+            self.vp_layer_overrides = (*prep.eff_layer_states).clone();
+            for (key, value) in &old_overrides {
+                if let Some(child) = key.strip_prefix(&prefix) {
+                    self.vp_layer_overrides.insert(child.to_owned(), value.clone());
+                }
+            }
+        }
+        let old_decode_ctx = std::mem::replace(&mut self.decode_ctx, Arc::clone(&xref.decode_ctx));
+        let old_ls = std::mem::replace(&mut self.layer_states, Arc::clone(&prep.eff_layer_states));
+        let old_sort = std::mem::replace(&mut self.sort_index, Arc::clone(&prep.sort_index));
+        let old_ts = std::mem::replace(&mut self.text_styles, Arc::clone(&prep.text_styles));
+        let old_ts_fonts =
+            std::mem::replace(&mut self.text_style_fonts, Arc::clone(&prep.text_style_fonts));
+        let old_lt_h = std::mem::replace(&mut self.lt_by_handle, Arc::clone(&prep.lt_by_handle));
+        let old_linked_col_w = std::mem::replace(
+            &mut self.linked_mtext_col_widths,
+            Arc::clone(&prep.linked_mtext_col_widths),
+        );
+        let old_complex_lt =
+            std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
+        let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
+        let old_xclip_index = std::mem::replace(&mut self.xclip_index, Arc::clone(&prep.xclip_index));
+        let old_anno_scale = std::mem::replace(
+            &mut self.anno_active_scale_name,
+            prep.anno_active_scale_name.clone(),
+        );
+        let old_proxy_banners =
+            std::mem::replace(&mut self.proxy_banners, prep.proxy_banners.clone());
+        let old_lt_scale = self.global_lt_scale;
+        let old_in_xref = std::mem::replace(&mut self.in_xref, true);
+
+        self.doc = &xref.doc;
+        self.global_lt_scale = xref.doc.header.linetype_scale.abs().max(1e-4);
+
+        if let Some(mbr) = xref.doc.block_records.get("*Model_Space") {
+            let mut child_stack = Vec::new();
+            let ordered = self.sort_index.handle_view(mbr.handle, &mbr.entity_handles);
+            for &h in ordered.iter() {
+                if let Some(xe) = xref.doc.get_entity(h) {
+                    self.visit_entity(xe, WalkCtx { depth: ctx.depth + 1, ..ctx }, &mut child_stack);
+                } else {
+                    self.skipped(h.value(), "UNKNOWN", "missing_block_child");
+                }
+            }
+        } else {
+            crate::cad_trace!("render.block_skip", "path"=>self.trace_path,
+                "reason"=>"missing_xref_model_space");
+        }
+
+        self.doc = old_doc;
+        self.parent_path = old_path;
+        self.vp_frozen_layers = old_frozen;
+        self.vp_layer_overrides = old_overrides;
+        self.decode_ctx = old_decode_ctx;
+        self.layer_states = old_ls;
+        self.sort_index = old_sort;
+        self.text_styles = old_ts;
+        self.text_style_fonts = old_ts_fonts;
+        self.lt_by_handle = old_lt_h;
+        self.linked_mtext_col_widths = old_linked_col_w;
+        self.complex_linetypes = old_complex_lt;
+        self.xref_map = old_xref_map;
+        self.xclip_index = old_xclip_index;
+        self.anno_active_scale_name = old_anno_scale;
+        self.proxy_banners = old_proxy_banners;
+        self.global_lt_scale = old_lt_scale;
+        self.in_xref = old_in_xref;
     }
 
     fn visit_entity(
@@ -5634,6 +5771,118 @@ impl<'a> RichBuildCtx<'a> {
                 }
     }
 
+    /// Draw what an underlay shows of its page and the edge of that part.
+    fn emit_underlay(&mut self, underlay: &Underlay, ctx: &EmitCtx<'_>) {
+        if underlay.underlay_type != UnderlayType::Pdf {
+            return self.emit_compiled_underlay(underlay, ctx);
+        }
+        let page = underlay::find(&self.underlay_pages, self.doc, underlay, self.parent_path).cloned();
+        if underlay::is_on(underlay) {
+            if let Some((_, prep)) = &page {
+                self.emit_underlay_page(underlay, prep, ctx);
+            }
+            if !page.as_ref().is_some_and(|(page, _)| page.complete) {
+                self.note_unsupported("UNDERLAY");
+            }
+        }
+        let outline = match &page {
+            Some((page, _)) => page.outline(underlay),
+            None => clip_boundary(underlay).unwrap_or_default(),
+        };
+        if outline.is_empty() {
+            return self.skip_entity(ctx.e, "no_underlay_primitives");
+        }
+        self.primitives.push(RichPrimitive::StrokePolyline {
+            pts: placed_xy(&ctx.world, &outline),
+            closed: true,
+            style: ctx.style_id,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: true,
+            explicit_dash_px: None,
+            bezier_cubics: None,
+            clip_id: ctx.clip_id,
+        });
+    }
+
+    fn emit_underlay_page(
+        &mut self,
+        underlay: &Underlay,
+        prep: &Arc<PreparedRichXref<'a>>,
+        ctx: &EmitCtx<'_>,
+    ) {
+        let mut clip_id = ctx.clip_id;
+        if let Some(boundary) = clip_boundary(underlay) {
+            clip_id = Some(self.clips.len() as u32);
+            self.clips.push(ClipRegion {
+                polygon_world: placed_xy(&ctx.world, &boundary),
+                inverted: clip_is_inverted(underlay),
+                parent_clip: ctx.clip_id,
+            });
+        }
+        let to_inches = 1.0 / underlay::MM_PER_INCH;
+        let mat = ctx.world
+            .mul(&page_to_owner(underlay))
+            .mul(&Mat4::scale(to_inches, to_inches, to_inches));
+        // All of the page belongs to the underlay, not to handles of a document that no file has.
+        let origin = std::mem::replace(&mut self.origin_path, OriginPath::Off);
+        let alpha = std::mem::replace(&mut self.parent_alpha, ctx.alpha_u8);
+        // Dashes are part of the page. No viewport adjusts them.
+        let dash_scale = SceneMat2D::projected(mat).scale_est();
+        let lt_scale = std::mem::replace(&mut self.vp_lt_scale, dash_scale);
+        let in_underlay = std::mem::replace(&mut self.in_underlay_page, true);
+        self.visit_attached_model_space(prep, WalkCtx {
+            mat: &mat,
+            parent_color: ctx.eff_color,
+            parent_lt: &ctx.lt_name,
+            parent_layer: ctx.eff_layer,
+            clip_id,
+            depth: ctx.depth,
+        });
+        self.in_underlay_page = in_underlay;
+        self.vp_lt_scale = lt_scale;
+        self.parent_alpha = alpha;
+        self.origin_path = origin;
+    }
+
+    /// DWF and DGN sheets go through acadrust. Their size is not verified, so they stay reported.
+    fn emit_compiled_underlay(&mut self, underlay: &Underlay, ctx: &EmitCtx<'_>) {
+        self.note_unsupported("UNDERLAY");
+        let file = underlay::file(self.doc, underlay, self.parent_path);
+        let (strokes, fills) =
+            super::explode_bridge::compile_underlay_primitives(self.doc, underlay, file.as_deref());
+        if strokes.is_empty() && fills.is_empty() {
+            return self.skip_entity(ctx.e, "no_underlay_primitives");
+        }
+        let place = |points: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+            points.into_iter().map(|p| ctx.mat.apply(p[0], p[1]).into()).collect()
+        };
+        for contours in fills {
+            self.primitives.push(RichPrimitive::FilledContours {
+                contours: contours.into_iter().map(place).collect(),
+                fill_rule: RichFillRule::EvenOdd,
+                use_fill_palette: true,
+                alpha_override: None,
+                gradient: None,
+                style: ctx.style_id,
+                clip_id: ctx.clip_id,
+            });
+        }
+        for (points, closed) in strokes {
+            self.primitives.push(RichPrimitive::StrokePolyline {
+                pts: place(points),
+                closed,
+                style: ctx.style_id,
+                width_mul: 1.0,
+                constant_width_world: 0.0,
+                force_solid: true,
+                explicit_dash_px: None,
+                bezier_cubics: None,
+                clip_id: ctx.clip_id,
+            });
+        }
+    }
+
     fn emit_misc_or_proxy(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -5714,59 +5963,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.note_unsupported("OLE2FRAME");
                 }
             }
-            EntityType::Underlay(ul) => {
-                let (u_strokes, u_fills) = super::explode_bridge::compile_underlay_primitives(
-                    self.doc,
-                    ul,
-                    self.parent_path.parent(),
-                );
-                if u_strokes.is_empty() && u_fills.is_empty() {
-                    self.note_unsupported("UNDERLAY");
-                    self.skip_entity(e, "no_underlay_primitives");
-                } else {
-                    for contours in u_fills {
-                        let wcontours: Vec<Vec<[f64; 2]>> = contours
-                            .into_iter()
-                            .map(|ring| {
-                                ring.into_iter()
-                                    .map(|p| {
-                                        let (wx, wy) = mat.apply(p[0], p[1]);
-                                        [wx, wy]
-                                    })
-                                    .collect()
-                            })
-                            .collect();
-                        self.primitives.push(RichPrimitive::FilledContours {
-                            contours: wcontours,
-                            fill_rule: RichFillRule::EvenOdd,
-                            use_fill_palette: true,
-                            alpha_override: None,
-                            gradient: None,
-                            style: style_id,
-                            clip_id,
-                        });
-                    }
-                    for (pts, closed) in u_strokes {
-                        let wpts: Vec<[f64; 2]> = pts
-                            .into_iter()
-                            .map(|p| {
-                                let (wx, wy) = mat.apply(p[0], p[1]);
-                                [wx, wy]
-                            })
-                            .collect();
-                        self.primitives.push(RichPrimitive::StrokePolyline {
-                            pts: wpts,
-                            closed,
-                            style: style_id,
-                            width_mul: 1.0,
-                            constant_width_world: 0.0,
-                            force_solid: true,
-                            explicit_dash_px: None,
-                            bezier_cubics: None, clip_id,
-                        });
-                    }
-                }
-            }
+            EntityType::Underlay(underlay) => self.emit_underlay(underlay, ctx),
             EntityType::Helix(hx) => {
                 let mut emitted_any = false;
                 if let Ok(trace) = crate::curves::trace_spline(&hx.spline, |p| {
@@ -6130,6 +6327,9 @@ fn normalize_layout<'a>(
         &mut linetypes,
         &mut next_prep_id,
     );
+    let underlay_pages =
+        PreparedRichXref::build_pages(&prepared.underlay_pages, &mut linetypes, &mut next_prep_id);
+    let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
     let shx_reg = if opts.expand_complex_linetypes {
@@ -6156,6 +6356,7 @@ fn normalize_layout<'a>(
         text_styles: Arc::new(build_text_style_map(doc)),
         text_style_fonts: Arc::new(build_text_style_font_map(doc)),
         xref_map: Arc::clone(&xref_map),
+        underlay_pages,
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
@@ -6163,6 +6364,7 @@ fn normalize_layout<'a>(
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
+        in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
         layout_font,
@@ -6179,7 +6381,7 @@ fn normalize_layout<'a>(
                 .collect();
             if norm.is_empty() { None } else { Some(norm) }
         }),
-        raster_cache: HashMap::new(),
+        raster_cache: page_images,
         proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(doc),
         px_per_unit: opts.px_per_unit.max(1e-9),
         view_span_world: opts.view_span_world.max(1e-3),
@@ -6223,7 +6425,7 @@ fn normalize_layout<'a>(
         hidden_layer_entity_count: 0,
         hidden_by_layer: std::collections::BTreeMap::new(),
         hatch_segments_total: 0,
-        raster_decoded_bytes: 0,
+        raster_decoded_bytes: page_image_bytes,
         block_protos: HashMap::new(),
     };
 
@@ -6302,7 +6504,6 @@ fn normalize_layout<'a>(
         visible_entities: prepared.visible_entities,
         visible_texts: prepared.visible_texts,
         has_image: prepared.has_image,
-        has_underlay: prepared.has_underlay,
         viewport_rendered: ctx.viewport_rendered,
         wide_dash_fallbacks: ctx.wide_dash_fallbacks,
         unsupported_count: ctx.unsupported_count,
@@ -7872,6 +8073,7 @@ mod tests {
             text_styles,
             text_style_fonts,
             xref_map,
+            underlay_pages: HashMap::new(),
             xclip_index,
             anno_active_scale_name: String::new(),
             lt_by_handle: Arc::new(HashMap::new()),
@@ -7879,6 +8081,7 @@ mod tests {
             complex_linetypes: Arc::new(HashMap::new()),
             merged_linetypes: HashMap::new(),
             in_xref: false,
+            in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
             layout_font: None,
@@ -7931,6 +8134,141 @@ mod tests {
             raster_decoded_bytes: 0,
             block_protos: Default::default(),
         }
+    }
+
+    /// A 2 by 1 image: an opaque red pixel and a half-transparent blue one.
+    fn two_pixels() -> raster_vpclip::DecodedRasterImage {
+        raster_vpclip::DecodedRasterImage {
+            width: 2,
+            height: 1,
+            rgba_premul: vec![255, 0, 0, 255, 0, 0, 128, 128],
+            raw_jpeg: None,
+            source_path: PathBuf::from("pdf-image:2x1:ab"),
+        }
+    }
+
+    fn write_two_pixels_png(dir: &Path) -> PathBuf {
+        let path = dir.join("two.png");
+        image::RgbaImage::from_raw(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 128])
+            .unwrap()
+            .save(&path)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_raster_file_is_decoded_once_and_its_bytes_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = write_two_pixels_png(dir.path());
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        let first = ctx.decoded_raster(&png).expect("decoded");
+        assert_eq!((first.width, first.height, first.held_bytes()), (2, 1, 8));
+        assert_eq!(ctx.raster_decoded_bytes, 8);
+        let again = ctx.decoded_raster(&png).expect("cached");
+        assert!(Arc::ptr_eq(&first, &again));
+        assert_eq!(ctx.raster_decoded_bytes, 8);
+    }
+
+    #[test]
+    fn a_raster_file_is_still_read_one_byte_below_the_budget_but_not_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = write_two_pixels_png(dir.path());
+        let doc = CadDocument::new();
+
+        let mut below = test_context(&doc);
+        below.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES - 1;
+        assert!(below.decoded_raster(&png).is_some());
+        assert_eq!(below.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES + 7);
+
+        let mut spent = test_context(&doc);
+        spent.raster_decoded_bytes = MAX_TOTAL_RASTER_DECODED_BYTES;
+        let kept = Arc::new(two_pixels());
+        spent.raster_cache.insert(PathBuf::from("kept.png"), Some(Arc::clone(&kept)));
+        assert!(spent.decoded_raster(&png).is_none());
+        assert!(matches!(spent.raster_cache.get(&png), Some(None)));
+        assert_eq!(spent.raster_decoded_bytes, MAX_TOTAL_RASTER_DECODED_BYTES);
+        let served = spent.decoded_raster(Path::new("kept.png")).expect("already decoded");
+        assert!(Arc::ptr_eq(&served, &kept));
+    }
+
+    #[test]
+    fn a_raster_file_that_cannot_be_read_is_remembered_as_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        let broken = dir.path().join("broken.png");
+        std::fs::write(&broken, b"not an image").unwrap();
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        for path in [&missing, &broken] {
+            assert!(ctx.decoded_raster(path).is_none());
+            assert!(matches!(ctx.raster_cache.get(path), Some(None)));
+        }
+        assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn the_image_of_a_pdf_page_is_drawn_from_memory_at_its_place() {
+        let doc = CadDocument::new();
+        let mut ctx = test_context(&doc);
+        ctx.decode_rasters = true;
+        ctx.in_underlay_page = true;
+        let page = Arc::new(two_pixels());
+        ctx.raster_cache.insert(page.source_path.clone(), Some(Arc::clone(&page)));
+        let style = ctx.intern_fixed_style("0", [0, 0, 0]);
+        let img = acadrust::entities::RasterImage::new(
+            "pdf-image:2x1:ab",
+            Vector3::new(10.0, 20.0, 0.0),
+            2.0,
+            1.0,
+        );
+        let mat = SceneMat2D::from_array([3.0, 0.0, 0.0, 3.0, 1.0, 2.0]);
+        ctx.emit_raster_image_or_placeholder(&img, mat, 255, "0", style, Some(4));
+        assert_eq!((ctx.raster_quads, ctx.unsupported_count), (1, 0));
+        let [RichPrimitive::RasterQuad(quad)] = ctx.primitives.as_slice() else {
+            panic!("one raster quad expected");
+        };
+        assert!(Arc::ptr_eq(&quad.decoded, &page));
+        assert_eq!(quad.spec.resolved_path, page.source_path);
+        assert_eq!(quad.spec.pixel_size, [2, 1]);
+        assert_eq!(quad.spec.origin, [31.0, 62.0]);
+        assert_eq!(quad.clip_id, Some(4));
+        assert_eq!(ctx.raster_decoded_bytes, 0);
+    }
+
+    #[test]
+    fn an_image_that_names_no_page_in_memory_gets_the_placeholder() {
+        let doc = CadDocument::new();
+        let identity = SceneMat2D::identity();
+        let img = |name: &str| {
+            acadrust::entities::RasterImage::new(name, Vector3::new(0.0, 0.0, 0.0), 2.0, 1.0)
+        };
+
+        // Decoding is on, but no page in memory has this name and no file has it either.
+        let mut unknown = test_context(&doc);
+        unknown.decode_rasters = true;
+        unknown.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = unknown.intern_fixed_style("0", [0, 0, 0]);
+        unknown.emit_raster_image_or_placeholder(&img("pdf-image:2x1:cd"), identity, 255, "0", style, None);
+        assert_eq!((unknown.raster_quads, unknown.unsupported_count), (0, 1));
+        assert!(!unknown.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
+
+        // A host drawing outside an underlay page must never resolve `pdf-image:...` from memory.
+        let mut host = test_context(&doc);
+        host.decode_rasters = true;
+        host.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = host.intern_fixed_style("0", [0, 0, 0]);
+        host.emit_raster_image_or_placeholder(&img("pdf-image:2x1:ab"), identity, 255, "0", style, None);
+        assert_eq!((host.raster_quads, host.unsupported_count), (0, 1));
+        assert!(!host.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
+
+        // The page is in memory, but decoding is off.
+        let mut off = test_context(&doc);
+        off.raster_cache.insert(PathBuf::from("pdf-image:2x1:ab"), Some(Arc::new(two_pixels())));
+        let style = off.intern_fixed_style("0", [0, 0, 0]);
+        off.emit_raster_image_or_placeholder(&img("pdf-image:2x1:ab"), identity, 255, "0", style, None);
+        assert_eq!((off.raster_quads, off.unsupported_count), (0, 1));
+        assert!(!off.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
     }
 
     mod proxy_labels;

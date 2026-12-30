@@ -1,6 +1,7 @@
 use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
@@ -739,7 +740,7 @@ pub struct TextSource<'a> {
 pub fn mtext_visual_corners_2d(
     m: &acadrust::entities::MText,
     source: TextSource<'_>,
-) -> Option<[(f64, f64); 4]> {
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
     mtext_visual_corners_2d_with_font(m, source, "")
 }
 
@@ -748,20 +749,20 @@ pub fn mtext_visual_corners_2d_with_font(
     m: &acadrust::entities::MText,
     source: TextSource<'_>,
     font_name: &str,
-) -> Option<[(f64, f64); 4]> {
-    mtext_value_corners_2d(m, &m.value, source, font_name)
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
+    checked_mtext_value_corners_2d(m, &m.value, source, font_name)
 }
 
-/// Corners of `m` when it shows `value`, which differs from `m.value` for an evaluated field.
-/// Laid out by the function that also places the drawn text.
-pub fn mtext_value_corners_2d(
+/// An empty label has no extent. A partial layout has no *usable* extent:
+/// scene and inspect must report the limit before publishing any bounds.
+pub fn checked_mtext_value_corners_2d(
     m: &acadrust::entities::MText,
     value: &str,
     TextSource { doc, decode: decode_ctx }: TextSource<'_>,
     font_name: &str,
-) -> Option<[(f64, f64); 4]> {
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
     if value.is_empty() {
-        return None;
+        return Ok(None);
     }
     let mappers = cad_kernel::mtext::MTextStackMappers {
         superscript: crate::map_unicode_superscript,
@@ -787,11 +788,18 @@ pub fn mtext_value_corners_2d(
     let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
     let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
     let opts = LayoutOpts { font_advance: None, linked_column_width: None };
-    let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
+    let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
+    if layout.incomplete {
+        return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
+    }
+    let Some([x0, y0, x1, y1]) = layout.extent else {
+        return Ok(None);
+    };
     let (sr, cr) = mtext_rotation(m).sin_cos();
     // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
     let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
-    Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    Ok(Some(corners.map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr))))
 }
 
 /// Baseline length of an Aligned or Fit ATTRIB/ATTDEF, `None` for any other alignment.
@@ -1037,16 +1045,35 @@ fn exact_insert_leaf_bbox_mat4(
     e: &EntityType,
     world: &crate::transform::Mat4,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
+    use cad_kernel::entity_geom::conic as conic_rule;
+    // Conics read the same defined-geometry rule as the loader probe and the scene/render
+    // extractors (like the polyline arms below, whose bbox helpers apply theirs): an undefined
+    // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
+    // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
-        EntityType::Circle(c) => Some(world.transform_circle_bbox_xy(c.center, c.radius, c.normal)),
-        EntityType::Arc(a) => Some(world.transform_arc_bbox_xy(
-            a.center,
-            a.radius,
-            a.start_angle,
-            a.end_angle,
-            a.normal,
-        )),
-        EntityType::Ellipse(el) => Some(world.project_ellipse(el).and_then(|arc| arc.bbox())),
+        EntityType::Circle(c) => Some(
+            conic_rule::circle_is_valid(c)
+                .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
+                .flatten(),
+        ),
+        EntityType::Arc(a) => Some(
+            conic_rule::arc_is_valid(a)
+                .then(|| {
+                    world.transform_arc_bbox_xy(
+                        a.center,
+                        a.radius,
+                        a.start_angle,
+                        a.end_angle,
+                        a.normal,
+                    )
+                })
+                .flatten(),
+        ),
+        EntityType::Ellipse(el) => Some(
+            conic_rule::ellipse_is_valid(el)
+                .then(|| world.project_ellipse(el).and_then(|arc| arc.bbox()))
+                .flatten(),
+        ),
         EntityType::LwPolyline(lp) => Some(
             cad_kernel::entity_geom::polyline::lwpolyline_bbox_xy(lp, world)
                 .map(|[x0, y0, x1, y1]| (x0, y0, x1, y1))
@@ -1186,7 +1213,19 @@ pub fn leaf_entity_bbox_mat4(
     is_identity_world: bool,
     source: TextSource<'_>,
 ) -> Option<(f64, f64, f64, f64)> {
-    leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, source, 1.0)
+    estimated_bounds(leaf_entity_bbox_mat4_scaled(e, world, is_identity_world, source, 1.0))
+}
+
+/// Optional rendering estimates have no error channel. Never use a partial
+/// rectangle for culling. The visible leaf walk reports the layout failure.
+pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadError>) -> Option<(f64, f64, f64, f64)> {
+    match bounds {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            crate::cad_trace::emit("bounds.unavailable", serde_json::json!({"reason": error.to_string()}));
+            None
+        }
+    }
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1196,10 +1235,10 @@ pub fn leaf_entity_bbox_mat4_scaled(
     is_identity_world: bool,
     source: TextSource<'_>,
     dim_scale: f64,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let decode_ctx = source.decode;
     if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
-        return bb;
+        return Ok(bb);
     }
     let box_of_4 = |pts: [(f64, f64); 4]| -> Option<(f64, f64, f64, f64)> {
         if is_identity_world {
@@ -1219,7 +1258,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
             box_of_4([(b.0, b.1), (b.2, b.1), (b.2, b.3), (b.0, b.3)])
         }
     };
-    match e {
+    Ok(match e {
         EntityType::Ray(_)
         | EntityType::XLine(_)
         | EntityType::Viewport(_)
@@ -1230,19 +1269,21 @@ pub fn leaf_entity_bbox_mat4_scaled(
             is_finite_box(b).then_some(b)
         }
         EntityType::Line(l) => {
-            let [(x0, y0), (x1, y1)] = projected_line_endpoints(l, world)?;
+            let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(l, world) else {
+                return Ok(None);
+            };
             let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
             is_finite_box(b).then_some(b)
         }
         EntityType::Text(t) => text_visual_corners_2d(t, decode_ctx).and_then(|pts| box_of_4(pts)),
         EntityType::MText(m) => {
-            mtext_visual_corners_2d(m, source).and_then(|pts| box_of_4(pts))
+            mtext_visual_corners_2d(m, source)?.and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
             attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other)?;
+            let Some(ins) = cad_kernel::as_insert(other) else { return Ok(None) };
             let (x, y) = world.apply_ocs_xy(
                 ins.normal,
                 ins.insert_point.x,
@@ -1327,11 +1368,11 @@ pub fn leaf_entity_bbox_mat4_scaled(
                 && bb.max.x.abs() < 1e-12
                 && bb.max.y.abs() < 1e-12;
             if is_zero {
-                return None;
+                return Ok(None);
             }
             transform_raw_box((bb.min.x, bb.min.y, bb.max.x, bb.max.y))
         }
-    }
+    })
 }
 
 #[cfg(any(test, feature = "test-probes"))]
@@ -1343,7 +1384,7 @@ pub fn entity_raw_bbox_2d(e: &EntityType) -> Option<(f64, f64, f64, f64)> {
     leaf_entity_bbox_mat4(e, &crate::transform::Mat4::IDENTITY, true, source)
 }
 
-pub fn entity_raw_bbox_2d_in_doc(e: &EntityType, source: TextSource<'_>) -> Option<(f64, f64, f64, f64)> {
+pub fn entity_raw_bbox_2d_in_doc(e: &EntityType, source: TextSource<'_>) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let dim_scale = source.doc.header.dim_scale;
     leaf_entity_bbox_mat4_scaled(e, &crate::transform::Mat4::IDENTITY, true, source, dim_scale)
 }
@@ -1355,15 +1396,26 @@ pub fn dimension_bounds_2d(
     entity: &EntityType,
     dim: &acadrust::entities::Dimension,
     project: impl Fn(f64, f64) -> (f64, f64),
-) -> Option<(f64, f64, f64, f64)> {
-    point_bounds(dimension_bbox_points_2d(doc, entity, dim).into_iter().map(|(x, y)| project(x, y)))
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let points = dimension_bbox_points_2d(doc, entity, dim)?;
+    Ok(point_bounds(points.into_iter().map(|(x, y)| project(x, y))))
+}
+
+/// A prefix cannot certify the extent of the whole dimension.
+fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::CadError> {
+    if handles.len() > MAX_DIMENSION_GRAPHICS_CHILDREN {
+        return Err(crate::CadError::resource_limit(format!(
+            "DIMENSION graphics exceed the {MAX_DIMENSION_GRAPHICS_CHILDREN}-child limit"
+        )));
+    }
+    Ok(handles)
 }
 
 pub fn dimension_bbox_points_2d(
     doc: &CadDocument,
     dim_ent: &EntityType,
     d: &acadrust::entities::Dimension,
-) -> Vec<(f64, f64)> {
+) -> Result<Vec<(f64, f64)>, crate::CadError> {
     use acadrust::entities::Dimension;
     let base = d.base();
     let mut pts = Vec::with_capacity(24);
@@ -1441,7 +1493,7 @@ pub fn dimension_bbox_points_2d(
         use cad_kernel::transform::Mat4;
         let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, d);
         let source = TextSource { doc, decode: &decode_ctx };
-        for &bh in dbr.entity_handles.iter().take(256) {
+        for &bh in checked_dimension_children(&dbr.entity_handles)? {
             let Some(be) = doc.get_entity(bh) else {
                 continue;
             };
@@ -1455,7 +1507,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
-                    mtext_visual_corners_2d_with_font(m, source, font)
+                    mtext_visual_corners_2d_with_font(m, source, font)?
                 }
                 EntityType::Line(line) => {
                     if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
@@ -1471,7 +1523,7 @@ pub fn dimension_bbox_points_2d(
                 _ => {
                     if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
                         be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
-                    ) {
+                    )? {
                         // When only a box is available, keep all four corners for rotation.
                         push_valid(x0, y1);
                         push_valid(x1, y0);
@@ -1518,7 +1570,7 @@ pub fn dimension_bbox_points_2d(
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
                     if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font)
+                        mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font)?
                     {
                         for (cx, cy) in corners {
                             push_valid(cx, cy);
@@ -1527,7 +1579,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 _ => {
                     if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_in_doc(&sub, TextSource { doc, decode: &decode_ctx })
+                        entity_raw_bbox_2d_in_doc(&sub, TextSource { doc, decode: &decode_ctx })?
                     {
                         push_valid(bx0, by0);
                         push_valid(bx1, by1);
@@ -1536,7 +1588,7 @@ pub fn dimension_bbox_points_2d(
             }
         }
     }
-    pts
+    Ok(pts)
 }
 
 /// Propagate `"{child_block_lower}|..."` host/parent layer overrides into `child.layer_states`,
@@ -1710,6 +1762,31 @@ pub fn transform_insert_local_box_rotated_with_layers(
     }
 }
 
+/// Bounds of an entity whose extent the drawing does not store, such as the page of an attached
+/// PDF, in the coordinates of its owner. `None` leaves the entity to its stored geometry.
+pub type ShownBounds<'a> = &'a dyn Fn(&EntityType) -> Option<(f64, f64, f64, f64)>;
+
+/// How the leaves of a block are measured.
+#[derive(Clone, Copy)]
+pub struct BlockLeafBounds<'a> {
+    pub decode: &'a crate::decode_ctx::DocDecodeCtx,
+    pub shown: Option<ShownBounds<'a>>,
+}
+
+impl BlockLeafBounds<'_> {
+    /// Bounds of a leaf that is neither an insert nor an attribute definition, in the
+    /// coordinates of its block.
+    pub fn leaf(&self, doc: &CadDocument, e: &EntityType) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+        if let Some(bounds) = self.shown.and_then(|shown| shown(e)) {
+            return Ok(Some(bounds));
+        }
+        match e {
+            EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
+            _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: self.decode }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CachedBlockBbox {
     pub bbox: Option<(f64, f64, f64, f64)>,
@@ -1719,7 +1796,7 @@ pub struct CachedBlockBbox {
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
@@ -1727,18 +1804,18 @@ pub fn compute_block_bbox_rec(
     stack: &mut Vec<String>,
     memo: &mut HashMap<String, CachedBlockBbox>,
     step_budget: &mut usize,
-) -> (Option<(f64, f64, f64, f64)>, usize, bool) {
+) -> Result<(Option<(f64, f64, f64, f64)>, usize, bool), crate::CadError> {
     if check_block_expand(depth, block_name, stack) != BlockExpandGuard::Allow {
-        return (None, 0, true);
+        return Ok((None, 0, true));
     }
     let memo_key = block_name.to_ascii_lowercase();
     if let Some(&cached) = memo.get(&memo_key) {
         if depth.saturating_add(cached.subtree_inserts) < MAX_BLOCK_DEPTH {
-            return (cached.bbox, cached.subtree_inserts, false);
+            return Ok((cached.bbox, cached.subtree_inserts, false));
         }
     }
     if *step_budget == 0 {
-        return (None, 0, true);
+        return Ok((None, 0, true));
     }
     *step_budget -= 1;
 
@@ -1764,7 +1841,7 @@ pub fn compute_block_bbox_rec(
                     if let Some(sub) = cad_kernel::as_insert(other) {
                         let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
                             doc,
-                            decode_ctx,
+                            leaf,
                             &sub.block_name,
                             layer_states,
                             xclip_index,
@@ -1772,7 +1849,7 @@ pub fn compute_block_bbox_rec(
                             stack,
                             memo,
                             step_budget,
-                        );
+                        )?;
                         max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
                         incomplete |= sub_inc;
                         transform_insert_local_box_rotated_with_layers(
@@ -1790,8 +1867,7 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
-                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx }),
+                _ => leaf.leaf(doc, e)?,
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1817,7 +1893,52 @@ pub fn compute_block_bbox_rec(
             },
         );
     }
-    (res, max_sub_inserts, incomplete)
+    Ok((res, max_sub_inserts, incomplete))
+}
+
+const BLOCK_BBOX_STEPS: usize = 65_536;
+
+/// Rendering can defer an unavailable estimate to the visible geometry walk.
+/// A CAD split has no such walk: a missing box would discard the entity from
+/// every sheet. Recheck only unresolved members of the selected layout and
+/// propagate layout errors without failing on empty or unused definitions.
+pub fn check_unresolved_cad_bounds(
+    doc: &CadDocument,
+    unresolved: &[&EntityType],
+) -> Result<(), crate::CadError> {
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let source = TextSource { doc, decode: &decode };
+    let leaf = BlockLeafBounds { decode: &decode, shown: None };
+    let layers = HashMap::new();
+    let mut memo = HashMap::new();
+    let mut stack = Vec::new();
+    let mut steps = BLOCK_BBOX_STEPS;
+    for &entity in unresolved {
+        match entity {
+            EntityType::MText(m) => {
+                mtext_visual_corners_2d(m, source)?;
+            }
+            EntityType::Dimension(d) => {
+                dimension_bounds_2d(doc, entity, d, |x, y| (x, y))?;
+            }
+            _ => {
+                if let Some(ins) = cad_kernel::as_insert(entity) {
+                    // A hidden layer can be switched back on in the exported drawing.
+                    let (_, _, incomplete) = compute_block_bbox_rec(
+                        doc, &leaf, &ins.block_name, &layers, None, 0,
+                        &mut stack, &mut memo, &mut steps,
+                    )?;
+                    if incomplete && steps == 0 {
+                        return Err(crate::CadError::resource_limit("CAD split block bounds budget exhausted"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn compute_block_bboxes_with_xclip(
@@ -1825,18 +1946,33 @@ pub fn compute_block_bboxes_with_xclip(
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
+    compute_block_bboxes_with_shown(doc, layer_states, xclip_index, None)
+}
+
+/// Block bounds where `shown` measures the leaves whose extent the drawing does not store, such
+/// as attached PDF pages, so every insert of the block, at any depth, covers them.
+pub fn compute_block_bboxes_with_shown(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    shown: Option<ShownBounds<'_>>,
+) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
     let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
-    let mut step_budget = 65_536usize;
+    let mut step_budget = BLOCK_BBOX_STEPS;
     let mut out = HashMap::new();
     for br in doc.block_records.iter() {
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
             continue;
         }
-        let (bb_opt, _, _) = compute_block_bbox_rec(
+        // This cache also visits unused definitions. Discard the entire failed
+        // box, including its ancestors. Only the visible walk may fail the request.
+        stack.clear();
+        let result = compute_block_bbox_rec(
             doc,
-            &decode_ctx,
+            &leaf,
             &br.name,
             layer_states,
             xclip_index,
@@ -1845,7 +1981,7 @@ pub fn compute_block_bboxes_with_xclip(
             &mut memo,
             &mut step_budget,
         );
-        if let Some(bb) = bb_opt {
+        if let Some(bb) = estimated_bounds(result.map(|(bounds, _, _)| bounds)) {
             out.insert(br.name.clone(), bb);
         }
     }
@@ -1883,7 +2019,7 @@ pub fn insert_xclip_box_wcs(
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     parent_layer: &str,
@@ -1942,7 +2078,7 @@ pub fn expand_insert_boxes_rec(
                     };
                     expand_insert_boxes_rec(
                         doc,
-                        decode_ctx,
+                        leaf,
                         sub,
                         layer_states,
                         eff_ins_layer,
@@ -1957,11 +2093,7 @@ pub fn expand_insert_boxes_rec(
                 }
                 EntityType::AttributeDefinition(_) => {}
                 _ => {
-                    let raw_bb = match be {
-                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
-                    };
-                    if let Some((bx0, by0, bx1, by1)) = raw_bb {
+                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(leaf.leaf(doc, be)) {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                         let mut xmin = f64::INFINITY;
                         let mut ymin = f64::INFINITY;
@@ -1997,7 +2129,7 @@ pub fn expand_insert_boxes_rec(
         }
         if let Some(corners) = attrib_visual_corners_2d_with_font(
             att,
-            decode_ctx,
+            leaf.decode,
             doc_style_primary_font(doc, &att.text_style),
         ) {
             let mut xmin = f64::INFINITY;
@@ -2034,7 +2166,7 @@ pub fn expand_insert_boxes_for_smart_bbox(
     let mut stack = Vec::new();
     expand_insert_boxes_rec(
         doc,
-        &decode_ctx,
+        &BlockLeafBounds { decode: &decode_ctx, shown: None },
         ins,
         layer_states,
         "",
@@ -2070,9 +2202,16 @@ pub fn annotated_entity_bbox(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-) -> Option<(f64, f64, f64, f64)> {
-    if anno.is_identity() {
-        return entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot);
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let raw = |rotate| {
+        let (c, s) = if rotate { (cos_a, sin_a) } else { (1.0, 0.0) };
+        if let EntityType::Dimension(d) = e {
+            return dimension_bounds_2d(doc, e, d, |x, y| rot_xy(x, y, c, s));
+        }
+        Ok(entity_bbox_rotated_indexed(doc, e, blk_bboxes, Some(xclip_index), c, s, rotate))
+    };
+    if anno.is_identity() && !matches!(e, EntityType::MText(_)) {
+        return raw(do_rot);
     }
     let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let corners = match e {
@@ -2081,17 +2220,13 @@ pub fn annotated_entity_bbox(
         }
         EntityType::MText(m) => {
             let source = TextSource { doc, decode: &ctx };
-            mtext_visual_corners_2d_with_font(m, source, doc_style_primary_font(doc, &m.style))
+            let font = if anno.is_identity() { "" } else { doc_style_primary_font(doc, &m.style) };
+            mtext_visual_corners_2d_with_font(m, source, font)?
         }
-        _ => {
-            let (l, b, r, t) = entity_bbox_rotated_indexed(
-                doc, e, blk_bboxes, Some(xclip_index), 1.0, 0.0, false,
-            )?;
-            Some([(l, b), (r, b), (r, t), (l, t)])
-        }
+        _ => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
     };
-    visual_corners_aabb_xf(corners, Some(*anno), do_rot, cos_a, sin_a)
-        .map(|[l, b, r, t]| (l, b, r, t))
+    Ok(visual_corners_aabb_xf(corners, Some(*anno), do_rot, cos_a, sin_a)
+        .map(|[l, b, r, t]| (l, b, r, t)))
 }
 
 pub fn entity_bbox_rotated_indexed(
@@ -2144,7 +2279,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
                 .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
         }
-        EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, apply_r),
+        EntityType::Dimension(d) => estimated_bounds(dimension_bounds_2d(doc, e, d, apply_r)),
         other if cad_kernel::is_insert(other) => {
             let ins = cad_kernel::as_insert(other)?;
             // Exact 3D Mat4 leaf-level traversal for small/moderate blocks (<= 2048 leaf entities)
@@ -2187,7 +2322,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
         }
         _ => {
             let source = TextSource { doc, decode: &decode_ctx };
-            leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale)
+            estimated_bounds(leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale))
         }
     }
 }
@@ -3175,7 +3310,7 @@ mod leaf_bbox_tests {
         use acadrust::entities::{Dimension, DimensionArc, DimensionLinear};
         let bounds = |dim: Dimension| {
             let ent = EntityType::Dimension(Box::new(dim.clone()));
-            dimension_bounds_2d(&CadDocument::new(), &ent, &dim, |x, y| (x, y)).unwrap()
+            dimension_bounds_2d(&CadDocument::new(), &ent, &dim, |x, y| (x, y)).unwrap().unwrap()
         };
 
         let mut linear = DimensionLinear::new(
@@ -3241,6 +3376,74 @@ mod leaf_bbox_tests {
         assert!((bb.1 - 200_000.0).abs() < 1e-9, "ymin pulled toward origin: {bb:?}");
         assert!((bb.2 - 500_120.0).abs() < 1e-9);
         assert!((bb.3 - 200_080.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn insert_bbox_drops_conics_with_undefined_ocs_normal() {
+        use acadrust::entities::{Arc, Circle, Ellipse};
+        let insert_bbox = |child: EntityType| {
+            let mut doc = CadDocument::new();
+            let mut br = BlockRecord::new("BLK");
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            doc.block_records.add(br).expect("add block record");
+            let ins = acadrust::entities::Insert::new("BLK", Vector3::new(10.0, 20.0, 0.0));
+            exact_insert_bbox_mat4_with_clips(
+                &doc,
+                &ins,
+                &crate::transform::Mat4::IDENTITY,
+                None,
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 16,
+                0,
+            )
+        };
+        let conics = |n: Vector3| {
+            let mut ci = Circle::new();
+            ci.normal = n;
+            ci.radius = 5.0;
+            let mut ar = Arc::new();
+            ar.normal = n;
+            ar.radius = 5.0;
+            ar.end_angle = std::f64::consts::FRAC_PI_2;
+            let mut el = Ellipse::new();
+            el.normal = n;
+            el.major_axis = Vector3::new(10.0, 0.0, 0.0);
+            el.minor_axis_ratio = 0.5;
+            el.start_parameter = 0.0;
+            el.end_parameter = std::f64::consts::TAU;
+            [EntityType::Circle(ci), EntityType::Arc(ar), EntityType::Ellipse(el)]
+        };
+        let empty = ExactInsertBbox::Computed(None);
+        // The probe and every extractor call these undefined; the INSERT extent must not keep
+        // the +Z fallback geometry that nothing draws or measures.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for axis in 0..3 {
+                let mut c = [0.0, 0.0, 1.0];
+                c[axis] = bad;
+                for e in conics(Vector3::new(c[0], c[1], c[2])) {
+                    assert!(crate::text_decode::entity_has_invalid_coords(&e), "{bad} @{axis}");
+                    assert_eq!(insert_bbox(e), empty, "{bad} @{axis}");
+                }
+            }
+        }
+        // Defined normals (flipped, huge, zero-length +Z default) keep their exact extent.
+        for n in [
+            Vector3::new(0.0, 0.0, -1.0),
+            Vector3::new(0.0, 0.0, f64::MAX),
+            Vector3::new(0.0, 0.0, 0.0),
+        ] {
+            for e in conics(n) {
+                assert!(!crate::text_decode::entity_has_invalid_coords(&e), "{:?}", n.z);
+                match insert_bbox(e) {
+                    ExactInsertBbox::Computed(Some((x0, _, x1, _))) => {
+                        assert!(x1 - x0 > 4.9 && x0.is_finite() && x1.is_finite(), "{x0}..{x1}")
+                    }
+                    other => panic!("defined conic lost its extent: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
@@ -3427,7 +3630,9 @@ mod leaf_bbox_tests {
             m.height = 5.0;
             m.style = style.to_string();
             let font = doc_style_primary_font(doc, &m.style);
-            mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font).expect("corners")
+            mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font)
+                .expect("complete layout")
+                .expect("corners")
         };
         let mut doc = CadDocument::new();
         {
@@ -3498,8 +3703,8 @@ mod leaf_bbox_tests {
         m.height = 300.0;
         let doc = CadDocument::new();
         let source = TextSource { doc: &doc, decode: &decode_ctx };
-        assert!(mtext_visual_corners_2d(&m, source).is_some());
-        assert!(mtext_visual_corners_2d_with_font(&m, source, "tssdeng.shx").is_some());
+        assert!(mtext_visual_corners_2d(&m, source).unwrap().is_some());
+        assert!(mtext_visual_corners_2d_with_font(&m, source, "tssdeng.shx").unwrap().is_some());
         assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
 
         let mut att = acadrust::entities::AttributeEntity::default();
