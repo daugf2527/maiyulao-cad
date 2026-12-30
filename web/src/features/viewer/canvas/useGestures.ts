@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react'
 import type { Box, Point } from '../../../../shared/types.ts'
 import { createRafThrottle, type RafThrottle } from '../../../lib/rafThrottle.ts'
-import { zoomAt, type View } from './view.ts'
+import { pinchView, type View } from './view.ts'
 
 const CLICK_SLOP = 4
 export const DOUBLE_CLICK_MS = 400
@@ -35,6 +35,12 @@ const pointOf = (event: PointerEvent): Point => {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top }
 }
 
+/** The two fingers that zoom. A third one changes nothing. */
+function fingersOf(pointers: ReadonlyMap<number, Point>): [Point, Point] | null {
+  const [a, b] = pointers.values()
+  return a && b ? [a, b] : null
+}
+
 /** Turns mouse, pen and finger input into moving, zooming, clicking and box selection. */
 export function useGestures(options: Options) {
   const { selects, strokes, limits, setView, toWorld, onFit, onMove, onClick, onWindow, onArea } = options
@@ -52,7 +58,8 @@ export function useGestures(options: Options) {
   const setViewRef = useRef(setView)
   const limitsRef = useRef(limits)
   const panDeltaRef = useRef({ dx: 0, dy: 0 })
-  const pinchPendingRef = useRef<{ last: Point; at: Point; other: Point } | null>(null)
+  /** Where the two fingers were when the view last followed them. Both can move, also more than once, before it does again. */
+  const pinchFromRef = useRef<[Point, Point] | null>(null)
   const viewThrottleRef = useRef<RafThrottle | null>(null)
   useEffect(() => {
     setViewRef.current = setView
@@ -60,26 +67,16 @@ export function useGestures(options: Options) {
   }, [setView, limits])
   useEffect(() => {
     const throttle = createRafThrottle(() => {
-      const pinchNext = pinchPendingRef.current
-      pinchPendingRef.current = null
+      const from = pinchFromRef.current
+      pinchFromRef.current = null
+      const to = fingersOf(pointers.current)
       const panNext = panDeltaRef.current
       if (panNext.dx !== 0 || panNext.dy !== 0) {
         const { dx, dy } = panNext
         panDeltaRef.current = { dx: 0, dy: 0 }
         setViewRef.current((v) => v && { ...v, x: v.x - dx / v.k, y: v.y - dy / v.k })
       }
-      if (pinchNext) {
-        const { last, at, other } = pinchNext
-        const before = Math.hypot(last.x - other.x, last.y - other.y)
-        const after = Math.hypot(at.x - other.x, at.y - other.y)
-        const middle = { x: (at.x + other.x) / 2, y: (at.y + other.y) / 2 }
-        const shift = { x: (at.x - last.x) / 2, y: (at.y - last.y) / 2 }
-        setViewRef.current((v) => {
-          if (!v) return v
-          const zoomed = zoomAt(v, middle, after / Math.max(before, 1), limitsRef.current)
-          return { ...zoomed, x: zoomed.x - shift.x / zoomed.k, y: zoomed.y - shift.y / zoomed.k }
-        })
-      }
+      if (from && to) setViewRef.current((v) => v && pinchView(v, from, to, limitsRef.current))
     })
     viewThrottleRef.current = throttle
     return () => {
@@ -87,11 +84,6 @@ export function useGestures(options: Options) {
       viewThrottleRef.current = null
     }
   }, [])
-
-  const pinch = (last: Point, at: Point, other: Point) => {
-    pinchPendingRef.current = { last: pinchPendingRef.current?.last ?? last, at, other }
-    viewThrottleRef.current?.schedule()
-  }
 
   const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button === RIGHT_BUTTON) return
@@ -121,10 +113,11 @@ export function useGestures(options: Options) {
       if (stretching.current && world && areaRef.current) setBox({ ...areaRef.current, to: world })
       return
     }
-    const other = [...pointers.current].find(([id]) => id !== event.pointerId)?.[1]
-    if (other) {
+    const fingers = fingersOf(pointers.current)
+    if (fingers) {
+      pinchFromRef.current ??= fingers
       pointers.current.set(event.pointerId, at)
-      pinch(last, at, other)
+      viewThrottleRef.current?.schedule()
       return
     }
     const { start, moved, selecting, stroking } = press.current

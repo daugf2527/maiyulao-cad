@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { applyTo, flip, grow, shift, turn } from '../../../../shared/matrix.ts'
-import { carryView, fitRect, fromScreen, matrixOnScreen, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
+import { carryView, fitRect, fromScreen, matrixOnScreen, pinchView, sheetToWorld, toScreen, worldToSheet, zoomAt } from './view.ts'
 
 const sheet = { bbox: [100, -50, 300, 50] as [number, number, number, number], width: 1200, height: 600 }
 const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-6, `${a} is not ${b}`)
@@ -20,6 +20,17 @@ test('zooming keeps the point under the pointer and respects limits', () => {
   close(after.x, at.x)
   close(after.y, at.y)
   assert.equal(zoomAt(view, at, 1000, [0.1, 5]).k, 5)
+})
+
+test('what was between two fingers stays between them', () => {
+  const view = { x: 10, y: 20, k: 2 }
+  const after = pinchView(view, [{ x: 100, y: 100 }, { x: 200, y: 100 }], [{ x: 150, y: 180 }, { x: 350, y: 180 }], [0.1, 100])
+  close(after.k, 4)
+  const middle = toScreen(after, fromScreen(view, { x: 150, y: 100 }))
+  close(middle.x, 250)
+  close(middle.y, 180)
+  // Two fingers in one place have no distance to compare with.
+  assert.equal(pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 2)
 })
 
 test('fit centres the drawing', () => {

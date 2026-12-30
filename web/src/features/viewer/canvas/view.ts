@@ -34,6 +34,15 @@ export function zoomAt(view: View, at: Point, factor: number, limits: [number, n
   return { k, x: fixed.x - at.x / k, y: fixed.y - at.y / k }
 }
 
+/** Two fingers moved: the place between them stays between them, and the picture grows with their distance. */
+export function pinchView(view: View, from: readonly [Point, Point], to: readonly [Point, Point], limits: [number, number]): View {
+  const gap = ([a, b]: readonly [Point, Point]) => Math.hypot(a.x - b.x, a.y - b.y)
+  const middle = ([a, b]: readonly [Point, Point]): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
+  const [start, end] = [middle(from), middle(to)]
+  const zoomed = zoomAt(view, start, gap(to) / Math.max(gap(from), 1), limits)
+  return { ...zoomed, x: zoomed.x - (end.x - start.x) / zoomed.k, y: zoomed.y - (end.y - start.y) / zoomed.k }
+}
+
 export function fitRect(rect: { x: number; y: number; width: number; height: number }, screen: Size, pad: number): View {
   const k = Math.min(
     Math.max(1, screen.width - pad * 2) / Math.max(rect.width, 1e-6),
