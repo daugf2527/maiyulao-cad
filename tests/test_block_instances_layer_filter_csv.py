@@ -49,9 +49,13 @@ def test_block_instances_layer_filter_csv_union(doors, layer_filter, expected):
     assert res["total"] == expected
     assert len(res["instances"]) == expected
     assert not res["degraded"]
-    if layer_filter:
-        wanted = {t.strip().lower() for t in layer_filter.split(",") if t.strip()}
-        assert {r["layer"].lower() for r in res["instances"]} <= wanted
+    got = {r["layer"].lower() for r in res["instances"]}
+    wanted = {t.strip().lower() for t in (layer_filter or "").split(",") if t.strip()}
+    if wanted:
+        assert got <= wanted
+    else:
+        # All-blank CSV ("," / "" / None) means *no* filter: every layer is returned.
+        assert got == {name.lower() for name in LAYERS}
 
 
 def test_block_instances_layer_filter_matches_cli_and_query_entities(doors):
