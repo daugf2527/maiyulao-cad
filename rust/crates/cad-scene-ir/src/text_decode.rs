@@ -830,7 +830,7 @@ pub use cad_kernel::geom2d::coord_is_valid;
 
 #[inline]
 pub fn vec3_is_valid(v: &acadrust::Vector3) -> bool {
-    coord_is_valid(v.x) && coord_is_valid(v.y) && coord_is_valid(v.z)
+    cad_kernel::geom2d::xyz_is_valid(v.x, v.y, v.z)
 }
 
 #[inline]
@@ -839,30 +839,20 @@ pub fn vec2_is_valid(v: &acadrust::Vector2) -> bool {
 }
 
 pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
+    // Linear, polyline and conic entities defer to the extractor's own rule so the probe that
+    // reports `invalid_coordinates(N)` and the geometry that every scene/render consumer
+    // measures can never disagree about one entity (e.g. a `POLYLINE2D` vertex Z, a `LEADER`
+    // Z, or a `CIRCLE` center Z that a plan projection multiplies by 0).
+    use cad_kernel::entity_geom::{conic as conic_rule, polyline as poly_rule};
     match e {
-        EntityType::Line(ln) => !vec3_is_valid(&ln.start) || !vec3_is_valid(&ln.end),
+        EntityType::Line(ln) => !poly_rule::line_is_valid(ln),
         EntityType::Point(p) => !vec3_is_valid(&p.location),
-        EntityType::Circle(c) => !vec3_is_valid(&c.center) || !coord_is_valid(c.radius),
-        EntityType::Arc(a) => {
-            !vec3_is_valid(&a.center)
-                || !coord_is_valid(a.radius)
-                || !a.start_angle.is_finite()
-                || !a.end_angle.is_finite()
-        }
-        EntityType::Ellipse(el) => {
-            !vec3_is_valid(&el.center)
-                || !vec3_is_valid(&el.major_axis)
-                || !el.minor_axis_ratio.is_finite()
-        }
-        EntityType::LwPolyline(lp) => {
-            !coord_is_valid(lp.elevation)
-                || lp.vertices.iter().any(|v| !vec2_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline2D(p) => {
-            !coord_is_valid(p.elevation)
-                || p.vertices.iter().any(|v| !vec3_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline3D(p) => p.vertices.iter().any(|v| !vec3_is_valid(&v.position)),
+        EntityType::Circle(c) => !conic_rule::circle_is_valid(c),
+        EntityType::Arc(a) => !conic_rule::arc_is_valid(a),
+        EntityType::Ellipse(el) => !conic_rule::ellipse_is_valid(el),
+        EntityType::LwPolyline(lp) => !poly_rule::lwpolyline_is_valid(lp),
+        EntityType::Polyline2D(p) => !poly_rule::polyline2d_is_valid(p),
+        EntityType::Polyline3D(p) => !poly_rule::polyline3d_is_valid(p),
         EntityType::Spline(sp) => {
             sp.control_points.iter().any(|p| !vec3_is_valid(p))
                 || sp.fit_points.iter().any(|p| !vec3_is_valid(p))
@@ -893,7 +883,7 @@ pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
                 || !vec3_is_valid(&f.third_corner)
                 || !vec3_is_valid(&f.fourth_corner)
         }
-        EntityType::Leader(ld) => ld.vertices.iter().any(|v| !vec3_is_valid(v)),
+        EntityType::Leader(ld) => !poly_rule::leader_is_valid(ld),
         EntityType::Ray(r) => !vec3_is_valid(&r.base_point) || !vec3_is_valid(&r.direction),
         EntityType::XLine(x) => !vec3_is_valid(&x.base_point) || !vec3_is_valid(&x.direction),
         EntityType::Ole2Frame(o) => {
