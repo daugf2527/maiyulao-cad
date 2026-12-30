@@ -333,6 +333,32 @@ fn format_non_decimal_dimension_text(
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+/// Format an angular dimension value (degrees) with the resolved `DimStyle`
+/// (`DIMRND`/`DIMADEC`/`DIMAZIN`/`DIMDSEP`), matching `acadrust`'s `format_dimension_value`
+/// angular branch (and `"{:.4}"` when no style is present) for block-less explosion (#1216).
+pub(crate) fn format_angular_dimension_text(
+    degrees: f64,
+    style: Option<&acadrust::tables::DimStyle>,
+) -> String {
+    let Some(style) = style else {
+        return format!("{degrees:.4}");
+    };
+    let mut value = degrees;
+    if style.dimrnd.is_finite() && style.dimrnd > 0.0 {
+        value = (value / style.dimrnd).round() * style.dimrnd;
+    }
+    let prec = style.dimadec.clamp(0, 12) as usize;
+    let ds = if style.dimdsep == 44 { ',' } else { '.' };
+    let zeros = DimZeros {
+        leading: style.dimazin & 1 != 0,
+        trailing: style.dimazin & 2 != 0,
+        ..DimZeros::default()
+    };
+    let mut text = dim_decimal_text(value, prec, zeros, ds);
+    text.push('\u{00B0}');
+    text
+}
+
 pub fn effective_dim(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,

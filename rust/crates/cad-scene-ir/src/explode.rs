@@ -62,6 +62,48 @@ pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     dimension_graphics_block(doc, &dim.base().block_name).is_none()
 }
 
+/// Rewrite a block-less `Dimension::Angular3Pt`'s `<>` template (or implicit empty text) with
+/// the ray-sector measurement from `cad_kernel::entity_geom::dimension::dimension_measurement`
+/// before calling `acadrust::CadDocument::explode_entity`. Upstream `format_dimension_value` calls
+/// `Dimension::measurement()`, which routes through the two-line selector and clamps reflex arcs
+/// to <=180° (#1216); substituting before explode keeps `acadrust`'s arc gap, extents, and `\X`
+/// layout aligned with the true label.
+fn prepare_angular_3pt_for_explode(
+    mini: &CadDocument,
+    dim_ent: &EntityType,
+) -> Option<EntityType> {
+    let EntityType::Dimension(d) = dim_ent else {
+        return None;
+    };
+    if !matches!(d.as_ref(), acadrust::entities::Dimension::Angular3Pt(_)) {
+        return None;
+    }
+    let base = d.base();
+    // Preserve single-space suppression (" ") and explicit literal overrides without "<>".
+    let template = match base.text_override() {
+        None => "<>",
+        Some(" ") => return None,
+        Some(t) if t.contains("<>") => t,
+        Some(_) => return None,
+    };
+    let measured = cad_kernel::entity_geom::dimension::dimension_measurement(d);
+    if !measured.is_finite() || measured == d.measurement() {
+        return None;
+    }
+    let style = mini
+        .dim_styles
+        .get(&base.style_name)
+        .map(|s| mini.dim_style_in_effect(s, &base.common.extended_data));
+    let formatted =
+        crate::scale_metrics::format_angular_dimension_text(measured, style.as_ref());
+    let mut patched = dim_ent.clone();
+    if let EntityType::Dimension(pd) = &mut patched {
+        pd.base_mut()
+            .set_text_override(Some(template.replace("<>", &formatted)));
+    }
+    Some(patched)
+}
+
 /// Synthesize primitive geometry (`Line`, `Solid`, `Arc`, `Text`, `MText`, etc.) for a block-less
 /// `Dimension` via `CadDocument::explode_entity()`, capped at `MAX_DIM_EXPLODE_ENTITIES` (512).
 pub fn explode_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> Vec<EntityType> {
@@ -75,7 +117,8 @@ pub fn explode_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> V
                 let _ = mini.dim_styles.add(ds.clone());
             }
         }
-        mini.explode_entity(dim_ent)
+        let patched = prepare_angular_3pt_for_explode(&mini, dim_ent);
+        mini.explode_entity(patched.as_ref().unwrap_or(dim_ent))
     })) {
         Ok(mut parts) => {
             parts.truncate(MAX_DIM_EXPLODE_ENTITIES);
@@ -904,6 +947,96 @@ mod tests {
             text.contains("25000"),
             "acadrust #1177 DSTYLE DIMLFAC=1000 & DIMDEC=0 must render 25000, got '{text}'"
         );
+    }
+
+    #[test]
+    fn test_explode_blockless_angular_3pt_reflex_label_1216() {
+        use acadrust::entities::DimensionAngular3Pt;
+        use acadrust::tables::DimStyle;
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let mtext_of = |doc: &CadDocument, dim: DimensionAngular3Pt| -> Option<String> {
+            let ent = EntityType::Dimension(Box::new(Dimension::Angular3Pt(dim)));
+            explode_blockless_dimension(doc, &ent)
+                .into_iter()
+                .find_map(|p| match p {
+                    EntityType::MText(m) => Some(m.value),
+                    EntityType::Text(t) => Some(t.value),
+                    _ => None,
+                })
+        };
+        let make_reflex = || {
+            let mut d = DimensionAngular3Pt::new(
+                Vector3::ZERO,
+                Vector3::new(0.0, 10.0, 0.0),
+                Vector3::new(10.0, 0.0, 0.0),
+            );
+            d.definition_point = Vector3::new(-5.0, -5.0, 0.0);
+            d
+        };
+
+        let mut doc = CadDocument::new();
+        for (override_text, expected) in [
+            ("", Some("270\u{00B0}")),
+            ("<>", Some("270\u{00B0}")),
+            ("<>\\Xref", Some("270\u{00B0}\\Pref")),
+            ("TYP", Some("TYP")),
+            (" ", None),
+        ] {
+            let mut d = make_reflex();
+            d.base.text = override_text.to_string();
+            assert_eq!(
+                mtext_of(&doc, d).as_deref(),
+                expected,
+                "override={override_text:?}"
+            );
+        }
+
+        // Mirrored OCS falls back to explode_dimension_with_style and must still report 270°.
+        let mut mirrored = make_reflex();
+        mirrored.base.normal = Vector3::new(0.0, 0.0, -1.0);
+        assert_eq!(mtext_of(&doc, mirrored).as_deref(), Some("270\u{00B0}"));
+
+        // Minor sector remains 90°.
+        let mut minor = make_reflex();
+        minor.definition_point = Vector3::new(5.0, 5.0, 0.0);
+        assert_eq!(mtext_of(&doc, minor).as_deref(), Some("90\u{00B0}"));
+
+        // Missing style falls back to 4 decimal places without a degree sign, matching acadrust.
+        let mut no_style = make_reflex();
+        no_style.base.style_name = "MISSING_STYLE".to_string();
+        assert_eq!(mtext_of(&doc, no_style).as_deref(), Some("270.0000"));
+
+        // Custom style honors DIMADEC / DIMAZIN / DIMDSEP on a fractional reflex angle (270.5°).
+        let mut custom = DimStyle::new("ANG_CUSTOM");
+        custom.dimadec = 2;
+        custom.dimazin = 0;
+        custom.dimdsep = 44;
+        doc.dim_styles.add(custom).unwrap();
+        let (s, c) = 89.5_f64.to_radians().sin_cos();
+        let mut frac = DimensionAngular3Pt::new(
+            Vector3::ZERO,
+            Vector3::new(10.0 * c, 10.0 * s, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        );
+        frac.definition_point = Vector3::new(-5.0, -5.0, 0.0);
+        frac.base.style_name = "ANG_CUSTOM".to_string();
+        assert_eq!(mtext_of(&doc, frac).as_deref(), Some("270,50\u{00B0}"));
+
+        // Per-entity DSTYLE overrides (DIMADEC=179, DIMAZIN=79) apply before formatting.
+        let mut dstyle = make_reflex();
+        let mut rec = ExtendedDataRecord::new("ACAD");
+        rec.values = vec![
+            XDataValue::String("DSTYLE".to_string()),
+            XDataValue::ControlString("{".to_string()),
+            XDataValue::Integer16(179),
+            XDataValue::Integer16(1),
+            XDataValue::Integer16(79),
+            XDataValue::Integer16(0),
+            XDataValue::ControlString("}".to_string()),
+        ];
+        dstyle.base.common.extended_data.add_record(rec);
+        assert_eq!(mtext_of(&doc, dstyle).as_deref(), Some("270.0\u{00B0}"));
     }
 
     /// `3DFACE` visible-edge extraction has three consumers that share corner order and
