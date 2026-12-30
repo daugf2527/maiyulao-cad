@@ -2,7 +2,8 @@
 
 覆盖：
 
-* 真实仓库正例；去掉 PR #993 补上的任一 glob 即失败的反例；主线版 ``ci.yml`` 复现原缺陷。
+* 真实仓库正例；去掉 PR #993 补上的任一 glob 即失败的反例；冻结的修复前主线 ``ci.yml``
+  （``tests/fixtures/ci_path_filters/ci_pre_993_fe153e8.yml``，按 blob 哈希锁定）复现原缺陷。
 * glob 引擎与 ``dorny/paths-filter@v4`` 捆绑的 picomatch 2.3.1 逐字一致：固定判定表
   （``tests/fixtures/ci_path_filters/picomatch_2.3.1_oracle.json``）比对正则源码、取反标志与
   命中结果；设置 ``PICOMATCH_2_3_DIR`` 时再与真 picomatch 做随机差分。
@@ -18,6 +19,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -38,6 +40,9 @@ import verify_ci_path_filters as gate  # noqa: E402
 WORKFLOW = REPO / gate.DEFAULT_WORKFLOW
 ORACLE = REPO / "tests" / "fixtures" / "ci_path_filters" / "picomatch_2.3.1_oracle.json"
 PR_993_GLOBS = ("examples/**", "tests/fixtures/**", "scripts/eval/agent_ab/compiler.d.ts")
+# PR #993/#1003 合入前主线的 ci.yml 原样快照（``git show fe153e8:.github/workflows/ci.yml``）。
+PRE_993_WORKFLOW = REPO / "tests" / "fixtures" / "ci_path_filters" / "ci_pre_993_fe153e8.yml"
+PRE_993_WORKFLOW_BLOB = "c348551a3c43bff9bf8f7923a1cf4d66c595c1cc"
 ALL = gate.CHANGE_STATUSES
 
 
@@ -120,17 +125,28 @@ class RealRepositoryTest(unittest.TestCase):
     def test_gate_rejects_the_pre_993_filter(self):
         self.assertEqual(self._uncovered(_workflow_without(*PR_993_GLOBS)), self.inputs)
 
-    def test_main_branch_workflow_reproduces_the_defect(self):
-        try:
-            main_wf = subprocess.run(
-                ["git", "-C", str(REPO), "show", "origin/main:.github/workflows/ci.yml"],
-                check=True, capture_output=True, text=True,
-            ).stdout
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            self.skipTest("origin/main not available")
-        if "'tests/fixtures/**'" in main_wf.split("python:", 1)[0]:
-            self.skipTest("main already carries the fix")
-        self.assertEqual(self._uncovered(main_wf), self.inputs)
+    def test_pre_993_main_workflow_reproduces_the_defect(self):
+        # 用冻结的历史文件复现原缺陷，而不是读会随合入移动的 origin/main：
+        # 修复合入主线后 origin/main 即带修复，旧写法在主线及其后所有 PR 上必然失败。
+        self.assertEqual(self._uncovered(PRE_993_WORKFLOW.read_text(encoding="utf-8")), self.inputs)
+
+    def test_pre_993_fixture_is_the_verbatim_historical_workflow(self):
+        # 按 git blob 哈希锁定来源（浅克隆也能校验）；换行统一为 LF，不受 autocrlf 影响。
+        data = PRE_993_WORKFLOW.read_bytes().replace(b"\r\n", b"\n")
+        blob = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+        self.assertEqual(blob, PRE_993_WORKFLOW_BLOB)
+        # 反例：PR #993 三类输入在冻结文件下全部漏判，在当前工作流下全部命中；
+        # 两边都命中的 rust/ 内部输入说明差异只来自这三条 glob。
+        old = gate.load_path_filter(PRE_993_WORKFLOW.read_text(encoding="utf-8"), "rust", REPO)
+        cur = gate.load_path_filter(WORKFLOW.read_text(encoding="utf-8"), "rust", REPO)
+        for path in ("examples/apartment.json", "tests/fixtures/public_dwgs/canteen.dwg",
+                     "scripts/eval/agent_ab/compiler.d.ts"):
+            for status in ALL:
+                with self.subTest(path=path, status=status):
+                    self.assertFalse(old.matches(path, status))
+                    self.assertTrue(cur.matches(path, status))
+        for status in ALL:
+            self.assertTrue(old.matches("rust/cadpeek_rs/Cargo.lock", status))
 
     def test_each_pr_993_glob_is_necessary(self):
         prefixes = {
