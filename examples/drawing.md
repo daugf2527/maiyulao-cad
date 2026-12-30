@@ -13,7 +13,7 @@ maiyulao-cad eval --file examples/apartment.js --json
 maiyulao-cad eval --file examples/flange-sketch-ir.js --json
 ```
 
-The first command prints the API declarations. In MCP, pass `{"code":"return cad.dts();"}` to `cad_eval`.
+The first command prints the API declarations. In MCP, pass `{"code":"return cad.help();"}` (<=2 KiB index) or `{"code":"return cad.dts();"}` (full declarations) to `cad_eval`.
 For the other two commands, run from the repository root or pass the contents of each script as the tool's `code` string.
 
 - `new cad.Drawing({ units: "mm" })` for building geometry with methods such as `.ellipse()`, `.spline()` and `.hatch()`. Use `.raw(entitySpec)` for an individual declarative entity.
