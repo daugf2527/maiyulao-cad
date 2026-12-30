@@ -2138,6 +2138,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             && crate::text_decode::entity_has_invalid_coords(e);
         if invalid_dropped {
             self.ctx.invalid_entities_skipped += 1;
+            self.ctx.invalid_coords_skipped += 1;
         }
         if dropped && crate::cad_trace::is_enabled() {
             let reason = match e {

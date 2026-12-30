@@ -378,6 +378,9 @@ fn visit_extent_entity(
     if hides_leaf {
         return Ok(());
     }
+    if cad_scene_ir::text_decode::entity_has_invalid_coords(ent) {
+        return Err("incomplete or invalid Model geometry".into());
+    }
     let is_identity = depth == 0 || is_planar_identity(world);
     acc.visited = acc.visited.saturating_add(1);
     acc.any_entity = true;

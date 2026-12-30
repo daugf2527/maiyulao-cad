@@ -1326,6 +1326,10 @@ pub struct NormalizedScene {
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
+    /// Subset of `invalid_entities_skipped` already flagged by `entity_has_invalid_coords`, so
+    /// loader-probed scenes do not double-report them as both `invalid_coordinates` and
+    /// `skipped_scene_inputs`.
+    pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
     pub(super) xref_issues: Vec<XrefIssue>,
@@ -1363,11 +1367,21 @@ impl NormalizedScene {
         })
     }
 
-    /// Counts rejected scene entities, independently of the loader's raw input checks.
+    /// Counts rejected scene entities not already covered by the loader's `invalid_coordinates`
+    /// probe, so a single NaN/Inf entity is never double-reported as both `invalid_coordinates`
+    /// and `skipped_scene_inputs`.
     pub(super) fn skipped_inputs_reason(&self) -> Option<String> {
-        (self.invalid_entities_skipped > 0).then(|| {
-            crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(self.invalid_entities_skipped)
-        })
+        let has_doc_invalid = self
+            .doc_reasons
+            .iter()
+            .any(|r| r.starts_with("invalid_coordinates("));
+        let count = if has_doc_invalid {
+            self.invalid_entities_skipped
+                .saturating_sub(self.invalid_coords_skipped)
+        } else {
+            self.invalid_entities_skipped
+        };
+        (count > 0).then(|| crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(count))
     }
 
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle

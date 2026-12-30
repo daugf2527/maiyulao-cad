@@ -1268,6 +1268,12 @@ pub fn append_doc_degraded_reasons(
             reasons.push(tag);
         }
     }
+    if probe.invalid_entities > 0 {
+        let tag = DegradedReasonKind::InvalidCoordinates.format_with_count(probe.invalid_entities);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
     append_pdf_degraded_reasons(reasons, probe);
 }
 

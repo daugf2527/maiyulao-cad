@@ -3988,3 +3988,27 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
         assert_eq!(run(LoopWork::Reserved { layers: true, plan: None }), ["cancelled"]);
     });
 }
+
+#[test]
+fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
+    let mut doc = CadDocument::new();
+    let line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+
+    // Direct scene without loader probe still reports skipped_scene_inputs.
+    scene.invalid_entities_skipped = 1;
+    scene.invalid_coords_skipped = 1;
+    assert_eq!(scene.degraded_reasons(), ["skipped_scene_inputs(1)"]);
+
+    // Loader-probed scene carrying invalid_coordinates(1) suppresses the overlapping count.
+    scene.doc_reasons = vec!["invalid_coordinates(1)".to_string()];
+    assert_eq!(scene.degraded_reasons(), ["invalid_coordinates(1)"]);
+
+    // A separate derived overflow (e.g. finite bulge = 1e15) stays reported alongside it.
+    scene.invalid_entities_skipped = 2;
+    assert_eq!(
+        scene.degraded_reasons(),
+        ["skipped_scene_inputs(1)", "invalid_coordinates(1)"]
+    );
+}

@@ -220,6 +220,7 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    invalid_coords_skipped: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: BTreeMap<String, usize>,
     missing_xrefs_count: usize,
@@ -896,6 +897,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
@@ -1416,6 +1418,7 @@ fn build_scene_with_diagnostics(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: BTreeMap::new(),
         missing_xrefs_count: 0,
@@ -1838,6 +1841,7 @@ fn build_scene_with_diagnostics(
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let invalid_coords_skipped = ctx.invalid_coords_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
     let hidden_layer_entity_count = ctx.hidden_layer_entity_count;
     let hidden_by_layer = ctx.hidden_by_layer;
@@ -1900,6 +1904,7 @@ fn build_scene_with_diagnostics(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        invalid_coords_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
         xref_issues,
