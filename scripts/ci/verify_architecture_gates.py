@@ -1418,8 +1418,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/rich_ir/raster_vpclip.rs": 2,
     "rust/cadpeek_rs/src/sidecar_accore.rs": 1,
     "rust/cadpeek_rs/src/svg_labels.rs": 5,
-    "rust/cadpeek_rs/src/symbol_match.rs": 6,
-    "rust/cadpeek_rs/src/symbol_takeoff.rs": 5,
     "rust/cadpeek_rs/src/tiles.rs": 11,
     "rust/cadpeek_rs/src/topology.rs": 15,
     "rust/cadpeek_rs/src/writeback/inventory/raw.rs": 5,
