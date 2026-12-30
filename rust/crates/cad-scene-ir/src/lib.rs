@@ -24,6 +24,7 @@ pub mod scale_metrics;
 pub mod scene_ir;
 pub mod text_decode;
 pub mod text_stitch;
+pub mod underlay;
 pub mod wcs_view;
 
 // Re-export L0/L1 modules for clean internal paths across the extracted L2 layer.

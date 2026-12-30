@@ -27,7 +27,6 @@ docs/roadmap.md
 docs/scale_adaptive_tolerances.md
 docs/scene_ir_worklist.md
 docs/takeoff-architecture-and-benchmark.md
-docs/vector-pdf-to-cad-plan.md
 examples/drawing.md
 examples/gallery/README.md
 llms-install.md

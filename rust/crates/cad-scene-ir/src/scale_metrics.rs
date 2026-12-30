@@ -1077,6 +1077,10 @@ pub enum DegradedReasonKind {
     XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
+    /// Entities with non-finite or out-of-range (`> MAX_SAFE_COORD`) coordinates, radii,
+    /// angles or bulges (`ProbeInfo.invalid_entities`). They carry no defined geometry, so
+    /// every consumer excludes them and any total built without them is incomplete.
+    InvalidCoordinates,
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
@@ -1102,6 +1106,8 @@ impl DegradedReasonKind {
             Self::DwgSkippedUnknownObjects
         } else if raw.starts_with("unresolved_block_records(") {
             Self::UnresolvedBlockRecords
+        } else if raw.starts_with("invalid_coordinates(") {
+            Self::InvalidCoordinates
         } else if raw.contains("ResourceLimitExceeded") {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
@@ -1140,7 +1146,8 @@ impl DegradedReasonKind {
             | Self::XrefBlockedBySandbox
             | Self::XrefCycleTruncated
             | Self::DwgSkippedUnknownObjects
-            | Self::UnresolvedBlockRecords => DegradedScope::Document,
+            | Self::UnresolvedBlockRecords
+            | Self::InvalidCoordinates => DegradedScope::Document,
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
@@ -1163,6 +1170,7 @@ impl DegradedReasonKind {
                 | Self::XrefCycleTruncated
                 | Self::DwgSkippedUnknownObjects
                 | Self::UnresolvedBlockRecords
+                | Self::InvalidCoordinates
         )
     }
 
@@ -1174,6 +1182,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
+            Self::InvalidCoordinates => Some("invalid_coordinates"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
@@ -1192,7 +1201,9 @@ impl DegradedReasonKind {
             Self::MissingXrefs => 0,
             Self::XrefBlockedBySandbox => 1,
             Self::XrefCycleTruncated => 1,
-            Self::DwgSkippedUnknownObjects | Self::UnresolvedBlockRecords => 2,
+            Self::DwgSkippedUnknownObjects
+            | Self::UnresolvedBlockRecords
+            | Self::InvalidCoordinates => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
             Self::SceneTruncated | Self::SkippedSceneInputs => 5,
@@ -1211,6 +1222,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
+            Self::InvalidCoordinates => format!("invalid_coordinates({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
             Self::SkippedSceneInputs => format!("skipped_scene_inputs({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
@@ -1255,6 +1267,12 @@ pub fn append_doc_degraded_reasons(
     let unresolved_br = probe.unresolved_block_records();
     if unresolved_br > 0 {
         let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    if probe.invalid_entities > 0 {
+        let tag = DegradedReasonKind::InvalidCoordinates.format_with_count(probe.invalid_entities);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }
@@ -1328,6 +1346,15 @@ pub fn append_scene_doc_degraded_reasons(
     let unresolved_br = probe.unresolved_block_records();
     if unresolved_br > 0 {
         let tag = DegradedReasonKind::UnresolvedBlockRecords.format_with_count(unresolved_br);
+        if !reasons.iter().any(|r| r == &tag) {
+            reasons.push(tag);
+        }
+    }
+    // Same loader probe that `render` and `inspect` report: `measure`, `measure --loops`,
+    // `audit` and `query` share this scene path and must not call a total exact while the
+    // document holds entities whose geometry is undefined (NaN/Inf/out-of-range).
+    if probe.invalid_entities > 0 {
+        let tag = DegradedReasonKind::InvalidCoordinates.format_with_count(probe.invalid_entities);
         if !reasons.iter().any(|r| r == &tag) {
             reasons.push(tag);
         }

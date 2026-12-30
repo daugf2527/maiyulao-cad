@@ -206,6 +206,43 @@ class RepositoryTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(gate.main(["--repo", str(root), "--today", "2026-12-30"]), 0)
 
+    @unittest.skipUnless(shutil.which("git"), "需要 git")
+    def test_baselined_doc_deleted_in_real_git_repo_requires_baseline_sync(self):
+        # 合入主干时并发 PR 删掉了基线里的文档：基线必须同步删行，不能留死条目。
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "package.json").write_text('{"version": "13.5.0"}', encoding="utf-8")
+            (root / "scripts" / "ci").mkdir(parents=True)
+            (root / "docs").mkdir()
+            (root / "docs" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+            (root / gate.BASELINE_REL).write_text("docs/plan.md\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(["--repo", str(root), "--today", "2026-12-30"]), 0)
+
+            subprocess.run(["git", "-C", str(root), "rm", "-q", "-f", "docs/plan.md"], check=True)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = gate.main(["--repo", str(root), "--today", "2026-12-30"])
+            self.assertEqual(rc, 1)
+            self.assertIn("[DOC-ID-BASELINE] docs/plan.md 已不是受跟踪的 .md 文件", buf.getvalue())
+
+            (root / gate.BASELINE_REL).write_text("# 基线已清空\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gate.main(["--repo", str(root), "--today", "2026-12-30"]), 0)
+
+    def test_static_gates_job_runs_gate_and_its_tests(self):
+        # 防止合并 ci.yml 冲突时丢掉本门禁或相邻门禁（如 API 稳定性门禁）。
+        ci = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for needle in (
+            "python3 scripts/ci/verify_docs_identity.py",
+            "python3 -m unittest tests/test_docs_identity.py",
+            "python3 scripts/ci/verify_api_stability.py",
+        ):
+            self.assertEqual(ci.count(needle), 1, needle)
+        self.assertNotRegex(ci, r"(?m)^(<{7}|={7}|>{7})")
+
 
 if __name__ == "__main__":
     unittest.main()
