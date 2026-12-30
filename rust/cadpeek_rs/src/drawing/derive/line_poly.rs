@@ -2,14 +2,14 @@
 //! bulge and the chamfer into a straight segment. The polyline keeps its handle.
 use super::super::geometry::{coords, crossing, translated, EPS};
 use super::construction::{ray, CornerOpts};
-use super::poly_corner::cut_corner;
+use super::poly_corner::{corner_frame, cut_corner};
 use super::{cut, join, line, replace, target, Batch, Path, Point};
 use crate::{geometry_core::extrusion_thickness, CadError};
 use acadrust::{
     entities::{EntityCommon, LwVertex},
     CadDocument, EntityType, Handle, LwPolyline, Vector2,
 };
-use kurbo::{Line, Point as P};
+use kurbo::{Line, Point as P, Vec2};
 
 /// The end of the polyline that the LINE is added to.
 #[derive(Clone, Copy, PartialEq)]
@@ -87,47 +87,66 @@ fn corner_at(shapes: &Shapes, end: End, size: &Size, picks: Option<&Picks>) -> R
             None => Miss::Ambiguous,
         })
     };
-    let (_, start_changes) = side(shapes.line, picks.map(|p| p.line))?;
+    // `ray` gives the unit direction from the vertex to the side that stays. A pick past the
+    // vertex, where the source has nothing, would flip that side; comparisons fail on NaN.
+    let reaches = |p: P, dir: Vec2| (p - vertex).dot(dir) > shapes.resolution;
+    let (line_dir, start_changes) = side(shapes.line, picks.map(|p| p.line))?;
     let keeps_start = !start_changes;
     let far = if keeps_start { shapes.line.p0 } else { shapes.line.p1 };
-    let (end, anchor) = if alone {
-        let (_, start_changes) = side(segment, picks.map(|p| p.poly))?;
-        if start_changes { (End::First, segment.p1) } else { (End::Last, segment.p0) }
+    if picks.is_some() && !reaches(far, line_dir) {
+        return Err(no("invalid corner pick: the LINE has nothing on the picked side of the corner"));
+    }
+    let (end, anchor, poly_dir) = if alone {
+        let (dir, start_changes) = side(segment, picks.map(|p| p.poly))?;
+        let (end, anchor) = if start_changes { (End::First, segment.p1) } else { (End::Last, segment.p0) };
+        if picks.is_some() && !reaches(anchor, dir) {
+            return Err(no("invalid corner pick: the polyline has nothing on the picked side of the corner"));
+        }
+        (end, anchor, dir)
     } else {
         // The rest of the polyline is behind the inner vertex, so this part has to stay.
         let anchor = if end == End::First { segment.p1 } else { segment.p0 };
         let free = if end == End::First { segment.p0 } else { segment.p1 };
         let kept = (anchor - free) / segment.length();
-        if (anchor - vertex).dot(kept) <= shapes.resolution {
+        // Comparisons written so that NaN fails them.
+        if !((anchor - vertex).dot(kept) > shapes.resolution) {
             return Err(no("the LINE meets the end segment behind its inner vertex, where the polyline goes on"));
         }
-        if picks.is_some_and(|p| (p.poly - vertex).dot(kept) <= shapes.resolution) {
+        if picks.is_some_and(|p| !((p.poly - vertex).dot(kept) > shapes.resolution)) {
             return Err(no("invalid corner pick: it is not on the side with the rest of the polyline"));
         }
-        (end, anchor)
+        (end, anchor, kept)
     };
-    if size.radius == 0. {
-        return Ok(Corner { end, points: vec![(vertex, 0.)], keeps_start });
-    }
     let (way, distances) = match end {
         End::First => ([far, vertex, anchor], size.bevel.map(|[poly, line]| [line, poly])),
         End::Last => ([anchor, vertex, far], size.bevel),
     };
-    let radius = distances.map_or(size.radius, |d| d[0]);
-    let corner = cut_corner(way, radius, distances.map(|d| d[1])).map_err(Miss::No)?;
-    let (line_trim, poly_trim) = match end {
-        End::First => (corner.trim_in, corner.trim_out),
-        End::Last => (corner.trim_out, corner.trim_in),
+    // A sharp corner needs the same angle check as a cut one.
+    let corner = if size.radius == 0. {
+        corner_frame(way).map_err(Miss::No)?;
+        None
+    } else {
+        let radius = distances.map_or(size.radius, |d| d[0]);
+        Some(cut_corner(way, radius, distances.map(|d| d[1])).map_err(Miss::No)?)
     };
-    // A comparison that is false for NaN.
-    let fits = |far: P, trim: f64| vertex.distance(far) - trim > shapes.resolution;
-    if !fits(far, line_trim) {
+    let (line_trim, poly_trim) = match (&corner, end) {
+        (None, _) => (0., 0.),
+        (Some(c), End::First) => (c.trim_in, c.trim_out),
+        (Some(c), End::Last) => (c.trim_out, c.trim_in),
+    };
+    // What stays of each side, measured toward the kept or picked side: a source end on the other
+    // side of the vertex would flip the segment. False for NaN.
+    let fits = |far: P, dir: Vec2, trim: f64| (far - vertex).dot(dir) - trim > shapes.resolution;
+    if !fits(far, line_dir, line_trim) {
         return Err(no("corner exceeds available line or coordinate precision"));
     }
-    if !fits(anchor, poly_trim) {
+    if !fits(anchor, poly_dir, poly_trim) {
         return Err(no("corner exceeds available polyline segment length"));
     }
-    if corner.t_in.distance(corner.t_out) <= shapes.resolution {
+    let Some(corner) = corner else {
+        return Ok(Corner { end, points: vec![(vertex, 0.)], keeps_start });
+    };
+    if !(corner.t_in.distance(corner.t_out) > shapes.resolution) {
         return Err(no("corner is below the coordinate precision"));
     }
     Ok(Corner { end, points: vec![(corner.t_in, corner.bulge), (corner.t_out, 0.)], keeps_start })

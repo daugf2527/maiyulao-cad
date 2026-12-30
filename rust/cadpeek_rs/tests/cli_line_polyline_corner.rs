@@ -192,6 +192,74 @@ fn radius_zero_joins_at_the_sharp_corner() {
     both_orders(path(), line([20., 50.], [55., 50.]), op, Some([[60., 20.], [30., 50.]]), &expected);
 }
 
+/// A sharp corner is checked like a cut one: a LINE almost parallel to the end segment would put
+/// the corner far outside the drawing.
+#[test]
+fn radius_zero_refuses_a_line_almost_parallel_to_the_end_segment() {
+    // About 1e-14 and 1e-15 rad from the first segment (0,0)-(60,0).
+    for to in [[100., 10.000_000_000_001], [100., 10.000_000_000_000_1]] {
+        for ext in ["dxf", "dwg"] {
+            let dir = hermetic_tempdir();
+            let (src, ids) = create(dir.path(), ext, json!([path(), line([0., 10.], to)]));
+            for (order, picks) in [([0, 1], [[30., 0.], [50., 10.]]), ([1, 0], [[50., 10.], [30., 0.]])] {
+                for op in [json!({"op": "fillet", "radius": 0}), json!({"op": "fillet", "radius": 2})] {
+                    let mut op = op;
+                    op["handles"] = json!(order.map(|i: usize| &ids[i]));
+                    op["picks"] = json!(picks);
+                    assert_refused(&src, op, "collinear");
+                }
+            }
+        }
+    }
+}
+
+/// A pick past the corner, on the side where a source has nothing, would turn that source around
+/// instead of keeping the picked side.
+#[test]
+fn a_pick_where_a_source_has_nothing_is_refused() {
+    let single = json!({"type": "polyline", "points": [[0, 0], [60, 0]]});
+    // The LINE crosses the extension of the only segment at (80,0).
+    let up = line([80., -40.], [80., 40.]);
+    // The LINE ends at (30,50) and meets the last segment's extension at (60,50).
+    let short = line([0., 50.], [30., 50.]);
+    let refused = [
+        (single.clone(), up.clone(), [[90., 0.], [80., 20.]], "polyline has nothing"),
+        (path(), short.clone(), [[60., 20.], [70., 50.]], "LINE has nothing"),
+        // (95,40) is past the corner (80,40) of the last segment (60,40)-(100,40).
+        (
+            json!({"type": "polyline", "points": [[0, 0], [60, 0], [60, 40], [100, 40]]}),
+            line([80., 0.], [80., 90.]),
+            [[95., 40.], [80., 70.]],
+            "corner pick",
+        ),
+    ];
+    let ops = [
+        json!({"op": "fillet", "radius": 0}),
+        json!({"op": "fillet", "radius": 5}),
+        json!({"op": "chamfer", "distance": 5}),
+    ];
+    for (poly, added, picks, reason) in refused {
+        for ext in ["dxf", "dwg"] {
+            let dir = hermetic_tempdir();
+            let (src, ids) = create(dir.path(), ext, json!([poly, added]));
+            for op in &ops {
+                for order in [[0, 1], [1, 0]] {
+                    let mut op = op.clone();
+                    op["handles"] = json!(order.map(|i: usize| &ids[i]));
+                    op["picks"] = json!(order.map(|i: usize| picks[i]));
+                    assert_refused(&src, op, reason);
+                }
+            }
+        }
+    }
+    // The same shapes with picks on the sides that the sources have.
+    let sharp = json!({"op": "fillet", "radius": 0});
+    let left = [[0., 0., 0.], [80., 0., 0.], [80., 40., 0.]];
+    both_orders(single, up, sharp.clone(), Some([[30., 0.], [80., 20.]]), &left);
+    let extended = [[0., 0., 0.], [60., 0., 0.], [60., 50., 0.], [0., 50., 0.]];
+    both_orders(path(), short, sharp, Some([[60., 20.], [20., 50.]]), &extended);
+}
+
 #[test]
 fn without_picks_only_one_solution_is_used() {
     // The LINE is parallel to the first segment, so only the last one can meet it.

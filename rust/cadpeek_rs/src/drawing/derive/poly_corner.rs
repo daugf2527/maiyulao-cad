@@ -3,7 +3,7 @@ use super::super::geometry::{crossing, translated};
 use super::{cut, replace, Batch, Path, Point};
 use acadrust::{CadDocument, EntityType, Handle, LwPolyline, Vector2};
 use cad_kernel::curves::biarc::arc_sweep_to_bulge;
-use kurbo::{Line, Point as P};
+use kurbo::{Line, Point as P, Vec2};
 
 pub(super) struct PolyCornerOpts {
     pub(super) picks: Option<[Point; 2]>,
@@ -81,6 +81,31 @@ pub(super) struct CornerCut {
     pub(super) trim_out: f64,
 }
 
+/// The unit directions from the corner `p_v` back to `p_prev` and on to `p_next`, and their cross
+/// product. Zero-length, non-finite or (near-)collinear legs have no corner; NaN fails every check.
+pub(super) fn corner_frame(
+    [p_prev, p_v, p_next]: [P; 3],
+) -> Result<(Vec2, Vec2, f64), crate::CadError> {
+    let d_prev = p_prev - p_v;
+    let d_next = p_next - p_v;
+    let (len_prev, len_next) = (d_prev.hypot(), d_next.hypot());
+    let usable = |len: f64| len > 64.0 * f64::EPSILON && len.is_finite();
+    if !(usable(len_prev) && usable(len_next)) {
+        return Err(crate::CadError::invalid_args(
+            "degenerate polyline segment at corner",
+        ));
+    }
+    let u = d_prev / len_prev;
+    let w = d_next / len_next;
+    let cross = u.cross(w);
+    if !(cross.abs() > 64.0 * f64::EPSILON) {
+        return Err(crate::CadError::invalid_args(
+            "collinear polyline segments have no corner",
+        ));
+    }
+    Ok((u, w, cross))
+}
+
 /// Cut the corner `p_v` of a path from `p_prev` to `p_next`. With `bevel` the cut is a chamfer:
 /// `radius` is then its distance on the way in and `bevel` the one on the way out.
 pub(super) fn cut_corner(
@@ -88,16 +113,7 @@ pub(super) fn cut_corner(
     radius: f64,
     bevel: Option<f64>,
 ) -> Result<CornerCut, crate::CadError> {
-    let d_prev = p_prev - p_v;
-    let d_next = p_next - p_v;
-    let u = d_prev / d_prev.hypot();
-    let w = d_next / d_next.hypot();
-    let cross = u.cross(w);
-    if cross.abs() <= 64.0 * f64::EPSILON {
-        return Err(crate::CadError::invalid_args(
-            "collinear polyline segments have no corner",
-        ));
-    }
+    let (u, w, cross) = corner_frame([p_prev, p_v, p_next])?;
     if let Some(d2) = bevel {
         return Ok(CornerCut {
             t_in: p_v + u * radius,
@@ -147,14 +163,6 @@ fn compute_corner(
     let p_prev = pt_of(prev_seg);
     let p_v = pt_of(vertex);
     let p_next = pt_of(vertex + 1);
-    let d_prev = p_prev - p_v;
-    let d_next = p_next - p_v;
-    let (len_prev, len_next) = (d_prev.hypot(), d_next.hypot());
-    if len_prev <= 64.0 * f64::EPSILON || len_next <= 64.0 * f64::EPSILON {
-        return Err(crate::CadError::invalid_args(
-            "degenerate polyline segment at corner",
-        ));
-    }
     let cut = cut_corner([p_prev, p_v, p_next], radius, bevel)?;
     Ok(CornerReplacement {
         vertex,
@@ -236,4 +244,35 @@ pub(super) fn apply_polyline_corner(
     replace(doc, h, EntityType::LwPolyline(next)).map_err(crate::CadError::invalid_args)?;
     batch.modified.insert(h);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{corner_frame, cut_corner};
+    use kurbo::Point as P;
+
+    #[test]
+    fn a_corner_needs_two_legs_with_length_and_an_angle() {
+        let v = P::new(60., 0.);
+        let (a, b) = (P::new(0., 0.), P::new(60., 40.));
+        let (u, w, cross) = corner_frame([a, v, b]).expect("a right angle is a corner");
+        assert_eq!((u.x, u.y, w.x, w.y, cross), (-1., 0., 0., 1., -1.));
+        let refused = [
+            ([v, v, b], "degenerate"),
+            ([a, v, v], "degenerate"),
+            ([P::new(f64::NAN, 0.), v, b], "degenerate"),
+            ([a, v, P::new(60., f64::INFINITY)], "degenerate"),
+            ([a, v, P::new(120., 0.)], "collinear"),
+            ([a, v, P::new(0., 0.)], "collinear"),
+            // About 1e-15 rad from the straight continuation.
+            ([P::new(0., 0.), P::new(1., 0.), P::new(2., 1e-15)], "collinear"),
+        ];
+        for (way, reason) in refused {
+            let message = corner_frame(way).map(|_| ()).expect_err("refused").message().to_owned();
+            assert!(message.contains(reason), "{way:?}: {message}");
+            for bevel in [None, Some(1.)] {
+                assert!(cut_corner(way, 1., bevel).is_err(), "{way:?} {bevel:?}");
+            }
+        }
+    }
 }
