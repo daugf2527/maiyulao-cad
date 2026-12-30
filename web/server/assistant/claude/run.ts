@@ -93,7 +93,7 @@ async function answer(turn: Turn) {
     '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', ...sealed(turn.search),
     '--mcp-config', turn.secretFile, '--allowedTools', tools.names.map(toolName).join(','),
     '--system-prompt', turn.instructions, '--model', turn.model ?? MODEL, ...(turn.effort ? ['--effort', turn.effort] : []),
-    ...(session ? ['--resume', session.id] : ['--session-id', randomUUID()]),
+    ...(session ? ['--resume', session.id, '--fork-session'] : ['--session-id', randomUUID()]),
   ]
   const child = startProgram(program, args, { cwd: turn.folder, env })
   const reader = new Reader(tools.names, turn.search)
@@ -120,7 +120,7 @@ async function answer(turn: Turn) {
       const words = reader.read(message)
       // It tells its tools first. Without that, nobody knows what it could do.
       if ((words.length > 0 || reader.done) && !reader.session) throw new AiError('AI_NOT_SEALED', 'Claude Code did not say which tools it has.')
-      if (message.subtype === 'init' && reader.session) turn.onSession({ id: reader.session })
+      if (message.subtype === 'init' && reader.session) turn.onSession({ id: reader.session, spent: session?.spent })
       for (const said of words) {
         if (typeof said === 'string') turn.onText(said)
         else if ('words' in said) searches.set(said.search, turn.onSearch(said.words))
@@ -131,7 +131,11 @@ async function answer(turn: Turn) {
   } finally {
     clock.stop()
     signal.removeEventListener('abort', stop)
-    if (reader.cost) turn.onCost(reader.cost)
+    if (reader.cost) {
+      // Claude Code counts the whole chat, also what the copy brought along.
+      turn.onCost(Math.max(0, reader.cost - (session?.spent ?? 0)))
+      if (reader.session) turn.onSession({ id: reader.session, spent: reader.cost })
+    }
     // Without a reader, it could wait for one forever.
     child.stdout.resume()
     // After its answer it still saves the chat, and ends by itself. Everything else is stopped.

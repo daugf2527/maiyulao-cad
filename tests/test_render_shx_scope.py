@@ -1,4 +1,4 @@
-"""Render warnings follow proven style dependencies without trimming font inventories."""
+"""Query and render report the same direct and indirect SHX dependencies as inspect."""
 
 import json
 import subprocess
@@ -23,7 +23,13 @@ def test_render_omits_unused_shx_and_keeps_block_font(tmp_path: Path, ext: str):
     def warnings(name):
         path = tmp_path / f"{name}.dxf"
         doc.saveas(path)
-        assert font in _cli("query", path)["missing_shx_fonts"]
+        expected = [font] if name == "block" else []
+        assert _cli("inspect", path)["inspect"]["missing_shx_fonts"] == expected
+        query = _cli("query", path)
+        assert query["missing_shx_fonts"] == expected
+        questions = (query.get("elicitation") or {}).get("questions", [])
+        asks_for_assets = any(q["id"] == "missing_assets_or_encoding" for q in questions)
+        assert asks_for_assets == bool(expected)
         out = _cli("render", path, "-o", tmp_path / f"{name}.{ext}")
         return [s for s in out.get("degraded_reasons", []) if s.startswith("missing_shx_fonts(")]
 

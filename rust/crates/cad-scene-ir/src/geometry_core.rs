@@ -125,6 +125,30 @@ pub fn extrusion_thickness(e: &EntityType) -> f64 {
 
 pub use cad_kernel::dxftype_name;
 
+pub(crate) fn model_block_handle(doc: &CadDocument) -> Option<Handle> {
+    doc.block_records.get("*Model_Space").map(|br| br.handle)
+}
+
+/// Get the actual model tab for APIs that take a layout name. The reverse
+/// link can be absent on older files, so also honor LAYOUT.block_record.
+pub(crate) fn model_layout_name(doc: &CadDocument) -> Option<String> {
+    let record = doc.block_records.get("*Model_Space")?;
+    if let Some(ObjectType::Layout(layout)) = doc.objects.get(&record.layout) {
+        if layout.block_record == record.handle {
+            return Some(layout.name.clone());
+        }
+    }
+    collect_layouts(doc).into_iter()
+        .find_map(|(name, h)| (h == record.handle).then_some(name))
+}
+
+/// For resolved raw layout names. A paper tab may itself be named "Model".
+pub fn is_model_layout(doc: &CadDocument, raw_name: &str) -> bool {
+    let Some(model) = model_layout_name(doc) else { return false };
+    model == raw_name || (model.eq_ignore_ascii_case(raw_name)
+        && !doc.objects.values().any(|o| matches!(o, ObjectType::Layout(l) if l.name == raw_name)))
+}
+
 pub fn collect_layouts(doc: &CadDocument) -> Vec<(String, Handle)> {
     let mut layouts: Vec<(i16, String, Handle)> = Vec::new();
     for obj in iter_objects_deterministic(doc) {
@@ -189,7 +213,7 @@ pub fn list_target_layouts_with_hidden(
         }
     }
     if out.is_empty() {
-        out.push("Model".to_string());
+        out.push(model_layout_name(doc).unwrap_or_else(|| "Model".to_owned()));
     }
     out
 }
@@ -260,8 +284,10 @@ pub fn resolve_active_layout_with_reason<'a>(
         cached_ents.push((raw_name, br_h, ents, vis, ann));
     }
 
+    let model_handle = model_block_handle(doc);
+    let model_idx = summaries.iter().position(|s| Some(s.block_handle) == model_handle);
     if !layout_arg.is_empty() && !layout_arg.eq_ignore_ascii_case("auto") {
-        // Keep exact matches first. Some writers spell the standard model tab MODEL.
+        // Keep exact matches first, even for a paper tab named Model.
         let index = summaries
             .iter()
             .position(|s| s.raw_name == layout_arg || s.name == layout_arg)
@@ -269,9 +295,7 @@ pub fn resolve_active_layout_with_reason<'a>(
                 let wants_model = layout_arg.eq_ignore_ascii_case("Model")
                     || (layout_arg.eq_ignore_ascii_case("Page 1")
                         && summaries.iter().any(|s| s.raw_name.eq_ignore_ascii_case("Page 2")));
-                wants_model
-                    .then(|| summaries.iter().position(|s| s.raw_name.eq_ignore_ascii_case("Model")))
-                    .flatten()
+                model_idx.filter(|_| wants_model)
             });
         if let Some(i) = index {
             let (raw_name, br_h, ents, _, _) = cached_ents.swap_remove(i);
@@ -281,14 +305,11 @@ pub fn resolve_active_layout_with_reason<'a>(
         return Err(format!("Layout '{layout_arg}' not found. Available: {avail:?}"));
     }
 
-    let model_idx = cached_ents
-        .iter()
-        .position(|(n, _, _, _, _)| n.eq_ignore_ascii_case("Model"));
     let active_ps_handle = doc.block_records.get("*Paper_Space").map(|br| br.handle);
     let active_ps_idx = active_ps_handle.and_then(|ps_h| {
         cached_ents
             .iter()
-            .position(|(n, bh, _, _, _)| !n.eq_ignore_ascii_case("Model") && *bh == ps_h)
+            .position(|(_, bh, _, _, _)| *bh == ps_h)
     });
 
     if !doc.header.show_model_space {
@@ -391,15 +412,9 @@ pub fn resolve_measure_layout_with_reason(
         return Ok((raw_explicit, "explicit_arg".to_string(), tilemode_decoded));
     }
 
-    let model_summary = summaries
-        .iter()
-        .find(|s| s.raw_name.eq_ignore_ascii_case("Model"));
-    let any_non_model_vis = summaries
-        .iter()
-        .any(|s| !s.raw_name.eq_ignore_ascii_case("Model") && s.entities > 0);
-
-    if let Some(ms) = model_summary {
-        if ms.entities > 0 || !any_non_model_vis {
+    let model_handle = model_block_handle(doc);
+    if let Some(ms) = summaries.iter().find(|s| Some(s.block_handle) == model_handle) {
+        if ms.entities > 0 || !summaries.iter().any(|s| s.entities > 0) {
             return Ok((
                 ms.raw_name.clone(),
                 "measure_defaults_to_model_space".to_string(),
@@ -425,7 +440,7 @@ pub fn detect_ucs_deg(
     ents: &[&EntityType],
     layer_states: &HashMap<String, LayerState>,
 ) -> f64 {
-    if !layout_name.eq_ignore_ascii_case("Model") {
+    if !is_model_layout(doc, layout_name) {
         return 0.0;
     }
     let ux = doc.header.model_space_ucs_x_axis;
@@ -479,7 +494,7 @@ pub fn detect_ucs_deg(
                 push_world_text_rot(&parent_mat, t.normal, t.rotation, vis_rots);
             }
             EntityType::MText(m) => {
-                push_world_text_rot(&parent_mat, m.normal, m.rotation, vis_rots);
+                push_world_text_rot(&parent_mat, acadrust::Vector3::UNIT_Z, mtext_rotation(m), vis_rots);
             }
             EntityType::AttributeEntity(a) if !a.flags.invisible => {
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
@@ -688,12 +703,15 @@ pub fn text_visual_corners_2d_with_font(
         }
     };
     let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
+    // Reversing the projected baseline for readability also swaps its ends.
+    // Keep the same physical anchor for left, center and right alignment.
+    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal).is_mirrored_2d();
+    let align_x = if mirrored { 1.0 - align_x } else { align_x };
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (ux, uy) =
         cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
     let ulen = ux.hypot(uy);
@@ -868,12 +886,14 @@ pub fn attrib_visual_corners_2d_with_font(
         _ => 0.0,
     };
     let (ox, oy) = attrib_anchor_xy(att);
+    // Same readable-baseline reversal as TEXT (#1086): a mirrored OCS swaps the baseline ends.
+    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal).is_mirrored_2d();
+    let align_x = if mirrored { 1.0 - align_x } else { align_x };
     let lx0 = -align_x * w;
     let lx1 = (1.0 - align_x) * w;
     let ly0 = -align_y * h;
     let ly1 = (1.0 - align_y) * h;
-    let ocs_m = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal);
-    let mir = if ocs_m.is_mirrored_2d() { -1.0 } else { 1.0 };
+    let mir = if mirrored { -1.0 } else { 1.0 };
     let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
         att.normal,
         att.rotation.cos(),
@@ -3273,6 +3293,35 @@ mod leaf_bbox_tests {
     }
 
     #[test]
+    fn mirrored_text_keeps_its_ocs_anchor_and_baseline_extent() {
+        use acadrust::types::Vector3;
+        use TextHorizontalAlignment::{Aligned, Center, Fit, Left, Middle, Right};
+
+        let decode = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+        let mut text = acadrust::entities::Text::new();
+        text.value = "ABC123".into();
+        text.height = 2.;
+        text.insertion_point = Vector3::new(50., 10., 0.);
+        for angle in [0., std::f64::consts::FRAC_PI_6] {
+            text.rotation = angle;
+            text.alignment_point = Some(Vector3::new(50. + 12. * angle.cos(), 10. + 12. * angle.sin(), 0.));
+            for align in [Left, Center, Middle, Right, Fit, Aligned] {
+                text.horizontal_alignment = align;
+                text.normal = Vector3::new(0., 0., 1.);
+                let forward = text_visual_corners_2d(&text, &decode).unwrap();
+                text.normal.z = -1.;
+                let reflected = text_visual_corners_2d(&text, &decode).unwrap();
+                // Reflection swaps the two ends of each readable baseline.
+                for (i, (x, y)) in forward.into_iter().enumerate() {
+                    let (rx, ry) = reflected[i ^ 1];
+                    let tolerance = 32. * f64::EPSILON * x.hypot(y);
+                    assert!((rx + x).hypot(ry - y) <= tolerance, "{align:?} {angle}: {reflected:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn text_visual_corners_with_rebar_font_does_not_inflate_undecodable_percent_codes() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_936");
         let mut t = acadrust::entities::Text::new();
@@ -3525,10 +3574,10 @@ mod attrib_fit_tests {
                 assert!(close(attrib_anchor_xy(&att), crate::text_decode::text_anchor_ocs(&t)));
                 let span = x_range(a);
                 assert!(((span.1 - span.0) - 100.0).abs() < 1e-9, "nz={nz}: {span:?}");
-                if nz > 0.0 {
-                    assert!(close(span, (0.0, 100.0)), "{span:?}");
-                    assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)));
-                }
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)));
+                // -Z mirrors the OCS X axis, so the baseline runs to -100 (#1086 convention).
+                let want = if nz > 0.0 { (0.0, 100.0) } else { (-100.0, 0.0) };
+                assert!(close(span, want), "nz={nz}: {span:?}");
             }
         }
     }
@@ -3567,5 +3616,36 @@ mod attrib_fit_tests {
         let right = attrib(H::Right, ins, ap, 1.0);
         let (_, r1) = x_range(attrib_visual_corners_2d(&right, &decode).expect("right"));
         assert!((r1 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_alignment_matches_text_under_a_mirrored_ocs() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
+        let pairs = [
+            (H::Left, TH::Left),
+            (H::Center, TH::Center),
+            (H::Right, TH::Right),
+            (H::Fit, TH::Fit),
+            (H::Aligned, TH::Aligned),
+        ];
+        for (i, (h, th)) in pairs.into_iter().enumerate() {
+            for nz in [1.0, -1.0] {
+                let att = attrib(h, ins, ap, nz);
+                let mut t = Text::new();
+                t.value = att.value.clone();
+                t.height = att.height;
+                t.width_factor = 1.0;
+                t.horizontal_alignment = th;
+                t.insertion_point = ins;
+                t.alignment_point = Some(ap);
+                t.normal = att.normal;
+                let a = attrib_visual_corners_2d(&att, &decode).expect("attrib box");
+                let b = text_visual_corners_2d(&t, &decode).expect("text box");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    assert!(close(*pa, *pb), "pair {i} nz={nz}: ATTRIB {a:?} != TEXT {b:?}");
+                }
+            }
+        }
     }
 }
