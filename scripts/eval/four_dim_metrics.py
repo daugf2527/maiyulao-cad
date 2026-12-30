@@ -435,12 +435,29 @@ def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120
 # ODA DWG -> ACAD2018 DXF Strict Handle & Group-Code Tag Auditor
 # Specifically tracks historical bugs: 370 lineweight, 360 dict, SEQEND, XDATA 1001, DSTYLE
 # ---------------------------------------------------------------------------
-def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
+def _handle_value(handle: str) -> int | None:
+    try:
+        return int(handle, 16)
+    except ValueError:
+        return None
+
+
+def added_handles_from_receipt(receipt: dict[str, Any]) -> set[str]:
+    """The handles an edit allocated, read from the `changes` of an `include_changes: true` receipt."""
+    return {
+        str(c["handle_hex"]).upper()
+        for c in receipt.get("changes") or []
+        if isinstance(c, dict) and c.get("op") == "add" and c.get("handle_hex")
+    }
+
+
+def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> dict[str, Any]:
     layers: list[tuple[str | None, str | None]] = []
     seqends: Counter[tuple[str | None, str | None]] = Counter()
     per_handle: dict[str, dict[str, Any]] = {}
     owners: dict[str, str] = {}
     round_trip: dict[str, str] = {}
+    contents: dict[str, str] = {}
     last = None
     with dxf_path.open(encoding="utf-8", errors="surrogateescape") as stream:
         for grp in group_tags(ascii_tags_loader(stream)):
@@ -461,6 +478,7 @@ def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
                     if t.code == 330:
                         owners[handle] = str(t.value).upper()
                 keys = sorted(str(t.value) for t in grp if t.code == 3)
+                contents[handle] = f"{last}:" + "+".join(keys)
                 if last == "DICTIONARY" and "ACAD_XREC_ROUNDTRIP" in keys:
                     round_trip[handle] = "+".join(keys)
                 has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
@@ -474,18 +492,29 @@ def _snapshot_dxf_tags(dxf_path: Path) -> dict[str, Any]:
                 }
     if last != "EOF" or not layers:
         raise ValueError(f"Incomplete ODA DXF export: {dxf_path}")
-    # The export writes round-trip data of tables, view styles and attributes into dictionaries that
-    # the DWG lacks. It numbers them with the next free handles, so they move with every object an
-    # edit adds: compare what such a dictionary holds, and leave out the records it owns.
+    # The export writes objects the DWG lacks, such as the round-trip data of tables, view styles and
+    # attributes. It numbers them with the next free handles, so they move with every object an edit
+    # adds and an added entity can take the handle one of them had before. No handle from the first
+    # one an edit allocated up was in the source DWG, since an edit allocates past every handle of it:
+    # leave out such objects and the records they own, and compare what a reference to one points at.
+    def made_by_export(handle: str) -> bool:
+        value = _handle_value(handle) if first_new_handle is not None else None
+        return handle in round_trip or (value is not None and value >= first_new_handle)
+
+    def reference(handle: str) -> str:
+        if handle in round_trip:
+            return round_trip[handle]
+        return f"exported:{contents.get(handle, '?')}" if made_by_export(handle) else handle
+
     for handle, row in list(per_handle.items()):
         at, seen = handle, set()
-        while at in owners and at not in round_trip and at not in seen:
+        while at in owners and not made_by_export(at) and at not in seen:
             seen.add(at)
             at = owners[at]
-        if at in round_trip:
+        if made_by_export(at):
             del per_handle[handle]
         else:
-            row["dict_360"] = tuple(round_trip.get(h, h) for h in row["dict_360"])
+            row["dict_360"] = tuple(reference(h) for h in row["dict_360"])
     return {"layers": layers, "seqends": seqends, "handles": per_handle}
 
 
@@ -509,12 +538,19 @@ def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: in
 def oda_strict_compare_pair(
     before_dxf: Path,
     after_dxf: Path,
-    excluded_handles: set[str],
+    added_handles: set[str],
 ) -> dict[str, Any]:
-    """Compare untouched handles between two ODA-exported DXFs for silent collateral mutations."""
-    s0 = _snapshot_dxf_tags(before_dxf)
-    s1 = _snapshot_dxf_tags(after_dxf)
-    excl = {h.upper() for h in excluded_handles}
+    """Compare untouched handles between two ODA-exported DXFs for silent collateral mutations.
+
+    `added_handles` are the handles the edit allocated (`added_handles_from_receipt`). An edit
+    allocates past every handle of the source DWG, so the first of them also bounds which handles
+    in either export belong to objects the export made itself.
+    """
+    excl = {h.upper() for h in added_handles}
+    values = [v for v in map(_handle_value, excl) if v is not None]
+    first_new = min(values) if values else None
+    s0 = _snapshot_dxf_tags(before_dxf, first_new)
+    s1 = _snapshot_dxf_tags(after_dxf, first_new)
     shared = (set(s0["handles"]) & set(s1["handles"])) - excl
 
     lw_370_drift = 0

@@ -31,6 +31,7 @@ import edit_fidelity_spike as spike
 from four_dim_metrics import (
     CorpusItem,
     Tally,
+    added_handles_from_receipt,
     oda_batch_convert_to_dxf,
     oda_strict_compare_pair,
     run_eval,
@@ -410,11 +411,11 @@ def _eval_corpus_strict_edits(
         const tx = doc.beginEdit();
         tx.circle(rx + 200, ry + 200, 100);
         tx.line(rx, ry, rx + 400, ry);
-        const receipt = tx.commit({json.dumps(out_file.name)}, {{ allow_lossy: false }});
+        const receipt = tx.commit({json.dumps(out_file.name)}, {{ allow_lossy: false, include_changes: true }});
         doc.close();
         return receipt;
         """
-        rc_e, _res_e, err_e = runner(["eval", "--allow-external-xrefs", "--workspace", str(sub), "--json", "--code", edit_js])
+        rc_e, res_e, err_e = runner(["eval", "--allow-external-xrefs", "--workspace", str(sub), "--json", "--code", edit_js])
         if sha256_file(src_copy) != orig_sha:
             tally.record("fail", f"strict_edit::{item.rel_id}", reason="source copy mutated!")
             continue
@@ -438,7 +439,12 @@ def _eval_corpus_strict_edits(
             continue
 
         if oda_bin and item.ext == ".dwg":
-            oda_pairs.append((item.rel_id, src_copy, out_file, set()))
+            # The added entities take handles the ODA export gave its own objects in the source copy.
+            added = added_handles_from_receipt(res_e.get("result") or {})
+            if len(added) != 2:
+                tally.record("fail", f"strict_edit::{item.rel_id}", reason=f"receipt lists {len(added)} of 2 added handles")
+                continue
+            oda_pairs.append((item.rel_id, src_copy, out_file, added))
         else:
             tally.record("strict_pass", f"strict_edit::{item.rel_id}", ver=item.dwg_version)
 
@@ -811,13 +817,13 @@ def _eval_bricscad_reactor_and_pingpong(
         const p2 = doc.query({ type: "POINT", layout: "Model" }).total;
         const rec = doc.beginEdit().add({ type: "point", at: [37.5, 37.5] }).commit("r3_ours.dwg", { allow_lossy: false, include_changes: true });
         doc.close();
-        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total, added: (rec.changes || []).flatMap(c => c.result_handles || []) };
+        return { p2, p3: cad.query("r3_ours.dwg", { type: "POINT", layout: "Model" }).total, receipt: rec };
         """
         rc_s3, s3_res, err_s3 = run_eval(runner, t_dir, step3_js)
         r3_p = t_dir / "r3_ours.dwg"
         p0 = int(res_s1.get("p0") or 0)
         p3 = int(s3_res.get("p3") or -1)
-        added_handles = {str(h).upper() for h in (s3_res.get("added") or [])}
+        added_handles = added_handles_from_receipt(s3_res.get("receipt") or {})
         hdr3 = r3_p.read_bytes()[:6].decode("ascii", errors="replace") if r3_p.is_file() else "NONE"
         adt_txt = (t_dir / "r1_ours.adt").read_text(encoding="utf-8", errors="replace").lower() if (t_dir / "r1_ours.adt").is_file() else ""
         adt_clean = (not adt_txt) or ("errors found 0" in adt_txt) or ("errors: 0" in adt_txt) or ("0 error" in adt_txt)
@@ -825,7 +831,8 @@ def _eval_bricscad_reactor_and_pingpong(
         if oda_bin and r2_bc.is_file() and r3_p.is_file():
             dxfs = oda_batch_convert_to_dxf(oda_bin, {"r2": r2_bc, "r3": r3_p}, timeout=60)
             if dxfs.get("r2") and dxfs.get("r3"):
-                oda_ok = oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
+                # Without the added point's handle the audit can't tell it from an untouched object.
+                oda_ok = len(added_handles) == 1 and oda_strict_compare_pair(dxfs["r2"], dxfs["r3"], added_handles)["strict_clean"]
         ok_bd = rc_s3 == 0 and r3_p.is_file() and hdr3 == ver_hdr and p3 == p0 + 3 and adt_clean and oda_ok
         row_bd = {"version": ver_hdr, "file": fname, "points_0_to_3": [p0, p3], "hdr": hdr3, "audit_clean": adt_clean, "oda_clean": oda_ok}
         tier1_bidir.append(row_bd)
