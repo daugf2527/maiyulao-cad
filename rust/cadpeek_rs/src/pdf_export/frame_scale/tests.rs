@@ -317,3 +317,157 @@ fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
         "combined ratios: {combined_ratios:?}"
     );
 }
+
+/// #1308: one A1 sheet on `Layout1` whose printed "1:50" disagrees with its views, drawn
+/// with a 1:100 or 1:200 viewport per entry of `view_heights` (400 paper mm high each).
+fn whole_sheet(units: i16, view_heights: &[f64]) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = units;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(
+        13000., 22000., 0., 1000.,
+    )))
+    .unwrap();
+    let mut frame = LwPolyline::new();
+    frame.close();
+    for (x, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+        frame.add_point(Vector2::new(x, y));
+    }
+    doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+        .unwrap();
+    for ((id, x), &vh) in [(2, 210.), (3, 620.)].into_iter().zip(view_heights) {
+        let mut vp = Viewport::with_size(Vector3::new(x, 300., 0.), 380., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = vh;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let text = Text::with_value("1:50".to_string(), Vector3::new(700., 20., 0.)).with_height(10.);
+    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+        .unwrap();
+    doc
+}
+
+/// Export `layout` without --bbox or a plot and return the PDF with the 1-based page of `Layout1`.
+fn export_whole(
+    tmp: &tempfile::TempDir,
+    name: &str,
+    doc: &CadDocument,
+    layout: &str,
+) -> (std::path::PathBuf, usize, super::super::PdfPageInfo) {
+    let src = tmp.path().join(format!("{name}.dxf"));
+    let pdf = tmp.path().join(format!("{name}.pdf"));
+    DxfWriter::new(doc).write_to_file(&src).unwrap();
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        layout,
+        false,
+        "color",
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let idx = outcome
+        .pages
+        .iter()
+        .position(|p| p.layout == "Layout1")
+        .expect("Layout1 page");
+    (pdf, idx + 1, outcome.pages[idx].clone())
+}
+
+fn page_dict_has(pdf: &std::path::Path, page: usize, key: &[u8]) -> bool {
+    let parsed = lopdf::Document::load(pdf).unwrap();
+    let id = parsed.get_pages()[&(page as u32)];
+    parsed.get_dictionary(id).unwrap().has(key)
+}
+
+#[test]
+fn whole_sheet_export_is_calibrated_by_its_view_like_a_crop() {
+    let tmp = tempfile::tempdir().unwrap();
+    for layout in ["Layout1", "all"] {
+        let name = format!("whole-{layout}");
+        let (pdf, page, info) = export_whole(&tmp, &name, &whole_sheet(4, &[40000.]), layout);
+        assert!(!info.physical_plot);
+        assert!(info.model_mm_per_paper_mm.is_some(), "{layout}");
+        assert!(!info.ambiguous_frame_scale, "{layout}");
+        let back =
+            load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native)
+                .unwrap();
+        assert_eq!(back.scale_source, "pdf_vp_measure", "{layout}");
+        assert_eq!(back.doc.header.insertion_units, 4);
+        let lines: Vec<_> = back
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .collect();
+        let circles: Vec<_> = back
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Circle(c) => Some(2. * c.radius),
+                _ => None,
+            })
+            .collect();
+        // The printed 1:50 would have scaled the fitted page instead of the view.
+        assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{layout}: {lines:?}");
+        assert!(circles.iter().any(|d| (d - 2000.).abs() < 1.), "{layout}: {circles:?}");
+        if layout == "all" {
+            let model = load_single_pdf_page_for_export(
+                &pdf,
+                if page == 1 { 2 } else { 1 },
+                PdfScaleMode::Auto,
+                PdfCurveMode::Native,
+            )
+            .unwrap();
+            assert_eq!(model.scale_source, "pdf_vp_measure");
+        }
+    }
+}
+
+#[test]
+fn whole_sheet_export_without_one_view_scale_drops_the_printed_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Two scales, or a scale without units: no single page /Measure, and never the 1:50.
+    for (name, doc) in [
+        ("mixed", whole_sheet(4, &[40000., 80000.])),
+        ("unitless", whole_sheet(0, &[40000.])),
+    ] {
+        for layout in ["Layout1", "all"] {
+            let (pdf, page, info) = export_whole(&tmp, &format!("{name}-{layout}"), &doc, layout);
+            assert!(info.ambiguous_frame_scale, "{name} {layout}");
+            assert_eq!(info.model_mm_per_paper_mm, None, "{name} {layout}");
+            let back = load_single_pdf_page_for_export(
+                &pdf,
+                page,
+                PdfScaleMode::Auto,
+                PdfCurveMode::Native,
+            )
+            .unwrap();
+            assert_eq!(back.scale_ratio, None, "{name} {layout}");
+            assert_eq!(back.scale_source, "frame_viewport_uncalibrated", "{name} {layout}");
+            assert_eq!(back.doc.header.insertion_units, 0);
+            assert!(page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
+        }
+    }
+}
+
+#[test]
+fn whole_sheet_export_without_views_is_left_as_it_was() {
+    // Nothing on the sheet shows Model, so there is no view scale to write or to distrust.
+    let tmp = tempfile::tempdir().unwrap();
+    let (pdf, page, info) = export_whole(&tmp, "bare", &whole_sheet(4, &[]), "Layout1");
+    assert!(!info.ambiguous_frame_scale);
+    assert_eq!(info.model_mm_per_paper_mm, None);
+    assert!(!page_dict_has(&pdf, page, b"VP"));
+    assert!(!page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
+}
