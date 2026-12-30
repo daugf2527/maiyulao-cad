@@ -625,8 +625,7 @@ impl<'a> BuildCtx<'a> {
         shp: &acadrust::entities::Shape,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
-        let r = (sz * 0.5).max(1e-12);
+        let r = (shp.size.abs() * 0.5).max(1e-12);
         let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
             .into_iter()
             .map(|[dx, dy]| {
@@ -1833,6 +1832,45 @@ mod tests {
         // A leaf outside the native model space never inherits model identity by label.
         assert_eq!(fallback_height("模型", true, "Model"), 3.5);
         assert_eq!(fallback_height("模型", true, "模型:VP2"), 3.5);
+    }
+
+    #[test]
+    fn shape_in_scaled_insert_applies_scale_once() {
+        use acadrust::entities::{Insert, Shape};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        for (normal, scale, expected_bbox) in [
+            (Vector3::new(0.0, 0.0, 1.0), 3.0, [15.0, 45.0, 45.0, 75.0]),
+            (Vector3::new(0.0, 0.0, -1.0), 2.0, [-30.0, 30.0, -10.0, 50.0]),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut block = BlockRecord::new("SHP_BLK");
+            block.handle = doc.allocate_handle();
+            let mut shp = Shape::new();
+            shp.common.owner_handle = block.handle;
+            shp.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+            shp.size = 10.0;
+            shp.normal = normal;
+            doc.block_records.add(block).unwrap();
+            doc.add_entity(EntityType::Shape(shp)).unwrap();
+
+            let mut ins = Insert::new("SHP_BLK", Vector3::new(0.0, 0.0, 0.0));
+            ins.set_x_scale(scale);
+            ins.set_y_scale(scale);
+            ins.set_z_scale(scale);
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+            let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+            let row = scene.entities.iter().find(|e| e.etype == "SHAPE").unwrap();
+            for (got, want) in row.bbox.iter().zip(expected_bbox.iter()) {
+                assert!(
+                    (got - want).abs() < 1e-8,
+                    "normal={normal:?} scale={scale}: bbox {:?} vs expected {expected_bbox:?}",
+                    row.bbox
+                );
+            }
+        }
     }
 }
 
