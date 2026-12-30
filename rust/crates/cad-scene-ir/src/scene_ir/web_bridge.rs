@@ -172,18 +172,21 @@ pub struct WebSheetIndex {
 }
 
 fn parse_canonical_hex_handle(s: &str) -> Option<u64> {
-    if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 || (bytes.len() > 1 && bytes[0] == b'0') {
         return None;
     }
-    let val = u64::from_str_radix(s, 16).ok()?;
-    (format!("{val:X}") == s).then_some(val)
+    if !bytes.iter().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b)) {
+        return None;
+    }
+    u64::from_str_radix(s, 16).ok()
 }
 
 fn conservative_rtc_rect(bbox: [f64; 4], rtc_origin: [f64; 2]) -> Rectangle<[f32; 2]> {
-    let lo_x = ((bbox[0].min(bbox[2]) - rtc_origin[0]) as f32).next_down();
-    let lo_y = ((bbox[1].min(bbox[3]) - rtc_origin[1]) as f32).next_down();
-    let hi_x = ((bbox[0].max(bbox[2]) - rtc_origin[0]) as f32).next_up();
-    let hi_y = ((bbox[1].max(bbox[3]) - rtc_origin[1]) as f32).next_up();
+    let lo_x = pick_binary::f32_down(bbox[0].min(bbox[2]) - rtc_origin[0]);
+    let lo_y = pick_binary::f32_down(bbox[1].min(bbox[3]) - rtc_origin[1]);
+    let hi_x = pick_binary::f32_up(bbox[0].max(bbox[2]) - rtc_origin[0]);
+    let hi_y = pick_binary::f32_up(bbox[1].max(bbox[3]) - rtc_origin[1]);
     Rectangle::from_corners([lo_x, lo_y], [hi_x, hi_y])
 }
 
@@ -201,13 +204,8 @@ impl WebSheetIndex {
     /// Zero-copy shared handle to the pre-encoded `PickBinaryV1` buffer.
     pub fn pick_binary_shared(&self) -> Result<Arc<[u8]>, CadError> { Ok(Arc::clone(&self.pick_binary)) }
     /// Decode the cold `/snap` JSON view from the lossless `f64` `SnapBinaryV1` buffer.
-    pub fn to_snap_json(&self) -> WebSnapJson {
-        decode_snap_binary_v1(&self.snap_binary).unwrap_or_else(|_| WebSnapJson {
-            layers: Vec::new(),
-            objects: Vec::new(),
-            edges: Vec::new(),
-            ends: Vec::new(),
-        })
+    pub fn to_snap_json(&self) -> Result<WebSnapJson, CadError> {
+        decode_snap_binary_v1(&self.snap_binary)
     }
 
     fn lookup_handle(&self, handle: &str) -> Option<usize> {
@@ -237,7 +235,7 @@ impl WebSheetIndex {
         for entry in self.part_rtree.locate_in_envelope_intersecting(env) {
             let idx = entry.data as usize;
             if !seen.insert(idx) { continue; }
-            if inside_only && !pick_binary::pick_entity_parts_within_bbox(&self.pick_binary, idx, n)? {
+            if !pick_binary::pick_entity_parts_match_bbox(&self.pick_binary, idx, n, inside_only)? {
                 continue;
             }
             if hit_indices.len() == limit { truncated = true; break; }
@@ -252,16 +250,14 @@ impl WebSheetIndex {
     }
 
     /// Look up grouped objects by handle in requested order, skipping missing handles.
-    pub fn query_handles(&self, handles: &[String]) -> WebObjectsResult {
+    pub fn query_handles(&self, handles: &[String]) -> Result<WebObjectsResult, CadError> {
         let mut entities = Vec::new();
         for h in handles {
             if let Some(idx) = self.lookup_handle(h) {
-                if let Ok(dto) = pick_binary::decode_pick_entity_v1(&self.pick_binary, idx) {
-                    entities.push(dto);
-                }
+                entities.push(pick_binary::decode_pick_entity_v1(&self.pick_binary, idx)?);
             }
         }
-        WebObjectsResult { units: self.units.clone(), entities, truncated: false }
+        Ok(WebObjectsResult { units: self.units.clone(), entities, truncated: false })
     }
 }
 
@@ -482,6 +478,14 @@ pub fn extract_web_layer_table(cached: &CachedCadDoc) -> Vec<WebLayerInfo> {
 /// Build the compact columnar Web UI sheet index (`SnapBinaryV1` + `CPCK` v1 + RTC `f32` R-tree)
 /// and release all unencoded intermediate DTO / snap vectors immediately after encoding.
 pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetIndex>, CadError> {
+    // Reserve an upfront working-set estimate before allocating intermediate DTO/binary buffers.
+    let pre_est = scene
+        .entities
+        .len()
+        .saturating_mul(std::mem::size_of::<(u64, u32)>().saturating_add(192))
+        .saturating_add(1024);
+    let mut mem_lease = crate::memory_budget::reserve_shared("web sheet index", pre_est)?;
+
     let top_blocks = index_top_blocks(&scene.block_instances);
     let (mut entities, mut obj_parts) = (Vec::<WebEntityDto>::new(), Vec::<Vec<usize>>::new());
     let mut group_to_idx = FxHashMap::<(String, String), usize>::default();
@@ -529,11 +533,12 @@ pub fn build_web_sheet_index(scene: &NormalizedScene) -> Result<Arc<WebSheetInde
     let est_bytes = snap_binary
         .len()
         .saturating_add(pick_binary.len())
-        .saturating_add(handle_lut.len().saturating_mul(12))
+        .saturating_add(handle_lut.len().saturating_mul(std::mem::size_of::<(u64, u32)>()))
         .saturating_add(non_hex_handles.len().saturating_mul(48))
         .saturating_add(part_rtree.size().saturating_mul(40))
         .saturating_add(1024);
-    let mem_lease = crate::memory_budget::reserve_shared("web sheet index", est_bytes)?;
+    // Replace the upfront build reservation in place without double-charging peak bytes.
+    mem_lease.resize("web sheet index", est_bytes)?;
     Ok(Arc::new(WebSheetIndex {
         units: scene.units.clone(),
         rtc_origin,
@@ -842,94 +847,84 @@ fn encode_snap_binary_v1(
     Ok(buf)
 }
 
-fn read_snap_u32(buf: &[u8], off: usize) -> Result<u32, CadError> {
-    let b: [u8; 4] = buf.get(off..off + 4).and_then(|s| s.try_into().ok())
-        .ok_or_else(|| CadError::runtime("snap binary offset out of bounds"))?;
-    Ok(u32::from_le_bytes(b))
-}
-
-fn read_snap_u16(buf: &[u8], off: usize) -> Result<u16, CadError> {
-    let b: [u8; 2] = buf.get(off..off + 2).and_then(|s| s.try_into().ok())
-        .ok_or_else(|| CadError::runtime("snap binary offset out of bounds"))?;
-    Ok(u16::from_le_bytes(b))
-}
-
-fn read_snap_f64(buf: &[u8], off: usize) -> Result<f64, CadError> {
-    let b: [u8; 8] = buf.get(off..off + 8).and_then(|s| s.try_into().ok())
-        .ok_or_else(|| CadError::runtime("snap binary offset out of bounds"))?;
-    Ok(f64::from_le_bytes(b))
-}
-
 fn decode_snap_binary_v1(buf: &[u8]) -> Result<WebSnapJson, CadError> {
+    use pick_binary::{checked_region_end, read_f64_le, read_u16_le, read_u32_le};
     if buf.len() < SNAP_HEADER_BYTES || buf.get(0..4) != Some(&SNAP_BINARY_MAGIC)
-        || read_snap_u32(buf, 4)? != SNAP_BINARY_VERSION
+        || read_u32_le(buf, 4, "snap")? != SNAP_BINARY_VERSION
     {
         return Err(CadError::runtime("invalid snap binary header"));
     }
-    let lc = read_snap_u32(buf, 8)? as usize;
-    let oc = read_snap_u32(buf, 12)? as usize;
-    let sc = read_snap_u32(buf, 16)? as usize;
-    let ac = read_snap_u32(buf, 20)? as usize;
-    let ec = read_snap_u32(buf, 24)? as usize;
-    let sl = read_snap_u32(buf, 28)? as usize;
+    let lc = read_u32_le(buf, 8, "snap")? as usize;
+    let oc = read_u32_le(buf, 12, "snap")? as usize;
+    let sc = read_u32_le(buf, 16, "snap")? as usize;
+    let ac = read_u32_le(buf, 20, "snap")? as usize;
+    let ec = read_u32_le(buf, 24, "snap")? as usize;
+    let sl = read_u32_le(buf, 28, "snap")? as usize;
     let ll_off = SNAP_HEADER_BYTES;
-    let or_off = ll_off + lc * 4;
-    let st_off = or_off + oc * SNAP_OBJECT_RECORD_BYTES;
-    let after_str = st_off + sl;
-    let sc_off = after_str + ((8 - (after_str % 8)) % 8);
-    let sm_off = sc_off + sc * 32;
-    let ac_off = sm_off + sc * 8;
-    let am_off = ac_off + ac * 40;
-    let ec_off = am_off + ac * 8;
-    let em_off = ec_off + ec * 16;
-    if em_off + ec * 8 != buf.len() {
+    let or_off = checked_region_end(ll_off, lc, 4, "snap")?;
+    let st_off = checked_region_end(or_off, oc, SNAP_OBJECT_RECORD_BYTES, "snap")?;
+    let after_str = st_off.checked_add(sl).ok_or_else(|| CadError::runtime("snap binary offset overflow"))?;
+    let pad = (8 - (after_str % 8)) % 8;
+    let sc_off = after_str.checked_add(pad).ok_or_else(|| CadError::runtime("snap binary offset overflow"))?;
+    let sm_off = checked_region_end(sc_off, sc, 32, "snap")?;
+    let ac_off = checked_region_end(sm_off, sc, 8, "snap")?;
+    let am_off = checked_region_end(ac_off, ac, 40, "snap")?;
+    let ec_off = checked_region_end(am_off, ac, 8, "snap")?;
+    let em_off = checked_region_end(ec_off, ec, 16, "snap")?;
+    if checked_region_end(em_off, ec, 8, "snap")? != buf.len() {
         return Err(CadError::runtime("snap binary length mismatch"));
     }
     let mut cur = st_off;
     let mut take = |len: usize| -> Result<String, CadError> {
-        let slice = buf.get(cur..cur + len).ok_or_else(|| CadError::runtime("snap string out of bounds"))?;
-        cur += len;
+        let next = cur.checked_add(len).ok_or_else(|| CadError::runtime("snap string offset overflow"))?;
+        let slice = buf.get(cur..next).ok_or_else(|| CadError::runtime("snap string out of bounds"))?;
+        cur = next;
         std::str::from_utf8(slice).map(str::to_owned).map_err(|_| CadError::runtime("snap string invalid UTF-8"))
     };
     let mut layers = Vec::with_capacity(lc);
-    for i in 0..lc { layers.push(take(read_snap_u32(buf, ll_off + i * 4)? as usize)?); }
+    for i in 0..lc {
+        layers.push(take(read_u32_le(buf, checked_region_end(ll_off, i, 4, "snap")?, "snap")? as usize)?);
+    }
     let mut objects = Vec::with_capacity(oc);
     for i in 0..oc {
-        let rec = or_off + i * SNAP_OBJECT_RECORD_BYTES;
+        let rec = checked_region_end(or_off, i, SNAP_OBJECT_RECORD_BYTES, "snap")?;
         objects.push(WebSnapObject {
-            handle_hex: take(read_snap_u16(buf, rec)? as usize)?,
-            etype: take(read_snap_u16(buf, rec + 2)? as usize)?,
+            handle_hex: take(read_u16_le(buf, rec, "snap")? as usize)?,
+            etype: take(read_u16_le(buf, rec + 2, "snap")? as usize)?,
             closed: buf.get(rec + 4).copied().unwrap_or(0) != 0,
         });
     }
-    let mut edges = Vec::with_capacity(sc + ac);
+    if cur != after_str {
+        return Err(CadError::runtime("snap string table length mismatch"));
+    }
+    let mut edges = Vec::with_capacity(sc.saturating_add(ac));
     for i in 0..sc {
-        let (c, m) = (sc_off + i * 32, sm_off + i * 8);
+        let (c, m) = (checked_region_end(sc_off, i, 32, "snap")?, checked_region_end(sm_off, i, 8, "snap")?);
         edges.push(WebSnapEdge::Segment {
-            a: [read_snap_f64(buf, c)?, read_snap_f64(buf, c + 8)?],
-            b: [read_snap_f64(buf, c + 16)?, read_snap_f64(buf, c + 24)?],
-            layer: read_snap_u32(buf, m)?,
-            owner: read_snap_u32(buf, m + 4)?,
+            a: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            b: [read_f64_le(buf, c + 16, "snap")?, read_f64_le(buf, c + 24, "snap")?],
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
         });
     }
     for i in 0..ac {
-        let (c, m) = (ac_off + i * 40, am_off + i * 8);
+        let (c, m) = (checked_region_end(ac_off, i, 40, "snap")?, checked_region_end(am_off, i, 8, "snap")?);
         edges.push(WebSnapEdge::Arc {
-            center: [read_snap_f64(buf, c)?, read_snap_f64(buf, c + 8)?],
-            radius: read_snap_f64(buf, c + 16)?,
-            start: read_snap_f64(buf, c + 24)?,
-            sweep: read_snap_f64(buf, c + 32)?,
-            layer: read_snap_u32(buf, m)?,
-            owner: read_snap_u32(buf, m + 4)?,
+            center: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            radius: read_f64_le(buf, c + 16, "snap")?,
+            start: read_f64_le(buf, c + 24, "snap")?,
+            sweep: read_f64_le(buf, c + 32, "snap")?,
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
         });
     }
     let mut ends = Vec::with_capacity(ec);
     for i in 0..ec {
-        let (c, m) = (ec_off + i * 16, em_off + i * 8);
+        let (c, m) = (checked_region_end(ec_off, i, 16, "snap")?, checked_region_end(em_off, i, 8, "snap")?);
         ends.push(WebSnapEnd {
-            at: [read_snap_f64(buf, c)?, read_snap_f64(buf, c + 8)?],
-            layer: read_snap_u32(buf, m)?,
-            owner: read_snap_u32(buf, m + 4)?,
+            at: [read_f64_le(buf, c, "snap")?, read_f64_le(buf, c + 8, "snap")?],
+            layer: read_u32_le(buf, m, "snap")?,
+            owner: read_u32_le(buf, m + 4, "snap")?,
         });
     }
     Ok(WebSnapJson { layers, objects, edges, ends })
@@ -1199,11 +1194,11 @@ mod tests {
         assert_eq!((picked.entities[0].etype.as_str(), picked.entities[0].block.as_deref(), picked.entities[0].layer.as_str()), ("INSERT", Some("SQUASH"), "L3"));
         assert_eq!((picked.entities[0].length, picked.entities[0].area, picked.entities[0].parts.len()), (0.0, 0.0, 2));
 
-        let by_h = idx.query_handles(&[format!("{:X}", h_circle.value()), "NOPE".to_owned(), format!("{:X}", h_line.value())]);
+        let by_h = idx.query_handles(&[format!("{:X}", h_circle.value()), "NOPE".to_owned(), format!("{:X}", h_line.value())]).unwrap();
         assert!(!by_h.truncated && by_h.entities.len() == 2);
         assert!(serde_json::to_string(&by_h.entities[0]).unwrap().contains("\"text\":null"));
 
-        let snap_json = idx.to_snap_json();
+        let snap_json = idx.to_snap_json().unwrap();
         let owner_of = |h: acadrust::Handle| snap_json.objects.iter().position(|o| o.handle_hex == format!("{:X}", h.value())).unwrap() as u32;
         let c_own = owner_of(h_circle);
         assert!(snap_json.objects[c_own as usize].closed);
@@ -1256,5 +1251,32 @@ mod tests {
         assert_eq!(right.entities[0].space.as_deref(), Some("Layout1:VP3"));
         let partial = idx.query_at_with_mode([-5.0, -5.0, 5.0, 5.0], 10, true).unwrap();
         assert!(partial.entities.is_empty());
+    }
+
+    #[test]
+    fn canonical_hex_handle_and_snap_decode_guards() {
+        assert_eq!(parse_canonical_hex_handle("0"), Some(0));
+        assert_eq!(parse_canonical_hex_handle("A1F"), Some(0xA1F));
+        assert_eq!(parse_canonical_hex_handle("00"), None);
+        assert_eq!(parse_canonical_hex_handle("0A"), None);
+        assert_eq!(parse_canonical_hex_handle("a1"), None);
+        assert_eq!(parse_canonical_hex_handle(""), None);
+        assert_eq!(parse_canonical_hex_handle("10000000000000000"), None);
+        assert_eq!(parse_canonical_hex_handle("FFFFFFFFFFFFFFFF"), Some(u64::MAX));
+
+        // Corrupt string table length (trailing byte inside declared string blob).
+        let mut buf = encode_snap_binary_v1(&["0".to_owned()], &[], &[], &[]).unwrap();
+        let bad_sl = (buf.len() - SNAP_HEADER_BYTES - 4 + 1) as u32;
+        buf[28..32].copy_from_slice(&bad_sl.to_le_bytes());
+        buf.push(0);
+        assert!(decode_snap_binary_v1(&buf).is_err());
+
+        // Large-coordinate directed rounding never admits a bbox that extends past the window.
+        let mut pbuf = Vec::new();
+        let rtc = 1.0e8_f64;
+        pick_binary::push_rtc_bbox_for_test(&mut pbuf, [rtc + 10.0, 0.0, rtc + 10.3, 1.0], rtc, 0.0);
+        let lo = f64::from(pick_binary::read_f32_le(&pbuf, 0, "test").unwrap()) + rtc;
+        let hi = f64::from(pick_binary::read_f32_le(&pbuf, 8, "test").unwrap()) + rtc;
+        assert!(lo <= rtc + 10.0 && hi >= rtc + 10.3);
     }
 }

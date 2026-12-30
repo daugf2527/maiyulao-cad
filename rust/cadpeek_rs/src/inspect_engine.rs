@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod context;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod entity_extract;
 mod layout_analysis;
 mod table_extract;

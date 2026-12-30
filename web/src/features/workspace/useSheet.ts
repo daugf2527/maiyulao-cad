@@ -14,12 +14,13 @@ type Options = {
   showBefore: boolean
   needAudit?: boolean
   needSnap?: boolean
+  needSnapKey?: string | null
 }
 
-const MEGA_SHEET_ENTITIES = 250_000
+const DEFAULT_MEGA_SHEET_ENTITIES = 250_000
 
 /** Everything known about the open sheet. Panels ask for their own details with the same shared queries. */
-export function useSheet({ doc, before, theme, showBefore, needAudit = false, needSnap = true }: Options) {
+export function useSheet({ doc, before, theme, showBefore, needAudit = false, needSnap = true, needSnapKey }: Options) {
   const [layout, setLayout] = useState('auto')
   const [detailsId, setDetailsId] = useState(doc.id)
   const [disableBinFor, setDisableBinFor] = useState<string | null>(null)
@@ -30,7 +31,7 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false, ne
   // "auto" lets the CLI pick the best sheet. After that, always ask for it by name.
   const sheet = layout === 'auto' ? info?.active_layout : layout
   const enabled = sheet !== undefined
-  const megaSheet = (info?.visible_entities ?? 0) > MEGA_SHEET_ENTITIES
+  const megaSheet = (info?.visible_entities ?? 0) > (info?.mega_sheet_entities ?? DEFAULT_MEGA_SHEET_ENTITIES)
   const name = sheet ?? ''
   const shownDoc = showBefore && before ? before : doc
   const renderKey = `${shownDoc.id}\0${name}\0${theme}`
@@ -47,7 +48,8 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false, ne
   const diff = useQuery({ ...queries.diff(before?.id ?? '', detailsId, name), enabled: enabled && before !== null })
   // The first click and snaps share one scene on standard drawings; mega sheets defer `snap.bin` until a drawing tool opens.
   const snapId = showBefore && before ? before.id : detailsId
-  const snap = useQuery({ ...queries.snap(snapId, name), enabled: enabled && (!megaSheet || needSnap) })
+  const snapWanted = needSnapKey !== undefined ? needSnapKey === `${snapId}\0${name}` : needSnap
+  const snap = useQuery({ ...queries.snap(snapId, name), enabled: enabled && (!megaSheet || snapWanted) })
 
   const picture = useMemo(() => {
     try {

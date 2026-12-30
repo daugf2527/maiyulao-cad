@@ -212,6 +212,10 @@ pub trait WebCadBackend: Send + Sync + 'static {
         out_path: &Path,
     ) -> Result<Value, CadError>;
     fn fingerprint(&self, doc_path: &Path) -> Result<String, CadError>;
+    /// Notification fired after a document is removed from `DocStore` so backends can drop caches.
+    fn on_doc_removed(&self, _doc_path: &Path) {}
+    /// Notification fired after `DocStore::clean_up` clears all documents.
+    fn on_clear_docs(&self) {}
 }
 
 /// Structured HTTP error matching `web/server/app.ts` and `cli/run.ts` wire payloads.
@@ -340,6 +344,14 @@ pub fn map_cad_error(err: CadError) -> WebError {
             hint: Some(err.hint().to_string()),
         };
     }
+    if code == CadErrorCode::ResourceLimit {
+        return WebError {
+            status: 503,
+            code: code.as_str().to_string(),
+            message: err.message().to_string(),
+            hint: Some(err.hint().to_string()),
+        };
+    }
     WebError {
         status: 422,
         code: code.as_str().to_string(),
@@ -379,5 +391,9 @@ mod tests {
         let bad = map_cad_error(CadError::invalid_args("bad option"));
         assert_eq!(bad.status, 422);
         assert_eq!(bad.code, "INVALID_ARGS");
+
+        let limit = map_cad_error(CadError::resource_limit("working set exhausted"));
+        assert_eq!(limit.status, 503);
+        assert_eq!(limit.code, "RESOURCE_LIMIT");
     }
 }

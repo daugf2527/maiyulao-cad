@@ -134,7 +134,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     theme,
     showBefore: shownSide === 'before',
     needAudit,
-    needSnap: snapWantedKey !== null && snapWantedKey.startsWith(`${(shownSide === 'before' && before ? before : doc).id}\0`),
+    needSnapKey: snapWantedKey,
   })
   const layer = useCurrentLayer(edits.history?.root ?? doc.id)
   const allLayers = useMemo(() => withEmpty(sheet.layers, layer.choices), [sheet.layers, layer.choices])

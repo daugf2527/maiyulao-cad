@@ -28,8 +28,9 @@ type Props = {
 export function TakeoffPanel({ docId, layout, ready = true, fast = false, block, room, onBlock, onRoom }: Props) {
   const { t, fmt } = useI18n()
   const [mode, setMode] = useState<Mode>('blocks')
-  const [wantFull, setWantFull] = useState(false)
-  const useFast = fast && !wantFull
+  const sheetKey = `${docId}\0${layout}`
+  const [fullKey, setFullKey] = useState<string | null>(null)
+  const useFast = fast && fullKey !== sheetKey
   const measure = useQuery({ ...queries.measure(docId, layout, useFast), enabled: ready })
   const change = (next: Mode) => {
     setMode(next)
@@ -86,11 +87,11 @@ export function TakeoffPanel({ docId, layout, ready = true, fast = false, block,
                 useFast && data.total_net_area === null ? (
                   <button
                     type="button"
-                    aria-label={t.takeoff.closedArea}
+                    aria-label={`${t.takeoff.closedArea} — ${t.common.showMore}`}
                     className="cursor-pointer underline decoration-dotted underline-offset-2 hover:text-accent"
-                    onClick={() => setWantFull(true)}
+                    onClick={() => setFullKey(sheetKey)}
                   >
-                    {fmt.area(null, data.units)}
+                    {`${fmt.area(null, data.units)} · ${t.common.showMore}`}
                   </button>
                 ) : (
                   fmt.area(data.total_net_area, data.units)

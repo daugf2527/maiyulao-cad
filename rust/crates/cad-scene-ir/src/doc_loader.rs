@@ -2077,7 +2077,7 @@ pub fn evict_idle_cad_doc_cache() {
         .map(|m| {
             let mut lru = lock_doc_cache(m);
             lru.prune_live();
-            lru.strong.clear()
+            lru.strong.evict_idle()
         })
         .unwrap_or_default();
     trim_evicted_doc_entries(evicted);
@@ -2721,9 +2721,7 @@ fn load_versioned_doc_inner(
             };
             let mut lru = lock_doc_cache(cache);
             if generation != lru.generation {
-                if budget > 0 {
-                    lru.record_live(&entry);
-                }
+                // An explicit `clear_cad_doc_cache()` ran while loading: never resurrect into `live`.
                 Vec::new()
             } else {
                 lru.insert_doc(entry, budget)

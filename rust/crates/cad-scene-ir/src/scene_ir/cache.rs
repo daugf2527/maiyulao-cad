@@ -297,7 +297,7 @@ pub fn evict_idle_scene_cache() {
         .map(|m| {
             let mut lru = lock_scene_cache(m);
             lru.prune_live();
-            lru.strong.clear()
+            lru.strong.evict_idle()
         })
         .unwrap_or_default();
     trim_evicted_scenes(evicted);
@@ -509,9 +509,7 @@ pub(super) fn load_snapshot_with_hidden(
             if !cacheable {
                 Vec::new()
             } else if generation != lru.generation {
-                if budget > 0 {
-                    lru.record_live(&slot);
-                }
+                // An explicit `clear_scene_cache()` ran while building: never resurrect into `live`.
                 Vec::new()
             } else {
                 lru.insert_slot(slot, budget)

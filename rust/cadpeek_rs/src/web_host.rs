@@ -53,7 +53,6 @@ use crate::{
 
 const MAX_WEB_SHEET_CACHE: usize = 8;
 const MAX_PINNED_SCENE_ENTITIES: usize = 250_000;
-const WEB_FAST_INSPECT_MAX_BLOCK_DEPTH: usize = 16;
 const WEB_INFO_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,title_block,design_notes,native_tables,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -97,12 +96,6 @@ pub struct NativeWebBackend {
     active_doc: Mutex<Option<PinnedWebDoc>>,
 }
 
-impl Default for NativeWebBackend {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn evict_idle_web_backends() {
     let Some(reg) = WEB_BACKENDS.get() else {
         return;
@@ -129,12 +122,28 @@ fn evict_idle_web_backends() {
 }
 
 impl NativeWebBackend {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             sheet_cache: Mutex::new(VecDeque::with_capacity(MAX_WEB_SHEET_CACHE)),
             sheet_locks: cad_scene_ir::cache_version::KeyLocks::new(),
             active_doc: Mutex::new(None),
         }
+    }
+
+    fn evict_doc(&self, doc_path: &Path) {
+        {
+            let mut guard = self.active_doc.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.as_ref().is_some_and(|cur| cur.file == doc_path) {
+                guard.take();
+            }
+        }
+        let mut sheets = self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner());
+        sheets.retain(|entry| entry.file != doc_path);
+    }
+
+    fn clear_all(&self) {
+        self.active_doc.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.sheet_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn new_shared() -> Arc<Self> {
@@ -245,55 +254,82 @@ fn path_str(path: &Path) -> Result<&str, CadError> {
         .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
 }
 
+#[derive(Default, Clone)]
+struct FastEntityStats {
+    visible: usize,
+    solid_3d: usize,
+    ole2frame: usize,
+    heights: Vec<f64>,
+}
+
+fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
+    out.visible = out.visible.saturating_add(1);
+    match e {
+        acadrust::EntityType::Solid3D(_)
+        | acadrust::EntityType::Surface(_)
+        | acadrust::EntityType::Mesh(_)
+        | acadrust::EntityType::PolyfaceMesh(_)
+        | acadrust::EntityType::PolygonMesh(_) => out.solid_3d = out.solid_3d.saturating_add(1),
+        acadrust::EntityType::Ole2Frame(_) => out.ole2frame = out.ole2frame.saturating_add(1),
+        _ => {}
+    }
+    if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+        let ht = match e {
+            acadrust::EntityType::Text(t) => Some(t.height),
+            acadrust::EntityType::MText(m) => Some(m.height),
+            _ => None,
+        };
+        if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+            out.heights.push(v);
+        }
+    }
+}
+
 fn block_visible_stats(
     cached: &doc_loader::CachedCadDoc,
     block_name: &str,
-    memo: &mut rustc_hash::FxHashMap<String, (usize, Vec<f64>)>,
+    memo: &mut rustc_hash::FxHashMap<String, FastEntityStats>,
     stack: &mut Vec<String>,
-) -> (usize, Vec<f64>) {
+) -> (FastEntityStats, bool) {
     if let Some(hit) = memo.get(block_name) {
-        return hit.clone();
+        return (hit.clone(), false);
     }
-    if stack.len() >= WEB_FAST_INSPECT_MAX_BLOCK_DEPTH
+    if stack.len() >= cad_kernel::expander::MAX_BLOCK_DEPTH
         || stack.iter().any(|s| s.eq_ignore_ascii_case(block_name))
     {
-        return (0, Vec::new());
+        return (FastEntityStats::default(), true);
     }
     let Some(br) = cached.doc.block_records.get(block_name) else {
-        return (0, Vec::new());
+        return (FastEntityStats::default(), false);
     };
     stack.push(block_name.to_owned());
-    let (mut count, mut heights) = (0usize, Vec::new());
+    let mut stats = FastEntityStats::default();
+    let mut incomplete = false;
     for &h in &br.entity_handles {
         let Some(e) = cached.doc.get_entity(h) else { continue };
         if !doc_loader::entity_is_visible(e, cached.layer_states()) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub_c, sub_h) = block_visible_stats(cached, &ins.block_name, memo, stack);
-            count = count.saturating_add(sub_c);
-            for ht in sub_h {
-                if heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    heights.push(ht);
+            let (sub, sub_inc) = block_visible_stats(cached, &ins.block_name, memo, stack);
+            incomplete |= sub_inc;
+            stats.visible = stats.visible.saturating_add(sub.visible);
+            stats.solid_3d = stats.solid_3d.saturating_add(sub.solid_3d);
+            stats.ole2frame = stats.ole2frame.saturating_add(sub.ole2frame);
+            for ht in sub.heights {
+                if stats.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+                    stats.heights.push(ht);
                 }
             }
         } else {
-            count = count.saturating_add(1);
-            if heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                let ht = match e {
-                    acadrust::EntityType::Text(t) => Some(t.height),
-                    acadrust::EntityType::MText(m) => Some(m.height),
-                    _ => None,
-                };
-                if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
-                    heights.push(v);
-                }
-            }
+            push_fast_leaf_stats(e, &mut stats);
         }
     }
     stack.pop();
-    memo.insert(block_name.to_owned(), (count, heights.clone()));
-    (count, heights)
+    if !incomplete {
+        memo.insert(block_name.to_owned(), stats.clone());
+    }
+    (stats, incomplete)
 }
 
 /// Fast Web opening summary reading strictly from `CachedCadDoc` (zero `NormalizedScene`,
@@ -322,12 +358,11 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
                 "texts": l.annotations,
                 "direct_native_tables": l.direct_native_tables,
                 "drawing_title": Value::Null,
-                "hint": format!("Re-run with --layout \"{}\"", l.name),
+                "hint": format!("Switch sheet to \"{}\"", l.name),
             })
         })
         .collect();
-    let mut visible_entities = 0usize;
-    let mut text_heights = Vec::new();
+    let mut totals = FastEntityStats::default();
     let mut block_memo = rustc_hash::FxHashMap::default();
     let mut stack = Vec::new();
     for e in &ents {
@@ -335,27 +370,20 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub_c, sub_h) = block_visible_stats(&cached, &ins.block_name, &mut block_memo, &mut stack);
-            visible_entities = visible_entities.saturating_add(sub_c);
-            for ht in sub_h {
-                if text_heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    text_heights.push(json!({ "height": ht }));
+            let (sub, _) = block_visible_stats(&cached, &ins.block_name, &mut block_memo, &mut stack);
+            totals.visible = totals.visible.saturating_add(sub.visible);
+            totals.solid_3d = totals.solid_3d.saturating_add(sub.solid_3d);
+            totals.ole2frame = totals.ole2frame.saturating_add(sub.ole2frame);
+            for ht in sub.heights {
+                if totals.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
+                    totals.heights.push(ht);
                 }
             }
         } else {
-            visible_entities = visible_entities.saturating_add(1);
-            if text_heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                let ht = match *e {
-                    acadrust::EntityType::Text(t) => Some(t.height),
-                    acadrust::EntityType::MText(m) => Some(m.height),
-                    _ => None,
-                };
-                if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
-                    text_heights.push(json!({ "height": v }));
-                }
-            }
+            push_fast_leaf_stats(e, &mut totals);
         }
     }
+    let text_heights: Vec<Value> = totals.heights.into_iter().map(|ht| json!({ "height": ht })).collect();
     let xrefs: Vec<String> = cached
         .doc
         .block_records
@@ -363,13 +391,21 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
         .filter(|b| cad_scene_ir::fidelity_ext::is_xref_block(b))
         .map(|b| b.name.clone())
         .collect();
-    let (needs_oda_fallback, oda_fallback_reason) = if cached.probe.tianzheng_suspected {
-        (true, Some("tianzheng_suspected"))
-    } else if cached.probe.unknown_entities > 0 {
-        (true, Some("unknown_entities"))
-    } else {
-        (false, None)
-    };
+    let solid_3d = crate::inspect_engine::diagnostics::solid_3d_dominance_from_counts(
+        totals.solid_3d,
+        totals.visible,
+        text_heights.len(),
+    );
+    let (needs_oda_fallback, oda_fallback_reason) = crate::inspect_engine::diagnostics::resolve_oda_fallback(
+        &solid_3d,
+        cached.probe.tianzheng_suspected,
+        crate::inspect_engine::diagnostics::UnresolvedCounts {
+            unrendered_ole: totals.ole2frame,
+            unknown_entities: cached.probe.unknown_entities,
+            unextracted_proxy: 0,
+            proxy_banners: 0,
+        },
+    );
     Ok(json!({
         "doc_id": doc_id,
         "snapshot_version": doc_id,
@@ -378,18 +414,21 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             "active_layout": active_layout,
             "layouts": layouts,
             "other_layouts": other_layouts,
-            "visible_entities": visible_entities,
+            "visible_entities": totals.visible,
+            "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
             "probe": cached.probe,
             "texts": text_heights,
             "missing_shx_fonts": [],
+            "missing_shx_fonts_deferred": true,
             "xrefs": xrefs,
             "needs_oda_fallback": needs_oda_fallback,
             "oda_fallback_reason": oda_fallback_reason,
+            "oda_fallback_provisional": true,
         }
     }))
 }
 
-fn inspect_in_request(doc_path: &Path, layout: &str, full_info: bool) -> Result<Value, CadError> {
+fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
@@ -401,7 +440,6 @@ fn inspect_in_request(doc_path: &Path, layout: &str, full_info: bool) -> Result<
         fields: if layout.eq_ignore_ascii_case("all") {
             None
         } else {
-            let _ = full_info;
             Some(WEB_INFO_INSPECT_FIELDS)
         },
         full: false,
@@ -899,7 +937,7 @@ impl WebCadBackend for NativeWebBackend {
             if !full_info && !layout.eq_ignore_ascii_case("all") {
                 inspect_web_fast(self, doc_path, layout)
             } else {
-                inspect_in_request(doc_path, layout, full_info)
+                inspect_in_request(doc_path, layout)
             }
         })
     }
@@ -1020,7 +1058,7 @@ impl WebCadBackend for NativeWebBackend {
         handles: &[String],
     ) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        let res = index.query_handles(handles);
+        let res = index.query_handles(handles)?;
         serde_json::to_value(res)
             .map_err(|e| CadError::runtime(format!("Failed serializing handle entities: {e}")))
     }
@@ -1032,7 +1070,7 @@ impl WebCadBackend for NativeWebBackend {
 
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         let index = self.sheet_index(doc_path, layout)?;
-        serde_json::to_value(index.to_snap_json())
+        serde_json::to_value(index.to_snap_json()?)
             .map_err(|e| CadError::runtime(format!("Failed serializing snap geometry: {e}")))
     }
 
@@ -1214,6 +1252,14 @@ impl WebCadBackend for NativeWebBackend {
         with_request_layout_snapshot(file, "auto", || {
             crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)
         })
+    }
+
+    fn on_doc_removed(&self, doc_path: &Path) {
+        self.evict_doc(doc_path);
+    }
+
+    fn on_clear_docs(&self) {
+        self.clear_all();
     }
 }
 
