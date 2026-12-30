@@ -2232,6 +2232,59 @@ fn match_exact_diff_entities(
     (matched_a, matched_b, coincident, nearby)
 }
 
+/// Maximum-cardinality matching of the bipartite graph `edges` (`(b, a)`, best first).
+///
+/// A greedy pass in the given order, then Kuhn's augmenting paths (Berge's theorem) until none
+/// is left. The number of pairs is the maximum whatever order the entities come in, and the
+/// earlier edges are kept wherever that maximum allows. Returns the pairs as `(b, a)`.
+fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
+    let mut mate_a: Vec<Option<usize>> = vec![None; n_a];
+    let mut mate_b: Vec<Option<usize>> = vec![None; n_b];
+    for &(b, a) in edges {
+        adj[b].push(a);
+        if mate_b[b].is_none() && mate_a[a].is_none() {
+            mate_b[b] = Some(a);
+            mate_a[a] = Some(b);
+        }
+    }
+    // Explicit stack: a chain of concentric shapes can make the path as long as the drawing.
+    let mut seen = vec![usize::MAX; n_a];
+    for root in 0..n_b {
+        if mate_b[root].is_some() || adj[root].is_empty() {
+            continue;
+        }
+        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        let mut path: Vec<usize> = Vec::new();
+        while let Some(top) = stack.len().checked_sub(1) {
+            let (b, pos) = stack[top];
+            if pos == adj[b].len() {
+                stack.pop();
+                path.pop();
+                continue;
+            }
+            stack[top].1 += 1;
+            let a = adj[b][pos];
+            if seen[a] == root {
+                continue;
+            }
+            seen[a] = root;
+            path.push(a);
+            match mate_a[a] {
+                Some(next) => stack.push((next, 0)),
+                None => {
+                    for (&(b, _), &a) in stack.iter().zip(&path) {
+                        mate_b[b] = Some(a);
+                        mate_a[a] = Some(b);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    mate_b.iter().enumerate().filter_map(|(b, a)| a.map(|a| (b, a))).collect()
+}
+
 fn unmatched_diff_index(
     ents_a: &[DiffEnt],
     matched_a: &[bool],
@@ -4068,7 +4121,13 @@ pub fn diff_impl_opts_with_theme(
         let bcy = 0.5 * (b.1 + b.3);
         (acx - bcx).hypot(acy - bcy)
     };
-    let mut cand_pairs: Vec<(f64, bool, bool, usize, usize)> = Vec::new();
+    // Hausdorff distance of the two boxes under L-inf: it sees size as well as position, so
+    // concentric circles or rectangles of different size are not tied at zero (#1239).
+    let bbox_bounds_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
+        (a.0 - b.0).abs().max((a.1 - b.1).abs()).max((a.2 - b.2).abs()).max((a.3 - b.3).abs())
+    };
+    // (bounds distance, center distance, layer differs, text differs, bi, ai, unchanged within tol)
+    let mut cand_pairs: Vec<(f64, f64, bool, bool, usize, usize, bool)> = Vec::new();
     for (bi, eb) in ents_b.iter().enumerate() {
         if matched_b[bi] {
             continue;
@@ -4094,17 +4153,41 @@ pub fn diff_impl_opts_with_theme(
                     continue;
                 }
             }
-            cand_pairs.push((d, ea.layer != eb.layer, ea.text_val != eb.text_val, bi, ai));
+            // Continuous translation-invariant R*-tree metric check (`V6-13`):
+            // entities within effective Euclidean / D_n vertex tolerance are identical
+            // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
+            // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+            let within = diff_geom_within_tol(ea, eb, eff_unchanged_tol, true);
+            cand_pairs.push((
+                bbox_bounds_dist(ea.bbox, eb.bbox),
+                d,
+                ea.layer != eb.layer,
+                ea.text_val != eb.text_val,
+                bi,
+                ai,
+                within,
+            ));
         }
     }
     cand_pairs.sort_by(|a, b| {
         a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
             .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
     });
-    for (_d, _ld, _td, bi, ai) in cand_pairs {
+    // Tolerance is judged before a pair is locked, never after: first as many pairs as possible
+    // that are unchanged within tolerance, then the nearest remaining shapes. A greedy lock on
+    // distance alone lets the entity order decide which of two in-tolerance partners wins (#1239).
+    let within_edges: Vec<(usize, usize)> =
+        cand_pairs.iter().filter(|c| c.6).map(|c| (c.4, c.5)).collect();
+    for (bi, ai) in max_bipartite_matching(ents_b.len(), ents_a.len(), &within_edges) {
+        matched_a[ai] = true;
+        matched_b[bi] = true;
+        unchanged += 1;
+    }
+    for (_sd, _cd, _ld, _td, bi, ai, within) in cand_pairs {
         if matched_a[ai] || matched_b[bi] {
             continue;
         }
@@ -4112,11 +4195,8 @@ pub fn diff_impl_opts_with_theme(
         matched_b[bi] = true;
         let ea = &ents_a[ai];
         let eb = &ents_b[bi];
-        // Continuous translation-invariant R*-tree metric check (`V6-13`):
-        // entities within effective Euclidean / D_n vertex tolerance are identical
-        // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
+        // A maximum matching leaves no in-tolerance pair with both sides free.
+        if within {
             unchanged += 1;
             continue;
         }
@@ -5064,6 +5144,90 @@ mod tests {
         assert_eq!(res.added, 1);
         assert_eq!(res.removed, 1);
         assert_eq!(res.modified, 0, "unrelated distant texts must never cross-pair as modified");
+    }
+
+    #[test]
+    fn max_bipartite_matching_reroutes_a_greedy_lock() {
+        // The greedy pass takes (0, 0) and strands b=1; one augmenting path moves b=0 to a=1.
+        assert_eq!(max_bipartite_matching(2, 2, &[(0, 0), (0, 1), (1, 0)]), vec![(0, 1), (1, 0)]);
+        // Preferred edges stay where the maximum allows it.
+        assert_eq!(max_bipartite_matching(2, 2, &[(1, 1), (0, 0), (0, 1)]), vec![(0, 0), (1, 1)]);
+        assert_eq!(max_bipartite_matching(2, 1, &[(0, 0), (1, 0)]), vec![(0, 0)]);
+        assert!(max_bipartite_matching(3, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn diff_tier2_pairs_concentric_shapes_by_shape_not_entity_order() {
+        let pa = temp_dxf_path("concentric_a");
+        let pb = temp_dxf_path("concentric_b");
+        let _guard = TempGuard(vec![pa.clone(), pb.clone()]);
+        let circles = |radii: [f64; 2]| {
+            let mut doc = CadDocument::new();
+            for r in radii {
+                doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, r))).unwrap();
+            }
+            doc
+        };
+        let rects = |sizes: [(f64, f64); 2]| {
+            let mut doc = CadDocument::new();
+            for (w, h) in sizes {
+                let mut outline = LwPolyline::new();
+                outline.is_closed = true;
+                for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
+                    outline.add_point(Vector2::new(0.5 * x, 0.5 * y));
+                }
+                doc.add_entity(EntityType::LwPolyline(outline)).unwrap();
+            }
+            doc
+        };
+        let run = |a: &CadDocument, b: &CadDocument, tol: Option<f64>| {
+            DxfWriter::new(a).write_to_file(&pa).unwrap();
+            DxfWriter::new(b).write_to_file(&pb).unwrap();
+            let o = diff_impl_opts(
+                pa.to_str().unwrap(), pb.to_str().unwrap(), "Model", false, tol, None, None, false,
+            )
+            .unwrap();
+            ((o.unchanged, o.modified, o.added, o.removed), o)
+        };
+        let orders = |[x, y]: [f64; 2]| [[x, y], [y, x]];
+        let size_orders = |[x, y]: [(f64, f64); 2]| [[x, y], [y, x]];
+        for a in orders([100.0, 300.0]) {
+            for b in orders([100.5, 300.5]) {
+                // Both concentric pairs are within --tol 1, whatever order the files list them in.
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (2, 0, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in orders([105.0, 300.5]) {
+                // A real 5-unit resize is still reported, and the in-tolerance pair is kept.
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (1, 1, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in orders([105.0, 305.0]) {
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (0, 2, 0, 0), "A={a:?} B={b:?}");
+            }
+        }
+        for a in size_orders([(10000.0, 8000.0), (9600.0, 7600.0)]) {
+            for b in size_orders([(10001.2, 8001.2), (9601.2, 7601.2)]) {
+                let (counts, _) = run(&rects(a), &rects(b), Some(1.0));
+                assert_eq!(counts, (2, 0, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in size_orders([(10010.0, 8010.0), (9601.2, 7601.2)]) {
+                let (counts, _) = run(&rects(a), &rects(b), Some(1.0));
+                assert_eq!(counts, (1, 1, 0, 0), "A={a:?} B={b:?}");
+            }
+        }
+        // Outside every tolerance the nearer shape is the partner: r100.33 pairs with r100.4,
+        // so the circle reported removed is r100 in either order of A.
+        for a in orders([100.0, 100.4]) {
+            let mut b = CadDocument::new();
+            b.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 100.33))).unwrap();
+            let (counts, out) = run(&circles(a), &b, None);
+            assert_eq!((counts.0 + counts.1, counts.2, counts.3), (1, 0, 1), "A={a:?}");
+            let removed: Vec<_> = out.changes.iter().filter(|c| c.status == "removed").collect();
+            assert_eq!(removed.len(), 1);
+            assert!((removed[0].bbox[2] - 100.0).abs() < 1e-6, "A={a:?} removed={:?}", removed[0].bbox);
+        }
     }
 
     #[test]
