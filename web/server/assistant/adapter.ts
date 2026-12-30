@@ -14,8 +14,8 @@ export class AiError extends CliError {
 /** Where the AI finds its tools: an MCP server on this computer that is there for one answer only. */
 export type ToolDoor = { url: string; key: string; /** Those that the AI itself may use. */ names: AiTool[] }
 
-/** The AI's own memory of a chat, by its own name for it. Without one, the chat is new. */
-export type Session = { id: string }
+/** The AI's own memory of a chat, by its own name for it. Without one, the chat is new. `spent` is what it cost until its end, in US dollars. */
+export type Session = { id: string; spent?: number }
 
 export type Turn = {
   question: string
@@ -27,7 +27,7 @@ export type Turn = {
   effort?: string
   /** Allows web search, and nothing else of the web. Without it, the program must not have any. Each search has to ask the tool `permit` first. */
   search: boolean
-  /** What the earlier answers left behind. */
+  /** What the earlier answers left behind. It must stay as it is, because the person can go back to it: the answer goes into a copy. */
   session?: Session
   /** An empty folder that belongs to this chat. The AI program starts there. */
   folder: string
@@ -42,7 +42,7 @@ export type Turn = {
   onText: (text: string) => void
   /** The AI searches the web. Gives what to call when the search ends. */
   onSearch: (words: string) => (failed: boolean) => void
-  /** Called as soon as the program names it, so a chat can also go on after an answer that was stopped. */
+  /** Called as soon as the program names the copy, so a chat can also go on after an answer that was stopped. And again when it knows the cost. */
   onSession: (session: Session) => void
   /** What this answer cost in US dollars, as the program estimates it. */
   onCost: (cost: number) => void
