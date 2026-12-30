@@ -440,7 +440,15 @@ fn negative_scale_places_each_attribute_at_its_measured_reflection() {
 }
 
 /// A style whose SHX font decodes rebar codes: `%%130` draws "Φ(Ⅰ)" in it.
+///
+/// The AEC domain pack decodes those codes through the hook every CLI, MCP and PyO3
+/// entry registers before it reads or draws text, `query` and `d.mirror` alike. A unit
+/// test enters through none of them, and nextest runs each test in a process of its
+/// own, so register the hooks here as those entries do; without them both sides read
+/// the code as its plain code-page character and the styled case tests nothing.
+#[cfg(feature = "domain-packs")]
 fn rebar_document() -> CadDocument {
+    crate::ensure_domain_hooks_registered();
     let mut doc = CadDocument::new();
     let mut style = acadrust::tables::TextStyle::new("REBAR");
     style.font_file = "tssdeng.shx".into();
@@ -451,6 +459,7 @@ fn rebar_document() -> CadDocument {
 // A value is measured with the font of its style, as `query` decodes it: under a
 // rebar SHX `%%130` is a wider run of glyphs than the same code read without it,
 // so the box after a readable reflection is the reflection of the styled box.
+#[cfg(feature = "domain-packs")]
 #[test]
 fn readable_mirror_measures_the_value_with_its_style_font() {
     use HorizontalAlignment as H;
@@ -489,6 +498,7 @@ fn readable_mirror_measures_the_value_with_its_style_font() {
 
 // `attach` reads the value with the style of its definition, so a negatively scaled
 // INSERT places a rebar label at the reflection of the box `query` reports.
+#[cfg(feature = "domain-packs")]
 #[test]
 fn attach_reflects_a_styled_value_by_its_styled_advance() {
     let place = |sx: f64| {
@@ -510,6 +520,12 @@ fn attach_reflects_a_styled_value_by_its_styled_advance() {
         styled_extent(&ins.attributes[0], TextSource { doc: &doc, decode: &decode })
     };
     let (plain, flipped) = (place(1.), place(-1.));
+    // The code really decodes wider under the style, so the font decides the move.
+    let mut unstyled = AttributeEntity::simple("NO", "%%13012@150");
+    unstyled.height = 2.5;
+    unstyled.insertion_point = Vector3::new(20., 30., 0.);
+    let narrow = styled_extent(&unstyled, created_text().source());
+    assert!(plain[2] - plain[0] > narrow[2] - narrow[0] + 0.1, "{plain:?} vs {narrow:?}");
     // The INSERT at x = 20 reflects across its local Y axis, the line x = 20.
     same_extent(flipped, [40. - plain[2], plain[1], 40. - plain[0], plain[3]], "rebar label");
 }
