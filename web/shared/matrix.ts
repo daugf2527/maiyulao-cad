@@ -26,6 +26,13 @@ export const applyTo = (matrix: Matrix, { x, y }: Point): Point => {
   return { x: left, y: up }
 }
 
+/** The change that puts everything back. Only for changes that keep some size, which all of the ones above do. */
+export function invert([a, b, c, d, e, f]: Matrix): Matrix {
+  const size = a * d - b * c
+  const [p, q, r, s] = [d / size, -b / size, -c / size, a / size]
+  return [p, q, r, s, -(p * e + r * f), -(q * e + s * f)]
+}
+
 /** Where the chosen objects end up. Empty when a change does more than put them somewhere. */
 export function placesOf(action: ChangeAction): Matrix[] {
   switch (action.op) {
