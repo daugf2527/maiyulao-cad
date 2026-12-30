@@ -309,7 +309,11 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         room_reconciliation.as_ref(),
     );
     let mut degraded_reasons = vr.degradation.degraded_reasons.clone();
-    crate::dimensions_scale::append_pdf_degraded_reasons(&mut degraded_reasons, &cached.probe);
+    // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
+    crate::dimensions_scale::append_pdf_degraded_reasons(
+        &mut degraded_reasons,
+        &cached.probe.for_layout(&active_layout),
+    );
     let degraded = vr.degradation.degraded || !degraded_reasons.is_empty();
     let degraded_hints =
         crate::response_envelope::degraded_hints_from_strings(&degraded_reasons);

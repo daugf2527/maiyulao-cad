@@ -433,58 +433,48 @@ pub(crate) fn extract_block_proxy_or_tarch(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_custom_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx);
-    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
-        !p.is_placeholder
-            && p.texts.iter().any(|(_, _, _, raw_txt)| {
-                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
-                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
-            })
-    });
-    if !has_real_proxy_texts {
+    // Render and scene IR admit proxy texts by this same rule.
+    let annotations = pf
+        .as_ref()
+        .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
+        .unwrap_or_default();
+    if annotations.texts.is_empty() {
         if let Some(dec) = decoded_tarch.as_ref() {
             if emit_decoded_tarch_texts(ctx, dec, meta, placement, target) {
                 return;
             }
         }
     }
-
-    if let Some(pf) = pf {
-        if !pf.is_placeholder {
-            let p_etype = proxy_text_etype(&pf.class_name);
-            for (tx, ty, th, raw_txt) in pf.texts {
-                let txt = ctx.decode_ctx.strip_mtext(&raw_txt, "");
-                if txt.is_empty() {
-                    continue;
-                }
-                if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    target.proxy_banners_filtered.record(decoded_tarch.is_some());
-                    continue;
-                }
-                let (wx, wy) = placement.mat.apply(tx, ty);
-                if !wx.is_finite() || !wy.is_finite() || !placement.in_clip(wx, wy) {
-                    continue;
-                }
-                let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                target.texts.push(TextItem {
-                    x: norm_coord(rx),
-                    y: norm_coord(ry),
-                    cx: norm_coord(rx),
-                    cy: norm_coord(ry),
-                    text: txt,
-                    etype: p_etype.to_string(),
-                    layer: meta.layer.clone(),
-                    aci: meta.aci,
-                    rgb: meta.rgb,
-                    height: norm_coord((th * sc).abs()),
-                    handle: meta.handle.clone(),
-                    visual_bbox: None,
-                });
-            }
+    for _ in 0..annotations.banners_filtered {
+        target.proxy_banners_filtered.record(decoded_tarch.is_some());
+    }
+    let Some(pf) = pf else {
+        return;
+    };
+    let p_etype = proxy_text_etype(&pf.class_name);
+    for ann in annotations.texts {
+        let [wx, wy] = ann.anchor_world;
+        if !placement.in_clip(wx, wy) {
+            continue;
         }
+        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+        target.texts.push(TextItem {
+            x: norm_coord(rx),
+            y: norm_coord(ry),
+            cx: norm_coord(rx),
+            cy: norm_coord(ry),
+            text: ann.text,
+            etype: p_etype.to_string(),
+            layer: meta.layer.clone(),
+            aci: meta.aci,
+            rgb: meta.rgb,
+            height: norm_coord(ann.height_world),
+            handle: meta.handle.clone(),
+            visual_bbox: None,
+        });
     }
 }
 
@@ -562,7 +552,6 @@ pub(crate) fn extract_top_proxy_or_tarch(
     h_hex_str: &str,
     accum: &mut ExtractionAccum,
 ) {
-    let sc = placement.mat.scale_est();
     let is_unknown = matches!(e, EntityType::Unknown(_));
     let is_opaque_proxy = is_unknown
         || matches!(
@@ -573,14 +562,12 @@ pub(crate) fn extract_top_proxy_or_tarch(
     let decoded_tarch =
         crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
-    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
-        !p.is_placeholder
-            && p.texts.iter().any(|(_, _, _, raw_txt)| {
-                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
-                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
-            })
-    });
-    if !has_real_proxy_texts {
+    // Render and scene IR admit proxy texts by this same rule.
+    let annotations = pf
+        .as_ref()
+        .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
+        .unwrap_or_default();
+    if annotations.texts.is_empty() {
         if let Some(dec) = decoded_tarch.as_ref() {
             let mut target = TextExtractTarget {
                 texts: &mut accum.texts,
@@ -620,32 +607,24 @@ pub(crate) fn extract_top_proxy_or_tarch(
             if is_unknown {
                 accum.unknown_decoded_count += 1;
             }
+            for _ in 0..annotations.banners_filtered {
+                accum.proxy_banners_filtered.record(decoded_tarch.is_some());
+            }
             let p_etype = proxy_text_etype(&pf.class_name);
-            for (tx, ty, th, raw_txt) in pf.texts {
-                let txt = ctx.decode_ctx.strip_mtext(&raw_txt, "");
-                if txt.is_empty() || !tx.is_finite() || !ty.is_finite() {
-                    continue;
-                }
-                if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    accum.proxy_banners_filtered.record(decoded_tarch.is_some());
-                    continue;
-                }
-                let (wx, wy) = placement.mat.apply(tx, ty);
-                if !wx.is_finite() || !wy.is_finite() {
-                    continue;
-                }
+            for ann in annotations.texts {
+                let [wx, wy] = ann.anchor_world;
                 let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
                 accum.texts.push(TextItem {
                     x: norm_coord(rx),
                     y: norm_coord(ry),
                     cx: norm_coord(rx),
                     cy: norm_coord(ry),
-                    text: txt,
+                    text: ann.text,
                     etype: p_etype.to_string(),
                     layer: meta.layer.clone(),
                     aci: meta.aci,
                     rgb: meta.rgb,
-                    height: norm_coord((th * sc).abs()),
+                    height: norm_coord(ann.height_world),
                     handle: Some(h_hex_str.to_string()),
                     visual_bbox: None,
                 });
