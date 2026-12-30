@@ -624,32 +624,17 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            "offsetPolygon" => geometry_ops::eval_offset_polygon(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "booleanPolygons" => geometry_ops::eval_boolean_polygons(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
             // Run-level, so the stdlib can decide line tracing on its first draw.
             "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
-            "layoutLabels" => label_layout::eval_layout_labels(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "place" => geometry_ops::eval_place(args)
-                .map(HostReturn::Json)
-                .map_err(String::from),
-            "match" => geometry_ops::eval_match(args)
-                .map(HostReturn::Json)
-                .map_err(String::from),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
-            _ => Err(format!(
-                "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
-            )),
+            _ => match dispatch_geometry_kernel(method, args) {
+                Some(result) => result.map(HostReturn::Json).map_err(String::from),
+                None => Err(format!(
+                    "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+                )),
+            },
         }
     }
 
@@ -844,6 +829,25 @@ impl CadCompilerHost {
         }
         Ok(res)
     }
+}
+
+/// The stateless geometry kernels of the `cad` module: each one reads only its
+/// arguments, never host state, and reports a typed [`crate::CadError`].
+/// `None` for any other method.
+fn dispatch_geometry_kernel(
+    method: &str,
+    args: &[Value],
+) -> Option<Result<Value, crate::CadError>> {
+    let result = match method {
+        "offsetPolygon" => geometry_ops::eval_offset_polygon(args),
+        "booleanPolygons" => geometry_ops::eval_boolean_polygons(args),
+        "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args),
+        "layoutLabels" => label_layout::eval_layout_labels(args),
+        "place" => geometry_ops::eval_place(args),
+        "match" => geometry_ops::eval_match(args),
+        _ => return None,
+    };
+    Some(result)
 }
 
 fn dispatch_ir_mutation(

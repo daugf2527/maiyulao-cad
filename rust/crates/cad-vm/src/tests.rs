@@ -1658,6 +1658,121 @@ fn finalize_bootstrap_snapshot_is_single_shot_and_guards_mount() {
     }
 }
 
+/// Run a host-free bootstrap to completion and return it with its export.
+fn finished_bootstrap(source: &str) -> (crate::Runtime, crate::heap::HeapId) {
+    let config = CadVmConfig::default();
+    let boot = crate::compile(source).expect("compile bootstrap");
+    let mut rt = crate::Runtime::new_with_config(boot, crate::ENTRY, Vec::new(), &config)
+        .expect("bootstrap runtime");
+    rt.set_retain_root_vm_value(true);
+    let state = rt.start();
+    assert!(matches!(state, crate::State::Returned(_)), "bootstrap did not return: {state:?}");
+    let boot_obj = rt.take_root_vm_value_id().expect("bootstrap export object");
+    (rt, boot_obj)
+}
+
+#[test]
+fn finalize_bootstrap_snapshot_is_all_or_nothing_when_global_exposure_fails() {
+    let config = CadVmConfig::default();
+    let user = crate::compiler::compile_with_bootstrap_module(
+        "return cad.helper();",
+        crate::libraries::builtin(),
+        "cad",
+    )
+    .expect("compile user");
+    // Negative: each way a bootstrap can make `globalThis.cad = exports` throw.
+    let cases = [
+        ("Object.freeze(globalThis);", "not extensible"),
+        ("Object.preventExtensions(globalThis);", "not extensible"),
+        (
+            "Object.defineProperty(globalThis, 'cad', { value: 0, writable: false, configurable: true });",
+            "read-only",
+        ),
+        (
+            "Object.defineProperty(globalThis, 'cad', { get() { return 0; }, configurable: true });",
+            "read-only",
+        ),
+    ];
+    for (lockdown, reason) in cases {
+        let source =
+            format!("function helper() {{ return 7; }} {lockdown} return {{ helper: helper }};");
+        let (mut rt, boot_obj) = finished_bootstrap(&source);
+        let before: Vec<String> = rt.program.functions.keys().cloned().collect();
+        for attempt in 0..2 {
+            let err = rt
+                .finalize_bootstrap_snapshot("cad", boot_obj)
+                .expect_err("a global that refuses the module must reject finalize");
+            let msg = format!("{err:#}");
+            assert!(msg.contains("globalThis.cad"), "{lockdown} #{attempt}: {msg}");
+            assert!(msg.contains(reason), "{lockdown} #{attempt}: {msg}");
+            // A retry fails for the same reason, never as "already finalized".
+            assert!(!msg.contains("already finalized"), "{lockdown} #{attempt}: {msg}");
+            let after: Vec<String> = rt.program.functions.keys().cloned().collect();
+            assert_eq!(before, after, "{lockdown}: a rejected finalize must not rename");
+            assert!(after.iter().any(|id| id == "helper"), "{after:?}");
+            assert!(after.iter().all(|id| !id.starts_with("__boot$")), "{after:?}");
+        }
+        let err = rt
+            .clone()
+            .mount_user_on_bootstrap("cad", boot_obj, user.clone(), &config)
+            .expect_err("a rejected finalize must leave the bootstrap unmountable");
+        assert!(format!("{err:#}").contains("must be finalized"), "{lockdown}: {err:#}");
+    }
+
+    // Positive boundaries: a writable or configurable-only earlier `cad`, and
+    // a frozen object other than `globalThis`, do not block the exposure, and
+    // `globalThis.cad` ends up as the export object the bare `cad` names.
+    for prelude in [
+        "globalThis.cad = 0;",
+        "Object.defineProperty(globalThis, 'cad', { value: 0, writable: true, configurable: false });",
+        "Object.freeze({ cad: 1 });",
+    ] {
+        let source =
+            format!("function helper() {{ return 7; }} {prelude} return {{ helper: helper }};");
+        let (mut rt, boot_obj) = finished_bootstrap(&source);
+        rt.finalize_bootstrap_snapshot("cad", boot_obj)
+            .unwrap_or_else(|err| panic!("{prelude}: {err:#}"));
+        let user = crate::compiler::compile_with_bootstrap_module(
+            "return [globalThis.cad === cad, cad.helper()];",
+            crate::libraries::builtin(),
+            "cad",
+        )
+        .expect("compile user");
+        rt.mount_user_on_bootstrap("cad", boot_obj, user, &config)
+            .unwrap_or_else(|err| panic!("{prelude}: {err:#}"));
+        match rt.start() {
+            crate::State::Returned(value) => assert_eq!(value, json!([true, 7]), "{prelude}"),
+            other => panic!("{prelude}: expected Returned, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn bootstrap_that_freezes_global_fails_the_same_way_cached_and_live() {
+    let boot = r#"
+        const __native = require("__cad_native");
+        function read(p) { return "boot:" + p; }
+        Object.freeze(globalThis);
+        return { read: read };
+    "#;
+    // The snapshot build rejects it and falls back to the live path, which
+    // reports it; the cached negative outcome must report it identically.
+    let mut first: Option<String> = None;
+    for _ in 0..3 {
+        let user = "return cad.read(\"x\");";
+        let err = CadVm::default()
+            .eval_with_module_bootstrap("cad", boot, user, &mut NativeBootstrapHost::new())
+            .expect_err("a frozen globalThis cannot receive the module");
+        assert_eq!(err.code, "VM_INIT_ERROR", "{err:?}");
+        assert!(err.message.contains("globalThis.cad"), "{err:?}");
+        assert!(err.message.contains("not extensible"), "{err:?}");
+        match &first {
+            None => first = Some(err.message.clone()),
+            Some(msg) => assert_eq!(msg, &err.message, "cached and live outcomes must agree"),
+        }
+    }
+}
+
 #[test]
 fn bootstrap_lru_evicts_only_the_coldest_entry_at_capacity() {
     let mut lru = crate::BootstrapLru::new();

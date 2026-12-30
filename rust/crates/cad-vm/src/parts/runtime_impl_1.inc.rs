@@ -577,6 +577,11 @@ impl Runtime {
     /// code), register `boot_obj_id` in `required` and `globalThis[module_name]`,
     /// and clear transient bootstrap state so the resulting `Runtime` can be
     /// cloned across invocations. A bootstrap can be finalized only once.
+    ///
+    /// Finalizing is all-or-nothing: every step that can fail runs before the
+    /// first one that cannot be undone (the rename, `boot_source`, `required`),
+    /// so a rejected finalize leaves the bootstrap unfinalized and a mount on
+    /// it is still refused, instead of looking finalized while half renamed.
     pub(crate) fn finalize_bootstrap_snapshot(
         &mut self,
         module_name: &str,
@@ -591,6 +596,11 @@ impl Runtime {
         self.heap.get(boot_obj_id).with_context(|| {
             format!("bootstrap export object for module '{module_name}' is not on the heap")
         })?;
+        // `globalThis[module_name]` is the only fallible publication step: the
+        // bootstrap may have frozen `globalThis`, made the name read-only or an
+        // accessor, or left no heap headroom for the new property.
+        self.expose_bootstrap_global(module_name, boot_obj_id)?;
+
         let renamed: BTreeSet<String> = self
             .program
             .functions
@@ -622,21 +632,10 @@ impl Runtime {
         self.rename_suspended_boot_frames(&renamed);
         self.boot_source = Some(std::mem::take(&mut self.program.source));
 
-        // 1. Live module cache: `require(module_name)` and `import ... from "<module_name>"`
+        // Live module cache: `require(module_name)` and `import ... from "<module_name>"`.
         self.required.insert(module_name.to_owned(), boot_obj_id);
 
-        // 2. `globalThis[module_name]`
-        self.heap.initialize_intrinsics()?;
-        let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") else {
-            bail!("globalThis is not initialized; cannot expose bootstrap module '{module_name}'");
-        };
-        self.heap.set_property(
-            global_id,
-            module_name.to_owned(),
-            VmValue::Reference(boot_obj_id),
-        )?;
-
-        // 3. Transient execution state of the finished bootstrap phase.
+        // Transient execution state of the finished bootstrap phase.
         self.frames.clear();
         self.module_env = None;
         self.retain_root_vm_value = false;
@@ -670,6 +669,21 @@ impl Runtime {
         // `skip_gc_on_suspend` is the embedding host's GC policy, not
         // bootstrap state, so it is deliberately left as the host set it.
         Ok(())
+    }
+
+    /// Publish the bootstrap export as `globalThis[module_name]` with ordinary
+    /// assignment semantics, so a bootstrap that froze `globalThis` or made the
+    /// name read-only gets the same `TypeError` a script assignment would.
+    fn expose_bootstrap_global(&mut self, module_name: &str, boot_obj_id: HeapId) -> Result<()> {
+        self.heap.initialize_intrinsics()?;
+        let Some(VmValue::Reference(global_id)) = self.heap.intrinsic("globalThis") else {
+            bail!("globalThis is not initialized; cannot expose bootstrap module '{module_name}'");
+        };
+        self.heap
+            .set_property(global_id, module_name.to_owned(), VmValue::Reference(boot_obj_id))
+            .with_context(|| {
+                format!("cannot expose bootstrap module '{module_name}' as globalThis.{module_name}")
+            })
     }
 
     /// Rename the function ids of frames suspended inside the bootstrap, which
