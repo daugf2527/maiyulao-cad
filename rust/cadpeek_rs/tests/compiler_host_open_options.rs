@@ -487,10 +487,12 @@ fn text_pages_apply_bounds_and_wipeout_visibility_before_offset() {
 }
 
 /// `$TILEMODE` is 0, so `auto` resolves to `Sheet`. Model holds two identical 400-long `BAND`
-/// lines and a 100 x 100 `ROOM` square; `Sheet` shows all of it through two viewports, at
-/// 100/480 and 100/960, so each model line is projected twice at two scales (#1333).
+/// lines, a 100 x 100 `ROOM` square at (0, 200)-(100, 300), and inside it the room label `R1`
+/// and a `TAG` insert, both at (50, 250). `Sheet` shows all of it through two viewports, at
+/// 100/480 and 100/960, so each model entity is projected twice at two scales (#1333).
 fn write_tilemode0_sheet(dir: &Path) {
-    use acadrust::entities::{Line, Viewport};
+    use acadrust::entities::{Insert, Line, Viewport};
+    use acadrust::tables::BlockRecord;
     let mut doc = CadDocument::new();
     doc.header.show_model_space = false;
     for _ in 0..2 {
@@ -507,6 +509,20 @@ fn write_tilemode0_sheet(dir: &Path) {
     room.close();
     room.common.layer = "ROOM".to_owned();
     doc.add_entity(EntityType::LwPolyline(room)).expect("room");
+    doc.add_entity(text("R1", 50.0, 250.0, 0.0, "LABEL"))
+        .expect("room label");
+    let mut tag = BlockRecord::new("TAG");
+    tag.handle = doc.allocate_handle();
+    tag.block_entity_handle = doc.allocate_handle();
+    tag.block_end_handle = doc.allocate_handle();
+    let tag_handle = tag.handle;
+    doc.block_records.add(tag).expect("TAG block");
+    let mut mark = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    mark.common.owner_handle = tag_handle;
+    doc.add_entity(EntityType::Line(mark)).expect("TAG geometry");
+    let mut tag_ref = Insert::new("TAG", Vector3::new(50.0, 250.0, 0.0));
+    tag_ref.common.layer = "LABEL".to_owned();
+    doc.add_entity(EntityType::Insert(tag_ref)).expect("TAG insert");
     doc.add_layout("Sheet").expect("add Sheet");
     doc.add_entity_to_layout(text("SHEET", 10.0, 150.0, 0.0, "0"), "Sheet")
         .expect("sheet title");
@@ -548,7 +564,8 @@ fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
         const auto = cad.open("tilemode0.dxf");
         const paper = cad.open("tilemode0.dxf", { layout: "Sheet" });
         const rel = (d, o) => d.segmentRelations({ layer: "BAND", ...(o || {}) });
-        const areas = (d, o) => d.loops({ layer: "ROOM", ...(o || {}) }).map(l => Math.round(l.area));
+        const areas = (d, o) => d.loops({ layer: "ROOM", ...(o || {}) })
+            .map(l => [Math.round(l.area), l.active_layout, l.space]);
         const m = auto.measure();
         return {
             open_layout: auto.summary().layout,
@@ -586,8 +603,74 @@ fn length_and_area_methods_pick_the_measure_layout_and_honour_method_layout() {
     assert_eq!((over.1, over.2, over.3, over.4), (2, json!("Model"), json!("explicit_arg"), json!("model")));
     assert_eq!(got["segs"], json!([2, 4, 2]));
     assert_eq!(got["dups"], json!([1, 1]));
-    assert_eq!(got["loops"], json!([[10000], [10000]]));
-    assert_eq!(got["inside"], json!([true, true]));
+    // `loops` and `pointInLoop` read the frame of `texts` on the handle: Sheet shows the room once
+    // per viewport, each at its model area; (50, 250) is a Model point, so on Sheet it is outside.
+    assert_eq!(
+        got["loops"],
+        json!([
+            [[10000, "Sheet", "paper"], [10000, "Sheet", "paper"]],
+            [[10000, "Model", "model"]]
+        ])
+    );
+    assert_eq!(got["inside"], json!([false, true]));
+}
+
+/// A point read off `texts` or `inserts` must be tested by `pointInLoop`, and a `bbox` read by
+/// `loops`, in the frame that method returned it in, and the result must say which frame that is.
+#[test]
+fn point_in_loop_and_loops_share_the_frame_of_texts_and_inserts() {
+    let ws = temp_ws();
+    write_tilemode0_sheet(ws.path());
+    let got = eval(
+        ws.path(),
+        r#"
+        const auto = cad.open("tilemode0.dxf");
+        const model = cad.open("tilemode0.dxf", { layout: "Model" });
+        const probe = (d, pts, o) => pts.map(([x, y]) => {
+            const opts = { layer: "ROOM", ...(o || {}) };
+            const r = d.pointInLoop(x, y, opts);
+            const lp = r.loop_index === null ? null : d.loops(opts)[r.loop_index];
+            const in_box = lp !== null
+                && x >= lp.bbox[0] && x <= lp.bbox[2] && y >= lp.bbox[1] && y <= lp.bbox[3];
+            return [r.inside, in_box, r.active_layout, r.space, r.active_layout_per_tilemode,
+                    lp && lp.active_layout, lp && lp.space];
+        });
+        const sheetTexts = auto.texts({ regex: "^R1$" }).map(t => [t.x, t.y]);
+        const r = auto.pointInLoop(sheetTexts[0][0], sheetTexts[0][1], { layer: "ROOM" });
+        return {
+            summary_layout: auto.summary().layout,
+            sheet_texts: sheetTexts.length,
+            view_reason: r.layout_selection_reason,
+            from_texts: probe(auto, sheetTexts),
+            texts_against_model: probe(auto, sheetTexts, { layout: "Model" }),
+            model_point_on_sheet: probe(auto, [[50, 250]]),
+            from_inserts: probe(model, model.inserts({ block: "TAG" }).map(i => [i.x, i.y])),
+            from_model_texts: probe(model, model.texts({ regex: "^R1$" }).map(t => [t.x, t.y])),
+            bbox_hits: [auto.loops({ layer: "ROOM", bbox: [150, 0, 260, 120] }).length,
+                        auto.loops({ layer: "ROOM", bbox: [-10, 190, 110, 310] }).length,
+                        model.loops({ layer: "ROOM", bbox: [-10, 190, 110, 310] }).length],
+        };
+        "#,
+    );
+    assert_eq!(got["summary_layout"], json!("Sheet"), "{got}");
+    // One label, projected once per viewport.
+    assert_eq!(got["sheet_texts"], json!(2), "{got}");
+    let reason = got["view_reason"].as_str().unwrap_or_else(|| panic!("{got}"));
+    assert!(reason.starts_with("tilemode_0_"), "{reason}");
+    let hit = |layout: &str, space: &str, per_tilemode: &str| {
+        json!([true, true, layout, space, per_tilemode, layout, space])
+    };
+    let miss = |layout: &str, space: &str| json!([false, false, layout, space, "Sheet", null, null]);
+    assert_eq!(got["from_texts"], json!([hit("Sheet", "paper", "Sheet"), hit("Sheet", "paper", "Sheet")]));
+    // The same sheet points read against Model by name miss: Model has no room there.
+    assert_eq!(got["texts_against_model"], json!([miss("Model", "model"), miss("Model", "model")]));
+    // A Model point on the Sheet handle is a sheet point, which no projected room covers.
+    assert_eq!(got["model_point_on_sheet"], json!([miss("Sheet", "paper")]));
+    assert_eq!(got["from_inserts"], json!([hit("Model", "model", "Sheet")]));
+    assert_eq!(got["from_model_texts"], json!([hit("Model", "model", "Sheet")]));
+    // A sheet bbox around the second viewport's projection finds it; the model extent finds
+    // nothing on the sheet and the room on Model.
+    assert_eq!(got["bbox_hits"], json!([1, 0, 1]));
 }
 
 #[test]
