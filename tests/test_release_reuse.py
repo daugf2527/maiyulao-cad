@@ -171,10 +171,12 @@ class TestReleaseReuse(unittest.TestCase):
         self.assertIn("reuse-verified-artifacts", jobs)
         self.assertEqual(jobs["resolve-reuse"]["permissions"]["actions"], "read")
         self.assertEqual(jobs["reuse-verified-artifacts"]["permissions"]["actions"], "read")
-        # Reuse helper jobs must check out the workflow commit (`github.sha`), not an older tag lacking release_reuse.py
-        self.assertNotIn("with", jobs["resolve-reuse"]["steps"][0])
-        self.assertNotIn("with", jobs["reuse-verified-artifacts"]["steps"][0])
-        self.assertIn("FETCH_HEAD^{commit}", jobs["resolve-reuse"]["steps"][1]["run"])
+        # The planner/stager use the workflow's code, not an old target tag.
+        for name in ("resolve-reuse", "reuse-verified-artifacts"):
+            self.assertEqual(jobs[name]["steps"][0]["with"]["ref"], "${{ github.workflow_sha }}")
+        plan = jobs["resolve-reuse"]["steps"][1]
+        self.assertEqual(plan["env"]["EXPECTED_SHA"], "${{ needs.release-target.outputs.sha }}")
+        self.assertIn('--sha "$EXPECTED_SHA"', plan["run"])
 
         for build_job in (
             "build-linux",
