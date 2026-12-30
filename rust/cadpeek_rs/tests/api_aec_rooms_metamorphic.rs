@@ -380,8 +380,26 @@ fn report_json_bytes_identical_across_calls_and_loads() {
         let (doc, _probe) = load_cad_doc(&pb).unwrap_or_else(|e| panic!("load_cad_doc({pb_str}) failed: {e}"));
         let indep = extract_virtual_rooms_from_doc(&doc, pb_str, "Model", true, None)
             .unwrap_or_else(|e| panic!("extract_virtual_rooms_from_doc({pb_str}) failed: {e}"));
-        let s3 = serde_json::to_string(&indep).expect("serialize independent");
-        assert_eq!(s1, s2, "{stem}: 同一路径两次调用");
-        assert_eq!(s1, s3, "{stem}: 另一路径独立加载");
+        let relocated = serde_json::to_string(&extract(&pb, true)).unwrap();
+        assert_eq!(s1, s2, "{stem}: repeat file load");
+        assert_eq!(s1, relocated, "{stem}: identical content at another location");
+
+        // A caller can mutate an in-memory document without touching the file.
+        // It must never acquire a snapshot ID or a query selector from its path.
+        // Compare every other byte, including all instance paths and placements.
+        let mut detached = first.clone();
+        for room in &mut detached.virtual_rooms {
+            let ev = room.area_evidence.as_mut().unwrap();
+            assert!(ev.doc_id.take().is_some());
+            assert!(ev.instances.iter().any(|r| r["source_ref"].is_string()));
+            for instance in &mut ev.instances {
+                instance["source_ref"] = serde_json::Value::Null;
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&detached).unwrap(),
+            serde_json::to_string(&indep).unwrap(),
+            "{stem}: detached document",
+        );
     }
 }

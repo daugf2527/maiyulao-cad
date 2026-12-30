@@ -3602,7 +3602,10 @@ impl<'a> RichBuildCtx<'a> {
         let handle = c.handle.value();
         match self.origin_path {
             OriginPath::Off => {}
-            OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
+            OriginPath::Indexed { path, source_document_id } => self.origins.runs.record(
+                span,
+                (handle != 0).then_some((handle, path, source_document_id)),
+            ),
             OriginPath::Pdf { .. } => {
                 if let Some(pdf) = &mut self.pdf {
                     self.origin_path.record(&mut self.sources, pdf, span, (c, kind, layer));
@@ -6258,7 +6261,11 @@ impl LayoutOutput {
         sources.track_placements = matches!(self, Self::Pdf);
         match self {
             Self::Paint => return (sources, OriginPath::Off, None),
-            Self::Indexed => return (sources, OriginPath::Indexed(0), None),
+            Self::Indexed => return (
+                sources,
+                OriginPath::Indexed { path: 0, source_document_id: 0 },
+                None,
+            ),
             Self::OriginIndex(filter) => sources.collect(&prepared.resolved_xrefs, filter),
             Self::Pdf if crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow() => {
                 sources.collect(&prepared.resolved_xrefs, None);
@@ -6494,6 +6501,7 @@ fn normalize_layout<'a>(
         ctx.note_unsupported("INVALID_ENTITY_LINEAGE");
     }
     let scene = RichSceneIR {
+        path: parent_path.to_string_lossy().into_owned(),
         raw_layout: prepared.raw_layout.clone(),
         active_layout: prepared.decoded_layout.clone(),
         ucs_deg: prepared.ucs_deg,

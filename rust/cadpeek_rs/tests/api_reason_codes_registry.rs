@@ -2,7 +2,7 @@
 //! 覆盖：码的命名规则与唯一性；family 属于 12 个封闭取值；FROZEN_V1 是 ALL 的前缀（append-only，
 //! 末尾 4 个为保留码）；message 为不含路径、数字与非 ASCII 字符的静态短句；from_str 往返；
 //! classify 对现有原始串模板（括号计数、冒号后缀、标识符内嵌序号 / EPSG、句子式资源上限与取消）
-//! 的归类、对未知输入返回 unclassified；每个非保留码在源码中都有对应的发射文本。
+//! 的归类、对未知输入返回 unclassified；现役码须有发射文本，退役码须兼容历史日志。
 //! 放置理由：本文件只调用兄弟 crate cad_plugin_api 的 pub API，但刻意放在 maiyulao-cad 包内。
 //! (1) 文档化的快速循环 `cd rust/cadpeek_rs && cargo +1.98.0 test --no-default-features --features cli`
 //! 只运行本包（workspace default-members = ["."]），放到 cad-plugin-api 的 tests/ 下快速循环跑不到；
@@ -405,6 +405,12 @@ fn every_non_reserved_code_has_an_emitter() {
     assert!(files.len() > 50, "scanned {} files", files.len());
     for code in ALL {
         let s = code.as_str();
+        if *code == ReasonCode::VirtualRoomsDoorOpeningsTruncated {
+            // The old width prefix was removed. Keep the frozen vocabulary readable.
+            assert_eq!(classify("virtual_rooms_door_openings_truncated(kept=256,total=257)"), *code);
+            assert!(!corpus.contains(s), "door truncation was reintroduced");
+            continue;
+        }
         if RESERVED.contains(&s) {
             let index = FROZEN_V1.iter().position(|f| f == &s).expect("reserved code is frozen");
             assert!(index >= FROZEN_V1.len() - 4, "{s} at {index}");

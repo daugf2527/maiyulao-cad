@@ -370,6 +370,8 @@ pub fn import_pdf_in_process(
         .saturating_add(image_report.skipped_images);
 
     finalize_pdf_export_doc(&mut outcome.doc, recovery)?;
+    let restored = crate::drawing::lineage::area::pdf::restore(&mut outcome)
+        .map_err(|e| e.to_string())?;
     // `doc` is moved out of `outcome` below, after which `&outcome` methods no longer borrow-check
     // (E0382); every later page-class query reads this `Copy` of the class instead.
     let page_content = outcome.page_content;
@@ -430,6 +432,7 @@ pub fn import_pdf_in_process(
         "preserve_coincident_lines": preserve_coincident_lines,
         "use_source_identity": use_source_identity,
         "source_entities": outcome.source_entities,
+        "net_area_components_restored": restored,
         "unattributed_entities": decoded_count.saturating_sub(outcome.source_entities),
         "recover_report": recover_report,
         "ai_handoff": ai_handoff,
