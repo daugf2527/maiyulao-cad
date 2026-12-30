@@ -1,6 +1,7 @@
 """Regression checks for verification status, coverage and isolation."""
 import json
 import sys
+import threading
 
 import pytest
 import verify_layers as gate
@@ -35,6 +36,28 @@ def test_one_failure_does_not_hide_other_layers(tmp_path, monkeypatch):
     report = json.loads(next(tmp_path.glob("*/summary.json")).read_text())
     assert report["status"] == "failed"
     assert report["layers"]["independent"]["status"] == "passed"
+
+
+def test_parallel_layers_use_isolated_environments(tmp_path, monkeypatch):
+    seen = {}
+    started = threading.Barrier(3, timeout=2)
+
+    def run(name, selectors, directory, env, timeout):
+        started.wait()
+        seen[name] = dict(env)
+        return {"status": "passed", "cases": []}
+
+    monkeypatch.setattr(gate, "run_layer", run)
+    monkeypatch.setattr(gate.subprocess, "check_output", lambda *a, **kw: b'{"ok":true,"build_id":"test"}')
+    monkeypatch.setattr(sys, "argv", [
+        "verify_layers", "--parallel", "--jobs", "3", "--layer", "runtime", "--layer", "contract",
+        "--layer", "independent",
+        "--out", str(tmp_path),
+    ])
+    assert gate.main() == 0
+    assert set(seen) == {"runtime", "contract", "independent"}
+    assert seen["independent"]["CAD_LENGTH_TRACE"].endswith("length_trace")
+    assert all("CAD_LENGTH_TRACE" not in env for name, env in seen.items() if name != "independent")
 
 
 def test_unique_evidence_assignments():
