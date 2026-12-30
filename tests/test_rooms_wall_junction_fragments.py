@@ -120,6 +120,28 @@ def test_small_real_room_just_above_the_minimum_is_kept(tmp_path: Path) -> None:
     assert out["rooms"][0]["area_m2"] == pytest.approx(0.49, abs=0.005)
 
 
+@pytest.mark.parametrize(("text", "named"), [("卫生间", True), ("1200", False)])
+def test_named_face_dropped_as_fragments_is_reported(tmp_path: Path, text: str, named: bool) -> None:
+    # A room name inside a 240 x 240 mm junction square: every part of that face is below the
+    # minimum, so the face is dropped, and the lost name must show up in `degraded_reasons`.
+    # A dimension-like text there cannot name a room and must not degrade the report.
+    path = _grid_plan(tmp_path, 2, 3)
+    doc = ezdxf.readfile(path)
+    doc.modelspace().add_text(text, dxfattribs={"insert": (BAY, BAY), "height": 100, "layer": "TEXT"})
+    doc.saveas(path)
+    out = _measure(path)
+    assert out["rooms_count"] == 6, out["rooms"]
+    assert all(text not in r["labels"] for r in out["rooms"]), out["rooms"]
+    reasons = out.get("degraded_reasons") or []
+    hits = [r for r in reasons if r.startswith("virtual_rooms_named_faces_below_min_part_area(")]
+    if named:
+        assert out.get("degraded") is True, reasons
+        assert len(hits) == 1 and "count=1," in hits[0], reasons
+    else:
+        assert hits == [], reasons
+        assert not out.get("degraded", False), reasons
+
+
 def test_room_below_the_minimum_is_still_dropped(tmp_path: Path) -> None:
     # A single connected 0.36 m2 cell stays below `min_room_area_m2` exactly as before.
     bay = 600.0 + WALL

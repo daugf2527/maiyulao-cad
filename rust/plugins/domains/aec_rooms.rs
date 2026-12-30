@@ -212,10 +212,12 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
 
 /// Net area of the largest connected part of a `polygon_difference_components` result.
 ///
-/// That producer already ranks its parts by net area (`cad_kernel::geom2d::shape_net_area` in
-/// its local frame), largest first, and `net_sample` and the published `vertices` take
-/// `polygons[0]` as the room's primary part. The gate measures that same part with the same
-/// function rather than re-ranking every part a second time in world coordinates.
+/// That producer ranks its parts by `cad_kernel::geom2d::shape_net_area` in its local frame
+/// (`origin` subtracted), largest first, and `net_sample` and the published `vertices` take
+/// `polygons[0]` as the room's primary part. The gate takes that same `polygons[0]` without
+/// re-ranking, and measures it with the same function on the world-coordinate rings the
+/// producer returns. The shoelace sum there is anchored at each ring's first vertex, so the
+/// value agrees with the producer's local-frame score to roundoff at any world offset.
 ///
 /// A room is a connected region, so the minimum room area is a per-part gate: disjoint parts
 /// that each fall short of it (the t x t wall flesh left at trimmed double-line wall junctions
@@ -231,6 +233,29 @@ fn largest_part_area(result: &BooleanPolygonsResult) -> f64 {
             cad_kernel::geom2d::shape_net_area(&rings)
         }
     }
+}
+
+/// Whether a face dropped by the per-part area gate carries a room-name text in one of its
+/// parts (inside the part's exterior, outside its holes). Dropping such a face loses a name
+/// the drawing gave it, so the caller reports it in `degradation` instead of only tracing it.
+/// Texts that could not name a room (dimensions, numbers, column tags: `name_score <= 0`)
+/// are left out, the same bar a kept room's `name` uses.
+fn parts_carry_room_name(
+    result: &BooleanPolygonsResult,
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+) -> bool {
+    result.polygons.iter().any(|part| {
+        let bb = poly_bbox(&part.exterior);
+        text_tree
+            .locate_in_envelope_intersecting(AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]))
+            .map(|nb| &room_texts[nb.data])
+            .any(|rt| {
+                rt.name_score > 0
+                    && point_in_poly(rt.xy, &part.exterior)
+                    && !part.holes.iter().any(|hole| point_in_poly(rt.xy, hole))
+            })
+    })
 }
 
 fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
@@ -4195,6 +4220,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut remaining = budget.max_overlay_work;
     let mut faces_skipped_clip_cap = 0usize;
     let mut max_clips_seen = 0usize;
+    let mut named_faces_below_min_part = 0usize;
     'faces: for f in 0..nf {
         crate::cache_version::check_cancelled()?;
         let cf = &cand_faces[f];
@@ -4377,8 +4403,11 @@ fn extract_rooms_on_layers_with_budget(
             continue;
         }
         if largest_part_area(&net) < min_room_area_cad {
+            let named = parts_carry_room_name(&net, &room_texts, &text_tree);
             crate::cad_trace!("rooms.fragments_below_min_area", "face" => f,
-                "parts" => net.polygons.len(), "net" => net_area_cad, "min_area" => min_room_area_cad);
+                "parts" => net.polygons.len(), "net" => net_area_cad, "min_area" => min_room_area_cad,
+                "named" => named);
+            named_faces_below_min_part += usize::from(named);
             continue;
         }
 
@@ -4405,6 +4434,12 @@ fn extract_rooms_on_layers_with_budget(
             enclosed_islands,
             subtracted_count,
         });
+    }
+    if named_faces_below_min_part > 0 {
+        degradation.push(format!(
+            "virtual_rooms_named_faces_below_min_part_area(count={named_faces_below_min_part},min_room_area_m2={})",
+            rules.min_room_area_m2
+        ));
     }
     if faces_skipped_clip_cap > 0 {
         degradation.push(format!(
@@ -4744,6 +4779,38 @@ mod tests {
             let total = rep.virtual_rooms_total_area_m2.unwrap();
             assert!((total - want).abs() < 0.01, "{rows}x{cols}: total={total} want={want}");
         }
+    }
+
+    #[test]
+    fn named_face_dropped_as_fragments_is_reported_in_degradation() {
+        // A room name drawn inside a 240 x 240 mm junction square: that face's parts are all
+        // below `min_room_area_m2`, so it is dropped, and the lost name must surface as a
+        // degradation reason rather than only a trace. A dimension-like text in the same
+        // square cannot name a room and must leave the report undegraded.
+        const REASON: &str = "virtual_rooms_named_faces_below_min_part_area(";
+        let junction = Vector3::new(3600.0, 3600.0, 0.0);
+        for (text, named) in [("卫生间", true), ("1200", false)] {
+            let mut doc = trimmed_wall_grid(2, 3, 3600.0);
+            doc.add_entity(EntityType::Text(Text::with_value(text.to_string(), junction).with_height(100.0)))
+                .unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");
+            let reasons = &rep.degradation.degraded_reasons;
+            let hits: Vec<_> = reasons.iter().filter(|r| r.starts_with(REASON)).collect();
+            if named {
+                assert!(rep.degradation.degraded, "{text}: {reasons:?}");
+                assert_eq!(hits.len(), 1, "{text}: {reasons:?}");
+                assert!(hits[0].contains("count=1,"), "{text}: {reasons:?}");
+            } else {
+                assert!(hits.is_empty(), "{text}: {reasons:?}");
+                assert!(!rep.degradation.degraded, "{text}: {reasons:?}");
+            }
+        }
+        // The plain grid (names only in the rooms) drops its junction squares silently.
+        let plain = trimmed_wall_grid(2, 3, 3600.0);
+        let rep = extract_virtual_rooms_from_doc(&plain, "plain.dxf", "Model", false, None).unwrap();
+        assert!(!rep.degradation.degraded, "{:?}", rep.degradation);
     }
 
     #[test]
