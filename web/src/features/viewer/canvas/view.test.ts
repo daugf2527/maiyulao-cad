@@ -31,6 +31,14 @@ test('what was between two fingers stays between them', () => {
   close(middle.y, 180)
   // Two fingers in one place have no distance to compare with.
   assert.equal(pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 2)
+  // However far apart they end, and the place between them still follows them.
+  const apart = pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 105, y: 5 }], [0.1, 100])
+  assert.equal(apart.k, 2)
+  const followed = toScreen(apart, fromScreen(view, { x: 5, y: 5 }))
+  close(followed.x, 55)
+  close(followed.y, 5)
+  // Fingers less than a pixel apart still zoom by how much their distance changed.
+  close(pinchView(view, [{ x: 5, y: 5 }, { x: 5.5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 4)
 })
 
 test('fit centres the drawing', () => {

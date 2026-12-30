@@ -35,10 +35,13 @@ const pointOf = (event: PointerEvent): Point => {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top }
 }
 
-/** The two fingers that zoom. A third one changes nothing. */
-function fingersOf(pointers: ReadonlyMap<number, Point>): [Point, Point] | null {
-  const [a, b] = pointers.values()
-  return a && b ? [a, b] : null
+/** Two fingers by their pointer ids, so places taken at different times belong to the same fingers. */
+type Fingers = { ids: [number, number]; at: [Point, Point] }
+
+/** The two fingers that zoom: the first two down. A third one changes nothing. */
+function fingersOf(pointers: ReadonlyMap<number, Point>): Fingers | null {
+  const [a, b] = pointers.entries()
+  return a && b ? { ids: [a[0], b[0]], at: [a[1], b[1]] } : null
 }
 
 /** Turns mouse, pen and finger input into moving, zooming, clicking and box selection. */
@@ -59,7 +62,7 @@ export function useGestures(options: Options) {
   const limitsRef = useRef(limits)
   const panDeltaRef = useRef({ dx: 0, dy: 0 })
   /** Where the two fingers were when the view last followed them. Both can move, also more than once, before it does again. */
-  const pinchFromRef = useRef<[Point, Point] | null>(null)
+  const pinchFromRef = useRef<Fingers | null>(null)
   const viewThrottleRef = useRef<RafThrottle | null>(null)
   useEffect(() => {
     setViewRef.current = setView
@@ -69,14 +72,17 @@ export function useGestures(options: Options) {
     const throttle = createRafThrottle(() => {
       const from = pinchFromRef.current
       pinchFromRef.current = null
-      const to = fingersOf(pointers.current)
+      const [a, b] = from ? from.ids.map((id) => pointers.current.get(id)) : []
       const panNext = panDeltaRef.current
       if (panNext.dx !== 0 || panNext.dy !== 0) {
         const { dx, dy } = panNext
         panDeltaRef.current = { dx: 0, dy: 0 }
         setViewRef.current((v) => v && { ...v, x: v.x - dx / v.k, y: v.y - dy / v.k })
       }
-      if (from && to) setViewRef.current((v) => v && pinchView(v, from, to, limitsRef.current))
+      // A place is replaced whenever its finger moves, so the same objects mean that neither of the two moved.
+      if (from && a && b && (a !== from.at[0] || b !== from.at[1])) {
+        setViewRef.current((v) => v && pinchView(v, from.at, [a, b], limitsRef.current))
+      }
     })
     viewThrottleRef.current = throttle
     return () => {

@@ -39,7 +39,9 @@ export function pinchView(view: View, from: readonly [Point, Point], to: readonl
   const gap = ([a, b]: readonly [Point, Point]) => Math.hypot(a.x - b.x, a.y - b.y)
   const middle = ([a, b]: readonly [Point, Point]): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
   const [start, end] = [middle(from), middle(to)]
-  const zoomed = zoomAt(view, start, gap(to) / Math.max(gap(from), 1), limits)
+  // Fingers that started in one place give no distance to compare with: they only move the picture.
+  const before = gap(from)
+  const zoomed = zoomAt(view, start, before > 0 ? gap(to) / before : 1, limits)
   return { ...zoomed, x: zoomed.x - (end.x - start.x) / zoomed.k, y: zoomed.y - (end.y - start.y) / zoomed.k }
 }
 

@@ -19,12 +19,16 @@ function touchPage() {
     cancelAnimationFrame: () => { waiting = [] },
   })
   let view: View | null = { x: 0, y: 0, k: 1 }
+  let updates = 0
   let gestures!: ReturnType<typeof useGestures>
   const nothing = () => {}
   function Page() {
     gestures = useGestures({
       selects: false, strokes: false, limits: [0.001, 1000], toWorld: (at) => at,
-      setView: (next) => { view = typeof next === 'function' ? next(view) : next },
+      setView: (next) => {
+        updates += 1
+        view = typeof next === 'function' ? next(view) : next
+      },
       onFit: nothing, onMove: nothing, onClick: nothing, onWindow: nothing, onStroke: nothing, onStrokeEnd: nothing,
     })
     return null
@@ -47,6 +51,8 @@ function touchPage() {
       for (const run of now) run(0)
     },
     view: () => view!,
+    /** How many times the view was asked to change. */
+    updates: () => updates,
     close: () => {
       act(() => root.unmount())
       page.window.close()
@@ -98,5 +104,37 @@ test('lifting a finger first shows its last move, and a third finger changes not
   page.move(2, 550)
   page.lift(2, 550)
   close(page.view().k, 1.5)
+  page.close()
+})
+
+test('a third finger that moves alone does not ask for a new view', () => {
+  const page = touchPage()
+  page.down(3, 900)
+  for (let i = 1; i <= 6; i += 1) {
+    page.move(3, 900 - i * 100)
+    if (i % 2 === 0) page.frame()
+  }
+  page.frame()
+  assert.equal(page.updates(), 0)
+  page.move(1, 250)
+  assert.equal(page.updates(), 1)
+  page.close()
+})
+
+test('a finger that lands while a pinch waits for its frame does not change which two fingers zoom', () => {
+  const page = touchPage()
+  // The first move is shown at once; the second waits for the frame.
+  page.move(1, 250)
+  page.move(2, 550)
+  page.down(3, 900)
+  page.move(3, 100)
+  page.frame()
+  close(page.view().k, 1.5)
+  // With the first finger lifted, the second and the third zoom: from 450 to 900 pixels apart.
+  page.lift(1, 250)
+  page.move(3, 1000)
+  page.move(3, 1450)
+  page.frame()
+  close(page.view().k, 3)
   page.close()
 })
