@@ -839,8 +839,9 @@ pub fn compute_scale_zones_for_loops(
     header_insunits: i16,
     header_to_m: Option<f64>,
     declared_unit_vote: &DeclaredUnitVote,
-    area_scale: f64,
+    scale_arg: Option<f64>,
 ) -> Vec<ScaleZoneRow> {
+    let area_scale = scale_arg.map_or(1.0, |f| f * f);
     if samples.len() < 2 {
         return Vec::new();
     }
@@ -954,10 +955,12 @@ pub fn compute_scale_zones_for_loops(
         .map(|(cid, cm)| {
             let net_cad = crate::scene_ir::compute_net_area_for_closed_loop_rows(&cm.assigned_rows)
                 .map(|area| area * area_scale);
-            let m2 = base_to_m.zip(net_cad).map(|(bm, net_cad)| {
-                let eff_m = bm * cm.dimlfac;
-                round_sig12(net_cad * eff_m * eff_m)
-            });
+            // Zones are an independent DIMLFAC conversion and obey the same manual-scale
+            // guard as the drawing-wide total.
+            let eff_m = base_to_m
+                .map(|bm| bm * cm.dimlfac)
+                .filter(|&m| scale_arg.is_none_or(|f| !manual_scale_stacks(f, m, header_to_m)));
+            let m2 = eff_m.zip(net_cad).map(|(m, net_cad)| round_sig12(net_cad * m * m));
             ScaleZoneRow {
                 cluster_id: cid,
                 bbox: [
@@ -1355,6 +1358,13 @@ pub(crate) type ScaleResolution = (
     bool,
 );
 
+/// A non-identity manual factor already scales geometry. Applying it on top of any
+/// conversion other than the declared header (DIMLFAC zones, notes, scale bars)
+/// would count the drawing scale twice, so such a conversion needs `--unit`.
+pub(crate) fn manual_scale_stacks(factor: f64, to_m: f64, header: Option<f64>) -> bool {
+    factor != 1.0 && header.is_none_or(|h| (to_m - h).abs() > h * (16.0 * f64::EPSILON))
+}
+
 // The caller already scales geometry. Resolve all unit evidence first, then decide
 // whether the resulting conversion can safely be used on the scaled coordinates.
 pub(crate) fn with_manual_scale(
@@ -1378,9 +1388,7 @@ pub(crate) fn with_manual_scale(
         let reason = header.is_none().then(|| "unitless_header_requires_explicit_unit".into());
         return (header, cal, "explicit_override".into(), reason, false);
     }
-    if factor != 1.0 && resolved.is_some_and(|m| {
-        header.is_none_or(|h| (m - h).abs() > h * (16.0 * f64::EPSILON))
-    }) {
+    if resolved.is_some_and(|m| manual_scale_stacks(factor, m, header)) {
         return (
             None, cal, "uncalibrated".into(),
             Some("manual_scale_requires_explicit_unit".into()), false,

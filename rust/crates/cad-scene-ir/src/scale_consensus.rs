@@ -1333,6 +1333,21 @@ mod tests {
     }
 
     #[test]
+    fn manual_scale_guard_allows_only_identity_or_the_header() {
+        use crate::scale_metrics::manual_scale_stacks;
+        let mm = Some(0.001);
+        // Identity never stacks, whatever the competing conversion is.
+        assert!(!manual_scale_stacks(1.0, 0.05, mm));
+        // The declared header is the base the factor multiplies.
+        assert!(!manual_scale_stacks(2.0, 0.001, mm));
+        // A DIMLFAC=50 zone or a cm note would apply the drawing scale twice.
+        assert!(manual_scale_stacks(2.0, 0.05, mm));
+        assert!(manual_scale_stacks(0.5, 0.01, mm));
+        // Without a header every conversion is independent of the factor.
+        assert!(manual_scale_stacks(2.0, 0.001, None));
+    }
+
+    #[test]
     fn directional_case_b_preserves_v5_guardrail_and_unlocks_cm_note_on_mm_header() {
         let samples = vec![
             DimScaleSample {

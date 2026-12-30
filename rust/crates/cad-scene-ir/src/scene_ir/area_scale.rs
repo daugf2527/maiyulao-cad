@@ -75,7 +75,7 @@ impl CachedAllLoops {
         let model = scene.is_model_space;
         let scale_zones = if model && reason.as_deref() == Some("multi_scale_modelspace") {
             crate::compute_scale_zones_for_loops(
-                &samples, &self.rows, units.insunits_code, units.to_meters, &vote, area_scale,
+                &samples, &self.rows, units.insunits_code, units.to_meters, &vote, scale_arg,
             )
         } else {
             Vec::new()

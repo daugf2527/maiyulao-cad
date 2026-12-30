@@ -799,6 +799,42 @@ def test_explicit_scale_on_nested_affine_loops(tmp_path, units, factor, scale):
         assert full["total_net_area_m2"] == row["area_m2"] == pytest.approx(30 * width * (scale * factor)**2)
 
 
+def test_manual_scale_does_not_stack_on_dimlfac_zones(tmp_path):
+    doc = ezdxf.new("R2010", units=4)
+    model = doc.modelspace()
+    for ox, dimlfac in ((0, 1.0), (3000, 50.0)):
+        model.add_lwpolyline([(ox, 0), (ox + 1000, 0), (ox + 1000, 1000), (ox, 1000)], close=True)
+        for p2, angle, base in (((ox + 1000, 0), 0, (ox, -100)), ((ox, 1000), 90, (ox - 100, 0))):
+            model.add_linear_dim(base=base, p1=(ox, 0), p2=p2, angle=angle,
+                                 override={"dimlfac": dimlfac}).render()
+    drawing = tmp_path / "zones.dxf"
+    doc.saveas(drawing)
+
+    def zones(*args):
+        runs = []
+        for mode in ((), ("--loops",)):
+            rc, data, err = _run_cli("measure", str(drawing), "--layout", "Model",
+                                     "--no-rotate", "--json", *mode, *args)
+            assert rc == 0 and data, err
+            assert data["area_m2_unavailable_reason"] == "multi_scale_modelspace"
+            assert data.get("total_net_area_m2") is None
+            runs.append({z["dimlfac"]: z for z in data["scale_zones"]})
+        assert runs[0] == runs[1]
+        return runs[0]
+
+    plain = zones()
+    assert plain[1.0]["net_area_m2"] == pytest.approx(1.0)
+    assert plain[50.0]["net_area_m2"] == pytest.approx(2500.0)
+    assert zones("--scale", "1") == plain
+    scaled = zones("--scale", "2")
+    for dimlfac in (1.0, 50.0):
+        assert scaled[dimlfac]["net_area_cad"] == pytest.approx(4 * plain[dimlfac]["net_area_cad"])
+    # The header-based zone keeps the existing factor-times-header conversion.
+    assert scaled[1.0]["net_area_m2"] == pytest.approx(4.0)
+    # DIMLFAC already calibrates this zone, so a manual factor needs an explicit unit.
+    assert scaled[50.0]["net_area_m2"] is None
+
+
 @pytest.mark.parametrize("hn,bn,base,outer", [
     ((0, 1, 0), (0, 1, 0), (0, 0, 0), False),
     ((0, 0, 1), (0, .8, .6), (0, 0, 0), False),
