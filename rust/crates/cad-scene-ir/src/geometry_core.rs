@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
 use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
-use crate::text_decode::{iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
+use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
 use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
@@ -63,7 +63,7 @@ pub fn dimension_text_middle_wcs(d: &acadrust::entities::Dimension) -> Option<(f
 }
 
 /// Convert an ATTRIB entity's effective OCS anchor (alignment point when aligned, else
-/// insertion point) into WCS XY.
+/// insertion point; Aligned/Fit start at the insertion point like TEXT) into WCS XY.
 pub fn attrib_anchor_wcs(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
     attrib_anchor_xy(att)
 }
@@ -613,6 +613,7 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
 }
 
 fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+    let style_name = entity_text_style_name(style_name);
     doc.text_styles
         .iter()
         .find(|st| st.name.eq_ignore_ascii_case(style_name))
@@ -783,7 +784,7 @@ pub fn mtext_value_corners_2d(
             .0
         },
     );
-    let style = doc.text_styles.get(&m.style).map(text_style_wf_h);
+    let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
     let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
     let opts = LayoutOpts { font_advance: None, linked_column_width: None };
     let [x0, y0, x1, y1] = layout_mtext(m, &decoded, base_h, base_wf, opts).extent?;
@@ -791,6 +792,27 @@ pub fn mtext_value_corners_2d(
     // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
     let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
     Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr)))
+}
+
+/// Baseline length of an Aligned or Fit ATTRIB/ATTDEF, `None` for any other alignment.
+///
+/// Like TEXT, the glyphs of these alignments run from the insertion point to the alignment
+/// point, so the alignment point is the end of the text and never its anchor (#1165). An
+/// unset alignment point (the origin while the insertion point is not) gives a length of 0.
+pub fn attrib_fit_span(
+    h_align: acadrust::entities::HorizontalAlignment,
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+) -> Option<f64> {
+    use acadrust::entities::HorizontalAlignment as H;
+    if !matches!(h_align, H::Aligned | H::Fit) {
+        return None;
+    }
+    let unset = alignment.x == 0.0
+        && alignment.y == 0.0
+        && (insertion.x != 0.0 || insertion.y != 0.0);
+    let span = (alignment.x - insertion.x).hypot(alignment.y - insertion.y);
+    Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
 /// Where a single-line ATTRIB or ATTDEF sits relative to its anchor, from its DXF
@@ -909,17 +931,12 @@ impl AttribPlacement {
         let h = self.height.abs().max(1e-12);
         let justification = self.justification();
         let (align_x, align_y) = (justification.align_x, justification.align_y);
-        // Aligned and Fit fit the text between group 10 and group 11.
-        let fitted = (justification.stores_alignment_point
-            && !justification.anchor_is_alignment_point)
-            .then(|| {
-                (self.alignment_point.x - self.insertion_point.x)
-                    .hypot(self.alignment_point.y - self.insertion_point.y)
-            })
-            .filter(|span| span.is_finite() && *span > 0.0);
-        let w = fitted.unwrap_or_else(|| {
-            estimate_cad_text_width(trimmed, h, self.width_factor).max(h * 0.25)
-        });
+        // Aligned and Fit fit the text between group 10 and group 11 (#1165).
+        let est_w = estimate_cad_text_width(trimmed, h, self.width_factor).max(h * 0.25);
+        let w = match attrib_fit_span(self.horizontal, self.insertion_point, self.alignment_point) {
+            Some(span) if span > h * 0.05 => span,
+            _ => est_w,
+        };
         let (ox, oy) = self.anchor_xy();
         // As for TEXT (`text_visual_corners_2d_with_font`): reversing a mirrored OCS
         // baseline for readability swaps its ends, so the share of the advance before
@@ -1145,6 +1162,18 @@ fn leaf_custom_or_proxy_bbox(
     None
 }
 
+// Keep the actual endpoints for callers that apply a parent INSERT later.
+// Opposite bbox corners lose the slope of a descending line under rotation.
+fn projected_line_endpoints(
+    line: &acadrust::entities::Line,
+    world: &cad_kernel::transform::Mat4,
+) -> Option<[(f64, f64); 2]> {
+    if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(line, world) {
+        return None;
+    }
+    Some([line.start, line.end].map(|v| world.apply_xyz_xy(v.x, v.y, v.z)))
+}
+
 /// Single authoritative 2D XY bounding-box evaluator for leaf CAD entities under an arbitrary
 /// SE(3) `world` transform (`Mat4::IDENTITY`, UCS rotation, or block-cell `Mat4`).
 ///
@@ -1201,11 +1230,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
             is_finite_box(b).then_some(b)
         }
         EntityType::Line(l) => {
-            if cad_kernel::entity_geom::polyline::is_degenerate_origin_line(l, world) {
-                return None;
-            }
-            let (x0, y0) = world.apply_xyz_xy(l.start.x, l.start.y, l.start.z);
-            let (x1, y1) = world.apply_xyz_xy(l.end.x, l.end.y, l.end.z);
+            let [(x0, y0), (x1, y1)] = projected_line_endpoints(l, world)?;
             let b = (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1));
             is_finite_box(b).then_some(b)
         }
@@ -1413,11 +1438,9 @@ pub fn dimension_bbox_points_2d(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
     if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
-        let dbp = cad_kernel::block_base_point(doc, bname);
-        let ox = base.insertion_point.x - dbp.x;
-        let oy = base.insertion_point.y - dbp.y;
-        let shift_x = if ox.is_finite() { ox } else { 0.0 };
-        let shift_y = if oy.is_finite() { oy } else { 0.0 };
+        use cad_kernel::transform::Mat4;
+        let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, d);
+        let source = TextSource { doc, decode: &decode_ctx };
         for &bh in dbr.entity_handles.iter().take(256) {
             let Some(be) = doc.get_entity(bh) else {
                 continue;
@@ -1425,37 +1448,43 @@ pub fn dimension_bbox_points_2d(
             if be.common().invisible {
                 continue;
             }
-            match be {
+            let corners = match be {
                 EntityType::Text(t) => {
                     let font = doc_style_primary_font(doc, &t.style);
-                    if let Some(corners) =
-                        text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                    {
-                        for (cx, cy) in corners {
-                            push_valid(cx + shift_x, cy + shift_y);
-                        }
-                    }
+                    text_visual_corners_2d_with_font(t, &decode_ctx, font)
                 }
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
-                    if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(m, TextSource { doc, decode: &decode_ctx }, font)
-                    {
-                        for (cx, cy) in corners {
-                            push_valid(cx + shift_x, cy + shift_y);
-                        }
+                    mtext_visual_corners_2d_with_font(m, source, font)
+                }
+                EntityType::Line(line) => {
+                    if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
+                        push_valid(x0, y0);
+                        push_valid(x1, y1);
                     }
+                    continue;
                 }
                 EntityType::Point(_) => {
-                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
+                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
+                    continue;
                 }
                 _ => {
-                    if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: &decode_ctx })
-                    {
-                        push_valid(bx0 + shift_x, by0 + shift_y);
-                        push_valid(bx1 + shift_x, by1 + shift_y);
+                    if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
+                        be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
+                    ) {
+                        // When only a box is available, keep all four corners for rotation.
+                        push_valid(x0, y1);
+                        push_valid(x1, y0);
+                        push_valid(x0, y0);
+                        push_valid(x1, y1);
                     }
+                    continue;
+                }
+            };
+            if let Some(corners) = corners {
+                for (cx, cy) in corners {
+                    let (x, y) = placement.apply_xy(cx, cy);
+                    push_valid(x, y);
                 }
             }
         }
@@ -3386,6 +3415,44 @@ mod leaf_bbox_tests {
         assert_eq!(res_tiny.excluded_outlier_clusters, 0);
     }
 
+    // #1124: an MTEXT whose style name is empty is on Standard, so it measures
+    // with the file's Standard width factor and font, exactly like one on
+    // "Standard" (any case), instead of the no-style fallback.
+    #[test]
+    fn mtext_with_an_empty_style_name_measures_with_the_files_standard() {
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_code_page("ANSI_1252");
+        let corners = |doc: &CadDocument, style: &str| {
+            let mut m = acadrust::entities::MText::new();
+            m.value = "ABCDEFGH".to_string();
+            m.height = 5.0;
+            m.style = style.to_string();
+            let font = doc_style_primary_font(doc, &m.style);
+            mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font).expect("corners")
+        };
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.width_factor = 0.7;
+        }
+        let on_standard = corners(&doc, "Standard");
+        for style in ["", " ", "STANDARD", "standard"] {
+            assert_eq!(corners(&doc, style), on_standard, "style {style:?}");
+        }
+        assert_eq!(doc_style_primary_font(&doc, ""), "tssdeng.shx");
+        assert_eq!(doc_style_primary_font(&doc, "  "), "tssdeng.shx");
+
+        // Control: the width factor really is applied, so the cases above are
+        // not equal only because the style is ignored.
+        let wide = corners(&CadDocument::new(), "");
+        let width = |c: [(f64, f64); 4]| c[1].0 - c[0].0;
+        assert!(width(on_standard) < width(wide), "standard={on_standard:?} default={wide:?}");
+
+        // An unknown, non-empty style is not read as Standard.
+        assert_eq!(doc_style_primary_font(&doc, "NO_SUCH_STYLE"), "");
+        assert!(width(corners(&doc, "NO_SUCH_STYLE")) > width(on_standard));
+    }
+
     #[test]
     fn mirrored_text_keeps_its_ocs_anchor_and_baseline_extent() {
         use acadrust::types::Vector3;
@@ -3811,5 +3878,134 @@ mod attrib_justification_tests {
         att.normal.z = -1.0;
         let c = attrib_visual_corners_2d(&att, &decode).expect("mirrored");
         assert!(same(c[0], (-50.0, 10.0)) && c[1].0 > -50.0, "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod attrib_fit_tests {
+    //! #1165: Aligned/Fit ATTRIBs start at the insertion point and span to the alignment point,
+    //! exactly like TEXT, instead of growing an estimated width past the alignment point.
+    use super::*;
+    use acadrust::entities::{
+        AttributeEntity, HorizontalAlignment as H, Text, TextHorizontalAlignment as TH,
+    };
+    use acadrust::types::Vector3;
+
+    fn x_range(c: [(f64, f64); 4]) -> (f64, f64) {
+        c.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, _)| (lo.min(x), hi.max(x)))
+    }
+
+    fn close(a: (f64, f64), b: (f64, f64)) -> bool {
+        (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9
+    }
+
+    fn attrib(h: H, ins: Vector3, ap: Vector3, nz: f64) -> AttributeEntity {
+        let mut att = AttributeEntity::default();
+        att.value = "ABC".to_string();
+        att.height = 2.5;
+        att.width_factor = 1.0;
+        att.horizontal_alignment = h;
+        att.insertion_point = ins;
+        att.alignment_point = ap;
+        att.normal = Vector3::new(0.0, 0.0, nz);
+        att
+    }
+
+    #[test]
+    fn aligned_and_fit_box_matches_text_and_spans_the_baseline() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (p0, p1) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for (h, th) in [(H::Fit, TH::Fit), (H::Aligned, TH::Aligned)] {
+            for nz in [1.0, -1.0] {
+                let att = attrib(h, p0, p1, nz);
+                let mut t = Text::new();
+                t.value = att.value.clone();
+                t.height = att.height;
+                t.width_factor = 1.0;
+                t.horizontal_alignment = th;
+                t.insertion_point = p0;
+                t.alignment_point = Some(p1);
+                t.normal = att.normal;
+                let a = attrib_visual_corners_2d(&att, &decode).expect("attrib box");
+                let b = text_visual_corners_2d(&t, &decode).expect("text box");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    assert!(close(*pa, *pb), "nz={nz}: ATTRIB {a:?} != TEXT {b:?}");
+                }
+                assert!(close(attrib_anchor_xy(&att), crate::text_decode::text_anchor_ocs(&t)));
+                let span = x_range(a);
+                assert!(((span.1 - span.0) - 100.0).abs() < 1e-9, "nz={nz}: {span:?}");
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)));
+                // -Z mirrors the OCS X axis, so the baseline runs to -100 (#1086 convention).
+                let want = if nz > 0.0 { (0.0, 100.0) } else { (-100.0, 0.0) };
+                assert!(close(span, want), "nz={nz}: {span:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn unset_or_degenerate_span_falls_back_to_the_estimate_at_the_insertion_point() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let ins = Vector3::new(10.0, 5.0, 0.0);
+        for ap in [Vector3::new(0.0, 0.0, 0.0), ins] {
+            let att = attrib(H::Fit, ins, ap, 1.0);
+            assert_eq!(attrib_fit_span(att.horizontal_alignment, ins, ap), Some(0.0));
+            assert!(close(attrib_anchor_xy(&att), (10.0, 5.0)));
+            let (x0, x1) = x_range(attrib_visual_corners_2d(&att, &decode).expect("box"));
+            assert!((x0 - 10.0).abs() < 1e-9 && x1 > x0 && x1 - x0 < 100.0, "{x0} {x1}");
+        }
+        // Both points at the origin is a real (zero) span, not an unset point.
+        let o = Vector3::new(0.0, 0.0, 0.0);
+        assert_eq!(attrib_fit_span(H::Aligned, o, o), Some(0.0));
+    }
+
+    #[test]
+    fn left_center_and_right_keep_their_anchors() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, ap) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for h in [H::Left, H::Center, H::Right, H::Middle] {
+            assert_eq!(attrib_fit_span(h, ins, ap), None);
+        }
+        let left = attrib(H::Left, ins, ap, 1.0);
+        assert!(close(attrib_anchor_xy(&left), (0.0, 0.0)));
+        let (l0, _) = x_range(attrib_visual_corners_2d(&left, &decode).expect("left"));
+        assert!(l0.abs() < 1e-9);
+        let center = attrib(H::Center, ins, ap, 1.0);
+        assert!(close(attrib_anchor_xy(&center), (100.0, 0.0)));
+        let (c0, c1) = x_range(attrib_visual_corners_2d(&center, &decode).expect("center"));
+        assert!(((c0 + c1) / 2.0 - 100.0).abs() < 1e-9 && c1 - c0 < 100.0);
+        let right = attrib(H::Right, ins, ap, 1.0);
+        let (_, r1) = x_range(attrib_visual_corners_2d(&right, &decode).expect("right"));
+        assert!((r1 - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn every_alignment_matches_text_under_a_mirrored_ocs() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
+        let pairs = [
+            (H::Left, TH::Left),
+            (H::Center, TH::Center),
+            (H::Right, TH::Right),
+            (H::Fit, TH::Fit),
+            (H::Aligned, TH::Aligned),
+        ];
+        for (i, (h, th)) in pairs.into_iter().enumerate() {
+            for nz in [1.0, -1.0] {
+                let att = attrib(h, ins, ap, nz);
+                let mut t = Text::new();
+                t.value = att.value.clone();
+                t.height = att.height;
+                t.width_factor = 1.0;
+                t.horizontal_alignment = th;
+                t.insertion_point = ins;
+                t.alignment_point = Some(ap);
+                t.normal = att.normal;
+                let a = attrib_visual_corners_2d(&att, &decode).expect("attrib box");
+                let b = text_visual_corners_2d(&t, &decode).expect("text box");
+                for (pa, pb) in a.iter().zip(b.iter()) {
+                    assert!(close(*pa, *pb), "pair {i} nz={nz}: ATTRIB {a:?} != TEXT {b:?}");
+                }
+            }
+        }
     }
 }

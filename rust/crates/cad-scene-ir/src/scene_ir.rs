@@ -643,7 +643,7 @@ impl<'a> BuildCtx<'a> {
             })
             .collect();
         let bbox = bbox_from_points(&pts)?;
-        if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
+        if self.source_document_id == 0 && (leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox)) {
             if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
@@ -1922,29 +1922,6 @@ fn build_scene_with_diagnostics(
         loops_init_lock: Mutex::new(()),
         canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
-    })
-}
-
-/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
-/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
-fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
-    if doc.header.insertion_units == 0 {
-        return None;
-    }
-    let root = doc.named_objects_dictionary()?;
-    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
-    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
-        return None;
-    };
-    let has_valid_ratio = xr.entries.iter().any(|e| {
-        e.code == 40
-            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
-    });
-    has_valid_ratio.then_some(crate::CalibratedScale {
-        value: 1.0,
-        confidence: "high",
-        n_dims: 1,
-        spread: 0.0,
     })
 }
 

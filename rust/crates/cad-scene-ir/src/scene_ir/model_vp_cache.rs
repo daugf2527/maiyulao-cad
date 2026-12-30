@@ -1397,6 +1397,9 @@ pub fn transform_scene_entity_similarity(
                     p[0] = p[0] * s + tx;
                     p[1] = p[1] * s + ty;
                 }
+                for edge in &mut lp.curve {
+                    edge.scale_shift(s, tx, ty);
+                }
             }
         }
         if let Some(ref mut ml) = ent.multileader {

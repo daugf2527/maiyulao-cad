@@ -137,6 +137,11 @@ impl Path {
             i as f64 + t
         }
     }
+    /// The span a path parameter lies on. An open path's end point has parameter
+    /// `spans.len()`, which belongs to the last span rather than wrapping to the first.
+    pub fn segment(&self, t: f64) -> usize {
+        (t.floor() as usize).min(self.spans.len() - 1)
+    }
     pub fn nearest(&self, q: P) -> Result<(f64, P), String> {
         let mut candidates = vec![];
         for (i, s) in self.spans.iter().enumerate() {
