@@ -7,6 +7,7 @@ use acadrust::{
 };
 use _rust_core::command_dispatch::{pyo3_query_json, Pyo3QueryOpts};
 use _rust_core::scene_ir::{PageCursor, QueryPage, SceneQueryFilter};
+use _rust_core::CadErrorCode;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -206,7 +207,8 @@ fn the_values_are_never_taken_from_another_version_of_the_drawing() {
     let page = load();
     paint(&file, Color::Rgb { r: 12, g: 34, b: 56 }, None);
     let error = page.with_properties(path, "auto", true).err().expect("the drawing has changed");
-    assert!(error.contains("InputChanged"), "{error}");
+    assert_eq!(error.code(), CadErrorCode::InputChanged, "{error}");
+    assert!(error.to_string().starts_with("InputChanged: "), "{error}");
 }
 
 #[test]
