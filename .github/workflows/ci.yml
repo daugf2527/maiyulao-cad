@@ -31,7 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check version sync & kernel boundaries
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          set -euo pipefail
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
           python3 scripts/ci/verify_ci_path_filters.py
@@ -44,6 +48,18 @@ jobs:
           python3 -m unittest tests/test_ci_path_filters.py
           python3 -m unittest tests/test_docs_identity.py
           python3 -m unittest tests/test_ratchet_propose.py
+          python3 -m unittest tests/test_architecture_gates_standards.py
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            if [[ "${BASE_REF}" != "main" ]]; then
+              echo "::warning title=Stacked PR base::PR targets '${BASE_REF}' instead of 'main'; CI will not validate against main until retargeted."
+            fi
+            git fetch --no-tags --depth=1 origin "${BASE_REF}"
+            if git diff --name-only FETCH_HEAD HEAD | grep -qx 'rust/crates/cad-plugin-api/src/reason_codes.rs'; then
+              if git diff FETCH_HEAD HEAD -- rust/crates/cad-plugin-api/src/reason_codes.rs | grep -qE '^[+-].*(REASON_CODES_VERSION|FROZEN_V[0-9]+)'; then
+                echo "::warning title=Frozen registry change::PR modifies REASON_CODES_VERSION / FROZEN_V* in reason_codes.rs; verify no version collision or unintended scope bundling."
+              fi
+            fi
+          fi
 
   changes:
     name: Detect Changed Paths

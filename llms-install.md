@@ -52,14 +52,14 @@ codex mcp add maiyulao-cad -- maiyulao-cad mcp
 codex mcp get maiyulao-cad
 ```
 
-Use the JSON example above for MCP clients that support `mcpServers` configuration. After either setup, run `tools/list` and call `cad_eval` with `{"code":"return cad.dts();"}`.
+Use the JSON example above for MCP clients that support `mcpServers` configuration. After either setup, run `tools/list` and call `cad_eval` with `{"code":"return cad.help();"}` (<=2 KiB 4-module index) or `{"code":"return cad.dts();"}` for the full TypeScript declaration.
 
 ### Discover the tools after connecting
 
 Run `tools/list` in your MCP client to see what the installed binary exposes.
 `v12.0.0` and the current source default to the `compiler` profile, which exposes only
 `cad_eval`. To discover the CAD API, call `cad_eval` with
-`{"code":"return cad.dts();"}`.
+`{"code":"return cad.help();"}` (then `cad.help("view" | "draw" | "pdf" | "qa" | "<symbol>")`), or `{"code":"return cad.dts();"}` only when you need the full declaration.
 
 Releases `v11.7.0` and prior defaulted to seven legacy JSON tools. `v13.0.0` removed those tools and the `mcp --profile` switch.
 Removed tools: `cad_inspect`, `cad_query`, `cad_measure`, `cad_render`, `cad_audit`, `cad_diff`, `cad_annotate`, `cad_loops`, `cad_stats`, `cad_axes`, `cad_cross_check`, `cad_overlay_check` and `cad_pmi` (all removed in `v13.0.0`).
