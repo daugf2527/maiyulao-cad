@@ -63,6 +63,35 @@ def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]
     return rows
 
 
+def _fixture_provenance_errors(rel: str, data: bytes, entry: dict[str, str]) -> list[str]:
+    """Check one tracked fixture's bytes against its PROVENANCE.md row (Issue #38).
+
+    Returns human-readable violations; an empty list means the row pins exactly
+    these bytes under an approved non-copyleft license with upstream evidence.
+    """
+    errors: list[str] = []
+    if not HEX64_RE.match(entry["sha256"]):
+        errors.append(f"Invalid SHA-256 for {rel}: {entry['sha256']!r}")
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != entry["sha256"]:
+        errors.append(
+            f"SHA-256 mismatch for {rel}: PROVENANCE.md={entry['sha256']} vs disk={actual_sha}"
+        )
+    if not entry["bytes"].isdigit() or int(entry["bytes"]) != len(data):
+        errors.append(
+            f"Byte size mismatch for {rel}: PROVENANCE.md={entry['bytes']} vs disk={len(data)}"
+        )
+    if entry["license"] not in ALLOWED_FIXTURE_LICENSES:
+        errors.append(f"Unapproved fixture license {entry['license']!r} on {rel}")
+    upper_blob = (entry["license"] + " " + entry["source"]).upper()
+    for bad in FORBIDDEN_LICENSE_TOKENS:
+        if bad in upper_blob:
+            errors.append(f"Forbidden copyleft/GPL token {bad!r} in provenance for {rel}")
+    if len(entry["source"]) < 12:
+        errors.append(f"Missing upstream/generator evidence for {rel}")
+    return errors
+
+
 def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -> None:
     """Issue #38: every tracked CAD/data fixture under tests/fixtures/ must match PROVENANCE.md."""
     prov_path = REPO_ROOT / "tests" / "fixtures" / "PROVENANCE.md"
@@ -91,22 +120,10 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
             f"Tracked fixture {rel} is missing from tests/fixtures/PROVENANCE.md"
         )
         entry = master_rows[rel]
-        assert HEX64_RE.match(entry["sha256"]), f"Invalid SHA-256 for {rel}: {entry['sha256']!r}"
         data = p.read_bytes()
+        errors = _fixture_provenance_errors(rel, data, entry)
+        assert not errors, "\n".join(errors)
         actual_sha = hashlib.sha256(data).hexdigest()
-        assert actual_sha == entry["sha256"], (
-            f"SHA-256 mismatch for {rel}: PROVENANCE.md={entry['sha256']} vs disk={actual_sha}"
-        )
-        assert int(entry["bytes"]) == len(data), (
-            f"Byte size mismatch for {rel}: PROVENANCE.md={entry['bytes']} vs disk={len(data)}"
-        )
-        assert entry["license"] in ALLOWED_FIXTURE_LICENSES, (
-            f"Unapproved fixture license {entry['license']!r} on {rel}"
-        )
-        upper_blob = (entry["license"] + " " + entry["source"]).upper()
-        for bad in FORBIDDEN_LICENSE_TOKENS:
-            assert bad not in upper_blob, f"Forbidden copyleft/GPL token {bad!r} in provenance for {rel}"
-        assert len(entry["source"]) >= 12, f"Missing upstream/generator evidence for {rel}"
         if p.suffix.lower() in {".dwg", ".dxf"}:
             cad_count += 1
 
@@ -124,6 +141,70 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
         assert not item.startswith("tests"), f"package.json files must not bundle tests: {item}"
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     assert "tests/fixtures" not in pyproject_text
+
+
+def _provenance_row(rel: str, data: bytes, **overrides: str) -> dict[str, str]:
+    row = {
+        "bytes": str(len(data)),
+        "format": "YAML",
+        "license": "MIT",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "source": "Repository-authored synthetic fixture for the provenance gate",
+    }
+    row.update(overrides)
+    return row
+
+
+def test_fixture_provenance_check_accepts_exactly_pinned_row() -> None:
+    data = b"name: CI\n"
+    assert _fixture_provenance_errors("tests/fixtures/x.yml", data, _provenance_row("x", data)) == []
+
+
+@pytest.mark.parametrize(
+    ("overrides", "needle"),
+    [
+        ({"sha256": "0" * 64}, "SHA-256 mismatch"),
+        ({"sha256": "not-a-digest"}, "Invalid SHA-256"),
+        ({"bytes": "8"}, "Byte size mismatch"),
+        ({"bytes": ""}, "Byte size mismatch"),
+        ({"license": "AGPL-3.0-only"}, "Unapproved fixture license"),
+        ({"source": "copied from a GPL project"}, "Forbidden copyleft/GPL token"),
+        ({"source": "?"}, "Missing upstream/generator evidence"),
+    ],
+)
+def test_fixture_provenance_check_rejects_unpinned_or_copyleft_rows(
+    overrides: dict[str, str], needle: str
+) -> None:
+    data = b"name: CI\n"
+    errors = _fixture_provenance_errors("tests/fixtures/x.yml", data, _provenance_row("x", data, **overrides))
+    assert any(needle in e for e in errors), errors
+
+
+def test_fixture_provenance_check_rejects_one_byte_edit() -> None:
+    data = b"name: CI\n"
+    row = _provenance_row("x", data)
+    assert _fixture_provenance_errors("tests/fixtures/x.yml", b"name: CJ\n", row)
+
+
+def test_frozen_pre_993_workflow_provenance_agrees_with_its_blob_pin() -> None:
+    """The frozen workflow snapshot is pinned twice (sha256 here, git blob in
+    test_ci_path_filters.py); both pins and the cited commit must describe one file."""
+    rel = "tests/fixtures/ci_path_filters/ci_pre_993_fe153e8.yml"
+    rows = _parse_markdown_provenance_table(REPO_ROOT / "tests" / "fixtures" / "PROVENANCE.md")
+    assert rel in rows, f"{rel} must be registered in tests/fixtures/PROVENANCE.md"
+    data = (REPO_ROOT / rel).read_bytes()
+    assert _fixture_provenance_errors(rel, data, rows[rel]) == []
+    source = rows[rel]["source"]
+    assert "`fe153e8`" in source and ".github/workflows/ci.yml" in source
+    lf = data.replace(b"\r\n", b"\n")
+    blob = hashlib.sha1(b"blob %d\0" % len(lf) + lf).hexdigest()
+    assert blob in source
+    pin = re.search(
+        r'^PRE_993_WORKFLOW_BLOB = "([0-9a-f]{40})"$',
+        (REPO_ROOT / "tests" / "test_ci_path_filters.py").read_text(encoding="utf-8"),
+        re.M,
+    )
+    assert pin and pin.group(1) == blob
 
 
 # Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
