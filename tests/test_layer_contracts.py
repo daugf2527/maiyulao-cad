@@ -57,7 +57,7 @@ def test_three_interfaces(tmp_path, missing):
         model.add_blockref("REF", (0, 0))
     doc.saveas(path)
 
-    measurements = [_cli("measure", path), _mcp("measure", path), cadpeek.stats_drawing(path, layout="Model")]
+    measurements = [_cli("measure", path), _mcp("measure", path), cadpeek.measure(path, layout="Model")]
     for result in measurements:
         assert result["ok"] is True and result["active_layout"] == "Model"
         assert result["degraded"] is missing
@@ -72,7 +72,7 @@ def test_three_interfaces(tmp_path, missing):
         pages = [
             _cli("query", path, "--type", "ANY_TEXT", "--limit", "2", "--offset", str(offset)),
             _mcp("query", path, types=["ANY_TEXT"], limit=2, offset=offset),
-            cadpeek.query_entities(path, layout="Model", types=["ANY_TEXT"], limit=2, offset=offset),
+            cadpeek.query(path, layout="Model", types=["ANY_TEXT"], limit=2, offset=offset),
         ]
         for page in pages:
             assert page["ok"] is True
@@ -102,7 +102,7 @@ def test_source_identity_three_interfaces(tmp_path):
     results = [
         _cli("query", path, "--type", "POINT"),
         _mcp("query", path, types=["POINT"]),
-        cadpeek.query_entities(path, layout="Model", types=["POINT"]),
+        cadpeek.query(path, layout="Model", types=["POINT"]),
     ]
     def identity(row):
         return row["source_document_id"], row["handle"], tuple(row.get("insert_handle_path", ()))
