@@ -153,6 +153,34 @@ pub fn drawing_units_from_code(code: i16) -> DrawingUnits {
     }
 }
 
+/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
+/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
+pub(super) fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
+    if doc.header.insertion_units == 0 {
+        return None;
+    }
+    let root = doc.named_objects_dictionary()?;
+    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
+    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
+        return None;
+    };
+    let has_valid_ratio = xr.entries.iter().any(|e| {
+        e.code == 40
+            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
+    });
+    has_valid_ratio.then(calibrated_pdf_mm)
+}
+
+// Ingestion already scaled the coordinates, so the remaining multiplier is one.
+pub(super) fn calibrated_pdf_mm() -> crate::CalibratedScale {
+    crate::CalibratedScale {
+        value: 1.0,
+        confidence: "high",
+        n_dims: 1,
+        spread: 0.0,
+    }
+}
+
 pub fn resolve_drawing_units(doc: &CadDocument) -> DrawingUnits {
     drawing_units_from_code(doc.header.insertion_units)
 }
