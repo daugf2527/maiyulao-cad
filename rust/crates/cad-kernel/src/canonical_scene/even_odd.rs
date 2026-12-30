@@ -1,9 +1,12 @@
-//! Even-odd net area for the rings of one fill once two of them cross (#1030).
+//! Even-odd net area for the rings of one fill once a ring crosses itself or another (#1030,
+//! #1156).
 //!
 //! [`super::CanonicalPolygon`] stores a shell minus its holes, which is exact only while
-//! the rings are nested or disjoint. When a ring crosses another ring of the same fill the
-//! single-probe nesting cannot express the painted region, so the net area is integrated
-//! here directly under the even-odd rule that both painters apply to the same rings.
+//! every ring is simple and the rings are nested or disjoint. When a ring crosses another
+//! ring of the same fill, or crosses or touches itself (a figure eight or a bow tie), the
+//! absolute signed area and the single-probe nesting cannot express the painted region, so
+//! the net area is integrated here directly under the even-odd rule that both painters
+//! apply to the same rings.
 //!
 //! The integration is a vertical slab decomposition: every vertex abscissa and every
 //! proper edge crossing becomes a slab boundary, so no two edges cross strictly inside a
@@ -127,8 +130,12 @@ struct Contacts {
     edges: usize,
 }
 
-/// True when two rings are neither nested nor disjoint, so shell minus holes cannot describe
-/// their even-odd region:
+/// True when shell minus holes cannot describe the even-odd region of the rings:
+/// - two edges of one ring that are not neighbours along it meet (#1156): they cross at a
+///   point interior to both, as in a bow tie, or the ring touches itself at a vertex or
+///   along an edge, as in a figure eight drawn through a shared vertex. The absolute signed
+///   area of such a ring nets lobes of opposite orientation against each other, while the
+///   painters fill every lobe, so a single ring is checked as well;
 /// - an edge crosses an edge of another ring at a point interior to both;
 /// - a ring passes from the inside of another ring to its outside through contacts that are
 ///   not proper crossings: shared vertices, a vertex on an edge, or collinear overlaps (#1030
@@ -136,27 +143,32 @@ struct Contacts {
 ///   piece is located exactly, so the side changes only at a contact and none is missed;
 /// - every edge of a ring lies on another ring, so both enclose the same region and cancel.
 ///
-/// Rings that only touch (a hole against its shell, cells sharing an edge) keep the exact
-/// shell/hole formula. A piece midpoint rounded off a collinear overlap can at worst flag a
-/// touching pair, whose even-odd area equals shell minus holes; it never hides a crossing.
+/// Distinct rings that only touch (a hole against its shell, cells sharing an edge) keep the
+/// exact shell/hole formula. A piece midpoint rounded off a collinear overlap can at worst
+/// flag a touching pair, whose even-odd area equals shell minus holes; it never hides a
+/// crossing. A ring touching itself (a keyhole bridge) is flagged too: its even-odd area is
+/// still exact, it only leaves the shoelace shortcut.
 pub(super) fn rings_cross(rings: &[&[[f64; 2]]]) -> bool {
-    if rings.len() < 2 {
-        return false;
-    }
     let edges: Vec<Vec<Edge>> = rings.iter().map(|ring| ring_edges(ring).collect()).collect();
     let index = edge_index(rings);
     let mut touch = std::collections::BTreeMap::<usize, Vec<[f64; 2]>>::new();
     for (r, own) in edges.iter().enumerate() {
+        let n = own.len();
         let mut against = std::collections::BTreeMap::<usize, Contacts>::new();
-        for &edge in own {
+        for (e, &edge) in own.iter().enumerate() {
             let (a, b) = edge;
             touch.clear();
             for node in index.locate_in_envelope_intersecting(edge_envelope(edge)) {
                 let (s, f) = node.data;
+                let other = edges[s][f];
                 if s == r {
+                    // Neighbours along the ring always share a vertex; any other contact
+                    // between two edges of one ring means it is not a simple ring.
+                    if f != e && f != (e + 1) % n && e != (f + 1) % n && edges_meet(edge, other) {
+                        return true;
+                    }
                     continue;
                 }
-                let other = edges[s][f];
                 if proper_crossing(edge, other).is_some() {
                     return true;
                 }
@@ -187,6 +199,14 @@ pub(super) fn rings_cross(rings: &[&[[f64; 2]]]) -> bool {
         }
     }
     false
+}
+
+/// The closed edges share at least one point: they cross properly, or an end point of one
+/// lies on the other (which covers shared vertices and collinear overlaps).
+fn edges_meet(edge: Edge, other: Edge) -> bool {
+    proper_crossing(edge, other).is_some()
+        || [edge.0, edge.1].into_iter().any(|p| on_edge(p, other))
+        || [other.0, other.1].into_iter().any(|p| on_edge(p, edge))
 }
 
 /// Slab boundaries: every vertex abscissa plus every proper crossing, sorted and unique.
@@ -341,6 +361,58 @@ mod tests {
         assert!(!cross(&[shell.clone(), rect(2., 0., 8., 6.), rect(4., 0., 6., 2.)]));
         // A ring on part of another's boundary but inside it is a touching hole, not a copy.
         assert!(!cross(&[shell, rect(0., 0., 10., 5.)]));
+    }
+
+    #[test]
+    fn a_single_ring_crossing_itself_crosses_and_fills_every_lobe() {
+        // #1156: the bow tie nets its two lobes to a signed area of 0, the asymmetric figure
+        // eight to 48 - 16 = 32, while even-odd paints 25 + 25 and 16 + 48.
+        let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
+        let figure_eight = vec![[0., 0.], [16., 16.], [8., 0.], [0., 8.]];
+        // The same bow tie drawn through an explicit vertex at its waist: no proper crossing,
+        // only two passes through one shared vertex.
+        let waist = vec![[0., 0.], [5., 5.], [10., 10.], [10., 0.], [5., 5.], [0., 10.]];
+        for (ring, parity) in [(bow_tie, 50.), (figure_eight, 64.), (waist, 50.)] {
+            assert!(cross(std::slice::from_ref(&ring)), "{ring:?}");
+            let reversed: Vec<_> = ring.iter().rev().copied().collect();
+            assert!(cross(std::slice::from_ref(&reversed)), "{ring:?}");
+            assert_eq!(area_of(std::slice::from_ref(&ring)), parity, "{ring:?}");
+            assert_eq!(area_of(&[reversed]), parity, "{ring:?}");
+            // A disjoint simple ring beside it does not hide the self crossing.
+            let rings = [rect(20., 0., 22., 2.), ring];
+            assert!(cross(&rings));
+            assert_eq!(area_of(&rings), parity + 4.);
+        }
+    }
+
+    #[test]
+    fn simple_rings_alone_or_touching_at_a_vertex_do_not_cross() {
+        let l_shape = vec![[0., 0.], [10., 0.], [10., 6.], [4., 6.], [4., 10.], [0., 10.]];
+        let closed = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 0.]];
+        let repeated = vec![[0., 0.], [10., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let collinear = vec![[0., 0.], [5., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let triangle = vec![[0., 0.], [4., 0.], [0., 4.]];
+        for ring in [rect(0., 0., 10., 10.), l_shape, closed, repeated, collinear, triangle] {
+            assert!(!cross(std::slice::from_ref(&ring)), "{ring:?}");
+            let reversed: Vec<_> = ring.iter().rev().copied().collect();
+            assert!(!cross(&[reversed]), "{ring:?}");
+        }
+        // A ring touching itself without enclosing a lobe twice leaves the shoelace shortcut,
+        // yet its even-odd area is the same: a spike folding back along an edge, and a
+        // keyhole whose bridge runs to a hole and back (100 - 36).
+        let spike = vec![[0., 0.], [10., 0.], [12., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        assert!(cross(std::slice::from_ref(&spike)));
+        assert_eq!(area_of(&[spike]), 100.);
+        let keyhole = vec![
+            [0., 0.], [10., 0.], [10., 10.], [0., 10.], [0., 5.], [2., 5.],
+            [2., 8.], [8., 8.], [8., 2.], [2., 2.], [2., 5.], [0., 5.],
+        ];
+        assert!(cross(std::slice::from_ref(&keyhole)));
+        assert_eq!(area_of(&[keyhole]), 64.);
+        // A square with a hole and two squares meeting only at a corner keep shell minus holes.
+        assert!(!cross(&[rect(0., 0., 10., 10.), rect(2., 2., 8., 8.)]));
+        assert!(!cross(&[rect(0., 0., 5., 5.), rect(5., 5., 10., 10.)]));
+        assert_eq!(area_of(&[rect(0., 0., 5., 5.), rect(5., 5., 10., 10.)]), 50.);
     }
 
     #[test]

@@ -3725,6 +3725,11 @@ mod convex_fast_path_tests {
         ]));
         // Collinear backtrack
         assert!(!is_simple_convex_ring(&[[0.0, 0.0], [4.0, 0.0], [2.0, 0.0], [0.0, 4.0]]));
+        // Bow tie and asymmetric figure eight: |signed area| nets their lobes (0 and 32) while
+        // the even-odd fill paints 50 and 64, so the shortcut must leave them to the overlay,
+        // the same split the canonical metrics make (#1156).
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [10.0, 10.0], [10.0, 0.0], [0.0, 10.0]]));
+        assert!(!is_simple_convex_ring(&[[0.0, 0.0], [16.0, 16.0], [8.0, 0.0], [0.0, 8.0]]));
         // Non-finite
         assert!(!is_simple_convex_ring(&[[0.0, 0.0], [f64::NAN, 0.0], [0.0, 1.0]]));
         // Tiny concave dent at large coordinates where naive f64 cross products lose precision

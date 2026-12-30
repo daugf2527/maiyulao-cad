@@ -134,10 +134,11 @@ pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPo
 
 /// Net area of canonical polygons.
 ///
-/// Nested or disjoint rings (including holes that merely touch their shell) use the exact
-/// shell-minus-holes formula. Once a ring crosses another ring, that formula no longer
-/// describes the painted region, so the area is integrated under the even-odd rule over all
-/// rings, matching what the painters draw from the same rings.
+/// Simple rings that are nested or disjoint (including holes that merely touch their shell)
+/// use the exact shell-minus-holes formula. Once a ring crosses another ring or crosses or
+/// touches itself (a bow tie or figure eight, #1156), that formula no longer describes the
+/// painted region, so the area is integrated under the even-odd rule over all rings,
+/// matching what the painters draw from the same rings.
 pub fn canonical_polygons_area(polygons: &[CanonicalPolygon]) -> f64 {
     let rings: Vec<&[[f64; 2]]> = polygons
         .iter()
@@ -552,6 +553,32 @@ mod tests {
         let touching = canonical_polygons_from_rings(&[square(0., 0., 10.), half]);
         assert_eq!(touching.len(), 1);
         assert_eq!(canonical_polygons_area(&touching), 50.);
+    }
+
+    #[test]
+    fn canonical_metrics_fill_every_lobe_of_a_self_crossing_ring() {
+        // #1156: |signed area| gave 0 for the bow tie and 48 - 16 = 32 for the figure eight,
+        // while the painters fill both lobes of each by even-odd parity.
+        let bow_tie = vec![[0., 0.], [10., 10.], [10., 0.], [0., 10.]];
+        let figure_eight = vec![[0., 0.], [16., 16.], [8., 0.], [0., 8.]];
+        for (ring, parity) in [(bow_tie, 50.), (figure_eight, 64.)] {
+            let polygons = canonical_polygons_from_rings(std::slice::from_ref(&ring));
+            assert_eq!(polygons, [CanonicalPolygon { exterior: ring.clone(), holes: Vec::new() }]);
+            let geometry = CanonicalGeometry::Polygons { polygons };
+            assert_eq!(canonical_geometry_metrics(&geometry).1, parity, "{ring:?}");
+            assert_eq!(canonical_fill_rings(&geometry), [ring]);
+        }
+        // Controls keep shell minus holes and never take the integration: a convex square, a
+        // square with a hole, and two squares meeting only at a corner.
+        for (rings, area) in [
+            (vec![square(0., 0., 10.)], 100.),
+            (vec![square(0., 0., 10.), square(2., 2., 6.)], 64.),
+            (vec![square(0., 0., 5.), square(5., 5., 5.)], 50.),
+        ] {
+            let slices: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
+            assert!(!even_odd::rings_cross(&slices), "{rings:?}");
+            assert_eq!(canonical_polygons_area(&canonical_polygons_from_rings(&rings)), area, "{rings:?}");
+        }
     }
 
     #[test]
