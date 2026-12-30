@@ -3091,6 +3091,25 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
     }
 
+    /// #1305: a three-point angle replays with its arc point, so the reflex
+    /// sector it measures is not folded back to the smaller angle.
+    #[test]
+    fn angular_dimension_decompiles_its_arc_point_not_only_the_radius() {
+        for (arc, written) in [((-5.0, -5.0), "dim_line_point: [-5, -5]"), ((5.0, 5.0), "dim_line_point: [5, 5]")] {
+            let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+                acadrust::Vector3::new(0.0, 0.0, 0.0),
+                acadrust::Vector3::new(0.0, 10.0, 0.0),
+                acadrust::Vector3::new(10.0, 0.0, 0.0),
+            );
+            ang.definition_point = acadrust::Vector3::new(arc.0, arc.1, 0.0);
+            let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(ang));
+            assert_eq!(res, Ok(()), "{code}");
+            assert!(code.contains("mode: \"angular\"") && code.contains(written), "{code}");
+            assert!(!code.contains("offset:"), "the radius alone loses the sector: {code}");
+            assert_eq!(ents[0]["dim_line_point"], json!([arc.0, arc.1]), "{ents:?}");
+        }
+    }
+
     #[test]
     fn decompile_counts_tilted_dimensions_in_loss_report_and_keeps_their_normal() {
         fn g(code: u16, value: impl std::fmt::Display) -> String {
