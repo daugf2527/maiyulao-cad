@@ -23,8 +23,15 @@ test('every file that could not be added is named', async () => {
   })
   assert.deepEqual(now.all.map(({ name }) => name), ['b.csv'])
   assert.deepEqual(now.problems, [{ name: 'a.docx', code: 'office' }, { name: 'c.zip', code: 'kind' }])
-  await act(async () => now.clear())
+  await act(async () => now.set([]))
   assert.deepEqual([now.all, now.problems], [[], []])
+  // The question that they were for is gone before they are read.
+  await act(async () => {
+    now.add([new File(['a,b'], 'late.csv'), new File(['PK'], 'late.docx')])
+    now.set([])
+    await new Promise((resolve) => setTimeout(resolve, 30))
+  })
+  assert.deepEqual([now.all, now.problems, now.isReading], [[], [], false])
   act(() => root.unmount())
 })
 
