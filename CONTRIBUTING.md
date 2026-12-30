@@ -46,3 +46,4 @@ Push your branch and open a Pull Request so GitHub Actions asynchronously runs t
 - Target `main`, fill out the checklist in `.github/PULL_REQUEST_TEMPLATE.md`, and link any related issue.
 - Do not widen P2 ratchet ceilings without maintainer approval and a linked tracking issue.
 - Ensure all required GitHub Actions CI checks pass before merge.
+- Reviewer, maintainer and releaser roles, promotion criteria, and the CODEOWNERS roster are defined in **[GOVERNANCE.md](GOVERNANCE.md)**（角色梯队、审查分流与发版备份见 GOVERNANCE.md）.
