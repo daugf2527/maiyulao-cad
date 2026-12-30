@@ -1673,19 +1673,15 @@ fn block_turn_and_scale_within_tol(
 }
 
 /// Continuous geometric equivalence within tolerance `tol`.
-fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
+fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: bool) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
-        || ea.attribute_change(eb, tol).is_some()
+        || (check_attributes && ea.attribute_change(eb, tol).is_some())
     {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
     match (&ea.geom, &eb.geom) {
-        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => {
-            let fwd = pt_d(*a0, *b0).max(pt_d(*a1, *b1));
-            let rev = pt_d(*a0, *b1).max(pt_d(*a1, *b0));
-            fwd.min(rev) <= tol
-        }
+        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => same_segment(*a0, *a1, *b0, *b1, tol),
         (DiffGeom::Conic(a), DiffGeom::Conic(b)) => conic_within_tol(a, b, tol),
         (
             DiffGeom::Polyline {
@@ -2186,7 +2182,7 @@ fn match_exact_diff_entities(
             if let Some(pos) = list.iter().rposition(|&ai| {
                 (matches!(eb.geom, DiffGeom::Other)
                     && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
+                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol, true)
             }) {
                 let ai = list.swap_remove(pos);
                 matched_a[ai] = true;
@@ -2214,10 +2210,72 @@ fn unmatched_diff_index(
     RTree::bulk_load(rem_a_items)
 }
 
-/// Cross-bin matches must pass the same geometry test as the diff itself.
+/// Each complete straight polyline contributes at most one independent
+/// correspondence. Reserve its lines only if every edge has a distinct mate.
+fn exploded_support(
+    polys: &[DiffEnt], used_poly: &[bool], lines: &[DiffEnt], used_line: &mut [bool], tol: f64,
+) -> usize {
+    let mut candidates = polys.iter().zip(used_poly).filter_map(|(poly, &used)| {
+        let DiffGeom::Polyline { pts, bulges, widths, closed } = &poly.geom else { return None };
+        if used || pts.len() < 2 || pts.len() > DiffSegmentBudget::LIMIT
+            || bulges.iter().any(|&b| b != 0.)
+            || widths.iter().flatten().any(|w| w.abs() > tol)
+        {
+            return None;
+        }
+        Some((&poly.layer, pts, *closed))
+    }).peekable();
+    if candidates.peek().is_none() || !lines.iter().zip(&*used_line)
+        .any(|(e, &used)| !used && matches!(e.geom, DiffGeom::Line(..)))
+    {
+        return 0;
+    }
+    let tree = unmatched_diff_index(lines, used_line);
+    let mut count = 0;
+    let mut reserved = Vec::new();
+    for (layer, pts, closed) in candidates {
+        reserved.clear();
+        let n = if closed && pts.len() >= 3 { pts.len() } else { pts.len() - 1 };
+        for i in 0..n {
+            let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+            if (p[0] - q[0]).hypot(p[1] - q[1]) <= cad_kernel::ScaleContext::segment_zero_eps(p, q) {
+                break;
+            }
+            let bounds = AABB::from_corners(
+                [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
+                [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
+            );
+            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+                let j = item.data;
+                let DiffGeom::Line(a, b) = lines[j].geom else { return None };
+                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                    .then_some(j)
+            });
+            let Some(j) = found else { break };
+            used_line[j] = true;
+            reserved.push(j);
+        }
+        if reserved.len() == n {
+            count += 1;
+        } else {
+            for &j in &reserved {
+                used_line[j] = false;
+            }
+        }
+    }
+    count
+}
+
+fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    dist(a, c).max(dist(b, d)).min(dist(a, d).max(dist(b, c))) <= tol
+}
+
+/// Compare geometry across bins. A color or linetype change can be
+/// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
 fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
-    let (mut used, matched_b, mut count) = match_exact_diff_entities(a, b, tol);
+    let (mut used, mut matched_b, mut count) = match_exact_diff_entities(a, b, tol);
     if count == a.len().min(b.len()) {
         return count;
     }
@@ -2232,12 +2290,18 @@ fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
         );
         for item in tree.locate_in_envelope_intersecting(bounds) {
             let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol) {
+            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
                 used[ai] = true;
+                matched_b[bi] = true;
                 count += 1;
                 break;
             }
         }
+    }
+    drop(tree);
+    if count < a.len().min(b.len()) {
+        count += exploded_support(a, &used, b, &mut matched_b, tol);
+        count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
     count
 }
@@ -3992,7 +4056,7 @@ pub fn diff_impl_opts_with_theme(
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
         // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
+        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
             unchanged += 1;
             continue;
         }
@@ -4083,13 +4147,6 @@ pub fn diff_impl_opts_with_theme(
                 }
             }
         }
-        let seg_match = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2], t: f64| -> bool {
-            let d = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-            let fwd = d(a0, b0).max(d(a1, b1));
-            let rev = d(a0, b1).max(d(a1, b0));
-            fwd.min(rev) <= t
-        };
-
         let mut sorted_layers: Vec<&str> = a_by_layer.keys().copied().collect();
         sorted_layers.sort_unstable();
         for ly in sorted_layers {
@@ -4158,7 +4215,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                     let (bi, q0, q1) = b_segs[sbi];
                     if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && seg_match(p0, p1, q0, q1, tol_seg)
+                        && same_segment(p0, p1, q0, q1, tol_seg)
                     {
                         chosen = Some(sbi);
                         break;

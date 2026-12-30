@@ -521,6 +521,38 @@ fn auto_align_needs_evidence_beyond_a_two_point_fit_but_accepts_a_real_grid_shif
     assert_eq!(auto["total_changes"], 0);
 }
 
+#[test]
+fn auto_align_recognizes_complete_exploded_outlines_in_both_directions() {
+    let tmp = hermetic_tempdir();
+    let shifted = [16000., 24000., 22000., 28000.];
+    let a = write_dxf(tmp.path(), "joined.dxf", PLAIN_HEADER, &rect_lwpoly(RECT));
+    let b = write_dxf(tmp.path(), "split.dxf", PLAIN_HEADER, &rect_lines(shifted, 0.));
+    for (from, to, count) in [(&a, &b, 4), (&b, &a, 1)] {
+        let diff = auto_diff(from, to);
+        assert_eq!(diff["alignment"]["applied"], true);
+        assert_eq!(diff["total_changes"], 0);
+        assert_eq!(diff["representation_only_total"], count);
+    }
+    let partial = rect_lines(shifted, 0.).replacen("11\n22000.0", "11\n20000.0", 1);
+    assert_ne!(partial, rect_lines(shifted, 0.));
+    let c = write_dxf(tmp.path(), "partial.dxf", PLAIN_HEADER, &partial);
+    assert_eq!(auto_diff(&a, &c)["alignment"]["applied"], false);
+    assert_eq!(auto_diff(&c, &a)["alignment"]["applied"], false);
+}
+
+#[test]
+fn auto_align_keeps_color_changes_on_translated_lines() {
+    let tmp = hermetic_tempdir();
+    let a = write_dxf(tmp.path(), "old.dxf", PLAIN_HEADER, &rect_lines(RECT, 0.));
+    let colored = rect_lines([16000., 24000., 22000., 28000.], 0.)
+        .replace("LINE\n", "LINE\n62\n2\n");
+    let b = write_dxf(tmp.path(), "new.dxf", PLAIN_HEADER, &colored);
+    let diff = auto_diff(&a, &b);
+    assert_eq!(diff["alignment"]["applied"], true);
+    assert_eq!(diff["modified"], 4);
+    assert_eq!(diff["total_changes"], 4);
+}
+
 /// 闭合 LWPOLYLINE 矩形 ↔ 4 条 LINE 只是表示差异（representation_only_changes，changes 为空）；
 /// 任一边平移 0.05 × 跨度属真实编辑，不得归为 representation_only
 #[test]
