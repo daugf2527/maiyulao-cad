@@ -1,5 +1,5 @@
 #![cfg(feature = "cli")]
-//! #919: `render in.pdf -o out.dwg|.dxf` on a blank PDF page fails with `EMPTY_DRAWING` and writes
+//! #919: `import-pdf in.pdf -o out.dwg|.dxf` on a blank PDF page fails with `EMPTY_DRAWING` and writes
 //! nothing, instead of writing a zero-entity drawing reported as `ok` that only a later render
 //! rejects. Drawn pages of the same book still convert and report `page_content: "drawing"`.
 
@@ -43,9 +43,9 @@ fn book_pdf(pages: &[(f64, f64, &str)]) -> Vec<u8> {
     buf
 }
 
-fn render(src: &Path, out: &Path, layout: &str) -> (Option<i32>, Value) {
+fn import_pdf(src: &Path, out: &Path, layout: &str) -> (Option<i32>, Value) {
     let output = hermetic_cmd()
-        .args(["render", path_str(src), "--layout", layout, "-o", path_str(out), "--json"])
+        .args(["import-pdf", path_str(src), "--layout", layout, "-o", path_str(out), "--json"])
         .output()
         .expect("run CLI");
     let json = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
@@ -64,7 +64,7 @@ fn blank_pdf_page_is_an_empty_drawing_error_and_writes_nothing() {
             std::fs::write(&src, book_pdf(&[(w, h, stream)])).unwrap();
             for ext in ["dwg", "dxf"] {
                 let out = dir.path().join(format!("blank.{ext}"));
-                let (code, json) = render(&src, &out, "Page 1");
+                let (code, json) = import_pdf(&src, &out, "Page 1");
                 let what = format!("{w}x{h} {stream:?} {ext}: {json}");
                 assert_eq!(code, Some(1), "{what}");
                 assert_eq!(json["ok"], false, "{what}");
@@ -88,7 +88,7 @@ fn blank_page_of_a_book_keeps_its_page_number_and_drawn_pages_still_convert() {
     std::fs::write(&src, book_pdf(&pages)).unwrap();
 
     let out = dir.path().join("p2.dwg");
-    let (code, json) = render(&src, &out, "Page 2");
+    let (code, json) = import_pdf(&src, &out, "Page 2");
     assert_eq!((code, &json["error_code"]), (Some(1), &Value::from("EMPTY_DRAWING")), "{json}");
     assert!(json["message"].as_str().unwrap().contains("page 2 of 3 is blank"), "{json}");
     assert!(!out.exists());
@@ -96,7 +96,7 @@ fn blank_page_of_a_book_keeps_its_page_number_and_drawn_pages_still_convert() {
     for (page, layout) in [(1, "Page 1"), (3, "Page 3")] {
         for ext in ["dwg", "dxf"] {
             let out = dir.path().join(format!("p{page}.{ext}"));
-            let (code, json) = render(&src, &out, layout);
+            let (code, json) = import_pdf(&src, &out, layout);
             assert_eq!(code, Some(0), "{json}");
             assert_eq!(json["ok"], true, "{json}");
             assert_eq!(json["page"], page, "{json}");

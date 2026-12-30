@@ -3,7 +3,7 @@
 use super::{properties::check_text, transforms::validate_placement};
 use crate::expander::{as_insert_mut, resolve_insert_block};
 use acadrust::{
-    entities::{AttributeEntity, Insert},
+    entities::{AttributeDefinition, AttributeEntity, Insert},
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
@@ -74,15 +74,8 @@ pub(super) fn attach(
         {
             return Err("expected unique single-line XY attribute definitions".into());
         }
-        let mut attr = AttributeEntity::from_definition(d, values.remove(&key));
-        attr.insertion_point = attr.insertion_point - block_bp;
-        attr.alignment_point = attr.alignment_point - block_bp;
-        place_attribute(&mut attr, ins, doc.header.mirror_text)
+        let attr = derived_attribute(d, values.remove(&key), block_bp, ins, doc.header.mirror_text)
             .map_err(|e| e.message().to_owned())?;
-        if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
-            attr.alignment_point = Vector3::ZERO;
-        }
-        attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
         ins.attributes.push(attr);
     }
     complete(values)?;
@@ -90,6 +83,36 @@ pub(super) fn attach(
         fresh_identity(doc, ins);
     }
     Ok(())
+}
+
+/// The ATTRIB `attach` derives from one definition for `ins` in a document
+/// whose MIRRTEXT is `mirror_text`: the definition is taken off the block base
+/// point, then placed along its own text axes by the INSERT transform. An
+/// error is the same refusal `attach` reports, so no child is created.
+/// Decompile checks source instances against this same derivation, because
+/// replaying `d.insert(..., { attrs })` can restore nothing else (#1013).
+pub(crate) fn derived_attribute(
+    d: &AttributeDefinition,
+    value: Option<String>,
+    block_bp: Vector3,
+    ins: &Insert,
+    mirror_text: bool,
+) -> Result<AttributeEntity, crate::CadError> {
+    let mut attr = AttributeEntity::from_definition(d, value);
+    attr.insertion_point = attr.insertion_point - block_bp;
+    attr.alignment_point = attr.alignment_point - block_bp;
+    place_attribute(&mut attr, ins, mirror_text)?;
+    if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
+        attr.alignment_point = Vector3::ZERO;
+    }
+    attr.rotation = attr.rotation.rem_euclid(std::f64::consts::TAU);
+    Ok(attr)
+}
+
+/// MIRRTEXT of a document `cad.Drawing` creates. Decompile emits no MIRRTEXT,
+/// so replay attaches every ATTRIB of a mirrored INSERT under this value.
+pub(crate) fn created_mirror_text() -> bool {
+    CadDocument::new().header.mirror_text
 }
 
 // Decompose the scaled text frame, before rotating it with the INSERT. The

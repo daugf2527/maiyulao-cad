@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import resource
 import sys
 import tempfile
@@ -21,15 +20,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from cadpeek import (
-    audit_drawing,
-    clear_doc_cache,
-    diff_drawings,
-    inspect_cad,
-    probe_drawing,
-    query_entities,
-    stats_drawing,
-)
+from cadpeek import audit, clear_doc_cache, diff, inspect, probe, query, measure
 
 
 def _peak_rss_mb() -> float:
@@ -50,7 +41,7 @@ def _discover_stratified(root: Path, sample_n: int, must_include: list[Path]) ->
         sz = rp.stat().st_size
         if sz == 0:
             continue
-        probe = probe_drawing(rp)
+        probe = probe(rp)
         ver = probe.get("version_code") or rp.suffix.lower()
         all_files.append({"path": rp, "size_bytes": sz, "version": ver, "probe": probe})
 
@@ -60,7 +51,7 @@ def _discover_stratified(root: Path, sample_n: int, must_include: list[Path]) ->
     for mp in must_include:
         rp = mp.expanduser().resolve()
         if rp.is_file() and rp not in sel_paths:
-            probe = probe_drawing(rp)
+            probe = probe(rp)
             selected.append({
                 "path": rp,
                 "size_bytes": rp.stat().st_size,
@@ -125,7 +116,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     clear_doc_cache()
     t0 = time.perf_counter()
     try:
-        info = inspect_cad(p)
+        info = inspect(p)
         rec["timings_s"]["inspect_cold"] = round(time.perf_counter() - t0, 3)
         rec["metrics"].update({
             "layout": info.get("active_layout"),
@@ -145,7 +136,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 2. Warm inspect (in-process Rust doc cache hit)
     t0 = time.perf_counter()
     try:
-        inspect_cad(p)
+        inspect(p)
         rec["timings_s"]["inspect_warm"] = round(time.perf_counter() - t0, 3)
     except Exception as exc:
         rec["ok"] = False
@@ -154,7 +145,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 3. Query text entities
     t0 = time.perf_counter()
     try:
-        sres = query_entities(p, types=["ANY_TEXT"], limit=500)
+        sres = query(p, types=["ANY_TEXT"], limit=500)
         rec["timings_s"]["search"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["search_hits"] = sres.get("total", 0)
     except Exception as exc:
@@ -170,7 +161,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 4. Audit (Phase 3)
     t0 = time.perf_counter()
     try:
-        ares = audit_drawing(p)
+        ares = audit(p)
         rec["timings_s"]["audit"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["dim_anomalies"] = len(ares.get("dim_anomalies") or [])
         rec["metrics"]["leader_bindings"] = len(ares.get("leader_bindings") or [])
@@ -182,7 +173,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 5. Stats (Phase 4)
     t0 = time.perf_counter()
     try:
-        stres = stats_drawing(p)
+        stres = measure(p)
         rec["timings_s"]["stats"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["unique_blocks"] = len(stres.get("by_block") or [])
     except Exception as exc:
@@ -192,7 +183,7 @@ def _bench_one(item: dict[str, Any], cache_dir: Path, run_heavy: bool = True) ->
     # 6. Self-diff sanity check (must produce 0 added/removed/modified)
     t0 = time.perf_counter()
     try:
-        dres = diff_drawings(p, p)
+        dres = diff(p, p)
         rec["timings_s"]["diff_self"] = round(time.perf_counter() - t0, 3)
         changes = dres.get("changes") or []
         if changes:

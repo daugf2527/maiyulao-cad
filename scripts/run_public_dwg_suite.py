@@ -12,17 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from cadpeek import (
-    audit_drawing,
-    clear_doc_cache,
-    crop_cad,
-    diff_drawings,
-    export_pdf,
-    inspect_cad,
-    probe_drawing,
-    query_entities,
-    stats_drawing,
-)
+from cadpeek import audit, clear_doc_cache, render, diff, inspect, probe, query, measure
 
 
 def _peak_rss_mb() -> float:
@@ -31,8 +21,8 @@ def _peak_rss_mb() -> float:
 
 def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dict[str, Any]:
     rel = str(dwg_path.relative_to(root))
-    probe = probe_drawing(dwg_path)
-    ver = probe.get("version_code") or "UNKNOWN"
+    probe_info = probe(dwg_path)
+    ver = probe_info.get("version_code") or "UNKNOWN"
     rec: dict[str, Any] = {
         "rel": rel,
         "category": dwg_path.parent.name,
@@ -53,8 +43,8 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     try:
         light_jpg = out_dir / "previews_light" / f"{slug}.jpg"
         light_jpg.parent.mkdir(parents=True, exist_ok=True)
-        info = inspect_cad(dwg_path)
-        crop_cad(dwg_path, light_jpg, theme="color")
+        info = inspect(dwg_path)
+        render(dwg_path, light_jpg, theme="color")
         rec["timings_s"]["inspect_light"] = round(time.perf_counter() - t0, 3)
         rec["metrics"].update({
             "layout": info.get("active_layout"),
@@ -75,7 +65,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     try:
         dark_jpg = out_dir / "previews_dark" / f"{slug}.jpg"
         dark_jpg.parent.mkdir(parents=True, exist_ok=True)
-        crop_cad(dwg_path, dark_jpg, theme="dark")
+        render(dwg_path, dark_jpg, theme="dark")
         rec["timings_s"]["inspect_dark"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["dark_kb"] = round(dark_jpg.stat().st_size / 1024.0, 1) if dark_jpg.is_file() else 0.0
     except Exception as exc:
@@ -85,7 +75,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 3. Query texts
     t0 = time.perf_counter()
     try:
-        sres = query_entities(dwg_path, types=["ANY_TEXT"], limit=500)
+        sres = query(dwg_path, types=["ANY_TEXT"], limit=500)
         rec["timings_s"]["search"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["search_hits"] = sres.get("total", 0)
     except Exception as exc:
@@ -95,7 +85,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 4. Audit (Phase 3)
     t0 = time.perf_counter()
     try:
-        ares = audit_drawing(dwg_path)
+        ares = audit(dwg_path)
         rec["timings_s"]["audit"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["dim_anoms"] = len(ares.get("dim_anomalies") or [])
         rec["metrics"]["bindings"] = len(ares.get("leader_bindings") or [])
@@ -107,7 +97,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 5. Stats (Phase 4)
     t0 = time.perf_counter()
     try:
-        stres = stats_drawing(dwg_path)
+        stres = measure(dwg_path)
         rec["timings_s"]["stats"] = round(time.perf_counter() - t0, 3)
         rec["metrics"]["blocks"] = len(stres.get("by_block") or [])
         rec["metrics"]["layers"] = len(stres.get("by_layer") or [])
@@ -118,7 +108,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     # 6. Self-diff zero-noise invariant
     t0 = time.perf_counter()
     try:
-        dres = diff_drawings(dwg_path, dwg_path)
+        dres = diff(dwg_path, dwg_path)
         rec["timings_s"]["diff_self"] = round(time.perf_counter() - t0, 3)
         changes = dres.get("changes") or []
         if changes:
@@ -133,7 +123,7 @@ def _test_one(dwg_path: Path, root: Path, cache_dir: Path, out_dir: Path) -> dic
     try:
         pdf_p = out_dir / "pdfs" / f"{slug}.pdf"
         pdf_p.parent.mkdir(parents=True, exist_ok=True)
-        export_pdf(dwg_path, pdf_p, theme="color")
+        render(dwg_path, pdf_p, theme="color")
         rec["timings_s"]["pdf"] = round(time.perf_counter() - t0, 3)
         if not (pdf_p.is_file() and pdf_p.stat().st_size > 100):
             rec["ok"] = False
