@@ -230,6 +230,38 @@ fn lowers_placed_rotate_array_and_polar_operations() {
 }
 
 #[test]
+fn refuses_too_many_operations_at_the_same_limit_as_the_full_list() {
+    let targets = |count: usize, etype: &str| -> Vec<EditTarget> {
+        (1..=count)
+            .map(|i| EditTarget {
+                handle_hex: format!("{i:X}"),
+                etype: etype.into(),
+                block: None,
+            })
+            .collect()
+    };
+    let grid = |rows, cols| request::EachAction::Array { rows, cols, spacing: [1.0, 1.0] };
+    let ring = |items| request::EachAction::Polar { center: [0.0, 0.0], items, step_deg: 1.0 };
+    for (action, count) in [
+        (grid(1, 1025), 1),
+        (grid(1, 1026), 1),
+        (grid(3, 3), 128),
+        (grid(3, 3), 129),
+        (ring(513), 1),
+        (ring(514), 1),
+    ] {
+        let texts = targets(count, "TEXT");
+        assert_eq!(
+            needs_more_than(MAX_TARGETS, &action, &texts),
+            each_operation(&action, &texts).len() > MAX_TARGETS
+        );
+    }
+    assert!(!needs_more_than(MAX_TARGETS, &grid(100, 100), &targets(MAX_TARGETS, "LINE")));
+    assert!(needs_more_than(MAX_TARGETS, &grid(100, 100), &targets(MAX_TARGETS, "TEXT")));
+    assert!(needs_more_than(MAX_TARGETS, &ring(10_000), &targets(MAX_TARGETS, "TEXT")));
+}
+
+#[test]
 fn leave_out_filters_protected_and_keeps_linked_partners() {
     let targets: Vec<EditTarget> = (0..20)
         .map(|i| EditTarget { handle_hex: format!("H{i}"), etype: "LINE".into(), block: None })
