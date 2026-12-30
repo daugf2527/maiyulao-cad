@@ -49,7 +49,11 @@ fn entities_sharing_a_handle_are_refused_for_dxf_and_dwg() {
     let (result, dir) = open_and_save(None, [None, Some("32")]);
     for format in ["dxf", "dwg"] {
         let error = result[format]["error"].as_str().unwrap_or_else(|| panic!("{result}"));
-        assert!(error.contains("Duplicate entity handle 0x32"), "{format}: {result}");
+        assert!(error.starts_with("LOSSY_WRITE_REFUSED:"), "{format}: {result}");
+        assert!(
+            error.contains("Duplicate entity handle 0x32: an earlier entity already carries it"),
+            "{format}: {result}"
+        );
         assert!(!dir.path().join(format!("out.{format}")).exists(), "{format}: {result}");
     }
 }

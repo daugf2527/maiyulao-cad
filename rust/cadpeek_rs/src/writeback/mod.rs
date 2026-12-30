@@ -478,22 +478,35 @@ pub(crate) fn publish_annotation(
     tx.commit(|| Ok(())).map(|_| ()).map_err(String::from)
 }
 
-/// Refuse a document whose entities do not carry pairwise distinct handles (#1204).
+/// Refuse a document whose records do not carry pairwise distinct handles (#1204).
 ///
 /// A handle is the record's identity in both formats: the DXF writer emits both records
 /// under one group code 5, and the DWG writer keeps only one object per handle. Every
 /// lookup by handle (`get_entity`, edits, `rawEntities`, the readback checks) reaches one
 /// of them only, so no readback can prove that the other was written intact.
+///
+/// The refusal names the kind of both records, so two entities read
+/// `Duplicate entity handle 0x32: an earlier entity already carries it`.
 fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadError> {
     use acadrust::{EntityType, Handle};
-    let mut seen = std::collections::HashSet::new();
-    let mut check = |handle: Handle, kind: &str| -> Result<(), crate::CadError> {
-        if !handle.is_null() && !seen.insert(handle) {
-            return Err(crate::CadError::lossy_write_refused(format!(
-                "Duplicate handle {handle} ({kind}): two records share one identity, so the written drawing could not keep both"
-            )));
+    let mut seen: std::collections::HashMap<Handle, &'static str> =
+        std::collections::HashMap::new();
+    let mut check = |handle: Handle, kind: &'static str| -> Result<(), crate::CadError> {
+        if handle.is_null() {
+            return Ok(());
         }
-        Ok(())
+        match seen.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(first) => {
+                Err(crate::CadError::lossy_write_refused(format!(
+                    "Duplicate {kind} handle {handle}: an earlier {} already carries it, so the written drawing could not keep both",
+                    first.get()
+                )))
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(kind);
+                Ok(())
+            }
+        }
     };
     for entity in doc.entities() {
         check(entity.common().handle, "entity")?;
@@ -550,7 +563,10 @@ fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadEr
         check(br.block_entity_handle, "block header")?;
         check(br.block_end_handle, "block end")?;
     }
-    for h in doc.layers.iter().map(|e| e.handle)
+    for h in doc
+        .layers
+        .iter()
+        .map(|e| e.handle)
         .chain(doc.line_types.iter().map(|e| e.handle))
         .chain(doc.text_styles.iter().map(|e| e.handle))
         .chain(doc.dim_styles.iter().map(|e| e.handle))
@@ -763,7 +779,12 @@ mod tests {
                 })
                 .expect_err("duplicate entity handles must be refused");
             assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
-            assert!(err.to_string().contains("0x4000"), "{err}");
+            assert!(
+                err.to_string().contains(
+                    "Duplicate entity handle 0x4000: an earlier entity already carries it"
+                ),
+                "{err}"
+            );
             assert!(!verified, "the refusal comes before any write or readback");
             assert!(tx.staged_path().is_none() && !target.exists());
         }
@@ -802,9 +823,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let dup_attr_path = dir.path().join("dup_attr.dxf");
         let mut tx = WritebackTransaction::new(&dup_attr_path, false, PublishMode::CreateNew);
-        let err = tx.stage_document(&doc, |_| Ok(())).expect_err("dup attrib handle must be refused");
+        let err = tx
+            .stage_document(&doc, |_| Ok(()))
+            .expect_err("dup attrib handle must be refused");
         assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
-        assert!(err.to_string().contains("0x4100"), "{err}");
+        assert!(
+            err.to_string().contains(
+                "Duplicate insert attribute handle 0x4100: an earlier entity already carries it"
+            ),
+            "{err}"
+        );
+        assert!(!dup_attr_path.exists());
 
         let mut doc_blk = two_lines(0x4200, 0x4201);
         if let Some(br) = doc_blk.block_records.get_mut("*Model_Space") {
@@ -812,9 +841,17 @@ mod tests {
         }
         let dup_blk_path = dir.path().join("dup_blk.dxf");
         let mut tx_blk = WritebackTransaction::new(&dup_blk_path, false, PublishMode::CreateNew);
-        let err_blk = tx_blk.stage_document(&doc_blk, |_| Ok(())).expect_err("dup block handle must be refused");
+        let err_blk = tx_blk
+            .stage_document(&doc_blk, |_| Ok(()))
+            .expect_err("dup block handle must be refused");
         assert_eq!(err_blk.code(), crate::CadErrorCode::LossyWriteRefused, "{err_blk}");
-        assert!(err_blk.to_string().contains("0x4200"), "{err_blk}");
+        assert!(
+            err_blk.to_string().contains(
+                "Duplicate block header handle 0x4200: an earlier entity already carries it"
+            ),
+            "{err_blk}"
+        );
+        assert!(!dup_blk_path.exists());
     }
 
     #[test]
