@@ -343,3 +343,23 @@ fn reflected_readable_attributes_retyped_in_place_are_reported_by_advance() {
         assert!(code.contains(value), "missing {value} in {code}");
     }
 }
+
+#[test]
+fn small_attrib_shift_at_geodetic_coordinates_is_still_reported_lossy() {
+    let ws = workspace();
+    eval(
+        ws.path(),
+        r#"
+        const d = new cad.Drawing({ units: "mm" });
+        d.block("B", (b) => { b.line(0, 0, 10, 0); b.attdef("T", 1, 2, { height: 2.5, default: "x" }); });
+        d.insert("B", 1e7, 1e7, { attrs: { T: "geo" } });
+        d.save("source.dxf");
+        "#,
+    );
+    // 0.005 is < 1e-9 * 1e7 (0.01), so the old 1e-9 * span tolerance silently swallowed it.
+    edit_attrib(ws.path(), "geo", |c, v| if c == "10" { v + 0.005 } else { v });
+    let dec = decompile(ws.path());
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], true, "{report}");
+    assert_eq!(report["skipped_by_type"][LOSS], 1, "{report}");
+}

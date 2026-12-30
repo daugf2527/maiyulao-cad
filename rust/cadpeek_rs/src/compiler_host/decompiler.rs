@@ -1964,10 +1964,11 @@ fn emit_single_entity(
     }
 }
 
-/// Relative tolerance between a source ATTRIB and its replayed derivation:
-/// far above the rounding the degree/radian and transform round trip adds
-/// (about 1e-15), far below any edit a user can make.
-const ATTRIB_LAYOUT_REL_TOL: f64 = 1e-9;
+/// Relative rounding budget between a source ATTRIB and its replayed
+/// derivation (IEEE-754 epsilon × 1024 ≈ 2.27e-13): far above deg/rad and
+/// affine transform round-trip noise (~1e-15), tight enough at geodetic
+/// coordinates (1e7 → ~2.3e-6) to catch small grip edits (#1013).
+const ATTRIB_LAYOUT_REL_TOL: f64 = 1024.0 * f64::EPSILON;
 
 /// What replaying `d.insert(..., { attrs })` does with the ATTRIBs of `ins`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2042,10 +2043,15 @@ fn same_attribute_layout(
 ) -> bool {
     use std::f64::consts::TAU;
     let (p, q) = (src.insertion_point, want.insertion_point);
-    let span = [p.x, p.y, q.x, q.y, src.height, want.height]
-        .iter()
-        .fold(1.0_f64, |m, v| m.max(v.abs()));
-    let near = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * span;
+    // Use each point's own coordinate magnitude (never height) for IEEE-754
+    // rotation round-trip slack on x and y separately from alignment_point.
+    let pt_near = |a: acadrust::types::Vector3, b: acadrust::types::Vector3| {
+        let mag = [a.x, a.y, b.x, b.y]
+            .iter()
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        let tol = ATTRIB_LAYOUT_REL_TOL * mag;
+        (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+    };
     let ratio = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * a.abs().max(b.abs());
     let angle = |a: f64, b: f64| {
         let d = (a - b).rem_euclid(TAU);
@@ -2056,11 +2062,10 @@ fn same_attribute_layout(
     };
     let (sa, wa) = (src.alignment_point, want.alignment_point);
     let (sn, wn) = (src.normal, want.normal);
-    near(p.x, q.x)
-        && near(p.y, q.y)
+    pt_near(p, q)
         && src.horizontal_alignment.to_value() == want.horizontal_alignment.to_value()
         && src.vertical_alignment.to_value() == want.vertical_alignment.to_value()
-        && (!(aligned(src) || aligned(want)) || (near(sa.x, wa.x) && near(sa.y, wa.y)))
+        && (!(aligned(src) || aligned(want)) || pt_near(sa, wa))
         && angle(src.rotation, want.rotation)
         && ratio(src.height, want.height)
         && ratio(src.width_factor, want.width_factor)
