@@ -1822,6 +1822,7 @@ pub struct CollectedSceneAreaInputs<'a> {
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
         if r.starts_with("invalid_plot_paper_units") {
             reasons.push(r.clone());

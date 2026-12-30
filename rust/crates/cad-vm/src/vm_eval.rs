@@ -37,14 +37,14 @@ fn number(value: f64) -> VmValue {
 }
 
 /// ToInt32 and ToUint32.
-fn to_uint32(number: f64) -> u32 {
+pub(super) fn to_uint32(number: f64) -> u32 {
     if !number.is_finite() {
         0
     } else {
         number.trunc().rem_euclid(4294967296.0) as u32
     }
 }
-fn to_int32(number: f64) -> i32 {
+pub(super) fn to_int32(number: f64) -> i32 {
     to_uint32(number) as i32
 }
 

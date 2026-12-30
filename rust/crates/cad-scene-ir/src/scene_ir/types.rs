@@ -1263,7 +1263,7 @@ pub struct NormalizedScene {
     pub(super) unknown_underlay_extents: usize,
     // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
-    /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
+    /// Host-only dimension samples in world coordinates for `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
     pub(super) query_enrich: Option<Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
@@ -1286,6 +1286,13 @@ impl NormalizedScene {
         })
     }
 
+    /// Counts rejected scene entities, independently of the loader's raw input checks.
+    pub(super) fn skipped_inputs_reason(&self) -> Option<String> {
+        (self.invalid_entities_skipped > 0).then(|| {
+            crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(self.invalid_entities_skipped)
+        })
+    }
+
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
     /// limits, missing/cyclic XREFs, spline/projection errors, underlays of unknown size, plot unit
     /// errors, and document probe reasons), deduplicated in deterministic order.
@@ -1303,6 +1310,9 @@ impl NormalizedScene {
                 reasons.push(reason);
             }
         };
+        if let Some(reason) = self.skipped_inputs_reason() {
+            push_unique(reason);
+        }
         for r in &self.spline_errors {
             push_unique(r.clone());
         }
@@ -1354,6 +1364,7 @@ impl NormalizedScene {
             .chain(&self.projection_errors)
             .cloned()
             .chain(leaf_visit::unknown_extents_reason(self.unknown_underlay_extents))
+            .chain(self.skipped_inputs_reason())
             .chain(self.omitted_regions.reason())
             .collect()
     }
