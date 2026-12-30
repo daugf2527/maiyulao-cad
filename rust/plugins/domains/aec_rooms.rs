@@ -148,6 +148,17 @@ fn overlay_difference_area_and_pt(
 }
 
 fn is_room_name_candidate(s: &str) -> i32 {
+    room_label_score(s, LabelUse::Name)
+}
+
+enum LabelUse {
+    Name,
+    PlanEvidence,
+}
+
+// A level or finish can support single-line room detection without
+// becoming the name of the room. Keep the original geometric gate.
+fn room_label_score(s: &str, usage: LabelUse) -> i32 {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > 24 {
         return -10;
@@ -167,7 +178,7 @@ fn is_room_name_candidate(s: &str) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        if annotations::is_interior_note(&up) {
+        if matches!(usage, LabelUse::Name) && annotations::is_interior_note(&up) {
             crate::rule_telemetry::record_hit("aec_rooms.interior_note");
             return -5;
         }
@@ -2491,7 +2502,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| is_room_name_candidate(&rt.text) > 0)
+                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -4722,6 +4733,28 @@ mod tests {
             entities,
             unit_scale: 1.0,
         }
+    }
+
+    #[test]
+    fn an_elevation_note_keeps_single_line_room_geometry_without_naming_it() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for (x0, y0, x1, y1) in [
+            (0., 0., 4000., 0.), (4000., 0., 4000., 3000.),
+            (4000., 3000., 0., 3000.), (0., 3000., 0., 0.),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0., x1, y1, 0.))).unwrap();
+        }
+        let report = |doc: &CadDocument| extract_virtual_rooms_from_doc(doc, "cell.dxf", "Model", false, None).unwrap();
+        assert!(report(&doc).virtual_rooms.is_empty());
+        let note = "LDH:2.450";
+        let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        let rooms = report(&doc).virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].area_m2, Some(12.));
+        assert_eq!(rooms[0].labels, [note]);
+        assert_eq!(rooms[0].name.as_deref(), crate::domain_lexicons_disabled().then_some(note));
     }
 
     #[test]
