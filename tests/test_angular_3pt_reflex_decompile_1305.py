@@ -8,6 +8,7 @@ report. The DXF comes from ezdxf; group 10 is the arc point.
 import json
 import math
 import os
+import re
 from pathlib import Path
 import subprocess
 
@@ -64,8 +65,9 @@ def _source(tmp_path, p1, p2, arc):
         ((10, 0), (0, 10), (-30, -30), 270),
         (_at(350), _at(20), _at(180, 40), 330),
         (_at(350), _at(20), _at(5, 40), 30),
+        (_at(0), _at(1), _at(180, 40), 359),
     ],
-    ids=["reflex", "minor", "reflex-swapped-rays", "reflex-across-x", "minor-across-x"],
+    ids=["reflex", "minor", "reflex-swapped-rays", "reflex-across-x", "minor-across-x", "near-full-turn"],
 )
 def test_angular_dimension_replays_the_sector_of_its_arc_point(tmp_path, p1, p2, arc, degrees):
     binary = _binary()
@@ -84,8 +86,13 @@ def test_angular_dimension_replays_the_sector_of_its_arc_point(tmp_path, p1, p2,
     # is the measured sector, and the drawn arc stays inside it.
     start = _angle(dim.dxf.defpoint2)
     assert (_angle(dim.dxf.defpoint3) - start) % math.tau == pytest.approx(sweep, abs=1e-9)
-    arcs = [e for e in dim.get_geometry_block() if e.dxftype() == "ARC"]
+    block = list(dim.get_geometry_block())
+    arcs = [e for e in block if e.dxftype() == "ARC"]
     assert arcs
+    # The block's text says the same sector as group 42 and the arc: 270, not 90.
+    (text,) = [e.text for e in block if e.dxftype() == "MTEXT"]
+    figure = re.match(r"(?:\\A1;)?(\d+(?:\.\d+)?)", text)
+    assert figure and float(figure.group(1)) == pytest.approx(degrees, abs=1e-9), text
     for a in arcs:
         s, e = math.radians(a.dxf.start_angle), math.radians(a.dxf.end_angle)
         mid = s + ((e - s) % math.tau) / 2

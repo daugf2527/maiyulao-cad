@@ -251,9 +251,11 @@ pub(super) fn dimension(
             };
             d.definition_point = arc;
             d.base.text_middle_point = v + bisector * (radius + height * 1.6 + gap);
-            // Group 42 is the sector the arc spans, not the smaller angle
+            // Group 42 and the block text both come from acadrust's ray
+            // sector of the arc point, the one `AngularFrame::of_points`
+            // draws the arc over, not the smaller angle
             // `DimensionAngular3Pt::new` assumes.
-            d.base.actual_measurement = sweep;
+            d.base.actual_measurement = d.measurement_radians();
             Dimension::Angular3Pt(d)
         }
         (DimensionMode::Linear, Some(axis), None) => {
@@ -1323,6 +1325,7 @@ mod tests {
             let d = angular(&doc, h);
             let v = d.angle_vertex;
             assert!((d.base.actual_measurement - sweep).abs() < 1e-12, "{case}: group 42 {}", d.base.actual_measurement);
+            assert!((d.measurement_radians() - sweep).abs() < 1e-12, "{case}: acadrust measures {}", d.measurement_radians());
             assert_eq!([d.definition_point.x, d.definition_point.y], arc, "{case}: the arc point is kept");
             // First to second point counter-clockwise is the measured sector.
             let angle = |p: Vector3| (p.y - v.y).atan2(p.x - v.x);
@@ -1340,6 +1343,24 @@ mod tests {
                 })
                 .collect();
             assert!(!arcs.is_empty(), "{case}: no arc drawn");
+            // The block's text says the measured sector too: 270, not 90.
+            let texts: Vec<String> = block
+                .entity_handles
+                .iter()
+                .filter_map(|&id| match doc.get_entity(id) {
+                    Some(EntityType::MText(t)) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(texts.len(), 1, "{case}: {texts:?}");
+            let said: f64 = texts[0]
+                .trim_start_matches("\\A1;")
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+                .parse()
+                .unwrap_or_else(|_| panic!("{case}: no figure in {texts:?}"));
+            assert!((said - sweep.to_degrees()).abs() < 1e-9, "{case}: the text says {texts:?}");
             for a in arcs {
                 let mid = (a.start_angle + (a.end_angle - a.start_angle).rem_euclid(TAU) * 0.5)
                     .rem_euclid(TAU);
