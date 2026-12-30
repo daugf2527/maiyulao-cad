@@ -3426,6 +3426,7 @@ fn finalize_split_frames_manifest(
     let frames_json = out_root.join("frames.json");
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
+    let mut ok = items.iter().all(|item| item.error.is_none());
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         match export_pdf_frame_crops(&PdfFrameCropsOpts {
@@ -3444,7 +3445,12 @@ fn finalize_split_frames_manifest(
                 pdf_degraded_reasons = outcome.degraded_reasons.clone();
                 Some(all_pdf_str)
             }
-            Err(_) => None,
+            Err(e) => {
+                // A custom combined destination makes this legacy copy optional.
+                ok &= !opts.require_default_combined_pdf;
+                pdf_degraded_reasons.push(format!("frames_all.pdf: {e}"));
+                None
+            }
         }
     } else {
         None
@@ -3452,7 +3458,7 @@ fn finalize_split_frames_manifest(
 
     let frames_json_str = frames_json.to_string_lossy().into_owned();
     let outcome = SplitFramesOutcome {
-        ok: true,
+        ok,
         file: opts.path_str.to_string(),
         out_dir: opts.out_dir.to_string(),
         active_layout: detected.active_layout,

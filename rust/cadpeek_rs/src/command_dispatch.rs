@@ -2172,6 +2172,23 @@ impl<'a> RasterRenderRequest<'a> {
     }
 }
 
+// Delay the runtime error until valid sibling outputs and all manifests have been written.
+// Only the first failure goes into the command error. The manifest retains every detail.
+fn check_split_render(outcome: &SplitFramesOutcome) -> Result<(), CadError> {
+    if outcome.ok {
+        return Ok(());
+    }
+    let detail = outcome
+        .items
+        .iter()
+        .find_map(|item| item.error.as_ref().map(|e| format!("frame {}: {e}", item.index)))
+        .or_else(|| outcome.pdf_degraded_reasons.first().cloned())
+        .unwrap_or_else(|| "missing output".to_owned());
+    Err(CadError::runtime(format!(
+        "Split-frame export failed ({detail}). See '{}'", outcome.frames_json_path
+    )))
+}
+
 pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
@@ -2238,6 +2255,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
             }
             check_frame_cad_failures(&res.items, fmt, cad_dir)?;
         }
+        check_split_render(&res)?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
     let resolved_bbox = resolve_bbox_or_norm_coords(
@@ -2338,6 +2356,7 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
             req.grid,
             req.shx_dir,
         )?;
+        check_split_render(&res)?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
     let bb = resolve_bbox_or_norm_coords(
