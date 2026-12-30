@@ -19,6 +19,12 @@ def _csv_layers(layers: str | list[str] | None) -> str | None:
 def _list_layers(layers: str | list[str] | None) -> list[str] | None:
     return layers if layers is None or isinstance(layers, list) else [p.strip() for p in layers.split(",") if p.strip()]
 
+def _refuse(route: str, **given: bool) -> None:  # set options a route never reads fail, not vanish (#1303)
+    if names := [k for k, v in given.items() if v]: raise ValueError(f"InvalidArgs: {route} does not support {', '.join(names)}")
+def _eval_result(code: str) -> Any:  # a failed script raises the kernel's text, like the bindings
+    if not (out := cad_eval(code)).get("ok"): raise ValueError(str(out.get("message") or out))
+    return out["result"]
+
 def dts() -> str:
     """Return the built-in compiler.d.ts TypeScript API declaration."""
     return str(_rust_core.compiler_dts())
@@ -32,7 +38,7 @@ def cad_eval(
 
 def help(topic: str = "") -> str:
     """Return the compact 4-module API index, or slice compiler.d.ts by module/symbol."""
-    return str(cad_eval(f"return cad.help({json.dumps(topic)});")["result"])
+    return str(_eval_result(f"return cad.help({json.dumps(topic)});"))
 
 def clear_doc_cache() -> None:
     """Clear the process-level Rust CAD document cache."""
@@ -54,17 +60,12 @@ def query(
     count_only: bool = False, group_by: str | None = None, suggest_links: str | None = None,
     dependencies: str | None = None, include_blocks: bool = False, include_properties: bool = False,
 ) -> dict[str, Any]:
-    """Query entity rows/counts/lineage, or set ``instances=True`` for INSERT block instances."""
-    if instances:
-        return _call_json(
-            _rust_core.block_instances_file, str(path), layout=layout, block_filter=block_name,
-            bbox=bbox, layer_filter=_csv_layers(layers), limit=500 if limit is None else limit,
-            auto_rotate=auto_rotate, offset=offset,
-        )
+    """Query entity rows/counts/lineage, or ``instances=True`` for INSERT instances (same flag rules as the CLI)."""
+    types = ["INSERT", *(t for t in types or [] if t.strip().upper() != "INSERT")] if instances else types
     return _call_json(
         _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=_list_layers(layers),
         types=types, block_name=block_name, include_points=include_points,
-        limit=200 if limit is None else limit, auto_rotate=auto_rotate, offset=offset,
+        limit=(500 if instances else 200) if limit is None else limit, auto_rotate=auto_rotate, offset=offset,
         include_occluded=include_occluded, source=source, count_only=count_only, group_by=group_by,
         suggest_links=suggest_links, dependencies=dependencies, include_blocks=include_blocks,
         include_properties=include_properties,
@@ -79,22 +80,23 @@ def measure(
     include_occluded: bool = False, source: str | None = None,
 ) -> dict[str, Any]:
     """Compute BOM/length/area stats, closed ``loops=True``, or room takeoff ``rooms=True``."""
-    if rooms:
-        opts: dict[str, Any] = {"layout": layout, "rooms": True, "no_rotate": not auto_rotate}
-        if layers is not None: opts["layers"] = _list_layers(layers)
-        if bbox is not None: opts["bbox"] = list(bbox)
-        if unit is not None: opts["unit"] = unit
-        if scale is not None: opts["scale"] = scale
-        if limit != 200: opts["limit"] = limit
-        if not include_vertices: opts["no_vertices"] = True
-        return cad_eval(f"return cad.measure({json.dumps(str(path))}, {json.dumps(opts)});")["result"]
+    if rooms:  # every set option goes to the kernel, which refuses what room takeoff cannot use (#1303)
+        opts: dict[str, Any] = {"layout": layout, "rooms": True, "no_rotate": not auto_rotate, "layers": _list_layers(layers),
+                "bbox": bbox and list(bbox), "unit": unit, "scale": scale, "limit": limit != 200 and limit,
+                "no_vertices": not include_vertices, "loops": loops, "min_area": min_area != 0.0 and min_area,
+                "gap_tol": gap_tol, "source": source, "include_nonplot_layers": include_nonplot_layers,
+                "include_occluded": include_occluded}
+        opts = {k: v for k, v in opts.items() if v is not None and v is not False}
+        return _eval_result(f"return cad.measure({json.dumps(str(path))}, {json.dumps(opts)});")
     if loops:
+        if source is not None: raise ValueError("InvalidArgs: source conflicts with loops")
         return _call_json(
             _rust_core.loops_file, str(path), layout=layout, layers=_list_layers(layers), bbox=bbox,
             min_area=min_area, include_vertices=include_vertices, limit=limit, auto_rotate=auto_rotate,
             unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol,
             include_occluded=include_occluded,
         )
+    _refuse("measure without loops/rooms", min_area=min_area != 0.0, include_vertices=not include_vertices, limit=limit != 200)
     return _call_json(
         _rust_core.stats_file, str(path), layout=layout, auto_rotate=auto_rotate,
         layer_filter=_csv_layers(layers), region_bbox=bbox, unit=unit, scale=scale,
@@ -111,13 +113,17 @@ def render(
 ) -> dict[str, Any]:
     """Render a drawing to PNG/JPG, vector PDF (``.pdf``), or vector SVG (``.svg``)."""
     suffix = Path(out_path).suffix.lower()
+    if suffix != ".pdf" and (plot or stb_layers is not None):  # as `RenderRequest::validate_and_route` (#1303)
+        raise ValueError("InvalidArgs: " + ("plot requires full layout PDF output" if plot else "stb_layers requires plot"))
     if suffix == ".pdf":
+        _refuse(".pdf render", max_px=max_px is not None, max_kb=max_kb != 98)
         return _call_json(
             _rust_core.export_pdf_file, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
             theme=theme, bbox=bbox, font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
             plot=plot, stb_layers=None if stb_layers is None else json.dumps(stb_layers),
         )
     if suffix == ".svg":
+        _refuse(".svg render", max_kb=max_kb != 98, font_path=font_path is not None, coord_grid=coord_grid)
         return _call_json(
             _rust_core.export_svg_json, str(path), str(out_path), layout=layout, auto_rotate=auto_rotate,
             theme=theme, bbox=bbox, max_px=1600 if max_px is None else max_px, ctb_path=ctb_path,
@@ -165,7 +171,7 @@ def annotate(
 
 def import_pdf(pdf_path: str | Path, out_path: str | Path, **opts: Any) -> dict[str, Any]:
     """Materialize one vector PDF page into DWG/DXF (defaults: mode='recover', useSourceIdentity=True)."""
-    return cad_eval(f"return cad.importPdf({json.dumps(str(pdf_path))}, {json.dumps(str(out_path))}, {json.dumps(opts)});")["result"]
+    return _eval_result(f"return cad.importPdf({json.dumps(str(pdf_path))}, {json.dumps(str(out_path))}, {json.dumps(opts)});")
 
 __all__ = [
     "__version__", "_rust_core", "annotate", "audit", "build_id", "cad_eval", "clear_doc_cache",

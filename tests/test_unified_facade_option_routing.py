@@ -1,0 +1,133 @@
+"""Unified `measure()` / `render()` / `query()` never drop an option the chosen route cannot use (#1303).
+
+Each facade picks one Rust route by `rooms`/`loops`/`instances` or by the output suffix. An option
+that route never reads is refused with the kernel's own text (CLI / `cad.*` parity) instead of
+being dropped, which would return another area, picture or row set than the one asked for.
+"""
+import json
+from pathlib import Path
+
+import pytest
+
+ezdxf = pytest.importorskip("ezdxf")
+cadpeek = pytest.importorskip("cadpeek")
+
+ROOM = Path(__file__).parent / "fixtures" / "takeoff_bench" / "01_dimlfac10_unitless.dxf"
+
+
+@pytest.fixture(scope="module")
+def plan(tmp_path_factory):
+    path = tmp_path_factory.mktemp("facade") / "plan.dxf"
+    doc = ezdxf.new("R2013", units=4)
+    doc.blocks.new("DOOR").add_line((0, 0), (900, 0))
+    doc.blocks.new("WINDOW").add_line((0, 0), (1200, 0))
+    m = doc.modelspace()
+    m.add_blockref("DOOR", (0, 0))
+    m.add_blockref("DOOR", (5000, 0))
+    m.add_blockref("WINDOW", (0, 5000))
+    m.add_line((0, 0), (10000, 10000))
+    doc.saveas(path)
+    return path
+
+
+@pytest.mark.parametrize(("kwargs", "want"), [
+    ({"loops": True}, "rooms requires a single layout without other measurement modes"),
+    ({"min_area": 1e12}, "unknown field `min_area`"),
+    ({"gap_tol": 1.0}, "unknown field `gap_tol`"),
+    ({"include_nonplot_layers": True}, "unknown field `include_nonplot_layers`"),
+    ({"include_occluded": True}, "unknown field `include_occluded`"),
+    ({"source": "1F"}, "unknown field `source`"),
+])
+def test_rooms_hands_every_option_to_the_kernel(kwargs, want):
+    with pytest.raises(ValueError, match=want.replace("`", ".")):
+        cadpeek.measure(ROOM, rooms=True, **kwargs)
+
+
+def test_rooms_with_its_own_options_still_measures():
+    base = cadpeek.measure(ROOM, rooms=True)
+    assert base["ok"] and base["rooms_count"] == len(base["rooms"]) == 1
+    # Explicit defaults are not "set": they must not trip the refusal.
+    same = cadpeek.measure(ROOM, rooms=True, loops=False, min_area=0.0, include_occluded=False, limit=200)
+    assert same["rooms_total_area_m2"] == base["rooms_total_area_m2"]
+    bare = cadpeek.measure(ROOM, rooms=True, include_vertices=False, limit=1)
+    assert bare["rooms_count"] == 1
+
+
+def test_loops_refuses_source_and_keeps_its_filters():
+    with pytest.raises(ValueError, match="source conflicts with loops"):
+        cadpeek.measure(ROOM, loops=True, source="1F")
+    everything = cadpeek.measure(ROOM, loops=True)
+    nothing = cadpeek.measure(ROOM, loops=True, min_area=1e12)
+    assert everything["ok"] and nothing["ok"]
+    assert nothing.get("total_net_area", 0) <= everything.get("total_net_area", 0)
+
+
+@pytest.mark.parametrize("kwargs", [{"min_area": 5.0}, {"include_vertices": False}, {"limit": 5}])
+def test_stats_refuses_loop_only_options(kwargs):
+    with pytest.raises(ValueError, match=f"measure without loops/rooms does not support {next(iter(kwargs))}"):
+        cadpeek.measure(ROOM, **kwargs)
+
+
+def test_stats_accepts_its_own_options():
+    assert cadpeek.measure(ROOM, gap_tol=1.0, include_nonplot_layers=True)["ok"]
+
+
+@pytest.mark.parametrize(("name", "kwargs", "want"), [
+    ("a.png", {"plot": True}, "plot requires full layout PDF output"),
+    ("a.png", {"plot": True, "stb_layers": {"0": "Thin"}}, "plot requires full layout PDF output"),
+    ("a.jpg", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
+    ("a.svg", {"plot": True}, "plot requires full layout PDF output"),
+    ("a.svg", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
+    ("a.svg", {"coord_grid": True}, ".svg render does not support coord_grid"),
+    ("a.svg", {"font_path": "/nonexistent.ttf"}, ".svg render does not support font_path"),
+    ("a.svg", {"max_kb": 50}, ".svg render does not support max_kb"),
+    ("a.pdf", {"max_px": 500}, ".pdf render does not support max_px"),
+    ("a.pdf", {"max_kb": 50, "max_px": 500}, ".pdf render does not support max_px, max_kb"),
+    ("a.pdf", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
+])
+def test_render_refuses_options_its_output_cannot_use(tmp_path, name, kwargs, want):
+    out = tmp_path / name
+    with pytest.raises(ValueError, match=want.replace(".", r"\.")):
+        cadpeek.render(ROOM, out, **kwargs)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(("name", "kwargs"), [
+    ("a.png", {"coord_grid": True, "max_kb": 200, "max_px": 600}),
+    ("a.jpg", {"max_kb": 98, "plot": False}),
+    ("a.svg", {"max_px": 800, "coord_grid": False}),
+    ("a.pdf", {"coord_grid": True, "max_kb": 98}),
+])
+def test_render_keeps_options_its_output_uses(tmp_path, name, kwargs):
+    out = tmp_path / name
+    assert cadpeek.render(ROOM, out, **kwargs)["ok"]
+    assert out.is_file() and out.stat().st_size > 0
+
+
+def test_query_instances_matches_the_instance_kernel(plan):
+    from cadpeek import _rust_core
+
+    for py, core in [
+        (cadpeek.query(plan, instances=True), {}),
+        (cadpeek.query(plan, instances=True, block_name="DOOR", layers="0", limit=1, offset=1),
+         {"block_filter": "DOOR", "layer_filter": "0", "limit": 1, "offset": 1}),
+    ]:
+        want = json.loads(_rust_core.block_instances_file(str(plan), **{"limit": 500, **core}))
+        assert py == want
+    assert cadpeek.query(plan, instances=True, types=["insert"])["total"] == 3
+
+
+def test_query_instances_honors_counts_and_blocks(plan):
+    assert cadpeek.query(plan, instances=True, count_only=True)["total"] == 3
+    groups = cadpeek.query(plan, instances=True, group_by="block_name")["groups"]
+    assert {g["block_name"]: g["count"] for g in groups} == {"DOOR": 2, "WINDOW": 1}
+    assert cadpeek.query(plan, instances=True, include_blocks=True).get("blocks")
+
+
+@pytest.mark.parametrize(("kwargs", "want"), [
+    ({"types": ["LINE"]}, "query INSERT instances separately from expanded entity types"),
+    ({"source": "1F"}, "source conflicts with query filters"),
+])
+def test_query_instances_refuses_what_instances_cannot_use(plan, kwargs, want):
+    with pytest.raises(ValueError, match=want):
+        cadpeek.query(plan, instances=True, **kwargs)
