@@ -2009,6 +2009,9 @@ mod tests {
         let mut doc = CadDocument::new();
         let mut ds = DimStyle::new("SCALE_2_5".to_string());
         ds.dimlfac = 2.5;
+        // Block-less linear text follows the style's DIMZIN (#1146); suppress trailing zeros so
+        // this test keeps checking placeholders and DIMLFAC rather than zero padding.
+        ds.dimzin = 8;
         doc.dim_styles.add(ds).unwrap();
 
         // 1. Plain `<>` with dimlfac = 2.5 (40.0 * 2.5 = 100)
@@ -2171,6 +2174,7 @@ mod tests {
         doc.dim_styles.add(ds).unwrap();
         let mut dec = DimStyle::new("DEC");
         dec.dimlunit = 2;
+        dec.dimzin = 8;
         doc.dim_styles.add(dec).unwrap();
 
         let mut radius = acadrust::entities::DimensionRadius::new(

@@ -78,6 +78,9 @@ fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
 /// Canonical numeric formatter for dimension measurements (`#48`):
 /// rounds to 4 decimal places with trailing-zero / decimal-point stripping, snaps near-integers,
 /// normalizes `-0`, and returns `""` for non-finite (empty) measurements.
+///
+/// This is a style-free number formatter. Display text of a block-less linear dimension comes
+/// from its resolved `DimStyle` instead (see `effective_dim`, #1146).
 pub fn format_dimension_number(value: f64) -> String {
     if !value.is_finite() {
         return String::new();
@@ -293,12 +296,14 @@ fn format_dim_linear_units(
 
 /// Format a block-less non-angular dimension from its already-scaled numeric value and resolved
 /// `DimStyle` (DIMLUNIT/DIMDEC/DIMFRAC/DIMZIN/DIMDSEP/DIMRND/DIMPOST), without constructing or
-/// exploding a temporary `CadDocument`. Default decimal mode (`DIMLUNIT=2`) is handled by the
-/// caller's legacy path and never reaches this helper (#776).
-fn format_non_decimal_dimension_text(
+/// exploding a temporary `CadDocument`. Every `DIMLUNIT` family goes through here, the decimal
+/// ones (2, 6) included, so `query`/`inspect` show the same value the renderer draws (#776, #1146).
+/// An associative override (`A<>B`) wraps the formatted value the same way the renderer does.
+fn format_blockless_dimension_text(
     shown_numeric: f64,
     style: &acadrust::tables::DimStyle,
     dimpost_eff: &str,
+    override_clean: &str,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<String> {
     if !shown_numeric.is_finite() {
@@ -330,7 +335,14 @@ fn format_non_decimal_dimension_text(
     }
     let plain = decode_ctx.strip_mtext(&text, "");
     let trimmed = plain.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if override_clean.contains("<>") {
+        override_clean.replace("<>", trimmed)
+    } else {
+        trimmed.to_string()
+    })
 }
 
 pub fn effective_dim(
@@ -351,7 +363,7 @@ pub fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, dimlunit_eff, dimpost_from_header) =
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
         resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
@@ -401,18 +413,20 @@ pub fn effective_dim(
     let formatted_from_formula =
         resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
-    // Non-angular block-less dimensions whose style selects a non-decimal `DIMLUNIT` family
-    // (scientific/engineering/architectural/fractional) format from the resolved style so the
-    // shown value matches the renderer (#776). Angular dimensions use `DIMADEC`/`DIMAZIN`
-    // instead of `DIMLUNIT`, and the default decimal mode (2) keeps its long-standing
-    // trimmed-decimal behavior.
-    let formatted_non_decimal = if !angular
-        && blk_shown.is_empty()
-        && !is_explicit_override
-        && matches!(dimlunit_eff, 1 | 3 | 4 | 5)
-    {
+    // Non-angular block-less dimensions format from the resolved style (DIMRND, DIMDEC, DIMZIN,
+    // DIMDSEP, DIMLUNIT, DIMFRAC) so the shown value matches what the renderer draws for the same
+    // entity (#776, #1146). This covers every `DIMLUNIT`, the decimal families included, just as
+    // the renderer's formatter does. Angular dimensions use `DIMADEC`/`DIMAZIN` instead and keep
+    // the trimmed-number path below.
+    let formatted_from_style = if !angular && blk_shown.is_empty() && !is_explicit_override {
         let style = cad_kernel::entity_geom::dimension::resolve_dim_style(doc, d);
-        format_non_decimal_dimension_text(shown_numeric, &style, &dimpost_eff, &decode_ctx)
+        format_blockless_dimension_text(
+            shown_numeric,
+            &style,
+            &dimpost_eff,
+            &override_clean,
+            &decode_ctx,
+        )
     } else {
         None
     };
@@ -423,7 +437,7 @@ pub fn effective_dim(
         blk_shown.clone()
     } else if blk_shown.contains("<>") {
         resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
-    } else if let Some(formatted) = formatted_non_decimal {
+    } else if let Some(formatted) = formatted_from_style {
         formatted
     } else {
         formatted_from_formula
