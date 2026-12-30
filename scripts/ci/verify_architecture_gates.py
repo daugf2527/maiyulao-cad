@@ -1569,7 +1569,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
-    ("rust/crates/cad-scene-ir/src/hatch_table.rs", "build_var_width_quads"): 160,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
     ("rust/crates/cad-scene-ir/src/scale_metrics.rs", "resolve_m_per_cad_with_vote"): 474,
