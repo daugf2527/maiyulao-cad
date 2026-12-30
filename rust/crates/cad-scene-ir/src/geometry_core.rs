@@ -704,30 +704,11 @@ pub fn text_visual_corners_2d_with_font(
             (0.0, v_align_default, pt, est_w)
         }
     };
-    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
-    // Reversing the projected baseline for readability also swaps its ends.
-    // Keep the same physical anchor for left, center and right alignment.
-    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(t.normal).is_mirrored_2d();
-    let align_x = if mirrored { 1.0 - align_x } else { align_x };
-    let lx0 = -align_x * w;
-    let lx1 = (1.0 - align_x) * w;
-    let ly0 = -align_y * h;
-    let ly1 = (1.0 - align_y) * h;
-    let mir = if mirrored { -1.0 } else { 1.0 };
-    let (ux, uy) =
-        cad_kernel::transform::ocs_to_wcs_2d(t.normal, t.rotation.cos(), t.rotation.sin(), 0.0);
-    let ulen = ux.hypot(uy);
-    let (cr, sr) = if ulen > 1e-12 {
-        (mir * ux / ulen, mir * uy / ulen)
-    } else {
-        (t.rotation.cos(), t.rotation.sin())
-    };
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    let origin = cad_kernel::transform::ocs_to_wcs_2d(t.normal, anchor.x, anchor.y, anchor.z);
+    // Same readable frame as the rendered `PositionedText`: under a mirroring OCS the baseline
+    // turns around and the justification swaps, so the box stays on the true advance side.
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(t.normal, t.rotation);
+    Some(baseline.box_corners(origin, (align_x, align_y), (w, h)))
 }
 
 /// What the bounds of text need from its drawing: the styles and the decoder.
@@ -894,33 +875,8 @@ pub fn attrib_visual_corners_2d_with_font(
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
     };
-    let (ox, oy) = attrib_anchor_xy(att);
-    // Same readable-baseline reversal as TEXT (#1086): a mirrored OCS swaps the baseline ends.
-    let mirrored = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(att.normal).is_mirrored_2d();
-    let align_x = if mirrored { 1.0 - align_x } else { align_x };
-    let lx0 = -align_x * w;
-    let lx1 = (1.0 - align_x) * w;
-    let ly0 = -align_y * h;
-    let ly1 = (1.0 - align_y) * h;
-    let mir = if mirrored { -1.0 } else { 1.0 };
-    let (ux, uy) = cad_kernel::transform::ocs_to_wcs_2d(
-        att.normal,
-        att.rotation.cos(),
-        att.rotation.sin(),
-        0.0,
-    );
-    let ulen = ux.hypot(uy);
-    let (cr, sr) = if ulen > 1e-12 {
-        (mir * ux / ulen, mir * uy / ulen)
-    } else {
-        (att.rotation.cos(), att.rotation.sin())
-    };
-    Some([
-        (ox + lx0 * cr - ly0 * sr, oy + lx0 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly0 * sr, oy + lx1 * sr + ly0 * cr),
-        (ox + lx1 * cr - ly1 * sr, oy + lx1 * sr + ly1 * cr),
-        (ox + lx0 * cr - ly1 * sr, oy + lx0 * sr + ly1 * cr),
-    ])
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
+    Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
 }
 
 
@@ -3200,7 +3156,9 @@ mod leaf_bbox_tests {
         use acadrust::entities::{Dimension, DimensionArc, DimensionLinear};
         let bounds = |dim: Dimension| {
             let ent = EntityType::Dimension(Box::new(dim.clone()));
-            dimension_bounds_2d(&CadDocument::new(), &ent, &dim, |x, y| (x, y)).unwrap().unwrap()
+            dimension_bounds_2d(&CadDocument::new(), &ent, &dim, |x, y| (x, y))
+                .expect("complete dimension graphics")
+                .expect("dimension bounds")
         };
 
         let mut linear = DimensionLinear::new(
@@ -3593,8 +3551,9 @@ mod leaf_bbox_tests {
         m.height = 300.0;
         let doc = CadDocument::new();
         let source = TextSource { doc: &doc, decode: &decode_ctx };
-        assert!(mtext_visual_corners_2d(&m, source).unwrap().is_some());
-        assert!(mtext_visual_corners_2d_with_font(&m, source, "tssdeng.shx").unwrap().is_some());
+        assert!(mtext_visual_corners_2d(&m, source).expect("complete layout").is_some());
+        let with_font = mtext_visual_corners_2d_with_font(&m, source, "tssdeng.shx");
+        assert!(with_font.expect("complete layout").is_some());
         assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
 
         let mut att = acadrust::entities::AttributeEntity::default();
@@ -3604,6 +3563,91 @@ mod leaf_bbox_tests {
         assert!(attrib_visual_corners_2d(&att, &decode_ctx).is_some());
         assert!(attrib_visual_corners_2d_with_font(&att, &decode_ctx, "tssdeng.shx").is_some());
         assert_eq!(decode_ctx.snapshot_telemetry().0, 0);
+    }
+
+    /// `count` alternating colour runs; each `{\Cn;A}` group is one styled run.
+    fn styled_runs(count: usize) -> acadrust::entities::MText {
+        let value: String = (0..count).map(|i| if i % 2 == 0 { r"{\C1;A}" } else { r"{\C2;A}" }).collect();
+        acadrust::entities::MText::with_value(value, Vector3::ZERO).with_height(1.0)
+    }
+
+    fn assert_run_limit(result: Result<impl std::fmt::Debug, crate::CadError>, what: &str) {
+        let error = result.expect_err(what);
+        assert_eq!(error.code(), crate::error_classify::CadErrorCode::ResourceLimit, "{what}: {error}");
+        assert!(error.to_string().contains("MTEXT"), "{what}: {error}");
+    }
+
+    #[test]
+    fn mtext_corners_report_an_exhausted_run_budget_instead_of_a_prefix_extent() {
+        use crate::mtext_layout::MAX_RUNS;
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+
+        let empty = acadrust::entities::MText::with_value("", Vector3::ZERO).with_height(1.0);
+        assert_eq!(mtext_visual_corners_2d(&empty, source).expect("empty label is complete"), None);
+
+        // Exactly at the budget the layout is complete and has a real extent.
+        let at_limit = styled_runs(MAX_RUNS);
+        let corners = mtext_visual_corners_2d(&at_limit, source)
+            .expect("MAX_RUNS runs is a complete layout")
+            .expect("non-empty label has corners");
+        assert!(corners[1].0 > corners[0].0, "{corners:?}");
+        let entity = EntityType::MText(Box::new(at_limit));
+        assert!(entity_raw_bbox_2d_in_doc(&entity, source).expect("complete").is_some());
+
+        for count in [MAX_RUNS + 1, MAX_RUNS + MAX_RUNS / 2] {
+            let over = styled_runs(count);
+            assert_run_limit(mtext_visual_corners_2d(&over, source), "corners past the budget");
+            assert_run_limit(
+                mtext_visual_corners_2d_with_font(&over, source, "tssdeng.shx"),
+                "font-aware corners past the budget",
+            );
+            let entity = EntityType::MText(Box::new(over));
+            assert_run_limit(entity_raw_bbox_2d_in_doc(&entity, source), "leaf box past the budget");
+            // The estimate has no error channel: it must withhold the box, never shrink it.
+            let identity = crate::transform::Mat4::IDENTITY;
+            assert_eq!(leaf_entity_bbox_mat4(&entity, &identity, true, source), None, "{count} runs");
+        }
+    }
+
+    #[test]
+    fn dimension_graphics_past_the_child_limit_cannot_certify_an_extent() {
+        let handles: Vec<Handle> = (1..=MAX_DIMENSION_GRAPHICS_CHILDREN as u64 + 1).map(Handle::new).collect();
+        let at_limit = checked_dimension_children(&handles[..MAX_DIMENSION_GRAPHICS_CHILDREN])
+            .expect("the limit itself is accepted");
+        assert_eq!(at_limit.len(), MAX_DIMENSION_GRAPHICS_CHILDREN);
+        assert!(checked_dimension_children(&[]).expect("no children").is_empty());
+        let error = checked_dimension_children(&handles).expect_err("one child past the limit");
+        assert_eq!(error.code(), crate::error_classify::CadErrorCode::ResourceLimit, "{error}");
+        assert!(error.to_string().contains("DIMENSION"), "{error}");
+    }
+
+    #[test]
+    fn block_cache_drops_a_run_limited_definition_and_its_ancestors_only() {
+        use crate::mtext_layout::MAX_RUNS;
+        let mut doc = CadDocument::new();
+        let add_block = |doc: &mut CadDocument, name: &str, children: Vec<EntityType>| {
+            let mut br = BlockRecord::new(name);
+            for child in children {
+                br.entity_handles.push(doc.add_entity(child).expect("add child"));
+            }
+            doc.block_records.add(br).expect("add block record");
+        };
+        let line = EntityType::Line(Line::from_coords(10.0, 20.0, 0.0, 30.0, 40.0, 0.0));
+        add_block(&mut doc, "GOOD", vec![line.clone()]);
+        add_block(&mut doc, "AT_LIMIT", vec![EntityType::MText(Box::new(styled_runs(MAX_RUNS)))]);
+        add_block(&mut doc, "BAD", vec![line, EntityType::MText(Box::new(styled_runs(MAX_RUNS + 1)))]);
+        let insert = acadrust::entities::Insert::new("BAD", Vector3::new(100.0, 0.0, 0.0));
+        add_block(&mut doc, "OUTER", vec![EntityType::Insert(insert)]);
+
+        let layer_states = build_layer_states(&doc);
+        let boxes = compute_block_bboxes(&doc, &layer_states);
+        assert_eq!(boxes.get("GOOD").copied(), Some((10.0, 20.0, 30.0, 40.0)));
+        assert!(boxes.contains_key("AT_LIMIT"), "{boxes:?}");
+        // Neither the partial definition nor a block placing it may publish the LINE-only prefix.
+        assert!(!boxes.contains_key("BAD"), "{boxes:?}");
+        assert!(!boxes.contains_key("OUTER"), "{boxes:?}");
     }
 
     #[test]

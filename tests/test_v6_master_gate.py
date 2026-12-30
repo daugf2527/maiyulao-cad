@@ -397,6 +397,40 @@ def test_v6_17_r2018_multiline_attrib_embedded_mtext(tmp_path: Path):
     assert "\\P" not in joined and "\\f" not in joined
 
 
+def test_single_line_attrib_attdef_keep_literal_backslashes_like_text(tmp_path: Path):
+    # Single-line ATTRIB/ATTDEF decode like TEXT (only %%x, \U+, \M+): `\P` in a Windows
+    # path is not a paragraph break and `{\`/`\A1` are not MTEXT codes (#1219).
+    val = r"D:\Projects\P001\new\Asm{\x}\A1.dwg"
+    d = ezdxf.new("R2018")
+    bk = d.blocks.new("TB_PATH")
+    bk.add_attdef("PATH", (0, 0), dxfattribs={"height": 2.5})
+    bk.add_attdef("CPATH", (0, -10), text=val, dxfattribs={"height": 2.5, "flags": 2})
+    msp = d.modelspace()
+    att = msp.add_blockref("TB_PATH", (0, 0)).add_attrib("PATH", val, (0, 0), dxfattribs={"height": 2.5})
+    assert not att.has_embedded_mtext_entity
+    msp.add_text(val, dxfattribs={"height": 2.5, "insert": (0, -20)})
+    fp = tmp_path / "attrib_literal_backslash.dxf"
+    d.saveas(fp)
+
+    _, _, err, jq = _run_cli("query", fp, "--type", "ATTRIB,ATTDEF,TEXT", "--json")
+    texts = {}
+    for e in (jq or {}).get("entities") or []:
+        texts.setdefault(e["etype"], []).append(e.get("text"))
+    assert texts.get("TEXT") == [val], (texts, err)
+    # The variable ATTRIB and the constant ATTDEF the INSERT shows (extract_attdef_text).
+    assert texts.get("ATTRIB") == [val, val], texts
+
+    _, _, _, jt = _run_cli("query", fp, "--text", "Projects", "--json")
+    hits = {e["etype"] for e in (jt or {}).get("entities") or []}
+    assert {"ATTRIB", "TEXT"} <= hits, hits
+
+    _, _, _, ji = _run_cli("inspect", fp, "--json")
+    inspect_texts = [
+        t.get("text") for t in ((ji or {}).get("inspect") or {}).get("texts") or [] if t.get("type") == "ATTRIB"
+    ]
+    assert inspect_texts and all(t == val for t in inspect_texts), inspect_texts
+
+
 def test_v6_18_top_right_din_jis_three_line_table_and_2line_note(tmp_path: Path):
     # Top-right TB
     da = ezdxf.new("R2007")

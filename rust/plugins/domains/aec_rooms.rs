@@ -10,6 +10,9 @@
 //!    subtracts interior column/shaft islands via `scene_ir::polygon_difference_components`,
 //!    and binds interior room labels and `AxisGrid` engineering coordinates.
 
+#[cfg(test)]
+mod annotations;
+
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
     cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
@@ -196,6 +199,7 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_score: i32,
     xy: [f64; 2],
 }
 
@@ -215,10 +219,30 @@ fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 
     room_sample(&polygon).map(|p| [p.x() + origin[0], p.y() + origin[1]])
 }
 
+#[cfg(test)]
 fn is_room_name_candidate(s: &str) -> i32 {
+    room_label_score(s, LabelUse::Name(None))
+}
+
+enum LabelUse<'a> {
+    Name(Option<&'a cad_plugin_api::RoomLabelRules>),
+    PlanEvidence,
+}
+
+// A level or finish can support single-line room detection without
+// becoming the name of the room. Keep the original geometric gate.
+fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     let t = s.trim();
     if t.is_empty() || t.chars().count() > 24 {
         return -10;
+    }
+    // Project rules are explicit, so they run before the built-in shape heuristics
+    // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
+    // Never use a name preference to admit or discard room geometry.
+    if let LabelUse::Name(Some(rules)) = usage {
+        if let Some(prefer) = rules.name_preference(t) {
+            return if prefer { 100 } else { -5 };
+        }
     }
     // Reject pure numbers, dimensions, area strings like "12.5m2", or axis single letters
     if t.chars()
@@ -1293,7 +1317,7 @@ fn bind_room_texts_in_poly(
         if !point_in_poly(rt.xy, pts) {
             continue;
         }
-        let sc = is_room_name_candidate(&rt.text);
+        let sc = rt.name_score;
         let dist = (rt.xy[0] - anchor[0]).hypot(rt.xy[1] - anchor[1]);
         inside.push((rt, sc, dist));
     }
@@ -2044,10 +2068,9 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
-                    room_texts.push(RoomText {
-                        text: txt.to_string(),
-                        xy,
-                    });
+                    let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
+                    let name_score = room_label_score(txt, LabelUse::Name(rules));
+                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
                 }
             }
             continue;
@@ -2893,7 +2916,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| is_room_name_candidate(&rt.text) > 0)
+                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -4369,7 +4392,7 @@ fn extract_rooms_on_layers_with_budget(
             }) {
                 continue;
             }
-            let sc = is_room_name_candidate(&rt.text);
+            let sc = rt.name_score;
             let dist = (rt.xy[0] - centroid[0]).hypot(rt.xy[1] - centroid[1]);
             inside_texts.push((rt, sc, dist));
         }
@@ -5193,6 +5216,62 @@ mod tests {
             others: entities.len(),
             entities,
             unit_scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn an_elevation_note_keeps_single_line_room_geometry_without_naming_it() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        for (x0, y0, x1, y1) in [
+            (0., 0., 4000., 0.), (4000., 0., 4000., 3000.),
+            (4000., 3000., 0., 3000.), (0., 3000., 0., 0.),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0., x1, y1, 0.))).unwrap();
+        }
+        let report = |doc: &CadDocument| extract_virtual_rooms_from_doc(doc, "cell.dxf", "Model", false, None).unwrap();
+        assert!(report(&doc).virtual_rooms.is_empty());
+        let note = "LDH:2.450";
+        let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
+        doc.add_entity(EntityType::Text(text)).unwrap();
+        let original = report(&doc).virtual_rooms;
+        assert_eq!(original[0].name.as_deref(), Some(note));
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "cell.dxf", "Model", false, None, Some(&pack),
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].area_m2, Some(12.));
+        assert_eq!(rooms[0].labels, [note]);
+        assert_eq!(rooms[0].name, None);
+    }
+
+    #[test]
+    fn room_name_keeps_interior_annotations_only_as_labels() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 12240., 3240.), true, "WALL");
+        let notes = ["LDH:2.450", "下沉3公分", "蒸烤箱"];
+        for ((left, right), note) in [(0., 4000.), (4200., 8000.), (8200., 12000.)].into_iter().zip(notes) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let mut text = Text::with_value(note.to_owned(), at).with_height(200.);
+            text.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let pack = cad_plugin_api::RulePack::from_toml_str(
+            include_str!("../../../examples/room-labels.toml"),
+        ).unwrap();
+        let report = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "room_notes.dxf", "Model", false, None, Some(&pack),
+        ).unwrap();
+        assert_eq!(report.virtual_rooms.len(), notes.len());
+        for note in notes {
+            let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
+            assert_eq!(room.name, None, "{note}");
         }
     }
 

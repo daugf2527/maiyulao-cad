@@ -41,6 +41,38 @@ impl std::fmt::Debug for DocDecodeCtx {
     }
 }
 
+/// Text syntax AutoCAD applies to a host entity's stored value.
+///
+/// Only MTEXT and multiline attributes parse MTEXT codes (`\P`, `{\f…;}`, `\H…;`);
+/// single-line TEXT/ATTRIB/ATTDEF decode just `%%x`, `\U+` and `\M+`, so a backslash
+/// there is literal (Windows/UNC paths, FileName fields). The decoder is chosen from the
+/// host, never guessed from whether the value happens to contain `\P` or `{\`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostTextSyntax {
+    /// TEXT, single-line ATTRIB/ATTDEF: decoded with `DocDecodeCtx::decode_text`.
+    SingleLine,
+    /// MTEXT, multiline ATTRIB/ATTDEF: decoded with `DocDecodeCtx::strip_mtext`.
+    MText,
+}
+
+impl HostTextSyntax {
+    fn multiline(is_multiline: bool, has_embedded_mtext: bool) -> Self {
+        if is_multiline || has_embedded_mtext {
+            Self::MText
+        } else {
+            Self::SingleLine
+        }
+    }
+
+    pub fn of_attrib(att: &AttributeEntity) -> Self {
+        Self::multiline(att.is_multiline, att.embedded_mtext.is_some())
+    }
+
+    pub fn of_attdef(ad: &AttributeDefinition) -> Self {
+        Self::multiline(ad.is_multiline, ad.embedded_mtext.is_some())
+    }
+}
+
 /// Optional domain-registered hook for translating private-use font escape codes
 /// (e.g. structural rebar `.shx` glyphs `%%130..134`) without kernel-to-domain imports.
 pub type PrivatePuaDecoderFn = fn(
@@ -289,12 +321,25 @@ impl DocDecodeCtx {
         cad_kernel::mtext::plain_mtext(doc)
     }
 
+    /// Decode text stored in an entity with the syntax AutoCAD itself applies to that host.
+    pub fn decode_host_text(&self, raw: &str, font_name: &str, syntax: HostTextSyntax) -> String {
+        match syntax {
+            HostTextSyntax::MText => self.strip_mtext(raw, font_name),
+            HostTextSyntax::SingleLine => self.decode_text(raw, font_name),
+        }
+    }
+
     /// Resolve an entity's extension dictionary (`xdictionary -> ACAD_FIELD`) evaluated text if present.
+    ///
+    /// The evaluated value is decoded with the host entity's `syntax`, never guessed
+    /// from its content: a FileName field in a single-line TEXT/ATTRIB returns a literal
+    /// `C:\Projects\…` path whose `\P` is not a paragraph break.
     pub fn resolve_entity_field_text(
         &self,
         doc: &CadDocument,
         xdict: Option<Handle>,
         font_name: &str,
+        syntax: HostTextSyntax,
     ) -> Option<String> {
         let xd_h = xdict.filter(|h| !h.is_null())?;
         let ObjectType::Dictionary(xd) = doc.objects.get(&xd_h)? else {
@@ -317,11 +362,7 @@ impl DocDecodeCtx {
         if raw.trim().is_empty() {
             return None;
         }
-        let cleaned = if raw.contains("\\P") || raw.contains("{\\") {
-            self.strip_mtext(&raw, font_name)
-        } else {
-            self.decode_text(&raw, font_name)
-        };
+        let cleaned = self.decode_host_text(&raw, font_name, syntax);
         let trimmed = cleaned.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -329,16 +370,18 @@ impl DocDecodeCtx {
     /// Authoritative `AttributeEntity` text extractor (`V6-17`):
     /// 1. `xdictionary -> ACAD_FIELD` dynamic field value (if cached & non-empty)
     /// 2. R2018+ `att.embedded_mtext` (full multiline MTEXT payload, parsed via `strip_mtext`)
-    /// 3. Multiline / MTEXT-formatted `att.value` (`is_multiline` or contains `\P` / `{\`)
-    /// 4. Plain single-line `att.value` via `decode_text`.
+    /// 3. Multiline `att.value` (`is_multiline`) via `strip_mtext`
+    /// 4. Plain single-line `att.value` via `decode_text`: AutoCAD decodes only `%%x`,
+    ///    `\U+` and `\M+` there, so a literal `\P` (e.g. a Windows path) is kept verbatim.
     pub fn extract_attrib_text(
         &self,
         doc: &CadDocument,
         att: &AttributeEntity,
         font_name: &str,
     ) -> String {
+        let syntax = HostTextSyntax::of_attrib(att);
         if let Some(fld) =
-            self.resolve_entity_field_text(doc, att.common.xdictionary_handle, font_name)
+            self.resolve_entity_field_text(doc, att.common.xdictionary_handle, font_name, syntax)
         {
             if !fld.is_empty() && fld != "####" {
                 return fld;
@@ -358,7 +401,7 @@ impl DocDecodeCtx {
                 }
             }
         }
-        if att.is_multiline || att.value.contains("\\P") || att.value.contains("{\\") {
+        if syntax == HostTextSyntax::MText {
             let s = self.strip_mtext(&att.value, font_name);
             if !s.trim().is_empty() {
                 return s.trim().to_string();
@@ -375,8 +418,9 @@ impl DocDecodeCtx {
         font_name: &str,
         raw_fallback: &str,
     ) -> String {
+        let syntax = HostTextSyntax::of_attdef(ad);
         if let Some(fld) =
-            self.resolve_entity_field_text(doc, ad.common.xdictionary_handle, font_name)
+            self.resolve_entity_field_text(doc, ad.common.xdictionary_handle, font_name, syntax)
         {
             if !fld.is_empty() && fld != "####" {
                 return fld;
@@ -396,7 +440,7 @@ impl DocDecodeCtx {
                 }
             }
         }
-        if ad.is_multiline || raw_fallback.contains("\\P") || raw_fallback.contains("{\\") {
+        if syntax == HostTextSyntax::MText {
             let s = self.strip_mtext(raw_fallback, font_name);
             if !s.trim().is_empty() {
                 return s.trim().to_string();
@@ -422,7 +466,7 @@ fn resolve_field_handle_recursive_inner(
     }
     let res = match doc.objects.get(&handle) {
         Some(ObjectType::Field(_)) | Some(ObjectType::FieldList(_)) => {
-            crate::resolve_field_object_text(doc, handle, depth)
+            crate::text_decode::resolve_field_object_raw_text(doc, handle, depth)
         }
         Some(ObjectType::Dictionary(d)) => {
             if let Some(fh) = d.get("TEXT") {
@@ -473,4 +517,96 @@ pub fn decode_cad_text_with_registry(
 #[allow(dead_code)]
 pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding) -> String {
     cad_kernel::mtext::preprocess_mtext_for_acadrust(raw, legacy_encoding)
+}
+
+#[cfg(test)]
+mod host_text_syntax_tests {
+    use super::*;
+    use acadrust::objects::{Dictionary, Field};
+
+    /// Literal backslashes AutoCAD keeps verbatim in single-line text: `\P`, `\n`, a
+    /// `{\` brace and an unterminated `\A`-style code.
+    const PATH: &str = r"D:\Projects\P001\new\Asm{\x}\A1.dwg";
+
+    fn ctx(doc: &CadDocument) -> Arc<DocDecodeCtx> {
+        DocDecodeCtx::from_doc(doc, None)
+    }
+
+    /// Attach an `ACAD_FIELD` whose cached value is `value` and return the xdictionary.
+    fn field_xdict(doc: &mut CadDocument, value: &str) -> Handle {
+        let field_h = doc.allocate_handle();
+        let xdict_h = doc.allocate_handle();
+        let mut field = Field::default();
+        field.handle = field_h;
+        field.owner = xdict_h;
+        field.evaluator_id = "AcVar".into();
+        field.code = r"%<\AcVar Filename>%".into();
+        field.value_string = value.into();
+        doc.objects.insert(field_h, ObjectType::Field(Box::new(field)));
+        let mut xdict = Dictionary::new();
+        xdict.handle = xdict_h;
+        xdict.entries.push(("ACAD_FIELD".into(), field_h));
+        doc.objects.insert(xdict_h, ObjectType::Dictionary(xdict));
+        xdict_h
+    }
+
+    #[test]
+    fn single_line_attrib_keeps_literal_backslashes_like_text() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let att = AttributeEntity::new("PATH".into(), PATH.into());
+        assert_eq!(HostTextSyntax::of_attrib(&att), HostTextSyntax::SingleLine);
+        let got = c.extract_attrib_text(&doc, &att, "");
+        assert_eq!(got, c.decode_text(PATH, "").trim(), "ATTRIB must decode like TEXT");
+        assert_eq!(got, PATH);
+    }
+
+    #[test]
+    fn single_line_attrib_still_decodes_single_line_escapes() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let att = AttributeEntity::new("D".into(), r"%%c70\U+00B1\P".into());
+        assert_eq!(c.extract_attrib_text(&doc, &att, ""), "Ø70±\\P");
+    }
+
+    #[test]
+    fn multiline_attrib_and_attdef_still_parse_mtext_codes() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let mut att = AttributeEntity::new("NOTE".into(), r"{\fSimHei;LINE1}\PLINE2".into());
+        att.is_multiline = true;
+        assert_eq!(HostTextSyntax::of_attrib(&att), HostTextSyntax::MText);
+        assert_eq!(c.extract_attrib_text(&doc, &att, ""), "LINE1\nLINE2");
+
+        let mut ad = AttributeDefinition::new("NOTE".into(), String::new(), att.value.clone());
+        ad.is_multiline = true;
+        assert_eq!(c.extract_attdef_text(&doc, &ad, "", &ad.default_value), "LINE1\nLINE2");
+    }
+
+    #[test]
+    fn single_line_attdef_keeps_literal_backslashes() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let ad = AttributeDefinition::new("PATH".into(), String::new(), PATH.into());
+        assert_eq!(HostTextSyntax::of_attdef(&ad), HostTextSyntax::SingleLine);
+        assert_eq!(c.extract_attdef_text(&doc, &ad, "", &ad.default_value), PATH);
+    }
+
+    #[test]
+    fn field_value_is_decoded_with_the_host_syntax() {
+        let mut doc = CadDocument::new();
+        let path_xd = field_xdict(&mut doc, PATH);
+        let mtext_xd = field_xdict(&mut doc, r"A\PB");
+        let c = ctx(&doc);
+        let single =
+            c.resolve_entity_field_text(&doc, Some(path_xd), "", HostTextSyntax::SingleLine);
+        assert_eq!(single.as_deref(), Some(PATH), "FileName field in TEXT/ATTRIB is literal");
+        let mtext =
+            c.resolve_entity_field_text(&doc, Some(mtext_xd), "", HostTextSyntax::MText);
+        assert_eq!(mtext.as_deref(), Some("A\nB"), "an MTEXT host still breaks paragraphs");
+
+        let mut att = AttributeEntity::new("FILE".into(), "####".into());
+        att.common.xdictionary_handle = Some(path_xd);
+        assert_eq!(c.extract_attrib_text(&doc, &att, ""), PATH);
+    }
 }

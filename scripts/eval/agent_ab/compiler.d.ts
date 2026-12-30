@@ -475,6 +475,8 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
