@@ -221,7 +221,8 @@ impl Batch {
     }
     /// The session writes two ordered runs. Restore receipt order before appending operations.
     pub(super) fn restore_input_order(&mut self) {
-        self.created.sort_unstable_by_key(|row| row.0);
+        // Stable: the parts of one request (a center mark's lines) keep their order.
+        self.created.sort_by_key(|row| row.0);
     }
 
     pub(super) fn created_handles(&self) -> Vec<Handle> {

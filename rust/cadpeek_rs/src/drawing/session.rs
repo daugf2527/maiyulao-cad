@@ -1123,27 +1123,36 @@ impl NativeDrawingBuilder {
         );
     }
 
-    /// Each item appends one Model handle. Merge the two ordered runs before
-    /// operations, so an explicit draw_order still sees the script's initial stack.
-    fn restore_model_order(&mut self) -> Result<(), CadError> {
+    /// Each immediate item appends one Model handle; deferred item `i` appended
+    /// `counts[i]` (a center mark is up to six lines). Merge the two ordered runs
+    /// before operations, so an explicit draw_order still sees the script's initial stack.
+    fn restore_model_order(&mut self, counts: &[usize]) -> Result<(), CadError> {
         let n = self.immediate_count;
+        if counts.len() != self.deferred_after.len() {
+            return Err(CadError::runtime("unexpected deferred item count while restoring draw order"));
+        }
         if self.deferred_after.first().is_none_or(|&at| at == n) {
             return Ok(());
         }
         let model = self.doc.block_records.get_mut("*Model_Space")
             .ok_or_else(|| CadError::runtime("missing Model"))?;
         let handles = &mut model.entity_handles;
-        if handles.len() != n + self.deferred_after.len() {
+        let total: usize = counts.iter().sum();
+        if handles.len() != n + total {
             return Err(CadError::runtime("unexpected Model handle count while restoring draw order"));
         }
         // Move each intervening run only once. Copy just the deferred suffix,
         // leaving all entity handles, references and source-line indices intact.
+        // A deferred item's handles stay together as one contiguous run.
         self.batch.restore_input_order();
         let deferred = handles[n..].to_vec();
         let mut end = n;
-        for (i, &start) in self.deferred_after.iter().enumerate().rev() {
-            handles.copy_within(start..end, start + i + 1);
-            handles[start + i] = deferred[i];
+        let mut before = total;
+        for (&start, &count) in self.deferred_after.iter().zip(counts).rev() {
+            before -= count;
+            let at = start + before;
+            handles.copy_within(start..end, at + count);
+            handles[at..at + count].copy_from_slice(&deferred[before..before + count]);
             end = start;
         }
         Ok(())
@@ -1170,15 +1179,21 @@ impl NativeDrawingBuilder {
             properties::linetypes(&mut self.doc, lts)?;
         }
         let deferred = std::mem::take(&mut self.deferred);
+        let model_len = |doc: &CadDocument| {
+            doc.block_records.get("*Model_Space").map_or(0, |m| m.entity_handles.len())
+        };
+        let mut counts = Vec::with_capacity(deferred.len());
         for (i, item) in deferred.iter().cloned().enumerate() {
             crate::cache_version::check_cancelled()?;
             // Dimension references use the input index, including earlier immediate items.
             let idx = self.deferred_after[i] + i;
+            let len = model_len(&self.doc);
             self.batch
                 .add(&mut self.doc, item, idx)
                 .map_err(|e| format!("entities[{idx}]: {e}"))?;
+            counts.push(model_len(&self.doc).saturating_sub(len));
         }
-        self.restore_model_order().map_err(String::from)?;
+        self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
         let base_op = self.batch.created_count();
         self.batch
@@ -1305,6 +1320,92 @@ mod tests {
             b.clone().save(&path(file), None).unwrap();
             assert_eq!(order(file), expected);
         }
+    }
+
+    /// Model draw order as (kind, start x, start y), so each center-mark line is told apart.
+    fn model_order(path: &str) -> Vec<(&'static str, i64, i64)> {
+        let doc = acadrust::DxfReader::from_file(path).unwrap().read().unwrap();
+        doc.block_records.get("*Model_Space").unwrap().entity_handles.iter()
+            .map(|h| match doc.get_entity(*h).unwrap() {
+                EntityType::Line(l) => ("line", l.start.x.round() as i64, l.start.y.round() as i64),
+                EntityType::Circle(c) => ("circle", c.center.x.round() as i64, c.center.y.round() as i64),
+                EntityType::LwPolyline(_) => ("polyline", 0, 0),
+                EntityType::Dimension(_) => ("dimension", 0, 0),
+                _ => ("other", 0, 0),
+            }).collect()
+    }
+
+    /// #1270: a center mark is one deferred item with up to six Model handles.
+    /// Every line stays together at the script position, before later immediates.
+    #[test]
+    fn streamed_save_keeps_multi_handle_center_mark_between_immediates() {
+        let cases = [
+            // The center mark sits between immediate entities (six lines: radius > |size|).
+            json!([
+                {"type":"polyline", "closed":true, "points":[[0,0],[6000,0],[6000,4000],[0,4000]]},
+                {"type":"circle", "center":[1500,2000], "radius":300},
+                {"type":"center_mark", "center":[1500,2000], "radius":300, "size":-60},
+                {"type":"line", "from":[0,2000], "to":[6000,2000]}
+            ]),
+            // A dimension forces the merge and a two-line center mark ends the script.
+            json!([
+                {"type":"line", "from":[0,0], "to":[6000,0]},
+                {"type":"dimension", "axis":"x", "from":[0,0], "to":[6000,0], "offset":-500},
+                {"type":"line", "from":[0,100], "to":[6000,100]},
+                {"type":"center_mark", "center":[3000,2000], "radius":300, "size":60}
+            ]),
+            // Two center marks and a dimension interleaved with immediates.
+            json!([
+                {"type":"center_mark", "center":[100,100], "radius":50, "size":-5},
+                {"type":"line", "from":[0,1], "to":[9,1]},
+                {"type":"dimension", "axis":"x", "from":[0,1], "to":[9,1], "offset":5},
+                {"type":"line", "from":[0,2], "to":[9,2]},
+                {"type":"center_mark", "center":[200,200], "radius":50, "size":5},
+                {"type":"circle", "center":[7,7], "radius":3}
+            ]),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        for (c, entities) in cases.iter().enumerate() {
+            let spec = json!({"units":"mm", "entities": entities});
+            let ordinary = path(&format!("ordinary{c}.dxf"));
+            super::super::create(&spec, &ordinary).unwrap();
+            let expected = model_order(&ordinary);
+            for size in [1, 2, entities.as_array().unwrap().len()] {
+                let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+                for chunk in entities.as_array().unwrap().chunks(size) {
+                    b.push_chunk(chunk.to_vec()).unwrap();
+                }
+                let out = path(&format!("streamed{c}_{size}.dxf"));
+                b.save(&out, None).unwrap_or_else(|e| panic!("case {c} chunk {size}: {e}"));
+                assert_eq!(model_order(&out), expected, "case {c} chunk {size}");
+            }
+        }
+        // The first case writes all six center-mark lines between the circle and the last line.
+        let first = model_order(&path("streamed0_1.dxf"));
+        assert_eq!(first.len(), 9);
+        assert_eq!(first[1], ("circle", 1500, 2000));
+        assert!(first[2..8].iter().all(|e| e.0 == "line" && *e != ("line", 0, 2000)));
+        assert_eq!(first[8], ("line", 0, 2000));
+    }
+
+    #[test]
+    fn restore_model_order_rejects_counts_that_do_not_match_model() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.push_chunk(vec![
+            json!({"type":"center_mark", "center":[0,0], "radius":10, "size":-1}),
+            json!({"type":"line", "from":[0,0], "to":[1,0]}),
+        ])
+        .unwrap();
+        // The deferred item was not added: the Model holds only the immediate line.
+        let err = b.restore_model_order(&[6]).unwrap_err();
+        assert!(err.message().contains("unexpected Model handle count"), "{}", err.message());
+        let err = b.restore_model_order(&[]).unwrap_err();
+        assert!(err.message().contains("unexpected deferred item count"), "{}", err.message());
+        let model = |b: &NativeDrawingBuilder| b.doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
+        let before = model(&b);
+        assert!(b.restore_model_order(&[6]).is_err());
+        assert_eq!(model(&b), before);
     }
 
     #[test]
