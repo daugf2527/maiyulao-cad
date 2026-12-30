@@ -1263,7 +1263,7 @@ pub struct NormalizedScene {
     pub(super) unknown_underlay_extents: usize,
     // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
-    /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
+    /// Host-only dimension samples in world coordinates for `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
     pub(super) query_enrich: Option<Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
