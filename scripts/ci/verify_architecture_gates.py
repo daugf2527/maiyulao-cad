@@ -2170,6 +2170,118 @@ def check_public_repo_hygiene(repo_root: Path = REPO) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Governance roster <-> CODEOWNERS consistency & bus factor (#1215)
+# ---------------------------------------------------------------------------
+# `GOVERNANCE.md` is the single source of truth for who may review and who may
+# release. GitHub silently ignores a CODEOWNERS owner without access and a
+# pattern that matches nothing, so drift between the two files would quietly
+# put review back on one person. This gate keeps them in lockstep and reports
+# (as a notice, never a failure) when the bus-factor target is not yet met:
+# staffing is an owner decision, not something CI can fix.
+GOVERNANCE_FILE = "GOVERNANCE.md"
+CODEOWNERS_FILE = ".github/CODEOWNERS"
+GOVERNANCE_ROLES = ("contributor", "reviewer", "maintainer", "releaser", "owner")
+_GOVERNANCE_REVIEW_ROLES = frozenset({"reviewer", "maintainer", "releaser", "owner"})
+_GOVERNANCE_RELEASE_ROLES = frozenset({"releaser", "owner"})
+_GOVERNANCE_ROSTER_BEGIN = "<!-- governance-roster:begin -->"
+_GOVERNANCE_ROSTER_END = "<!-- governance-roster:end -->"
+_GH_HANDLE_RE = re.compile(r"^@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:/[A-Za-z0-9._-]+)?$")
+# Paths whose owners can ship a release: only `releaser`/`owner` may own them.
+_GOVERNANCE_RELEASE_PATHS = (
+    "/.github/", "/scripts/", "/packaging/", "/npm/", "/Formula/",
+    "/install.sh", "/install.ps1", "/server.json",
+)
+MIN_NON_OWNER_REVIEWERS = 2
+MIN_NON_OWNER_RELEASERS = 1
+
+
+def parse_governance_roster(text: str) -> tuple[dict[str, str], list[str]]:
+    """Return ({lowercased @handle: role}, errors) from the marked roster table."""
+    if _GOVERNANCE_ROSTER_BEGIN not in text or _GOVERNANCE_ROSTER_END not in text:
+        return {}, [f"[P2-GOVERNANCE] {GOVERNANCE_FILE} is missing the governance-roster begin/end markers"]
+    block = text.split(_GOVERNANCE_ROSTER_BEGIN, 1)[1].split(_GOVERNANCE_ROSTER_END, 1)[0]
+    roster: dict[str, str] = {}
+    errors: list[str] = []
+    for line in block.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 2 or not cells[0].startswith("@"):
+            continue  # header / separator / prose
+        handle, role = cells[0], cells[1].strip("`").strip()
+        if not _GH_HANDLE_RE.match(handle):
+            errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster has malformed GitHub handle `{handle}`")
+        elif role not in GOVERNANCE_ROLES:
+            errors.append(
+                f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster role `{role}` for {handle} "
+                f"is not one of {', '.join(GOVERNANCE_ROLES)}"
+            )
+        elif handle.lower() in roster:
+            errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster lists {handle} more than once")
+        else:
+            roster[handle.lower()] = role
+    if not roster and not errors:
+        errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster is empty")
+    if roster and "owner" not in roster.values():
+        errors.append(f"[P2-GOVERNANCE] {GOVERNANCE_FILE} roster must name at least one `owner`")
+    return roster, errors
+
+
+def parse_codeowners(text: str) -> list[tuple[int, str, list[str]]]:
+    """Return (line_no, pattern, owners) for every rule line of a CODEOWNERS file."""
+    rules: list[tuple[int, str, list[str]]] = []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        rules.append((ln, parts[0], parts[1:]))
+    return rules
+
+
+def _codeowners_pattern_missing(repo_root: Path, pattern: str) -> bool:
+    # Only anchored, glob-free patterns name one concrete path we can verify.
+    if not pattern.startswith("/") or any(ch in pattern for ch in "*?["):
+        return False
+    rel = pattern.strip("/")
+    return bool(rel) and not (repo_root / rel).exists()
+
+
+def check_governance(repo_root: Path = REPO, notices: list[str] | None = None) -> list[str]:
+    gov_path = repo_root / GOVERNANCE_FILE
+    owners_path = repo_root / CODEOWNERS_FILE
+    if not gov_path.is_file():
+        return [f"[P2-GOVERNANCE] {GOVERNANCE_FILE} does not exist (roles, roster and release backup must be public)"]
+    if not owners_path.is_file():
+        return [f"[P2-GOVERNANCE] {CODEOWNERS_FILE} does not exist"]
+    roster, errors = parse_governance_roster(gov_path.read_text(encoding="utf-8"))
+    for ln, pattern, owners in parse_codeowners(owners_path.read_text(encoding="utf-8")):
+        where = f"{CODEOWNERS_FILE}:{ln}"
+        if _codeowners_pattern_missing(repo_root, pattern):
+            errors.append(f"[P2-GOVERNANCE] {where} pattern `{pattern}` matches no path (GitHub ignores it silently)")
+        release_path = pattern.startswith(_GOVERNANCE_RELEASE_PATHS)
+        for owner in owners:
+            role = roster.get(owner.lower())
+            if role is None:
+                errors.append(f"[P2-GOVERNANCE] {where} owner `{owner}` is not registered in the {GOVERNANCE_FILE} roster")
+            elif role not in _GOVERNANCE_REVIEW_ROLES:
+                errors.append(f"[P2-GOVERNANCE] {where} owner `{owner}` has role `{role}` and cannot be a required reviewer")
+            elif release_path and role not in _GOVERNANCE_RELEASE_ROLES:
+                errors.append(
+                    f"[P2-GOVERNANCE] {where} release path `{pattern}` may only be owned by `releaser`/`owner`, "
+                    f"not `{owner}` (`{role}`)"
+                )
+    if notices is not None and roster:
+        reviewers = sum(1 for r in roster.values() if r in _GOVERNANCE_REVIEW_ROLES and r != "owner")
+        releasers = sum(1 for r in roster.values() if r == "releaser")
+        if reviewers < MIN_NON_OWNER_REVIEWERS or releasers < MIN_NON_OWNER_RELEASERS:
+            notices.append(
+                f"[P2-GOVERNANCE] bus factor below target (#1215): {reviewers} non-owner reviewer(s) "
+                f"(target >= {MIN_NON_OWNER_REVIEWERS}), {releasers} non-owner releaser(s) "
+                f"(target >= {MIN_NON_OWNER_RELEASERS}); see {GOVERNANCE_FILE}"
+            )
+    return errors
+
+
+# ---------------------------------------------------------------------------
 # Browser portability of the embedded JS/TS VM (#783)
 # ---------------------------------------------------------------------------
 # `wasm32-unknown-unknown` has no operating system. Rather than removing the
@@ -2622,6 +2734,7 @@ def check_p2_standards_ratchets(
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
+    errors.extend(check_governance(repo_root, notices=notices))
     errors.extend(check_wasm_portable_vm(repo_root))
     return errors
 

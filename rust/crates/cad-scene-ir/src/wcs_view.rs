@@ -6,10 +6,7 @@
 //! (`.insertion_point`, `.alignment_point`, `.text_middle_point`, `.start_angle`, `.end_angle`,
 //! `.center`, `.first_corner`, etc.), eliminating `#12`-class OCS/WCS drift by construction.
 
-use acadrust::entities::{
-    Arc, AttributeEntity, Text, TextHorizontalAlignment, TextVerticalAlignment,
-};
-use acadrust::Vector3;
+use acadrust::entities::{Arc, AttributeEntity, Text, TextHorizontalAlignment};
 
 use crate::geometry_core::attrib_anchor_wcs;
 use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
@@ -17,39 +14,24 @@ use cad_kernel::transform::{ocs_to_wcs_2d, Mat4};
 /// Convert `TEXT` visual anchor (honoring horizontal/vertical alignment) from OCS to WCS.
 #[inline]
 pub fn text_visual_anchor_wcs(t: &Text) -> [f64; 2] {
-    let ap_valid = t.alignment_point.filter(|ap| {
-        ap.x.abs() > 1e-12
-            || ap.y.abs() > 1e-12
-            || (t.insertion_point.x.abs() <= 1e-12 && t.insertion_point.y.abs() <= 1e-12)
-    });
-    let pt = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => ap_valid.unwrap_or(t.insertion_point),
-        TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit => {
-            if let Some(ap) = ap_valid {
-                Vector3::new(
-                    0.5 * (t.insertion_point.x + ap.x),
-                    0.5 * (t.insertion_point.y + ap.y),
-                    t.insertion_point.z,
-                )
-            } else {
-                t.insertion_point
-            }
+    // Fit and Aligned use the baseline midpoint for domain analysis. Other
+    // alignments have the same anchor as query, inspect and rendering.
+    if matches!(
+        t.horizontal_alignment,
+        TextHorizontalAlignment::Aligned | TextHorizontalAlignment::Fit
+    ) {
+        if let Some(ap) = t.alignment_point {
+            let start = t.insertion_point;
+            let (x, y) = ocs_to_wcs_2d(
+                t.normal,
+                0.5 * (start.x + ap.x),
+                0.5 * (start.y + ap.y),
+                start.z,
+            );
+            return [x, y];
         }
-        _ => {
-            if matches!(
-                t.vertical_alignment,
-                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-            ) {
-                ap_valid.unwrap_or(t.insertion_point)
-            } else {
-                t.insertion_point
-            }
-        }
-    };
-    let (wx, wy) = ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z);
-    [wx, wy]
+    }
+    crate::text_anchor_ocs(t).into()
 }
 
 /// Convert `ATTRIB` visual anchor from OCS to WCS.
@@ -74,6 +56,7 @@ pub fn project_arc_poly_wcs(a: &Arc, steps: impl Fn(f64, f64) -> usize) -> Vec<[
 
 #[cfg(test)]
 mod tests {
+    use acadrust::Vector3;
     use super::*;
 
     #[test]

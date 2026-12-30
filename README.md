@@ -111,6 +111,10 @@ AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence ·
 
 </details>
 
+## Used by
+
+- <a href="https://tzrender.com/"><img src="assets/tzrender.png" width="24" height="24" alt="TZrender" align="absmiddle" /></a> **[TZrender](https://tzrender.com/)**
+
 ## Acknowledgments
 
 Thank you to the **1,000+ engineers and developers** who have starred and supported `maiyulao-cad`!

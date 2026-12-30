@@ -267,6 +267,11 @@ fn length(
     let closed = parts.iter().any(|e| matches!(e, EntityType::Solid(_)));
     let horizontal = style.dimtih && (old.axis.y != 0. || new.axis.y != 0.);
     if !rigid {
+        // The cached zigzag is not one of the bars the frame below knows how to
+        // move or rebuild: a non-rigid follow would drop it or misplace it.
+        if crate::drawing::dim_jog::position(dim).is_some() {
+            return Err("a jogged dimension follows only a rigid move of both witnesses".into());
+        }
         if style.dimalt
             || style.dimtol
             || style.dimlim
@@ -299,6 +304,7 @@ fn length(
     }
     if rigid {
         dim.set_definition_point(def + delta);
+        crate::drawing::dim_jog::carry(dim, |at| at + delta).map_err(|e| e.message().to_owned())?;
         for e in parts {
             e.translate(delta)
         }
