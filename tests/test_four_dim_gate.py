@@ -19,6 +19,7 @@ from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_p
 from four_dim_metrics import (
     CorpusItem,
     Tally,
+    added_handles_from_receipt,
     classify_cad_file,
     discover_tiered_corpus,
     line_art_similarity,
@@ -288,6 +289,62 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 with self.subTest(change=change):
                     other = oda_strict_compare_pair(before, export(root / "other.dxf", 0xE8F, **change), set())
                     self.assertEqual((other["strict_clean"], other["code_360_dict_drift"]), (False, 1))
+
+    def test_oda_comparison_skips_the_objects_the_export_moved_past_added_entities_1306(self) -> None:
+        """Added entities take the handles the export gave its own objects, which then move (#1306)."""
+        def pairs(*tags: object) -> str:
+            return "".join(f"{code}\n{value}\n" for code, value in zip(tags[::2], tags[1::2]))
+
+        def export(path: Path, first: int, *, added: bool = False, layer: str = "0", points_at: str = "") -> Path:
+            notes, record, other = (f"{first + i:X}" for i in range(3))
+            entities = pairs(0, "LINE", 5, "50", 102, "{ACAD_XDICTIONARY", 360, points_at or notes, 102, "}")
+            entities += pairs(330, "1F", 100, "AcDbEntity", 8, layer)
+            if added:
+                entities += pairs(0, "CIRCLE", 5, "100", 330, "1F", 100, "AcDbEntity", 8, "0")
+                entities += pairs(0, "LINE", 5, "101", 330, "1F", 100, "AcDbEntity", 8, "0")
+            path.write_text(
+                pairs(0, "SECTION", 2, "TABLES", 0, "LAYER", 5, "10", 2, "0", 0, "ENDSEC")
+                + pairs(0, "SECTION", 2, "ENTITIES")
+                + entities
+                + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
+                + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
+                + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
+                + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
+                + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
+                + pairs(0, "SCALE", 5, other, 330, "C", 100, "AcDbScale", 300, "1:1")
+                + pairs(0, "ENDSEC", 0, "EOF"),
+                encoding="utf-8",
+            )
+            return path
+
+        self.assertEqual(
+            added_handles_from_receipt(
+                {"changes": [{"op": "add", "handle_hex": "100"}, {"op": "add", "handle_hex": "101"}, {"op": "move", "handle_hex": "50"}]}
+            ),
+            {"100", "101"},
+        )
+        self.assertEqual(added_handles_from_receipt({"entities_created": 2}), set())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            before = export(root / "before.dxf", 0x100)
+            after = export(root / "after.dxf", 0x102, added=True)
+            clean = oda_strict_compare_pair(before, after, {"100", "101"})
+            self.assertTrue(clean["strict_clean"], clean)
+            self.assertEqual(clean["shared_handles_checked"], 4)
+            # Without the added handles the moved objects of the export look retyped and repointed.
+            blind = oda_strict_compare_pair(before, after, set())
+            self.assertFalse(blind["strict_clean"])
+            self.assertGreater(blind["untouched_retyped_or_layer_drift"] + blind["code_360_dict_drift"], 0)
+            for change, field in (
+                ({"layer": "A-WALL"}, "untouched_retyped_or_layer_drift"),
+                ({"points_at": "60"}, "code_360_dict_drift"),
+                ({"points_at": "103"}, "code_360_dict_drift"),
+                ({"points_at": "104"}, "code_360_dict_drift"),
+            ):
+                with self.subTest(change=change):
+                    moved = export(root / "moved.dxf", 0x102, added=True, **change)
+                    other = oda_strict_compare_pair(before, moved, {"100", "101"})
+                    self.assertEqual((other["strict_clean"], other[field]), (False, 1), other)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
