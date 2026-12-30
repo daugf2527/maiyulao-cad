@@ -870,3 +870,28 @@ fn polyline_widths_are_kept_by_every_save() {
         assert_eq!(pairs, [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]], "{file}");
     }
 }
+
+#[test]
+fn dimension_references_use_input_indices_even_after_an_immediate_line() {
+    use acadrust::entities::{Dimension, EntityType};
+    let ws = workspace();
+    let receipt = run(ws.path(), r#"
+        const d = new cad.Drawing();
+        d.raw({type:"dimension", axis:"x", from:[0,0], to:[100,0], offset:20});
+        d.raw({type:"dimension", axis:"x", from:[200,0], to:[300,0], offset:30});
+        d.line(0,0,400,0);
+        d.raw({type:"dimension", continue_from:1, to:[500,0]});
+        d.raw({type:"dimension", baseline_from:0, to:[600,0], offset:60});
+        d.save("chain.dxf", {include_entities:true}).entities.map(e => [e.index, e.type]);
+    "#);
+    assert_eq!(receipt, json!([[0,"dimension"],[1,"dimension"],[2,"line"],[3,"dimension"],[4,"dimension"]]));
+    let path = ws.path().join("chain.dxf");
+    let doc = DxfReader::from_file(path).unwrap().read().unwrap();
+    let dims: Vec<_> = doc.entities().filter_map(|e| {
+        let EntityType::Dimension(dim) = e else { return None };
+        let Dimension::Linear(d) = dim.as_ref() else { return None };
+        Some((d.first_point.x, d.second_point.x, d.definition_point.y))
+    }).collect();
+    assert!(dims.contains(&(300., 500., 30.)), "{dims:?}");
+    assert!(dims.contains(&(0., 600., 60.)), "{dims:?}");
+}
