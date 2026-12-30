@@ -37,9 +37,12 @@ afterEach(async () => {
   await Promise.all([...used].map((chat) => request(`/chats/${chat}`, { method: 'DELETE' })))
   used.clear()
 })
-const send = (id: string, chat: string, question: string, more: Json = {}) => {
+/** As the page does it: a question goes on after all those before it in the same chat. */
+const turns = new Map<string, string[]>()
+const send = (id: string, chat: string, question: string, { turn = randomUUID(), after = turns.get(chat) ?? [], ...more }: Json = {}) => {
   used.add(chat)
-  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], service: 'Anthropic', ...more }) })
+  turns.set(chat, [...(after as string[]), turn as string])
+  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, turn, after, question, layout: 'Model', selected: [], service: 'Anthropic', ...more }) })
 }
 const eventsOf = (text: string) => text.trim().split('\n').map((line) => JSON.parse(line) as ChatEvent)
 const ask = async (...args: Parameters<typeof send>) => eventsOf(await (await send(...args)).text())
@@ -49,7 +52,7 @@ const problemOf = (events: ChatEvent[]) => {
   return last?.type === 'end' ? last.problem : assert.fail('no end')
 }
 const logged = () => readFileSync(LOG, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Json)
-const starts = () => logged().filter((entry) => entry.args) as { args: string[]; question: string; cwd: string; pid: number; env: string[]; attachments: string }[]
+const starts = () => logged().filter((entry) => entry.args) as { args: string[]; question: string; memory: string[]; cwd: string; pid: number; env: string[]; attachments: string }[]
 const results = () => logged().filter((entry) => entry.tool).map(({ result }) => result as { content: { text: string }[]; isError?: boolean })
 const isRunning = (pid: number) => {
   try {
@@ -262,10 +265,11 @@ test('the next question goes on with the chat, and uses the new version after an
   assert.notEqual(copyNow()[0], first)
 
   const [a, b, c] = starts().slice(-3)
-  const session = a!.args[a!.args.indexOf('--session-id') + 1]
+  assert.equal(b!.args[b!.args.indexOf('--resume') + 1], a!.args[a!.args.indexOf('--session-id') + 1])
+  assert.deepEqual(c!.memory.map((question) => /`(\d)`/.exec(question)![1]), ['1', '2', '3'])
   for (const { args, cwd } of [b!, c!]) {
-    assert.equal(args[args.indexOf('--resume') + 1], session)
-    assert.equal(cwd, a!.cwd)
+    assert.ok(args.includes('--fork-session'), 'the memory before it stays as it is')
+    assert.equal(cwd, a!.cwd, 'so all of it is forgotten together')
   }
   assert.ok(!/changed/.test(b!.question))
   assert.match(c!.question, /changed/)
@@ -292,6 +296,41 @@ test('Stop ends the program, and the chat can go on', async () => {
   await until(() => starts().at(-1)!.question.includes('FOREVER'))
   assert.equal(problemOf(await ask(doc, chat, 'Hello again')), undefined)
   assert.equal(problemOf(eventsOf(await oldText)), undefined)
+})
+
+test('going back makes the AI forget the later questions, and the earlier ones stay', async () => {
+  const [doc, chat, other, [one, two, three, again]] = [await openPlan(), randomUUID(), await openPlan(), Array.from({ length: 4 }, () => randomUUID())]
+  const remembered = () => starts().at(-1)!.memory.map((question) => question.split('\n').at(-1))
+  await ask(doc, chat, 'One', { turn: one })
+  await ask(doc, chat, 'Two', { turn: two })
+  await ask(doc, chat, 'Three', { turn: three })
+  await ask(other, chat, 'New two', { turn: again, after: [one] })
+  assert.deepEqual(remembered(), ['One', 'New two'])
+  assert.match(starts().at(-1)!.question, /changed/, 'the drawing did not go back')
+  await ask(other, chat, 'Go on')
+  assert.deepEqual(remembered(), ['One', 'New two', 'Go on'])
+
+  // The new question did not begin, so the page has the old ones again.
+  assert.equal(problemOf(await ask(doc, chat, 'OLD PROGRAM', { after: [] }))?.code, 'AI_TOO_OLD')
+  await ask(doc, chat, 'Four', { after: [one, two, three] })
+  assert.deepEqual(remembered(), ['One', 'Two', 'Three', 'Four'])
+  await ask(doc, chat, 'New one', { after: [] })
+  assert.deepEqual(remembered(), ['New one'])
+  assert.ok(!/changed/.test(starts().at(-1)!.question), 'nothing was said before')
+
+  for (const bad of [{ after: 'one' }, { after: ['one'] }, { turn: '--evil' }, { after: Array.from({ length: 101 }, () => one) }]) assert.ok((await send(doc, chat, 'Hello', bad)).status >= 400)
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+})
+
+test('a stopped answer that was not saved takes nothing else away', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  await ask(doc, chat, 'One')
+  const reader = (await send(doc, chat, 'UNSAVED FOREVER')).body!.getReader()
+  await reader.read()
+  await reader.cancel()
+  assert.equal(problemOf(await ask(doc, chat, 'Go on')), undefined)
+  assert.deepEqual(starts().at(-1)!.memory.map((question) => question.split('\n').at(-1)), ['One', 'Go on'])
+  await request(`/chats/${chat}`, { method: 'DELETE' })
 })
 
 test('a script that still runs at Stop does not touch the next version', async () => {
@@ -396,7 +435,7 @@ test('every problem has its own code', async () => {
 
   const chat = randomUUID()
   await ask(doc, chat, 'Hello')
-  rmSync(`${LOG}.sessions`)
+  rmSync(`${LOG}.sessions`, { recursive: true })
   assert.equal((await codeOf('Go on', chat))?.code, 'AI_CHAT_LOST')
   assert.equal(await codeOf('Hello', chat), undefined, 'after that the chat starts new')
 
@@ -408,6 +447,21 @@ test('every problem has its own code', async () => {
   assert.deepEqual(await (await request('/assistant')).json(), { state: 'signed-out' } satisfies AiStatus)
   delete process.env.STAND_IN_SIGNED_OUT
   assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'ready')
+})
+
+test('going back to an answer that Claude Code lost forgets only what was before it', async () => {
+  const [doc, chat, first, second] = [await openPlan(), randomUUID(), randomUUID(), randomUUID()]
+  const folder = `${LOG}.sessions`
+  await ask(doc, chat, 'One', { turn: first })
+  const lost = readdirSync(folder)
+  await ask(doc, chat, 'Two', { turn: second, after: [first] })
+  // All sessions but the newest are gone.
+  for (const name of lost) rmSync(path.join(folder, name), { recursive: true })
+  const again = (more: Json) => ask(doc, chat, 'Again', more)
+  assert.equal(problemOf(await again({ after: [first] }))?.code, 'AI_CHAT_LOST')
+  assert.equal(problemOf(await ask(doc, chat, 'Go on', { after: [first, second] })), undefined)
+  assert.ok(starts().at(-1)!.memory.some((words) => words.includes('Two')), 'the chat that is still shown is still known')
+  assert.equal(problemOf(await again({ after: [first] })), undefined, 'the next try goes on without it')
 })
 
 test('an old CAD program is found out before anything goes to the AI', async () => {
@@ -732,8 +786,13 @@ test('after a sign-in, an answer from before it does not count', async () => {
   delete process.env.STAND_IN_SIGNED_OUT
 })
 
-test('an answer says what it cost', async () => {
-  assert.deepEqual((await ask(await openPlan(), randomUUID(), 'Hello')).at(-1), { type: 'end', cost: 0.0312 })
+test('an answer says what it cost itself, although Claude Code counts the whole chat', async () => {
+  const [doc, chat, first] = [await openPlan(), randomUUID(), randomUUID()]
+  const cost = async (more: Json = {}) => {
+    const end = (await ask(doc, chat, 'Hello', more)).at(-1)
+    return end?.type === 'end' && end.cost?.toFixed(4)
+  }
+  assert.deepEqual([await cost({ turn: first }), await cost(), await cost(), await cost({ after: [first] })], Array(4).fill('0.0312'))
 })
 
 test('an answer on a plan has no price, also when the person pays for each use later', async () => {
@@ -843,4 +902,17 @@ test('closing also stops a sign-in, and starts none meanwhile', async () => {
   assert.ok(!isRunning(logins().at(-1)!.pid as number))
   delete process.env.STAND_IN_LOGIN
   delete process.env.STAND_IN_SIGNED_OUT
+})
+
+test('a file that the AI refused does not stay in the chat, and Try again does not send files twice', async () => {
+  const [doc, chat, [one, two, three, four, again]] = [await openPlan(), randomUUID(), Array.from({ length: 5 }, () => randomUUID())]
+  const files = [{ name: 'locked.pdf', type: 'application/pdf', data: 'JVBERi0=' }]
+  await ask(doc, chat, 'First', { turn: one, after: [] })
+  assert.equal(problemOf(await ask(doc, chat, 'REFUSED FILE', { turn: two, after: [one], files }))?.code, 'AI_TOO_MUCH')
+  // The page keeps the failed question on the screen, and counts it.
+  await ask(doc, chat, 'Third', { turn: three, after: [one, two] })
+  assert.deepEqual(starts().at(-1)!.memory.map((words) => words.split('\n').at(-1)), ['First', 'Third'])
+  assert.equal(problemOf(await ask(doc, chat, 'LIMIT', { turn: four, after: [one, two, three], files }))?.code, 'AI_LIMIT')
+  await ask(doc, chat, 'Fourth', { turn: again, after: [one, two, three] })
+  assert.deepEqual(starts().at(-1)!.memory.map((words) => words.split('\n').at(-1)), ['First', 'Third', 'Fourth'])
 })
