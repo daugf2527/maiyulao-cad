@@ -683,7 +683,7 @@ fn presentation_detail(
                 "insertion_point":point(d.base().insertion_point),
                 "insertion_scale":point(d.base().insertion_scale),
                 "text_middle_point":point(d.base().text_middle_point),
-                "measurement":d.measurement(),
+                "measurement":cad_kernel::entity_geom::dimension::dimension_measurement(d),
                 "measurement_unit":if d.base().is_angular() { "degrees" } else { "drawing_units" },
             }),
             acadrust::EntityType::Hatch(h) => {

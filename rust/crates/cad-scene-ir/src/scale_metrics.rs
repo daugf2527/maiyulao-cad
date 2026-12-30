@@ -67,7 +67,7 @@ fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
             return f64::NAN;
         }
     }
-    let m = d.measurement();
+    let m = cad_kernel::entity_geom::dimension::dimension_measurement(d);
     if !m.is_finite() || (base.actual_measurement < 0.0 && m == 0.0) {
         f64::NAN
     } else {

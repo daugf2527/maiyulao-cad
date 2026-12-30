@@ -3432,7 +3432,7 @@ fn extract_diff_entities_aligned(
                     q(bb.1),
                     q(bb.2),
                     q(bb.3),
-                    q(d.measurement() * align_scale)
+                    q(cad_kernel::entity_geom::dimension::dimension_measurement(d) * align_scale)
                 )
             }
             EntityType::Table(_) => {

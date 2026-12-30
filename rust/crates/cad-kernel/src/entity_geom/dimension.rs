@@ -190,6 +190,51 @@ pub fn resolve_dimlfac(doc: &CadDocument, d: &Dimension) -> Option<f64> {
     f_opt.filter(|&f| f.is_finite() && f > 0.0)
 }
 
+/// Measured value of a `DIMENSION` in the unit [`Dimension::measurement`] reports (degrees for
+/// angular dimensions, drawing units otherwise).
+///
+/// Identical to [`Dimension::measurement`] except for three-point angular dimensions: their two
+/// extension lines are rays from the vertex, so they split the plane into exactly two sectors
+/// (minor and reflex, summing to 360°), and the measured sector is the one holding the arc
+/// location (DXF group 10). `acadrust`'s shared two-line sector selector also cuts at the rays'
+/// backward extensions and clamps to 180°, which reports a reflex 270° as 90° (#1216).
+pub fn dimension_measurement(d: &Dimension) -> f64 {
+    match d {
+        Dimension::Angular3Pt(da3) => angular_3pt_radians(da3)
+            .unwrap_or_else(|| da3.measurement_radians())
+            .to_degrees(),
+        _ => d.measurement(),
+    }
+}
+
+/// Ray-sector angle (radians, in `(0, 2π)`) of a three-point angular dimension, measured in the
+/// dimension's OCS plane. When the arc location coincides with the vertex the sector is chosen by
+/// the stored measurement (DXF group 42) instead. `None` for degenerate input (a zero or
+/// non-finite ray, or coincident rays), letting the caller keep `acadrust`'s value.
+fn angular_3pt_radians(da3: &acadrust::entities::DimensionAngular3Pt) -> Option<f64> {
+    use std::f64::consts::TAU;
+    let wcs_to_ocs = Matrix3::arbitrary_axis(da3.base.normal).transpose();
+    let planar_angle = |p: Vector3| {
+        let v = wcs_to_ocs * (p - da3.angle_vertex);
+        (v.x.is_finite() && v.y.is_finite() && (v.x != 0.0 || v.y != 0.0))
+            .then(|| v.y.atan2(v.x))
+    };
+    let first = planar_angle(da3.first_point)?;
+    let sweep = (planar_angle(da3.second_point)? - first).rem_euclid(TAU);
+    if sweep == 0.0 || sweep >= TAU {
+        return None;
+    }
+    let reflex = TAU - sweep;
+    let reflex_selected = match planar_angle(da3.definition_point) {
+        Some(arc) => (arc - first).rem_euclid(TAU) > sweep,
+        None => {
+            let stored = da3.base.actual_measurement;
+            stored.is_finite() && (stored - reflex).abs() < (stored - sweep).abs()
+        }
+    };
+    Some(if reflex_selected { reflex } else { sweep })
+}
+
 /// Extract canonical `DimensionGeometry` (definition points, measurement axis, angle,
 /// text anchor, and optional typed `*D` block graphics) under caller-provided transforms.
 pub fn extract_dimension_geometry(
@@ -652,5 +697,98 @@ mod tests {
         assert_eq!(ang3_geom.angle_vertex, Some([13.0, 0.0]));
         assert_eq!(ang3_geom.defpoint3, None);
         assert_eq!(ang3_geom.style_name.as_deref(), Some("Standard"));
+    }
+
+    fn angular_3pt(vertex: Vector3, first: Vector3, second: Vector3, arc: Vector3) -> Dimension {
+        let mut d = DimensionAngular3Pt::new(vertex, first, second);
+        d.definition_point = arc;
+        Dimension::Angular3Pt(d)
+    }
+
+    fn polar(deg: f64, r: f64) -> Vector3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        Vector3::new(r * c, r * s, 0.0)
+    }
+
+    #[test]
+    fn angular_3pt_measures_ray_sector_holding_arc_including_reflex_1216() {
+        let o = Vector3::ZERO;
+        let (up, right) = (Vector3::new(0.0, 10.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
+        // Issue reproduction: same rays, arc in the reflex sector must read 270, not 90.
+        let reflex = angular_3pt(o, up, right, Vector3::new(-5.0, -5.0, 0.0));
+        assert!((dimension_measurement(&reflex) - 270.0).abs() < 1e-9);
+        let minor = angular_3pt(o, right, up, Vector3::new(5.0, 5.0, 0.0));
+        assert!((dimension_measurement(&minor) - 90.0).abs() < 1e-9);
+        // Ray order must not matter: swapping the rays keeps the sector that holds the arc.
+        let swapped = angular_3pt(o, right, up, Vector3::new(-5.0, -5.0, 0.0));
+        assert!((dimension_measurement(&swapped) - 270.0).abs() < 1e-9);
+        // 60° rays: every arc outside the minor sector reads 300 (the old selector: 120/60/120).
+        let (p1, p2) = (polar(0.0, 10.0), polar(60.0, 10.0));
+        for (arc_deg, expected) in [(30.0, 60.0), (150.0, 300.0), (210.0, 300.0), (270.0, 300.0)] {
+            let d = angular_3pt(o, p1, p2, polar(arc_deg, 5.0));
+            let got = dimension_measurement(&d);
+            assert!((got - expected).abs() < 1e-9, "arc {arc_deg}: {got}");
+        }
+        // Off-origin vertex across the +X seam (rays at 350° and 20°).
+        let v = Vector3::new(100.0, -40.0, 0.0);
+        let seam = |deg: f64| v + polar(deg, 7.0);
+        let across = angular_3pt(v, seam(350.0), seam(20.0), seam(5.0));
+        assert!((dimension_measurement(&across) - 30.0).abs() < 1e-9);
+        let around = angular_3pt(v, seam(350.0), seam(20.0), seam(180.0));
+        assert!((dimension_measurement(&around) - 330.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn angular_3pt_reflex_sector_survives_mirrored_ocs_1216() {
+        // A -Z extrusion mirrors the OCS; the sector holding the arc must not change.
+        let mut d = DimensionAngular3Pt::new(
+            Vector3::ZERO,
+            Vector3::new(0.0, 10.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        );
+        d.definition_point = Vector3::new(-5.0, -5.0, 0.0);
+        d.base.normal = Vector3::new(0.0, 0.0, -1.0);
+        let d = Dimension::Angular3Pt(d);
+        assert!((dimension_measurement(&d) - 270.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn angular_3pt_arc_at_vertex_uses_stored_group_42_1216() {
+        let o = Vector3::ZERO;
+        let (up, right) = (Vector3::new(0.0, 10.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
+        let mut d = DimensionAngular3Pt::new(o, up, right);
+        d.definition_point = o;
+        d.base.actual_measurement = 1.5 * std::f64::consts::PI;
+        assert!((dimension_measurement(&Dimension::Angular3Pt(d.clone())) - 270.0).abs() < 1e-9);
+        d.base.actual_measurement = 0.5 * std::f64::consts::PI;
+        assert!((dimension_measurement(&Dimension::Angular3Pt(d.clone())) - 90.0).abs() < 1e-9);
+        // Unusable group 42 (unmeasured sentinel / NaN) falls back to the minor sector.
+        for stored in [-1.0, f64::NAN] {
+            d.base.actual_measurement = stored;
+            let got = dimension_measurement(&Dimension::Angular3Pt(d.clone()));
+            assert!((got - 90.0).abs() < 1e-9, "stored {stored}: {got}");
+        }
+    }
+
+    #[test]
+    fn angular_3pt_degenerate_rays_and_other_types_keep_acadrust_value_1216() {
+        let o = Vector3::ZERO;
+        let p = Vector3::new(10.0, 0.0, 0.0);
+        // Coincident rays and a zero-length ray never invent a 360° sector.
+        for (first, second) in [(p, Vector3::new(20.0, 0.0, 0.0)), (o, p)] {
+            let d = angular_3pt(o, first, second, Vector3::new(-5.0, -5.0, 0.0));
+            assert_eq!(dimension_measurement(&d), d.measurement());
+            assert!(dimension_measurement(&d) < 360.0);
+        }
+        // Opposite rays measure a straight 180° on either side.
+        let opposite = Vector3::new(-10.0, 0.0, 0.0);
+        let straight = angular_3pt(o, p, opposite, Vector3::new(0.0, -5.0, 0.0));
+        assert!((dimension_measurement(&straight) - 180.0).abs() < 1e-9);
+        // Two-line angular and linear dimensions are untouched.
+        let lin = Dimension::Linear(DimensionLinear::new(o, Vector3::new(3.0, 4.0, 0.0)));
+        assert_eq!(dimension_measurement(&lin), lin.measurement());
+        let up = Vector3::new(0.0, 10.0, 0.0);
+        let ang2 = Dimension::Angular2Ln(DimensionAngular2Ln::new(o, p, up));
+        assert_eq!(dimension_measurement(&ang2), ang2.measurement());
     }
 }

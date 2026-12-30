@@ -80,7 +80,7 @@ fn facts(e: &EntityType) -> Value {
         EntityType::Text(t) => v["text"] = json!(t.value),
         EntityType::MText(m) => v["text"] = json!(m.value),
         EntityType::Dimension(d) => {
-            v["measurement"] = json!(d.measurement());
+            v["measurement"] = json!(cad_kernel::entity_geom::dimension::dimension_measurement(d));
             v["text_override"] = json!(d.base().text_override());
         }
         EntityType::Hatch(h) => {

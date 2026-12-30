@@ -4624,7 +4624,7 @@ impl<'a> RichBuildCtx<'a> {
                                 {
                                     self.doc.header.text_height
                                 } else {
-                                    let m = d.measurement().abs();
+                                    let m = cad_kernel::entity_geom::dimension::dimension_measurement(d).abs();
                                     if m.is_finite() && m > 1e-12 {
                                         m * 0.06
                                     } else {

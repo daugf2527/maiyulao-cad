@@ -2067,8 +2067,14 @@ mod tests {
         d_ang.base.style_name = "SCALE_2_5".to_string();
         d_ang.base.text = "<> deg".to_string();
         assert_eq!(
-            resolve_dimension_text(&doc, &Dimension::Angular3Pt(d_ang), 1.0),
+            resolve_dimension_text(&doc, &Dimension::Angular3Pt(d_ang.clone()), 1.0),
             "45 deg"
+        );
+        // #1216: an arc in the reflex sector of the same rays shows 315, not a <=180 sub-sector.
+        d_ang.definition_point = Vector3::new(-8.0, -3.0, 0.0);
+        assert_eq!(
+            resolve_dimension_text(&doc, &Dimension::Angular3Pt(d_ang), 1.0),
+            "315 deg"
         );
     }
 

@@ -119,7 +119,7 @@ pub(super) fn extract_dimensions(
         let actual = if eff.measured_cad.is_finite() {
             eff.measured_cad
         } else {
-            let m = d.measurement();
+            let m = cad_kernel::entity_geom::dimension::dimension_measurement(d);
             if m.is_finite() { m } else { 0.0 }
         };
         let raw_override = d.base().text.trim();
@@ -567,7 +567,7 @@ pub(super) fn entity_to_rich_json(
                 map.insert("end_angle".into(), json!(a.end_angle.to_degrees()));
             }
             EntityType::Dimension(d) => {
-                let m = d.measurement();
+                let m = cad_kernel::entity_geom::dimension::dimension_measurement(d);
                 if m.is_finite() {
                     map.insert("measurement".into(), json!(m));
                 }
