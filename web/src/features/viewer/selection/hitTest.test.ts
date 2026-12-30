@@ -45,3 +45,12 @@ test('a finger adds with one tap and takes away with the next', () => {
   assert.deepEqual(selectionOf(both).map((e) => e.handle_hex), ['A', 'B'])
   assert.deepEqual(selectionOf(select(both, [a], units, 'toggle')).map((e) => e.handle_hex), ['B'])
 })
+
+test('same handle in different PaperSpace viewports stays distinct in selection', () => {
+  const vp2 = { ...object(), handle_hex: '2DA', space: 'Layout1:VP2' }
+  const vp3 = { ...object(), handle_hex: '2DA', space: 'Layout1:VP3' }
+  const units = { name: 'mm', to_meters: 0.001 }
+  const both = select(select(null, [vp2], units, 'add'), [vp3], units, 'add')
+  assert.equal(selectionOf(both).length, 2)
+  assert.deepEqual(selectionOf(select(both, [vp2], units, 'remove')).map((e) => e.space), ['Layout1:VP3'])
+})

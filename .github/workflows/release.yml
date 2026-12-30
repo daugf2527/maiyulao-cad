@@ -13,32 +13,176 @@ on:
         description: "Publish verified Python files from an existing release and build any missing Apple Silicon wheel"
         type: boolean
         default: false
+      skip_ci_gate:
+        description: "Historical recovery only: explicitly skip the main-push CI check (requires a reason)"
+        type: boolean
+        default: false
+      ci_gate_skip_reason:
+        description: "Reason for the CI override; public in the release run log and Actions summary"
+        type: string
+        default: ""
       skip_macos:
         description: "Skip macOS builds (e.g. during hosted runner capacity outages) and publish other platforms without overwriting Tier-B installers"
         type: boolean
         default: false
-      reuse_arm64_run_id:
-        description: "Optional release.yml run ID on the exact same tag commit to reuse verified macOS arm64 artifacts during hosted arm64 runner outages"
+      reuse_run_id:
+        description: "Optional release.yml run ID on the exact same tag commit to reuse any already-built non-expired artifacts and build only missing targets"
         type: string
         default: ""
+      reuse_arm64_run_id:
+        description: "Legacy macOS arm64-only reuse run ID (leave empty when using reuse_run_id)"
+        type: string
+        default: ""
+      macos_arm64_runner:
+        description: "Apple Silicon macOS runner label for darwin-arm64"
+        type: choice
+        options:
+          - macos-26
+          - macos-latest
+          - macos-15
+          - xcode-27
+        default: macos-26
 
 permissions:
   contents: read
 
 jobs:
+  release-target:
+    name: Pin the release tag to a commit
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.target.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+      - id: target
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          event_args=()
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            event_args=(--push-sha "$GITHUB_SHA")
+          fi
+          sha="$(python3 scripts/ci/release_ci_gate.py resolve-tag --tag "$TAG" "${event_args[@]}")"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+  resolve-reuse:
+    needs: release-target
+    if: ${{ !inputs.python_only && inputs.reuse_run_id != '' }}
+    name: Plan cross-run artifact reuse
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      linux_matrix: ${{ steps.plan.outputs.linux_matrix }}
+      wheels_matrix: ${{ steps.plan.outputs.wheels_matrix }}
+      build_linux: ${{ steps.plan.outputs.build_linux }}
+      build_wheels: ${{ steps.plan.outputs.build_wheels }}
+      build_windows: ${{ steps.plan.outputs.build_windows }}
+      build_windows_win7: ${{ steps.plan.outputs.build_windows_win7 }}
+      build_android: ${{ steps.plan.outputs.build_android }}
+      build_sdist: ${{ steps.plan.outputs.build_sdist }}
+      build_macos_arm64: ${{ steps.plan.outputs.build_macos_arm64 }}
+      build_macos_intel: ${{ steps.plan.outputs.build_macos_intel }}
+      reuse_sdist: ${{ steps.plan.outputs.reuse_sdist }}
+      reuse_wheels: ${{ steps.plan.outputs.reuse_wheels }}
+      reuse_bins: ${{ steps.plan.outputs.reuse_bins }}
+      reusable_csv: ${{ steps.plan.outputs.reusable_csv }}
+      reusable_artifact_ids: ${{ steps.plan.outputs.reusable_artifact_ids }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+      - name: Verify source run provenance and plan missing targets
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.release-target.outputs.sha }}
+          RUN_ID: ${{ inputs.reuse_run_id }}
+          ARM64_RUN_ID: ${{ inputs.reuse_arm64_run_id }}
+          SKIP_MACOS: ${{ inputs.skip_macos }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ARM64_RUN_ID" ]; then
+            echo "::error::Specify either reuse_run_id or reuse_arm64_run_id, not both."
+            exit 1
+          fi
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}" > reuse-meta.json
+          gh api --paginate --jq '.artifacts[]' "repos/${GH_REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" | jq -s . > reuse-artifacts.json
+          skip_flag=""
+          if [ "$SKIP_MACOS" = "true" ]; then
+            skip_flag="--skip-macos"
+          fi
+          python3 scripts/ci/release_reuse.py plan \
+            --run-meta reuse-meta.json \
+            --artifacts reuse-artifacts.json \
+            --repo "$GH_REPO" \
+            --sha "$EXPECTED_SHA" \
+            $skip_flag
+
+  reuse-verified-artifacts:
+    needs: [resolve-reuse]
+    if: ${{ !inputs.python_only && inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.reusable_csv != '' }}
+    name: Verify & stage reused release artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.resolve-reuse.outputs.reusable_artifact_ids }}
+          path: reused-src
+          run-id: ${{ inputs.reuse_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify binary headers and stage reused artifacts
+        shell: bash
+        env:
+          REUSABLE_CSV: ${{ needs.resolve-reuse.outputs.reusable_csv }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/release_reuse.py stage \
+            --reusable "$REUSABLE_CSV" \
+            --src reused-src \
+            --out reused-staged \
+            --tag "$TAG"
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_bins == 'true' }}
+        with:
+          name: reused-bins
+          path: reused-staged/bins/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_wheels == 'true' }}
+        with:
+          name: wheels-reused
+          path: reused-staged/wheels/*.whl
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: ${{ needs.resolve-reuse.outputs.reuse_sdist == 'true' }}
+        with:
+          name: sdist
+          path: reused-staged/sdist/*.tar.gz
+          if-no-files-found: error
+
   build-linux:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_linux == 'true')) }}
     name: Build CLI (${{ matrix.asset_target }}, Ubuntu 22.04 / glibc 2.35)
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            rust_target: x86_64-unknown-linux-gnu
-            asset_target: linux-x86_64
-          - os: ubuntu-24.04-arm
-            rust_target: aarch64-unknown-linux-gnu
-            asset_target: linux-aarch64
+        include: ${{ fromJSON((inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_linux == 'true' && needs.resolve-reuse.outputs.linux_matrix) || '[{"os":"ubuntu-latest","rust_target":"x86_64-unknown-linux-gnu","asset_target":"linux-x86_64"},{"os":"ubuntu-24.04-arm","rust_target":"aarch64-unknown-linux-gnu","asset_target":"linux-aarch64"}]') }}
     runs-on: ${{ matrix.os }}
     container:
       image: ubuntu:22.04
@@ -49,7 +193,7 @@ jobs:
           apt-get install -y -qq --no-install-recommends build-essential binutils ca-certificates curl git pkg-config python3
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: ${{ matrix.rust_target }}
@@ -83,13 +227,14 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_windows == 'true')) }}
     name: Build CLI (windows-x86_64 / Win10+ static CRT)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: x86_64-pc-windows-msvc
@@ -120,13 +265,14 @@ jobs:
           path: maiyulao-cad-*.*
 
   build-windows-win7:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_windows_win7 == 'true')) }}
     name: Build CLI (windows-x86_64-win7 / Tier-3 Win7 SP1 compat)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src
@@ -163,15 +309,16 @@ jobs:
           path: maiyulao-cad-*.zip
 
   build-macos-arm64:
-    if: ${{ !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id }}
-    name: Build CLI + Wheel (macos-15 / darwin-arm64, macOS 11+)
-    runs-on: macos-15
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && !inputs.skip_macos && !inputs.reuse_arm64_run_id && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_macos_arm64 == 'true')) }}
+    name: Build CLI + Wheel (${{ inputs.macos_arm64_runner || 'macos-26' }} / darwin-arm64, macOS 11+)
+    runs-on: ${{ inputs.macos_arm64_runner || 'macos-26' }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: aarch64-apple-darwin
@@ -226,7 +373,8 @@ jobs:
           if-no-files-found: error
 
   build-macos-intel:
-    if: ${{ !inputs.python_only && !inputs.skip_macos }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && !inputs.skip_macos && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_macos_intel == 'true')) }}
     name: Build CLI + Wheel (macos-15-intel / darwin-x86_64, macOS 11+)
     runs-on: macos-15-intel
     env:
@@ -234,7 +382,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: x86_64-apple-darwin
@@ -289,7 +437,8 @@ jobs:
           if-no-files-found: error
 
   reuse-macos-arm64:
-    if: ${{ !inputs.python_only && !inputs.skip_macos && inputs.reuse_arm64_run_id }}
+    needs: release-target
+    if: ${{ !inputs.python_only && !inputs.skip_macos && !inputs.reuse_run_id && inputs.reuse_arm64_run_id }}
     name: Reuse verified macOS arm64 artifacts (same tag commit)
     runs-on: ubuntu-latest
     permissions:
@@ -298,7 +447,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - name: Verify source run provenance matches exact tag commit
         shell: bash
         env:
@@ -373,13 +522,14 @@ jobs:
           if-no-files-found: error
 
   build-android:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_android == 'true')) }}
     name: Build CLI (android-aarch64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           targets: aarch64-linux-android
@@ -415,29 +565,18 @@ jobs:
           path: maiyulao-cad-*.tar.gz
 
   build-wheels:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_wheels == 'true')) }}
     name: Build Python Wheels (${{ matrix.os }} / ${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64
-            manylinux: "2_28"
-            py: python3.12
-          - os: ubuntu-24.04-arm
-            target: aarch64
-            manylinux: "2_28"
-            py: python3.12
-          - os: windows-latest
-            target: x64
-            manylinux: ""
-            py: python
+        include: ${{ fromJSON((inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'true' && needs.resolve-reuse.outputs.wheels_matrix) || '[{"os":"ubuntu-latest","target":"x86_64","manylinux":"2_28","py":"python3.12"},{"os":"ubuntu-24.04-arm","target":"aarch64","manylinux":"2_28","py":"python3.12"},{"os":"windows-latest","target":"x64","manylinux":"","py":"python"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -454,13 +593,14 @@ jobs:
           path: dist/*.whl
 
   build-sdist:
-    if: ${{ !inputs.python_only }}
+    needs: [release-target, resolve-reuse]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && needs.resolve-reuse.outputs.build_sdist == 'true')) }}
     name: Build Python sdist
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: PyO3/maturin-action@v1
         with:
           command: sdist
@@ -478,6 +618,7 @@ jobs:
           path: dist/*.tar.gz
 
   recover-python:
+    needs: release-target
     if: ${{ inputs.python_only && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
@@ -517,9 +658,9 @@ jobs:
           path: dist/*
 
   recover-arm-wheel:
-    needs: recover-python
+    needs: [release-target, recover-python]
     if: ${{ needs.recover-python.outputs.missing_arm == 'true' }}
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_arm64_runner || 'macos-26' }}
     permissions:
       contents: read
     env:
@@ -527,7 +668,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.release-target.outputs.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
@@ -550,8 +691,35 @@ jobs:
           path: dist/*macosx*arm64.whl
           if-no-files-found: error
 
+  release-ci:
+    name: Verify main CI on the staged release commit
+    # Run once after staging and before either normal or recovery publication.
+    # Deliberately skipped builds/reuse are normal; each publisher keeps its
+    # own prerequisites, including the optional ARM recovery's success.
+    needs: [release-target, resolve-reuse, reuse-verified-artifacts, build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist, recover-python, recover-arm-wheel]
+    if: ${{ !cancelled() && needs.release-target.result == 'success' && ((!inputs.python_only && !contains(needs.*.result, 'failure')) || (inputs.python_only && needs.recover-python.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+      - name: Require exact-SHA main-push CI, or record an explicit manual override
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET_SHA: ${{ needs.release-target.outputs.sha }}
+          CI_GATE_SKIP: ${{ inputs.skip_ci_gate || false }}
+          CI_GATE_SKIP_REASON: ${{ inputs.ci_gate_skip_reason }}
+        run: |
+          python3 scripts/ci/release_ci_gate.py verify-release \
+            --repo "$GITHUB_REPOSITORY" --tag "$TAG" --sha "$TARGET_SHA"
+
   publish-recovered-python:
-    needs: recover-python
+    needs: [release-target, release-ci, recover-python]
+    if: ${{ !cancelled() && needs.release-ci.result == 'success' && needs.recover-python.result == 'success' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -562,12 +730,40 @@ jobs:
         with:
           name: python-release
           path: dist
+      # Environment approvals/runner queues can outlive the CI decision. Recheck
+      # only tag identity immediately before writing; never repeat the CI lookup.
+      - &confirm_staged_tag
+        name: Confirm the staged tag before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET_SHA: ${{ needs.release-target.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ref="refs/tags/$TAG"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if ! current="$(git -c 'credential.helper=!gh auth git-credential' ls-remote --tags --exit-code "$url" "$ref" "$ref^{}" |
+            awk -F '\t' -v ref="$ref" '
+              NF != 2 || length($1) != 40 || $1 ~ /[^0-9a-f]/ { exit 1 }
+              $2 == ref && !seen_tag { tag=$1; seen_tag=1; next }
+              $2 == ref "^{}" && !seen_peeled { peeled=$1; seen_peeled=1; next }
+              { exit 1 }
+              END { if (!seen_tag) exit 1; print (seen_peeled ? peeled : tag) }
+            ')"; then
+            echo "Could not confirm release tag $TAG (staged $TARGET_SHA); not publishing." >&2
+            exit 1
+          fi
+          if [[ ! "$TARGET_SHA" =~ ^[0-9a-f]{40}$ || "$current" != "$TARGET_SHA" ]]; then
+            echo "Tag $TAG now points to $current, not staged $TARGET_SHA; not publishing." >&2
+            exit 1
+          fi
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true
 
   publish-recovered-arm:
-    needs: [recover-arm-wheel, publish-recovered-python]
+    needs: [release-target, release-ci, recover-arm-wheel, publish-recovered-python]
+    if: ${{ !cancelled() && needs.release-ci.result == 'success' && needs.recover-arm-wheel.result == 'success' && needs.publish-recovered-python.result == 'success' }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -578,6 +774,7 @@ jobs:
         with:
           name: python-arm64
           path: dist
+      - *confirm_staged_tag
       - name: Append the verified wheel to the existing release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -603,15 +800,15 @@ jobs:
 
   publish-github-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist]
-    if: ${{ !cancelled() && !inputs.python_only && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-windows-win7.result == 'success' && needs.build-android.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
+    needs: [release-ci, release-target, resolve-reuse, reuse-verified-artifacts, build-linux, build-windows, build-windows-win7, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-android, build-wheels, build-sdist]
+    if: ${{ !cancelled() && needs.release-ci.result == 'success' && needs.release-target.result == 'success' && !inputs.python_only && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped' && needs.reuse-verified-artifacts.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && (needs.reuse-verified-artifacts.result == 'success' || (needs.resolve-reuse.outputs.reusable_csv == '' && needs.reuse-verified-artifacts.result == 'skipped')))) && (needs.build-linux.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_linux == 'false' && needs.build-linux.result == 'skipped')) && (needs.build-windows.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_windows == 'false' && needs.build-windows.result == 'skipped')) && (needs.build-windows-win7.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_windows_win7 == 'false' && needs.build-windows-win7.result == 'skipped')) && (needs.build-android.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_android == 'false' && needs.build-android.result == 'skipped')) && (needs.build-wheels.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'false' && needs.build-wheels.result == 'skipped')) && (needs.build-sdist.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_sdist == 'false' && needs.build-sdist.result == 'skipped')) && (((!inputs.skip_macos && (needs.build-macos-intel.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_intel == 'false' && needs.build-macos-intel.result == 'skipped')) && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success') || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_arm64 == 'false' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - name: Extract this version's changelog
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -662,9 +859,11 @@ jobs:
           name: release-sha256sums
           path: release-artifacts/SHA256SUMS.txt
           if-no-files-found: error
+      - *confirm_staged_tag
       - name: Upload to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          target_commitish: ${{ needs.release-target.outputs.sha }}
           tag_name: ${{ inputs.tag || github.ref_name }}
           files: release-artifacts/*
           overwrite_files: true
@@ -692,8 +891,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-wheels, build-sdist, publish-github-release]
-    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && needs.build-wheels.result == 'success' && needs.build-sdist.result == 'success' && ((needs.build-macos-intel.result == 'success' && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped')) }}
+    needs: [resolve-reuse, reuse-verified-artifacts, build-macos-arm64, build-macos-intel, reuse-macos-arm64, build-wheels, build-sdist, publish-github-release]
+    if: ${{ !cancelled() && vars.ENABLE_PYPI_PUBLISH == 'true' && needs.publish-github-release.result == 'success' && ((inputs.reuse_run_id == '' && needs.resolve-reuse.result == 'skipped' && needs.reuse-verified-artifacts.result == 'skipped') || (inputs.reuse_run_id != '' && needs.resolve-reuse.result == 'success' && (needs.reuse-verified-artifacts.result == 'success' || (needs.resolve-reuse.outputs.reusable_csv == '' && needs.reuse-verified-artifacts.result == 'skipped')))) && (needs.build-wheels.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_wheels == 'false' && needs.build-wheels.result == 'skipped')) && (needs.build-sdist.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_sdist == 'false' && needs.build-sdist.result == 'skipped')) && (((!inputs.skip_macos && (needs.build-macos-intel.result == 'success' || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_intel == 'false' && needs.build-macos-intel.result == 'skipped')) && ((needs.build-macos-arm64.result == 'success' && needs.reuse-macos-arm64.result == 'skipped') || (needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'success') || (inputs.reuse_run_id != '' && needs.resolve-reuse.outputs.build_macos_arm64 == 'false' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) || (inputs.skip_macos && needs.build-macos-intel.result == 'skipped' && needs.build-macos-arm64.result == 'skipped' && needs.reuse-macos-arm64.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -712,13 +911,13 @@ jobs:
 
   publish-npm:
     name: Publish to npm
-    needs: [publish-github-release]
+    needs: [release-target, publish-github-release]
     if: ${{ vars.ENABLE_NPM_PUBLISH == 'true' && !inputs.skip_macos }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
@@ -757,7 +956,7 @@ jobs:
 
   publish-crates:
     name: Publish to crates.io
-    needs: [publish-github-release]
+    needs: [release-target, publish-github-release]
     # Disabled by default (#5.30): rust/cadpeek_rs/Cargo.toml currently uses a git dependency
     # (acadrust) and unpublished workspace path crates, which crates.io rejects until those
     # dependencies are published with explicit semver versions. Enable only after publishing them.
@@ -766,7 +965,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ needs.release-target.outputs.sha }}
       - uses: dtolnay/rust-toolchain@1.98.0
       - name: Preflight verify crates.io publishability
         shell: bash

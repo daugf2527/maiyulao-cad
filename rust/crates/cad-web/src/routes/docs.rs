@@ -27,8 +27,10 @@ pub fn dispatch_sheet(
     match endpoint {
         "inspect" => {
             let layout = layout_of(query)?;
-            run_json_job(&doc, &format!("inspect:{layout}"), cancel, |l| {
-                app.backend.inspect(&doc.file, &l)
+            let full_info = query_opt(query, "detail") == Some("info");
+            let key = if full_info { format!("inspect:info:{layout}") } else { format!("inspect:{layout}") };
+            run_json_job(&doc, &key, cancel, |l| {
+                app.backend.inspect_with_detail(&doc.file, &l, full_info)
             }, layout)
         }
         "layers" => {
@@ -43,16 +45,13 @@ pub fn dispatch_sheet(
                 app.backend.layer_table(&doc.file, &l)
             }, layout)
         }
-        "properties" => {
-            let layout = layout_of(query)?;
-            run_json_job(&doc, "properties", cancel, |l| {
-                app.backend.properties(&doc.file, &l)
-            }, layout)
-        }
+        "properties" => get_properties(app, &doc, query, cancel),
         "measure" => {
             let layout = layout_of(query)?;
-            run_json_job(&doc, &format!("measure:{layout}"), cancel, |l| {
-                app.backend.measure(&doc.file, &l)
+            let fast = query_opt(query, "fast") == Some("1");
+            let key = if fast { format!("measure:fast:{layout}") } else { format!("measure:{layout}") };
+            run_json_job(&doc, &key, cancel, |l| {
+                app.backend.measure_with_opts(&doc.file, &l, fast)
             }, layout)
         }
         "rooms" => {
@@ -61,6 +60,10 @@ pub fn dispatch_sheet(
                 app.backend.rooms(&doc.file, &l)
             }, layout)
         }
+        "rooms.bin" => get_optional_shared_binary(app, &doc, cancel, format!("rooms.bin:{}", layout_of(query)?), {
+            let layout = layout_of(query)?;
+            move |a, d| Ok(a.backend.rooms_binary(&d.file, &layout)?.map(Into::into))
+        }),
         "audit" => {
             let layout = layout_of(query)?;
             run_json_job(&doc, &format!("audit:{layout}"), cancel, |l| {
@@ -68,9 +71,24 @@ pub fn dispatch_sheet(
             }, layout)
         }
         "instances" => get_instances(app, &doc, query, cancel),
+        "instances.bin" => {
+            let layout = layout_of(query)?;
+            let block = name_of(query_opt(query, "block"))?;
+            let key = format!("instances.bin:{layout}:{block}");
+            get_optional_shared_binary(app, &doc, cancel, key, move |a, d| {
+                Ok(a.backend.instances_binary(&d.file, &layout, &block)?.map(Into::into))
+            })
+        }
         "search" => get_search(app, &doc, query, cancel),
         "at" => get_at(app, &doc, query, cancel),
         "objects" => get_objects(app, &doc, query, cancel),
+        "pick.bin" => {
+            let layout = layout_of(query)?;
+            let key = format!("pick.bin:{layout}");
+            get_optional_shared_binary(app, &doc, cancel, key, move |a, d| {
+                a.backend.pick_binary(&d.file, &layout)
+            })
+        }
         "snap" => {
             let layout = layout_of(query)?;
             run_json_job(&doc, &format!("snap:{layout}"), cancel, |l| {
@@ -80,6 +98,7 @@ pub fn dispatch_sheet(
         "snap.bin" => get_snap_binary(app, &doc, query, cancel),
         "drawing" => get_drawing_json(app, &doc, query, cancel),
         "drawing.svg" => get_drawing_svg(app, &doc, query, cancel),
+        "drawing.bin" => get_drawing_binary(app, &doc, query, cancel),
         _ => Err(WebError::not_found("Route not found.")),
     }
 }
@@ -97,6 +116,65 @@ where
     let val = doc.jobs.share(key, cancel, || make(layout))?;
     remember_fingerprint(doc, &val);
     HttpResponse::json(200, &val)
+}
+
+fn get_properties(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    match query_opt(query, "handles") {
+        None => run_json_job(
+            doc,
+            &format!("properties:{layout}"),
+            cancel,
+            |l| app.backend.properties_filtered(&doc.file, &l, None),
+            layout,
+        ),
+        Some("") => run_json_job(
+            doc,
+            "properties:meta",
+            cancel,
+            |l| app.backend.properties_filtered(&doc.file, &l, Some(&[])),
+            layout,
+        ),
+        Some(raw) => {
+            let handles: Vec<String> = raw
+                .split(',')
+                .take(MAX_HANDLES)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let val = with_request(Some(cancel.flag()), || {
+                app.backend.properties_filtered(&doc.file, &layout, Some(&handles))
+            })?;
+            HttpResponse::json(200, &val)
+        }
+    }
+}
+
+fn get_optional_shared_binary<F>(
+    app: &AppState,
+    doc: &StoredDoc,
+    cancel: &CancelToken,
+    key: String,
+    make: F,
+) -> Result<HttpResponse, WebError>
+where
+    F: FnOnce(&AppState, &StoredDoc) -> Result<Option<crate::SharedBytes>, CadError>,
+{
+    let opt = doc.jobs.share_inflight(&key, cancel, || make(app, doc))?;
+    let Some(bytes) = opt else {
+        return Err(WebError::not_found("Route not found."));
+    };
+    Ok(HttpResponse {
+        status: 200,
+        headers: vec![("Content-Type".to_string(), "application/octet-stream".to_string())],
+        body: bytes.into(),
+        close_connection: false,
+    })
 }
 
 fn get_instances(
@@ -149,9 +227,13 @@ fn get_at(
     let layout = layout_of(query)?;
     let bbox = box_of(query)?;
     let many = query_opt(query, "many").is_some_and(|s| !s.is_empty());
+    let inside_only = query_opt(query, "inside") == Some("1");
     let limit = if many { WHOLE_AREA_LIMIT } else { ONE_POINT_LIMIT };
     let val = with_request(Some(cancel.flag()), || {
-        app.backend.pick_at(&doc.file, &layout, bbox, limit)
+        app.backend.pick_at_query(
+            &doc.file,
+            crate::backend::WebPickQuery { layout: &layout, bbox, limit, inside_only },
+        )
     })?;
     HttpResponse::json(200, &val)
 }
@@ -186,11 +268,11 @@ fn get_snap_binary(
     let key = format!("snap.bin:{layout}");
     let bytes = doc
         .jobs
-        .share(&key, cancel, || app.backend.snap_binary(&doc.file, &layout))?;
+        .share_inflight(&key, cancel, || app.backend.snap_binary(&doc.file, &layout))?;
     Ok(HttpResponse {
         status: 200,
         headers: vec![("Content-Type".to_string(), "application/octet-stream".to_string())],
-        body: bytes,
+        body: bytes.into(),
         close_connection: false,
     })
 }
@@ -260,7 +342,7 @@ fn get_drawing_json(
     cancel: &CancelToken,
 ) -> Result<HttpResponse, WebError> {
     let (svg, framed) = load_drawing_svg(app, doc, query, cancel)?;
-    let svg_text = String::from_utf8(svg.svg_bytes)
+    let svg_text = std::str::from_utf8(svg.svg_bytes.as_ref())
         .map_err(|_| WebError::unprocessable("BAD_PICTURE", "The picture of this drawing is damaged, so it cannot be shown."))?;
     let payload = serde_json::to_value(DrawingJson {
         can_order: svg.can_order,
@@ -270,10 +352,66 @@ fn get_drawing_json(
         bbox: framed,
         elements: svg.elements,
         unseen: svg.unseen,
-        svg: &svg_text,
+        svg: svg_text,
     })
     .map_err(|err| WebError::internal(err.to_string()))?;
     HttpResponse::json(200, &payload)
+}
+
+fn drawing_response_headers(content_type: &str, svg: &WebDrawingSvg, framed: [f64; 4]) -> Vec<(String, String)> {
+    let encoded_layout = percent_encode_rfc5987(&svg.layout);
+    let bbox_hdr = format!("{},{},{},{}", framed[0], framed[1], framed[2], framed[3]);
+    let mut headers = vec![
+        ("Content-Type".to_string(), content_type.to_string()),
+        ("X-Cad-Layout".to_string(), encoded_layout),
+        ("X-Cad-Width".to_string(), svg.width.to_string()),
+        ("X-Cad-Height".to_string(), svg.height.to_string()),
+        ("X-Cad-Elements".to_string(), svg.elements.to_string()),
+        ("X-Cad-Bbox".to_string(), bbox_hdr),
+    ];
+    if svg.can_order { headers.push(("X-Cad-Can-Order".to_string(), "1".to_string())); }
+    if svg.unseen { headers.push(("X-Cad-Unseen".to_string(), "1".to_string())); }
+    headers
+}
+
+fn validate_drawing_meta(svg: &WebDrawingSvg) -> Result<[f64; 4], WebError> {
+    if svg.width == 0 || svg.height == 0 || !svg.bbox.iter().all(|v| v.is_finite()) {
+        return Err(WebError::unprocessable("NO_SIZE", "The size of this drawing could not be read."));
+    }
+    if svg.elements == 0 && svg.layout != "Model" {
+        return Err(WebError::unprocessable("EMPTY_DRAWING", "There is nothing on this sheet."));
+    }
+    Ok(if svg.elements == 0 && svg.layout == "Model" && svg.bbox[2] > svg.bbox[0] && svg.bbox[3] > svg.bbox[1] {
+        svg.bbox
+    } else {
+        picture_box(svg.bbox, svg.width, svg.height)
+    })
+}
+
+fn get_drawing_binary(
+    app: &AppState,
+    doc: &StoredDoc,
+    query: &QueryPairs,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, WebError> {
+    let layout = layout_of(query)?;
+    let theme = if query_opt(query, "theme") == Some("light") { "color" } else { "dark" };
+    let key = format!("drawing-bin:{layout}:{theme}");
+    let opt = if layout.eq_ignore_ascii_case("auto") {
+        doc.jobs
+            .share_inflight(&key, cancel, || app.backend.render_binary(&doc.file, &layout, theme))?
+    } else {
+        doc.jobs
+            .share(&key, cancel, || app.backend.render_binary(&doc.file, &layout, theme))?
+    };
+    let Some(bin) = opt else { return Err(WebError::not_found("Route not found.")); };
+    let framed = validate_drawing_meta(&bin)?;
+    Ok(HttpResponse {
+        status: 200,
+        headers: drawing_response_headers("application/octet-stream", &bin, framed),
+        body: bin.svg_bytes.into(),
+        close_connection: false,
+    })
 }
 
 fn get_drawing_svg(
@@ -283,26 +421,10 @@ fn get_drawing_svg(
     cancel: &CancelToken,
 ) -> Result<HttpResponse, WebError> {
     let (svg, framed) = load_drawing_svg(app, doc, query, cancel)?;
-    let encoded_layout = percent_encode_rfc5987(&svg.layout);
-    let bbox_hdr = format!("{},{},{},{}", framed[0], framed[1], framed[2], framed[3]);
-    let mut headers = vec![
-        ("Content-Type".to_string(), "image/svg+xml; charset=utf-8".to_string()),
-        ("X-Cad-Layout".to_string(), encoded_layout),
-        ("X-Cad-Width".to_string(), svg.width.to_string()),
-        ("X-Cad-Height".to_string(), svg.height.to_string()),
-        ("X-Cad-Elements".to_string(), svg.elements.to_string()),
-        ("X-Cad-Bbox".to_string(), bbox_hdr),
-    ];
-    if svg.can_order {
-        headers.push(("X-Cad-Can-Order".to_string(), "1".to_string()));
-    }
-    if svg.unseen {
-        headers.push(("X-Cad-Unseen".to_string(), "1".to_string()));
-    }
     Ok(HttpResponse {
         status: 200,
-        headers,
-        body: svg.svg_bytes,
+        headers: drawing_response_headers("image/svg+xml; charset=utf-8", &svg, framed),
+        body: svg.svg_bytes.into(),
         close_connection: false,
     })
 }

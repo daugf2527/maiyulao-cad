@@ -2,6 +2,7 @@
 //! `cadpeek_rs` kernel (zero subprocesses, zero external Node.js, single writeback gate).
 
 mod construction_ir;
+mod count_options;
 mod decompiler;
 mod decompiler_ext;
 mod doc_handle;
@@ -19,9 +20,11 @@ mod segment_relations;
 mod sketch_dm;
 mod sketch_solver;
 
-use crate::command_dispatch::{canonical_query_group, QueryFlagSpec};
+use crate::command_dispatch::{canonical_query_group, QueryFlagSpec, DEFAULT_QUERY_LIMIT};
+use crate::scene_ir::PageCursor;
 use cad_vm::{CadVm, CadVmConfig, CadVmHost, HostReturn, VmError, VmPhaseTelemetry};
 use construction_ir::{ConstructionIr, IrNodeSpec};
+use count_options::{count_option, page_cursor};
 use doc_handle::{parse_bbox_opt, parse_string_list, resolve_relative, OpenDocHandle};
 use geometry_audit::verify_protected_geometry;
 use log_guard::{
@@ -88,6 +91,7 @@ const CAD_PUBLIC_EXPORTS: &[&str] = &[
     "booleanPolygons",
     "path",
     "layoutLabels",
+    "place",
     "match",
     "exportXlsx",
     "dts",
@@ -118,12 +122,14 @@ const NATIVE_METHODS: &[&str] = &[
     "booleanPolygons",
     "cubicToBulges",
     "layoutLabels",
+    "place",
     "match",
     "exportXlsx",
     "dts",
     "sourceLine",
     "checkHatch",
     "checkLineweight",
+    "traceEnabled",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -620,30 +626,20 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            "offsetPolygon" => geometry_ops::eval_offset_polygon(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "booleanPolygons" => geometry_ops::eval_boolean_polygons(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "layoutLabels" => label_layout::eval_layout_labels(args)
-                .map(HostReturn::Json)
-                .map_err(|e| e.to_string()),
-            "match" => geometry_ops::eval_match(args)
-                .map(HostReturn::Json)
-                .map_err(String::from),
+            // Run-level, so the stdlib can decide line tracing on its first draw.
+            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
             "checkHatch" | "checkLineweight" => {
                 Self::check_drawing_argument(method, args).map_err(String::from)
             }
-            _ => Err(format!(
-                "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
-            )),
+            _ => match dispatch_geometry_kernel(method, args) {
+                Some(result) => result.map(HostReturn::Json).map_err(String::from),
+                None => Err(format!(
+                    "ReferenceError: unknown native method '{method}' (call cad.dts() for the full API declaration)"
+                )),
+            },
         }
     }
 
@@ -850,6 +846,25 @@ impl CadCompilerHost {
     }
 }
 
+/// The stateless geometry kernels of the `cad` module: each one reads only its
+/// arguments, never host state, and reports a typed [`crate::CadError`].
+/// `None` for any other method.
+fn dispatch_geometry_kernel(
+    method: &str,
+    args: &[Value],
+) -> Option<Result<Value, crate::CadError>> {
+    let result = match method {
+        "offsetPolygon" => geometry_ops::eval_offset_polygon(args),
+        "booleanPolygons" => geometry_ops::eval_boolean_polygons(args),
+        "cubicToBulges" => geometry_ops::eval_cubic_to_bulges(args),
+        "layoutLabels" => label_layout::eval_layout_labels(args),
+        "place" => geometry_ops::eval_place(args),
+        "match" => geometry_ops::eval_match(args),
+        _ => return None,
+    };
+    Some(result)
+}
+
 fn dispatch_ir_mutation(
     ir: &mut ConstructionIr,
     method: &str,
@@ -970,7 +985,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled" | "checkHatch" | "checkLineweight") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -1156,6 +1171,9 @@ pub(super) fn call_inspect_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    // Checked before the path picks a branch, as the JS wrapper does: a bad count is
+    // an error even where this kind of path does not use it.
+    let max_files = count_option(opts, "max_files")?;
     let p = Path::new(path);
     if crate::project_audit::is_dst_path(p) {
         return crate::project_audit::inspect_dst_path(p).map_err(|e| e.message().to_owned());
@@ -1165,10 +1183,6 @@ pub(super) fn call_inspect_in_process(
             .and_then(|o| o.get("recursive"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let max_files = opts
-            .and_then(|o| o.get("max_files"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize);
         let found = crate::batch_frames::discover_project_files(
             path,
             recursive,
@@ -1293,16 +1307,8 @@ pub(super) fn call_query_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let raw_group = opts.and_then(|o| o.get("group_by")).and_then(Value::as_str);
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
+    let PageCursor { offset, limit } = cursor;
     let expected_snapshot = opts
         .and_then(|o| o.get("snapshot_version"))
         .and_then(Value::as_str);
@@ -1356,7 +1362,6 @@ pub(super) fn call_query_in_process(
         .map_err(|e| e.to_string())?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
-    let cursor = crate::scene_ir::PageCursor::new(offset, limit);
     if layout.eq_ignore_ascii_case("all") {
         let opts = crate::scene_ir::QueryExecOpts {
             auto_rotate,
@@ -1404,6 +1409,7 @@ fn measure_all_layouts_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
     layers: &[String],
+    PageCursor { offset, limit }: PageCursor,
     priors: (Option<&str>, Option<f64>, bool),
 ) -> Result<Value, crate::CadError> {
     let auto_rotate = !opts
@@ -1419,16 +1425,6 @@ fn measure_all_layouts_in_process(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox"))).map_err(crate::CadError::from)?;
-    let offset = opts
-        .and_then(|o| o.get("offset"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(0);
-    let limit = opts
-        .and_then(|o| o.get("limit"))
-        .and_then(Value::as_u64)
-        .map(|n| n as usize)
-        .unwrap_or(200);
     let layout_names =
         crate::list_target_layouts_for_all_file(path).map_err(crate::CadError::from)?;
     if instances && !loops_mode {
@@ -1485,6 +1481,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        skip_closed_loops: false,
     };
     let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
     let mut layouts_data = Vec::with_capacity(layout_names.len());
@@ -1502,9 +1499,12 @@ pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let cursor = page_cursor(opts, DEFAULT_QUERY_LIMIT)?;
     if let Some(args) = opts {
         match args.get("rooms") {
-            Some(Value::Bool(true)) => return room_measure::measure(path, args).map_err(String::from),
+            Some(Value::Bool(true)) => {
+                return room_measure::measure(path, args, cursor.limit).map_err(String::from)
+            }
             None | Some(Value::Null | Value::Bool(false)) => {}
             _ => return Err("InvalidArgs: rooms must be a boolean".to_owned()),
         }
@@ -1534,6 +1534,7 @@ pub(super) fn call_measure_in_process(
             path,
             opts,
             &layers,
+            cursor,
             (eff_unit.as_deref(), eff_scale, unit_from_context),
         )
         .map_err(|e| e.to_string());
@@ -1556,11 +1557,6 @@ pub(super) fn call_measure_in_process(
             .and_then(|o| o.get("no_vertices"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let limit = opts
-            .and_then(|o| o.get("limit"))
-            .and_then(Value::as_u64)
-            .map(|n| n as usize)
-            .unwrap_or(200);
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
@@ -1569,7 +1565,7 @@ pub(super) fn call_measure_in_process(
             bbox,
             min_area,
             include_vertices,
-            limit,
+            cursor.limit,
             eff_unit.as_deref(),
             eff_scale,
             include_nonplot,
@@ -1603,6 +1599,7 @@ pub(super) fn call_audit_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
+    let max_files = count_option(opts, "max_files")?;
     let p = Path::new(path);
     if p.is_dir() || crate::project_audit::is_dst_path(p) {
         let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
@@ -1614,10 +1611,7 @@ pub(super) fn call_audit_in_process(
                 .and_then(|o| o.get("recursive"))
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            max_files: opts
-                .and_then(|o| o.get("max_files"))
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
+            max_files,
         };
         return crate::project_audit::audit_project_graph_path(p, &audit_opts)
             .map_err(|e| e.message().to_owned());
@@ -1736,6 +1730,18 @@ mod tests {
         assert!(module.contains(&format!(
             "const maxMatchCells = {};",
             cad_kernel::matching::MAX_MATCH_CELLS
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceVertices = {};",
+            crate::scene_ir::placement::MAX_VERTICES
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceHoles = {};",
+            crate::scene_ir::placement::MAX_HOLES
+        )));
+        assert!(module.contains(&format!(
+            "const maxPlaceCandidates = {};",
+            crate::scene_ir::placement::MAX_CANDIDATES
         )));
         let report = cad_vm::preflight::inspect_module_contract(
             module,
@@ -2326,6 +2332,49 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn decompile_entities_carry_own_stroke() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_entities_stroke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.linetype("DASH_X", [5, -2.5]);
+d.line(0, 0, 100, 0, { lineweight: 50, linetype: "DASH_X", linetype_scale: 2 });
+d.line(0, 10, 100, 10);
+d.circle(0, 50, 20, { lineweight: 35 });
+d.text(0, 100, "A", { height: 5, linetype: "DASH_X" });
+d.polyline([[0, 150], [50, 150]], { width: 2 });
+d.polyline([[0, 200], [40, 200], [60, 230]], { widths: [[0, 4], [4, 0], [0, 0]] });
+d.ellipse([120, 50], 20, 10, { lineweight: "ByBlock" });
+d.save("stroke.dxf");
+const doc = cad.open("stroke.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return dec.entities;
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let ents = out["result"].as_array().expect("entities").clone();
+        let of = |ty: &str, n: usize| ents.iter().filter(|e| e["type"] == ty).nth(n).cloned().unwrap_or_else(|| panic!("no {ty} #{n}: {ents:?}"));
+        let line = of("line", 0);
+        assert_eq!((&line["lineweight"], &line["linetype"]), (&json!(50), &json!("DASH_X")), "{line}");
+        assert_eq!(line["linetype_scale"].as_f64(), Some(2.0), "{line}");
+        let plain = of("line", 1);
+        for key in ["lineweight", "linetype", "linetype_scale"] {
+            assert!(plain.get(key).is_none(), "ByLayer and a scale of 1 add nothing: {plain}");
+        }
+        assert_eq!(of("circle", 0)["lineweight"], json!(35));
+        assert_eq!(of("text", 0)["linetype"], json!("DASH_X"));
+        let wide = of("polyline", 0);
+        assert_eq!(wide["width"].as_f64(), Some(2.0), "{wide}");
+        assert!(wide.get("widths").is_none(), "{wide}");
+        let widths: Vec<Vec<f64>> = serde_json::from_value(of("polyline", 1)["widths"].clone()).expect("widths");
+        assert_eq!(widths, [[0.0, 4.0], [4.0, 0.0], [0.0, 0.0]]);
+        assert_eq!(of("ellipse", 0)["lineweight"], json!("ByBlock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn linetype_scale_rejects_bad_values_and_edits_in_place() {
         let opts = CompilerEvalOpts::default();
         for bad in ["0", "-1", "\"2\""] {
@@ -2452,6 +2501,304 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(out["result"]["loss"]["lossy"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn text_plan_pose_mirrors_minus_z_extrusion_and_refuses_tilted_planes() {
+        use acadrust::types::Vector3;
+        use super::decompiler::{text_plan_pose, TextPlanPose};
+        let text = |deg: f64, normal: Vector3, flags: i16| {
+            let mut t = acadrust::Text::with_value("A", Vector3::new(5.0, 30.0, 0.0)).with_height(2.0);
+            t.rotation = deg.to_radians();
+            t.normal = normal;
+            t.generation_flags = flags;
+            t
+        };
+        let neg_z = Vector3::new(0.0, 0.0, -1.0);
+        // +Z keeps its angle and flags exactly (no normalization of existing output).
+        let up = text_plan_pose(&text(370.0, Vector3::UNIT_Z, 2)).expect("+Z text");
+        assert_eq!((up.x, up.y, up.generation_flags), (5.0, 30.0, 2));
+        assert!((up.rotation_deg - 370.0).abs() < 1e-9, "{up:?}");
+        // -Z: anchor mirrored into WCS, baseline at 180 - θ, upside_down toggled.
+        for (deg, want) in [(10.0, 170.0), (0.0, 180.0), (180.0, 0.0), (359.5, 180.5), (-90.0, 270.0), (1e-9, 180.0 - 1e-9), (725.0, 175.0)] {
+            let p = text_plan_pose(&text(deg, neg_z, 0)).expect("-Z text");
+            assert_eq!((p.x, p.y, p.generation_flags), (-5.0, 30.0, 4), "{deg}");
+            assert!((p.rotation_deg - want).abs() < 1e-7, "{deg}: {p:?}");
+            assert!((0.0..360.0).contains(&p.rotation_deg), "{deg}: {p:?}");
+            // Same baseline the scene reports for the source text.
+            let scene = cad_kernel::effective_text_rotation_wcs_rad(&cad_kernel::KernelMat2D::identity(), neg_z, deg.to_radians());
+            let d = (p.rotation_deg.to_radians() - scene).rem_euclid(std::f64::consts::TAU);
+            assert!(d.min(std::f64::consts::TAU - d) < 1e-9, "{deg}: {p:?} vs scene {scene}");
+        }
+        assert_eq!(text_plan_pose(&text(10.0, neg_z, 4)).expect("-Z").generation_flags, 0);
+        assert_eq!(text_plan_pose(&text(10.0, neg_z, 6)).expect("-Z").generation_flags, 2);
+        // A non-unit -Z normal is still the mirrored plane; non-finite angles fall back to 0.
+        let scaled = text_plan_pose(&text(10.0, Vector3::new(0.0, 0.0, -1e-3), 0)).expect("scaled -Z");
+        assert!((scaled.rotation_deg - 170.0).abs() < 1e-9 && scaled.generation_flags == 4, "{scaled:?}");
+        let nan = text_plan_pose(&text(f64::NAN, neg_z, 0)).expect("NaN angle");
+        assert_eq!(nan, TextPlanPose { x: -5.0, y: 30.0, rotation_deg: 180.0, generation_flags: 4 });
+        // Huge and tiny anchors survive the mirror unchanged in magnitude.
+        let mut far = text(10.0, neg_z, 0);
+        far.insertion_point = Vector3::new(1e12, -1e-12, 0.0);
+        let far = text_plan_pose(&far).expect("far -Z");
+        assert_eq!((far.x, far.y), (-1e12, -1e-12));
+        // Any visible tilt is refused, like the curves.
+        for n in [Vector3::new(0.6, 0.0, 0.8), Vector3::new(0.0, 1e-6, -1.0), Vector3::new(1.0, 0.0, 0.0)] {
+            assert_eq!(text_plan_pose(&text(10.0, n, 0)), Err("Text(tilted_ocs)"), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn minus_z_text_decompiles_to_its_plan_view_angle_and_round_trips() {
+        use acadrust::entities::{TextHorizontalAlignment, TextVerticalAlignment};
+        use acadrust::types::Vector3;
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_neg_z_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let neg_z = Vector3::new(0.0, 0.0, -1.0);
+        let mk = |value: &str, at: Vector3, deg: f64, normal: Vector3| {
+            let mut t = acadrust::Text::with_value(value, at).with_height(2.0);
+            t.rotation = deg.to_radians();
+            t.normal = normal;
+            t
+        };
+        let mut src = acadrust::CadDocument::new();
+        src.add_entity(acadrust::EntityType::Text(mk("NEG", Vector3::new(5.0, 30.0, 0.0), 10.0, neg_z))).expect("add NEG");
+        let mut flip = mk("FLIP", Vector3::new(5.0, 40.0, 0.0), 0.0, Vector3::new(0.0, 0.0, -2.0));
+        flip.generation_flags = 6;
+        flip.oblique_angle = 15f64.to_radians();
+        src.add_entity(acadrust::EntityType::Text(flip)).expect("add FLIP");
+        let mut right = mk("RIGHT", Vector3::new(1e6, -2e6, 0.0), 359.5, neg_z);
+        right.horizontal_alignment = TextHorizontalAlignment::Right;
+        right.vertical_alignment = TextVerticalAlignment::Baseline;
+        right.alignment_point = Some(Vector3::new(1e6, -2e6, 0.0));
+        src.add_entity(acadrust::EntityType::Text(right)).expect("add RIGHT");
+        src.add_entity(acadrust::EntityType::Text(mk("UP", Vector3::new(1e-6, 2e-6, 0.0), 30.0, Vector3::UNIT_Z))).expect("add UP");
+        src.add_entity(acadrust::EntityType::Text(mk("TILT", Vector3::new(5.0, 50.0, 0.0), 10.0, Vector3::new(0.6, 0.0, 0.8)))).expect("add TILT");
+        let mut br = acadrust::tables::BlockRecord::new("NEGBLK".to_owned());
+        br.handle = src.allocate_handle();
+        let br_handle = br.handle;
+        src.block_records.add(br).expect("add block record");
+        let mut inner = mk("INNER", Vector3::new(1.0, 2.0, 0.0), 10.0, neg_z);
+        inner.common.owner_handle = br_handle;
+        src.add_entity(acadrust::EntityType::Text(inner)).expect("add INNER");
+        let ins = acadrust::entities::Insert::new("NEGBLK", Vector3::new(100.0, 0.0, 0.0));
+        src.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        acadrust::DxfWriter::new(&src).write_to_file(&dir.join("negz.dxf")).expect("write negz.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("negz.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+const texts = doc.texts();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let line = |needle: &str| code.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}: {code}")).to_owned();
+        let num_of = |l: &str, key: &str| -> f64 {
+            let tail = &l[l.find(key).unwrap_or_else(|| panic!("no {key} in {l}")) + key.len()..];
+            tail[..tail.find([',', ' ']).expect("number ends")].parse().expect("number")
+        };
+        let rot_of = |l: &str| num_of(l, "rotation: ");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-7;
+
+        let neg = line("\"NEG\"");
+        assert!(neg.starts_with("d.text(-5, 30,") && neg.contains("upside_down: true") && !neg.contains("backward"), "{neg}");
+        assert!(close(rot_of(&neg), 170.0), "{neg}");
+        let flip = line("\"FLIP\"");
+        assert!(flip.contains("backward: true") && !flip.contains("upside_down") && (num_of(&flip, "oblique_deg: ") - 15.0).abs() < 1e-6, "{flip}");
+        assert!(close(rot_of(&flip), 180.0), "{flip}");
+        let right = line("\"RIGHT\"");
+        assert!(right.starts_with("d.text(-1000000, -2000000,") && right.contains("justify: \"R\""), "{right}");
+        assert!(close(rot_of(&right), 180.5), "{right}");
+        let up = line("\"UP\"");
+        assert!(close(rot_of(&up), 30.0) && !up.contains("upside_down") && !up.contains("backward"), "{up}");
+        let inner = line("b.text(");
+        assert!(inner.starts_with("b.text(-1, 2,") && inner.contains("upside_down: true") && close(rot_of(&inner), 170.0), "{inner}");
+        assert!(!code.contains("\"TILT\""), "a tilted TEXT must not be flattened: {code}");
+
+        let loss = &res["loss"];
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Text(tilted_ocs)"], json!(1), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(1), "only the tilted text is lost: {loss}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |v: &str| ents.iter().find(|e| e["value"] == json!(v)).unwrap_or_else(|| panic!("no {v} in {ents:?}"));
+        // The records reach Rust through the script VM, which hands JS numbers
+        // back as JSON integers when they are integral (`-5`, not `-5.0`), so
+        // coordinates are compared by value rather than by JSON representation.
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        assert_eq!(nums(&ent("NEG")["at"]), [-5.0, 30.0]);
+        assert_eq!(nums(&ent("RIGHT")["at"]), [-1e6, -2e6], "a -Z anchor far from the origin keeps its plan-view x");
+        assert_eq!(nums(&ent("UP")["at"]), [1e-6, 2e-6], "a +Z anchor near the origin is written as stored");
+        assert!(close(ent("NEG")["rotation_deg"].as_f64().expect("deg"), 170.0) && ent("NEG")["upside_down"] == json!(true));
+        assert!(ent("NEG").get("normal").is_none() && ent("NEG").get("backward").is_none());
+        assert!(ent("FLIP")["backward"] == json!(true) && ent("FLIP").get("upside_down").is_none());
+        assert!(close(ent("UP")["rotation_deg"].as_f64().expect("deg"), 30.0) && ent("UP").get("upside_down").is_none());
+        assert_eq!(nums(&ent("TILT")["normal"]), [0.6, 0.0, 0.8]);
+        assert!(close(ent("TILT")["rotation_deg"].as_f64().expect("deg"), 10.0));
+
+        // Replay the code: every text keeps the plan-view angle the scene reported for the source.
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst texts = doc.texts();\ndoc.close();\nreturn {{ texts }};\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        let scene_rot = |texts: &Value, v: &str| -> Option<f64> {
+            texts.as_array()?.iter().find(|t| t["text"] == json!(v))?["rotation"].as_f64()
+        };
+        for v in ["NEG", "FLIP", "RIGHT", "UP", "INNER"] {
+            let (a, b) = (scene_rot(&res["texts"], v), scene_rot(&again["result"]["texts"], v));
+            let (a, b) = (a.unwrap_or_else(|| panic!("source {v}")), b.unwrap_or_else(|| panic!("replay {v}")));
+            let d = (a - b).rem_euclid(360.0);
+            assert!(d.min(360.0 - d) < 1e-6, "{v}: source {a} vs replay {b}");
+        }
+        let doc = acadrust::DxfReader::from_file(&dir.join("replay.dxf")).expect("open replay").read().expect("read replay");
+        let neg = doc
+            .entities()
+            .find_map(|e| match e {
+                acadrust::EntityType::Text(t) if t.value == "NEG" => Some(t.clone()),
+                _ => None,
+            })
+            .expect("NEG replayed");
+        assert!(cad_kernel::transform::is_ocs_normal_standard_z(neg.normal), "{:?}", neg.normal);
+        assert_eq!(neg.generation_flags & 6, 4);
+        assert!(close(neg.rotation.to_degrees().rem_euclid(360.0), 170.0), "{}", neg.rotation.to_degrees());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_deg_keeps_mirrored_angles_within_one_turn() {
+        use super::decompiler::{text_plan_pose, wrap_deg};
+        use acadrust::types::Vector3;
+        // `rem_euclid` rounds these up to exactly 360 or hands back -0.0; both are plan-view 0.
+        for v in [180.0 - 180.00000000000003, -1e-300, -0.0, 0.0, 360.0, -360.0, -1e300] {
+            let w = wrap_deg(v);
+            assert_eq!(w.to_bits(), 0f64.to_bits(), "{v} -> {w}");
+        }
+        for (v, want) in [(725.0, 5.0), (-90.0, 270.0), (359.5, 359.5), (180.5, 180.5), (-5.684341886080802e-14, 359.99999999999994)] {
+            assert_eq!(wrap_deg(v), want, "{v}");
+        }
+        assert!(wrap_deg(f64::NAN).is_nan() && wrap_deg(f64::INFINITY).is_nan());
+        // A -Z text a hair either side of 180° reads at plan-view ~0, never 360.
+        // `deg.to_radians()` is the first use of `deg`, so the array is typed
+        // explicitly: an untyped `{float}` literal cannot resolve the method (E0689).
+        for deg in [180.00000000000003_f64, 180.00000000000006, 179.99999999999997, 540.0000000000001] {
+            let mut t = acadrust::Text::with_value("A", Vector3::new(5.0, 30.0, 0.0)).with_height(2.0);
+            t.rotation = deg.to_radians();
+            t.normal = Vector3::new(0.0, 0.0, -1.0);
+            let p = text_plan_pose(&t).expect("-Z text");
+            assert!((0.0..360.0).contains(&p.rotation_deg), "{deg}: {p:?}");
+            assert!(p.rotation_deg.min(360.0 - p.rotation_deg) < 1e-9, "{deg}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn tilted_text_and_mtext_are_refused_once_and_mirrored_angles_stay_below_360() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn text(value: &str, x: f64, y: f64, rot: &str, n: [f64; 3], extra: &str) -> String {
+            [g(0, "TEXT"), g(8, "T"), g(10, x), g(20, y), g(30, 0), g(40, 2), g(1, value), g(50, rot), extra.to_owned(), g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        fn mtext(value: &str, x: f64, y: f64, n: [f64; 3], extra: &str) -> String {
+            [g(0, "MTEXT"), g(8, "T"), g(10, x), g(20, y), g(30, 0), g(40, 2), g(41, 20), g(1, value), extra.to_owned(), g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_text_tilted_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tilt, neg, up) = ([0.6, 0.0, 0.8], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+        // Written by hand so the tilted MTEXT normals and the angle one ulp past
+        // 180° reach the reader exactly as an AutoCAD DXF would carry them.
+        // TILTWF / MTILT / BMTILT also carry a width factor / line spacing that
+        // `d.text` / `d.mtext` would refuse: with the entity refused, those must
+        // not be counted a second time as TEXT_FORMAT / MTEXT_LAYOUT.
+        let blocks = [
+            g(0, "SECTION"), g(2, "BLOCKS"),
+            g(0, "BLOCK"), g(8, "0"), g(2, "TBLK"), g(70, 0), g(10, 0), g(20, 0), g(30, 0), g(3, "TBLK"),
+            text("BKEEP", 1.0, 2.0, "0", up, ""),
+            mtext("BMTILT", 1.0, 5.0, tilt, &g(44, 9)),
+            g(0, "ENDBLK"), g(8, "0"), g(0, "ENDSEC"),
+        ]
+        .concat();
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            text("EDGE", 5.0, 40.0, "180.00000000000003", neg, ""),
+            text("TILTWF", 5.0, 50.0, "10", tilt, &g(41, 250)),
+            mtext("MTILT", 5.0, 60.0, tilt, &g(44, 9)),
+            mtext("MNEG", 5.0, 70.0, neg, ""),
+            mtext("MUP", 5.0, 80.0, up, ""),
+            g(0, "INSERT"), g(8, "0"), g(2, "TBLK"), g(10, 100), g(20, 0), g(30, 0),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("tilted.dxf"), blocks + &entities).expect("write tilted.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("tilted.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+const texts = doc.texts();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report, texts };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let loss = &res["loss"];
+        assert_eq!(loss["skipped_by_type"], json!({ "Text(tilted_ocs)": 1, "MText(tilted_ocs)": 2 }), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(3), "each tilted entity is counted once: {loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(4), "EDGE, MNEG, MUP and the insert: {loss}");
+        assert_eq!(loss["emitted_block_count"], json!(1), "{loss}");
+        for gone in ["\"TILTWF\"", "\"MTILT\"", "\"BMTILT\"", "width_factor", "line_spacing"] {
+            assert!(!code.contains(gone), "{gone} must not be written: {code}");
+        }
+        for kept in ["b.text(1, 2, \"BKEEP\"", "d.mtext(5, 70, \"MNEG\"", "d.mtext(5, 80, \"MUP\""] {
+            assert!(code.contains(kept), "{kept} missing: {code}");
+        }
+        let edge = code.lines().find(|l| l.contains("\"EDGE\"")).unwrap_or_else(|| panic!("no EDGE: {code}"));
+        assert!(edge.starts_with("d.text(-5, 40,") && edge.contains("rotation: 0,") && edge.contains("upside_down: true"), "{edge}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |v: &str| ents.iter().find(|e| e["value"] == json!(v)).unwrap_or_else(|| panic!("no {v} in {ents:?}"));
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        assert_eq!(ent("EDGE")["rotation_deg"].as_f64(), Some(0.0), "{}", ent("EDGE"));
+        assert_eq!(nums(&ent("TILTWF")["normal"]), [0.6, 0.0, 0.8]);
+        assert_eq!(nums(&ent("MTILT")["normal"]), [0.6, 0.0, 0.8]);
+        for v in ["EDGE", "MNEG", "MUP"] {
+            assert!(ent(v).get("normal").is_none(), "{v} is in plan view: {}", ent(v));
+        }
+
+        // Replay: EDGE keeps the plan-view angle the scene reported for the source.
+        let replay = format!(
+            "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst texts = doc.texts();\ndoc.close();\nreturn {{ texts }};\n"
+        );
+        let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        let scene_rot = |texts: &Value, v: &str| -> Option<f64> {
+            texts.as_array()?.iter().find(|t| t["text"] == json!(v))?["rotation"].as_f64()
+        };
+        let (a, b) = (scene_rot(&res["texts"], "EDGE").expect("source EDGE"), scene_rot(&again["result"]["texts"], "EDGE").expect("replay EDGE"));
+        let d = (a - b).rem_euclid(360.0);
+        assert!(d.min(360.0 - d) < 1e-9, "EDGE: source {a} vs replay {b}");
+        for v in ["TILTWF", "MTILT", "BMTILT"] {
+            assert!(scene_rot(&again["result"]["texts"], v).is_none(), "{v} must not be replayed flattened");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn mtext_attachment_and_line_spacing_are_written_and_round_trip() {
         let dir = std::env::temp_dir().join(format!("cadpeek_mtext_layout_{}", std::process::id()));
@@ -2595,8 +2942,8 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         );
         let mut entities_json = Vec::new();
         let mut code = String::new();
-        assert!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code));
-        assert!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code));
+        assert_eq!(decompiler::decompile_dimension_entity(&rad, "1", "DIM", &decompiler_ext::ExtStyle { target: "d", color: Some(1), stroke: "" }, &mut entities_json, &mut code), Ok(()));
+        assert_eq!(decompiler::decompile_dimension_entity(&dia, "2", "DIM", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut entities_json, &mut code), Ok(()));
         assert!(code.contains("mode: \"radius\""));
         assert!(code.contains("from: [10, 20], to: [15, 20]"));
         assert!(code.contains("color: 1"));
@@ -2604,6 +2951,229 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert!(code.contains("from: [30, 0], to: [40, 0]"));
         assert_eq!(entities_json[0]["color"], json!(1));
         assert!(entities_json[1].get("color").is_none());
+    }
+
+    /// Linear dimension (0,0)-(-10,5) stored with OCS rotation `deg` on `normal`,
+    /// its dimension line through (4.33, 7.5): the X mirror of (0,0)-(10,5) at 30°.
+    fn linear_dim_on(deg: f64, normal: acadrust::Vector3) -> acadrust::entities::Dimension {
+        let mut dl = acadrust::entities::DimensionLinear::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(-10.0, 5.0, 0.0),
+        );
+        dl.rotation = deg.to_radians();
+        dl.definition_point = acadrust::Vector3::new(4.330127018922192, 7.500000000000002, 0.0);
+        dl.base.normal = normal;
+        acadrust::entities::Dimension::Linear(dl)
+    }
+
+    fn decompile_one_dim(d: &acadrust::entities::Dimension) -> (Result<(), &'static str>, Vec<Value>, String) {
+        let (mut entities_json, mut code) = (Vec::new(), String::new());
+        let style = decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" };
+        let res = decompiler::decompile_dimension_entity(d, "1", "DIM", &style, &mut entities_json, &mut code);
+        (res, entities_json, code)
+    }
+
+    fn written_rotation_deg(code: &str) -> f64 {
+        let tail = &code[code.find("rotation_deg: ").unwrap_or_else(|| panic!("no rotation_deg: {code}")) + 14..];
+        tail[..tail.find(',').expect("number ends")].parse().expect("rotation_deg number")
+    }
+
+    #[test]
+    fn minus_z_linear_dimension_writes_its_plan_view_angle() {
+        let neg_z = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let measure = |deg: f64| (-10.0 * deg.to_radians().cos() + 5.0 * deg.to_radians().sin()).abs();
+        // DXF 50 is an OCS angle: θ = 30° on -Z runs along WCS 150°, measuring
+        // |(-10,5)·(cos150°, sin150°)| = 11.1603, not the 6.1603 of WCS 30°.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, neg_z));
+        assert_eq!(res, Ok(()), "{code}");
+        let rot = written_rotation_deg(&code);
+        assert!((rot - 150.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{ents:?}");
+        assert!(ents[0].get("normal").is_none(), "{ents:?}");
+        assert!((measure(rot) - 11.160254037844387).abs() < 1e-9, "{rot}");
+        assert!(code.contains("from: [0, 0], to: [-10, 5]"), "defining points stay in WCS: {code}");
+        // A non-unit -Z normal mirrors the same way.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::new(0.0, 0.0, -2.0)));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 150.0).abs() < 1e-9, "{code}");
+        // Angles a hair either side of 180° wrap to plan-view ~0, never 360.
+        for deg in [180.00000000000003_f64, 179.99999999999997] {
+            let mut d = linear_dim_on(deg, neg_z);
+            if let acadrust::entities::Dimension::Linear(dl) = &mut d {
+                dl.second_point = acadrust::Vector3::new(-10.0, 0.0, 0.0);
+                dl.definition_point = acadrust::Vector3::new(-10.0, 5.0, 0.0);
+            }
+            let (res, ents, code) = decompile_one_dim(&d);
+            assert_eq!(res, Ok(()), "{deg}: {code}");
+            let r = ents[0]["rotation_deg"].as_f64().expect("deg");
+            assert!((0.0..360.0).contains(&r) && r.min(360.0 - r) < 1e-9, "{deg}: {r}");
+        }
+        // +Z keeps the stored angle.
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Ok(()));
+        assert!((written_rotation_deg(&code) - 30.0).abs() < 1e-9, "{code}");
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tilted_dimensions_are_refused_as_tilted_ocs_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.0, -0.6427876096865393, 0.766044443118978);
+        let (res, ents, code) = decompile_one_dim(&linear_dim_on(30.0, tilt));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty(), "a tilted dimension must not be flattened: {code}");
+        assert_eq!(ents.len(), 1, "{ents:?}");
+        assert_eq!(ents[0]["normal"], json!([tilt.x, tilt.y, tilt.z]));
+        assert!((ents[0]["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {ents:?}");
+        let mut aligned = acadrust::entities::DimensionAligned::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+        );
+        aligned.definition_point = acadrust::Vector3::new(10.0, 5.0, 0.0);
+        aligned.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"));
+        assert!(code.is_empty() && ents[0]["normal"] == json!([tilt.x, tilt.y, tilt.z]), "{code} {ents:?}");
+        // The same aligned dimension on a -Z plane measures along its WCS points and is kept.
+        aligned.base.normal = acadrust::Vector3::new(0.0, 0.0, -1.0);
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Aligned(aligned));
+        assert_eq!(res, Ok(()), "{code}");
+        assert!(code.contains("mode: \"aligned\"") && ents[0].get("normal").is_none(), "{code}");
+        // A degenerate plan-view dimension is still reported as unsupported, not tilted.
+        let (res, _, code) = decompile_one_dim(&linear_dim_on(63.43494882292201, acadrust::Vector3::UNIT_Z));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
+    }
+
+    #[test]
+    fn tilted_radial_and_angular_dimensions_are_refused_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.6, 0.0, 0.8);
+        let mut rad = acadrust::entities::DimensionRadius::new(
+            acadrust::Vector3::new(10.0, 20.0, 0.0),
+            acadrust::Vector3::new(15.0, 20.0, 0.0),
+        );
+        let mut dia = acadrust::entities::DimensionDiameter::new(
+            acadrust::Vector3::new(40.0, 0.0, 0.0),
+            acadrust::Vector3::new(20.0, 0.0, 0.0),
+        );
+        let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.definition_point = acadrust::Vector3::new(8.0, 3.0, 0.0);
+        let mut degenerate = ang.clone();
+        degenerate.definition_point = degenerate.angle_vertex;
+        for (n, tilted) in [(tilt, true), (acadrust::Vector3::new(0.0, 0.0, 1.0), false), (acadrust::Vector3::new(0.0, 0.0, -1.0), false)] {
+            rad.base.normal = n;
+            dia.base.normal = n;
+            ang.base.normal = n;
+            for (d, subtype) in [
+                (acadrust::entities::Dimension::Radius(rad.clone()), "radius"),
+                (acadrust::entities::Dimension::Diameter(dia.clone()), "diameter"),
+                (acadrust::entities::Dimension::Angular3Pt(ang.clone()), "angular"),
+            ] {
+                let (res, ents, code) = decompile_one_dim(&d);
+                assert_eq!(ents.len(), 1, "{subtype} {n:?}: {ents:?}");
+                assert_eq!(ents[0]["subtype"], json!(subtype), "{ents:?}");
+                if tilted {
+                    assert_eq!(res, Err("Dimension(tilted_ocs)"), "{subtype}: {code}");
+                    assert!(code.is_empty(), "a tilted {subtype} dimension must not be flattened: {code}");
+                    assert_eq!(ents[0]["normal"], json!([0.6, 0.0, 0.8]), "{subtype}: {ents:?}");
+                } else {
+                    // Radial and angular points are WCS: a +Z or -Z plane is written as stored.
+                    assert_eq!(res, Ok(()), "{subtype} {n:?}: {code}");
+                    assert!(code.contains(&format!("mode: \"{subtype}\"")), "{subtype}: {code}");
+                    assert!(ents[0].get("normal").is_none(), "{subtype} is in plan view: {ents:?}");
+                }
+            }
+        }
+        // The tilted angular record keeps its stored points, and a tilted plane is
+        // refused before a degenerate arc could read as merely unsupported.
+        ang.base.normal = tilt;
+        let (_, ents, _) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(ang));
+        assert_eq!((&ents[0]["vertex"], &ents[0]["dim_line_point"]), (&json!([0.0, 0.0]), &json!([8.0, 3.0])), "{ents:?}");
+        degenerate.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"), "{code}");
+        assert!(code.is_empty() && ents[0]["normal"] == json!([0.6, 0.0, 0.8]), "{code} {ents:?}");
+        degenerate.base.normal = acadrust::Vector3::new(0.0, 0.0, 1.0);
+        let (res, _, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
+    }
+
+    #[test]
+    fn decompile_counts_tilted_dimensions_in_loss_report_and_keeps_their_normal() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn dim(layer: &str, kind: u8, pts: &[(u16, [f64; 2])], n: [f64; 3], extra: &str) -> String {
+            let mut s = [g(0, "DIMENSION"), g(8, layer), g(70, kind)].concat();
+            for &(code, [x, y]) in pts {
+                s += &[g(code, x), g(code + 10, y), g(code + 20, 0)].concat();
+            }
+            s + extra + &[g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_tilted_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tilt, neg, up) = ([0.6, 0.0, 0.8], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+        // Written by hand so the 210 normals reach the reader as an AutoCAD DXF
+        // carries them: 70 = 0 rotated, 4 radius, 5 three-point angular.
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            dim("LTILT", 0, &[(10, [10.0, 5.0]), (13, [0.0, 0.0]), (14, [10.0, 0.0])], tilt, &g(50, 30)),
+            dim("LNEG", 0, &[(10, [4.330127018922192, 7.500000000000002]), (13, [0.0, 0.0]), (14, [-10.0, 5.0])], neg, &g(50, 30)),
+            dim("RTILT", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], tilt, &g(40, 2)),
+            dim("ATILT", 5, &[(10, [8.0, 3.0]), (13, [10.0, 0.0]), (14, [10.0, 10.0]), (15, [0.0, 0.0])], tilt, ""),
+            dim("RUP", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], up, &g(40, 2)),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("tilted_dims.dxf"), entities).expect("write tilted_dims.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("tilted_dims.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let loss = &res["loss"];
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        for gone in ["LTILT", "RTILT", "ATILT"] {
+            assert!(!code.contains(&format!("layer: \"{gone}\"")), "{gone} must not be flattened: {code}");
+        }
+        let neg_line = code.lines().find(|l| l.contains("layer: \"LNEG\"")).unwrap_or_else(|| panic!("no LNEG: {code}"));
+        assert!(neg_line.contains("rotation_deg: 150,") && neg_line.contains("from: [0, 0], to: [-10, 5]"), "{neg_line}");
+        assert!(code.contains("mode: \"radius\", layer: \"RUP\""), "{code}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |layer: &str| ents.iter().find(|e| e["layer"] == json!(layer)).unwrap_or_else(|| panic!("no {layer} in {ents:?}"));
+        // Numbers come back through the script VM, so integral ones arrive as JSON integers.
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        for (layer, subtype) in [("LTILT", "linear"), ("RTILT", "radius"), ("ATILT", "angular")] {
+            assert_eq!(ent(layer)["subtype"], json!(subtype), "{}", ent(layer));
+            assert_eq!(nums(&ent(layer)["normal"]), [0.6, 0.0, 0.8], "{}", ent(layer));
+        }
+        assert!((ent("LTILT")["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {}", ent("LTILT"));
+        assert_eq!(nums(&ent("ATILT")["vertex"]), [0.0, 0.0]);
+        assert!((ent("LNEG")["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{}", ent("LNEG"));
+        for layer in ["LNEG", "RUP"] {
+            assert!(ent(layer).get("normal").is_none(), "{layer} is in plan view: {}", ent(layer));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3373,6 +3943,105 @@ return dec.code;
         let again = eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
         assert_eq!(again["result"].as_str(), Some(code.as_str()), "the round trip must give the same code");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decompile one MTEXT and return its `d.mtext(...)` line and its entities JSON record.
+    fn decompile_single_mtext(rotation_deg: f64, axis: Option<acadrust::Vector3>) -> (String, serde_json::Value) {
+        let mut doc = acadrust::CadDocument::new();
+        let mut m = acadrust::entities::MText::new();
+        m.value = "NOTE".into();
+        m.height = 2.5;
+        m.rectangle_width = 30.0;
+        m.insertion_point = acadrust::Vector3::new(10.0, 20.0, 0.0);
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis;
+        doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "test",
+            super::decompiler::DecompileOpts::default(),
+        );
+        let code = out["code"].as_str().expect("decompiled code");
+        let line = code
+            .lines()
+            .find(|l| l.starts_with("d.mtext(") && l.contains("\"NOTE\""))
+            .unwrap_or_else(|| panic!("no mtext line: {code}"))
+            .to_owned();
+        let rec = out["entities"]
+            .as_array()
+            .expect("entities")
+            .iter()
+            .find(|r| r["type"] == "mtext")
+            .cloned()
+            .unwrap_or_else(|| panic!("no mtext record: {out}"));
+        (line, rec)
+    }
+
+    /// The record's `rotation_deg`, which must already lie in `[0, 360)` like block defs report it.
+    fn rec_rotation_deg(rec: &serde_json::Value) -> f64 {
+        let deg = rec["rotation_deg"].as_f64().expect("rotation_deg");
+        assert!((0.0..360.0).contains(&deg) && deg.is_sign_positive(), "unnormalized rotation_deg: {rec}");
+        deg
+    }
+
+    /// The `rotation` option of a decompiled `d.mtext(...)` line, if it has one.
+    fn line_rotation_deg(line: &str) -> Option<f64> {
+        let rest = line.split(", rotation: ").nth(1)?;
+        let end = rest.find(|c: char| c == ',' || c == ' ' || c == '}').unwrap_or(rest.len());
+        Some(rest[..end].parse().unwrap_or_else(|e| panic!("bad rotation in {line}: {e}")))
+    }
+
+    fn assert_line_rotation(line: &str, expected_deg: f64) {
+        let got = line_rotation_deg(line).unwrap_or_else(|| panic!("no rotation option: {line}"));
+        assert!((got - expected_deg).abs() < 1e-9, "{line}");
+    }
+
+    #[test]
+    fn decompiler_keeps_the_direction_of_a_dwg_mtext() {
+        // DWG MTEXT: the direction lives only in the X axis and `rotation` is 0.
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(0.0, 1.0, 0.0)));
+        assert_line_rotation(&line, 90.0);
+        assert!((rec_rotation_deg(&rec) - 90.0).abs() < 1e-9, "{rec}");
+
+        let (s, c) = 210_f64.to_radians().sin_cos();
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(c, s, 0.0)));
+        assert_line_rotation(&line, 210.0);
+        assert!((rec_rotation_deg(&rec) - 210.0).abs() < 1e-9, "{rec}");
+    }
+
+    #[test]
+    fn decompiler_mtext_direction_falls_back_to_the_angle_and_omits_zero() {
+        // A horizontal DWG axis must not be overridden by a stale angle, and needs no option.
+        let (line, rec) = decompile_single_mtext(40.0, Some(acadrust::Vector3::new(1.0, 0.0, 0.0)));
+        assert_eq!(line_rotation_deg(&line), None, "{line}");
+        assert!(rec_rotation_deg(&rec).abs() < 1e-9, "{rec}");
+        // No usable axis: the DXF angle is still emitted.
+        for axis in [None, Some(acadrust::Vector3::new(0.0, 0.0, 0.0))] {
+            let (line, rec) = decompile_single_mtext(40.0, axis);
+            assert_line_rotation(&line, 40.0);
+            assert!((rec_rotation_deg(&rec) - 40.0).abs() < 1e-9, "{rec}");
+        }
+    }
+
+    #[test]
+    fn decompiler_reports_mtext_rotation_in_the_half_open_turn() {
+        // atan2 reports a downward DWG axis as -90; both outputs must say 270.
+        let (line, rec) = decompile_single_mtext(0.0, Some(acadrust::Vector3::new(0.0, -1.0, 0.0)));
+        assert_line_rotation(&line, 270.0);
+        assert!((rec_rotation_deg(&rec) - 270.0).abs() < 1e-9, "{rec}");
+        // Negative DXF angles fold the same way.
+        let (line, rec) = decompile_single_mtext(-30.0, None);
+        assert_line_rotation(&line, 330.0);
+        assert!((rec_rotation_deg(&rec) - 330.0).abs() < 1e-9, "{rec}");
+        // An axis a hair below +X must not round up to a full turn: it is 0 and gets no option.
+        for axis in [acadrust::Vector3::new(1.0, -1e-17, 0.0), acadrust::Vector3::new(1.0, -0.0, 0.0)] {
+            let (line, rec) = decompile_single_mtext(0.0, Some(axis));
+            assert_eq!(line_rotation_deg(&line), None, "{line}");
+            assert_eq!(rec_rotation_deg(&rec), 0.0, "{rec}");
+        }
     }
 
     #[test]

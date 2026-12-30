@@ -153,6 +153,34 @@ pub fn drawing_units_from_code(code: i16) -> DrawingUnits {
     }
 }
 
+/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
+/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
+pub(super) fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
+    if doc.header.insertion_units == 0 {
+        return None;
+    }
+    let root = doc.named_objects_dictionary()?;
+    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
+    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
+        return None;
+    };
+    let has_valid_ratio = xr.entries.iter().any(|e| {
+        e.code == 40
+            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
+    });
+    has_valid_ratio.then(calibrated_pdf_mm)
+}
+
+// Ingestion already scaled the coordinates, so the remaining multiplier is one.
+pub(super) fn calibrated_pdf_mm() -> crate::CalibratedScale {
+    crate::CalibratedScale {
+        value: 1.0,
+        confidence: "high",
+        n_dims: 1,
+        spread: 0.0,
+    }
+}
+
 pub fn resolve_drawing_units(doc: &CadDocument) -> DrawingUnits {
     drawing_units_from_code(doc.header.insertion_units)
 }
@@ -162,7 +190,7 @@ pub fn resolve_drawing_units(doc: &CadDocument) -> DrawingUnits {
 /// - PaperSpace: only a layout supplies paper units. $MEASUREMENT selects
 ///   drawing conventions and cannot establish a physical paper scale.
 pub fn resolve_space_units(doc: &CadDocument, raw_layout: &str) -> DrawingUnits {
-    if raw_layout.eq_ignore_ascii_case("Model") {
+    if crate::is_model_layout(doc, raw_layout) {
         return resolve_drawing_units(doc);
     }
     let Some(paper) = layout_paper_units(doc, raw_layout) else {
@@ -309,7 +337,8 @@ pub fn canonical_shx_filename(raw: &str, is_bigfont: bool, has_ttf_override: boo
 }
 
 /// Inspect all `TextStyle` primary & bigfont `.shx` references against `shx_dirs`
-/// and return sorted unique missing `.shx` filenames.
+/// and return sorted unique missing `.shx` filenames. This filename inventory
+/// includes unused styles. Scene diagnostics use the drawing's registry instead.
 pub fn collect_missing_shx_fonts(doc: &CadDocument, shx_dirs: &[PathBuf]) -> Vec<String> {
     let mut available: HashSet<String> = HashSet::new();
     for dir in shx_dirs {

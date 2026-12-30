@@ -3,7 +3,9 @@ import type { Box, Drawing, EditRequest, EditResult, ExportKind, LayerInfo, Note
 import type { NewUnits } from '../../shared/blankSheet.ts'
 import type { Messages } from '../i18n/en.ts'
 import { lookUp } from './format.ts'
-import { decodeSnapBinary } from './snapBinary.ts'
+import { decodeInstancesBinary, decodeRoomsBinary } from './panelBinary.ts'
+import { canBinaryPick, loadPickScene, type PickSceneHandle } from './pickClient.ts'
+import { decodeSnapOffThread } from './snapClient.ts'
 import type { Audit, Diff, Doc, Inspect, Instances, Layers, Measure, Picked, Rooms, Search, Theme } from './types.ts'
 
 export class ApiError extends Error {
@@ -122,8 +124,7 @@ function decodeHeaderText(value: string | null): string | null {
   }
 }
 
-async function drawingFromSvg(response: Response, fallbackLayout: string): Promise<Drawing> {
-  const { headers } = response
+function drawingMetaOf(headers: Headers, fallbackLayout: string) {
   const width = positiveHeader(headers, 'x-cad-width')
   const height = positiveHeader(headers, 'x-cad-height')
   const bbox = parseBboxHeader(headers.get('x-cad-bbox'))
@@ -135,8 +136,12 @@ async function drawingFromSvg(response: Response, fallbackLayout: string): Promi
   const layout = decodeHeaderText(headers.get('x-cad-layout'))?.trim() || fallbackLayout
   const canOrder = headers.get('x-cad-can-order')?.trim() === '1'
   const unseen = headers.get('x-cad-unseen')?.trim() === '1' ? (true as const) : undefined
-  const svg = await response.text()
-  return { canOrder, layout, width, height, bbox, elements, ...(unseen && { unseen }), svg }
+  return { canOrder, layout, width, height, bbox, elements, ...(unseen && { unseen }) }
+}
+
+async function drawingFromSvg(response: Response, fallbackLayout: string): Promise<Drawing> {
+  const meta = drawingMetaOf(response.headers, fallbackLayout)
+  return { ...meta, svg: await response.text() }
 }
 
 async function get<T>(path: string, query: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
@@ -199,8 +204,22 @@ export const api = {
   newDrawing: (units: NewUnits) => post<Doc>(`/docs/new?${new URLSearchParams({ units })}`),
   openFile: (file: File) => post<Doc>(`/docs?${new URLSearchParams({ name: file.name })}`, file),
   inspect: (id: string, layout: string, signal: AbortSignal) => get<Inspect>(`/docs/${id}/inspect`, { layout }, signal),
-  drawing: async (id: string, layout: string, theme: Theme, signal: AbortSignal): Promise<Drawing> => {
+  inspectInfo: (id: string, layout: string, signal: AbortSignal) =>
+    get<Inspect>(`/docs/${id}/inspect`, { layout, detail: 'info' }, signal),
+  drawing: async (id: string, layout: string, theme: Theme, signal: AbortSignal, allowBinary = true): Promise<Drawing> => {
     const query = new URLSearchParams({ layout, theme }).toString()
+    const canBin = allowBinary && typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
+    if (canBin) {
+      const binResp = await fetchApi(`/docs/${id}/drawing.bin?${query}`, {
+        signal,
+        headers: { accept: 'application/octet-stream' },
+      })
+      if (binResp.ok && (binResp.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        const meta = drawingMetaOf(binResp.headers, layout)
+        return { ...meta, svg: '', binary: await binResp.arrayBuffer() }
+      }
+      if (binResp.status !== 404) return throwApiError(binResp)
+    }
     const response = await fetchPreferred(
       `/docs/${id}/drawing.svg?${query}`,
       `/docs/${id}/drawing?${query}`,
@@ -215,12 +234,61 @@ export const api = {
   },
   layers: (id: string, layout: string, signal: AbortSignal) => get<Layers>(`/docs/${id}/layers`, { layout }, signal),
   layerTable: (id: string, signal: AbortSignal) => get<LayerInfo[]>(`/docs/${id}/layer-table`, {}, signal),
-  properties: (id: string, signal: AbortSignal) => get<Properties>(`/docs/${id}/properties`, {}, signal),
-  measure: (id: string, layout: string, signal: AbortSignal) => get<Measure>(`/docs/${id}/measure`, { layout }, signal),
-  rooms: (id: string, layout: string, signal: AbortSignal) => get<Rooms>(`/docs/${id}/rooms`, { layout }, signal),
+  properties: (id: string, layout = 'Model', signal?: AbortSignal, handles?: string[]) =>
+    get<Properties>(
+      `/docs/${id}/properties`,
+      { layout, ...(handles !== undefined ? { handles: handles.join(',') } : {}) },
+      signal,
+    ),
+  measure: (id: string, layout: string, signal: AbortSignal, fast = false) =>
+    get<Measure>(`/docs/${id}/measure`, fast ? { layout, fast: '1' } : { layout }, signal),
+  rooms: async (id: string, layout: string, signal: AbortSignal): Promise<Rooms> => {
+    const query = new URLSearchParams({ layout }).toString()
+    if (canBinaryPick()) {
+      const response = await fetchPreferred(
+        `/docs/${id}/rooms.bin?${query}`,
+        `/docs/${id}/rooms?${query}`,
+        'application/octet-stream, application/json',
+        signal,
+      )
+      if ((response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        return decodeRoomsBinary(await response.arrayBuffer())
+      }
+      return (await response.json()) as Rooms
+    }
+    return get<Rooms>(`/docs/${id}/rooms`, { layout }, signal)
+  },
   audit: (id: string, layout: string, signal: AbortSignal) => get<Audit>(`/docs/${id}/audit`, { layout }, signal),
-  instances: (id: string, layout: string, block: string, signal: AbortSignal) =>
-    get<Instances>(`/docs/${id}/instances`, { layout, block }, signal),
+  instances: async (id: string, layout: string, block: string, signal: AbortSignal): Promise<Instances> => {
+    const query = new URLSearchParams({ layout, block }).toString()
+    if (canBinaryPick()) {
+      const response = await fetchPreferred(
+        `/docs/${id}/instances.bin?${query}`,
+        `/docs/${id}/instances?${query}`,
+        'application/octet-stream, application/json',
+        signal,
+      )
+      if ((response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+        return decodeInstancesBinary(await response.arrayBuffer())
+      }
+      return (await response.json()) as Instances
+    }
+    return get<Instances>(`/docs/${id}/instances`, { layout, block }, signal)
+  },
+  pick: async (id: string, layout: string, signal: AbortSignal): Promise<PickSceneHandle | null> => {
+    if (!canBinaryPick()) return null
+    const query = new URLSearchParams({ layout }).toString()
+    const response = await fetchApi(`/docs/${id}/pick.bin?${query}`, {
+      signal,
+      headers: { accept: 'application/octet-stream' },
+    })
+    if (response.status === 404) return null
+    if (!response.ok) return throwApiError(response)
+    if (!(response.headers.get('content-type')?.toLowerCase() ?? '').includes('application/octet-stream')) {
+      return null
+    }
+    return loadPickScene(id, layout, await response.arrayBuffer(), signal)
+  },
   snap: async (id: string, layout: string, signal: AbortSignal): Promise<SnapGeometry> => {
     const query = new URLSearchParams({ layout }).toString()
     const response = await fetchPreferred(
@@ -231,17 +299,18 @@ export const api = {
     )
     const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
     if (contentType.includes('application/octet-stream')) {
-      return decodeSnapBinary(await response.arrayBuffer())
+      return decodeSnapOffThread(await response.arrayBuffer())
     }
     return (await response.json()) as SnapGeometry
   },
   search: (id: string, layout: string, text: string, signal: AbortSignal) =>
     get<Search>(`/docs/${id}/search`, { layout, text }, signal),
-  at: (id: string, layout: string, box: Box) => get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }),
-  objects: (id: string, layout: string, handles: string[]) =>
-    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }),
-  inside: (id: string, layout: string, box: Box) =>
-    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1' }),
+  at: (id: string, layout: string, box: Box, signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }, signal),
+  objects: (id: string, layout: string, handles: string[], signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }, signal),
+  inside: (id: string, layout: string, box: Box, insideOnly = false, signal?: AbortSignal) =>
+    get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1', ...(insideOnly ? { inside: '1' } : {}) }, signal),
   diff: (before: string, after: string, layout: string, signal: AbortSignal) =>
     get<Diff>('/diff', { before, after, layout }, signal),
   saveRedline: (before: string, after: string, layout: string) =>

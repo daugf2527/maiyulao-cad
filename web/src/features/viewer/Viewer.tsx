@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, type Ref } from 'react'
-import type { AddAction, Box, DimStyle, Drawing, Entity, Point, Vec } from '../../../shared/types'
+import type { AddAction, Box, DimStyle, Drawing, Entity, Point } from '../../../shared/types'
 import { boxSize } from '../../../shared/box'
 import { useI18n } from '../../i18n/useI18n'
 import type { Curve } from '../../lib/curves'
-import type { Edit, Mode, Units } from '../../lib/types'
+import type { Edit, Mode, RoomPolygon, Theme, Units } from '../../lib/types'
 import { Crosshair } from '../../ui/Crosshair'
 import { Grid } from './canvas/Grid'
 import { useGestures, type Press } from './canvas/useGestures'
-import { usePaint } from './canvas/usePaint'
+import { canOffscreenPaint, usePaint } from './canvas/usePaint'
 import { useViewport } from './canvas/useViewport'
 import { fromScreen, sheetToWorld, toScreen, worldPerPixel, worldToSheet } from './canvas/view'
 import { NotePins } from './notes/NotePins'
@@ -20,7 +20,9 @@ import { TextEntry, type Writing } from './points/TextEntry'
 import { ChangePreview } from './selection/ChangePreview'
 import { CurvePick, PickedCurves, type PickRequest } from './selection/CurvePick'
 import type { Mark } from './selection/focus'
-import { Highlights, SelectArea } from './selection/Highlights'
+import { Highlights } from './selection/Highlights'
+import { HighlightsCanvas } from './selection/HighlightsCanvas'
+import { writeSelectArea } from './selection/selectAreaDom'
 import { Objects } from './selection/Objects'
 
 export type ViewerHandle = {
@@ -40,12 +42,15 @@ export type ViewerHandle = {
 type Props = {
   ref?: Ref<ViewerHandle>
   drawing: Drawing
-  svg: SVGSVGElement
+  svg: SVGSVGElement | null
+  rawSvg?: string | null
+  drawBin?: ArrayBuffer | null
+  theme: Theme
   hidden: ReadonlySet<string>
   mode: Mode
   units?: Units
   marks: Mark[]
-  room: Vec[] | null
+  room: RoomPolygon[] | null
   notes: Notes
   selection: Entity[]
   /** The selected objects are about to leave their place. */
@@ -71,6 +76,7 @@ type Props = {
   onDoubleClick: () => void
   /** A right-click works as Enter while a command is running. */
   onRightClick?: () => void
+  onRenderError?: (error: Error) => void
 }
 
 /** How close the pointer must be, in screen pixels. AutoCAD's snap reach is 10. */
@@ -85,11 +91,12 @@ const isAdded = (edit: Edit | { action: AddAction }): edit is { action: AddActio
 /** The drawing with everything on top of it. It decides what the pointer does; each folder beside it does one job. */
 export function Viewer(props: Props) {
   const { t } = useI18n()
-  const { ref, drawing, svg, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick } = props
+  const { ref, drawing, svg, rawSvg = null, drawBin = null, theme, hidden, mode, units, marks, room, notes, selection, leaving, pending, paint, dimStyles, points, picks, picked, measured, writing, onZoom, onRightClick, onRenderError } = props
   const { rootRef, screen, view, way, setView, limits, percent, fit, zoomBy, zoomTo, focus, zoomInto, previous } = useViewport(drawing, units)
-  const hostRef = usePaint({ svg, elements: drawing.elements, view, way, screen, hidden })
+  const hostRef = usePaint({ svg, rawSvg, drawBin, theme, showWeights: points.aids.has('lineWeights'), elements: drawing.elements, view, way, screen, hidden, onWorkerError: onRenderError })
   const crossRef = useRef<SVGSVGElement>(null)
   const readoutRef = useRef<HTMLParagraphElement>(null)
+  const areaRectRef = useRef<SVGRectElement>(null)
   const pointRef = useRef<PointHandle>(null)
   /** Where the pointer is now, or null when it is not over the drawing. */
   const pointer = useRef<{ world: Point; reach: number; shift: boolean } | null>(null)
@@ -108,11 +115,12 @@ export function Viewer(props: Props) {
     if (hit || press.touch || performance.now() - asked > LATE_MS) return
     startArea(world, pointer.current?.world ?? world)
   }
-  const { dragging, area, startArea, dropArea, handlers } = useGestures({
+  const { dragging, areaRef, startArea, dropArea, handlers } = useGestures({
     selects: mode === 'select' || mode === 'zoom',
     strokes: mode === 'pick' && picks.fence !== null,
     onStroke: (world, { shift }) => pointRef.current?.drag?.over(world, shift),
     onStrokeEnd: ({ shift }, done) => pointRef.current?.drag?.end(shift, done),
+    onArea: (next) => writeSelectArea(areaRectRef.current, next, place),
     limits,
     setView,
     toWorld,
@@ -159,6 +167,9 @@ export function Viewer(props: Props) {
   useLayoutEffect(() => {
     if (asks && pointer.current) pointRef.current?.move(pointer.current.world, pointer.current.reach, pointer.current.shift)
   }, [asks, mode])
+  useLayoutEffect(() => {
+    writeSelectArea(areaRectRef.current, areaRef.current, place)
+  }, [place, areaRef])
 
   return (
     <div
@@ -192,13 +203,16 @@ export function Viewer(props: Props) {
           {selection.length > 0 && (
             <Objects entities={selection} sheet={drawing} view={view} hidden={hidden} look={leaving ? 'faint' : undefined} />
           )}
+          {canOffscreenPaint() && (marks.length > 0 || room !== null) && (
+            <HighlightsCanvas marks={marks} room={room} sheet={drawing} view={view} />
+          )}
           <svg className="pointer-events-none absolute inset-0 size-full" aria-hidden="true">
             {pending.map(({ edit }, i) =>
               isAdded(edit) ? <NewShapes key={i} shapes={edit.action.shapes} color={paint(edit.action)} dimStyles={dimStyles} place={place} /> : null,
             )}
-            <Highlights marks={marks} room={room} place={place} />
+            {!canOffscreenPaint() && <Highlights marks={marks} room={room} place={place} />}
             {measured && <Measurement {...measured} units={units} place={place} />}
-            {area && <SelectArea area={area} place={place} />}
+            <rect ref={areaRectRef} style={{ visibility: 'hidden' }} />
           </svg>
           {mode === 'point' && (
             <PointInput

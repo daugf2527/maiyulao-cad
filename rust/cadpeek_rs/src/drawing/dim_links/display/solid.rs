@@ -75,10 +75,7 @@ fn measured_split(
         || text.extents_width <= 0.
         || text.rectangle_width != 0.
         || !close(text.extents_height, label.height)
-        || text.rotation != 0.
-        || text
-            .dwg_x_direction
-            .is_none_or(|v| !near(v, Vector3::UNIT_X))
+        || !near(super::text_direction(text), Vector3::UNIT_X)
         || !near(mid, (left.start + right.end) * 0.5)
         || !near(
             left.end,
@@ -206,10 +203,7 @@ pub(super) fn fixed_extensions(
         || r.location != old.tips[1]
         || !near(text.insertion_point, label.insertion_point)
         || !close(text.height, label.height)
-        || text.rotation != 0.
-        || text
-            .dwg_x_direction
-            .is_some_and(|v| !near(v, Vector3::UNIT_X))
+        || !near(super::text_direction(text), Vector3::UNIT_X)
         || super::label_content(&text.value) != super::label_content(&label.value)
     {
         return Err("stale fixed dimension markers or label".into());

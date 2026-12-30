@@ -108,8 +108,15 @@ def test_macos_runner_pool_split_and_arm64_reuse_macho_gate(jobs, tmp_path):
     import tarfile
     import zipfile
 
-    assert jobs["build-macos-arm64"]["runs-on"] == "macos-15"
+    arm_runner = jobs["build-macos-arm64"]["runs-on"]
+    assert arm_runner in {"macos-26", "macos-15", "${{ inputs.macos_arm64_runner || 'macos-26' }}"}
     assert jobs["build-macos-intel"]["runs-on"] == "macos-15-intel"
+    assert arm_runner != jobs["build-macos-intel"]["runs-on"]
+    workflow = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    on_cfg = workflow.get("on") or workflow.get(True)
+    arm_input = on_cfg["workflow_dispatch"]["inputs"]["macos_arm64_runner"]
+    assert arm_input["default"] == "macos-26"
+    assert "macos-15-intel" not in arm_input["options"]
     verify_step = next(
         s for s in jobs["reuse-macos-arm64"]["steps"]
         if s.get("name", "").startswith("Verify reused darwin-arm64")

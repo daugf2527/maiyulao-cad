@@ -158,19 +158,89 @@ fn decompiled_pattern_lines_are_the_lines_before_scale_and_angle() {
 fn custom_patterns_of_a_public_drawing_are_created_again_unchanged() {
     let public = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/public_dwgs");
     let dir = tempfile::tempdir().unwrap();
-    // Two custom patterns, at scale 1 and 0.1. The other three have
+    // Two custom patterns, at scale 1 and 0.1, and an imperial ANSI31 whose
+    // decoded lines (0.125 apart, base point off the origin) are not the
+    // metric acad.pat ANSI31 its name alone would draw. The other three have
     // more than 64 lines.
     let name = "sample_AC1018.dwg";
     std::fs::copy(public.join(name), dir.path().join(name)).unwrap();
     let (handles, copy) = replay(dir.path(), name, "copy.dwg");
     let original = read(&public.join(name));
     let copy = hatches(&copy);
-    assert_eq!((handles.len(), copy.len()), (2, 2));
+    assert_eq!((handles.len(), copy.len()), (3, 3));
     for (a, handle) in copy.iter().zip(&handles) {
         let source = original.entities().find_map(|e| match e {
             EntityType::Hatch(h) if format!("{:X}", h.common.handle.value()) == handle.to_uppercase() => Some(h),
             _ => None,
         });
         assert_same_pattern(a, source.expect("hatch by handle"), handle);
+    }
+}
+
+/// DWG keeps user-defined and some custom patterns without a name, and
+/// `d.hatch` refuses a blank `pattern`. Their lines alone draw them again. A
+/// fill with neither a usable name nor lines cannot be drawn again, so it is
+/// reported as lost instead of written as a line that fails on replay.
+#[test]
+fn a_pattern_without_a_name_is_created_again_by_its_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let lines = json!([
+        {"angle_deg": 0, "offset": [0, 5], "dashes": [3, -1]},
+        {"angle_deg": 45, "base": [2, 1], "offset": [1, 7], "dashes": []},
+    ]);
+    eval(
+        dir.path(),
+        &format!(
+            r#"const d = new cad.Drawing({{ units: "mm" }});
+               for (const x of [0, 200, 400, 600])
+                 d.hatch([[x, 0], [x + 100, 0], [x + 100, 100], [x, 100]],
+                         {{ pattern: "MINE", scale: 2, angleDeg: 30, pattern_lines: {lines} }});
+               return d.save("named.dxf");"#
+        ),
+    );
+    let mut doc = read(&dir.path().join("named.dxf"));
+    // Blank and whitespace-only names keep their lines; the last two have none.
+    let edits = [("", true), (" \t", true), ("", false), ("NOT_A_PAT", false)];
+    let stored = doc.entities_mut().filter(|e| matches!(e, EntityType::Hatch(_)));
+    for (e, (name, keep_lines)) in stored.zip(edits) {
+        let EntityType::Hatch(h) = e else { unreachable!() };
+        h.pattern.name = name.to_owned();
+        if !keep_lines {
+            h.pattern.lines.clear();
+        }
+    }
+    let source = dir.path().join("unnamed.dxf");
+    acadrust::DxfWriter::new(&doc).write_to_file(&source).unwrap();
+    let original = hatches(&source);
+    assert_eq!(original.len(), 4);
+    assert!(original[..3].iter().all(|h| h.pattern.name.trim().is_empty() && !h.is_solid));
+    assert!(original[..2].iter().all(|h| !h.pattern.lines.is_empty()));
+    assert!(original[2..].iter().all(|h| h.pattern.lines.is_empty()));
+
+    let out = eval(
+        dir.path(),
+        r#"const c = cad.open("unnamed.dxf").decompile();
+           return { code: c.code.split("\n").filter(l => l.startsWith("d.hatch(")),
+                    patterns: c.entities.filter(e => e.type === "hatch").map(e => e.pattern.trim()),
+                    loss: c.loss_report };"#,
+    );
+    let code: Vec<String> = serde_json::from_value(out["code"].clone()).unwrap();
+    assert_eq!(code.len(), 2, "{out}");
+    assert!(code.iter().all(|l| !l.contains("\"pattern\":") && l.contains("pattern_lines")), "{code:?}");
+    // The entity list keeps the name as stored.
+    assert_eq!(out["patterns"], json!(["", ""]), "{out}");
+    assert_eq!(out["loss"]["skipped_by_type"]["Hatch(unsupported)"], json!(2), "{out}");
+
+    eval(
+        dir.path(),
+        &format!("const d = new cad.Drawing({{ units: \"mm\" }});\n{}\nreturn d.save(\"copy.dxf\");", code.join("\n")),
+    );
+    let copy = hatches(&dir.path().join("copy.dxf"));
+    assert_eq!(copy.len(), 2);
+    for (i, (a, b)) in copy.iter().zip(&original).enumerate() {
+        assert!(!a.pattern.name.trim().is_empty(), "replay names the pattern");
+        let mut expected = b.clone();
+        expected.pattern.name = a.pattern.name.clone();
+        assert_same_pattern(a, &expected, &format!("unnamed {i}"));
     }
 }

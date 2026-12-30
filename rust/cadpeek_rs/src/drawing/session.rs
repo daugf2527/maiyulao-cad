@@ -20,7 +20,7 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource,
+    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -81,7 +81,6 @@ struct BlockExtent {
     max_subdepth: usize,
     any_entity: bool,
     any_non_point: bool,
-    has_dimension: bool,
 }
 
 struct ExtentsCtx<'a> {
@@ -148,7 +147,6 @@ fn layer_effect_for_extents(raw_ly: &str, ctx: &ExtentsCtx<'_>, depth: usize) ->
 fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
-    dst.has_dimension |= src.has_dimension;
     if let Some(bbox) = src.bbox {
         let [x0, y0, x1, y1] = placed_box(bbox, world);
         union_bbox(&mut dst.bbox, (x0, y0, x1, y1));
@@ -235,8 +233,12 @@ fn expand_insert_extents(
         if acc.visited > EXTENTS_MAX_EXPANDED {
             return Err(format!("extents walk exceeded {EXTENTS_MAX_EXPANDED} expanded entities"));
         }
-        // A rotated local box includes empty corners beyond the dimension text.
-        // Project the original points in those cells, retaining full grid budget accounting.
+        // A repeated empty or hidden subtree has nothing to project.
+        if !local.any_entity {
+            return Ok(());
+        }
+        // Only axis-preserving transforms keep the extrema of a local box.
+        // Otherwise its empty corners can extend beyond all the placed geometry.
         let axis_aligned = (sample_m.0[1] == 0.0 && sample_m.0[4] == 0.0)
             || (sample_m.0[0] == 0.0 && sample_m.0[5] == 0.0);
         let mut merge_cell = |matrix: &Mat4| -> Result<(), crate::CadError> {
@@ -247,7 +249,7 @@ fn expand_insert_extents(
                 Some(b) => !ctx.clips.iter().all(|c| c.contains_box(b)),
                 None => false,
             };
-            if cut || (local.has_dimension && !axis_aligned) {
+            if cut || !axis_aligned {
                 let mut projected = BlockExtent::default();
                 ctx.stack.push(b_low.clone());
                 let res = walk_extents_recursive(&br.entity_handles, matrix, ctx, &mut projected, depth + 1);
@@ -300,10 +302,10 @@ fn leaf_extent(
     world: &Mat4,
     is_identity: bool,
     decode: &DocDecodeCtx,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match ent {
         EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
-        _ => leaf_entity_bbox_mat4(ent, world, is_identity, TextSource { doc, decode }),
+        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, TextSource { doc, decode }, 1.0),
     }
 }
 
@@ -313,15 +315,17 @@ fn clipped_leaf_extent(
     world: &Mat4,
     is_identity: bool,
     ctx: &ExtentsCtx<'_>,
-) -> Option<(f64, f64, f64, f64)> {
-    let bounds = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)?;
-    match ent {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let Some(bounds) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)? else {
+        return Ok(None);
+    };
+    Ok(match ent {
         EntityType::Line(l) if !ctx.clips.is_empty() => {
             let [p0, p1] = [l.start, l.end].map(|p| world.apply_xyz_xy(p.x, p.y, p.z));
             ActiveClip::clip_segments_bbox(&ctx.clips, p0, p1)
         }
         _ => ctx.clips.iter().try_fold(bounds, |b, clip| clip.clamp_box(b)),
-    }
+    })
 }
 
 /// Add the attributes of `ins`. They are stored in the coordinates around the block reference,
@@ -376,14 +380,16 @@ fn visit_extent_entity(
     if hides_leaf {
         return Ok(());
     }
+    if cad_scene_ir::text_decode::entity_has_invalid_coords(ent) {
+        return Err("incomplete or invalid Model geometry".into());
+    }
     let is_identity = depth == 0 || is_planar_identity(world);
     acc.visited = acc.visited.saturating_add(1);
     acc.any_entity = true;
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    acc.has_dimension |= matches!(ent, EntityType::Dimension(_));
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx) {
+    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -504,7 +510,7 @@ pub(super) fn is_deferred_raw(raw: &Value) -> bool {
     }
     matches!(
         obj.get("type").and_then(Value::as_str),
-        Some("dimension" | "leader")
+        Some("dimension" | "leader" | "center_mark")
     )
 }
 
@@ -528,6 +534,7 @@ fn item_kind_label(item: &Item) -> &'static str {
         Shape::Multileader { .. } => "multileader",
         Shape::Table { .. } => "table",
         Shape::Dimension { .. } => "dimension",
+        Shape::CenterMark { .. } => "center_mark",
     }
 }
 
@@ -549,9 +556,10 @@ pub(crate) struct NativeDrawingBuilder {
     layouts: Vec<Sheet>,
     /// Shared, so that the copy made by each save does not copy the objects.
     deferred: Arc<Vec<Value>>,
+    /// Number of immediate items preceding each deferred item across all chunks.
+    deferred_after: Arc<Vec<usize>>,
     operations: Vec<Value>,
-    /// The script lines of `deferred` and `operations`, by position.
-    deferred_lines: Vec<(usize, u64)>,
+    /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
     font_file: Option<String>,
     bigfont_file: Option<String>,
@@ -627,8 +635,8 @@ impl NativeDrawingBuilder {
             text_styles: Vec::new(),
             layouts: Vec::new(),
             deferred: Arc::default(),
+            deferred_after: Arc::default(),
             operations: Vec::new(),
-            deferred_lines: Vec::new(),
             operation_lines: Vec::new(),
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
             bigfont_file: opts
@@ -887,7 +895,7 @@ impl NativeDrawingBuilder {
             } else {
                 0
             };
-            entities::add_item(&mut self.doc, item, Some(owner), dim)
+            super::center_mark::add_items(&mut self.doc, item, Some(owner), dim)
                 .map_err(|e| CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name)))?;
         }
         Ok(())
@@ -924,21 +932,13 @@ impl NativeDrawingBuilder {
                             .and_then(Value::as_str)
                             .is_none_or(|b| !self.batch.costs.contains_key(&b.to_lowercase()))
                 });
+            let idx = self.entity_count();
+            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities {
+                return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
+            }
             if is_deferred_raw(&raw) || deferred_insert {
-                if self
-                    .immediate_count
-                    .saturating_add(self.deferred.len())
-                    .saturating_add(self.block_entity_count)
-                    .saturating_add(1)
-                    > self.max_entities
-                {
-                    return Err(format!(
-                        "drawing exceeds max_entities ({})",
-                        self.max_entities
-                    ));
-                }
-                self.deferred_lines
-                    .extend(line.map(|line| (self.deferred.len(), line)));
+                self.batch.source_lines.extend(line.map(|line| (idx, line)));
+                Arc::make_mut(&mut self.deferred_after).push(self.immediate_count);
                 Arc::make_mut(&mut self.deferred).push(raw);
                 continue;
             }
@@ -954,18 +954,6 @@ impl NativeDrawingBuilder {
                 _ => document::weight(&item),
             };
             let kind = item_kind_label(&item).to_owned();
-            let idx = self.immediate_count;
-            if idx
-                .saturating_add(self.deferred.len())
-                .saturating_add(self.block_entity_count)
-                .saturating_add(1)
-                > self.max_entities
-            {
-                return Err(format!(
-                    "drawing exceeds max_entities ({})",
-                    self.max_entities
-                ));
-            }
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
                 self.batch.give_back(1, weight);
@@ -1072,7 +1060,7 @@ impl NativeDrawingBuilder {
             }
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
-                    if let Some((x0, y0, x1, y1)) =
+                    if let Ok(Some((x0, y0, x1, y1))) =
                         leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
@@ -1144,6 +1132,32 @@ impl NativeDrawingBuilder {
         );
     }
 
+    /// Each item appends one Model handle. Merge the two ordered runs before
+    /// operations, so an explicit draw_order still sees the script's initial stack.
+    fn restore_model_order(&mut self) -> Result<(), CadError> {
+        let n = self.immediate_count;
+        if self.deferred_after.first().is_none_or(|&at| at == n) {
+            return Ok(());
+        }
+        let model = self.doc.block_records.get_mut("*Model_Space")
+            .ok_or_else(|| CadError::runtime("missing Model"))?;
+        let handles = &mut model.entity_handles;
+        if handles.len() != n + self.deferred_after.len() {
+            return Err(CadError::runtime("unexpected Model handle count while restoring draw order"));
+        }
+        // Move each intervening run only once. Copy just the deferred suffix,
+        // leaving all entity handles, references and source-line indices intact.
+        self.batch.restore_input_order();
+        let deferred = handles[n..].to_vec();
+        let mut end = n;
+        for (i, &start) in self.deferred_after.iter().enumerate().rev() {
+            handles.copy_within(start..end, start + i + 1);
+            handles[start + i] = deferred[i];
+            end = start;
+        }
+        Ok(())
+    }
+
     /// Finish the drawing and write it. Save a clone to keep the builder for more changes.
     pub(crate) fn save(mut self, out: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
         let t_save = std::time::Instant::now();
@@ -1165,24 +1179,20 @@ impl NativeDrawingBuilder {
             properties::linetypes(&mut self.doc, lts)?;
         }
         let deferred = std::mem::take(&mut self.deferred);
-        let base_idx = self.immediate_count;
         for (i, item) in deferred.iter().cloned().enumerate() {
             crate::cache_version::check_cancelled()?;
+            // Dimension references use the input index, including earlier immediate items.
+            let idx = self.deferred_after[i] + i;
             self.batch
-                .add(&mut self.doc, item, base_idx + i)
+                .add(&mut self.doc, item, idx)
                 .map_err(|e| {
-                    let line = self.deferred_lines.binary_search_by_key(&i, |&(idx, _)| idx)
-                        .ok().map(|pos| self.deferred_lines[pos].1);
-                    entity_error(base_idx + i, line, e)
+                    let line = self.batch.source_lines.get(&idx).copied();
+                    entity_error(idx, line, e)
                 })?;
         }
-        // `index` of a created entity counts the deferred entities, then the operations.
-        let deferred_lines = std::mem::take(&mut self.deferred_lines);
+        self.restore_model_order().map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
         let base_op = self.batch.created_count();
-        self.batch
-            .source_lines
-            .extend(deferred_lines.into_iter().map(|(i, line)| (base_idx + i, line)));
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
@@ -1274,6 +1284,42 @@ mod tests {
     }
 
     #[test]
+    fn streamed_save_preserves_deferred_draw_order_across_chunks() {
+        let spec = json!({"units":"mm", "entities": [
+            {"type":"line", "from":[0,0], "to":[0,1]},
+            {"type":"polyline", "id":"outer", "closed":true, "points":[[0,0],[100,0],[100,100],[0,100]]},
+            {"type":"hatch", "refs":["outer"], "associative":true, "pattern":"SOLID"},
+            {"type":"line", "from":[0,50], "to":[100,50]},
+            {"type":"circle", "id":"disk", "center":[50,50], "radius":10},
+            {"type":"line", "from":[0,60], "to":[100,60]}
+        ]});
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        let order = |file: &str| {
+            let doc = acadrust::DxfReader::from_file(&path(file)).unwrap().read().unwrap();
+            doc.block_records.get("*Model_Space").unwrap().entity_handles.iter()
+                .map(|h| match doc.get_entity(*h).unwrap() {
+                    EntityType::LwPolyline(_) => "boundary",
+                    EntityType::Hatch(_) => "fill",
+                    EntityType::Line(_) => "line",
+                    EntityType::Circle(_) => "circle",
+                    _ => "other",
+                }).collect::<Vec<_>>()
+        };
+        super::super::create(&spec, &path("ordinary.dxf")).unwrap();
+        let expected = order("ordinary.dxf");
+        assert_eq!(expected, ["line", "boundary", "fill", "line", "circle", "line"]);
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        for chunk in spec["entities"].as_array().unwrap().chunks(2) {
+            b.push_chunk(chunk.to_vec()).unwrap();
+        }
+        for file in ["first.dxf", "again.dxf"] {
+            b.clone().save(&path(file), None).unwrap();
+            assert_eq!(order(file), expected);
+        }
+    }
+
+    #[test]
     fn streamed_save_includes_dimension_graphics_in_header_and_view() {
         let spec = json!({
             "units": "mm", "dimension_height": 168,
@@ -1295,6 +1341,82 @@ mod tests {
         assert!(top > 740.0);
         assert_eq!(top, document::model_extents(&read).unwrap()[3]);
         assert_eq!(read.vports.get("*Active").unwrap().view_center.y, top * 0.5);
+    }
+
+    fn check_insert_extents(doc: &CadDocument, expected: [f64; 4]) {
+        let handles = &doc.block_records.get("*Model_Space").unwrap().entity_handles;
+        let top: Vec<_> = handles.iter().map(|&h| doc.get_entity(h).unwrap()).collect();
+        let layers = cad_kernel::expander::build_layer_states(doc);
+        for actual in [
+            fast_model_extents(doc).unwrap(),
+            fast_visible_layout_extents(doc, &top, &layers).unwrap(),
+            extents_of(doc, handles).unwrap().unwrap(),
+        ] {
+            for (a, b) in actual.into_iter().zip(expected) {
+                assert!(
+                    (a - b).abs() <= cad_kernel::ScaleContext::coord_eq_eps(a, b),
+                    "actual={actual:?}, expected={expected:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rotated_insert_projects_geometry_instead_of_empty_box_corners() {
+        let cases = [
+            json!({"type": "line", "from": [0, 0], "to": [100, 100]}),
+            json!({"type": "circle", "center": [50, 20], "radius": 10}),
+            json!({"type": "polyline", "points": [[0, 0], [40, 60], [100, 100]]}),
+            json!({"type": "text", "at": [5, 10], "value": "NOTE", "height": 5, "rotation_deg": 45}),
+        ];
+        for entity in cases {
+            let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+            b.define_block(&json!({"name": "ITEM", "entities": [entity]})).unwrap();
+            b.push_chunk(vec![json!({
+                "type": "insert", "block": "ITEM", "at": [0, 0], "rotation_deg": -45
+            })]).unwrap();
+            let expected = document::model_extents(&b.doc).unwrap();
+            check_insert_extents(&b.doc, expected);
+            assert_eq!(b.obstacles(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn cached_extents_do_not_leak_between_placements_of_the_same_block() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "DISK", "entities": [
+            {"type": "circle", "center": [0, 0], "radius": 10}
+        ]})).unwrap();
+        b.push_chunk(vec![
+            json!({"type": "insert", "block": "DISK", "at": [0, 0]}),
+            json!({"type": "insert", "block": "DISK", "at": [100, 50],
+                   "rotation_deg": 45, "scale_x": -2, "scale_y": 1}),
+        ]).unwrap();
+        // The projected radius of the rotated ellipse along either axis is sqrt((20² + 10²) / 2).
+        let radius = 250_f64.sqrt();
+        check_insert_extents(&b.doc, [-10.0, -10.0, 100.0 + radius, 50.0 + radius]);
+    }
+
+    #[test]
+    fn nested_rotated_minsert_uses_the_composed_transform_at_grid_extremes() {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        b.define_block(&json!({"name": "BAR", "entities": [
+            {"type": "line", "from": [0, 0], "to": [100, 100]}
+        ]})).unwrap();
+        b.define_block(&json!({"name": "PANEL", "entities": [
+            {"type": "insert", "block": "BAR", "at": [0, 0], "rotation_deg": 45}
+        ]})).unwrap();
+        b.push_chunk(vec![json!({
+            "type": "insert", "block": "PANEL", "at": [10, 20], "rotation_deg": -45
+        })]).unwrap();
+        check_insert_extents(&b.doc, [10.0, 20.0, 110.0, 120.0]);
+        let h = b.doc.block_records.get("*Model_Space").unwrap().entity_handles[0];
+        let insert = cad_kernel::expander::as_insert_mut(b.doc.get_entity_mut(h).unwrap()).unwrap();
+        insert.row_count = 3;
+        insert.column_count = 4;
+        insert.row_spacing = -80.0;
+        insert.column_spacing = 150.0;
+        check_insert_extents(&b.doc, document::model_extents(&b.doc).unwrap());
     }
 
     #[test]

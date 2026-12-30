@@ -2,7 +2,9 @@ import { memo, useId, useMemo } from 'react'
 import type { Matrix } from '../../../../shared/matrix'
 import { boxOfAll } from '../../../../shared/box'
 import type { Entity } from '../../../../shared/types'
+import { canOffscreenPaint } from '../canvas/usePaint'
 import { boxToSheet, matrixOnScreen, matrixOnSheet, transformOf, type Sheet, type View } from '../canvas/view'
+import { SelectionCanvas } from './SelectionCanvas'
 import { chunksOf, copiesFor, sameChunk, shapeOf, type Chunk } from './shape'
 
 type Props = {
@@ -18,20 +20,33 @@ type Props = {
 
 /** Wide enough to hide the edges of the lines below. */
 const COVER = 4
+const CANVAS_THRESHOLD = 250
 const cssOf = (matrix: Matrix) => `matrix(${matrix.join()})`
 const keepsSize = ([a, b, c, d]: Matrix) => Math.abs(Math.abs(a * d - b * c) - 1) < 1e-9
 
 /**
- * Objects in orange, on their own layer. When they follow the pointer only the layer's transform changes,
- * so the browser moves a finished picture and thousands of lines stay smooth.
+ * Objects in orange, on their own layer. Large selections (>= 250 objects) render on a 2D canvas
+ * with viewport culling and GPU transform dragging so 16k+ objects pan/zoom at 60 FPS.
  */
 export const Objects = memo(function Objects({ entities, sheet, view, hidden, places, look }: Props) {
   const id = useId()
-  const chunks = useMemo(() => chunksOf(entities), [entities])
-  const color = look === 'gone' ? 'var(--canvas)' : 'var(--accent)'
-  // Another size needs new lines, because stretching the finished picture would make them thick.
   const slides = places?.length === 1 && keepsSize(places[0]!)
   const copies = places && !slides ? places : null
+  const useCanvas = !copies && entities.length >= CANVAS_THRESHOLD && canOffscreenPaint()
+  const chunks = useMemo(() => (useCanvas ? [] : chunksOf(entities)), [entities, useCanvas])
+  if (useCanvas) {
+    return (
+      <SelectionCanvas
+        entities={entities}
+        sheet={sheet}
+        view={view}
+        hidden={hidden}
+        moveMatrix={slides ? places![0] : undefined}
+        look={look}
+      />
+    )
+  }
+  const color = look === 'gone' ? 'var(--canvas)' : 'var(--accent)'
   const outlines = chunks.map((chunk, i) => <Outlines key={i} chunk={chunk} sheet={sheet} hidden={hidden} gone={look === 'gone'} />)
   return (
     <svg

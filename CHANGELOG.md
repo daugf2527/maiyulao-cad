@@ -4,7 +4,43 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+### 新增
+
+- **原地编辑已有填充 (`#818`,HATCHEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 HATCH 的图案名(含与 `SOLID`、渐变互换)、`pattern_scale`、`pattern_angle`、`pattern_lines`、`gradient`,并可替换非关联填充的边界。比例和角度为最终值,重复设置结果不变;仅存在于图纸中的自定义图案同样可缩放和旋转。关联填充改图案时保留关联;改边界时按现有规则解除关联并在 `degraded_reasons` 中报告,`strict` 编辑则拒绝。
+
 ### 修复
+
+- **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
+- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+
+### 绘图与编辑
+
+- **新增坐标、弧长、折弯半径、折弯线性标注与圆心标记 (`#818`)**: `dimension` 增加 `mode: "ordinate" | "arc_length" | "jogged_radius"`（后两者分别保存为 `ARC_DIMENSION`、`LARGE_RADIAL_DIMENSION`，需 AC1018 及以上图纸），线性/对齐标注增加 `jog_at`（AutoCAD `ACAD_DSTYLE_DIMJAG_POSITION` 扩展数据）；新增 `center_mark` 条目，按 `DIMCENTER` 生成普通直线（非关联 `CENTERMARK` 对象）。折弯角按 AutoCAD 方式写为 `ACAD`/`DSTYLE` 的 `DIMJOGANG` 覆盖；新图的 `Standard` 与不基于其他样式的新标注样式的 `DIMCEN` 现按文字高度的一半设置（原为固定 0.09；已有图纸中的样式不变）。JS 侧对应 `ordinateDim` / `arcLengthDim` / `joggedRadiusDim` / `centerMark`，批量 JSON、`cad.Drawing` 与编辑事务均可用。
+
+## [13.5.0] - 2026-12-29
+
+本版汇总 `v13.4.0` 之后的全部 26 项合入更新（覆盖 Web UI 大图渐进渲染/多语种/AI 页面登录/算量复核、拆图视口与 CAD 目录规划、PDF/HATCH/OLE 位图预览保真、底层依赖瘦身、示例画廊及算量拟合优化）：
+
+### Web UI 性能、交互与 AI 集成
+
+- **大图二进制渐进渲染、Worker 捕捉索引与万级框选加速 (`#962`)**: 新增 `CDRW` (`DrawBinaryV1`) RTC `f32` 二进制画布管线、后台 `snapWorker`/`pickWorker`/`panelBinary` 零拷贝传输、`HighlightsCanvas` 离屏高亮、滚轮缩放 `useZoomStore`/rAF 隔离及多视口 `(space, handle)` 独立分组；保持快速 `inspect` 携带 `texts` 供常用字高推算、`snapPacked` 边缓存保障闭合环识别、`canvasWorker` 旋转文字下划线同步变换与 Worker 异常自动回退 SVG/错误提示、二进制边界校验及 `pickWorker` 场景淘汰 HTTP 兜底。
+- **Web 端一键登录 Claude Code (`#964`)**: 侧栏与对话页直接调用 `claude auth login`（支持订阅计划与 Anthropic Console 费用展示），设置原子持久化至 `~/.maiyulao-cad/web.json`（`0o600`），并补齐 6 语种文案。
+- **多语种页面与算量复核工作流 (`#945`, `#909`)**: 新增日语、韩语、俄语与法语页面切换；上线清单条目 ↔ 图元证据契约与覆盖层重放引擎（`#867`），取消前端 `MAX_MARKS` 与 `/instances` 截断。
+- **一键桌面启动器与打包收敛 (`#900`, `#892`)**: 发行归档附带 Linux/Windows/macOS 桌面快捷启动脚本，一键直开本地 Web 看图器与编辑器。
+
+### CAD 拆图、PDF / OLE 保真与几何算量
+
+- **`--split-frames` 与 `--export-cad-dir` 统一规划及纸空间视口保真 (`#933`, `#930`, `#926`)**: `--split-frames` 优先接管格式校验、双清单写入与单帧独立 CAD/PDF 输出；纸空间拆图按选中视口与出图比例裁图并保持 `Model`/纸空间独立性；稀疏图框与同尺寸排布同行邻框相互印证不再漏检。
+- **EMF / WMF 单张位图 OLE 预览恢复与复合填充保真 (`#955`, `#953`)**: 为仅含全幅 `SRCCOPY` 位图的 EMF / EMF+ Dual / WMF 图签 Logo 恢复 `DIB` 预览渲染；PDF 导出与导入保留细窄复合填充路径与填充规则（`#897`、`#925`）。
+- **底图缺失尺寸显式报告与多行匹配工具 (`#929`, `#928`)**: 无法记录尺寸的附着底图显式上报而不静默吞没；`cad.eval` 新增 `cad.match` 最小总代价行列匹配。
+
+### 几何核心、架构清理与示例/评测门禁
+
+- **HATCH 孔嵌套与 `segmentRelations` / 曲线求并收敛 (`#912`, `#913`, `#942`, `#950`, `#914`)**: 改进严格内点探测消除共边相邻环误判孔；视口裁切重算局部环；曲线求并超预算提前退出、关闭 trace 下保持孤立样条面身份，并合并 `segmentRelations` 重叠求距、`measure --xlsx` 合计缓存与 `eval` 日志去重修复。
+- **底层精简、退休旧入口与架构清理 (`#935`, `#937`, `#943`)**: 将 `vello_cpu` 收敛至 `vello-experimental` 特性并移除 `.glb`/`fontdue` 冗余依赖；移除 SHX 笔画猜测、外部 OCR RPC 与散文等级词典；退休 AutoLISP 解释器与 16 个隐藏旧 CLI 子命令，收紧架构门禁。
+- **16 套完整绘图示例画廊与评测/CI 门禁 (`#963`, `#947`, `#924`, `#908`, `#916`)**: 新增 16 个端到端绘图示例脚本及集成回归；补齐共享 Git worktree 指纹、PDF 按导入模式分列评测、WASM 体积预算与 CI 分阶段诊断日志。
+
+### 详细工程修复
 
 - **HATCH 只共边的相邻环不再被误判为孔 (`#911`)**: 环嵌套判定的探测点改用 JTS/GEOS `InteriorPointArea` 扫描线构造，严格落在环的开内部且与起始顶点无关；此前凹环（U 形、L 形等）退回首顶点作探测点，可能正落在相邻环的共边上，导致 `query` 的 `boundary_loops`、`doc.entities()` 的 `loops` 角色与 `parent_index`、`perimeter` 的外环/孔划分及 `exact` 随存储起点变化。对包围盒中线只与零宽“刺”（环沿同一条边去而复返、连接两块实体区域）相交、中线最宽区间为零或仅为浮点噪声的环（如 `canteen.dwg` HATCH `50EC0` 环 6），不再像 JTS 那样退回顶点或放弃探测，而是一次扫描全部相邻顶点纵坐标之间的条带取最宽内部区间，保证有面积的环总有严格内点、仍正确判为孔。共用 `loop_nesting()` 的瓦片 GeoJSON 分面与 PDF 回写外环标志同步修正。
 - **`segmentRelations` 共线去重与输入顺序无关、不再填平间隙 (`#873`)**: 去重改为在两段实际重叠区间内按公共角平分线坐标系对称判定，并按规范顺序（长度优先、端点字典序）做贪心代表覆盖；每段只保留未被已保留代表在 `collinear_tol` 内覆盖的部分。修复仅改变绘制顺序时 `unique_len` 由 `1000` 变为 `1010.0000000125`、`0.0009` 间隙被计入实长（`unique_len > main_len`）、以及相距 `0.0036` 的近平行链被并查集传递合并成一条的问题。

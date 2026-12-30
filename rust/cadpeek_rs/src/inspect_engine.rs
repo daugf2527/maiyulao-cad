@@ -22,7 +22,7 @@ use crate::{
 };
 
 mod context;
-mod diagnostics;
+pub(crate) mod diagnostics;
 mod entity_extract;
 mod layout_analysis;
 mod table_extract;
@@ -62,7 +62,7 @@ pub fn inspect_impl_with_opts(
     inspect_doc_rs_with_opts(
         path_str,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(layout_arg).into_owned(),
         layout_arg,
         auto_rotate,
         include_occluded,
@@ -321,7 +321,26 @@ fn inspect_and_detect_frames(
         || wants("stitched_tables")
         || need_title_block
         || need_degraded;
+    // `dims[].bound_targets` is reported by `dims` and carried into the frame sections.
+    let need_dim_binding = wants("dims") || frames;
+    // Consumers of the deduplicated/stitched text view: the semantic analyzers, the dimension
+    // binder, and the diagnostics derived from it (`needs_oda_fallback` / `oda_fallback_reason`
+    // weigh the text count, `unit_mismatch_warning` scans the texts; `diagonal_headers` and
+    // `degraded` are already covered by `need_grid_tables`). The physical `texts` field needs
+    // no entry: the lossless view is always built because `texts_total` is always projected.
+    let need_dedup_texts = need_dim_binding
+        || wants("text_rows")
+        || wants("vertical_labels")
+        || wants("needs_oda_fallback")
+        || wants("oda_fallback_reason")
+        || wants("unit_mismatch_warning")
+        || need_grid_tables
+        || need_title_block
+        || need_notes
+        || need_callouts;
     let field_needs = LayoutFieldNeeds {
+        dim_binding: need_dim_binding,
+        dedup_texts: need_dedup_texts,
         text_rows: wants("text_rows"),
         vertical_labels: wants("vertical_labels"),
         grid_tables: need_grid_tables,
@@ -333,7 +352,7 @@ fn inspect_and_detect_frames(
     let mut res = inspect_with_rows(
         file,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(opts.layout).into_owned(),
         InspectRunOptions {
             layout_arg: opts.layout,
             auto_rotate: opts.rotate,
@@ -627,25 +646,21 @@ fn inspect_with_rows_inner(
     )?;
 
     crate::cache_version::check_cancelled()?;
-    let wipeout_xref = apply_wipeout_and_xref_texts(
-        &ctx,
-        &layout_analysis::WipeoutXrefOpts {
-            path_str,
-            host: &host,
-            raw_layout: &raw_layout,
-            auto_rotate: opts.auto_rotate,
-            include_occluded: opts.include_occluded,
-            policy: &policy,
-        },
-        &mut deps,
-        &mut accum.texts,
-    );
-
-    // Deduplicate nearby identical texts & stitch single-char tokens ONLY for internal semantic
-    // analyzers. Keep `inspect.texts` strictly physical for lossless parity with `query --type ANY_TEXT`.
-    let dedup_texts = dedup_and_stitch_texts_rs(accum.texts.clone());
-    let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(accum.texts);
-    accum.texts = Vec::new();
+    let (wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total) =
+        prepare_inspect_texts(
+            &ctx,
+            &layout_analysis::WipeoutXrefOpts {
+                path_str,
+                host: &host,
+                raw_layout: &raw_layout,
+                auto_rotate: opts.auto_rotate,
+                include_occluded: opts.include_occluded,
+                policy: &policy,
+            },
+            opts.field_needs.dedup_texts,
+            &mut deps,
+            &mut accum.texts,
+        )?;
     accum
         .dims
         .sort_by(|a, b| b.y.total_cmp(&a.y).then_with(|| a.x.total_cmp(&b.x)));
@@ -683,12 +698,14 @@ fn inspect_with_rows_inner(
     let bbox = sheet_bbox.clone();
     accum.boxes = Vec::new();
     accum.box_is_text = Vec::new();
-    bind_dim_targets_rs(
-        &mut accum.dims,
-        &accum.geom_anchors,
-        &dedup_texts,
-        bbox.as_ref(),
-    );
+    if opts.field_needs.dim_binding {
+        bind_dim_targets_rs(
+            &mut accum.dims,
+            &accum.geom_anchors,
+            &dedup_texts,
+            bbox.as_ref(),
+        );
+    }
 
     let mut sem = analyze_layout_semantics(
         &ctx,
@@ -818,6 +835,34 @@ fn inspect_with_rows_inner(
         layout_canon_note_bboxes: sem.layout_canon_note_bboxes,
         layout_canon_tb_bbox: sem.layout_canon_tb_bbox,
     })
+}
+
+/// Resolve the shared WIPEOUT/XREF scene and build the text views of one inspected layout.
+///
+/// [`apply_wipeout_and_xref_texts`] always runs, whatever `--fields` selects: the tracked scene
+/// build records the XREF closure in `deps` (the `v2:` `doc_id` is derived from it; skipping it
+/// collapses a closure's identity to the bare host token), reports the XREF cycle count and the
+/// WIPEOUT occlusion count, and filters/projects the physical texts behind the always-projected
+/// `texts_total` / `stitched_tokens_total`. Only the deduplicated/stitched view, consumed solely
+/// by internal analyzers, is skipped when `need_dedup_texts` is false.
+///
+/// Returns `(wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total)`.
+fn prepare_inspect_texts(
+    ctx: &DocViewContext<'_>,
+    opts: &layout_analysis::WipeoutXrefOpts<'_>,
+    need_dedup_texts: bool,
+    deps: &mut fidelity_ext::XrefDependencies,
+    texts: &mut Vec<TextItem>,
+) -> Result<(layout_analysis::WipeoutXrefResult, Vec<TextItem>, Vec<TextItem>, usize), crate::CadError> {
+    let wipeout_xref = apply_wipeout_and_xref_texts(ctx, opts, deps, texts)?;
+    let raw = std::mem::take(texts);
+    let dedup_texts = if need_dedup_texts {
+        dedup_and_stitch_texts_rs(raw.clone())
+    } else {
+        Vec::new()
+    };
+    let (lossless_texts, stitched_tokens_total) = prepare_lossless_texts_rs(raw);
+    Ok((wipeout_xref, dedup_texts, lossless_texts, stitched_tokens_total))
 }
 
 pub use crate::json_projection::truncate_json_array;

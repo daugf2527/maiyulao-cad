@@ -6,6 +6,50 @@ use std::path::{Path, PathBuf};
 
 const WORK_DIR_PREFIX: &str = "maiyulao-web-";
 
+/// Default parent directory for temporary uploaded/edited drawing copies.
+/// On Linux, avoids RAM-backed `/tmp` (`tmpfs`) when `/var/tmp` is writable so large uploads
+/// do not double-charge `MemAvailable` and cgroup working-set budgets.
+pub fn default_work_root() -> PathBuf {
+    let tmp = std::env::temp_dir();
+    #[cfg(target_os = "linux")]
+    {
+        static CACHED_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        if tmp == Path::new("/tmp") {
+            return CACHED_ROOT
+                .get_or_init(|| {
+                    let var_tmp = Path::new("/var/tmp");
+                    if is_tmp_ram_backed()
+                        && var_tmp.is_dir()
+                        && tempfile::Builder::new()
+                            .prefix(".maiyulao-probe-")
+                            .tempdir_in(var_tmp)
+                            .is_ok()
+                    {
+                        var_tmp.to_path_buf()
+                    } else {
+                        tmp.clone()
+                    }
+                })
+                .clone();
+        }
+    }
+    tmp
+}
+
+#[cfg(target_os = "linux")]
+fn is_tmp_ram_backed() -> bool {
+    let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    mounts.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let _src = parts.next();
+        let mount_point = parts.next();
+        let fs_type = parts.next();
+        mount_point == Some("/tmp") && fs_type == Some("tmpfs")
+    })
+}
+
 /// Parse the creator PID from `maiyulao-web-<pid>-<suffix>`.
 pub fn parse_work_dir_pid(name: &str) -> Option<u32> {
     let rest = name.strip_prefix(WORK_DIR_PREFIX)?;

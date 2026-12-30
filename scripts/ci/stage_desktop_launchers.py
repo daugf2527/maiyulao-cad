@@ -8,7 +8,7 @@ line endings and permissions their platform needs, independent of how git checke
 out (``core.autocrlf`` on Windows runners would otherwise decide):
 
 * ``windows``: ``Maiyulao-CAD-Web.cmd`` (CRLF, as cmd.exe requires for reliable parsing)
-* ``linux``:   ``install-desktop-entry.sh`` (LF, 0755) + ``maiyulao-cad.png`` icon
+* ``linux``:   ``Maiyulao-CAD-Web.sh`` (LF, 0755) + ``install-desktop-entry.sh`` (LF, 0755) + ``maiyulao-cad.png`` icon
 * ``macos``:   ``Maiyulao-CAD-Web.command`` (LF, 0755)
 
 Usage: ``python3 scripts/ci/stage_desktop_launchers.py --platform linux dist_bin``
@@ -40,6 +40,7 @@ LAUNCHERS: dict[str, tuple[Launcher, ...]] = {
         Launcher(DESKTOP_DIR / "windows" / "Maiyulao-CAD-Web.cmd", "Maiyulao-CAD-Web.cmd", b"\r\n", False),
     ),
     "linux": (
+        Launcher(DESKTOP_DIR / "linux" / "Maiyulao-CAD-Web.sh", "Maiyulao-CAD-Web.sh", b"\n", True),
         Launcher(DESKTOP_DIR / "linux" / "install-desktop-entry.sh", "install-desktop-entry.sh", b"\n", True),
     ),
     "macos": (

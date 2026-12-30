@@ -1,5 +1,6 @@
 //! Dependency-inversion backend trait, pure DTOs, and HTTP error mapping.
 
+use crate::http::codec::SharedBytes;
 use cad_runtime::error_classify::{CadError, CadErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ pub struct WebDrawingSvg {
     pub elements: usize,
     pub can_order: bool,
     pub unseen: bool,
-    pub svg_bytes: Vec<u8>,
+    pub svg_bytes: SharedBytes,
 }
 
 /// Supported export formats (`web/shared/types.ts::EXPORT_KINDS`).
@@ -86,6 +87,15 @@ pub struct WebExportRequest {
     pub include_audit: bool,
 }
 
+/// Request parameters for [`WebCadBackend::pick_at_query`].
+#[derive(Debug, Clone, Copy)]
+pub struct WebPickQuery<'a> {
+    pub layout: &'a str,
+    pub bbox: [f64; 4],
+    pub limit: usize,
+    pub inside_only: bool,
+}
+
 /// Binary file returned by [`WebCadBackend::export`] and [`WebCadBackend::export_redline_pdf`].
 #[derive(Debug, Clone)]
 pub struct WebBinaryFile {
@@ -100,13 +110,53 @@ pub struct WebBinaryFile {
 /// so client disconnects immediately abort long-running operations.
 pub trait WebCadBackend: Send + Sync + 'static {
     fn inspect(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn inspect_with_detail(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        full_info: bool,
+    ) -> Result<Value, CadError> {
+        let _ = full_info;
+        self.inspect(doc_path, layout)
+    }
     fn layers(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn layer_table(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn properties(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn properties_filtered(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        handles: Option<&[String]>,
+    ) -> Result<Value, CadError> {
+        let _ = handles;
+        self.properties(doc_path, layout)
+    }
     fn measure(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn measure_with_opts(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        fast: bool,
+    ) -> Result<Value, CadError> {
+        let _ = fast;
+        self.measure(doc_path, layout)
+    }
     fn rooms(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn rooms_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<Vec<u8>>, CadError> {
+        let _ = (doc_path, layout);
+        Ok(None)
+    }
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError>;
+    fn instances_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        block: &str,
+    ) -> Result<Option<Vec<u8>>, CadError> {
+        let _ = (doc_path, layout, block);
+        Ok(None)
+    }
     fn search(&self, doc_path: &Path, layout: &str, text: &str) -> Result<Value, CadError>;
     fn pick_at(
         &self,
@@ -115,20 +165,36 @@ pub trait WebCadBackend: Send + Sync + 'static {
         bbox: [f64; 4],
         limit: usize,
     ) -> Result<Value, CadError>;
+    fn pick_at_query(&self, doc_path: &Path, query: WebPickQuery<'_>) -> Result<Value, CadError> {
+        self.pick_at(doc_path, query.layout, query.bbox, query.limit)
+    }
     fn pick_handles(
         &self,
         doc_path: &Path,
         layout: &str,
         handles: &[String],
     ) -> Result<Value, CadError>;
+    fn pick_binary(&self, doc_path: &Path, layout: &str) -> Result<Option<SharedBytes>, CadError> {
+        let _ = (doc_path, layout);
+        Ok(None)
+    }
     fn snap_json(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
-    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<Vec<u8>, CadError>;
+    fn snap_binary(&self, doc_path: &Path, layout: &str) -> Result<SharedBytes, CadError>;
     fn render_svg(
         &self,
         doc_path: &Path,
         layout: &str,
         theme: &str,
     ) -> Result<WebDrawingSvg, CadError>;
+    fn render_binary(
+        &self,
+        doc_path: &Path,
+        layout: &str,
+        theme: &str,
+    ) -> Result<Option<WebDrawingSvg>, CadError> {
+        let _ = (doc_path, layout, theme);
+        Ok(None)
+    }
     fn diff(&self, before: &Path, after: &Path, layout: &str) -> Result<Value, CadError>;
     fn export(&self, doc_path: &Path, req: &WebExportRequest) -> Result<WebBinaryFile, CadError>;
     fn export_redline_pdf(
@@ -146,6 +212,10 @@ pub trait WebCadBackend: Send + Sync + 'static {
         out_path: &Path,
     ) -> Result<Value, CadError>;
     fn fingerprint(&self, doc_path: &Path) -> Result<String, CadError>;
+    /// Notification fired after a document is removed from `DocStore` so backends can drop caches.
+    fn on_doc_removed(&self, _doc_path: &Path) {}
+    /// Notification fired after `DocStore::clean_up` clears all documents.
+    fn on_clear_docs(&self) {}
 }
 
 /// Structured HTTP error matching `web/server/app.ts` and `cli/run.ts` wire payloads.
@@ -274,6 +344,14 @@ pub fn map_cad_error(err: CadError) -> WebError {
             hint: Some(err.hint().to_string()),
         };
     }
+    if code == CadErrorCode::ResourceLimit {
+        return WebError {
+            status: 503,
+            code: code.as_str().to_string(),
+            message: err.message().to_string(),
+            hint: Some(err.hint().to_string()),
+        };
+    }
     WebError {
         status: 422,
         code: code.as_str().to_string(),
@@ -313,5 +391,9 @@ mod tests {
         let bad = map_cad_error(CadError::invalid_args("bad option"));
         assert_eq!(bad.status, 422);
         assert_eq!(bad.code, "INVALID_ARGS");
+
+        let limit = map_cad_error(CadError::resource_limit("working set exhausted"));
+        assert_eq!(limit.status, 503);
+        assert_eq!(limit.code, "RESOURCE_LIMIT");
     }
 }
