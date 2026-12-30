@@ -2234,9 +2234,11 @@ fn match_exact_diff_entities(
 
 /// Maximum-cardinality matching of the bipartite graph `edges` (`(b, a)`, best first).
 ///
-/// A greedy pass in the given order, then Kuhn's augmenting paths (Berge's theorem) until none
-/// is left. The number of pairs is the maximum whatever order the entities come in, and the
-/// earlier edges are kept wherever that maximum allows. Returns the pairs as `(b, a)`.
+/// A greedy pass in the given order seeds the matching, then Kuhn's augmenting paths (Berge's
+/// theorem) run until none is left, so the number of pairs is the maximum whatever order the
+/// entities come in. Only the count is guaranteed: an augmenting path may move a seeded edge
+/// when another maximum matching would have kept it, so this is not a minimum-cost assignment.
+/// Returns the pairs as `(b, a)`.
 fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
     let mut mate_a: Vec<Option<usize>> = vec![None; n_a];
@@ -2249,7 +2251,13 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
         }
     }
     // Explicit stack: a chain of concentric shapes can make the path as long as the drawing.
-    let mut seen = vec![usize::MAX; n_a];
+    // `seen` stamps an A with the epoch of the current matching, not with the root. A search
+    // that fails has reached only matched A, and every A reachable through their mates, so no
+    // later root can augment through them until the matching changes (Hungarian-tree pruning).
+    // Only an augmentation opens a new epoch: a run of failing roots costs O(E) in total, not
+    // O(E) each, which matters when many copies within tolerance outnumber the other side.
+    let mut seen = vec![0usize; n_a];
+    let mut epoch = 1usize;
     for root in 0..n_b {
         if mate_b[root].is_some() || adj[root].is_empty() {
             continue;
@@ -2265,10 +2273,10 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
             }
             stack[top].1 += 1;
             let a = adj[b][pos];
-            if seen[a] == root {
+            if seen[a] == epoch {
                 continue;
             }
-            seen[a] = root;
+            seen[a] = epoch;
             path.push(a);
             match mate_a[a] {
                 Some(next) => stack.push((next, 0)),
@@ -2277,6 +2285,7 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
                         mate_b[b] = Some(a);
                         mate_a[a] = Some(b);
                     }
+                    epoch += 1;
                     break;
                 }
             }
@@ -5150,10 +5159,102 @@ mod tests {
     fn max_bipartite_matching_reroutes_a_greedy_lock() {
         // The greedy pass takes (0, 0) and strands b=1; one augmenting path moves b=0 to a=1.
         assert_eq!(max_bipartite_matching(2, 2, &[(0, 0), (0, 1), (1, 0)]), vec![(0, 1), (1, 0)]);
-        // Preferred edges stay where the maximum allows it.
+        // A greedy seed that is already maximum is returned as it is.
         assert_eq!(max_bipartite_matching(2, 2, &[(1, 1), (0, 0), (0, 1)]), vec![(0, 0), (1, 1)]);
         assert_eq!(max_bipartite_matching(2, 1, &[(0, 0), (1, 0)]), vec![(0, 0)]);
         assert!(max_bipartite_matching(3, 0, &[]).is_empty());
+    }
+
+    /// Exhaustive maximum for small graphs, independent of the augmenting-path code.
+    fn brute_force_max_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> usize {
+        fn best_from(b: usize, adj: &[Vec<usize>], used: &mut [bool]) -> usize {
+            if b == adj.len() {
+                return 0;
+            }
+            let mut best = best_from(b + 1, adj, used);
+            for &a in &adj[b] {
+                if !used[a] {
+                    used[a] = true;
+                    best = best.max(1 + best_from(b + 1, adj, used));
+                    used[a] = false;
+                }
+            }
+            best
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
+        for &(b, a) in edges {
+            adj[b].push(a);
+        }
+        best_from(0, &adj, &mut vec![false; n_a])
+    }
+
+    #[test]
+    fn max_bipartite_matching_equals_brute_force_on_random_graphs() {
+        // Failed searches keep their stamps until the next augmentation; that pruning must never
+        // hide an augmenting path. Compare with an exhaustive search on many small graphs.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |m: usize| -> usize {
+            // Knuth's MMIX linear congruential generator: deterministic, no extra crate.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % m
+        };
+        for _ in 0..2000 {
+            let n_b = next(7);
+            let n_a = next(7);
+            let mut edges: Vec<(usize, usize)> = Vec::new();
+            if n_b > 0 && n_a > 0 {
+                let tries = next(n_b * n_a + 1);
+                for _ in 0..tries {
+                    let edge = (next(n_b), next(n_a));
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            let pairs = max_bipartite_matching(n_b, n_a, &edges);
+            let mut used_b = vec![false; n_b];
+            let mut used_a = vec![false; n_a];
+            for &(b, a) in &pairs {
+                assert!(edges.contains(&(b, a)), "pair ({b}, {a}) is not an edge of {edges:?}");
+                assert!(!std::mem::replace(&mut used_b[b], true), "b={b} paired twice in {pairs:?}");
+                assert!(!std::mem::replace(&mut used_a[a], true), "a={a} paired twice in {pairs:?}");
+            }
+            assert_eq!(
+                pairs.len(),
+                brute_force_max_matching(n_b, n_a, &edges),
+                "{n_b}x{n_a} edges={edges:?} pairs={pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bipartite_matching_follows_an_augmenting_path_as_long_as_the_drawing() {
+        // The greedy seed takes every (i, i + 1), leaving b = n - 1 and a = 0 free; the only
+        // augmenting path walks the whole chain back to a = 0. A recursive search would need
+        // n frames of the thread stack here.
+        let n = 200_000;
+        let mut edges: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        edges.extend((0..n).map(|i| (i, i)));
+        let pairs = max_bipartite_matching(n, n, &edges);
+        assert_eq!(pairs.len(), n);
+        assert!(pairs.iter().all(|&(b, a)| a == b), "every b must end on its own a");
+    }
+
+    #[test]
+    fn max_bipartite_matching_with_more_copies_than_partners_stays_maximum() {
+        // Many copies within tolerance on one side and few on the other: most roots fail.
+        // Their stamps survive until an augmentation, and the count is still the maximum.
+        let (n_b, n_a) = (400, 40);
+        let edges: Vec<(usize, usize)> =
+            (0..n_b).flat_map(|b| (0..n_a).map(move |a| (b, a))).collect();
+        let pairs = max_bipartite_matching(n_b, n_a, &edges);
+        assert_eq!(pairs.len(), n_a);
+        let mut used_a = vec![false; n_a];
+        for &(_, a) in &pairs {
+            assert!(!std::mem::replace(&mut used_a[a], true));
+        }
     }
 
     #[test]
