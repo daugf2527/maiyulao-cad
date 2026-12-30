@@ -626,6 +626,7 @@ fn default_door_facing_angle_deg() -> f64 { 15.0 }
 fn default_min_single_line_wall_mm() -> f64 { 150.0 }
 fn default_area_tight_tol_pct() -> f64 { 2.0 }
 fn default_area_pass_tol_pct() -> f64 { 5.0 }
+fn default_ignore_door_swings() -> bool { true }
 
 /// Physical & geometric parameters for semantic room closure (`[takeoff.room_closure]`).
 ///
@@ -659,6 +660,9 @@ pub struct RoomClosureRules {
     pub area_tight_tol_pct: f64,
     #[serde(default = "default_area_pass_tol_pct")]
     pub area_pass_tol_pct: f64,
+    /// Exclude door-swing arc samples and door-leaf LINEs from room boundary candidates (#1117).
+    #[serde(default = "default_ignore_door_swings")]
+    pub ignore_door_swings: bool,
 }
 
 impl Default for RoomClosureRules {
@@ -677,6 +681,7 @@ impl Default for RoomClosureRules {
             min_single_line_wall_mm: default_min_single_line_wall_mm(),
             area_tight_tol_pct: default_area_tight_tol_pct(),
             area_pass_tol_pct: default_area_pass_tol_pct(),
+            ignore_door_swings: default_ignore_door_swings(),
         }
     }
 }
