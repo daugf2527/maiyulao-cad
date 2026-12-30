@@ -434,10 +434,32 @@ pub(super) struct HatchStyleOpts<'a> {
     pub(super) gradient: Option<&'a HatchGradientSpec>,
 }
 
-/// Whether [`pattern`] can draw this gradient, written as the `gradient` of a hatch entity.
-pub(crate) fn accepts_hatch_gradient(name: &str, gradient: &Value) -> bool {
-    HatchGradientSpec::deserialize(gradient).is_ok_and(|spec| {
-        let opts = HatchStyleOpts { name: Some(name), gradient: Some(&spec), ..Default::default() };
+/// Whether [`pattern`] can draw the fill named by the options of a `d.hatch`
+/// call: its `pattern`, `scale`, `angleDeg`, `pattern_lines` and `gradient`.
+/// Any other option is not about the fill and is left to its own check.
+pub(crate) fn accepts_hatch_style(opts: &Value) -> bool {
+    #[derive(Deserialize)]
+    struct Fill {
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        scale: Option<f64>,
+        #[serde(default, rename = "angleDeg")]
+        angle: Option<f64>,
+        #[serde(default)]
+        pattern_lines: Option<Vec<HatchLineSpec>>,
+        #[serde(default)]
+        gradient: Option<HatchGradientSpec>,
+    }
+    Fill::deserialize(opts).is_ok_and(|fill| {
+        let opts = HatchStyleOpts {
+            name: fill.pattern.as_deref(),
+            scale: fill.scale,
+            angle: fill.angle,
+            custom_lines: fill.pattern_lines.as_deref(),
+            gradient: fill.gradient.as_ref(),
+            ..Default::default()
+        };
         pattern(&mut Hatch::solid(), 0, opts).is_ok()
     })
 }
@@ -577,5 +599,58 @@ mod weight_tests {
         assert!(err.contains("hundredths of mm (50)"), "{err}");
         let err = parse(serde_json::json!(70000)).unwrap_err();
         assert!(err.contains("out of range"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod hatch_style_tests {
+    use super::accepts_hatch_style;
+    use serde_json::{json, Value};
+
+    fn lines(n: usize) -> Value {
+        json!((0..n).map(|i| json!({ "angle_deg": 0, "base": [0, i], "offset": [0, 5], "dashes": [3, -1] })).collect::<Vec<_>>())
+    }
+
+    fn gradient() -> Value {
+        json!({ "name": "LINEAR", "colors": [{ "pos": 0, "aci": 1 }, { "pos": 1, "rgb": [0, 0, 255] }] })
+    }
+
+    #[test]
+    fn fills_that_replay_are_accepted() {
+        for opts in [
+            json!({}),
+            json!({ "layer": "0", "pattern": "SOLID", "style": "outer", "double": false }),
+            json!({ "pattern": "ANSI31", "scale": 2, "angleDeg": 30 }),
+            json!({ "pattern": "ansi31", "scale": 1e-9, "angleDeg": -720 }),
+            // A pattern stored without a name is drawn by its lines.
+            json!({ "pattern_lines": lines(1), "scale": 2, "angleDeg": 30 }),
+            json!({ "pattern": "MINE", "pattern_lines": lines(1024) }),
+            json!({ "gradient": gradient() }),
+            json!({ "pattern": "SOLID", "gradient": gradient() }),
+        ] {
+            assert!(accepts_hatch_style(&opts), "{opts}");
+        }
+    }
+
+    #[test]
+    fn fills_that_cannot_replay_are_refused() {
+        for opts in [
+            // Neither a name nor lines: nothing tells replay what to draw.
+            json!({ "scale": 1 }),
+            json!({ "scale": 1, "angleDeg": 0 }),
+            json!({ "pattern": "NOT_A_PAT", "scale": 1 }),
+            json!({ "pattern": "ANSI31", "scale": 0 }),
+            json!({ "pattern": "ANSI31", "scale": -1 }),
+            json!({ "pattern_lines": [] }),
+            json!({ "pattern": "MINE", "pattern_lines": lines(1025) }),
+            json!({ "pattern_lines": [{ "angle_deg": 0, "offset": [0, 5], "dashes": [3, -1], "extra": 1 }] }),
+            json!({ "pattern_lines": [{ "angle_deg": 0, "offset": [0, 5], "dashes": [null] }] }),
+            json!({ "pattern": "ANSI31", "gradient": gradient() }),
+            json!({ "pattern_lines": lines(1), "gradient": gradient() }),
+            json!({ "gradient": { "name": "LINEAR", "colors": [{ "pos": 0, "aci": 1 }] } }),
+            json!({ "pattern": 1 }),
+        ] {
+            assert!(!accepts_hatch_style(&opts), "{opts}");
+        }
     }
 }

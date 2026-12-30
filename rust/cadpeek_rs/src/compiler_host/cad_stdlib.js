@@ -91,6 +91,22 @@ function __checkKeys(method, opts, allowed) {
   }
 }
 
+function __optionalNumber(label, value) {
+  if (value !== undefined && !__isFiniteNum(value)) {
+    throw new CoachError("COACH_INVALID_OPTIONS", label + " must be a finite number", { actual: value });
+  }
+  return value;
+}
+
+function __optionalScale(label, value, allowMirror) {
+  __optionalNumber(label, value);
+  if (value !== undefined && (allowMirror ? value === 0 : value <= 0)) {
+    const expected = allowMirror ? "nonzero" : "positive";
+    throw new CoachError("COACH_INVALID_OPTIONS", label + " must be " + expected, { actual: value });
+  }
+  return value;
+}
+
 function __layerSpec(name, opts, previous) {
   if (typeof name !== "string" || !name.trim()) {
     throw new CoachError("COACH_INVALID_LAYER", "layer name must be a non-empty string (e.g. d.layer(\"WALL\", { color: 1 }))", {
@@ -423,6 +439,93 @@ function booleanPolygons(op, subject, clip) {
     );
   }
   return __native.booleanPolygons(op, subject, clip);
+}
+
+function place(region, obstacles, opts) {
+  const maxPlaceVertices = 65536;
+  const maxPlaceHoles = 256;
+  const maxPlaceCandidates = 65536;
+  function invalid(reason) {
+    throw new CoachError("COACH_INVALID_PLACEMENT", "cad.place " + reason);
+  }
+  if (arguments.length !== 3 || !Array.isArray(obstacles) || !opts || typeof opts !== "object" || Array.isArray(opts)) {
+    invalid("requires a region, an array of obstacles and an options object");
+  }
+  __checkKeys("cad.place", opts, ["minSpacing", "mode", "margin", "count"]);
+  const minSpacing = opts.minSpacing;
+  const mode = opts.mode === undefined ? "grid" : opts.mode;
+  const margin = opts.margin === undefined ? 0 : opts.margin;
+  const count = opts.count;
+  if (!__isFiniteNum(minSpacing) || minSpacing <= 0) invalid("minSpacing must be finite and positive");
+  if (mode !== "grid" && mode !== "boundary") invalid("mode must be grid or boundary");
+  if (!__isFiniteNum(margin) || margin < 0 || margin > 1e11) invalid("margin must be between 0 and 1e11");
+  const options = { minSpacing, mode, margin };
+  if (count !== undefined) {
+    if (!Number.isInteger(count) || count < 1 || count > maxPlaceCandidates) {
+      invalid("count must be an integer from 1 to " + maxPlaceCandidates);
+    }
+    options.count = count;
+  }
+
+  // Check the whole budget before expanding shared rings into numeric pairs.
+  const pending = [];
+  let remaining = maxPlaceVertices;
+  let remainingHoles = maxPlaceHoles;
+  function ring(points) {
+    const n = Array.isArray(points) ? points.length : 0;
+    if (!Number.isInteger(n) || n < 3) invalid("rings require at least three points");
+    if (n > remaining) invalid("accepts up to " + maxPlaceVertices + " vertices in total");
+    remaining -= n;
+    const clean = [];
+    pending.push({ points, n, clean });
+    return clean;
+  }
+  function polygon(value) {
+    if (Array.isArray(value)) {
+      if (value.length === 4 && typeof value[0] === "number") {
+        const left = value[0], bottom = value[1], right = value[2], top = value[3];
+        const exterior = ring([[left, bottom], [right, bottom], [right, top], [left, top]]);
+        if (!Number.isFinite(left) || !Number.isFinite(bottom) || !Number.isFinite(right) || !Number.isFinite(top)) {
+          invalid("box coordinates must be finite");
+        }
+        if (left >= right || bottom >= top) invalid("expected xmin < xmax and ymin < ymax");
+        return { exterior };
+      }
+      return { exterior: ring(value) };
+    }
+    if (!value || typeof value !== "object") invalid("expected a box, ring or polygon");
+    __checkKeys("cad.place polygon", value, ["exterior", "holes"]);
+    const exterior = ring(value.exterior);
+    const holes = [];
+    const input = value.holes;
+    if (input !== undefined) {
+      if (!Array.isArray(input)) invalid("holes must be an array of rings");
+      const n = input.length;
+      if (!Number.isInteger(n) || n < 0 || n > remainingHoles) invalid("accepts up to " + maxPlaceHoles + " holes in total");
+      remainingHoles -= n;
+      if (n * 3 > remaining) invalid("too many holes for the vertex limit");
+      for (let i = 0; i < n; i++) holes.push(ring(input[i]));
+    }
+    return { exterior, holes };
+  }
+  const area = polygon(region);
+  const obstacleCount = obstacles.length;
+  if (!Number.isInteger(obstacleCount) || obstacleCount < 0 || obstacleCount * 3 > remaining) {
+    invalid("invalid obstacle count for the vertex limit");
+  }
+  const blocked = [];
+  for (let i = 0; i < obstacleCount; i++) blocked.push(polygon(obstacles[i]));
+  for (let j = 0; j < pending.length; j++) {
+    const points = pending[j].points, n = pending[j].n, clean = pending[j].clean;
+    for (let i = 0; i < n; i++) {
+      const p = points[i];
+      if (!Array.isArray(p) || p.length !== 2) invalid("expected an [x, y] pair");
+      const x = p[0], y = p[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) invalid("coordinates must be finite");
+      clean.push([x, y]);
+    }
+  }
+  return __native.place(area, blocked, options);
 }
 
 function match(costMatrix) {
@@ -1317,15 +1420,28 @@ class Drawing {
       if (r && typeof r === "object" && typeof r.handle === "string" && r.handle.length > 0) return r.handle;
       throw new CoachError("COACH_INVALID_HATCH", "associative hatch ref must be an EntityRef, entity id, or handle_hex");
     }
+    // Validate both spellings once, before any polygon can be staged.
+    const pattern = o.pattern;
+    const isDouble = o.double;
+    if (pattern !== undefined && (typeof pattern !== "string" || !pattern.trim())) {
+      throw new CoachError("COACH_INVALID_OPTIONS", "hatch.pattern must be a non-empty string", { actual: pattern });
+    }
+    if (isDouble !== undefined && typeof isDouble !== "boolean") {
+      throw new CoachError("COACH_INVALID_OPTIONS", "hatch.double must be a boolean", { actual: isDouble });
+    }
+    const scale = __optionalScale("hatch.scale", o.scale);
+    const patternScale = __optionalScale("hatch.pattern_scale", o.pattern_scale);
+    const angle = __optionalNumber("hatch.angleDeg", o.angleDeg);
+    const patternAngle = __optionalNumber("hatch.pattern_angle", o.pattern_angle);
     function applyStyle(ent) {
-      if (o.pattern) ent.pattern = String(o.pattern);
-      if (__isFiniteNum(o.scale)) ent.pattern_scale = o.scale;
-      if (__isFiniteNum(o.pattern_scale)) ent.pattern_scale = o.pattern_scale;
-      if (__isFiniteNum(o.angleDeg)) ent.pattern_angle = o.angleDeg;
-      if (__isFiniteNum(o.pattern_angle)) ent.pattern_angle = o.pattern_angle;
+      if (pattern !== undefined) ent.pattern = pattern;
+      if (scale !== undefined) ent.pattern_scale = scale;
+      if (patternScale !== undefined) ent.pattern_scale = patternScale;
+      if (angle !== undefined) ent.pattern_angle = angle;
+      if (patternAngle !== undefined) ent.pattern_angle = patternAngle;
       if (o.origin) ent.origin = __checkPt(o.origin, "hatch.origin");
       if (o.style) ent.style = String(o.style);
-      if (typeof o.double === "boolean") ent.double = o.double;
+      if (isDouble !== undefined) ent.double = isDouble;
       const lines = o.customLines || o.pattern_lines;
       if (Array.isArray(lines)) ent.pattern_lines = lines;
       if (o.gradient) ent.gradient = o.gradient;
@@ -1797,19 +1913,21 @@ class Drawing {
       o = opts || {};
     }
     __checkKeys("insert", o, ["rotation_deg", "rotation", "scale", "scale_x", "scale_y", "attrs", "attributes"].concat(__COMMON_OPT_KEYS));
+    const rotationDeg = __optionalNumber("insert.rotation_deg", o.rotation_deg);
+    const rotation = __optionalNumber("insert.rotation", o.rotation);
+    const scale = __optionalScale("insert.scale", o.scale);
+    // Only per-axis scales can be negative (mirrored INSERT).
+    const scaleX = __optionalScale("insert.scale_x", o.scale_x, true);
+    const scaleY = __optionalScale("insert.scale_y", o.scale_y, true);
     const ent = {
       type: "insert",
       block: blockName,
       at: at,
-      rotation_deg: __isFiniteNum(o.rotation_deg)
-        ? o.rotation_deg
-        : __isFiniteNum(o.rotation)
-          ? o.rotation
-          : 0,
+      rotation_deg: rotationDeg !== undefined ? rotationDeg : rotation !== undefined ? rotation : 0,
     };
-    if (__isFiniteNum(o.scale)) ent.scale = o.scale;
-    if (__isFiniteNum(o.scale_x)) ent.scale_x = o.scale_x;
-    if (__isFiniteNum(o.scale_y)) ent.scale_y = o.scale_y;
+    if (scale !== undefined) ent.scale = scale;
+    if (scaleX !== undefined) ent.scale_x = scaleX;
+    if (scaleY !== undefined) ent.scale_y = scaleY;
     const attrs = o.attrs || o.attributes;
     if (attrs && typeof attrs === "object") ent.attributes = attrs;
     this._pushEntity(this._applyCommon(ent, o));
@@ -2418,6 +2536,25 @@ class EditTransaction {
   }
 }
 
+// Counts and page bounds are checked here so a bad one is a CoachError naming the key.
+// Past Number.MAX_SAFE_INTEGER a number no longer names one integer. compiler_host/
+// count_options.rs holds the native side to the same rule and throws this same error, for
+// calls that reach a native entry without this wrapper; NaN and the infinities can only be
+// caught here, since the JSON host bridge refuses to carry them.
+function __countOptions(opts, keys) {
+  if (!opts) return {};
+  for (const key of keys) {
+    const value = opts[key];
+    if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) {
+      throw new CoachError("COACH_INVALID_OPTIONS", "InvalidArgs: " + key + " must be a nonnegative integer", {
+        option: key, actual: typeof value === "number" ? String(value) : typeof value,
+        how_to_fix: "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for " + key + ", or null or nothing for the default."
+      });
+    }
+  }
+  return opts;
+}
+
 class DrawingDoc {
   constructor(nativeHandle) {
     this._h = nativeHandle;
@@ -2427,10 +2564,10 @@ class DrawingDoc {
   summary(opts) { return this._h.summary(opts || {}); }
   hiddenLayers() { return this._h.hiddenLayers(); }
   snapshotVersion() { return this._h.snapshotVersion(); }
-  entities(opts) { return this._h.entities(opts || {}); }
-  rawEntities(opts) { return this._h.rawEntities(opts || {}); }
+  entities(opts) { return this._h.entities(__countOptions(opts, ["offset", "limit"])); }
+  rawEntities(opts) { return this._h.rawEntities(__countOptions(opts, ["offset", "limit"])); }
   lineage(opts) { return this._h.lineage(opts || {}); }
-  texts(opts) { return this._h.texts(opts || {}); }
+  texts(opts) { return this._h.texts(__countOptions(opts, ["offset", "limit"])); }
   dimensions(opts) { return this._h.dimensions(opts || {}); }
   inserts(opts) { return this._h.inserts(opts || {}); }
   loops(opts) { return this._h.loops(opts || {}); }
@@ -2460,10 +2597,10 @@ class DrawingDoc {
     } catch (_e) {}
     return new EditTransaction(this.path, this.snapshotVersion(), units);
   }
-  inspect(opts) { return this._h.inspect(opts || {}); }
-  query(opts) { return this._h.query(opts || {}); }
-  measure(opts) { return this._h.measure(opts || {}); }
-  audit(opts) { return this._h.audit(opts || {}); }
+  inspect(opts) { return this._h.inspect(__countOptions(opts, ["max_files"])); }
+  query(opts) { return this._h.query(__countOptions(opts, ["offset", "limit"])); }
+  measure(opts) { return this._h.measure(__countOptions(opts, ["offset", "limit"])); }
+  audit(opts) { return this._h.audit(__countOptions(opts, ["max_files"])); }
   render(out, opts) { return this._h.render(out, opts || {}); }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
   note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
@@ -3240,10 +3377,10 @@ return {
   },
   createHistory: createHistory,
   openHistory: openHistory,
-  inspect: function (path, opts) { return __native.inspect(path, opts || {}); },
-  query: function (path, opts) { return __native.query(path, opts || {}); },
-  measure: function (path, opts) { return __native.measure(path, opts || {}); },
-  audit: function (path, opts) { return __native.audit(path, opts || {}); },
+  inspect: function (path, opts) { return __native.inspect(path, __countOptions(opts, ["max_files"])); },
+  query: function (path, opts) { return __native.query(path, __countOptions(opts, ["offset", "limit"])); },
+  measure: function (path, opts) { return __native.measure(path, __countOptions(opts, ["offset", "limit"])); },
+  audit: function (path, opts) { return __native.audit(path, __countOptions(opts, ["max_files"])); },
   diff: function (a, b, opts) { return __native.diff(a, b, opts || {}); },
   render: function (path, out, opts) { return __native.render(path, out, opts || {}); },
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
@@ -3265,6 +3402,7 @@ return {
   booleanPolygons: booleanPolygons,
   path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
+  place: place,
   match: match,
   exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },

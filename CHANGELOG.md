@@ -4,6 +4,8 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+
 ## [13.5.0] - 2026-12-29
 
 本版汇总 `v13.4.0` 之后的全部 26 项合入更新（覆盖 Web UI 大图渐进渲染/多语种/AI 页面登录/算量复核、拆图视口与 CAD 目录规划、PDF/HATCH/OLE 位图预览保真、底层依赖瘦身、示例画廊及算量拟合优化）：

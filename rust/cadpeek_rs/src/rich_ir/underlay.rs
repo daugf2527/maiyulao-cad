@@ -537,6 +537,28 @@ mod tests {
         assert_bounds(bounds, [[100.0, 0.0], [206.0, 3.0]]);
     }
 
+    #[test]
+    fn a_mirrored_or_turned_holder_frames_its_page_where_it_lands() {
+        // At uniform size 3 the page is 6 by 3. Mirrored in x it lies left of the insertion
+        // point; turned a quarter to the left it stands 3 wide and 6 high, also to the left.
+        let mirrored = ([-3.0, 3.0], 0.0, [[94.0, 0.0], [100.0, 3.0]]);
+        let turned = ([3.0, 3.0], std::f64::consts::FRAC_PI_2, [[97.0, 0.0], [100.0, 6.0]]);
+        for name in ["SHEET", "CHILD"] {
+            for ([sx, sy], rotation, want) in [mirrored, turned] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut doc = sheet_and_child(dir.path(), &[]);
+                let mut insert = Insert::new(name, Vector3::new(100.0, 0.0, 0.0));
+                insert.set_x_scale(sx);
+                insert.set_y_scale(sy);
+                insert.rotation = rotation;
+                doc.add_entity(EntityType::Insert(insert)).unwrap();
+                let (_, bounds) = draw(&doc, dir.path());
+                // Not the attachment point alone, and not the page on the wrong side of it.
+                assert_bounds(bounds, want);
+            }
+        }
+    }
+
     fn add_block(doc: &mut CadDocument, name: &str) -> Handle {
         let mut block = BlockRecord::new(name);
         block.handle = doc.allocate_handle();
