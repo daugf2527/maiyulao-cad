@@ -475,16 +475,26 @@ fn a_jogged_dimension_is_never_moved_copied_rotated_or_scaled_without_its_jog() 
     }
 }
 
-/// An aligned dimension tied to both ends of one line, with a jog on its bar.
-fn associated_jog() -> (CadDocument, Handle, Handle, Vector3) {
+/// An aligned or a horizontal linear dimension tied to both ends of one line,
+/// with a jog on its bar.
+fn associated_jog(linear: bool) -> (CadDocument, Handle, Handle, Vector3) {
     let mut doc = CadDocument::new();
     let (a, b) = (Vector3::ZERO, Vector3::new(100., 0., 0.));
     let line = doc.add_entity(EntityType::Line(Line::from_points(a, b))).unwrap();
-    let mut dim = DimensionAligned::new(a, b);
-    dim.set_offset(10.);
-    dim.base.definition_point = dim.definition_point;
-    let bar = dim.definition_point;
-    let id = doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim)))).unwrap();
+    let (dim, bar) = if linear {
+        let mut dim = DimensionLinear::horizontal(a, b);
+        dim.set_offset(10.);
+        dim.base.definition_point = dim.definition_point;
+        let bar = dim.definition_point;
+        (Dimension::Linear(dim), bar)
+    } else {
+        let mut dim = DimensionAligned::new(a, b);
+        dim.set_offset(10.);
+        dim.base.definition_point = dim.definition_point;
+        let bar = dim.definition_point;
+        (Dimension::Aligned(dim), bar)
+    };
+    let id = doc.add_entity(EntityType::Dimension(Box::new(dim))).unwrap();
     doc.build_dimension_block(id).unwrap();
     doc.associate_dimension_point(id, 0, line, DimensionOsnap::Start).unwrap();
     doc.associate_dimension_point(id, 1, line, DimensionOsnap::End).unwrap();
@@ -495,32 +505,35 @@ fn associated_jog() -> (CadDocument, Handle, Handle, Vector3) {
 
 #[test]
 fn an_associative_jog_follows_every_rigid_move_of_its_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let (doc, line, id, start) = associated_jog();
-    let mut src = dir.path().join("source.dwg");
-    DwgWriter::write_to_file(&src, &doc).unwrap();
-    let (first, record) = jog_of(&read_native(&src), id);
-    assert_eq!(first, start);
-    // Twice: the second edit starts from the jog the first one saved.
-    for (i, delta) in [[3., 4.], [-1e3, 2.5e3]].into_iter().enumerate() {
-        let (out, result) = edit(&src, json!([move_line(line, delta)]), &format!("{i}.dwg"));
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-        let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(receipt["associations_updated"], true);
-        let before = read_native(&src);
-        let after = read_native(&out);
-        let (was, _) = jog_of(&before, id);
-        let (at, values) = jog_of(&after, id);
-        assert!(near(at.x, was.x + delta[0]) && near(at.y, was.y + delta[1]) && at.z == 0., "{i}: {was:?} -> {at:?}");
-        // The record keeps AutoCAD's form: the same labels, the place still a 1010 point.
-        assert_eq!(values.len(), record.len());
-        assert_eq!(values[..3], record[..3]);
-        let Some(EntityType::Dimension(d)) = after.get_entity(id) else { panic!() };
-        assert!(near(at.y, d.definition_point().y), "{i}: the jog stays on the bar");
-        src = out;
+    // Aligned and linear dimensions find their bar differently; both carry the jog.
+    for linear in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, line, id, start) = associated_jog(linear);
+        let mut src = dir.path().join(format!("source{linear}.dwg"));
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+        let (first, record) = jog_of(&read_native(&src), id);
+        assert_eq!(first, start);
+        // Twice: the second edit starts from the jog the first one saved.
+        for (i, delta) in [[3., 4.], [-1e3, 2.5e3]].into_iter().enumerate() {
+            let (out, result) = edit(&src, json!([move_line(line, delta)]), &format!("{linear}{i}.dwg"));
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            let receipt: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(receipt["associations_updated"], true);
+            let before = read_native(&src);
+            let after = read_native(&out);
+            let (was, _) = jog_of(&before, id);
+            let (at, values) = jog_of(&after, id);
+            assert!(near(at.x, was.x + delta[0]) && near(at.y, was.y + delta[1]) && at.z == 0., "{i}: {was:?} -> {at:?}");
+            // The record keeps AutoCAD's form: the same labels, the place still a 1010 point.
+            assert_eq!(values.len(), record.len());
+            assert_eq!(values[..3], record[..3]);
+            let Some(EntityType::Dimension(d)) = after.get_entity(id) else { panic!() };
+            assert!(near(at.y, d.definition_point().y), "{i}: the jog stays on the bar");
+            src = out;
+        }
+        let (end, _) = jog_of(&read_native(&src), id);
+        assert!(near(end.x, start.x + 3. - 1e3) && near(end.y, start.y + 4. + 2.5e3), "{linear}");
     }
-    let (end, _) = jog_of(&read_native(&src), id);
-    assert!(near(end.x, start.x + 3. - 1e3) && near(end.y, start.y + 4. + 2.5e3));
 }
 
 /// A horizontal dimension whose second witness is tied to a line, so moving

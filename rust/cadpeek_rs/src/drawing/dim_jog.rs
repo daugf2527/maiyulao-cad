@@ -166,3 +166,113 @@ pub(super) fn draw(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::writeback::near;
+    use acadrust::entities::DimensionLinear;
+
+    /// Another application's record, kept ahead of the jog.
+    const OTHER: &str = "ACAD";
+
+    /// A horizontal dimension whose jog sits at `at`, behind another record.
+    fn jogged(at: Vector3) -> Dimension {
+        let mut dim = Dimension::Linear(DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 0., 0.)));
+        let mut other = ExtendedDataRecord::new(OTHER);
+        other.add_value(XDataValue::String("DSTYLE".into()));
+        other.add_value(XDataValue::Point3D(Vector3::new(1., 2., 0.)));
+        dim.base_mut().common.extended_data.add_record(other);
+        set_position(&mut dim, at);
+        dim
+    }
+
+    fn record_of(dim: &Dimension, app: &str) -> ExtendedDataRecord {
+        dim.base().common.extended_data.get_record(app).cloned().expect("record")
+    }
+
+    fn order(dim: &Dimension) -> Vec<String> {
+        dim.base().common.extended_data.records().into_iter().map(|r| r.application_name.clone()).collect()
+    }
+
+    #[test]
+    fn the_jog_follows_every_transform_a_dimension_takes_in_autocad_form() {
+        let at = Vector3::new(30., 15., 0.);
+        let center = Vector3::new(10., 20., 0.);
+        // The matrices Operation::matrix builds for move or copy, rotate and scale,
+        // including a turn past a half circle and a shrink.
+        for (name, matrix) in [
+            ("move", Transform::from_translation(Vector3::new(5., -7., 0.))),
+            ("far move", Transform::from_translation(Vector3::new(-1e9, 2.5e9, 0.))),
+            ("rotate", Transform::from_rotation_with_origin(Vector3::UNIT_Z, 90_f64.to_radians(), center)),
+            ("rotate back", Transform::from_rotation_with_origin(Vector3::UNIT_Z, (-270_f64).to_radians(), center)),
+            ("scale", Transform::from_scaling_with_origin(Vector3::new(2., 2., 2.), center)),
+            ("shrink", Transform::from_scaling_with_origin(Vector3::new(1e-3, 1e-3, 1e-3), center)),
+        ] {
+            let mut dim = jogged(at);
+            let (labels, other, records) = (record_of(&dim, APPLICATION).values, record_of(&dim, OTHER), order(&dim));
+            assert!(matches!(transform(&mut dim, &matrix), Ok(true)), "{name}");
+            let moved = position(&dim).expect("jog kept");
+            assert!(near(moved, matrix.apply(at)), "{name}: {moved:?}");
+            let values = record_of(&dim, APPLICATION).values;
+            // Still AutoCAD's record: the same labels, the place a plain 1010 point.
+            assert_eq!(values.len(), labels.len(), "{name}");
+            assert_eq!(values[..3], labels[..3], "{name}");
+            assert!(matches!(values[3], XDataValue::Point3D(_)), "{name}: {values:?}");
+            // Nothing else is touched, and the records keep their order.
+            assert!(record_of(&dim, OTHER) == other, "{name}");
+            assert_eq!(order(&dim), records, "{name}");
+        }
+    }
+
+    #[test]
+    fn two_transforms_in_turn_carry_the_jog_from_where_the_first_left_it() {
+        let at = Vector3::new(30., 15., 0.);
+        let first = Transform::from_translation(Vector3::new(5., -7., 0.));
+        let second = Transform::from_rotation_with_origin(Vector3::UNIT_Z, 90_f64.to_radians(), Vector3::ZERO);
+        let mut dim = jogged(at);
+        assert!(matches!(transform(&mut dim, &first), Ok(true)));
+        assert!(matches!(transform(&mut dim, &second), Ok(true)));
+        assert!(near(position(&dim).unwrap(), second.apply(first.apply(at))));
+    }
+
+    #[test]
+    fn a_dimension_without_a_jog_or_a_jog_that_stays_is_left_alone() {
+        let matrix = Transform::from_translation(Vector3::new(5., -7., 0.));
+        let mut plain = Dimension::Linear(DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 0., 0.)));
+        let before = plain.clone();
+        assert!(matches!(transform(&mut plain, &matrix), Ok(false)));
+        assert!(plain == before);
+        // A jog record that holds no place has nothing to carry.
+        let mut empty = plain.clone();
+        let mut record = ExtendedDataRecord::new(APPLICATION);
+        record.add_value(XDataValue::Integer16(387));
+        empty.base_mut().common.extended_data.add_record(record);
+        let before = empty.clone();
+        assert!(matches!(transform(&mut empty, &matrix), Ok(false)));
+        assert!(empty == before);
+        // A map that keeps the place reports no move.
+        let mut dim = jogged(Vector3::new(30., 15., 0.));
+        let before = dim.clone();
+        assert!(matches!(carry(&mut dim, |p| p), Ok(false)));
+        assert!(dim == before);
+    }
+
+    #[test]
+    fn a_jog_carried_beyond_the_coordinate_range_is_refused_and_left_as_read() {
+        let at = Vector3::new(1e308, 15., 0.);
+        for (name, matrix) in [
+            ("scale", Transform::from_scaling_with_origin(Vector3::new(10., 10., 10.), Vector3::ZERO)),
+            ("move", Transform::from_translation(Vector3::new(f64::MAX, 0., 0.))),
+        ] {
+            let mut dim = jogged(at);
+            let before = dim.clone();
+            let err = transform(&mut dim, &matrix).expect_err(name);
+            assert!(err.message().contains("beyond coordinate range"), "{name}: {}", err.message());
+            assert!(dim == before, "{name}");
+        }
+        let mut dim = jogged(Vector3::new(30., 15., 0.));
+        assert!(carry(&mut dim, |_| Vector3::new(f64::NAN, 0., 0.)).is_err());
+        assert_eq!(position(&dim), Some(Vector3::new(30., 15., 0.)));
+    }
+}
