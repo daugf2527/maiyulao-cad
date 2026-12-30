@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // Stands in for Claude Code in the tests, so they need no plan and no network. It prints the same kinds of lines as
 // Claude Code 2.1.357, and really uses the tools. The question says how to behave.
-import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { text } from 'node:stream/consumers'
+import { randomUUID } from 'node:crypto'
 
 const args = process.argv.slice(2)
 const after = (name) => args[args.indexOf(name) + 1]
@@ -10,11 +12,29 @@ const log = (entry) => appendFileSync(process.env.STAND_IN_LOG, `${JSON.stringif
 const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`)
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+const signedIn = `${process.env.STAND_IN_LOG}.signed-in`
+if (args[0] === 'auth' && args[1] === 'login') {
+  log({ login: args[2], pid: process.pid })
+  console.log('If the browser did not open, visit: https://example.com/code')
+  // A person who takes their time, one who says no, and one who is quick.
+  if (process.env.STAND_IN_LOGIN === 'slow') await new Promise(() => setInterval(() => {}, 1000))
+  await wait(Number(process.env.STAND_IN_LOGIN_MS ?? 0))
+  if (process.env.STAND_IN_LOGIN === 'no') process.exit(1)
+  if (process.env.STAND_IN_LOGIN === 'browser') {
+    const browser = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { stdio: 'inherit' })
+    log({ browser: browser.pid })
+    browser.unref()
+  }
+  if (process.env.STAND_IN_LOGIN === 'nothing') process.exit(0)
+  writeFileSync(signedIn, args[2] === '--console' ? 'api_key' : 'claude.ai')
+  process.exit(0)
+}
 if (args[0] === 'auth') {
   log({ status: true, pid: process.pid })
   if (process.env.STAND_IN_STATUS === 'slow') await new Promise(() => setInterval(() => {}, 1000))
   if (process.env.STAND_IN_STATUS === 'late') await wait(600)
-  console.log(JSON.stringify({ loggedIn: process.env.STAND_IN_SIGNED_OUT !== '1' }))
+  const method = existsSync(signedIn) ? readFileSync(signedIn, 'utf8') : undefined
+  console.log(JSON.stringify({ loggedIn: method !== undefined || process.env.STAND_IN_SIGNED_OUT !== '1', authMethod: method, apiKeySource: process.env.STAND_IN_KEY_SOURCE }))
   process.exit(0)
 }
 if (args[0] === 'purge') {
@@ -44,10 +64,14 @@ if (!args.includes('--mcp-config')) {
 const { content } = JSON.parse(await text(process.stdin)).message
 const question = content.at(-1).text
 const resumed = args.includes('--resume')
-const id = resumed ? after('--resume') : after('--session-id')
+const from = after('--resume')
+const id = !resumed ? after('--session-id') : args.includes('--fork-session') ? randomUUID() : from
 const sessions = `${process.env.STAND_IN_LOG}.sessions`
-const known = existsSync(sessions) ? readFileSync(sessions, 'utf8').split('\n') : []
-log({ args, question, content: content.slice(0, -1), cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), keyMode: statSync(after('--mcp-config')).mode & 0o777, attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
+mkdirSync(sessions, { recursive: true })
+const isKnown = resumed && existsSync(`${sessions}/${from}`)
+/** Every question that this chat remembers. */
+const memory = [...(isKnown ? JSON.parse(readFileSync(`${sessions}/${from}`, 'utf8')) : []), question]
+log({ args, question, memory, content: content.slice(0, -1), cwd: process.cwd(), pid: process.pid, env: Object.keys(process.env), keyMode: statSync(after('--mcp-config')).mode & 0o777, attachments: process.env.CLAUDE_CODE_DISABLE_ATTACHMENTS })
 
 if (question.includes('STUBBORN')) process.on('SIGTERM', () => {})
 // Like the real one, which still saves the chat when it is asked to end.
@@ -59,7 +83,7 @@ const fail = (result, more = {}) => {
   say({ type: 'result', subtype: 'success', is_error: true, result, session_id: id, ...more })
   process.exit(1)
 }
-if (resumed && !known.includes(id)) fail(undefined, { errors: [`No conversation found with session ID: ${id}`], startup_failure_reason: 'resume_target_not_found' })
+if (resumed && !isKnown) fail(undefined, { errors: [`No conversation found with session ID: ${from}`], startup_failure_reason: 'resume_target_not_found' })
 
 const { url, headers } = JSON.parse(readFileSync(after('--mcp-config'), 'utf8')).mcpServers.drawing
 let count = 0
@@ -85,6 +109,14 @@ if (question.includes('LIMIT')) {
 if (question.includes('OLD PROGRAM')) {
   process.stderr.write("error: unknown option '--strict-mcp-config'\n")
   process.exit(1)
+}
+
+// Like the real one, before the first word of the answer.
+if (!question.includes('UNSAVED')) writeFileSync(`${sessions}/${id}`, JSON.stringify(memory))
+
+if (question.includes('REFUSED FILE')) {
+  synthetic('Could not process PDF', 'invalid_request')
+  fail('Could not process PDF')
 }
 
 let messages = 0
@@ -138,5 +170,4 @@ if (question.includes('AT ONCE')) {
 }
 // The second half comes only with the whole message, as from a service that sends no pieces.
 await write('There are ', 'There are 12 doors.')
-writeFileSync(sessions, [...known, id].join('\n'))
-say({ type: 'result', subtype: 'success', is_error: false, result: 'There are 12 doors.', session_id: id })
+say({ type: 'result', subtype: 'success', is_error: false, result: 'There are 12 doors.', session_id: id, total_cost_usd: 0.0312 * memory.length })

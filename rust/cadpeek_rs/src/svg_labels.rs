@@ -13,7 +13,7 @@ use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::render::{PixelProjector, Viewport as SvgViewport};
+pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
 use std::cell::OnceCell;
@@ -2120,17 +2120,33 @@ fn validate_svg_bbox(bbox_override: Option<(f64, f64, f64, f64)>) -> Result<(), 
     Ok(())
 }
 
-fn export_svg_core<F>(
+pub(crate) struct PreparedWebRichIr {
+    pub doc: Arc<acadrust::CadDocument>,
+    pub probe: crate::ProbeInfo,
+    pub xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    pub ir: RichSceneIR,
+    pub vp: SvgViewport,
+    pub lut: PaletteLut,
+    pub font: Option<Arc<Font>>,
+    pub font_source: Option<String>,
+    pub scene_bbox: (f64, f64, f64, f64),
+    pub visible_entities: usize,
+    pub degraded_reasons: Vec<String>,
+}
+
+pub(crate) fn prepare_rich_ir_for_svg(
     svg_opts: &SvgExportMemOpts<'_>,
-    out_path_label: &str,
-    write_svg: F,
-) -> Result<SvgExportOutcome, crate::CadError>
-where
-    F: FnOnce(&SvgEmitter<'_>, SvgViewport, &str) -> Result<usize, crate::CadError>,
-{
+) -> Result<PreparedWebRichIr, crate::CadError> {
+    prepare_rich_ir_for_svg_opts(svg_opts, true)
+}
+
+pub(crate) fn prepare_rich_ir_for_svg_opts(
+    svg_opts: &SvgExportMemOpts<'_>,
+    decode_rasters: bool,
+) -> Result<PreparedWebRichIr, crate::CadError> {
     validate_svg_bbox(svg_opts.bbox_override)?;
     let path = Path::new(svg_opts.path);
-    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let prepared = PreparedLayout::prepare(
@@ -2140,6 +2156,8 @@ where
         svg_opts.auto_rotate,
         svg_opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually drawn, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let scene_bbox = if let Some(b) = svg_opts.bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
@@ -2154,7 +2172,6 @@ where
             "EmptyFile: no drawable entities or non-empty bounding box in layout",
         )
     })?;
-
     crate::error_classify::validate_theme_typed(svg_opts.theme)?;
     let theme_mode = ThemeMode::parse(svg_opts.theme);
     let ctb_map = match svg_opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2169,7 +2186,6 @@ where
     };
     let vp = SvgViewport::new(target_bbox, svg_opts.max_px, prepared.ucs_deg);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-
     let layer_filter = svg_opts.layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()
@@ -2187,7 +2203,7 @@ where
         text_only: false,
         expand_complex_linetypes: true,
         generate_hatch_patterns: true,
-        decode_rasters: true,
+        decode_rasters,
         shx_dir: svg_opts.shx_dir.map(String::from),
         layer_filter,
         include_nonplot: false,
@@ -2203,58 +2219,86 @@ where
     let font = font_pair.map(|(f, _)| f);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
+    let visible_entities = prepared.visible_entities;
+    Ok(PreparedWebRichIr {
+        doc,
+        probe,
+        xref_status,
+        ir,
+        vp,
+        lut,
+        font,
+        font_source,
+        scene_bbox,
+        visible_entities,
+        degraded_reasons,
+    })
+}
 
+fn export_svg_core<F>(
+    svg_opts: &SvgExportMemOpts<'_>,
+    out_path_label: &str,
+    write_svg: F,
+) -> Result<SvgExportOutcome, crate::CadError>
+where
+    F: FnOnce(&SvgEmitter<'_>, SvgViewport, &str) -> Result<usize, crate::CadError>,
+{
+    let mut prep = prepare_rich_ir_for_svg(svg_opts)?;
+    let path = Path::new(svg_opts.path);
     let mut emitter = SvgEmitter::new(
-        &ir,
-        &vp,
-        &lut,
-        font.as_deref(),
-        prepared.visible_entities > 60_000,
-        prepared.visible_entities > 250_000,
+        &prep.ir,
+        &prep.vp,
+        &prep.lut,
+        prep.font.as_deref(),
+        prep.visible_entities > 60_000,
+        prep.visible_entities > 250_000,
     );
     emitter.emit_all();
     emitter.flush_open_stroke();
 
-    let bg_hex = if theme_mode == ThemeMode::Dark {
+    let bg_hex = if prep.lut.theme == ThemeMode::Dark {
         "#000000"
     } else {
         "#ffffff"
     };
-    let byte_len = write_svg(&emitter, vp, bg_hex)?;
+    let byte_len = write_svg(&emitter, prep.vp, bg_hex)?;
+    prep.ir.hatch_limits.append_reason(&mut prep.degraded_reasons);
     crate::append_render_doc_degraded_reasons(
-        &mut degraded_reasons,
-        &doc,
-        &probe,
-        &xref_status,
+        &mut prep.degraded_reasons,
+        &prep.doc,
+        &prep.probe,
+        &prep.xref_status,
         None,
         Some(path),
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
+        prep.ir.cycle_refs_count,
+        prep.ir.depth_truncated_count,
     );
-    let fallback_reason = resolve_svg_fallback_and_tags(&ir, &probe, &mut degraded_reasons);
-    let degraded = !degraded_reasons.is_empty();
+    prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
+    let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
+    prep.ir.wide_dash_fallbacks.append_reasons(&mut prep.degraded_reasons);
+    let degraded = !prep.degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,
         out_path: out_path_label.to_string(),
-        layout: ir.active_layout.clone(),
-        width: vp.width,
-        height: vp.height,
+        layout: prep.ir.active_layout.clone(),
+        width: prep.vp.width,
+        height: prep.vp.height,
         size_kb: ((byte_len as f64 / 1024.0) * 100.0).round() / 100.0,
         elements_written: emitter.elements_written,
         text_elements: emitter.text_elements,
         bbox: crate::round_bbox4_like_inspect([
-            scene_bbox.0,
-            scene_bbox.1,
-            scene_bbox.2,
-            scene_bbox.3,
+            prep.scene_bbox.0,
+            prep.scene_bbox.1,
+            prep.scene_bbox.2,
+            prep.scene_bbox.3,
         ]),
-        unsupported_count: ir.unsupported_count,
-        unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
+        unsupported_count: prep.ir.unsupported_count,
+        unsupported_kinds: prep.ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
-        font_source,
+        font_source: prep.font_source,
         degraded,
-        degraded_reasons,
+        degraded_reasons: prep.degraded_reasons,
     })
 }
 

@@ -3,7 +3,7 @@
 //! 契约：doctor --json 只增键：既有 12 个顶层键之后依次为 identity_fastpath、cache_budgets、xref_policy、mcp、
 //! ablation，与 `schema doctor --json` 的 json_output_keys 逐项相等。engines 既有串的版本来自 Cargo.lock，
 //! 格式与精度保持 v11.3.1（parser 与 topology 用完整版本，rasterizer、vector_pdf、spatial_index 只取
-//! major.minor）；engines 末尾新增 parser_git_rev（解析器 git 源 '#' 之后的完整提交哈希）与 font_raster；
+//! major.minor）；engines 末尾新增 parser_git_rev（解析器 git 源 '#' 之后的完整提交哈希）与 font_raster（ttf-parser + tiny-skia LazyFont）；
 //! version 等于 CORE_VERSION。运行时字段与生产路径读取同一组环境变量，默认值、覆盖值与
 //! --allow-external-xrefs 都如实反映；输出只含策略类别、数值与布尔开关，不含任何路径，doctor 也不创建
 //! 环境变量中配置的目录。
@@ -199,7 +199,7 @@ fn locked_packages() -> Vec<LockedPackage> {
 }
 
 /// 根包（maiyulao-cad 当前版本）依赖条目写成 "<name> <version>" 时取该版本；裸名称条目或根包不直接依赖
-/// （如 fontdue）时要求锁文件中同名包唯一
+/// 时要求锁文件中同名包唯一
 fn locked<'a>(packages: &'a [LockedPackage], name: &str) -> &'a LockedPackage {
     let pinned_in = |pkg: &'a LockedPackage| -> Option<&'a str> {
         pkg.dependencies
@@ -236,7 +236,6 @@ struct LockVersions {
     krilla: String,
     i_overlay: String,
     rstar: String,
-    fontdue: String,
 }
 
 fn lock_versions() -> LockVersions {
@@ -255,7 +254,6 @@ fn lock_versions() -> LockVersions {
         krilla: version("krilla"),
         i_overlay: version("i_overlay"),
         rstar: version("rstar"),
-        fontdue: version("fontdue"),
     }
 }
 
@@ -265,7 +263,7 @@ fn major_minor(version: &str) -> String {
 }
 
 /// engines 的键序为 ENGINE_KEYS；5 个既有串按 v11.3.1 的格式与精度由锁文件版本拼出，parser_git_rev 等于锁文件中
-/// 解析器 git 源 '#' 之后的 40 位提交哈希，font_raster 为 `fontdue <锁文件版本> (via acadrust)`；
+/// 解析器 git 源 '#' 之后的 40 位提交哈希，font_raster 为 `ttf-parser <锁文件版本> + tiny-skia <major.minor> (LazyFont)`；
 /// version == "<包版本>-pure-rust-acadrust-<锁文件版本>" == CORE_VERSION；输出不含 unknown
 #[test]
 fn doctor_engine_versions_match_cargo_lock() {
@@ -305,7 +303,10 @@ fn doctor_engine_versions_match_cargo_lock() {
         ),
         ("spatial_index", format!("rstar {}", major_minor(&lock.rstar))),
         ("parser_git_rev", rev.clone()),
-        ("font_raster", format!("fontdue {} (via acadrust)", lock.fontdue)),
+        (
+            "font_raster",
+            format!("ttf-parser {} + tiny-skia {} (LazyFont)", lock.ttf_parser, major_minor(&lock.tiny_skia)),
+        ),
     ];
     for (key, value) in expected {
         assert_eq!(engines.get(key), Some(&Value::String(value)), "engines.{key}");
@@ -337,7 +338,7 @@ fn doctor_reports_default_runtime_fields() {
         ]
     );
     assert_eq!(budgets["doc_cache_mb"], 192);
-    assert_eq!(budgets["scene_cache_mb"], 128);
+    assert_eq!(budgets["scene_cache_mb"], 512);
     assert_eq!(budgets["working_set_mb"], 3072);
     let effective = budgets["working_set_effective_mb"].as_u64();
     assert!(effective.is_some_and(|mb| mb <= 3072), "working_set_effective_mb: {effective:?}");
@@ -519,7 +520,14 @@ fn doctor_text_output_uses_derived_versions() {
                 major_minor(&lock.rstar)
             ),
         ),
-        (7, format!("Font raster : fontdue {} (via acadrust)", lock.fontdue)),
+        (
+            7,
+            format!(
+                "Font raster : ttf-parser {} + tiny-skia {} (LazyFont)",
+                lock.ttf_parser,
+                major_minor(&lock.tiny_skia)
+            ),
+        ),
         (8, "XREF policy : strict_dir".to_owned()),
         (
             9,
@@ -541,7 +549,7 @@ fn doctor_text_output_uses_derived_versions() {
     }
     let caches = lines[10];
     assert!(
-        caches.starts_with("Caches      : doc 192 MiB, scene 128 MiB, working set 3072 MiB (effective ")
+        caches.starts_with("Caches      : doc 192 MiB, scene 512 MiB, working set 3072 MiB (effective ")
             && caches.ends_with(" MiB), XREF scene reuse on, measure disk cache off"),
         "line 10: {caches}"
     );

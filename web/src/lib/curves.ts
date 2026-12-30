@@ -1,6 +1,6 @@
 import type { Box, Edge, Point, SnapGeometry } from '../../shared/types.ts'
 import { boxAround } from '../../shared/box.ts'
-import { edgeIndexOf, isShown, type IndexedEdge, type LeftOut } from './edgeIndex.ts'
+import { edgeIndexOf, isShown, type EdgeIndex, type IndexedEdge, type LeftOut } from './edgeIndex.ts'
 import { boxOf, crossings, gapTo, heading, isArc, nearestShare, partOf, pointAt, reaches, ROUNDING, shareOf, toPoint, toVec } from './edges.ts'
 import { distance } from './points.ts'
 import { regionFinder, type RegionFinder } from './region.ts'
@@ -60,18 +60,22 @@ const reversed = (edge: Edge): Edge =>
 
 /** Answers what a pointer over the drawing needs. Each answer is kept, because the pointer stays on one curve for a while. */
 export function curveFinder(geometry: SnapGeometry, leftOut: LeftOut): CurveFinder {
-  const index = edgeIndexOf(geometry)
-  const isCurve = ({ owner }: IndexedEdge) => CURVES.has(index.objects[owner]!.etype)
+  let cachedIndex: EdgeIndex | undefined
+  const getIndex = () => (cachedIndex ??= edgeIndexOf(geometry))
+  const isCurve = ({ owner }: IndexedEdge) => CURVES.has(getIndex().objects[owner]!.etype)
   const curves = new Map<number, Curve>()
   const curveOf = ({ owner, layer }: IndexedEdge): Curve => {
-    const curve = curves.get(owner) ?? { ...index.objects[owner]!, layer: index.layers[layer]!, edges: index.edgesOf(owner) }
+    const idx = getIndex()
+    const curve = curves.get(owner) ?? { ...idx.objects[owner]!, layer: idx.layers[layer]!, edges: idx.edgesOf(owner) }
     curves.set(owner, curve)
     return curve
   }
   /** The edges of other curves near a box. */
-  const others = (curve: Curve, area: Box) =>
-    index.edgesIn(area).filter((edge) => isCurve(edge) && isShown(index, leftOut, edge) && index.objects[edge.owner]!.handle_hex !== curve.handle_hex)
-  const handleOf = ({ owner }: IndexedEdge) => index.objects[owner]!.handle_hex
+  const others = (curve: Curve, area: Box) => {
+    const idx = getIndex()
+    return idx.edgesIn(area).filter((edge) => isCurve(edge) && isShown(idx, leftOut, edge) && idx.objects[edge.owner]!.handle_hex !== curve.handle_hex)
+  }
+  const handleOf = ({ owner }: IndexedEdge) => getIndex().objects[owner]!.handle_hex
 
   const cuts = new Map<Curve, Cut[]>()
   const findCuts = (curve: Curve): Cut[] => {
@@ -105,18 +109,20 @@ export function curveFinder(geometry: SnapGeometry, leftOut: LeftOut): CurveFind
 
   return {
     crossedBy: (from, to) => {
+      const idx = getIndex()
       const line = { a: toVec(from), b: toVec(to) }
-      return index.edgesIn(boxOf(line))
-        .filter((edge) => isCurve(edge) && isShown(index, leftOut, edge))
+      return idx.edgesIn(boxOf(line))
+        .filter((edge) => isCurve(edge) && isShown(idx, leftOut, edge))
         .flatMap((edge) => crossings(line, edge).map((at) => ({ curve: curveOf(edge), at })))
     },
     // Prepared for the first fill only, because most drawings never get one.
-    regionAt: (at) => (findRegion ??= regionFinder(index, leftOut))(at),
+    regionAt: (at) => (findRegion ??= regionFinder(getIndex(), leftOut))(at),
     curveAt: (at, reach) => {
+      const idx = getIndex()
       let best: IndexedEdge | null = null
       let gap = reach
-      for (const edge of index.edgesIn(boxAround(at, reach))) {
-        if (!isCurve(edge) || leftOut.hidden.has(index.layers[edge.layer]!)) continue
+      for (const edge of idx.edgesIn(boxAround(at, reach))) {
+        if (!isCurve(edge) || leftOut.hidden.has(idx.layers[edge.layer]!)) continue
         const away = gapTo(edge, at)
         if (away <= gap) [best, gap] = [edge, away]
       }

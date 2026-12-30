@@ -753,7 +753,9 @@ fn grow_bbox(b: &mut [f64; 4], x: f64, y: f64) {
     b[3] = b[3].max(y);
 }
 
-fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
+/// Entities whose handle is in `shield` are invisible to dimension grammar, so they can never be
+/// consumed as a spine, witness line, terminator or label.
+fn collect_scene_primitives(doc: &CadDocument, shield: &HashSet<Handle>) -> ScenePrims {
     let mut lines = Vec::new();
     let mut circles = Vec::new();
     let mut raw_texts = Vec::new();
@@ -762,6 +764,9 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
     let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
     for e in doc.model_space_entities() {
+        if shield.contains(&e.common().handle) {
+            continue;
+        }
         if let Some(term) = classify_closed_arrow(e) {
             grow_bbox(&mut b, term.tip[0], term.tip[1]);
             closed_terms.push(term);
@@ -824,7 +829,7 @@ fn collect_scene_primitives(doc: &CadDocument) -> ScenePrims {
                     clean,
                     [m.insertion_point.x, m.insertion_point.y],
                     m.height.abs(),
-                    m.rotation,
+                    cad_kernel::mtext_rotation(m),
                 ));
             }
             _ => {}
@@ -1568,7 +1573,7 @@ fn evaluate_scale_clusters(cands: &[ReconstructedCand]) -> (Option<(f64, Vec<usi
 /// Probe a paper-space (`1:1 mm`) PDF `CadDocument` for unanimous dimension-driven scale consensus.
 /// Refuses multi-scale sheets (`>= 2` disagreeing self-consistent dimension clusters).
 pub(crate) fn probe_dimension_consensus_scale(doc: &CadDocument) -> DimensionScaleProbe {
-    let prims = collect_scene_primitives(doc);
+    let prims = collect_scene_primitives(doc, &HashSet::new());
     let mut used_texts = HashSet::new();
     let mut used_terms = HashSet::new();
     let mut cands = assemble_linear_candidates(&prims, &mut used_texts, &mut used_terms);
@@ -1764,9 +1769,13 @@ fn populate_dim_graphics(doc: &mut CadDocument, dim_ent: &EntityType, owner: Han
 
 /// Reconstruct native `EntityType::Dimension` records + `*D{n}` anonymous display blocks from
 /// exploded PDF arrowheads/ticks, spines, witness lines, and measurement text, deleting only
-/// consumed dimension chaff while preserving through-walls.
-pub(crate) fn recover_exploded_dimensions(doc: &mut CadDocument, recovery: &mut super::Recovery) -> DimensionRecoverReport {
-    let prims = collect_scene_primitives(doc);
+/// consumed dimension chaff while preserving through-walls. Entities in `shield` are left alone.
+pub(crate) fn recover_exploded_dimensions(
+    doc: &mut CadDocument,
+    recovery: &mut super::Recovery,
+    shield: &HashSet<Handle>,
+) -> DimensionRecoverReport {
+    let prims = collect_scene_primitives(doc, shield);
     let mut report = DimensionRecoverReport::default();
     if prims.terms.is_empty() || prims.texts.is_empty() {
         return report;

@@ -50,16 +50,17 @@ Orange means "main action", "chosen" or "on". Do not use it as decoration. The l
 ## Text
 
 - Geist for text, and Geist Mono for numbers in columns, commands and typed values.
-- 13px is the normal size. 12px (`text-xs`) is for details, labels and bars, and 11px for keys and badges. Nothing is smaller.
+- 13px is the normal size. 12px (`text-xs`) is for details, labels and bars, and 11px for keys, badges and the row below a message in the chat. Nothing is smaller.
 - Weight 500 for buttons and names, 600 for titles.
 - On touch screens a text field has 16px letters, or Safari zooms in.
 - Words are short and plain. A hover label is a name, not an explanation: "Effort".
 
 ## Icons
 
-- Only from `lucide-react`. Never draw one by hand. The logo is the exception.
+- Only from `lucide-react`. Never draw one by hand. There are two exceptions: our logo, and the icon of the AI in use. It is the one of the model, such as Claude, not of the program, such as Claude Code. It comes unchanged from [Lobe Icons](https://github.com/lobehub/lobe-icons), into `src/assets/ai/`. It has its own colour in the sidebar, and the colour of the icons beside it in the header. It is 12px, because it has no free edge as lucide's icons do. As long as no AI is ready, the page shows lucide's `Bot`.
 - `size-3.5` (14px) as a rule, `size-3` for small arrows, and `size-4` for the main button.
 - An icon without words needs a label: use `IconButton`.
+- In a row of small text, such as below a message in the chat, an icon is as large as the text (11px) and has no ground: `.control.quiet`. Its button keeps the height of every other one.
 
 ## Things that float
 
@@ -78,6 +79,7 @@ Orange means "main action", "chosen" or "on". Do not use it as decoration. The l
 | A menu or a window opens | `.pop`, 200ms |
 | Something new comes in | `.rise`, 260ms, or `.swap` for a new tab |
 | A panel opens or closes | `.panel-motion`, 320ms |
+| Content that is in a new place | `slideFrom` in `src/ui/fluidHeight.ts`, 260ms |
 | The content of a box changes its height | `ref={fluidHeight}`, 260ms |
 | The view goes to a place | The glide in `canvas/glide.ts` |
 
@@ -101,11 +103,13 @@ A 2px orange outline. For a text field it goes around the whole field. A list ke
 | A button with only an icon | `IconButton` |
 | Tabs | `Segments` |
 | Pick one of a few, or another menu | `ChoiceMenu`, `Menu` |
+| A menu that holds more than a list | `Menu` with `dialog` |
 | A window, a small card on the drawing | `Dialog`, `FloatingCard` |
 | A name with its value | `Fact` |
 | Something that scrolls | `ScrollArea` |
 | Loading, errors, a hint, a warning | `Loaded`, `Working`, `Problem`, `PanelHint`, `Caution` |
 | A short message | `Toast`, through `notify` |
+| A button that copies a text | `CopyButton` |
 | A hover label, a shortcut | `tip()`, `Keys` |
 
 ## Before you say it is done

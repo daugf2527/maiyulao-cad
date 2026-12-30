@@ -312,7 +312,7 @@ def test_g08_non_geolocated_meter_part_not_guessed_epsg4490(tmp_path: Path) -> N
     )
     p = tmp_path / "g08_part.dxf"
     doc.saveas(str(p))
-    _, _, _, js = _run_cli("tile", p, "-o", tmp_path / "tiles08", "--max-zoom", "1", "--json")
+    _, _, _, js = _run_cli("render", p, "--tiles", "-o", tmp_path / "tiles08", "--max-zoom", "1", "--json")
     assert (js or {}).get("epsg") is None
     assert (js or {}).get("mode") != "geo_xyz"
 

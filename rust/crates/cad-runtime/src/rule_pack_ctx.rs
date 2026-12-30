@@ -257,6 +257,9 @@ fn merge_rule_pack(base: &mut RulePack, overlay: &RulePack) {
     if overlay.takeoff.room_closure.is_some() {
         base.takeoff.room_closure = overlay.takeoff.room_closure.clone();
     }
+    if overlay.takeoff.room_labels.is_some() {
+        base.takeoff.room_labels = overlay.takeoff.room_labels.clone();
+    }
     if overlay.takeoff.symbol_takeoff.is_some() {
         base.takeoff.symbol_takeoff = overlay.takeoff.symbol_takeoff.clone();
     }

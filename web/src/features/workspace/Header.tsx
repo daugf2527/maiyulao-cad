@@ -22,6 +22,8 @@ type Props = {
   tabs: ReactNode
   search: ReactNode
   exportMenu: ReactNode
+  /** The AI program, while the sidebar with it is closed. */
+  ai: ReactNode
   onOpen: () => void
   onNew: (units: NewUnits) => void
   onSheet: (name: string) => void
@@ -33,7 +35,7 @@ type Props = {
 
 export function Header(props: Props) {
   const { t } = useI18n()
-  const { fileName, unsaved, sheet, sheets, theme, layersOpen, panelOpen, history, tabs, search, exportMenu } = props
+  const { fileName, unsaved, sheet, sheets, theme, layersOpen, panelOpen, history, tabs, search, exportMenu, ai } = props
   const sheetName = (name: string) => (name === 'Model' ? t.header.model : name)
   return (
     <header className="relative z-20 flex h-12 shrink-0 items-center gap-1.5 border-b border-line bg-bar px-2.5">
@@ -86,6 +88,7 @@ export function Header(props: Props) {
         <IconButton label={t.header.help} keys={KEYS.help} aria-haspopup="dialog" className="max-md:hidden" onClick={props.onHelp}>
           <KeyboardIcon className="size-3.5" />
         </IconButton>
+        {!layersOpen && <div className="max-md:hidden">{ai}</div>}
         <LanguageMenu />
         <ThemeButton theme={theme} onClick={props.onTheme} />
         <IconButton label={panelOpen ? t.header.hideDetails : t.header.showDetails} aria-expanded={panelOpen} onClick={props.onPanel}>

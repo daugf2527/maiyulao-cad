@@ -39,6 +39,7 @@ from four_dim_metrics import discover_tiered_corpus, load_mupdf, stride_slice
 from four_dim_perf_suite import run_perf_suite
 from four_dim_render_suite import run_render_suite
 from four_dim_takeoff_pdf_suite import run_pdf_dwg_suite, run_takeoff_suite
+from ratchet_propose import build_run_envelope
 
 ALL_DIMS = ("draw", "render", "takeoff", "pdf-dwg", "perf")
 DEFAULT_REPO_RATCHET = HERE / "four_dim_baseline.json"
@@ -239,6 +240,30 @@ def _print_ledger_table(report: dict[str, Any]) -> None:
             brief = ", ".join(f"{s['id']}({s['status']})" for s in samples[:4])
             more = f" ...+{len(samples) - 4}" if len(samples) > 4 else ""
             print(f"  * [{dim}] 非满分明细(保留分母): {brief}{more}")
+    structure = (report["dimensions"].get("pdf-dwg") or {}).get("structure_recovery") or {}
+    for line in structure_summary_lines(structure.get("summary") or {}):
+        print(line)
+
+
+def structure_summary_lines(summary: dict[str, dict[str, Any]]) -> list[str]:
+    """One ledger line per structure-recovery variant (#920).
+
+    A variant is silent only when nothing ran for it at all: a row that failed before its
+    variants ran (`row_errors`) is printed even with no samples, so a matrix that failed outright
+    stays visible next to the ledger.
+    """
+    lines: list[str] = []
+    for variant, row in summary.items():
+        row_errors = int(row.get("row_errors") or 0)
+        if not row.get("samples") and not row_errors:
+            continue
+        lost = ", ".join(f"{m}={n}" for m, n in (row.get("mismatch") or {}).items() if n) or "-"
+        lines.append(
+            f"  * [pdf-dwg 结构恢复/{variant}] 结构等价 {row.get('equivalent', 0)}/{row.get('samples', 0)} | "
+            f"源身份可用 {row.get('identity_available', 0)} | 出错 {row.get('errors', 0)} "
+            f"(整行失败 {row_errors}) | 不一致: {lost}"
+        )
+    return lines
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -255,6 +280,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out", default=None, help="Optional JSON report path")
     ap.add_argument("--baseline", default=None, help="Optional ratchet baseline JSON path")
     ap.add_argument("--update-ratchet", default=None, help="Write observed strict_pass counts as ratchet JSON")
+    ap.add_argument("--profile", default=None, help="Build profile tag for run envelope (e.g. ci, release)")
+    ap.add_argument("--runner-class", default=None, help="Runner class tag for run envelope (e.g. github-hosted, 8c16g)")
+    ap.add_argument("--corpus-sha", default=None, help="Corpus commit SHA or manifest hash for run envelope")
     return ap.parse_args(argv)
 
 
@@ -374,10 +402,23 @@ def main(argv: list[str] | None = None) -> int:
                     "ratchet_ceilings": new_limits}
         Path(ns.update_ratchet).write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
 
+    elapsed_s = round(time.monotonic() - t0, 2)
+    env_meta = build_run_envelope(
+        bin_path=bin_path,
+        roots=roots,
+        repo_root=REPO_ROOT,
+        jobs=ns.jobs,
+        elapsed_s=elapsed_s,
+        dimensions=results,
+        profile=ns.profile,
+        runner_class=ns.runner_class,
+        corpus_sha=ns.corpus_sha,
+    )
     report = {
         "ok": overall_ok,
         "mode": cfg.mode,
-        "elapsed_s": round(time.monotonic() - t0, 2),
+        "elapsed_s": elapsed_s,
+        "env": env_meta,
         "corpus_selected": len(items),
         "tier_breakdown": dict(Counter(it.tier for it in items)),
         "active_referees": referees,

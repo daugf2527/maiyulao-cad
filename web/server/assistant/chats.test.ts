@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, afterEach, test } from 'node:test'
@@ -13,6 +13,7 @@ const LOG = path.join(temp, 'log')
 const standIn = (name: string) => fileURLToPath(new URL(`testing/${name}.mjs`, import.meta.url))
 Object.assign(process.env, {
   STAND_IN_LOG: LOG, MAIYULAO_CLAUDE_BIN: standIn('claude'), MAIYULAO_CAD_BIN: standIn('cad'), CLAUDE_CONFIG_DIR: temp, ANTHROPIC_API_KEY: 'stray',
+  MAIYULAO_WEB_SETTINGS: path.join(temp, 'home', 'web.json'),
 })
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../app.ts')
@@ -36,9 +37,12 @@ afterEach(async () => {
   await Promise.all([...used].map((chat) => request(`/chats/${chat}`, { method: 'DELETE' })))
   used.clear()
 })
-const send = (id: string, chat: string, question: string, more: Json = {}) => {
+/** As the page does it: a question goes on after all those before it in the same chat. */
+const turns = new Map<string, string[]>()
+const send = (id: string, chat: string, question: string, { turn = randomUUID(), after = turns.get(chat) ?? [], ...more }: Json = {}) => {
   used.add(chat)
-  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, question, layout: 'Model', selected: [], service: 'Anthropic', ...more }) })
+  turns.set(chat, [...(after as string[]), turn as string])
+  return request(`/docs/${id}/ask`, { method: 'POST', body: JSON.stringify({ chat, turn, after, question, layout: 'Model', selected: [], service: 'Anthropic', ...more }) })
 }
 const eventsOf = (text: string) => text.trim().split('\n').map((line) => JSON.parse(line) as ChatEvent)
 const ask = async (...args: Parameters<typeof send>) => eventsOf(await (await send(...args)).text())
@@ -48,7 +52,7 @@ const problemOf = (events: ChatEvent[]) => {
   return last?.type === 'end' ? last.problem : assert.fail('no end')
 }
 const logged = () => readFileSync(LOG, 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Json)
-const starts = () => logged().filter((entry) => entry.args) as { args: string[]; question: string; cwd: string; pid: number; env: string[]; attachments: string }[]
+const starts = () => logged().filter((entry) => entry.args) as { args: string[]; question: string; memory: string[]; cwd: string; pid: number; env: string[]; attachments: string }[]
 const results = () => logged().filter((entry) => entry.tool).map(({ result }) => result as { content: { text: string }[]; isError?: boolean })
 const isRunning = (pid: number) => {
   try {
@@ -79,7 +83,7 @@ test('an answer comes in pieces, in order, and nothing comes twice', async () =>
     { type: 'step', step: { id: 1, tool: 'look' } }, { type: 'step-end', id: 1, failed: false },
     { type: 'step', step: { id: 2, tool: 'ask', kind: 'count', title: 'Count the doors' } }, { type: 'step-end', id: 2, failed: false },
     { type: 'step', step: { id: 3, tool: 'ask' } }, { type: 'step-end', id: 3, failed: true },
-    { type: 'end' },
+    { type: 'end', cost: 0.0312 },
   ])
   // The words before a tool are shown before it.
   assert.equal(events[0]?.type, 'text')
@@ -261,10 +265,11 @@ test('the next question goes on with the chat, and uses the new version after an
   assert.notEqual(copyNow()[0], first)
 
   const [a, b, c] = starts().slice(-3)
-  const session = a!.args[a!.args.indexOf('--session-id') + 1]
+  assert.equal(b!.args[b!.args.indexOf('--resume') + 1], a!.args[a!.args.indexOf('--session-id') + 1])
+  assert.deepEqual(c!.memory.map((question) => /`(\d)`/.exec(question)![1]), ['1', '2', '3'])
   for (const { args, cwd } of [b!, c!]) {
-    assert.equal(args[args.indexOf('--resume') + 1], session)
-    assert.equal(cwd, a!.cwd)
+    assert.ok(args.includes('--fork-session'), 'the memory before it stays as it is')
+    assert.equal(cwd, a!.cwd, 'so all of it is forgotten together')
   }
   assert.ok(!/changed/.test(b!.question))
   assert.match(c!.question, /changed/)
@@ -291,6 +296,41 @@ test('Stop ends the program, and the chat can go on', async () => {
   await until(() => starts().at(-1)!.question.includes('FOREVER'))
   assert.equal(problemOf(await ask(doc, chat, 'Hello again')), undefined)
   assert.equal(problemOf(eventsOf(await oldText)), undefined)
+})
+
+test('going back makes the AI forget the later questions, and the earlier ones stay', async () => {
+  const [doc, chat, other, [one, two, three, again]] = [await openPlan(), randomUUID(), await openPlan(), Array.from({ length: 4 }, () => randomUUID())]
+  const remembered = () => starts().at(-1)!.memory.map((question) => question.split('\n').at(-1))
+  await ask(doc, chat, 'One', { turn: one })
+  await ask(doc, chat, 'Two', { turn: two })
+  await ask(doc, chat, 'Three', { turn: three })
+  await ask(other, chat, 'New two', { turn: again, after: [one] })
+  assert.deepEqual(remembered(), ['One', 'New two'])
+  assert.match(starts().at(-1)!.question, /changed/, 'the drawing did not go back')
+  await ask(other, chat, 'Go on')
+  assert.deepEqual(remembered(), ['One', 'New two', 'Go on'])
+
+  // The new question did not begin, so the page has the old ones again.
+  assert.equal(problemOf(await ask(doc, chat, 'OLD PROGRAM', { after: [] }))?.code, 'AI_TOO_OLD')
+  await ask(doc, chat, 'Four', { after: [one, two, three] })
+  assert.deepEqual(remembered(), ['One', 'Two', 'Three', 'Four'])
+  await ask(doc, chat, 'New one', { after: [] })
+  assert.deepEqual(remembered(), ['New one'])
+  assert.ok(!/changed/.test(starts().at(-1)!.question), 'nothing was said before')
+
+  for (const bad of [{ after: 'one' }, { after: ['one'] }, { turn: '--evil' }, { after: Array.from({ length: 101 }, () => one) }]) assert.ok((await send(doc, chat, 'Hello', bad)).status >= 400)
+  await request(`/chats/${chat}`, { method: 'DELETE' })
+})
+
+test('a stopped answer that was not saved takes nothing else away', async () => {
+  const [doc, chat] = [await openPlan(), randomUUID()]
+  await ask(doc, chat, 'One')
+  const reader = (await send(doc, chat, 'UNSAVED FOREVER')).body!.getReader()
+  await reader.read()
+  await reader.cancel()
+  assert.equal(problemOf(await ask(doc, chat, 'Go on')), undefined)
+  assert.deepEqual(starts().at(-1)!.memory.map((question) => question.split('\n').at(-1)), ['One', 'Go on'])
+  await request(`/chats/${chat}`, { method: 'DELETE' })
 })
 
 test('a script that still runs at Stop does not touch the next version', async () => {
@@ -395,7 +435,7 @@ test('every problem has its own code', async () => {
 
   const chat = randomUUID()
   await ask(doc, chat, 'Hello')
-  rmSync(`${LOG}.sessions`)
+  rmSync(`${LOG}.sessions`, { recursive: true })
   assert.equal((await codeOf('Go on', chat))?.code, 'AI_CHAT_LOST')
   assert.equal(await codeOf('Hello', chat), undefined, 'after that the chat starts new')
 
@@ -407,6 +447,21 @@ test('every problem has its own code', async () => {
   assert.deepEqual(await (await request('/assistant')).json(), { state: 'signed-out' } satisfies AiStatus)
   delete process.env.STAND_IN_SIGNED_OUT
   assert.equal(((await (await request('/assistant')).json()) as AiStatus).state, 'ready')
+})
+
+test('going back to an answer that Claude Code lost forgets only what was before it', async () => {
+  const [doc, chat, first, second] = [await openPlan(), randomUUID(), randomUUID(), randomUUID()]
+  const folder = `${LOG}.sessions`
+  await ask(doc, chat, 'One', { turn: first })
+  const lost = readdirSync(folder)
+  await ask(doc, chat, 'Two', { turn: second, after: [first] })
+  // All sessions but the newest are gone.
+  for (const name of lost) rmSync(path.join(folder, name), { recursive: true })
+  const again = (more: Json) => ask(doc, chat, 'Again', more)
+  assert.equal(problemOf(await again({ after: [first] }))?.code, 'AI_CHAT_LOST')
+  assert.equal(problemOf(await ask(doc, chat, 'Go on', { after: [first, second] })), undefined)
+  assert.ok(starts().at(-1)!.memory.some((words) => words.includes('Two')), 'the chat that is still shown is still known')
+  assert.equal(problemOf(await again({ after: [first] })), undefined, 'the next try goes on without it')
 })
 
 test('an old CAD program is found out before anything goes to the AI', async () => {
@@ -657,6 +712,154 @@ test('files go to the AI with their names, and others are refused', async () => 
   assert.equal((await send(doc, randomUUID(), 'What?', { files: Array.from({ length: 11 }, () => files[2]) })).status, 422)
 })
 
+const post = (url: string, body: Json, init: RequestInit = {}) => request(url, { method: 'POST', body: JSON.stringify(body), ...init })
+const status = async () => (await (await request('/assistant')).json()) as AiStatus
+/** The code of what went wrong, or undefined when the person is signed in. */
+const signInProblem = async (answer: Response | Promise<Response>) => (JSON.parse((await (await answer).text()).trim().split('\n').at(-1)!) as { problem?: { code: string } }).problem?.code
+const logins = () => logged().filter((entry) => entry.login)
+
+test('the page starts the sign-in of Claude Code, and knows then who pays', async () => {
+  process.env.STAND_IN_SIGNED_OUT = '1'
+  assert.deepEqual(await status(), { state: 'signed-out' })
+  assert.equal((await post('/assistant/sign-in', { way: '--bad' })).status, 422)
+  for (const [way, option, pays] of [['plan', '--claudeai', 'plan'], ['console', '--console', 'use']]) {
+    assert.equal(await signInProblem(post('/assistant/sign-in', { way })), undefined)
+    assert.equal(logins().at(-1)?.login, option)
+    const { state, pays: who } = await status()
+    assert.deepEqual([state, who], ['ready', pays])
+  }
+  rmSync(`${LOG}.signed-in`)
+  delete process.env.STAND_IN_SIGNED_OUT
+})
+
+test('a sign-in that is cancelled, refused or replaced leaves no program behind', async () => {
+  Object.assign(process.env, { STAND_IN_SIGNED_OUT: '1', STAND_IN_LOGIN: 'slow' })
+  const count = logins().length
+  const first = post('/assistant/sign-in', { way: 'plan' })
+  await until(() => logins().length === count + 1)
+  const leave = new AbortController()
+  const second = post('/assistant/sign-in', { way: 'plan' }, { signal: leave.signal })
+  await until(() => logins().length === count + 2)
+  assert.equal(await signInProblem(first), 'CANCELLED', 'the second one takes over')
+  leave.abort()
+  await Promise.resolve(second).catch(() => {})
+  await until(() => logins().slice(count).every(({ pid }) => !isRunning(pid as number)))
+
+  process.env.STAND_IN_LOGIN = 'no'
+  assert.equal(await signInProblem(post('/assistant/sign-in', { way: 'plan' })), 'AI_SIGN_IN_FAILED')
+  process.env.STAND_IN_LOGIN = 'nothing'
+  assert.equal(await signInProblem(post('/assistant/sign-in', { way: 'plan' })), 'AI_SIGN_IN_FAILED', 'it ended well, but nobody is signed in')
+  const { signInWith } = await import('./claude/signIn.ts')
+  process.env.STAND_IN_LOGIN = 'slow'
+  await assert.rejects(signInWith(standIn('claude'), 'plan', new AbortController().signal, 300), { code: 'AI_SIGN_IN_LATE' })
+  // A browser that it started may go on, and keeps what the program printed to open.
+  process.env.STAND_IN_LOGIN = 'browser'
+  const start = Date.now()
+  await signInWith(standIn('claude'), 'plan', new AbortController().signal)
+  assert.ok(Date.now() - start < 3000)
+  const browser = logged().findLast((entry) => entry.browser)!.browser as number
+  stopChats()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  await closeChats(2000)
+  assert.ok(isRunning(browser), 'the browser belongs to the person')
+  process.kill(browser)
+  rmSync(`${LOG}.signed-in`)
+  delete process.env.STAND_IN_LOGIN
+  delete process.env.STAND_IN_SIGNED_OUT
+})
+
+test('after a sign-in, an answer from before it does not count', async () => {
+  Object.assign(process.env, { STAND_IN_SIGNED_OUT: '1', STAND_IN_STATUS: 'slow' })
+  const count = logged().filter((entry) => entry.status).length
+  const before = aiStatus()
+  await until(() => logged().filter((entry) => entry.status).length > count)
+  delete process.env.STAND_IN_STATUS
+  await signInProblem(post('/assistant/sign-in', { way: 'plan' }))
+  assert.notEqual(aiStatus(), before)
+  process.env.STAND_IN_KEY_SOURCE = '/login managed key'
+  assert.equal((await aiStatus()).state, 'ready')
+  stopChats()
+  await before
+  assert.equal((await status()).pays, 'use', 'a key of the Console is no plan')
+  rmSync(`${LOG}.signed-in`)
+  delete process.env.STAND_IN_KEY_SOURCE
+  delete process.env.STAND_IN_SIGNED_OUT
+})
+
+test('an answer says what it cost itself, although Claude Code counts the whole chat', async () => {
+  const [doc, chat, first] = [await openPlan(), randomUUID(), randomUUID()]
+  const cost = async (more: Json = {}) => {
+    const end = (await ask(doc, chat, 'Hello', more)).at(-1)
+    return end?.type === 'end' && end.cost?.toFixed(4)
+  }
+  assert.deepEqual([await cost({ turn: first }), await cost(), await cost(), await cost({ after: [first] })], Array(4).fill('0.0312'))
+})
+
+test('an answer on a plan has no price, also when the person pays for each use later', async () => {
+  Object.assign(process.env, { STAND_IN_SIGNED_OUT: '1' })
+  await signInProblem(post('/assistant/sign-in', { way: 'plan' }))
+  assert.equal((await status()).pays, 'plan')
+  const end = (await ask(await openPlan(), randomUUID(), 'Hello')).at(-1)!
+  assert.deepEqual([end.type, 'cost' in end && end.cost], ['end', false])
+  rmSync(`${LOG}.signed-in`)
+  delete process.env.STAND_IN_SIGNED_OUT
+  await status()
+})
+
+test('the settings are in one file for every browser, and only what makes sense counts', async () => {
+  const file = process.env.MAIYULAO_WEB_SETTINGS!
+  const read = async () => (await request('/assistant/settings')).json()
+  const change = async (body: Json) => (await post('/assistant/settings', body)).status
+  assert.deepEqual(await read(), { agreed: [], search: false })
+  assert.ok(!existsSync(file), 'reading writes nothing')
+  // At the same time, as from two windows.
+  await Promise.all([change({ agree: 'Anthropic' }), change({ model: 'opus' }), change({ effort: 'high' }), change({ search: true }), change({ agree: 'Anthropic' })])
+  assert.deepEqual(await read(), { agreed: ['Anthropic'], search: true, model: 'opus', effort: 'high' })
+  await change({ effort: null })
+  assert.deepEqual(await read(), { agreed: ['Anthropic'], search: true, model: 'opus' })
+  for (const bad of [{ model: '--evil' }, { search: 'yes' }, { agree: '' }, { agree: 'x'.repeat(300) }, { effort: 3 }]) assert.equal(await change(bad), 422)
+  if (process.platform !== 'win32') assert.equal(statSync(file).mode & 0o777, 0o600)
+
+  writeFileSync(file, JSON.stringify({ notice: 1, agreed: [1, 'Anthropic'], search: 'on', later: { kept: true } }))
+  assert.deepEqual(await read(), { agreed: ['Anthropic'], search: false })
+  await change({ search: true })
+  assert.deepEqual((JSON.parse(readFileSync(file, 'utf8')) as Json).later, { kept: true }, 'a newer version wrote this')
+  writeFileSync(file, JSON.stringify({ agreed: ['Anthropic'] }))
+  assert.deepEqual(await read(), { agreed: [], search: false }, 'they agreed to a notice that said less')
+  // Notepad puts a mark at the start.
+  writeFileSync(file, '\uFEFF{ "search": true }')
+  assert.deepEqual(await read(), { agreed: [], search: true })
+  writeFileSync(file, '{ oops')
+  assert.deepEqual(await read(), { agreed: [], search: false })
+  assert.ok(!existsSync(`${file}.broken`), 'reading changes nothing')
+  await change({ search: true })
+  assert.equal(readFileSync(`${file}.broken`, 'utf8'), '{ oops')
+  assert.deepEqual(readdirSync(path.dirname(file)).sort(), ['web.json', 'web.json.broken'])
+  // Some people keep such files in another folder.
+  const real = path.join(temp, 'dotfiles.json')
+  renameSync(file, real)
+  symlinkSync(real, file)
+  await change({ search: false })
+  assert.ok(lstatSync(file).isSymbolicLink())
+  assert.equal((JSON.parse(readFileSync(real, 'utf8')) as Json).search, false)
+})
+
+test('nothing goes to a service that the person did not agree to', async () => {
+  const [doc, settings, count] = [await openPlan(), path.join(temp, 'settings.json'), starts().length]
+  writeFileSync(settings, JSON.stringify({ env: { ANTHROPIC_BASE_URL: 'https://ai.example.com', ANTHROPIC_AUTH_TOKEN: 'token' } }))
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello'))?.code, 'AI_OTHER_SERVICE')
+  assert.equal(starts().length, count, 'the program did not start')
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'ai.example.com' })), undefined)
+  // A yes to a cloud is not a yes to another server that stands in front of it.
+  writeFileSync(settings, JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_BEDROCK_BASE_URL: 'https://gateway.example.com' } }))
+  const before = starts().length
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'Amazon Bedrock' }))?.code, 'AI_OTHER_SERVICE')
+  assert.equal(starts().length, before, 'the program did not start')
+  assert.equal(problemOf(await ask(doc, randomUUID(), 'Hello', { service: 'Amazon Bedrock (gateway.example.com)' })), undefined)
+  rmSync(settings)
+  assert.equal((await send(doc, randomUUID(), 'Hello', { service: 3 })).status, 422)
+})
+
 test('a changed AI service gets no question before the person agrees to it', async () => {
   const doc = await openPlan()
   await aiStatus()
@@ -690,4 +893,32 @@ test('identical searches that finish out of order keep separate decisions', asyn
     assert.deepEqual(events.filter((event) => event.type === 'request-end'),
       requests.map(({ request }, i) => ({ type: 'request-end', id: request.id, reply: replies[i] })))
   }
+})
+
+test('closing also stops a sign-in, and starts none meanwhile', async () => {
+  Object.assign(process.env, { STAND_IN_SIGNED_OUT: '1', STAND_IN_LOGIN: 'slow' })
+  const count = logins().length
+  const waiting = post('/assistant/sign-in', { way: 'plan' })
+  await until(() => logins().length === count + 1)
+  const closing = closeChats(5000)
+  assert.equal(await signInProblem(post('/assistant/sign-in', { way: 'plan' })), 'HELPER_DOWN')
+  await closing
+  assert.equal(await signInProblem(waiting), 'CANCELLED')
+  assert.equal(logins().length, count + 1)
+  assert.ok(!isRunning(logins().at(-1)!.pid as number))
+  delete process.env.STAND_IN_LOGIN
+  delete process.env.STAND_IN_SIGNED_OUT
+})
+
+test('a file that the AI refused does not stay in the chat, and Try again does not send files twice', async () => {
+  const [doc, chat, [one, two, three, four, again]] = [await openPlan(), randomUUID(), Array.from({ length: 5 }, () => randomUUID())]
+  const files = [{ name: 'locked.pdf', type: 'application/pdf', data: 'JVBERi0=' }]
+  await ask(doc, chat, 'First', { turn: one, after: [] })
+  assert.equal(problemOf(await ask(doc, chat, 'REFUSED FILE', { turn: two, after: [one], files }))?.code, 'AI_TOO_MUCH')
+  // The page keeps the failed question on the screen, and counts it.
+  await ask(doc, chat, 'Third', { turn: three, after: [one, two] })
+  assert.deepEqual(starts().at(-1)!.memory.map((words) => words.split('\n').at(-1)), ['First', 'Third'])
+  assert.equal(problemOf(await ask(doc, chat, 'LIMIT', { turn: four, after: [one, two, three], files }))?.code, 'AI_LIMIT')
+  await ask(doc, chat, 'Fourth', { turn: again, after: [one, two, three] })
+  assert.deepEqual(starts().at(-1)!.memory.map((words) => words.split('\n').at(-1)), ['First', 'Third', 'Fourth'])
 })

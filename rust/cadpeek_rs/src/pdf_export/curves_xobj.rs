@@ -142,6 +142,11 @@ pub(super) fn shape_xobject_key(
     spec: &ShapeXObjSpec,
 ) -> Option<(PdfGraphicKey, (f32, f32), Vec<(f32, f32)>)> {
     let page_pts = collect_in_page_pts(vp, pts)?;
+    // The cached path only translates. Let the ordinary path handle fills
+    // whose narrow dimension needs a rotated local frame.
+    if spec.is_fill && vp.closed_polyline_points(&page_pts).points.transform().is_some() {
+        return None;
+    }
     let ox = page_pts[0].0;
     let oy = page_pts[0].1;
     let mut buf = Vec::with_capacity(16 + page_pts.len() * 8);

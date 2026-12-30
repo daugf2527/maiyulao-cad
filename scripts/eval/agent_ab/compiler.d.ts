@@ -37,6 +37,8 @@ declare namespace cad {
     mid(index?: number, offset?: Pt): SnapExpr;
     center(offset?: Pt): SnapExpr;
     quadrant(index: number, offset?: Pt): SnapExpr;
+    /** Object `index` of a request that made several, such as one line of a center mark (`id.index`). A center mark's own ref stands for all its lines in `refs`. */
+    part(index: number): EntityRef;
   }
 
   interface SnapApi {
@@ -152,10 +154,20 @@ declare namespace cad {
   interface HatchLoopInfo {
     index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
     closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+    /** The stored edges of a loop with a circular or elliptic arc or a bulge. `points` chords those arcs for display;
+     * booleanPolygons() samples `curve` as finely as `area`, so the union of one row measures the row's area.
+     * An arc is `center + u·cos(t) + v·sin(t)` for t from `start_angle` through `start_angle + sweep`. */
+    curve?: Array<{ lines: { points: Pt[] } } | { arc: HatchLoopArc }>;
   }
+  interface HatchLoopArc { center: Pt; u: Pt; v: Pt; start_angle: number; sweep: number; start: Pt; end: Pt; }
   interface HatchInfo {
     pattern: Record<string, any>;
+    /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
+     * the cut rings: `index` is the position in this list and `edge_types` is ["line"]. */
     boundary_loops?: HatchLoopInfo[];
+    /** The style that fills `boundary_loops` when it is not `pattern.style`: "Normal" for the cut rings of a viewport
+     * clip, which already are the visible fill. `pattern.style` keeps the authored style. booleanPolygons() reads it first. */
+    boundary_style?: "Normal" | "Outer" | "Ignore";
     boundary_loops_omitted?: boolean;
     loop_count?: number;
   }
@@ -171,7 +183,8 @@ declare namespace cad {
     area: number; closed: boolean;
     /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
      * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
-     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * Collapsed straight loops add no length. Collapsed or very thin loops, spline edges, gaps,
+     * reversed edges, overlaps and crossings set `exact` to false. The total may then differ from the visible outline.
      * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
     perimeter?: HatchPerimeter | null;
     perimeter_unavailable_reason?: "viewport_clipped";
@@ -199,6 +212,10 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  /** Native ARC and polyline arc spans count with their analytic length and follow the same rules
+   *  as straight spans: collinear deduplication, parallel pairing and cross-layer matching use exact
+   *  circular geometry (foot inside the partner, separation in the band, tangents within the angle).
+   *  Short arcs test their endpoint tangents against transverse same-layer lines and arcs. */
   interface SegmentRelationMetrics {
     raw_count: number; raw_len: number;
     /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
@@ -217,6 +234,9 @@ declare namespace cad {
     main_count: number; main_len: number; unique_count: number; unique_len: number;
     collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
     unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
+    /** Unique length on non-circular (affinely distorted) arcs: deduplicated against the same
+     *  support only, never paired or matched, so it is also part of `unpaired_len`. */
+    affine_arc_len: number;
   }
   interface SegmentRelationsOpts {
     layer?: string | string[]; layers?: string | string[];
@@ -284,7 +304,8 @@ declare namespace cad {
     audit(opts?: Opts): Result;
     /** source accepts a lineage ID or source_ref to highlight one entity in a PNG. */
     render(out: string, opts?: Opts): Result;
-    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; reencode?: true }): Result;
+    /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
+    saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
     note(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
@@ -338,12 +359,20 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | (CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }), opts?: CommonOpts & { height?: number; width?: number; rotation?: number; rotation_deg?: number; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: CommonOpts & { style?: string; arrow?: boolean }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: CommonOpts & { height?: number; arrow_size?: number }): this;
-    table(at: PtLike, cells: string[][], opts: CommonOpts & { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    table(at: PtLike, cells: string[][], opts: CommonOpts & ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: CommonOpts & { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: (CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { parameter?: number; offset?: number; text?: string; text_override?: string; style?: string }): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; style?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: CommonOpts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: CommonOpts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: CommonOpts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: CommonOpts & { radius?: number; size?: number; style?: string }): this;
     block(name: string, builder: ((b: Drawing) => void) | object[], opts?: { base_point?: Pt }): this;
     insert(blockName: string, x: number | PtLike, y?: number | (CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }), opts?: CommonOpts & { scale?: number; scale_x?: number; scale_y?: number; rotation?: number; rotation_deg?: number; attrs?: Record<string, string>; attributes?: Record<string, string> }): this;
     add(specEntity: object): EntityRef;
@@ -422,12 +451,20 @@ declare namespace cad {
     mtext(x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; width?: number; rotation?: number; rotation_deg?: number; layer?: string; style?: string; attach?: "top_left" | "top_center" | "top_right" | "middle_left" | "middle_center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right"; line_spacing?: number }): this;
     leader(points: PtLike[], opts?: { style?: string; arrow?: boolean; layer?: string; color?: number }): this;
     multileader(points: PtLike[], at: PtLike, value: string, opts?: { height?: number; arrow_size?: number; layer?: string; color?: number }): this;
-    table(at: PtLike, cells: string[][], opts: { row_height: number; column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
-    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike }): this;
-    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    table(at: PtLike, cells: string[][], opts: ({ row_height: number; row_heights?: never } | { row_heights: number[]; row_height?: never }) & { column_width?: number; column_widths?: number[]; text_height?: number; style?: string; layer?: string; color?: number }): this;
+    linearDim(p1: PtLike | number, p2: PtLike | number, optsOrX2?: (CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }) | number, y2?: number, opts?: CommonOpts & { offset?: number; text?: string; text_override?: string; axis?: "x" | "y"; mode?: string; style?: string; dim_line_point?: PtLike; jog_at?: PtLike }): this;
+    alignedDim(p1: PtLike, p2?: PtLike, opts?: { of?: TargetRef; offset?: number; dim_line_point?: PtLike; jog_at?: PtLike; text?: string; text_override?: string; style?: string; layer?: string }): this;
     radialDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     diameterDim(targetOrCenter: TargetRef | PtLike, optsOrRim?: Opts | PtLike, opts?: Opts): this;
     angularDim(vertex: PtLike, p1: PtLike, p2: PtLike, opts?: { offset?: number; text?: string; text_override?: string; style?: string; layer?: string }): this;
+    /** Ordinate (X or Y) dimension from `datum` (default [0, 0]); `leaderEnd` must run along y for axis "x". */
+    ordinateDim(feature: PtLike, leaderEnd: PtLike, opts: Opts & { axis: "x" | "y"; datum?: PtLike; text?: string; text_override?: string; style?: string }): this;
+    /** Arc length, counter-clockwise from `from` to the angle of `to`; `offset` moves the dimension arc outward. */
+    arcLengthDim(targetOrCenter: TargetRef | PtLike, optsOrFrom: (Opts & { offset: number; text?: string; text_override?: string; style?: string }) | PtLike, to?: PtLike, opts?: Opts & { offset: number; text?: string; text_override?: string; style?: string }): this;
+    /** Radius shown from `center_override`; the value is the true radius. jog_angle_deg is 5..90 (default DIMJOGANG). */
+    joggedRadiusDim(targetOrCenter: TargetRef | PtLike, optsOrRim: (Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; parameter?: number; text?: string; text_override?: string; style?: string }) | PtLike, opts?: Opts & { center_override: PtLike; jog_at?: PtLike; jog_angle_deg?: number; text?: string; text_override?: string; style?: string }): this;
+    /** DIMCENTER: plain lines. `size` is DIMCEN on the drawing (default from the style; half the text height in a new drawing or style); negative adds center lines and needs `radius`. Through `add({ type: "center_mark", ... })` the returned ref names every line (in `refs`) and `ref.part(n)` names line n. */
+    centerMark(targetOrCenter: TargetRef | PtLike, opts?: Opts & { radius?: number; size?: number; style?: string }): this;
     insert(blockName: string, x: number | PtLike, y?: number | Opts, opts?: { layer?: string; scale?: number; scale_x?: number; scale_y?: number; rotation?: number; attrs?: Record<string, string> }): this;
     addLine(x1: number | PtLike, y1: number | PtLike, x2?: number | Opts, y2?: number, opts?: Opts): EntityRef;
     addCircle(cx: number | PtLike, cy: number, r?: number | Opts, opts?: Opts): EntityRef;
@@ -456,6 +493,8 @@ declare namespace cad {
     renameBlock(oldName: string, newName: string): this;
     blockify(name: string, targets: TargetRef | TargetRef[], opts?: { base_point?: Pt; layer?: string; id?: string }): this;
     replaceStrokesWithText(targets: TargetRef | TargetRef[], x: number | PtLike, y: number | string, value?: string | Opts, opts?: { height?: number; rotation?: number; layer?: string; justify?: string; style?: string }): this;
+    /** A HATCH also takes `pattern`, `pattern_scale`, `pattern_angle`, `pattern_lines`, `gradient` and, for a new
+     * boundary, `points`, `bulges`, `holes`, `hole_bulges`, `edges`, `hole_edges`. Values are final, not factors. */
     set(target: TargetRef, patch: Opts): this;
     setDynamicParams(target: TargetRef, params: Record<string, string | number | boolean>): this;
     protect(opts: { layers?: string[]; handles?: string[]; tol?: number }): this;
@@ -645,8 +684,11 @@ declare namespace cad {
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
-   * source_entities and unattributed_entities count decoded vectors and text before recovery. */
-  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean }): Result;
+   * source_entities and unattributed_entities count decoded vectors and text before recovery.
+   * page_content is "drawing", "raster_only", "unmaterialized" or "blank"; empty_output is true when the written drawing holds no entities.
+   * A blank page throws EMPTY_DRAWING (detail.page, detail.page_count) and writes nothing unless allowEmptyPage is true.
+   * A page whose only paint is unsupported throws PDF_CONTENT_UNMATERIALIZED and has no opt-in. */
+  function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean; allowEmptyPage?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
   function note(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;
@@ -662,6 +704,38 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  type PlaceRegion = BBox4 | Pt[] | { exterior: Pt[]; holes?: Pt[][] };
+  interface PlaceOptions {
+    /** Positive candidate step and minimum distance between returned points. */
+    minSpacing: number;
+    /** Grid scans rows from [xmin + margin, ymin + margin], increasing x then y (default).
+     * Boundary samples each inset exterior edge from its start, excluding its end. */
+    mode?: "grid" | "boundary";
+    /** Clearance from the region boundary, holes and obstacles (0 to 1e11 inclusive). Defaults to zero. */
+    margin?: number;
+    /** Select up to this many points by deterministic greedy max-min sampling (1..65536).
+     * Start at the first feasible candidate. Each next candidate maximizes the distance
+     * to its nearest selected point, breaking ties in scan order.
+     * Omit to return all accepted points in scan order. */
+    count?: number;
+  }
+  /** Place points in a region, excluding holes and obstacles including their edges.
+   * At zero margin the outer region edge is allowed. Boxes require xmin < xmax and ymin < ymax.
+   * Coordinates must be finite and within ±1e12. The region and obstacles together may have
+   * up to 65,536 vertices and 256 holes. The candidate limit is 65,536 before filtering.
+   * @example cad.place([0, 0, 8, 4], [], { minSpacing: 2, margin: 1 }).points */
+  function place(region: PlaceRegion, obstacles: PlaceRegion[], opts: PlaceOptions): { points: Pt[] };
+  interface MatchResult {
+    pairs: Array<{ source_index: number; target_index: number; cost: number }>;
+    total_cost: number;
+  }
+  /** Minimum-cost one-to-one matching of source rows to target columns.
+   * Supply a rectangular array of finite nonnegative costs, up to 65,536 rows and 65,536 cells.
+   * Returns min(rows, columns) pairs in ascending source order with zero-based indices.
+   * An empty matrix or zero columns gives no pairs and zero cost.
+   * The exact sum of selected costs must not exceed Number.MAX_VALUE.
+   * @example cad.match([[1, 2], [1, 8]]).total_cost // 3 */
+  function match(costMatrix: number[][]): MatchResult;
   interface XlsxCellSpec {
     v?: string | number | boolean | null;
     f?: string;

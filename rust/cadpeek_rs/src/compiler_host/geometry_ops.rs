@@ -17,6 +17,124 @@ use serde_json::{json, Value};
 const MAX_COORD_ABS: f64 = 1e12;
 const DEFAULT_OPEN_ARC_STEP_RAD: f64 = std::f64::consts::PI / 16.0;
 
+/// JS normalizes boxes and rings into polygons. Recheck the aggregate budget
+/// before allocating point buffers, including for direct native calls.
+fn place_polygon(value: &Value, remaining: &mut usize) -> Result<OverlayPolygon, CadError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| CadError::invalid_args("cad.place expected a polygon"))?;
+    if obj
+        .keys()
+        .any(|key| !matches!(key.as_str(), "exterior" | "holes"))
+    {
+        return Err(CadError::invalid_args("cad.place unknown polygon field"));
+    }
+    let holes = match obj.get("holes") {
+        None => &[][..],
+        Some(Value::Array(holes)) => holes.as_slice(),
+        _ => return Err(CadError::invalid_args("cad.place holes must be an array")),
+    };
+    for ring in obj.get("exterior").into_iter().chain(holes) {
+        let points = ring.as_array().filter(|r| r.len() >= 3).ok_or_else(|| {
+            CadError::invalid_args("cad.place rings require at least three points")
+        })?;
+        *remaining = remaining
+            .checked_sub(points.len())
+            .ok_or_else(|| CadError::invalid_args("cad.place vertex limit exceeded"))?;
+        if points
+            .iter()
+            .any(|p| p.as_array().is_none_or(|xy| xy.len() != 2))
+        {
+            return Err(CadError::invalid_point("cad.place expected an [x, y] pair"));
+        }
+    }
+    parse_polygon_object(obj, "cad.place polygon")
+}
+
+pub(super) fn eval_place(args: &[Value]) -> Result<Value, CadError> {
+    use crate::scene_ir::placement::{place_points, PlacementMode, PlacementOptions, MAX_VERTICES};
+
+    let [region, Value::Array(obstacles), Value::Object(opts)] = args else {
+        return Err(CadError::invalid_args(
+            "cad.place requires region, obstacles and options",
+        ));
+    };
+    if opts
+        .keys()
+        .any(|k| !matches!(k.as_str(), "mode" | "minSpacing" | "margin" | "count"))
+    {
+        return Err(CadError::invalid_args("cad.place unknown option"));
+    }
+    let mode = match opts.get("mode").and_then(Value::as_str) {
+        Some("grid") => PlacementMode::Grid,
+        Some("boundary") => PlacementMode::Boundary,
+        _ => {
+            return Err(CadError::invalid_args(
+                "cad.place mode must be grid or boundary",
+            ))
+        }
+    };
+    let number = |key: &str| {
+        opts.get(key)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| CadError::invalid_args(format!("cad.place {key} must be numeric")))
+    };
+    let count = opts
+        .get("count")
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| CadError::invalid_args("cad.place count must be a positive integer"))
+        })
+        .transpose()?;
+    let options = PlacementOptions {
+        mode,
+        min_spacing: number("minSpacing")?,
+        margin: number("margin")?,
+        count,
+    };
+    let mut remaining = MAX_VERTICES;
+    let region = place_polygon(region, &mut remaining)?;
+    let mut blocked = Vec::new();
+    for obstacle in obstacles {
+        blocked.push(place_polygon(obstacle, &mut remaining)?);
+    }
+    let points = place_points(&region, &blocked, options)?;
+    Ok(json!({ "points": points }))
+}
+
+/// Bound the numeric copy even for calls made without the JS wrapper.
+pub(super) fn eval_match(args: &[Value]) -> Result<Value, CadError> {
+    use cad_kernel::matching::{minimum_cost_matching, MAX_MATCH_CELLS};
+
+    let [Value::Array(rows)] = args else {
+        return Err(CadError::invalid_args("cad.match requires one cost matrix"));
+    };
+    let width = rows.first().and_then(Value::as_array).map_or(0, Vec::len);
+    if rows.len().saturating_mul(width.max(1)) > MAX_MATCH_CELLS {
+        return Err(CadError::invalid_args(format!(
+            "cad.match accepts up to {MAX_MATCH_CELLS} rows and cells"
+        )));
+    }
+    let mut costs = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let entries = row.as_array().filter(|r| r.len() == width).ok_or_else(|| {
+            CadError::invalid_args("cad.match requires a rectangular cost matrix")
+        })?;
+        let mut values = Vec::with_capacity(width);
+        for (j, value) in entries.iter().enumerate() {
+            values.push(value.as_f64().ok_or_else(|| {
+                CadError::invalid_args(format!("cad.match costMatrix[{i}][{j}] must be a number"))
+            })?);
+        }
+        costs.push(values);
+    }
+    let result = minimum_cost_matching(&costs)
+        .map_err(|e| CadError::invalid_args(format!("cad.match: {e}")))?;
+    serde_json::to_value(result).map_err(|e| CadError::runtime(e.to_string()))
+}
+
 /// Entry point for `__cad_native.offsetPolygon(points, delta, opts?)`.
 pub(super) fn eval_offset_polygon(args: &[Value]) -> Result<Value, CadError> {
     let raw_input = args.first().ok_or_else(|| {
@@ -372,6 +490,33 @@ fn parse_polygon_object(
     Ok(OverlayPolygon { exterior, holes })
 }
 
+/// The style that fills `boundary_loops`. `boundary_style` wins over `pattern.style`: it is
+/// set when the loops are already the resolved fill (a viewport clip), whose holes the
+/// authored style would read as boundaries again. `None` for a legacy object with neither.
+fn hatch_loops_style(
+    hatch_obj: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Option<acadrust::entities::HatchStyleType>, CadError> {
+    use acadrust::entities::HatchStyleType;
+    let parse = |s: &str| {
+        [HatchStyleType::Normal, HatchStyleType::Outer, HatchStyleType::Ignore]
+            .into_iter()
+            .find(|&style| s.eq_ignore_ascii_case(crate::entity_geom::hatch::hatch_style_name(style)))
+    };
+    if let Some(v) = hatch_obj.get("boundary_style").filter(|v| !v.is_null()) {
+        return v.as_str().and_then(parse).map(Some).ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "{label}.hatch.boundary_style must be \"Normal\", \"Outer\" or \"Ignore\", got {v}"
+            ))
+        });
+    }
+    Ok(hatch_obj
+        .get("pattern")
+        .and_then(|p| p.get("style"))
+        .and_then(Value::as_str)
+        .and_then(parse))
+}
+
 fn polygons_from_hatch_obj(
     hatch_obj: &serde_json::Map<String, Value>,
     label: &str,
@@ -382,9 +527,15 @@ fn polygons_from_hatch_obj(
         .ok_or_else(|| {
             CadError::invalid_args(format!("{label}.hatch must contain a 'boundary_loops' array"))
         })?;
-    let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
-        std::collections::HashMap::new();
-    let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
+    // Roles describe geometric nesting, independent of which loops actually
+    // bound the fill. Keep role/parent parsing for legacy objects without a style.
+    let style = hatch_loops_style(hatch_obj, label)?;
+    // `points` chords arcs for display. A loop with a `curve` is rebuilt from it as finely as
+    // the row's `area` was refined, so the union of one row measures that area. As when the
+    // area is refined, either every loop of the HATCH is rebuilt or none is.
+    let mut budget = crate::scene_ir::MAX_HATCH_CURVE_POINTS;
+    let mut refined = true;
+    let mut parsed = Vec::with_capacity(loops_arr.len());
     for (i, item) in loops_arr.iter().enumerate() {
         let Some(lp) = item.as_object() else {
             continue;
@@ -393,7 +544,31 @@ fn polygons_from_hatch_obj(
             continue;
         };
         let ring = parse_point_ring(pts_val, &format!("{label}.boundary_loops[{i}].points"))?;
+        let curve = parse_loop_curve(lp, &format!("{label}.boundary_loops[{i}].curve"))?;
+        let fine = match curve {
+            Some(curve) if refined => {
+                let fine = crate::scene_ir::hatch_curve_ring(&curve, &mut budget);
+                refined = fine.is_some();
+                fine
+            }
+            _ => None,
+        };
+        parsed.push((lp, ring, fine));
+    }
+    let mut rings = Vec::new();
+    let mut holes_by_parent: std::collections::HashMap<u64, Vec<Vec<[f64; 2]>>> =
+        std::collections::HashMap::new();
+    let mut positive: Vec<(Option<u64>, Vec<[f64; 2]>)> = Vec::new();
+    for (lp, ring, fine) in parsed {
+        let ring = match fine {
+            Some(fine) if refined => fine,
+            _ => ring,
+        };
         if ring.len() < 3 {
+            continue;
+        }
+        if style.is_some() {
+            rings.push(std::borrow::Cow::Owned(ring));
             continue;
         }
         let role = lp.get("role").and_then(Value::as_str).unwrap_or("outer");
@@ -406,6 +581,9 @@ fn polygons_from_hatch_obj(
             positive.push((idx, ring));
         }
     }
+    if let Some(style) = style {
+        return crate::scene_ir::hatch_fill_polygons(rings, style);
+    }
     Ok(positive
         .into_iter()
         .map(|(idx, exterior)| {
@@ -415,6 +593,22 @@ fn polygons_from_hatch_obj(
             OverlayPolygon { exterior, holes }
         })
         .collect())
+}
+
+/// The `curve` of a loop, `None` when it has none. Malformed edges are an error, like
+/// malformed `points`.
+fn parse_loop_curve(
+    lp: &serde_json::Map<String, Value>,
+    label: &str,
+) -> Result<Option<Vec<crate::entity_geom::hatch::HatchLoopEdge>>, CadError> {
+    let Some(raw) = lp.get("curve").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let curve: Vec<crate::entity_geom::hatch::HatchLoopEdge> =
+        serde_json::from_value(raw.clone()).map_err(|e| {
+            CadError::invalid_args(format!("{label} must be a list of lines and arcs: {e}"))
+        })?;
+    Ok((!curve.is_empty()).then_some(curve))
 }
 
 fn polygons_from_object(
@@ -613,6 +807,40 @@ fn sample_cavalier_polyline(pline: &Polyline<f64>, origin: [f64; 2]) -> Vec<[f64
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn place_checks_native_input_before_copying_rings() {
+        let polygon = json!({"exterior": [[0, 0], [1, 0], [0, 1]]});
+        let opts = json!({"minSpacing": 1, "mode": "grid", "margin": 0});
+        let mut budget = 5;
+        assert!(place_polygon(&polygon, &mut budget).is_ok());
+        assert!(place_polygon(&polygon, &mut budget).is_err());
+        let bad = json!({"exterior": [[0, 0, 1], [1, 0], [0, 1]]});
+        assert!(eval_place(&[bad, json!([]), opts.clone()]).is_err());
+        assert!(eval_place(&[polygon.clone(), json!([null]), opts.clone()]).is_err());
+        let mut null_count = opts;
+        null_count["count"] = Value::Null;
+        assert!(eval_place(&[polygon, json!([]), null_count]).is_err());
+    }
+
+    #[test]
+    fn match_validates_native_arguments_without_the_js_wrapper() {
+        assert!(eval_match(&[]).is_err());
+        assert!(eval_match(&[json!([]), json!([])]).is_err());
+        for bad in [
+            json!(null),
+            json!([0]),
+            json!([[], [0]]),
+            json!([[-1]]),
+            json!([[true]]),
+            json!([["1"]]),
+            json!([[null]]),
+        ] {
+            assert!(eval_match(&[bad]).is_err());
+        }
+        let oversized = Value::Array(vec![json!([]); cad_kernel::matching::MAX_MATCH_CELLS + 1]);
+        assert!(eval_match(&[oversized]).is_err());
+    }
 
     fn concave_l_shape() -> Value {
         json!([

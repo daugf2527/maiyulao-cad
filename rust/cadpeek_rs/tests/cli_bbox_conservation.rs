@@ -529,9 +529,9 @@ fn face3d_bbox_ignores_invisible_edge_flags() {
     }
 }
 
-/// #243 P0-3: 2D-only drawings must not silently write an empty (~388 B, 0-tri) GLB.
+/// 3D .glb export was retired; requesting .glb must fail explicitly without writing a file.
 #[test]
-fn glb_export_of_2d_only_drawing_is_explicit() {
+fn glb_export_is_explicitly_rejected() {
     let tmp = hermetic_tempdir();
     let src = write_dxf(
         tmp.path(),
@@ -542,30 +542,30 @@ fn glb_export_of_2d_only_drawing_is_explicit() {
     let out_s = path_str(&out);
 
     let text = run(&["render", path_str(&src), "-o", &out_s]);
-    assert!(!text.status.success(), "2D-only GLB export must fail in text mode");
+    assert!(!text.status.success(), ".glb export must fail in text mode");
     assert!(
-        String::from_utf8_lossy(&text.stderr).contains("EmptyGlbExport"),
-        "expected EmptyGlbExport message: {}",
+        String::from_utf8_lossy(&text.stderr).contains("glb"),
+        "expected unsupported .glb message: {}",
         String::from_utf8_lossy(&text.stderr)
     );
-    assert!(!out.exists(), "empty GLB must not be written in text mode");
+    assert!(!out.exists(), "GLB must not be written in text mode");
 
     let json_out = run(&["render", path_str(&src), "-o", &out_s, "--json"]);
     assert!(
         !json_out.status.success(),
-        "2D-only GLB export must exit non-zero in --json mode"
+        ".glb export must exit non-zero in --json mode"
     );
     let json: Value = serde_json::from_slice(&json_out.stdout)
         .unwrap_or_else(|e| panic!("stdout of --json GLB export is not JSON: {e}"));
-    assert_eq!(json["ok"], false, "2D-only GLB export must report ok=false: {json}");
-    assert_eq!(json["error_code"], "INVALID_ARGS", "expected canonical error_code: {json}");
+    assert_eq!(json["ok"], false, ".glb export must report ok=false: {json}");
+    assert_eq!(json["error_code"], "UNSUPPORTED_FORMAT", "expected canonical error_code: {json}");
     assert!(
         json["message"]
             .as_str()
-            .is_some_and(|e| e.contains("EmptyGlbExport")),
+            .is_some_and(|e| e.contains("glb")),
         "expected explicit error in JSON: {json}"
     );
-    assert!(!out.exists(), "empty GLB must not be written in --json mode");
+    assert!(!out.exists(), "GLB must not be written in --json mode");
 }
 
 /// REGION body placement applies once: the sheet row stays at its model position (#280).

@@ -18,7 +18,6 @@ fn sample_doc(width: f64) -> CadDocument {
     let mut doc = CadDocument::new();
     let line = Line::from_coords(0.0, 0.0, 0.0, width, 50.0, 0.0);
     doc.add_entity(EntityType::Line(line)).unwrap();
-    // Gives the GLB export something to write.
     let face = Face3D::new(
         Vector3::new(0.0, 0.0, 0.0),
         Vector3::new(width, 0.0, 0.0),
@@ -95,13 +94,13 @@ fn svg_keeps_the_source_drawing() {
     let plan = write_dxf(tmp.path(), "plan.dxf", 100.0);
     let file = path_str(&plan);
 
-    assert_refused(&["svg", file, "-o", file], &[&plan]);
+    assert_refused(&["render", file, "-o", file, "--format", "svg"], &[&plan]);
     let svg = tmp.path().join("plan.svg");
-    assert_written(&["svg", file, "-o", path_str(&svg)], &svg);
+    assert_written(&["render", file, "-o", path_str(&svg)], &svg);
 
     // The refusal must not hide that the drawing is missing.
     let gone = tmp.path().join("gone.dxf");
-    let (ok, text) = run(&["svg", path_str(&gone), "-o", path_str(&gone)]);
+    let (ok, text) = run(&["render", path_str(&gone), "-o", path_str(&gone), "--format", "svg"]);
     assert!(!ok && text.contains("FileNotFound"), "{text}");
 }
 
@@ -127,7 +126,7 @@ fn render_does_not_write_through_a_link_to_the_source() {
     let plan = write_dxf(tmp.path(), "plan.dxf", 100.0);
     let file = path_str(&plan);
 
-    for ext in ["png", "jpg", "glb", "svg"] {
+    for ext in ["png", "jpg", "svg"] {
         let soft = tmp.path().join(format!("soft.{ext}"));
         std::os::unix::fs::symlink(&plan, &soft).unwrap();
         assert_refused(&["render", file, "-o", path_str(&soft)], &[&plan]);

@@ -5,10 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
       run_macos:
         description: "Run macOS standalone CLI CI jobs"
+        type: boolean
+        default: false
+      run_full:
+        description: "Run the full release, platform, oracle, and stress validation lane"
         type: boolean
         default: false
 
@@ -29,14 +34,24 @@ jobs:
         run: |
           python3 scripts/ci/sync_versions.py --check
           python3 scripts/ci/verify_architecture_gates.py --phase p2
+          python3 scripts/ci/verify_ci_path_filters.py
+          python3 scripts/ci/verify_api_stability.py
+          python3 -m unittest tests/test_api_stability_gate.py
           python3 -m unittest tests/test_visual_audit.py
+          python3 -m unittest tests/test_ci_install_deps.py
+          python3 -m unittest tests/test_ci_path_filters.py
+          python3 -m unittest tests/test_ratchet_propose.py
 
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust }}
+      rust_core: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.rust_core }}
       python: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.python }}
+      python_runtime: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.python_runtime }}
+      eval: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.eval }}
+      fixtures: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.fixtures }}
       npm: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.npm }}
       web: ${{ github.event_name != 'pull_request' && 'true' || steps.filter.outputs.web }}
     steps:
@@ -52,9 +67,20 @@ jobs:
           filters: |
             rust:
               - 'rust/**'
+              - 'examples/**'
+              - 'tests/fixtures/**'
+              - 'scripts/eval/agent_ab/compiler.d.ts'
               - 'pyproject.toml'
               - '.github/workflows/ci.yml'
               - 'scripts/ci/**'
+            rust_core:
+              - 'rust/**'
+              - 'examples/**'
+              - 'tests/fixtures/**'
+              - 'scripts/eval/agent_ab/compiler.d.ts'
+              - 'pyproject.toml'
+              - 'scripts/ci/**'
+              - '.github/workflows/ci.yml'
             python:
               - 'src/**'
               - 'tests/**'
@@ -62,6 +88,30 @@ jobs:
               - 'pyproject.toml'
               - 'install.sh'
               - 'install.ps1'
+              - '.github/workflows/ci.yml'
+            python_runtime:
+              - 'src/**'
+              - 'tests/test_python_runtime.py'
+              - 'tests/test_runtime_stress.py'
+              - 'tests/test_resource_budget_p0.py'
+              - 'tests/test_mcp_transport.py'
+              - 'tests/test_layer_contracts.py'
+              - 'scripts/eval/verify_layers.py'
+              - 'scripts/eval/common.py'
+              - 'pyproject.toml'
+              - '.github/workflows/ci.yml'
+            eval:
+              - 'rust/**'
+              - 'src/**'
+              - 'scripts/eval/**'
+              - 'scripts/ci/**'
+              - 'tests/**'
+              - 'pyproject.toml'
+              - '.github/workflows/ci.yml'
+            fixtures:
+              - 'tests/fixtures/**'
+              - 'examples/**'
+              - 'tests/test_public_15_dwg_gate.py'
               - '.github/workflows/ci.yml'
             npm:
               - 'npm/**'
@@ -75,7 +125,7 @@ jobs:
   rust-tests:
     name: Rust Unit & Integration Tests
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_core == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -91,12 +141,36 @@ jobs:
         working-directory: rust/cadpeek_rs
         run: |
           cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli
+          cargo nextest run --locked --no-tests=pass -p maiyulao-cad --no-default-features --features cli,vello-experimental -E 'test(vello)'
           cargo nextest run --locked --no-tests=pass --workspace --exclude maiyulao-cad
+
+  wasm-probe-budget:
+    name: Browser WASM Probe Build & First-Load Budget (#783)
+    needs: [changes]
+    # The automatic PR lane keeps compile and unit feedback fast. Run this release-style
+    # probe for main pushes or an explicitly requested full validation run.
+    if: needs.changes.outputs.rust_core == 'true' && (github.event_name == 'push' || inputs.run_full == true)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.98.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/cadpeek_rs
+          shared-key: wasm-probe-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the browser probe (release, wasm32-unknown-unknown)
+        working-directory: rust/cadpeek_rs
+        run: cargo build --locked --release -p cad-vm --example wasm_probe --target wasm32-unknown-unknown
+      - name: Enforce the first-load gzip budget
+        run: python3 scripts/ci/verify_wasm_budget.py rust/cadpeek_rs/target/wasm32-unknown-unknown/release/examples/wasm_probe.wasm
 
   rust-cli-ci:
     name: Rust CLI Build (ci profile for Python & Web UI)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.web == 'true'
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.web == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -124,7 +198,7 @@ jobs:
   python-wheel-ci:
     name: Build PyO3 Wheel (ci profile)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' || needs.changes.outputs.python_runtime == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -164,7 +238,7 @@ jobs:
   rust-cli:
     name: Rust CLI Release & Size Gate
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_core == 'true' && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -198,7 +272,7 @@ jobs:
   standalone-windows:
     name: Standalone CLI (x86_64-pc-windows-msvc)
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust_core == 'true' && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -231,7 +305,7 @@ jobs:
   standalone-macos:
     name: Standalone CLI (macOS ${{ matrix.arch }})
     needs: [changes]
-    if: needs.changes.outputs.rust == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_macos == true
+    if: needs.changes.outputs.rust_core == 'true' && github.event_name == 'workflow_dispatch' && inputs.run_full == true && inputs.run_macos == true
     runs-on: macos-15
     strategy:
       fail-fast: false
@@ -276,7 +350,13 @@ jobs:
   python-pytest-parallel:
     name: Python + PyO3 Pytest (Parallel)
     needs: [changes, rust-cli-ci, python-wheel-ci]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: >-
+      (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python == 'true' ||
+      needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' ||
+      needs.changes.outputs.fixtures == 'true') &&
+      (github.event_name == 'push' || inputs.run_full == true ||
+      (github.event_name == 'pull_request' && needs.changes.outputs.python == 'true' &&
+      github.event.pull_request.draft == false))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -287,7 +367,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-pytest-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -305,10 +385,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest pytest-xdist ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest-parallel
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -337,7 +415,7 @@ jobs:
   python-pytest-serial:
     name: Python + PyO3 Pytest (Serial & Stress)
     needs: [changes, rust-cli-ci, python-wheel-ci]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -348,7 +426,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-pytest-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-pytest-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -366,10 +444,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -394,7 +470,7 @@ jobs:
   python-verify-layers:
     name: Python Oracles & Layer Verification
     needs: [changes, rust-cli-ci, python-wheel-ci]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -411,7 +487,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-verify-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-verify-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -429,10 +505,8 @@ jobs:
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
       - name: Install system CJK fonts & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip pytest ezdxf pikepdf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy pyyaml
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile pytest
       - name: Install PyO3 wheel into .venv & verify Rust core
         run: |
           set -euo pipefail
@@ -448,7 +522,7 @@ jobs:
           MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
           CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
           CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
-        run: .venv/bin/python scripts/eval/verify_layers.py --out verification
+        run: .venv/bin/python scripts/eval/verify_layers.py --parallel --jobs 2 --out verification
       - name: Upload verification results
         if: always()
         uses: actions/upload-artifact@v7
@@ -460,9 +534,9 @@ jobs:
           if-no-files-found: warn
 
   python-eval-gates:
-    name: Python Eval & Refactor Gates (CLI-only)
+    name: Python Eval, Corpus & Refactor Gates (CLI-only)
     needs: [changes, rust-cli-ci]
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.python == 'true'
+    if: (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.python_runtime == 'true' || needs.changes.outputs.eval == 'true' || needs.changes.outputs.fixtures == 'true') && (github.event_name == 'push' || inputs.run_full == true)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -473,7 +547,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml') }}
+          key: pip-eval-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/ci.yml', 'scripts/ci/install_ci_deps.py') }}
           restore-keys: |
             pip-eval-${{ runner.os }}-
       - name: Download Linux CI CLI artifact
@@ -485,6 +559,30 @@ jobs:
         run: |
           chmod +x rust/cadpeek_rs/target/ci/maiyulao-cad
           ./rust/cadpeek_rs/target/ci/maiyulao-cad --version
+      - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile eval
+      - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
+        env:
+          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
+        run: |
+          set -o pipefail
+          .venv/bin/python scripts/eval/ci_gate.py 2>&1 | tee "${RUNNER_TEMP}/ci_gate.log"
+      - name: Check synthetic geometry, PDF, catalog and XREF regressions
+        run: |
+          set -o pipefail
+          .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad 2>&1 | tee "${RUNNER_TEMP}/refactor_gate.log"
+      - name: Upload core eval reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-core-report
+          path: |
+            ${{ runner.temp }}/ci_gate.log
+            ${{ runner.temp }}/refactor_gate.log
+          if-no-files-found: warn
       - name: Checkout public cad-benchmark-corpus (SHA-pinned, zero-GPL)
         uses: actions/checkout@v7
         with:
@@ -495,20 +593,6 @@ jobs:
         run: |
           rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
           mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
-      - name: Install system CJK fonts, Ghostscript, Poppler & Python dependencies
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk poppler-utils ghostscript time util-linux
-          sudo apt-get install -y -qq libredwg-tools || true
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip ezdxf pikepdf pymupdf Pillow numpy scipy 'shapely>=2' pyyaml
-      - name: Run L1-L3 eval gates (hostile inputs, Even-Odd geometry, determinism, metamorphic)
-        env:
-          MAIYULAO_CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
-          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
-          CADPEEK_CLI_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/ci/maiyulao-cad
-        run: .venv/bin/python scripts/eval/ci_gate.py
-      - name: Check synthetic geometry, PDF, catalog and XREF regressions
-        run: .venv/bin/python scripts/eval/refactor_gate.py rust/cadpeek_rs/target/ci/maiyulao-cad
       - name: Run 4-dimension open referee gate (30 tiered corpus drawings + 5 PDF traps)
         run: |
           .venv/bin/python scripts/eval/four_dim_gate.py \
@@ -524,7 +608,7 @@ jobs:
             --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
             --max-corpus 30 \
             --out "${RUNNER_TEMP}/dxf_spec_report.json"
-      - name: Upload 4-dimension PR referee report
+      - name: Upload corpus referee reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -533,6 +617,37 @@ jobs:
             ${{ runner.temp }}/four_dim_pr_report.json
             ${{ runner.temp }}/dxf_spec_report.json
           if-no-files-found: warn
+
+  ci-summary:
+    name: CI Result Summary
+    if: ${{ !cancelled() }}
+    needs:
+      - static-gates
+      - changes
+      - rust-tests
+      - wasm-probe-budget
+      - rust-cli-ci
+      - python-wheel-ci
+      - rust-cli
+      - standalone-windows
+      - standalone-macos
+      - python-pytest-parallel
+      - python-pytest-serial
+      - python-verify-layers
+      - python-eval-gates
+      - web
+      - web-cli
+      - npm-pack
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail when an executed CI job failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          echo "CI job results: ${RESULTS}"
+          if [[ "${RESULTS}" == *failure* || "${RESULTS}" == *cancelled* ]]; then
+            exit 1
+          fi
 
   web:
     name: Web UI Lint, Tests & Build

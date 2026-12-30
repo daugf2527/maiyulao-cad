@@ -14,8 +14,6 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "foldhash 0.2.0",
- "fontdue",
- "image",
  "indexmap",
  "itoa",
  "memchr",
@@ -26,7 +24,6 @@ dependencies = [
  "rayon",
  "ryu",
  "serde",
- "serde_json",
  "thiserror 2.0.24",
  "web-time",
  "whichever",
@@ -252,6 +249,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bnum"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "119771309b95163ec7aaf79810da82f7cd0599c19722d48b9c03894dca833966"
+dependencies = [
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
 name = "brotli"
 version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -328,7 +335,7 @@ dependencies = [
 
 [[package]]
 name = "cad-enablers"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -339,7 +346,7 @@ dependencies = [
 
 [[package]]
 name = "cad-json-projection"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -347,10 +354,12 @@ dependencies = [
 
 [[package]]
 name = "cad-kernel"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
+ "bnum",
  "kurbo",
+ "pathfinding",
  "polycool",
  "rstar 0.14.0",
  "serde",
@@ -358,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "cad-plugin-api"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "regex",
  "serde",
@@ -368,7 +377,7 @@ dependencies = [
 
 [[package]]
 name = "cad-render-assets"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "adler2",
@@ -382,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "cad-runtime"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -396,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "cad-scene-ir"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -425,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "cad-shx"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -434,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "cad-sidecar"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "cad-kernel",
@@ -447,7 +456,7 @@ dependencies = [
 
 [[package]]
 name = "cad-standards"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "encoding_rs",
@@ -459,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "cad-vm"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "anyhow",
@@ -477,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "cad-web"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "cad-kernel",
  "cad-runtime",
@@ -797,6 +806,18 @@ name = "defer"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "930c7171c8df9fb1782bdf9b918ed9ed2d33d1d22300abb754f9085bc48bf8e8"
+
+[[package]]
+name = "deprecate-until"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f04f6b1d48f29e33160d2c4cf01c3dee8b7c75bfc8ffbb0254ff482a8560dc5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "semver",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "digest"
@@ -1139,16 +1160,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
-]
-
-[[package]]
-name = "fontdue"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e796cb6894e6418daacea84b28dd4f98d3b32c74d5bb452ba1ecfbf5ad8e84ca"
-dependencies = [
- "hashbrown 0.15.5",
- "ttf-parser",
 ]
 
 [[package]]
@@ -1566,8 +1577,6 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
- "allocator-api2",
- "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -1916,8 +1925,6 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
- "color_quant",
- "gif",
  "image-webp",
  "moxcms",
  "num-traits",
@@ -2130,7 +2137,7 @@ dependencies = [
 
 [[package]]
 name = "maiyulao-cad"
-version = "13.4.0"
+version = "13.5.0"
 dependencies = [
  "acadrust",
  "base64 0.23.1",
@@ -2550,6 +2557,19 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
+name = "pathfinding"
+version = "4.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "36765c42a6e57f3e0f5e7675c5c1e76c5cc277103725169f4e54c3bed55665ef"
+dependencies = [
+ "deprecate-until",
+ "indexmap",
+ "num-traits",
+ "rustc-hash",
+ "thiserror 2.0.24",
+]
 
 [[package]]
 name = "pdf-writer"
@@ -3235,6 +3255,12 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "seq-macro"

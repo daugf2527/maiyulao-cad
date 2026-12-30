@@ -1,0 +1,471 @@
+{
+  "schema": 1,
+  "graduate_streak": 3,
+  "note": "Seeded from non_pass_samples captured in nightly run 52499351643 (capped at 25/dim by gate report).",
+  "items": [
+    {
+      "dim": "draw",
+      "id": "draw::assoc_partial_1of4_edge_move",
+      "status": "refused",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "draw::xref_overlay_layout_space",
+      "status": "refused",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "strict_edit::permissive/acadsharp_extra/samples_aec_objects_AecObjects.dwg",
+      "status": "refused",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "strict_edit::permissive/wsdot_road_bridge_elec/b20.20-02_e_b20.20-02_e.dwg",
+      "status": "refused",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::client-production/logistics-office-waterplan.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::client-production/pouli-building-plan.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/acadsharp/sample_AC1015.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/acadsharp/sample_AC1018.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/A30.10-00_e_A30.10-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a10.10-00_e_a10.10-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a10.20-00_e_a10.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a10.30-00_e_a10.30-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a20.10-00_e_a20.10-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a30.30-01_e_a30.30-01_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/a30.35-00_e_a30.35-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b35.20-00_e_b35.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b40.20-00_e_b40.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b50.20-00_e_b50.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b65.40-00_e_b65.40-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b75.60-00_e_b75.60-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b80.20-00_e_b80.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b80.40-00_e_b80.40-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b85.10-01_e_b85.10-01_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b85.20-00_e_b85.20-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "draw",
+      "id": "tier3_upgrade::permissive/wsdot_road_bridge_elec/b85.30-00_e_b85.30-00_e.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::client-production/canteen-floorplan.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::client-production/logistics-office-waterplan.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::client-production/pouli-building-plan.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/DwgIO/nested-block-colors-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/DwgIO/nonzero-block-base-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/DwgIO/rotated-minsert-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1014.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1015.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1018.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1021.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1024.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1027.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp/sample_AC1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKALIGNMENTPARAMETER.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKALIGNMENTPARAMETER.dxf",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKBASEPOINTPARAMETER.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKBASEPOINTPARAMETER.dxf",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKFLIPPARAMETER.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKFLIPPARAMETER.dxf",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_native_blocks_dims::permissive/acadsharp_extra/samples_dynamic-blocks_BLOCKLINEARPARAMETER.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_roundtrip::permissive/DwgIO/text-aligned-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_roundtrip::permissive/DwgIO/text-ocs-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_roundtrip::permissive/DwgIO/tilted-text-viewport-ac1032.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_roundtrip::permissive/acadsharp_extra/samples_sample_AC1009_binary.dxf",
+      "status": "fail",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "pdf-dwg",
+      "id": "pdf_roundtrip::permissive/autodesk/colorwh.dwg",
+      "status": "fail",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "render",
+      "id": "render::corpus_zero_missing_shx_and_glyphs",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "render",
+      "id": "render_corpus::permissive/ezdxf_samples/examples_dxf_hatch_issues.dxf",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "render",
+      "id": "render_corpus::permissive/maiyulao_synthetic/refactor/tiny.dxf",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "takeoff",
+      "id": "canteen_room::over5pct_01",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "takeoff",
+      "id": "canteen_room::over5pct_02",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "takeoff",
+      "id": "canteen_room::over5pct_03",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "takeoff",
+      "id": "scale_calibration::blocks_and_tables_-_metric.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    },
+    {
+      "dim": "takeoff",
+      "id": "scale_calibration::title_block-iso.dwg",
+      "status": "diff",
+      "first_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "last_seen_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+      "streak_pass": 0
+    }
+  ]
+}

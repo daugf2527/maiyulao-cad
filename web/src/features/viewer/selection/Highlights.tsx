@@ -1,48 +1,38 @@
 import { memo } from 'react'
-import type { Point, Vec } from '../../../../shared/types'
+import type { Point } from '../../../../shared/types'
+import type { RoomPolygon } from '../../../lib/types'
 import type { Area } from '../canvas/useGestures'
+import { roomPath } from './roomPath'
 import type { Mark, Tone } from './focus'
+import { markPaths } from './markPaths'
 
 type Place = (p: Point) => Point
 
-const MAX_MARKS = 1500
-const GAP = 3
 const TONES: Record<Tone, string> = {
   accent: 'var(--accent)', warn: 'var(--warn)', added: 'var(--good)', removed: 'var(--bad)',
 }
 
-const path = (points: Vec[], place: Place) =>
-  points.map(([x, y]) => place({ x, y })).map((p) => `${p.x},${p.y}`).join(' ')
-
-type Props = { marks: Mark[]; room: Vec[] | null; place: Place }
+type Props = { marks: Mark[]; room: RoomPolygon[] | null; place: Place }
 
 export const Highlights = memo(function Highlights({ marks, room, place }: Props) {
   return (
     <>
-      {room && <polygon points={path(room, place)} fill="var(--accent)" fillOpacity={0.28} stroke="var(--accent)" strokeWidth={2} />}
-      {marks.slice(0, MAX_MARKS).map((mark) => <MarkBox key={mark.key} mark={mark} place={place} />)}
+      {room && <path fillRule="evenodd" d={roomPath(room, place)} fill="var(--accent)" fillOpacity={0.28} stroke="var(--accent)" strokeWidth={2} />}
+      {markPaths(marks, place).map((group) => (
+        <path
+          key={group.key}
+          d={group.d}
+          fill={TONES[group.tone]}
+          fillOpacity={group.dashed ? 0.06 : 0.2}
+          stroke={TONES[group.tone]}
+          strokeWidth={1.5}
+          strokeLinejoin="round"
+          strokeDasharray={group.dashed ? '6 4' : undefined}
+        />
+      ))}
     </>
   )
 })
-
-function MarkBox({ mark, place }: { mark: Mark; place: Place }) {
-  const a = place({ x: mark.box[0], y: mark.box[3] })
-  const b = place({ x: mark.box[2], y: mark.box[1] })
-  return (
-    <rect
-      x={a.x - GAP}
-      y={a.y - GAP}
-      width={Math.max(b.x - a.x, 1) + GAP * 2}
-      height={Math.max(b.y - a.y, 1) + GAP * 2}
-      rx={2}
-      fill={TONES[mark.tone]}
-      fillOpacity={mark.dashed ? 0.06 : 0.2}
-      stroke={TONES[mark.tone]}
-      strokeWidth={1.5}
-      strokeDasharray={mark.dashed ? '6 4' : undefined}
-    />
-  )
-}
 
 /** Blue with a solid edge selects what is fully inside. Green with a dashed edge also selects what it touches. */
 export function SelectArea({ area, place }: { area: Area; place: Place }) {

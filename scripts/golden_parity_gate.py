@@ -3,7 +3,7 @@
 """Golden parity gate for maiyulao-cad across versions (v8.0.2 baseline vs v9.0+).
 
 Subcommands:
-  freeze: Run inspect, crop, svg, pdf, query, and loops across target drawings,
+  freeze: Run inspect, render (JPEG crop, SVG, PDF), query, and loops across target drawings,
           saving baseline renders, labels, and invariant snapshots into <baseline_dir>.
   verify: Re-run the same commands with a candidate binary, compute pure PIL+numpy
           windowed grayscale SSIM (win=7), verify all structural/geometric invariants,
@@ -17,7 +17,6 @@ import argparse
 import hashlib
 import json
 import math
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -190,7 +189,13 @@ def measure_drawing(
     save_artifacts: bool,
     timeout_s: int = 120,
 ) -> dict[str, Any]:
-    """Run inspect, crop, svg, pdf, query, and loops on one drawing and collect metrics."""
+    """Run inspect, render (JPEG crop, SVG, PDF), query, and loops on one drawing and collect metrics.
+
+    The retired legacy `crop` / `svg` / `pdf` verbs are all served by the canonical
+    output-polymorphic `render` primitive, routed by the `-o` extension. The manifest keeps
+    the historical `crop` / `svg` / `pdf` record keys so previously frozen baselines stay
+    comparable.
+    """
     t0 = time.perf_counter()
     renders_dir = artifact_dir / "renders"
     labels_dir = artifact_dir / "labels"
@@ -237,11 +242,11 @@ def measure_drawing(
             "bbox": _extract_bbox(ins.get("bbox")),
         }
 
-    # 2. crop -o <jpg> --max-px 960 --max-kb 120 --labels-json <lbl.json> --json
+    # 2. render -o <jpg> --max-px 960 --max-kb 120 --labels-json <lbl.json> --json
     ok_crop, crop_raw, err_crop = _run_json_cmd(
         [
             bin_path,
-            "crop",
+            "render",
             str(drawing_path),
             "-o",
             str(jpg_path),
@@ -281,9 +286,9 @@ def measure_drawing(
             "text_drawn": int(crop_raw.get("text_drawn") or 0),
         }
 
-    # 3. svg -o <svg> --json
+    # 3. render -o <svg> --json
     ok_svg, svg_raw, err_svg = _run_json_cmd(
-        [bin_path, "svg", str(drawing_path), "-o", str(svg_path), "--json"], timeout_s
+        [bin_path, "render", str(drawing_path), "-o", str(svg_path), "--json"], timeout_s
     )
     if not ok_svg or not svg_path.is_file():
         msg = err_svg or "svg output missing"
@@ -297,9 +302,9 @@ def measure_drawing(
             "text_elements": int(svg_raw.get("text_elements") or 0),
         }
 
-    # 4. pdf -o <pdf> --json
+    # 4. render -o <pdf> --json
     ok_pdf, pdf_raw, err_pdf = _run_json_cmd(
-        [bin_path, "pdf", str(drawing_path), "-o", str(pdf_path), "--json"], timeout_s
+        [bin_path, "render", str(drawing_path), "-o", str(pdf_path), "--json"], timeout_s
     )
     if not ok_pdf or not pdf_path.is_file():
         msg = err_pdf or "pdf output missing"

@@ -1026,16 +1026,10 @@ fn conservative_leaf_bounds(entity: &EntityType, mat: &Mat4) -> ConservativeBoun
             if !extend_bb(&mut bb, ix, iy) {
                 return ConservativeBounds::Unbounded;
             }
-            if let Some(ap) = t.alignment_point {
-                if ap.x.is_finite()
-                    && ap.y.is_finite()
-                    && ap.z.is_finite()
-                    && (ap.x.abs() > 1e-9 || ap.y.abs() > 1e-9)
-                {
-                    let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
-                    if !extend_bb(&mut bb, ax, ay) {
-                        return ConservativeBounds::Unbounded;
-                    }
+            if let Some(ap) = crate::text_decode::text_alignment_point(t) {
+                let (ax, ay) = ocs.apply_xyz_xy(ap.x, ap.y, ap.z);
+                if !extend_bb(&mut bb, ax, ay) {
+                    return ConservativeBounds::Unbounded;
                 }
             }
             let h = t.height.abs();
@@ -1397,6 +1391,9 @@ pub fn transform_scene_entity_similarity(
                 for p in &mut lp.points {
                     p[0] = p[0] * s + tx;
                     p[1] = p[1] * s + ty;
+                }
+                for edge in &mut lp.curve {
+                    edge.scale_shift(s, tx, ty);
                 }
             }
         }
@@ -2115,6 +2112,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             handle_hex,
             etype,
         };
+        let invalid_before = self.ctx.invalid_entities_skipped;
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
         self.retain_origin(first, e.common());
         self.ctx.parent_nonplot = prev_nonplot;
@@ -2123,8 +2121,22 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.ctx.current_entity_lineweight_mm = prev_lw;
         self.ctx.current_entity_color = prev_ec;
 
-        if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
+        let dropped = bounds.is_none() && self.ctx.entities.len() == first;
+        // A leaf the loader probe calls invalid (NaN/Inf/out-of-range coordinates, radius,
+        // angle or bulge) carries no defined geometry. Count it when its visitor dropped it
+        // without counting, so `invalid_entities_skipped` never reads 0 while such an entity
+        // was silently left out of every length, area and loop total.
+        let invalid_dropped = dropped
+            && self.ctx.invalid_entities_skipped == invalid_before
+            && !cad_kernel::is_insert(e)
+            && crate::text_decode::entity_has_invalid_coords(e);
+        if invalid_dropped {
+            self.ctx.invalid_entities_skipped += 1;
+            self.ctx.invalid_coords_skipped += 1;
+        }
+        if dropped && crate::cad_trace::is_enabled() {
             let reason = match e {
+                _ if invalid_dropped => "invalid_coordinates",
                 EntityType::AttributeDefinition(a) => {
                     attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
                 }
@@ -2156,7 +2168,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 .skipped(handle, dxftype_name(e), visit.space, reason);
         }
 
-        if visit.space == self.ctx.native_space && self.ctx.entities.len() > first {
+        if visit.space == self.ctx.native_space.name && self.ctx.entities.len() > first {
             if let Some(source) = spatial::SpatialSource::capture(
                 e,
                 visit.world_mat,
@@ -2263,6 +2275,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 pub(super) struct ViewportFinalizeSpec<'a> {
     pub(super) vp: &'a Viewport,
     pub(super) vp_scale: f64,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) vp_box: [f64; 4],
     pub(super) vp_clip_poly: Option<&'a [[f64; 2]]>,
     pub(super) before_len: usize,
@@ -2373,35 +2386,8 @@ pub(super) fn finalize_viewport_suffix(
                 rescale_vp_entity(ent);
             }
             return pt_ok;
-        } else if let Some(paths) = ent.hatch_paths.as_deref() {
-            let filled = ent.filled_rings(paths);
-            if filled.is_empty() {
-                return false;
-            }
-            let shapes = filled.overlay_as::<i64>(&masks, OverlayRule::Intersect, FillRule::NonZero);
-            if shapes.is_empty() {
-                return false;
-            }
-            ent.area = shapes_net_area_local(&shapes) * inv_vp_scale2;
-            let traits = region_area::clipped_traits(ent, &shapes);
-            let rings: Vec<_> = shapes.into_iter().flatten().collect();
-            ent.length = rings
-                .iter()
-                .map(|r| polyline_perimeter(r, true))
-                .sum::<f64>()
-                * inv_vp_scale;
-            let (points, mut paths) = pack_hatch(rings, acadrust::entities::HatchStyleType::Normal);
-            paths.traits = traits;
-            paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
-            let Some(bounds) = bbox_from_points(&points) else {
-                return false;
-            };
-            ent.points = points;
-            ent.hatch_paths = Some(paths);
-            ent.bbox = bounds;
-            ent.curve_segments = None;
-            ent.seg_curvatures = Vec::new();
-            return true;
+        } else if ent.hatch_paths.is_some() {
+            return clip_filled_row(ent, &masks, inv_vp_scale);
         } else if ent.closed && ent.points.len() >= 3 {
             let shapes = clip_polygon_shapes_by_contours(&ent.points, &masks);
             let fragments = shapes.into_iter().filter_map(|shape| {
@@ -2430,11 +2416,62 @@ pub(super) fn finalize_viewport_suffix(
     });
     if spec.before_len < ctx.entities.len() {
         viewport_rows.push(ViewportRows {
+            masks: effective_vp_clips,
+            rectangular: vp_clip.is_none(),
+            model_to_paper: spec.model_to_paper,
             rows: spec.before_len..ctx.entities.len(),
             handle: spec.vp.common.handle.value(),
             scale: spec.vp_scale,
         });
     }
+}
+
+/// Cut a filled row (a HATCH or a REGION face) to the visible part of a viewport. Every
+/// description of its geometry is rebuilt from the same cut rings: `points`, the ring ends,
+/// `area`, `length`, `bbox` and, for a HATCH, `hatch.boundary_loops`, which `loops` and
+/// `booleanPolygons()` read (#910). `false` when nothing of the fill is visible.
+#[allow(clippy::ptr_arg)]
+fn clip_filled_row(ent: &mut SceneEntity, masks: &Vec<&[[f64; 2]]>, inv_vp_scale: f64) -> bool {
+    let Some(paths) = ent.hatch_paths.as_deref() else {
+        return false;
+    };
+    let filled = ent.filled_rings(paths);
+    if filled.is_empty() {
+        return false;
+    }
+    let shapes = filled.overlay_as::<i64>(masks, OverlayRule::Intersect, FillRule::NonZero);
+    if shapes.is_empty() {
+        return false;
+    }
+    ent.area = shapes_net_area_local(&shapes) * (inv_vp_scale * inv_vp_scale);
+    let traits = region_area::clipped_traits(ent, &shapes);
+    let rings: Vec<_> = shapes.into_iter().flatten().collect();
+    ent.length = rings
+        .iter()
+        .map(|r| polyline_perimeter(r, true))
+        .sum::<f64>()
+        * inv_vp_scale;
+    // The cut rings are the resolved fill: shells with their holes and the islands in them,
+    // never overlapping, which even-odd parity (`Normal`) reproduces whatever style the
+    // source was authored with. The packed paths and the loops that replace the uncut
+    // boundary paths carry that one style, so `booleanPolygons()` does not re-solve the
+    // holes of the visible fill with the authored style.
+    let resolved = acadrust::entities::HatchStyleType::Normal;
+    if let Some(hatch) = ent.hatch.as_deref_mut() {
+        hatch.replace_with_filled_rings(&rings, resolved);
+    }
+    let (points, mut paths) = pack_hatch(rings, resolved);
+    paths.traits = traits;
+    paths.perimeter = ent.perimeter().map(|_| Err("viewport_clipped"));
+    let Some(bounds) = bbox_from_points(&points) else {
+        return false;
+    };
+    ent.points = points;
+    ent.hatch_paths = Some(paths);
+    ent.bbox = bounds;
+    ent.curve_segments = None;
+    ent.seg_curvatures = Vec::new();
+    true
 }
 
 pub(super) fn push_viewport_frame_entity(ctx: &mut BuildCtx<'_>, vp: &Viewport, raw_layout: &str) {
@@ -2495,6 +2532,26 @@ mod bounds_3d_tests {
     };
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn text_at_the_origin_is_not_culled_by_a_distant_insertion_point() {
+        use acadrust::entities::{Text, TextHorizontalAlignment as Align};
+
+        let start = Vector3::new(-1000., 0., 0.);
+        let mut t = Text::with_value("ABC", start).with_height(1.);
+        t.horizontal_alignment = Align::Center;
+        for anchor in [None, Some(Vector3::new(0., 0., 0.))] {
+            t.alignment_point = anchor;
+            let x = anchor.unwrap_or(start).x;
+            let bounds = conservative_leaf_bounds(&EntityType::Text(t.clone()), &Mat4::IDENTITY);
+            assert!(matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x));
+            assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [x, 0.]);
+            assert_eq!(crate::text_anchor_ocs(&t), (x, 0.));
+        }
+        t.horizontal_alignment = Align::Fit;
+        assert_eq!(crate::text_anchor_ocs(&t), (-1000., 0.));
+        assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [-500., 0.]);
+    }
 
     #[test]
     fn tilted_3d_insert_with_elevated_hatch_is_never_falsely_culled() {

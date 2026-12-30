@@ -47,6 +47,8 @@ def _cli_bin() -> Path:
 
 
 def _run_cli(*args: str, timeout: int = 60) -> tuple[int, dict | None, str]:
+    if args and args[0] == "loops":
+        args = ("measure", *args[1:], "--loops")
     cp = subprocess.run(
         [str(_cli_bin()), *args],
         capture_output=True,
@@ -350,6 +352,31 @@ def test_union_sampling_evidence(tmp_path, nested, distance, sx, sy, angle, monk
         assert stats["sampling_area_bound_before_quantization"] == rows[0]["area_bound"]
         assert stats["first_unavailable_reason"] is None
     assert values[0] == values[1] == values[2]
+
+
+@pytest.mark.parametrize("r", [4., 10000.])
+@pytest.mark.parametrize("tangent", [False, True])
+def test_union_sampling_small_disk(tmp_path, r, tangent):
+    doc = ezdxf.new("R2010", units=4)
+    d = r + 1 if tangent else math.hypot(r, 1)
+    doc.modelspace().add_circle((0, 0), r)
+    doc.modelspace().add_circle((d, 0), 1)
+    path = tmp_path / "small_disk.dxf"
+    doc.saveas(path)
+    expected = math.pi * (r * r + 1)
+    if not tangent:
+        # Orthogonal intersection. atan avoids cancellation for a small angle.
+        expected -= r * r * math.atan(1 / r) + math.atan(r) - r
+    rc, result, err = _run_cli("measure", str(path), "--layout", "Model", "--json")
+    assert rc == 0 and result, err
+    error = result["net_area_error"]
+    stats = error["same_depth_union"]
+    bound = stats["sampling_area_bound_before_quantization"]
+    if tangent and stats["union_calls"] == 0:
+        assert result["total_net_area"] == pytest.approx(expected, abs=error["absolute_output_rounding"] + math.ulp(expected))
+    else:
+        assert stats["covered_groups"] == 1 and 0 < bound <= math.pi * r**2 * 8e-7
+        assert abs(error["before_output_rounding"] - expected) <= bound
 
 
 @pytest.mark.parametrize("layout", ["Model", "Layout1"])
@@ -795,6 +822,42 @@ def test_explicit_scale_on_nested_affine_loops(tmp_path, units, factor, scale):
         assert override["total_net_area_m2"] == pytest.approx(30 * width * (scale * .01)**2)
     else:
         assert full["total_net_area_m2"] == row["area_m2"] == pytest.approx(30 * width * (scale * factor)**2)
+
+
+def test_manual_scale_does_not_stack_on_dimlfac_zones(tmp_path):
+    doc = ezdxf.new("R2010", units=4)
+    model = doc.modelspace()
+    for ox, dimlfac in ((0, 1.0), (3000, 50.0)):
+        model.add_lwpolyline([(ox, 0), (ox + 1000, 0), (ox + 1000, 1000), (ox, 1000)], close=True)
+        for p2, angle, base in (((ox + 1000, 0), 0, (ox, -100)), ((ox, 1000), 90, (ox - 100, 0))):
+            model.add_linear_dim(base=base, p1=(ox, 0), p2=p2, angle=angle,
+                                 override={"dimlfac": dimlfac}).render()
+    drawing = tmp_path / "zones.dxf"
+    doc.saveas(drawing)
+
+    def zones(*args):
+        runs = []
+        for mode in ((), ("--loops",)):
+            rc, data, err = _run_cli("measure", str(drawing), "--layout", "Model",
+                                     "--no-rotate", "--json", *mode, *args)
+            assert rc == 0 and data, err
+            assert data["area_m2_unavailable_reason"] == "multi_scale_modelspace"
+            assert data.get("total_net_area_m2") is None
+            runs.append({z["dimlfac"]: z for z in data["scale_zones"]})
+        assert runs[0] == runs[1]
+        return runs[0]
+
+    plain = zones()
+    assert plain[1.0]["net_area_m2"] == pytest.approx(1.0)
+    assert plain[50.0]["net_area_m2"] == pytest.approx(2500.0)
+    assert zones("--scale", "1") == plain
+    scaled = zones("--scale", "2")
+    for dimlfac in (1.0, 50.0):
+        assert scaled[dimlfac]["net_area_cad"] == pytest.approx(4 * plain[dimlfac]["net_area_cad"])
+    # The header-based zone keeps the existing factor-times-header conversion.
+    assert scaled[1.0]["net_area_m2"] == pytest.approx(4.0)
+    # DIMLFAC already calibrates this zone, so a manual factor needs an explicit unit.
+    assert scaled[50.0].get("net_area_m2") is None
 
 
 @pytest.mark.parametrize("hn,bn,base,outer", [

@@ -70,7 +70,6 @@ pub(crate) fn build_dim_item_rs(
     doc: &CadDocument,
     d: &acadrust::entities::Dimension,
     parent_mat: cad_kernel::KernelMat2D,
-    sc: f64,
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
@@ -78,7 +77,7 @@ pub(crate) fn build_dim_item_rs(
     aci: u16,
     handle: Option<String>,
 ) -> Option<DimItem> {
-    let eff = effective_dim(doc, d, sc);
+    let eff = effective_dim(doc, d, dimension_insert_scale(d, &parent_mat));
     let ov = eff.override_raw.clone();
     let meas = eff.measured_cad;
     let meas_opt = if meas.is_finite() {
@@ -304,12 +303,40 @@ pub(crate) fn bind_dim_targets_rs(
     if dims.is_empty() || anchors.is_empty() {
         return;
     }
-    let (sw, sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
+    let (mut sw, mut sh) = bbox.map(|b| (b.width, b.height)).unwrap_or((1.0, 1.0));
     let hs: Vec<f64> = texts.iter().map(|t| t.height.abs()).collect();
+    let base_ctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
+    let mut spans: Vec<f64> = dims
+        .iter()
+        .filter_map(|d| d.measured_cad)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    let p90_span = if spans.is_empty() {
+        0.0
+    } else {
+        spans.sort_by(f64::total_cmp);
+        spans[(spans.len() * 9 / 10).min(spans.len() - 1)]
+    };
+    let text_synthesized = p90_span > 0.0
+        && base_ctx.sheet_diag > p90_span * 50.0
+        && (base_ctx.median_text_h - base_ctx.sheet_diag * 0.004).abs()
+            <= base_ctx.sheet_diag * 1e-9;
+    let text_cap = if text_synthesized {
+        0.0
+    } else {
+        base_ctx.median_text_h * 500.0
+    };
+    let feature_diag_cap = text_cap.max(p90_span * 12.0);
+    if feature_diag_cap.is_finite()
+        && feature_diag_cap > 0.0
+        && feature_diag_cap < base_ctx.sheet_diag
+    {
+        let ratio = feature_diag_cap / base_ctx.sheet_diag;
+        sw *= ratio;
+        sh *= ratio;
+    }
     let sctx = cad_kernel::ScaleContext::new(sw, sh, &hs, 0, None);
-    let snap_tol = (sctx.sheet_diag * 0.0025)
-        .max(sctx.median_text_h * 0.25)
-        .max(sctx.snap_tol());
+    let snap_tol = sctx.snap_tol().max(sctx.median_text_h * 0.25);
 
     let items: Vec<GeomWithData<rstar::primitives::Rectangle<[f64; 2]>, usize>> = anchors
         .iter()
@@ -691,7 +718,8 @@ pub(crate) fn append_render_doc_degraded_reasons(
         push_unique(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs));
     }
     if probe.invalid_entities > 0 {
-        push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+        let n = probe.invalid_entities;
+        push_unique(DegradedReasonKind::InvalidCoordinates.format_with_count(n));
     }
     let degen_dropped = probe.degenerate_entities_dropped();
     if degen_dropped > 0 {
@@ -1446,7 +1474,8 @@ pub(crate) fn detect_dominant_text_angle_with_samples(
                     }
                     EntityType::MText(m) => {
                         let s = self.decode_ctx.strip_mtext(&m.value, "");
-                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, m.rotation, &s);
+                        let angle = cad_scene_ir::mtext_layout::mtext_rotation(m);
+                        self.push_sample(&mat, m.insertion_point.x, m.insertion_point.y, angle, &s);
                     }
                     EntityType::MultiLeader(ml) => {
                         let s = self.decode_ctx.strip_mtext(&ml.context.text_string, "");
@@ -1977,10 +2006,92 @@ mod tests {
     use acadrust::types::Vector3;
 
     #[test]
+    fn dimension_insert_scale_uses_the_measured_axis_for_calibration() {
+        let mut doc = CadDocument::new();
+        let mut block = acadrust::tables::BlockRecord::new("MEASURE");
+        block.handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        // The two extension points are offset. Only their horizontal span is measured.
+        let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100., 60., 0.));
+        dim.definition_point = Vector3::new(100., 80., 0.);
+        dim.base.text = "2 m".into();
+        let mut entity = EntityType::Dimension(Box::new(Dimension::Linear(dim)));
+        entity.common_mut().owner_handle = owner;
+        doc.add_entity(entity).unwrap();
+        let mut ins = acadrust::entities::Insert::new("MEASURE", Vector3::new(800., 900., 0.));
+        ins.set_x_scale(-2.);
+        ins.rotation = std::f64::consts::FRAC_PI_4;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+        assert_eq!(scene.dim_samples.len(), 1);
+        let scale = scene.dim_samples[0].explicit_m_per_cad.unwrap();
+        assert!((scale - 2. / 200.).abs() < 1e-12, "{scale}");
+    }
+
+    #[test]
+    fn dimension_insert_scale_uses_planar_radial_spans_for_calibration() {
+        use acadrust::entities::DimensionRadius;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mat = cad_kernel::KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let mut r = DimensionRadius::new(Vector3::new(5., 7., 4.), Vector3::new(105., 7., 4.));
+        r.base.text = "2 m".into();
+        let dim = Dimension::Radius(r.clone());
+        let scale = dimension_insert_scale(&dim, &mat);
+        let sample = cad_scene_ir::extract_dim_scale_sample(
+            &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+        ).unwrap();
+        assert_eq!(sample.explicit_m_per_cad, Some(2. / 200.));
+
+        r.definition_point.z += 1.;
+        assert_eq!(dimension_insert_scale(&Dimension::Radius(r), &mat), mat.scale_est());
+    }
+
+    #[test]
+    fn dimension_insert_scale_respects_rotated_ordinate_axes() {
+        use acadrust::entities::DimensionOrdinate;
+        use cad_kernel::KernelMat2D;
+        use cad_scene_ir::dimension_insert_scale;
+
+        let mirrored = KernelMat2D::from_array([-2., 0., 0., 1., 800., 900.]);
+        let conformal = KernelMat2D::from_array([0., -3., -3., 0., 800., 900.]);
+        for (is_x, expected) in [(true, 80.), (false, 200.)] {
+            let mut ord = DimensionOrdinate::new(
+                Vector3::new(120., 110., 0.), Vector3::new(130., 150., 0.), is_x,
+            );
+            ord.definition_point = Vector3::new(20., 30., 0.);
+            ord.base.horizontal_direction = std::f64::consts::FRAC_PI_2;
+            ord.base.text = "2 m".into();
+            ord.refresh_measurement();
+            let dim = Dimension::Ordinate(ord);
+            assert_eq!(dimension_insert_scale(&dim, &conformal), conformal.scale_est());
+            let scale = dimension_insert_scale(&dim, &mirrored);
+            let sample = cad_scene_ir::extract_dim_scale_sample(
+                &CadDocument::new(), &dim, [0., 0., 200., 200.], scale,
+            ).unwrap();
+            let meters = sample.explicit_m_per_cad.unwrap();
+            assert!((meters - 2. / expected).abs() < 1e-12, "{is_x}: {meters}");
+        }
+
+        for dim in [
+            Dimension::Radius(Default::default()),
+            Dimension::Diameter(Default::default()),
+            Dimension::Angular3Pt(Default::default()),
+        ] {
+            assert_eq!(dimension_insert_scale(&dim, &mirrored), mirrored.scale_est());
+        }
+    }
+
+    #[test]
     fn resolve_dimension_text_handles_placeholder_dimlfac_empty_and_angular() {
         let mut doc = CadDocument::new();
         let mut ds = DimStyle::new("SCALE_2_5".to_string());
         ds.dimlfac = 2.5;
+        // Block-less linear text follows the style's DIMZIN (#1146); suppress trailing zeros so
+        // this test keeps checking placeholders and DIMLFAC rather than zero padding.
+        ds.dimzin = 8;
         doc.dim_styles.add(ds).unwrap();
 
         // 1. Plain `<>` with dimlfac = 2.5 (40.0 * 2.5 = 100)
@@ -2143,6 +2254,7 @@ mod tests {
         doc.dim_styles.add(ds).unwrap();
         let mut dec = DimStyle::new("DEC");
         dec.dimlunit = 2;
+        dec.dimzin = 8;
         doc.dim_styles.add(dec).unwrap();
 
         let mut radius = acadrust::entities::DimensionRadius::new(

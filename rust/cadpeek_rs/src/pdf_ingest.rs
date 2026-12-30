@@ -10,13 +10,15 @@
 //! - Strictly pure kernel (zero `domains::` imports, zero CJK/domain lexicons).
 //! - Raster-only scanned PDFs (`0` vector paths + `0` text + `>=1` raster images) are flagged
 //!   explicitly as `is_raster_only = true` with `$INSUNITS = 0` so downstream takeoff fails closed.
+//! - Pages are classified by [`PdfPageContent`]; blank pages and pages whose only paint cannot be
+//!   materialized are never written as zero-entity drawings reported as success (#919).
 //! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale` (`graphic_scale_bar`,
 //!   `NTS` abstention, metric `1:N`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
 //!   PDFs keep `$INSUNITS = 0` (unitless paper mm) and never invent real-world metres/m².
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
@@ -58,6 +60,8 @@ const DIMENSION_PREFIX: char = '\0';
 #[derive(Default)]
 pub(crate) struct PdfMaterialization {
     pub capture_images: bool,
+    pub image_byte_budget: Option<usize>,
+    pub image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
     pub separate_dimensions: bool,
     pub preserve_coincident_lines: bool,
     pub use_source_identity: bool,
@@ -79,6 +83,64 @@ const HYBRID_RASTER_COVERAGE_THRESHOLD: f64 = 0.50;
 
 pub(crate) use cad_scene_ir::doc_loader::{PdfIngestOutcome, PdfLoadScope};
 
+/// What a decoded PDF page holds, judged from what the interpreter painted (#919).
+///
+/// A page that paints nothing and a page whose only paint the importer cannot represent both
+/// decode to zero vectors, zero text runs and zero images, yet only the first is truly blank.
+/// Writing either as a zero-entity DWG/DXF and reporting `ok` hides the outcome until a later
+/// render fails with `EMPTY_DRAWING`, so every materializing caller classifies the page first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PdfPageContent {
+    /// At least one vector path or text run was decoded (raster underlays may sit beneath).
+    Drawing,
+    /// Raster imagery only: a scanned sheet that belongs to a multimodal VLM, not CAD.
+    RasterOnly,
+    /// Paint was seen but none of it could be materialized: unsupported shadings or tiling
+    /// patterns, unmappable glyphs, or an exhausted entity budget. Not blank.
+    Unmaterialized,
+    /// Nothing visible was painted: an empty content stream, or paint that is invisible,
+    /// fully transparent or clipped away entirely (ISO 32000-2 §8.5.4, §9.3.6, §11).
+    Blank,
+}
+
+impl PdfPageContent {
+    /// Classify one page (or, for read-only ingestion, a whole book) from its decode counters.
+    pub(crate) fn classify(
+        vector_entities: usize,
+        text_entities: usize,
+        raster_images: usize,
+        unsupported_paints: usize,
+        truncated_entities: bool,
+    ) -> Self {
+        if vector_entities > 0 || text_entities > 0 {
+            Self::Drawing
+        } else if raster_images > 0 {
+            Self::RasterOnly
+        } else if unsupported_paints > 0 || truncated_entities {
+            Self::Unmaterialized
+        } else {
+            Self::Blank
+        }
+    }
+
+    /// Scanned sheet with raster imagery only. The single definition every `is_raster_only`
+    /// flag derives from; `Copy`, so it stays readable after the decoded document has been moved
+    /// out of its outcome.
+    pub(crate) const fn is_raster_only(self) -> bool {
+        matches!(self, Self::RasterOnly)
+    }
+
+    /// Stable wire name reported as `page_content` by `cad.importPdf`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Drawing => "drawing",
+            Self::RasterOnly => "raster_only",
+            Self::Unmaterialized => "unmaterialized",
+            Self::Blank => "blank",
+        }
+    }
+}
+
 /// Scale policy for explicit single-page PDF materialization (`cad.importPdf`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum PdfScaleMode {
@@ -98,20 +160,24 @@ pub(crate) fn valid_import_scale(scale: f64) -> bool {
 /// Result of decoding a single PDF page into a fresh `*Model_Space` `AC1027` `CadDocument`.
 #[derive(Debug)]
 pub(crate) struct PdfExportOutcome {
+    pub area_data: Option<Vec<u8>>,
     pub doc: CadDocument,
     pub placement_paths: HashMap<u128, Vec<u128>>,
     pub page_1based: usize,
     pub page_count: usize,
+    pub page_size_mm: [f64; 2],
     pub vector_entities: usize,
     pub text_entities: usize,
     pub source_entities: usize,
     pub raster_images: usize,
     pub raster_coverage_ratio: f64,
     pub has_raster_underlay: bool,
-    pub is_raster_only: bool,
+    /// Content class of the source page as decoded, before any recovery pass (#919).
+    pub page_content: PdfPageContent,
     pub stroked_text_suspected: bool,
     pub unsupported_shadings: usize,
     pub unsupported_patterns: usize,
+    pub skipped_unmapped_glyphs: usize,
     /// Clip operations or clipped paints that exceeded the exact-clip budget and were
     /// approximated by their bounding box (#896); 0 means every clip was applied exactly.
     pub approximate_clips: usize,
@@ -124,6 +190,14 @@ pub(crate) struct PdfExportOutcome {
     pub skipped_raster_images: usize,
     pub dimension_layer: Option<String>,
     pub entity_stream_order: Vec<(acadrust::Handle, usize)>,
+}
+
+impl PdfExportOutcome {
+    /// Scanned sheet with raster imagery only; derived from [`Self::page_content`] so the two
+    /// can never disagree.
+    pub(crate) fn is_raster_only(&self) -> bool {
+        self.page_content.is_raster_only()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +419,7 @@ impl ExactLineKey {
 }
 
 struct PdfVectorCollector<'b> {
+    preserve_area_vertices: bool,
     page_bbox_mm: Rect,
     page_area_mm2: f64,
     local_budget_remaining: usize,
@@ -369,6 +444,10 @@ struct PdfVectorCollector<'b> {
     glyphs: Vec<RawGlyph>,
     images: Vec<crate::pdf_images::RawRasterImage>,
     capture_images: bool,
+    image_byte_budget: Option<usize>,
+    image_seen_keys: Option<Arc<HashSet<PathBuf>>>,
+    image_bytes_used: usize,
+    image_reservations: Vec<cad_runtime::memory_budget::Reservation<'static>>,
     skipped_raster_images: usize,
     next_stream_seq: usize,
     short_strokes: usize,
@@ -376,6 +455,7 @@ struct PdfVectorCollector<'b> {
     raster_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     last_fill_glyph_run: Option<GlyphRunSig>,
     truncated_entities: bool,
     curve_mode: PdfCurveMode,
@@ -416,6 +496,7 @@ impl<'b> PdfVectorCollector<'b> {
             separate_dimensions: false,
             dimension_depth: None,
             use_source_identity: false,
+            preserve_area_vertices: false,
             source: None,
             source_depth: None,
             source_error: None,
@@ -431,6 +512,10 @@ impl<'b> PdfVectorCollector<'b> {
             glyphs: Vec::new(),
             images: Vec::new(),
             capture_images: false,
+            image_byte_budget: None,
+            image_seen_keys: None,
+            image_bytes_used: 0,
+            image_reservations: Vec::new(),
             skipped_raster_images: 0,
             next_stream_seq: 0,
             short_strokes: 0,
@@ -438,6 +523,7 @@ impl<'b> PdfVectorCollector<'b> {
             raster_area_mm2: 0.0,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
+            skipped_unmapped_glyphs: 0,
             last_fill_glyph_run: None,
             truncated_entities: false,
             curve_mode: PdfCurveMode::Native,
@@ -661,35 +747,22 @@ impl<'b> PdfVectorCollector<'b> {
         fk
     }
 
-    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> String {
-        match g.as_unicode() {
-            Some(BfString::Char(c)) => return c.to_string(),
-            Some(BfString::String(s)) => return s,
-            None => {}
-        }
-        // When a PDF omits CID entries from `/ToUnicode`, fall back to the embedded
-        // font's own non-symbol Unicode `cmap` keyed by the resolved glyph ID before
-        // resorting to raw ASCII byte codes (which misread e.g. GID 0x28 as '(' instead of 'E').
-        if let Glyph::Outline(og) = g {
+    fn resolve_glyph_text(&mut self, g: &Glyph<'_>) -> Option<String> {
+        glyph_text(g.as_unicode(), g.char_code(), || {
+            let Glyph::Outline(og) = g else {
+                return None;
+            };
             let gid = og.glyph_id();
-            if gid != hayro_interpret::font::GlyphId::NOTDEF {
-                if let Some(fd) = og.font_data() {
-                    let map = self
-                        .font_gid_to_unicode
-                        .entry(fd.cache_key)
-                        .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()));
-                    if let Some(&ch) = map.get(&gid.to_u32()) {
-                        return ch.to_string();
-                    }
-                }
+            if gid == hayro_interpret::font::GlyphId::NOTDEF {
+                return None;
             }
-        }
-        let cc = g.char_code();
-        if (0x20..=0x7E).contains(&cc) {
-            char::from_u32(cc).map(|c| c.to_string()).unwrap_or_default()
-        } else {
-            String::new()
-        }
+            let fd = og.font_data()?;
+            self.font_gid_to_unicode
+                .entry(fd.cache_key)
+                .or_insert_with(|| build_gid_to_unicode_map((*fd.data).as_ref()))
+                .get(&gid.to_u32())
+                .copied()
+        })
     }
 
     /// True when any opaque `SolidHatch` emitted strictly after `prev_seq` intersects `bb`.
@@ -734,7 +807,40 @@ fn raw_geom_bbox(geom: &RawGeom) -> Option<Rect> {
     }
 }
 
-/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
+fn is_unmapped_char(ch: char) -> bool {
+    matches!(
+        ch,
+        char::REPLACEMENT_CHARACTER
+            | '\u{E000}'..='\u{F8FF}'
+            | '\u{F0000}'..='\u{FFFFD}'
+            | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+/// ToUnicode may expand one glyph into several characters. Keep a valid
+/// mapping intact and consult the font only if the whole mapping is unusable.
+fn glyph_text(
+    mapped: Option<BfString>,
+    code: u32,
+    from_gid: impl FnOnce() -> Option<char>,
+) -> Option<String> {
+    let missing = mapped.is_none();
+    match mapped {
+        Some(BfString::Char(c)) if !is_unmapped_char(c) => return Some(c.to_string()),
+        Some(BfString::String(s)) if !s.chars().any(is_unmapped_char) => return Some(s),
+        _ => {}
+    }
+    // A bad explicit mapping provides no evidence that the PDF character
+    // code is ASCII. Preserve the legacy ASCII fallback only for absent entries.
+    if let Some(ch) = from_gid() {
+        return Some(ch.to_string());
+    }
+    if missing && (0x20..=0x7E).contains(&code) {
+        return char::from_u32(code).map(|ch| ch.to_string());
+    }
+    None
+}
+
 fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     use skrifa::MetadataProvider;
     use std::collections::hash_map::Entry;
@@ -754,7 +860,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
         let Some(ch) = char::from_u32(cp) else {
             continue;
         };
-        if ch.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&ch) {
+        if ch.is_control() || is_unmapped_char(ch) {
             continue;
         }
         match out.entry(gid_u32) {
@@ -771,6 +877,7 @@ fn build_gid_to_unicode_map(bytes: &[u8]) -> HashMap<u32, char> {
     out
 }
 
+/// Count paper-space sub-segments whose physical length sits in the CAD lettering stroke band.
 fn count_glyph_sized_strokes(geom: &RawGeom) -> usize {
     match geom {
         RawGeom::Line { p0, p1 } => {
@@ -914,32 +1021,31 @@ fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>
 }
 
 fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
-    if let Some(s) = dict.get::<PdfString<'_>>(NAME) {
-        let raw = decode_pdf_text_bytes(&s);
-        if let Some(clean) = sanitize_layer_name(&raw) {
-            return Some(clean);
-        }
-    }
-    if let Some(ocg) = dict.get::<Dict<'_>>(b"OCG") {
-        if let Some(s) = ocg.get::<PdfString<'_>>(NAME) {
-            let raw = decode_pdf_text_bytes(&s);
-            if let Some(clean) = sanitize_layer_name(&raw) {
-                return Some(clean);
-            }
-        }
-    }
-    None
+    let name = |d: &Dict<'_>| {
+        let bytes = d.get::<PdfString<'_>>(NAME)?;
+        sanitize_layer_name(&decode_pdf_text_bytes(&bytes)?)
+    };
+    name(dict).or_else(|| name(&dict.get::<Dict<'_>>(b"OCG")?))
 }
 
-fn decode_pdf_text_bytes(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&u16s);
+fn decode_pdf_text_bytes(bytes: &[u8]) -> Option<String> {
+    if let Some(data) = bytes.strip_prefix(b"\xFE\xFF") {
+        // Preserve readable spans on either side of an unpaired surrogate.
+        let units = data.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        );
     }
-    String::from_utf8_lossy(bytes).into_owned()
+    // Some exporters omit the UTF-8 BOM. Only prefer that interpretation when
+    // the entire unmarked string is valid multibyte UTF-8.
+    if !bytes.is_ascii() && !bytes.starts_with(b"\xEF\xBB\xBF") {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Some(text.to_owned());
+        }
+    }
+    lopdf::decode_text_string(&lopdf::Object::string_literal(bytes)).ok()
 }
 
 enum ResolvedPaint {
@@ -1082,17 +1188,11 @@ fn adaptive_flatten_tol(bb: Rect) -> f64 {
     }
 }
 
-fn adaptive_close_tol(bb: Rect) -> f64 {
-    let span = bb.width().max(bb.height());
-    if span.is_finite() && span > 0.0 {
-        (span * 1e-4).clamp(1e-7, 1e-3)
-    } else {
-        1e-7
-    }
+fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
+    flatten_with_spacing(bez, tol, (tol * 0.002).max(1e-7))
 }
 
-fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
-    let dedup_eps = (tol * 0.002).max(1e-7);
+fn flatten_with_spacing(bez: &BezPath, tol: f64, dedup_eps: f64) -> Vec<[f64; 2]> {
     let mut pts = Vec::new();
     kurbo::flatten(bez.elements().iter().copied(), tol, |el| match el {
         PathEl::MoveTo(p) | PathEl::LineTo(p) => {
@@ -1109,6 +1209,33 @@ fn flatten_bez_points(bez: &BezPath, tol: f64) -> Vec<[f64; 2]> {
     pts
 }
 
+// Evidence exports contain closed, linear fills. Check their actual vertex
+// sequence before display-oriented dedup removes collapsed spikes or corners.
+fn evidence_fill(path: &BezPath, ctx: &SubpathCtx) -> Option<RawGeom> {
+    if ctx.exact_clip.is_some() || !matches!(ctx.fill_rule, ClipRule::EvenOdd) {
+        return None;
+    }
+    let mut loops = Vec::new();
+    for (_, subpath) in split_raw_and_transformed_subpaths(path, ctx.transform) {
+        let [PathEl::MoveTo(first), lines @ .., PathEl::ClosePath] = subpath.as_slice() else {
+            return None;
+        };
+        let mut ring = vec![[first.x, first.y]];
+        for el in lines {
+            let PathEl::LineTo(p) = el else { return None };
+            ring.push([p.x, p.y]);
+        }
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        if ring.len() < 3 || ring.iter().any(|p| !ctx.clip.contains((p[0], p[1]))) {
+            return None;
+        }
+        loops.push(ring);
+    }
+    (!loops.is_empty()).then_some(RawGeom::SolidHatch { loops })
+}
+
 fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
     let subpaths = split_raw_and_transformed_subpaths(path, ctx.transform);
     if ctx.is_fill_only {
@@ -1119,39 +1246,23 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             let bez = BezPath::from_vec(sp);
             let bb = bez.bounding_box();
-            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.width().max(bb.height()) < 1e-7 {
+            if !bb.is_finite() || !ctx.clip.overlaps(bb) || bb.is_zero_area() {
                 continue;
             }
             if ctx.is_white_fill && (bb.width() * bb.height()) >= ctx.page_area_mm2 * 0.70 {
                 continue;
             }
-            let close_tol = adaptive_close_tol(bb);
-            let mut pts = flatten_bez_points(&bez, adaptive_flatten_tol(bb));
-            if pts.len() >= 3 {
-                let first = pts[0];
-                if let Some(&last) = pts.last() {
-                    if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_tol {
-                        pts.pop();
-                    }
-                }
-            }
+            // Fill implicitly closes every subpath. A short closing edge is still an
+            // edge, even when much smaller than the curve flattening tolerance.
+            let tol = crate::pdf_clip::fill_flatten_tol(bez.elements(), adaptive_flatten_tol(bb));
+            let mut pts = flatten_with_spacing(&bez, tol, 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
                 crate::pdf_guard::clip_polygon_rect(&pts, ctx.clip)
             };
-            if pts.len() >= 3 {
-                let area2 = (0..pts.len())
-                    .map(|i| {
-                        let a = pts[i];
-                        let b = pts[(i + 1) % pts.len()];
-                        a[0] * b[1] - b[0] * a[1]
-                    })
-                    .sum::<f64>()
-                    .abs();
-                if area2 > 0.0 {
-                    loops.push(pts);
-                }
+            if pts.len() >= 3 && cad_kernel::geom2d::contour_signed_area(&pts).abs() > 0.0 {
+                loops.push(pts);
             }
         }
         let loops = clip_fill_to_region(loops, ctx);
@@ -1472,8 +1583,14 @@ impl<'b> PdfVectorCollector<'b> {
     }
 }
 
+// hayro's raster-oriented fill_path_impl turns paths with a nearly zero
+// device extent into strokes before dispatch. Use one f32 ULP at 1 mm as
+// the vector device unit. Power-of-two scaling is exact in both directions.
+const DEVICE_TO_MM: Affine = Affine::scale(f32::EPSILON as f64);
+
 impl Device<'_> for PdfVectorCollector<'_> {
-    fn draw_path(&mut self, path: &BezPath, props: DrawProps<'_>, draw_mode: &DrawMode) {
+    fn draw_path(&mut self, path: &BezPath, mut props: DrawProps<'_>, draw_mode: &DrawMode) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
         let region = self.current_region();
         let clip = region.bbox();
@@ -1484,7 +1601,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
             self.truncated_entities = true;
             return;
         }
-        if let Paint::Pattern(ref pat) = props.paint {
+        if let Paint::Pattern(ref mut pat) = props.paint {
+            use hayro_interpret::pattern::Pattern;
+            let matrix = match pat.as_mut() {
+                Pattern::Shading(shading) => &mut shading.matrix,
+                Pattern::Tiling(tiling) => &mut tiling.matrix,
+            };
+            *matrix = DEVICE_TO_MM * *matrix;
             self.handle_pattern_draw(pat, path, props.transform, draw_mode);
             return;
         }
@@ -1520,7 +1643,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
                 line_cap: Cap::Butt,
                 stroke_width_mm: None,
             };
-            for g in convert_subpaths(path, &ctx) {
+            let fills = if self.preserve_area_vertices && self.source.is_some()
+                && ctx.exact_clip.is_none() {
+                evidence_fill(path, &ctx).map_or_else(|| convert_subpaths(path, &ctx), |g| vec![g])
+            } else {
+                convert_subpaths(path, &ctx)
+            };
+            for g in fills {
                 self.push_geom(
                     g,
                     PathDrawStyle {
@@ -1571,12 +1700,13 @@ impl Device<'_> for PdfVectorCollector<'_> {
     /// the `W` (nonzero) / `W*` (even-odd) path, kept exactly; the rectangle is only its bounds.
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         let parent = self.current_region();
-        let bb = clip_path.path.bounding_box();
+        let path = DEVICE_TO_MM * &clip_path.path;
+        let bb = path.bounding_box();
         if !bb.is_finite() {
             self.clip_stack.push(parent);
             return;
         }
-        let rings = crate::pdf_clip::flatten_clip_rings(&clip_path.path, adaptive_flatten_tol(bb));
+        let rings = crate::pdf_clip::flatten_clip_rings(&path, adaptive_flatten_tol(bb));
         let (region, exact) = parent.intersect_path(&rings, ClipRule::from(clip_path.fill));
         if !exact {
             self.note_approximate_clips(1);
@@ -1586,7 +1716,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
 
     fn push_clip_rect(&mut self, rect: &Rect) {
         let parent = self.current_region();
-        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(*rect) } else { parent });
+        let rect = DEVICE_TO_MM.transform_rect_bbox(*rect);
+        self.clip_stack.push(if rect.is_finite() { parent.intersect_rect(rect) } else { parent });
     }
 
     fn pop_clip(&mut self) {
@@ -1617,9 +1748,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
     fn draw_glyph_run(
         &mut self,
         glyph_run: &GlyphRun<'_, '_>,
-        props: DrawProps<'_>,
+        mut props: DrawProps<'_>,
         draw_mode: &DrawMode,
     ) {
+        props.transform = DEVICE_TO_MM * props.transform;
         // NOTE: Intentionally keep `DrawMode::Invisible` (`3 Tr` in PDF) because AutoCAD
         // `DWG To PDF.pc3` exports SHX text as vector strokes plus an invisible searchable
         // Unicode text overlay (`3 Tr`) carrying room labels, dimensions, and scale notes.
@@ -1652,7 +1784,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
         let layer = self.current_layer();
         for g in glyph_run.glyphs() {
             let text_str = self.resolve_glyph_text(g);
-            if text_str.is_empty() || text_str.chars().all(|c| c.is_control()) {
+            if text_str
+                .as_ref()
+                .is_some_and(|s| s.chars().all(char::is_control))
+            {
                 continue;
             }
             let full = props.transform * g.transform();
@@ -1691,7 +1826,10 @@ impl Device<'_> for PdfVectorCollector<'_> {
             };
             let adv_mm = match pdf_adv_units.filter(|w| w.is_finite() && *w > 0.0) {
                 Some(w) => (w as f64) * (sx / UNITS_PER_EM_F64),
-                None => estimate_glyph_advance_mm(&text_str, height_mm) * width_factor,
+                None => {
+                    estimate_glyph_advance_mm(text_str.as_deref().unwrap_or_default(), height_mm)
+                        * width_factor
+                }
             };
             let endpoint = origin + kurbo::Vec2::new(ux * adv_mm, uy * adv_mm);
             let up = kurbo::Vec2::new(-uy * height_mm, ux * height_mm);
@@ -1702,6 +1840,11 @@ impl Device<'_> for PdfVectorCollector<'_> {
             {
                 continue;
             }
+            // Count only glyphs that survive the same clip as visible text.
+            let Some(text_str) = text_str else {
+                self.skipped_unmapped_glyphs = self.skipped_unmapped_glyphs.saturating_add(1);
+                continue;
+            };
             let font_key = match &**g {
                 Glyph::Outline(og) => Some(self.observe_outline_font_cap(og, &text_str)),
                 Glyph::Type3(_) => None,
@@ -1729,7 +1872,8 @@ impl Device<'_> for PdfVectorCollector<'_> {
         }
     }
 
-    fn draw_image(&mut self, image: Image<'_, '_>, props: ImageDrawProps<'_>) {
+    fn draw_image(&mut self, image: Image<'_, '_>, mut props: ImageDrawProps<'_>) {
+        props.transform = DEVICE_TO_MM * props.transform;
         self.last_fill_glyph_run = None;
         let clip_rect = self.current_clip();
         if clip_rect.is_zero_area() {
@@ -1750,13 +1894,25 @@ impl Device<'_> for PdfVectorCollector<'_> {
             let seq = self.next_stream_seq;
             self.next_stream_seq = self.next_stream_seq.saturating_add(1);
             let layer = self.current_layer();
-            match crate::pdf_images::extract_raw_raster_image(
+            let remaining = self
+                .image_byte_budget
+                .map(|cap| cap.saturating_sub(self.image_bytes_used));
+            let empty_seen = HashSet::new();
+            let budget = remaining.map(|cap| {
+                (cap, self.image_seen_keys.as_deref().unwrap_or(&empty_seen))
+            });
+            match crate::pdf_images::extract_raw_raster_image_budgeted(
                 image,
                 props.transform,
                 Some(clip_rect),
                 layer,
+                budget,
             ) {
-                Some(mut ri) => {
+                Some((mut ri, reservation, already_seen)) => {
+                    if !already_seen {
+                        self.image_bytes_used = self.image_bytes_used.saturating_add(ri.rgba.len());
+                    }
+                    self.image_reservations.push(reservation);
                     ri.stream_seq = seq;
                     self.seen_round_dots.clear();
                     self.seen_lines.clear();
@@ -2201,13 +2357,19 @@ fn parse_single_vp_measure(vp_dict: &Dict<'_>) -> Option<Result<(f64, f64), &'st
     let c = nf.get::<f64>(b"C").filter(|v| v.is_finite() && *v > 0.0)?;
     let unit_str = nf
         .get::<PdfString<'_>>(b"U")
-        .map(|s| decode_pdf_text_bytes(&s))
+        .and_then(|s| decode_pdf_text_bytes(&s))
         .or_else(|| {
             nf.get::<Name<'_>>(b"U")
                 .map(|n| String::from_utf8_lossy(n.as_ref()).into_owned())
         })?;
     let unit_to_mm = vp_measure_unit_to_mm(&unit_str)?;
     Some(Ok((vp_area, c * unit_to_mm)))
+}
+
+/// Shared /VP consensus, also used to corroborate nominal printed ratios
+/// against the unrounded CAD view. Never snap the geometry to the label.
+pub(crate) fn viewport_scales_agree(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-3 * a.min(b).max(1e-12)
 }
 
 /// Resolve ISO 32000-1 §12.9 Page `/VP` -> `/Measure` (`/Subtype /RL`) rectilinear viewport
@@ -2219,6 +2381,13 @@ fn resolve_pdf_page_vp_scale(
     page_dims_pt: (f64, f64),
     fallback: PdfScaleResolution,
 ) -> PdfScaleResolution {
+    if page.raw().get::<bool>(b"MaiyulaoUncalibratedFrame") == Some(true) {
+        return PdfScaleResolution {
+            ratio: None,
+            is_nts: fallback.is_nts,
+            source: "frame_viewport_uncalibrated",
+        };
+    }
     let Some(vp_arr) = page.raw().get::<Array<'_>>(b"VP") else {
         return fallback;
     };
@@ -2242,7 +2411,7 @@ fn resolve_pdf_page_vp_scale(
     }
     let min_s = vps.iter().map(|v| v.1).fold(f64::INFINITY, f64::min);
     let max_s = vps.iter().map(|v| v.1).fold(0.0_f64, f64::max);
-    if (max_s - min_s) > 1e-3 * min_s.max(1e-12) {
+    if !viewport_scales_agree(min_s, max_s) {
         return PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2265,6 +2434,11 @@ fn resolve_pdf_page_vp_scale(
     }
 }
 
+/// A viewport conflict cannot be resolved by sampling dimensions from just one detail.
+pub(crate) fn allows_dimension_scale(source: &str) -> bool {
+    !matches!(source, "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated" | "anisotropic_vp_uncalibrated")
+}
+
 /// Compact, thread-transferable decoded payload for one PDF page.
 /// The per-page `InterpreterCache` and raw glyphs are dropped inside the worker thread before
 /// returning this struct so peak resident memory stays bounded across large multi-page books.
@@ -2280,9 +2454,30 @@ struct DecodedPdfPage {
     page_area_mm2: f64,
     unsupported_shadings: usize,
     unsupported_patterns: usize,
+    skipped_unmapped_glyphs: usize,
     approximate_clips: usize,
     truncated_entities: bool,
     scale: PdfScaleResolution,
+}
+
+impl DecodedPdfPage {
+    /// Fraction of the page area covered by raster imagery, in `0.0..=1.0`.
+    fn raster_coverage_ratio(&self) -> f64 {
+        (self.raster_area_mm2 / self.page_area_mm2.max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Content class of the page as decoded (#919).
+    fn content(&self) -> PdfPageContent {
+        PdfPageContent::classify(
+            self.paths.len(),
+            self.texts.len(),
+            self.raster_images,
+            self.unsupported_shadings
+                .saturating_add(self.unsupported_patterns)
+                .saturating_add(self.skipped_unmapped_glyphs),
+            self.truncated_entities,
+        )
+    }
 }
 
 /// Derive the total decoded-entity ceiling directly from repository-wide budgets
@@ -2330,6 +2525,7 @@ fn strip_pdfshx2_overlay_strokes(
 }
 
 struct PdfDecodeOpts<'a> {
+    preserve_area_vertices: bool,
     page_idx: usize,
     page_entity_budget: usize,
     shared_budget: Option<&'a AtomicUsize>,
@@ -2338,24 +2534,41 @@ struct PdfDecodeOpts<'a> {
     materialization: PdfMaterialization,
 }
 
+impl<'a> PdfDecodeOpts<'a> {
+    fn single(page_idx: usize, page_entity_budget: usize, settings: &'a InterpreterSettings) -> Self {
+        Self {
+            page_idx,
+            page_entity_budget,
+            settings,
+            shared_budget: None,
+            curve_mode: PdfCurveMode::Native,
+            materialization: PdfMaterialization::default(),
+            preserve_area_vertices: false,
+        }
+    }
+}
+
 /// Decode a single PDF page with a dedicated ephemeral `InterpreterCache`.
 fn decode_single_pdf_page(
     pdf: &Pdf,
     page: &Page<'_>,
     opts: &PdfDecodeOpts<'_>,
 ) -> Result<DecodedPdfPage, CadError> {
-    crate::pdf_guard::preflight_page_q_depth(page)?;
+    // Holds the decoded content's working-set charge for the whole interpretation (#1008).
+    let _content_budget = crate::pdf_guard::preflight_page_content(page)?;
     let user_unit = read_page_user_unit(page);
     let pt_to_mm = PT_TO_MM * user_unit;
     let (w_pt, h_pt) = page.render_dimensions();
-    let page_bbox_mm = Rect::new(0.0, 0.0, w_pt as f64 * pt_to_mm, h_pt as f64 * pt_to_mm);
+    let [w_mm, h_mm] = page_size_mm(page);
+    let page_bbox_mm = Rect::new(0.0, 0.0, w_mm, h_mm);
     let init_aff =
         Affine::scale(pt_to_mm) * Affine::new(page.initial_transform(false).as_coeffs());
 
     let page_cache = InterpreterCache::new();
+    let device = DEVICE_TO_MM.inverse();
     let mut context = Context::new(
-        init_aff,
-        page_bbox_mm,
+        device * init_aff,
+        device.transform_rect_bbox(page_bbox_mm),
         &page_cache,
         pdf.xref(),
         opts.settings.clone(),
@@ -2368,8 +2581,11 @@ fn decode_single_pdf_page(
     );
     collector.curve_mode = opts.curve_mode;
     collector.capture_images = opts.materialization.capture_images;
+    collector.image_byte_budget = opts.materialization.image_byte_budget;
+    collector.image_seen_keys = opts.materialization.image_seen_keys.clone();
     collector.separate_dimensions = opts.materialization.separate_dimensions;
     collector.use_source_identity = opts.materialization.use_source_identity;
+    collector.preserve_area_vertices = opts.preserve_area_vertices;
     collector.preserve_coincident_lines = opts.materialization.preserve_coincident_lines;
     interpret_page(page, &mut context, &mut collector);
     if let Some(err) = collector.source_error {
@@ -2412,6 +2628,7 @@ fn decode_single_pdf_page(
         page_area_mm2: collector.page_area_mm2,
         unsupported_shadings: collector.unsupported_shadings,
         unsupported_patterns: collector.unsupported_patterns,
+        skipped_unmapped_glyphs: collector.skipped_unmapped_glyphs,
         approximate_clips: collector.approximate_clips,
         truncated_entities: collector.truncated_entities,
         scale,
@@ -2563,13 +2780,11 @@ fn append_decoded_page_to_doc(
     coord_scale_override: Option<f64>,
 ) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
-    let coord_scale = coord_scale_override.unwrap_or_else(|| {
-        if decoded.page_idx == 0 {
-            decoded.scale.ratio.unwrap_or(1.0)
-        } else {
-            1.0
-        }
-    });
+    // Geometry and text arrive in paper mm on every page; `coord_scale` converts calibrated pages
+    // into model mm (`1.0` leaves uncalibrated/NTS pages in paper mm). Physical sheet dimensions
+    // stay unscaled in `layout.paper_width`/`paper_height` (`plot_paper_units = 1` = mm);
+    // calibration and NTS status live on `probe.pdf_scale_ratio` and `degraded_reasons`.
+    let coord_scale = coord_scale_override.or(decoded.scale.ratio).unwrap_or(1.0);
     let layout_name = if force_model || decoded.page_idx == 0 {
         None
     } else {
@@ -2644,6 +2859,7 @@ struct PdfParallelFoldResult {
     truncated_pages: bool,
     truncated_entities: bool,
     primary_scale: PdfScaleResolution,
+    layout_scales: Vec<PdfScaleResolution>,
 }
 
 fn decode_all_pdf_pages_parallel(
@@ -2668,6 +2884,7 @@ fn decode_all_pdf_pages_parallel(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2692,6 +2909,7 @@ fn decode_all_pdf_pages_parallel(
                             pdf,
                             &pages[idx],
                             &PdfDecodeOpts {
+                                preserve_area_vertices: false,
                                 page_idx: idx,
                                 page_entity_budget: entity_budget,
                                 shared_budget: Some(&shared_budget),
@@ -2708,8 +2926,11 @@ fn decode_all_pdf_pages_parallel(
             let decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
+            } else {
+                // Batches are folded in page order. Keep metadata, never the decoded paths.
+                out.layout_scales.push(decoded.scale.clone());
             }
-            let ratio = (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+            let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
             out.total_vectors = out.total_vectors.saturating_add(decoded.paths.len());
             out.total_texts = out.total_texts.saturating_add(decoded.texts.len());
@@ -2726,6 +2947,85 @@ fn decode_all_pdf_pages_parallel(
         out.truncated_entities = true;
     }
     Ok(out)
+}
+
+struct SinglePageFoldOut<'a> {
+    doc: &'a mut CadDocument,
+    known_layers: &'a mut HashSet<String>,
+    has_dashed: &'a mut bool,
+}
+
+/// Decode a single PDF page cleanly when callers only need `SinglePage` scope.
+fn decode_single_pdf_page_fold(
+    pdf: &Pdf,
+    pages: &[Page<'_>],
+    target_idx: usize,
+    entity_budget: usize,
+    settings: &InterpreterSettings,
+    out: &mut SinglePageFoldOut<'_>,
+) -> Result<PdfParallelFoldResult, CadError> {
+    let mut single = PdfParallelFoldResult {
+        total_vectors: 0,
+        total_texts: 0,
+        total_short_strokes: 0,
+        total_rasters: 0,
+        max_raster_coverage_ratio: 0.0,
+        truncated_pages: false,
+        truncated_entities: false,
+        layout_scales: Vec::new(),
+        primary_scale: PdfScaleResolution {
+            ratio: None,
+            is_nts: false,
+            source: "uncalibrated",
+        },
+    };
+    if let Some(page) = pages.get(target_idx) {
+        crate::cache_version::check_cancelled_typed()?;
+        let decoded = decode_single_pdf_page(
+            pdf,
+            page,
+            &PdfDecodeOpts {
+                preserve_area_vertices: false,
+                page_idx: target_idx,
+                page_entity_budget: entity_budget,
+                shared_budget: None,
+                settings,
+                curve_mode: PdfCurveMode::Native,
+                materialization: PdfMaterialization::default(),
+            },
+        )?;
+        single.max_raster_coverage_ratio = decoded.raster_coverage_ratio();
+        single.total_vectors = decoded.paths.len();
+        single.total_texts = decoded.texts.len();
+        single.total_short_strokes = decoded.short_strokes;
+        single.total_rasters = decoded.raster_images;
+        single.truncated_entities = decoded.truncated_entities;
+        single.primary_scale = decoded.scale.clone();
+        append_decoded_page_to_doc(
+            out.doc,
+            out.known_layers,
+            out.has_dashed,
+            decoded,
+            None,
+        );
+    }
+    Ok(single)
+}
+
+/// Index the unscaled physical sheet (mm, `plot_paper_units = 1`) without decoding its contents
+/// or applying the drawing scale. Page geometry is scaled into model mm separately when calibrated.
+fn add_pdf_layout(doc: &mut CadDocument, page: &Page<'_>, number: usize) -> Result<(), CadError> {
+    let name = format!("Page {number}");
+    let handle = doc.add_layout(&name).map_err(|err| CadError::parse_error(err.to_string()))?;
+    let Some(acadrust::objects::ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) else {
+        return Err(CadError::parse_error(format!("Missing PDF layout {name}")));
+    };
+    let (width, height) = page.render_dimensions();
+    let mm_per_point = PT_TO_MM * read_page_user_unit(page);
+    layout.plot_paper_units = 1;
+    layout.paper_width = width as f64 * mm_per_point;
+    layout.paper_height = height as f64 * mm_per_point;
+    Ok(())
 }
 
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
@@ -2755,11 +3055,8 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     // Index the complete page directory (`Model` + `Page 2` .. `Page N`) upfront with zero
     // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
     // any page via `--layout "Page N"`.
-    for page_idx in 1..total_pages {
-        let layout_name = format!("Page {}", page_idx + 1);
-        if let Err(err) = doc.add_layout(&layout_name) {
-            crate::cad_trace!("pdf_ingest.add_layout_failed", "layout" => &layout_name, "error" => format!("{err}"));
-        }
+    for (page_idx, page) in pages.iter().enumerate().skip(1) {
+        add_pdf_layout(&mut doc, page, page_idx + 1)?;
     }
 
     let mut has_dashed = false;
@@ -2767,47 +3064,18 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     known_layers.insert("0".to_string());
 
     let fold = match scope {
-        PdfLoadScope::SinglePage(target_idx) => {
-            let mut single = PdfParallelFoldResult {
-                total_vectors: 0,
-                total_texts: 0,
-                total_short_strokes: 0,
-                total_rasters: 0,
-                max_raster_coverage_ratio: 0.0,
-                truncated_pages: false,
-                truncated_entities: false,
-                primary_scale: PdfScaleResolution {
-                    ratio: None,
-                    is_nts: false,
-                    source: "uncalibrated",
-                },
-            };
-            if let Some(page) = pages.get(target_idx) {
-                crate::cache_version::check_cancelled_typed()?;
-                let decoded = decode_single_pdf_page(
-                    &pdf,
-                    page,
-                    &PdfDecodeOpts {
-                        page_idx: target_idx,
-                        page_entity_budget: entity_budget,
-                        shared_budget: None,
-                        settings: &settings,
-                        curve_mode: PdfCurveMode::Native,
-                        materialization: PdfMaterialization::default(),
-                    },
-                )?;
-                single.max_raster_coverage_ratio =
-                    (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
-                single.total_vectors = decoded.paths.len();
-                single.total_texts = decoded.texts.len();
-                single.total_short_strokes = decoded.short_strokes;
-                single.total_rasters = decoded.raster_images;
-                single.truncated_entities = decoded.truncated_entities;
-                single.primary_scale = decoded.scale.clone();
-                append_decoded_page_to_doc(&mut doc, &mut known_layers, &mut has_dashed, decoded, None);
-            }
-            single
-        }
+        PdfLoadScope::SinglePage(target_idx) => decode_single_pdf_page_fold(
+            &pdf,
+            pages,
+            target_idx,
+            entity_budget,
+            &settings,
+            &mut SinglePageFoldOut {
+                doc: &mut doc,
+                known_layers: &mut known_layers,
+                has_dashed: &mut has_dashed,
+            },
+        )?,
         PdfLoadScope::AllPages => decode_all_pdf_pages_parallel(
             &pdf,
             pages,
@@ -2825,8 +3093,16 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         }
     }
 
-    let is_raster_only =
-        fold.total_vectors == 0 && fold.total_texts == 0 && fold.total_rasters > 0;
+    // Read-only ingestion does not count unsupported paints across pages; only the raster-only
+    // verdict is consumed here, and it does not depend on that counter.
+    let is_raster_only = PdfPageContent::classify(
+        fold.total_vectors,
+        fold.total_texts,
+        fold.total_rasters,
+        0,
+        fold.truncated_entities,
+    )
+    .is_raster_only();
     let has_raster_underlay = fold.max_raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected = is_stroked_text_suspected(
         is_raster_only,
@@ -2834,7 +3110,9 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         fold.total_short_strokes,
     );
     let mut primary_scale = fold.primary_scale;
-    if !is_raster_only && !primary_scale.is_nts && primary_scale.ratio.is_none() {
+    if !is_raster_only && !primary_scale.is_nts && primary_scale.ratio.is_none()
+        && allows_dimension_scale(primary_scale.source)
+    {
         let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
         if let Some(r) = probe.ratio {
             rescale_model_entities_in_place(&mut doc, r);
@@ -2866,6 +3144,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        layout_scales: fold.layout_scales.into(),
         scale_ratio: primary_scale.ratio,
         scale_source: primary_scale.source,
         is_nts: primary_scale.is_nts,
@@ -2953,6 +3232,21 @@ fn register_origins(doc: &mut CadDocument, page: &DecodedPdfPage) -> Result<(), 
     Ok(())
 }
 
+/// Width and height of a page as it is shown, with its rotation applied.
+fn page_size_mm(page: &Page<'_>) -> [f64; 2] {
+    let pt_to_mm = PT_TO_MM * read_page_user_unit(page);
+    let (w_pt, h_pt) = page.render_dimensions();
+    [f64::from(w_pt) * pt_to_mm, f64::from(h_pt) * pt_to_mm]
+}
+
+/// [`page_size_mm`] of one page of a file, without reading what is drawn on it.
+pub(crate) fn read_page_size_mm(path: &Path, page_1based: usize) -> Result<[f64; 2], CadError> {
+    let (pdf, _, _, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
+    let pages = pdf.pages();
+    let index = checked_page_index(path, page_1based, pages.len())?;
+    Ok(page_size_mm(&pages[index]))
+}
+
 fn checked_page_index(path: &Path, page_1based: usize, total_pages: usize) -> Result<usize, CadError> {
     if total_pages == 0 {
         return Err(CadError::empty_drawing(path.display().to_string()));
@@ -2976,28 +3270,29 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     curve_mode: PdfCurveMode,
     materialization: PdfMaterialization,
 ) -> Result<PdfExportOutcome, CadError> {
-    let (pdf, _ver, _len) = crate::pdf_guard::open_pdf_bounded(path)?;
+    let (pdf, _ver, _len, _reading) = crate::pdf_guard::open_pdf_bounded_budgeted(path)?;
     let pages = pdf.pages();
     let total_pages = pages.len();
     let page_idx = checked_page_index(path, page_1based, total_pages)?;
+    let page_size = page_size_mm(&pages[page_idx]);
     let entity_budget = pdf_entity_budget_from_repo();
     let settings = InterpreterSettings::default();
     crate::cache_version::check_cancelled_typed()?;
     let separate_dimensions = materialization.separate_dimensions;
     let use_source_identity = materialization.use_source_identity;
     let recover_placements = use_source_identity && materialization.recover_placements;
-    let mut decoded = decode_single_pdf_page(
-        &pdf,
-        &pages[page_idx],
-        &PdfDecodeOpts {
-            page_idx,
-            page_entity_budget: entity_budget,
-            shared_budget: None,
-            settings: &settings,
-            curve_mode,
-            materialization,
-        },
-    )?;
+    let area_data = if use_source_identity && scale_mode == PdfScaleMode::Auto {
+        crate::pdf_origin::read_area_data(&pages[page_idx])?
+    } else {
+        None
+    };
+    let options = PdfDecodeOpts {
+        preserve_area_vertices: area_data.is_some(),
+        curve_mode,
+        materialization,
+        ..PdfDecodeOpts::single(page_idx, entity_budget, &settings)
+    };
+    let mut decoded = decode_single_pdf_page(&pdf, &pages[page_idx], &options)?;
 
     let placement_paths = if recover_placements {
         let paths = crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?;
@@ -3008,39 +3303,32 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     } else {
         HashMap::new()
     };
-    let raster_coverage_ratio =
-        (decoded.raster_area_mm2 / decoded.page_area_mm2.max(1.0)).clamp(0.0, 1.0);
+    let raster_coverage_ratio = decoded.raster_coverage_ratio();
+    let page_content = decoded.content();
     let vector_entities = decoded.paths.len();
     let text_entities = decoded.texts.len();
     let raster_images = decoded.raster_images;
-    let dimension_layer = if separate_dimensions {
-        isolate_dimension_layer(&mut decoded)?
-    } else {
-        None
-    };
+    let dimension_layer = separate_dimensions.then(|| isolate_dimension_layer(&mut decoded)).transpose()?.flatten();
     let images = std::mem::take(&mut decoded.images);
     let skipped_raster_images = decoded.skipped_raster_images;
-    let short_strokes = decoded.short_strokes;
     let unsupported_shadings = decoded.unsupported_shadings;
     let unsupported_patterns = decoded.unsupported_patterns;
+    let skipped_unmapped_glyphs = decoded.skipped_unmapped_glyphs;
     let approximate_clips = decoded.approximate_clips;
     let truncated_entities = decoded.truncated_entities;
     let is_nts = decoded.scale.is_nts;
     let (mut scale_ratio, mut scale_source, mut coord_scale, mut insunits) = match scale_mode {
         PdfScaleMode::Paper => (None, "paper_mm", 1.0, 0_i16),
         PdfScaleMode::Fixed(s) => (Some(s), "explicit", s, 4_i16),
-        PdfScaleMode::Auto => {
-            if let Some(r) = decoded.scale.ratio {
-                (Some(r), decoded.scale.source, r, 4_i16)
-            } else {
-                (None, decoded.scale.source, 1.0, 0_i16)
-            }
-        }
+        PdfScaleMode::Auto => match decoded.scale.ratio {
+            Some(r) => (Some(r), decoded.scale.source, r, 4_i16),
+            None => (None, decoded.scale.source, 1.0, 0_i16),
+        },
     };
-    let is_raster_only = vector_entities == 0 && text_entities == 0 && raster_images > 0;
+    let is_raster_only = page_content.is_raster_only();
     let has_raster_underlay = raster_coverage_ratio >= HYBRID_RASTER_COVERAGE_THRESHOLD;
     let stroked_text_suspected =
-        is_stroked_text_suspected(is_raster_only, text_entities, short_strokes);
+        is_stroked_text_suspected(is_raster_only, text_entities, decoded.short_strokes);
 
     let mut doc = CadDocument::new();
     doc.version = acadrust::DxfVersion::AC1027;
@@ -3070,17 +3358,10 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     if use_source_identity && entity_stream_order.len() != vector_entities + text_entities {
         return Err(CadError::invalid_args("PDF materialization lost vector or text entities"));
     }
-    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only {
-        let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(&doc);
-        if let Some(r) = probe.ratio {
-            rescale_model_entities_in_place(&mut doc, r);
-            scale_ratio = Some(r);
-            scale_source = probe.source;
-            coord_scale = r;
-            insunits = 4_i16;
-        } else if probe.source == "multi_scale_pdf_uncalibrated" {
-            scale_source = probe.source;
-        }
+    if scale_mode == PdfScaleMode::Auto && scale_ratio.is_none() && !is_nts && !is_raster_only
+        && allows_dimension_scale(scale_source)
+    {
+        apply_dimension_consensus_scale(&mut doc, &mut scale_ratio, &mut scale_source, &mut coord_scale, &mut insunits);
     }
     if has_dashed && !doc.line_types.contains("DASHED") {
         if let Err(err) = doc.line_types.add(LineType::dashed()) {
@@ -3093,19 +3374,22 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
     }
 
     Ok(PdfExportOutcome {
+        area_data,
         doc,
         placement_paths,
         page_1based,
         page_count: total_pages,
+        page_size_mm: page_size,
         vector_entities,
         text_entities,
         raster_images,
         raster_coverage_ratio,
         has_raster_underlay,
-        is_raster_only,
+        page_content,
         stroked_text_suspected,
         unsupported_shadings,
         unsupported_patterns,
+        skipped_unmapped_glyphs,
         approximate_clips,
         scale_ratio,
         scale_source,
@@ -3118,6 +3402,25 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         entity_stream_order,
         source_entities,
     })
+}
+
+fn apply_dimension_consensus_scale(
+    doc: &mut CadDocument,
+    scale_ratio: &mut Option<f64>,
+    scale_source: &mut &'static str,
+    coord_scale: &mut f64,
+    insunits: &mut i16,
+) {
+    let probe = crate::cad_recover::dimensions::probe_dimension_consensus_scale(doc);
+    if let Some(r) = probe.ratio {
+        rescale_model_entities_in_place(doc, r);
+        *scale_ratio = Some(r);
+        *scale_source = probe.source;
+        *coord_scale = r;
+        *insunits = 4_i16;
+    } else if probe.source == "multi_scale_pdf_uncalibrated" {
+        *scale_source = probe.source;
+    }
 }
 
 pub(crate) fn write_pdf_scale_provenance_xrecord(doc: &mut CadDocument, ratio: f64, source: &str) {
@@ -3237,7 +3540,10 @@ pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, 
 }
 
 #[cfg(test)]
-mod tests {
+mod page_units_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
     use std::io::Write;
 
@@ -4629,6 +4935,122 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         assert_eq!(line_tr, vec![acadrust::types::Transparency::Explicit(204)], "alpha=0 line dropped, /CA 0.2 kept");
     }
 
+    fn mapped_text_pdf(stream: &str) -> Vec<u8> {
+        // Helvetica has no embedded Unicode cmap. Printable input bytes must
+        // not be mistaken for ASCII when a ToUnicode entry is corrupt.
+        let bytes = build_minimal_pdf(300., 200., 0, stream, None, false);
+        let mut pdf = lopdf::Document::load_mem(&bytes).unwrap();
+        let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap
+            /CMapName /Test def /CMapType 2 def
+            1 begincodespacerange <00> <FF> endcodespacerange
+            6 beginbfchar
+            <41> <FFFD>
+            <42> <E123>
+            <43> <00660069>
+            <44> <4E91>
+            <45> <005A>
+            <46> <0041FFFD>
+            endbfchar
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let map = pdf.add_object(lopdf::Stream::new(lopdf::Dictionary::new(), cmap.to_vec()));
+        pdf.get_dictionary_mut((4, 0))
+            .unwrap()
+            .set("ToUnicode", map);
+        let mut out = Vec::new();
+        pdf.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_ligatures_and_skips_unrecoverable_mappings() {
+        let pdf = mapped_text_pdf("BT /F1 14 Tf 20 60 Td (ABCDEF) Tj ET");
+        let page = export_page(pdf, 1);
+        let text: String = page
+            .doc
+            .entities()
+            .filter_map(|entity| match entity {
+                EntityType::Text(t) => Some(t.value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "fi云Z");
+        assert_eq!(page.skipped_unmapped_glyphs, 3);
+    }
+
+    #[test]
+    fn pdf_unicode_skipped_glyphs_are_unmaterialized_unless_clipped_out() {
+        let stream = "BT /F1 14 Tf 20 60 Td (AB) Tj ET";
+        let page = export_page(mapped_text_pdf(stream), 1);
+        assert_eq!(page.page_content, PdfPageContent::Unmaterialized);
+        assert_eq!(page.skipped_unmapped_glyphs, 2);
+        let clipped = export_page(mapped_text_pdf(&format!("0 0 1 1 re W n {stream}")), 1);
+        assert_eq!(clipped.page_content, PdfPageContent::Blank);
+        assert_eq!(clipped.skipped_unmapped_glyphs, 0);
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn pdf_unicode_reports_unmapped_text_instead_of_writing_a_blank_drawing() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("unmapped.pdf");
+        std::fs::write(&pdf, mapped_text_pdf("BT /F1 14 Tf 20 60 Td (AB) Tj ET")).unwrap();
+        let err = import_err(
+            &pdf,
+            &dir.path().join("unmapped.dxf"),
+            Some(serde_json::json!({"allowEmptyPage": true})),
+        );
+        assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED");
+        assert_eq!(err["detail"]["skipped_unmapped_glyphs"], 2);
+    }
+
+    #[test]
+    fn pdf_unicode_decodes_pdfdocencoding_layers_and_marked_unicode_strings() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"Caf\351-\240"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "Café-€"));
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xFE\xFF\x4E\x91").as_deref(),
+            Some("云")
+        );
+        assert_eq!(
+            decode_pdf_text_bytes(b"\xEF\xBB\xBF\xE4\xBA\x91").as_deref(),
+            Some("云")
+        );
+    }
+
+    #[test]
+    fn pdf_unicode_recovers_bomless_utf8_layer_names() {
+        let page = export_page(
+            build_minimal_pdf(
+                300.,
+                200.,
+                0,
+                "/OC /L1 BDC 20 20 m 40 40 l S EMC",
+                Some(r"\344\272\221"),
+                false,
+            ),
+            1,
+        );
+        assert!(page.doc.entities().any(|e| e.common().layer == "云"));
+        assert_eq!(decode_pdf_text_bytes(b"mm").as_deref(), Some("mm"));
+        assert_eq!(decode_pdf_text_bytes(b"Caf\xE9").as_deref(), Some("Café"));
+    }
+
+    #[test]
+    fn pdf_unicode_preserves_text_around_isolated_utf16_surrogates() {
+        let name = b"\xFE\xFF\x00A\xD8\x00\x00B\xDC\x00\x00C";
+        assert_eq!(decode_pdf_text_bytes(name).as_deref(), Some("A\u{FFFD}B\u{FFFD}C"));
+    }
+
     #[test]
     fn build_gid_to_unicode_map_handles_valid_symbol_and_invalid_fonts() {
         // Minimal sfnt with a single Windows Unicode BMP cmap format-4 table mapping:
@@ -4673,6 +5095,13 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             sfnt
         };
         let unicode_map = build_gid_to_unicode_map(&build_sfnt(1));
+        for ch in ['\u{FFFD}', '\u{E000}', '\u{F8FF}', '\u{F0000}', '\u{10FFFD}'] {
+            let recovered = glyph_text(Some(BfString::Char(ch)), 0x28, || {
+                unicode_map.get(&0x28).copied()
+            });
+            assert_eq!(recovered.as_deref(), Some("E"));
+        }
+        assert_eq!(glyph_text(None, 0x28, || None).as_deref(), Some("("));
         assert_eq!(unicode_map.get(&0x0028), Some(&'E'));
         assert_eq!(unicode_map.get(&0x0033), Some(&'P'));
         assert_eq!(unicode_map.get(&0x04C1), Some(&'云'));
@@ -4783,6 +5212,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
     }
 
     #[test]
+    fn curved_fill_and_clip_keep_thin_areas_after_rotation() {
+        // Four cubic quadrants, then an implicitly closed arch with x(t) = t,
+        // y(t) = 3t(1-t). The arch encloses half the unit square.
+        let ellipse = "1 0 m 1 0.55228475 0.55228475 1 0 1 c \
+            -0.55228475 1 -1 0.55228475 -1 0 c \
+            -1 -0.55228475 -0.55228475 -1 0 -1 c \
+            0.55228475 -1 1 -0.55228475 1 0 c h";
+        let arch = "0 0 m 0.33333333 1 0.66666667 1 1 0 c";
+        for (path, matrix, expected) in [
+            (ellipse, "120 0 0 0.12", PI * 120. * 0.12),
+            (ellipse, "96 72 -0.072 0.096", PI * 120. * 0.12),
+            (ellipse, "30 0 0 30", PI * 900.),
+            (arch, "120 0 0 1", 60.),
+        ] {
+            for paint in ["f", "W n -2 -2 4 4 re f"] {
+                let stream = format!("q {matrix} 180 90 cm {path} {paint} Q");
+                let out = import_clipped_page(&stream, 0);
+                let rings = solid_hatch_rings(&out);
+                assert_eq!(rings.len(), 1, "{stream}");
+                assert_eq!(rings[0].len(), 1, "{stream}");
+                let area = cad_kernel::geom2d::contour_signed_area(&rings[0][0]).abs()
+                    / PT_TO_MM.powi(2);
+                assert!((area - expected).abs() <= expected * 0.001, "{stream}: {area} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
     fn fill_rule_and_subpath_direction_decide_hatch_region_issue_897() {
         const OUTER: &str = "36 36 216 108 re";
         const SAME: &str = "108 54 72 72 re";
@@ -4857,5 +5314,364 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             ("simplex.shx".to_string(), "gbcbig.shx".to_string()),
             "PDF-to-DXF export must not leave Standard fonts empty (#850)"
         );
+    }
+
+    /// Multi-page PDF with one `(width_pt, height_pt, content)` triple per page, the standard
+    /// Helvetica font as `/F1` and, when `with_image`, a 1x1 gray image as `/Im0` (#919).
+    pub(crate) fn build_book_pdf(pages: &[(f64, f64, &str)], with_image: bool) -> Vec<u8> {
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            String::new(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 1 >>\nstream\n\x7f\nendstream".to_string(),
+        ];
+        let xobj = if with_image { " /XObject << /Im0 4 0 R >>" } else { "" };
+        let mut kids = Vec::new();
+        for (w, h, stream) in pages {
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w} {h}] /Resources << /Font << /F1 3 0 R >>{xobj} >> /Contents {} 0 R >>",
+                page_id + 1
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// One page whose only paint is a Coons patch mesh (`/ShadingType 6`), which the importer
+    /// reports as an unsupported shading and does not materialize.
+    pub(crate) fn build_mesh_only_pdf() -> Vec<u8> {
+        let stream = "q 10 10 40 40 re W n /Sh0 sh Q\n";
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Shading << /Sh0 5 0 R >> >> /Contents 4 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            "<< /ShadingType 6 /ColorSpace /DeviceRGB /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 100 0 100 0 1 0 1 0 1] /Length 0 >>\nstream\n\nendstream".to_string(),
+        ];
+        let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        let mut offsets = Vec::new();
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(buf.len());
+            let _ = writeln!(buf, "{} 0 obj\n{body}\nendobj", idx + 1);
+        }
+        let xref_pos = buf.len();
+        let _ = writeln!(buf, "xref\n0 {}\n0000000000 65535 f ", objs.len() + 1);
+        for off in offsets {
+            let _ = writeln!(buf, "{off:010} 00000 n ");
+        }
+        let _ = writeln!(
+            buf,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objs.len() + 1
+        );
+        buf
+    }
+
+    /// The 3 x 3 unit minimum, US Letter and the 14 400 unit (200 in) maximum page size of
+    /// ISO 32000-1 Annex C.2.
+    const PAGE_SIZES_PT: [(f64, f64); 3] = [(3.0, 3.0), (612.0, 792.0), (14_400.0, 14_400.0)];
+
+    /// Content streams that paint nothing: empty, nested `q`/`Q`, state and transforms only,
+    /// an empty text object, nested clips that are never painted, and a path ended with `n`.
+    const BLANK_STREAMS: [&str; 7] = [
+        "",
+        "q Q",
+        "q q q q Q Q Q Q",
+        "q 1 0 0 1 0 0 cm 0 0 0 rg 0 0 0 RG 2 w Q",
+        "BT ET",
+        "q 0 0 1 1 re W n q 0 0 1 1 re W n Q Q",
+        "0 0 m 1 1 l n",
+    ];
+
+    fn export_page(bytes: Vec<u8>, page: usize) -> PdfExportOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("page.pdf");
+        std::fs::write(&path, bytes).unwrap();
+        load_single_pdf_page_for_export(&path, page, PdfScaleMode::Paper, PdfCurveMode::Native)
+            .unwrap_or_else(|e| panic!("export page {page}: {e:?}"))
+    }
+
+    #[test]
+    fn pdf_page_content_classify_covers_every_class_and_extreme_counts() {
+        use PdfPageContent::*;
+        let max = usize::MAX;
+        let cases = [
+            ((0, 0, 0, 0, false), Blank),
+            ((1, 0, 0, 0, false), Drawing),
+            ((0, 1, 0, 0, false), Drawing),
+            ((max, max, max, max, true), Drawing),
+            ((1, 0, max, max, true), Drawing),
+            ((0, 0, 1, 0, false), RasterOnly),
+            ((0, 0, max, max, true), RasterOnly),
+            ((0, 0, 0, 1, false), Unmaterialized),
+            ((0, 0, 0, max, false), Unmaterialized),
+            ((0, 0, 0, 0, true), Unmaterialized),
+        ];
+        for ((v, t, r, u, trunc), want) in cases {
+            assert_eq!(PdfPageContent::classify(v, t, r, u, trunc), want, "{:?}", (v, t, r, u, trunc));
+        }
+        let names: Vec<_> = [Drawing, RasterOnly, Unmaterialized, Blank].map(PdfPageContent::as_str).to_vec();
+        assert_eq!(names, ["drawing", "raster_only", "unmaterialized", "blank"]);
+    }
+
+    /// `is_raster_only` is derived from the page class alone: exactly one class answers `true`,
+    /// whatever the counters behind it, so no caller can re-derive a conflicting verdict.
+    #[test]
+    fn raster_only_verdict_is_derived_from_the_page_class_alone() {
+        use PdfPageContent::*;
+        for class in [Drawing, RasterOnly, Unmaterialized, Blank] {
+            assert_eq!(class.is_raster_only(), class == RasterOnly, "{class:?}");
+        }
+        let max = usize::MAX;
+        for (v, t, r, u, trunc) in [
+            (0, 0, 1, 0, false),
+            (0, 0, max, max, true),
+            (0, 0, 0, max, true),
+            (1, 0, max, 0, false),
+            (0, max, max, max, true),
+            (0, 0, 0, 0, false),
+        ] {
+            let class = PdfPageContent::classify(v, t, r, u, trunc);
+            let by_counts = v == 0 && t == 0 && r > 0;
+            assert_eq!(class.is_raster_only(), by_counts, "{:?}", (v, t, r, u, trunc));
+        }
+    }
+
+    #[test]
+    fn blank_pages_classify_as_blank_at_every_page_scale_and_nesting_depth() {
+        for (w, h) in PAGE_SIZES_PT {
+            for rotate in [0, 90] {
+                for stream in BLANK_STREAMS {
+                    let out = export_page(build_minimal_pdf(w, h, rotate, stream, None, false), 1);
+                    let what = format!("{w}x{h} pt, rotate {rotate}, stream {stream:?}");
+                    assert_eq!(out.page_content, PdfPageContent::Blank, "{what}");
+                    assert!(!out.is_raster_only(), "{what}");
+                    assert_eq!(out.doc.entities().count(), 0, "{what}");
+                    assert_eq!(out.page_1based, 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn painted_pages_are_never_blank_at_any_page_scale() {
+        for (w, h) in PAGE_SIZES_PT {
+            let line = format!("0 0 0 RG 0.1 w 0 0 m {w} {h} l S");
+            let out = export_page(build_minimal_pdf(w, h, 0, &line, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} line");
+            assert!(out.vector_entities > 0, "{w}x{h} line");
+
+            let nested = format!("q q q {line} Q Q Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &nested, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} nested line");
+
+            let text = "BT /F1 0.5 Tf 0 0.2 Td (A) Tj ET";
+            let out = export_page(build_minimal_pdf(w, h, 0, text, None, false), 1);
+            assert_eq!(out.page_content, PdfPageContent::Drawing, "{w}x{h} text");
+
+            let scan = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let out = export_page(build_minimal_pdf(w, h, 0, &scan, None, true), 1);
+            assert_eq!(out.page_content, PdfPageContent::RasterOnly, "{w}x{h} scan");
+            assert!(out.is_raster_only(), "{w}x{h} scan");
+        }
+    }
+
+    #[test]
+    fn unsupported_paint_only_page_is_unmaterialized_not_blank() {
+        let out = export_page(build_mesh_only_pdf(), 1);
+        assert_eq!(out.doc.entities().count(), 0);
+        assert!(out.unsupported_shadings >= 1);
+        assert_eq!(out.page_content, PdfPageContent::Unmaterialized);
+        assert!(!out.is_raster_only());
+    }
+
+    #[test]
+    fn book_pages_keep_their_own_content_class_and_page_number() {
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (612.0, 792.0, "BT /F1 12 Tf 72 72 Td (NOTE) Tj ET"),
+            (612.0, 792.0, "q Q"),
+        ];
+        let bytes = build_book_pdf(&pages, false);
+        let want = [
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+            PdfPageContent::Drawing,
+            PdfPageContent::Blank,
+        ];
+        for (idx, want) in want.into_iter().enumerate() {
+            let out = export_page(bytes.clone(), idx + 1);
+            assert_eq!(out.page_content, want, "page {}", idx + 1);
+            assert_eq!((out.page_1based, out.page_count), (idx + 1, 4));
+        }
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    fn import_err(pdf: &Path, out: &Path, opts: Option<serde_json::Value>) -> serde_json::Value {
+        let opts = opts.map(|v| v.as_object().cloned().unwrap());
+        let err = crate::compiler_host::pdf_import::import_pdf_in_process(pdf, out, opts.as_ref())
+            .expect_err("import must be refused");
+        assert!(!out.exists(), "refused import wrote {}", out.display());
+        serde_json::from_str(&err).unwrap_or_else(|_| serde_json::json!({ "raw": err }))
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_refuses_blank_pages_with_their_page_number_and_writes_nothing() {
+        use crate::compiler_host::pdf_import::{cad_error_from_host, import_pdf_in_process};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("book.pdf");
+        let pages = [
+            (612.0, 792.0, "0 0 0 RG 1 w 72 72 m 540 720 l S"),
+            (612.0, 792.0, ""),
+            (14_400.0, 14_400.0, "q q Q Q"),
+            (3.0, 3.0, "0 0 0 RG 0.1 w 0 0 m 3 3 l S"),
+        ];
+        std::fs::write(&pdf, build_book_pdf(&pages, false)).unwrap();
+
+        for (page, ext) in [(2, "dwg"), (2, "dxf"), (3, "dwg"), (3, "dxf")] {
+            let out = dir.path().join(format!("p{page}.{ext}"));
+            let err = import_err(&pdf, &out, Some(json!({ "page": page })));
+            assert_eq!(err["code"], "EMPTY_DRAWING", "{err}");
+            assert_eq!(err["detail"]["page"], page, "{err}");
+            assert_eq!(err["detail"]["page_count"], 4, "{err}");
+            assert_eq!(err["detail"]["page_content"], "blank", "{err}");
+            assert_eq!(err["detail"]["handoff_to_vlm"], false, "{err}");
+            let typed = cad_error_from_host(&err.to_string());
+            assert_eq!(typed.code(), crate::CadErrorCode::EmptyDrawing, "{typed}");
+            // Recover mode with source identity is what the CLI asks for.
+            let recover = json!({ "page": page, "mode": "recover", "useSourceIdentity": true });
+            assert_eq!(import_err(&pdf, &out, Some(recover))["code"], "EMPTY_DRAWING");
+        }
+
+        for page in [1, 4] {
+            let out = dir.path().join(format!("p{page}.dwg"));
+            let opts = json!({ "page": page }).as_object().cloned().unwrap();
+            let ok = import_pdf_in_process(&pdf, &out, Some(&opts)).expect("drawn page imports");
+            assert_eq!(ok["page_content"], "drawing", "{ok}");
+            assert_eq!(ok["empty_output"], false, "{ok}");
+            assert!(out.exists());
+        }
+
+        let kept = dir.path().join("kept.dxf");
+        let opts = json!({ "page": 2, "allowEmptyPage": true }).as_object().cloned().unwrap();
+        let ok = import_pdf_in_process(&pdf, &kept, Some(&opts)).expect("explicit empty page");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["page"], 2, "{ok}");
+        assert_eq!(ok["page_content"], "blank", "{ok}");
+        assert_eq!(ok["empty_output"], true, "{ok}");
+        let read = acadrust::DxfReader::from_file(&kept).unwrap().read().unwrap();
+        assert_eq!(read.entities().count(), 0);
+
+        let bad = json!({ "page": 2, "allowEmptyPage": "yes" });
+        let err = import_err(&pdf, &dir.path().join("bad.dwg"), Some(bad));
+        assert!(err["raw"].as_str().unwrap_or("").contains("allowEmptyPage must be a boolean"), "{err}");
+    }
+
+    /// The success path reads the page class after the decoded document has been moved into the
+    /// writer: a scan kept with `allowPartialHybrid` still reports itself as raster-only to the
+    /// AI handoff at every page scale and image mode, while a drawn page never does (#919).
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_reports_raster_only_after_writing_kept_scans_at_every_page_scale() {
+        use crate::compiler_host::pdf_import::import_pdf_in_process;
+        use serde_json::json;
+        let raster_tasks = |ok: &serde_json::Value| -> Vec<serde_json::Value> {
+            ok["ai_handoff"]["tasks"]
+                .as_array()
+                .map(|tasks| {
+                    tasks.iter().filter(|t| t["kind"] == "trace_raster_underlay").cloned().collect()
+                })
+                .unwrap_or_default()
+        };
+        let read_back = |path: &Path| {
+            acadrust::DxfReader::from_file(path).unwrap().read().unwrap().entities().count()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (idx, (w, h)) in PAGE_SIZES_PT.into_iter().enumerate() {
+            let scan_stream = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+            let scan = dir.path().join(format!("scan{idx}.pdf"));
+            std::fs::write(&scan, build_book_pdf(&[(w, h, scan_stream.as_str())], true)).unwrap();
+            for images in ["sidecar", "skip"] {
+                let what = format!("{w}x{h} pt scan, images={images}");
+                let out = dir.path().join(format!("scan{idx}-{images}.dxf"));
+                let opts = json!({ "allowPartialHybrid": true, "images": images });
+                let ok = import_pdf_in_process(&scan, &out, opts.as_object())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(ok["ok"], true, "{what}: {ok}");
+                assert_eq!(ok["page_content"], "raster_only", "{what}: {ok}");
+                assert_eq!(ok["handoff_to_vlm"], true, "{what}: {ok}");
+                let tasks = raster_tasks(&ok);
+                assert_eq!(tasks.len(), 1, "{what}: {ok}");
+                assert_eq!(tasks[0]["is_raster_only"], true, "{what}: {ok}");
+                assert!(out.exists(), "{what}");
+                assert_eq!(ok["empty_output"], json!(read_back(&out) == 0), "{what}: {ok}");
+            }
+
+            // Control: the same page drawn with a nested stroke is never raster-only.
+            let line = format!("q q 0 0 0 RG 0.1 w 0 0 m {w} {h} l S Q Q");
+            let drawn = dir.path().join(format!("drawn{idx}.pdf"));
+            std::fs::write(&drawn, build_book_pdf(&[(w, h, line.as_str())], false)).unwrap();
+            let out = dir.path().join(format!("drawn{idx}.dxf"));
+            let opts = json!({ "allowPartialHybrid": true });
+            let ok = import_pdf_in_process(&drawn, &out, opts.as_object())
+                .unwrap_or_else(|e| panic!("{w}x{h} drawn: {e}"));
+            assert_eq!(ok["page_content"], "drawing", "{w}x{h}: {ok}");
+            assert_eq!(ok["handoff_to_vlm"], false, "{w}x{h}: {ok}");
+            assert!(raster_tasks(&ok).is_empty(), "{w}x{h}: {ok}");
+            assert_eq!(ok["empty_output"], false, "{w}x{h}: {ok}");
+            assert!(read_back(&out) > 0, "{w}x{h}: {ok}");
+        }
+    }
+
+    #[cfg(feature = "agent-compiler")]
+    #[test]
+    fn import_pdf_keeps_unsupported_and_scanned_pages_apart_from_blank_ones() {
+        use crate::compiler_host::pdf_import::cad_error_from_host;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+
+        let mesh = dir.path().join("mesh.pdf");
+        std::fs::write(&mesh, build_mesh_only_pdf()).unwrap();
+        for opts in [None, Some(json!({ "allowEmptyPage": true }))] {
+            let err = import_err(&mesh, &dir.path().join("mesh.dwg"), opts);
+            assert_eq!(err["code"], "PDF_CONTENT_UNMATERIALIZED", "{err}");
+            assert_eq!(err["detail"]["page_content"], "unmaterialized", "{err}");
+            assert!(err["detail"]["unsupported_shadings"].as_u64().unwrap_or(0) >= 1, "{err}");
+        }
+
+        let scan = dir.path().join("scan.pdf");
+        let pages = [(200.0, 200.0, "q 100 0 0 100 10 10 cm /Im0 Do Q")];
+        std::fs::write(&scan, build_book_pdf(&pages, true)).unwrap();
+        let err = import_err(&scan, &dir.path().join("scan.dwg"), Some(json!({ "allowEmptyPage": true })));
+        assert_eq!(err["code"], "RASTER_ONLY_HANDOFF_TO_VLM", "{err}");
+        assert_eq!(err["detail"]["page_content"], "raster_only", "{err}");
+
+        // Non-canonical codes keep their previous CLI classification; plain strings are unchanged.
+        assert_eq!(cad_error_from_host(&err.to_string()).code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(cad_error_from_host("EmptyFile: x.pdf").code(), crate::CadErrorCode::EmptyDrawing);
+        let forged = json!({ "code": "EMPTY_DRAWING", "message": "no canonical prefix" }).to_string();
+        assert_eq!(cad_error_from_host(&forged).code(), crate::CadErrorCode::RuntimeError);
     }
 }

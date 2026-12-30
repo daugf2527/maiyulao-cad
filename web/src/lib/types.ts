@@ -13,11 +13,12 @@ export type Inspect = {
     layouts: { name: string }[]
     other_layouts?: { name: string }[]
     visible_entities: number
+    mega_sheet_entities?: number
     probe: { version_code: string; file_size_bytes: number }
-    texts: { height: number }[]
-    title_block: Record<string, unknown> | null
-    design_notes: { header?: string; text: string }[]
-    native_tables: { table_title?: string; grid: (string | null)[][] }[]
+    texts?: { height: number }[]
+    title_block?: Record<string, unknown> | null
+    design_notes?: { header?: string; text: string }[]
+    native_tables?: { table_title?: string; grid: (string | null)[][] }[]
     missing_shx_fonts?: string[]
     linetype_counts?: Record<string, number>
     xrefs?: unknown[]
@@ -32,26 +33,41 @@ export type Layers = { groups: LayerGroup[] }
 export type Measure = {
   units: Units
   total_visible_entities: number
-  total_linear_length: number
-  total_net_area: number
+  total_linear_length: number | null
+  total_net_area: number | null
   loops_incomplete: boolean
   degraded: boolean
   scale_source: string
   by_block: { block: string; count: number }[]
-  by_layer: { layer: string; total_length: number; closed_area: number }[]
+  by_layer: { layer: string; total_length: number | null; closed_area: number | null }[]
 }
 
+export type RoomPolygon = { points: Vec[]; holes: Vec[][] }
 export type Room = {
   id: number
   name: string | null
   area_m2: number | null
-  area_cad: number
+  area_cad: number | null
   bbox: Box
   vertices: Vec[]
+  holes?: Vec[][]
+  net_polygons?: RoomPolygon[]
 }
 export type Rooms = { rooms: Room[]; rooms_total_area_m2: number | null }
 
-export type Instances = { total: number; instances: { block_name: string; canonical_block: string; bbox: Box | null }[] }
+/** Every placed block of a row. `truncated` is never set by the page's own request, which asks for all of them. */
+export type Instances = {
+  total: number
+  truncated?: boolean
+  instances: {
+    handle_hex: string
+    block_name: string
+    canonical_block: string
+    layer?: string
+    bbox: Box | null
+    insert_handle_path?: string[]
+  }[]
+}
 
 export type DimIssue = {
   handle: string
@@ -59,7 +75,7 @@ export type DimIssue = {
   y: number
   shown: string
   measured_cad: number
-  parsed_shown?: number
+  parsed_shown?: number | null
   kind: string
 }
 export type Audit = {

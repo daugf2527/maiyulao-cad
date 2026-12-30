@@ -1,13 +1,13 @@
 [package]
 name = "cad-shx"
-version = "13.4.0"
+version = "13.5.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 workspace = "../../cadpeek_rs"
 description = "Pure-Rust AutoCAD .shx binary vector font decoder (Shapes 1.0/1.1, Unifont 1.0, CJK BigFont 1.0), built-in single-stroke engineering glyphs, and process-level SHX registry cache"
 
 [dependencies]
-acadrust = { workspace = true, features = ["render"] }
+acadrust = { workspace = true, features = ["render-compile"] }
 encoding_rs = "0.8"
 
 [dev-dependencies]

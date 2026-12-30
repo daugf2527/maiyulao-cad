@@ -90,8 +90,7 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
     t_out.value = "CLIP_OUT".to_string();
     t_out.insertion_point = Vector3::new(60.0, 60.0, 0.0);
     t_out.height = 3.0;
-    let mut l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
-    l_in.common.owner_handle = br_h;
+    let l_in = Line::from_coords(10.0, 20.0, 0.0, 30.0, 20.0, 0.0);
     let _ = doc.add_entity(EntityType::Text(t1)).unwrap();
     let _ = doc.add_entity(EntityType::Text(t_out)).unwrap();
     let _ = doc.add_entity(EntityType::Line(l_in)).unwrap();
@@ -147,13 +146,28 @@ fn test_unified_ir_cross_pipeline_parity_minsert_ocs_xclip_canonical() {
             .entities
             .iter()
             .filter(|e| e.text.as_deref() == Some("CLIP_OUT"))
-            .map(|e| (e.handle, e.insert_handle_path.clone()))
+            .map(|e| (e.source_document_id, e.handle, e.insert_handle_path.clone()))
             .collect();
         keys.sort();
         keys
     };
     assert_eq!(cells(norm_canon), cells(&rich_canon));
     assert_eq!(cells(norm_canon).len(), 4);
+    let norm_line = norm_canon
+        .entities
+        .iter()
+        .find(|entity| entity.etype == "LINE" && (entity.length - 20.).abs() < 1e-9)
+        .expect("normalized line canonical row");
+    let rich_line = rich_canon
+        .entities
+        .iter()
+        .find(|entity| (entity.length - norm_line.length).abs() < 1e-9)
+        .expect("rich line canonical row");
+    assert!((rich_line.length - norm_line.length).abs() < 1e-9);
+    assert!(rich_line.geometry.is_some(), "RichSceneIR must publish line geometry");
+    let (recomputed_length, recomputed_area) = rich_line.recompute_metrics().unwrap();
+    assert!((recomputed_length - rich_line.length).abs() < 1e-9);
+    assert!((recomputed_area - rich_line.area).abs() < 1e-9);
     assert!(
         rich.clips.iter().any(|c| c.inverted),
         "rich_ir MUST preserve inverted XCLIP flag in ClipRegion (parity with scene_ir)"
@@ -244,6 +258,91 @@ fn structured_proxy_rich_ir_positions_rtext_anchor() {
         crate::rich_ir::RichPrimitive::PositionedText(t)
             if t.anchor_world == [21., 34.] && t.rotation_rad == 0. && t.text == "label"
     )));
+}
+
+/// Render, inspect and scene IR admit proxy annotations by one rule: zero-height and stub
+/// texts never surface in any of them, and a real one carries the same placement everywhere.
+#[test]
+fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
+    use crate::scene_ir::spatial::Representation;
+    use std::f64::consts::FRAC_PI_2;
+
+    let mut doc = CadDocument::new();
+    let mut blk = BlockRecord::new("PROXY_BLK");
+    for (class, codes) in [
+        // A single anchor with no height and a flat extent: nothing usable to draw.
+        ("ZERO_NOTE", vec![(10, "5"), (20, "5"), (1, "Z1")]),
+        // An application stub label next to real proxy strokes.
+        (
+            "STUB_NOTE",
+            vec![(10, "0"), (20, "0"), (10, "40"), (20, "0"), (40, "2.5"), (1, "AcDbStubLabel")],
+        ),
+        // 20 units tall inside an 8 unit tall proxy: drawn capped to a quarter of the
+        // extent, while inspect and scene IR keep the stream height.
+        (
+            "REAL_NOTE",
+            vec![(10, "0"), (20, "100"), (10, "40"), (20, "108"), (40, "20"), (1, r"{\C1;W1}")],
+        ),
+    ] {
+        let mut obj = acadrust::entities::UnknownEntity::new(class);
+        obj.raw_dxf_codes = Some(codes.into_iter().map(|(c, v)| (c, v.to_string())).collect());
+        let h = doc.add_entity(EntityType::Unknown(obj)).unwrap();
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&eh| eh != h);
+        }
+        blk.entity_handles.push(h);
+    }
+    doc.block_records.add(blk).unwrap();
+    let mut ins = Insert::new("PROXY_BLK", Vector3::new(1000.0, 0.0, 0.0));
+    ins.rotation = FRAC_PI_2;
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+
+    let rich = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+        .expect("rich_ir build");
+    let labels: Vec<_> = rich
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            crate::rich_ir::RichPrimitive::PositionedText(t) if t.is_label => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["W1"]);
+    let label = labels[0];
+    assert!(near(label.anchor_world[0], 900.0) && near(label.anchor_world[1], 0.0), "{label:?}");
+    assert!(near(label.height_world, 2.0), "{label:?}");
+    assert!(near(label.rotation_rad, FRAC_PI_2), "{label:?}");
+
+    let insp = crate::inspect_doc_rs("", &doc, crate::ProbeInfo::default(), "Model", false)
+        .expect("inspect_doc_rs");
+    let texts: Vec<_> = insp
+        .texts
+        .iter()
+        .filter(|t| ["Z1", "AcDbStubLabel", "W1"].contains(&t.text.as_str()))
+        .collect();
+    assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["W1"]);
+    let (x, y, h) = (texts[0].x, texts[0].y, texts[0].height);
+    assert!(near(x, 900.0) && near(y, 0.0) && near(h, 20.0), "inspect W1 at ({x}, {y}) h={h}");
+    assert_eq!(texts[0].etype, label.etype);
+
+    let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+    let proxy_texts: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.representation == Representation::ProxyText)
+        .collect();
+    assert_eq!(
+        proxy_texts.iter().filter_map(|e| e.text.as_deref()).collect::<Vec<_>>(),
+        ["W1"]
+    );
+    let row = proxy_texts[0];
+    assert!(near(row.points[0][0], 900.0) && near(row.points[0][1], 0.0), "{row:?}");
+    assert!(near(row.height, 20.0), "{row:?}");
+    assert!(near(row.rotation_deg, 90.0), "{row:?}");
+    assert_eq!(row.etype, label.etype);
+    // The bbox follows the rotated baseline: the text runs up from the anchor.
+    assert!(near(row.bbox[2], 900.0) && row.bbox[3] - row.bbox[1] >= 1.0, "{row:?}");
 }
 
 fn make_temp_dir(tag: &str) -> PathBuf {

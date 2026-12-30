@@ -299,12 +299,77 @@ pub fn digest(doc: &CadDocument, entity: &EntityType, scale: f64, grid: f64) -> 
         m.value.hash(&mut hash);
     }
     if let EntityType::Hatch(h) = entity {
-        for line in pattern_lines(h) {
-            pattern_line(line, number).hash(&mut hash);
-        }
-        for path in &h.paths {
-            path.flags.bits().hash(&mut hash);
-        }
+        hatch_sets(h, number).hash(&mut hash);
     }
     Some(hash.finish())
+}
+
+/// Pattern families and boundary-loop flags as order-free multisets.
+/// The fill is the union of the families, and a loop's role follows from
+/// geometric nesting (as in the order-free geometry hash), so the order in
+/// which DXF/DWG stores either list is not presentation. Repeats still count.
+fn hatch_sets(
+    h: &Hatch,
+    number: impl Fn(Unit, f64) -> [i64; 2] + Copy,
+) -> (Vec<u64>, Vec<u32>) {
+    let mut lines: Vec<u64> = pattern_lines(h)
+        .iter()
+        .map(|line| {
+            let mut item = xxhash_rust::xxh3::Xxh3::new();
+            pattern_line(line, number).hash(&mut item);
+            item.finish()
+        })
+        .collect();
+    lines.sort_unstable();
+    let mut flags: Vec<u32> = h.paths.iter().map(|path| path.flags.bits()).collect();
+    flags.sort_unstable();
+    (lines, flags)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::hatch::{BoundaryPath, BoundaryPathFlags};
+    use acadrust::Vector2;
+
+    fn hatch(flags: &[u32], families: &[(f64, &[f64])]) -> EntityType {
+        let mut h = Hatch::new();
+        for &bits in flags {
+            h.paths.push(BoundaryPath::with_flags(BoundaryPathFlags::from_bits(bits)));
+        }
+        for &(angle, d) in families {
+            h.pattern.lines.push(HatchPatternLine {
+                angle,
+                base_point: Vector2::new(0.0, 0.0),
+                offset: Vector2::new(0.0, 3.175),
+                dash_lengths: d.to_vec(),
+            });
+        }
+        EntityType::Hatch(Box::new(h))
+    }
+
+    fn key(e: &EntityType, scale: f64) -> u64 {
+        digest(&CadDocument::new(), e, scale, 1.0).expect("hatch digest")
+    }
+
+    #[test]
+    fn hatch_digest_ignores_loop_and_family_storage_order() {
+        let outer = 1 | 2;
+        let hole = 16 | 2;
+        for scale in [1e-6, 1.0, 1e6] {
+            let first: (f64, &[f64]) = (0.0, &[1.0, -0.5]);
+            let second: (f64, &[f64]) = (0.75, &[2.0]);
+            let a = key(&hatch(&[outer, hole, hole], &[first, second]), scale);
+            let b = key(&hatch(&[hole, outer, hole], &[second, first]), scale);
+            let c = key(&hatch(&[hole, hole, outer], &[first, second]), scale);
+            assert_eq!(a, b, "scale {scale}");
+            assert_eq!(a, c, "scale {scale}");
+            // A real flag change, a lost loop, a changed repeat count and a lost
+            // family still differ.
+            assert_ne!(a, key(&hatch(&[outer, hole | 4, hole], &[first, second]), scale));
+            assert_ne!(a, key(&hatch(&[outer, hole], &[first, second]), scale));
+            assert_ne!(a, key(&hatch(&[outer, outer, hole], &[first, second]), scale));
+            assert_ne!(a, key(&hatch(&[outer, hole, hole], &[first]), scale));
+        }
+    }
 }

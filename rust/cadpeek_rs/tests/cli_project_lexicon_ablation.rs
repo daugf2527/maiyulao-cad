@@ -1,8 +1,8 @@
 #![cfg(feature = "cli")]
-//! 项目图词表（图纸角色、专业、设计总说明参数等）跟随统一消融开关 MAIYULAO_DISABLE_DOMAIN_LEXICONS
+//! 项目图词表（图纸角色、专业）跟随统一消融开关 MAIYULAO_DISABLE_DOMAIN_LEXICONS
 //! —— CLI 黑盒测试：同一目录分别在默认环境与开关置 1 的子进程中运行 `audit <dir> --json`。
-//! 默认：设计总说明图的角色为 general_notes，global_design_params 含 concrete_grade = C35；
-//! 消融：global_design_params 为空，每张图的角色为 unknown、专业为 general。
+//! 默认：设计总说明图的角色为 general_notes，平面图的角色为 plan；
+//! 消融：每张图的角色为 unknown、专业为 general。
 //! 合成图纸为全 ASCII 的手写 R12 DXF（只含 TEXT），写入临时目录的 proj/ 子目录；子进程清除所有
 //! CADPEEK_* / MAIYULAO_* 变量后只按需设置开关，不使用 --context / --save-context，断言不依赖宿主路径。
 use serde_json::Value;
@@ -113,26 +113,19 @@ fn audit_project_graph_lexicons_follow_domain_ablation_switch() {
 
     let default = audit_json(tmp.path(), "default", &proj, false);
     assert_eq!(sheets(&default).len(), 2, "{default}");
-    let params = default["project_graph"]["global_design_params"]
-        .as_array()
-        .expect("global_design_params array");
-    assert!(
-        params.iter().any(|p| p["category"] == "concrete_grade" && p["value"] == "C35"),
-        "default run must extract concrete grade C35: {params:?}"
-    );
     assert!(
         sheets(&default).iter().any(|s| s["role"] == "general_notes"),
         "default run must classify the notes sheet: {:?}",
         sheets(&default)
     );
+    assert!(
+        sheets(&default).iter().any(|s| s["role"] == "plan"),
+        "default run must classify the plan sheet: {:?}",
+        sheets(&default)
+    );
 
     let ablated = audit_json(tmp.path(), "ablated", &proj, true);
     assert_eq!(sheets(&ablated).len(), 2, "{ablated}");
-    assert_eq!(
-        ablated["project_graph"]["global_design_params"],
-        Value::Array(Vec::new()),
-        "{ablated}"
-    );
     for sheet in sheets(&ablated) {
         assert_eq!(sheet["role"], "unknown", "{sheet}");
         assert_eq!(sheet["discipline"], "general", "{sheet}");

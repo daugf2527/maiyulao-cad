@@ -40,7 +40,7 @@ impl Job<'_> {
                 "rings" => members.len(), "disks" => members.iter().filter(|n| n.arc.is_some()).count(),
                 "segmented" => members.iter().filter(|n| n.curve_segments.is_some()).count(),
                 "recovered" => members.iter().filter(|n| matches!(n.sampled_bound, Some(Ok(_)))).count(),
-                "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
+                "points" => steps.estimated, "weighted" => steps.weighted.is_some(), "area_bound" => bound.ok(),
                 "unavailable" => bound.err());
         }
         if steps.estimated > MAX_OVERLAY_CONIC_POINTS {
@@ -110,6 +110,32 @@ impl Job<'_> {
     }
 }
 
+pub(super) const MAX_OVERLAY_INTERVALS: usize = 16;
+
+/// Whether `batched_curve_union` runs out of intervals on rings of these lengths.
+/// This assumes that later unions retain no points. Retained points only shorten
+/// an interval, so the real sweep never gets further: `true` proves that it fails.
+pub(super) fn sweep_must_fail(
+    lengths: &[usize],
+    mut remaining: usize,
+    flushes: usize,
+    limit: usize,
+) -> bool {
+    let mut used = flushes;
+    for &n in lengths {
+        if n > remaining {
+            used += 1;
+            if used >= MAX_OVERLAY_INTERVALS || n > limit {
+                crate::cad_trace!("area.overlay_refused", "flushes" => flushes, "rings" => lengths.len());
+                return true;
+            }
+            remaining = limit;
+        }
+        remaining -= n;
+    }
+    false
+}
+
 pub(super) fn evaluate(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
@@ -164,7 +190,7 @@ pub(super) fn evaluate(
                     .iter()
                     .any(|n| n.is_curved || n.arc.is_some() || n.curve_segments.is_some());
             let steps = if multi {
-                compute_level_overlay_steps(&members)
+                union_overlay_steps(&members)
             } else {
                 OverlaySampling {
                     uniform: 0,
@@ -248,6 +274,30 @@ pub(super) fn evaluate(
 }
 
 #[test]
+fn sweep_refusal_at_its_extremes() {
+    // Nothing to place, or only empty rings, never needs another interval.
+    assert!(!sweep_must_fail(&[], 0, 0, 0));
+    assert!(!sweep_must_fail(&[0, 0], 0, 0, 0));
+    // A ring fits exactly, or is longer than any interval.
+    assert!(!sweep_must_fail(&[4], 4, 0, 4));
+    assert!(sweep_must_fail(&[5], 4, 0, 4));
+    // Sixteen full intervals fit; a seventeenth does not.
+    let full = [4; MAX_OVERLAY_INTERVALS + 1];
+    assert!(!sweep_must_fail(&full[1..], 4, 0, 4));
+    assert!(sweep_must_fail(&full, 4, 0, 4));
+    // Earlier flushes count against the same sixteen intervals.
+    let last = MAX_OVERLAY_INTERVALS - 1;
+    assert!(!sweep_must_fail(&[4, 4], 4, last - 1, 4));
+    assert!(sweep_must_fail(&[4, 4], 4, last, 4));
+    assert!(!sweep_must_fail(&[4], 4, last, 4));
+    // Retained points only shrink the current interval; the next one is empty.
+    assert!(!sweep_must_fail(&[3], 2, last - 1, 4));
+    assert!(sweep_must_fail(&[3], 2, last, 4));
+    // Counts at the top of usize neither overflow nor refuse.
+    assert!(!sweep_must_fail(&[usize::MAX, 1], usize::MAX, 0, usize::MAX));
+}
+
+#[test]
 fn overlapping_instances_are_unioned_in_order_with_or_without_scratch() {
     let mut nodes = Vec::new();
     for x in [0., 10., 20., 30.] {
@@ -291,7 +341,7 @@ fn overlapping_instances_are_unioned_in_order_with_or_without_scratch() {
     assert_eq!(serial, run(4, usize::MAX));
     assert_eq!(serial, run(4, 0));
     let mut budget = OverlayBudget::default();
-    budget.limit = compute_level_overlay_steps(&refs[..2]).estimated;
+    budget.limit = union_overlay_steps(&refs[..2]).estimated;
     assert!(evaluate(&refs, &mut OverlayError::default(), &budget, None, 0).is_none());
     assert!(budget.exhausted());
 }

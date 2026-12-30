@@ -23,8 +23,8 @@ impl WebCadBackend for StubBackend {
     fn layer_table(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         Ok(json!([]))
     }
-    fn properties(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
-        Ok(json!({ "showWeights": false, "lineTypes": [], "dimStyles": [], "dimStyle": "", "own": {} }))
+    fn properties(&self, _doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        Ok(json!({ "layout": layout, "showWeights": false, "lineTypes": [], "dimStyles": [], "dimStyle": "", "own": {} }))
     }
     fn measure(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         for _ in 0..80 {
@@ -57,8 +57,8 @@ impl WebCadBackend for StubBackend {
     fn snap_json(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         Ok(json!({ "layers": [], "objects": [], "edges": [], "ends": [] }))
     }
-    fn snap_binary(&self, _doc_path: &Path, _layout: &str) -> Result<Vec<u8>, CadError> {
-        Ok(vec![1, 2, 3, 4])
+    fn snap_binary(&self, _doc_path: &Path, _layout: &str) -> Result<crate::SharedBytes, CadError> {
+        Ok(vec![1u8, 2, 3, 4].into())
     }
     fn render_svg(&self, doc_path: &Path, layout: &str, _theme: &str) -> Result<WebDrawingSvg, CadError> {
         let is_blank_unseen = std::fs::read(doc_path).ok().as_deref() == Some(b"BLANK_UNSEEN");
@@ -71,7 +71,7 @@ impl WebCadBackend for StubBackend {
                 elements: 0,
                 can_order: true,
                 unseen: true,
-                svg_bytes: b"<svg/>".to_vec(),
+                svg_bytes: b"<svg/>".to_vec().into(),
             });
         }
         Ok(WebDrawingSvg {
@@ -82,7 +82,7 @@ impl WebCadBackend for StubBackend {
             elements: 5,
             can_order: true,
             unseen: false,
-            svg_bytes: b"<svg/>".to_vec(),
+            svg_bytes: b"<svg/>".to_vec().into(),
         })
     }
     fn diff(&self, _before: &Path, _after: &Path, _layout: &str) -> Result<Value, CadError> {
@@ -321,6 +321,19 @@ fn end_to_end_http_session_guard_upload_drawing_and_disconnect_cancel() {
     let (st, _, body) = send_raw_http(addr, snap_req.as_bytes());
     assert_eq!(st, 200);
     assert_eq!(body, vec![1, 2, 3, 4]);
+
+    // /properties must isolate caches by layout
+    let p_model_req = format!(
+        "GET /api/docs/{doc_id}/properties?layout=Model HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let p_lay1_req = format!(
+        "GET /api/docs/{doc_id}/properties?layout=Layout1 HTTP/1.1\r\nHost: {host}\r\nSec-Fetch-Site: same-origin\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    );
+    let (st1, _, b1) = send_raw_http(addr, p_model_req.as_bytes());
+    let (st2, _, b2) = send_raw_http(addr, p_lay1_req.as_bytes());
+    assert_eq!((st1, st2), (200, 200));
+    assert_eq!(serde_json::from_slice::<Value>(&b1).unwrap()["layout"], "Model");
+    assert_eq!(serde_json::from_slice::<Value>(&b2).unwrap()["layout"], "Layout1");
 
     // Disconnect watcher cancels slow /measure call when client sends TCP FIN
     let mut abort_stream = TcpStream::connect(addr).unwrap();

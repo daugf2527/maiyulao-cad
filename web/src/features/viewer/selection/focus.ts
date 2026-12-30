@@ -1,7 +1,7 @@
-import type { Box, Vec } from '../../../../shared/types.ts'
+import type { Box } from '../../../../shared/types.ts'
 import { boxAround } from '../../../../shared/box.ts'
 import { changeKey } from '../../../lib/format.ts'
-import type { Change, Diff, DimIssue, Entity, Instances, Room, Side, Tab, Units } from '../../../lib/types.ts'
+import type { Change, Diff, DimIssue, Entity, Instances, Room, RoomPolygon, Side, Tab, Units } from '../../../lib/types.ts'
 
 export type Tone = 'accent' | 'warn' | 'added' | 'removed'
 /** Something to point out with a box around it. */
@@ -54,13 +54,15 @@ export function marksFor({ focus, tab, side, diff, issues, instances, issueSize 
 const NONE: Entity[] = []
 export const selectionOf = (focus: Focus | null): Entity[] => (focus?.kind === 'entities' ? focus.entities : NONE)
 
+const entityKey = (entity: Entity) => (entity.space ? `${entity.space}\0${entity.handle_hex}` : entity.handle_hex)
+
 /** `toggle` is for fingers, which have no Shift key: a second tap takes the object out again. */
 export type Take = 'add' | 'remove' | 'replace' | 'toggle'
 export function select(focus: Focus | null, found: Entity[], units: Units, take: Take): Focus | null {
   const chosen = take === 'replace' ? NONE : selectionOf(focus)
   const without = (list: Entity[], other: Entity[]) => {
-    const handles = new Set(other.map((entity) => entity.handle_hex))
-    return list.filter((entity) => !handles.has(entity.handle_hex))
+    const keys = new Set(other.map(entityKey))
+    return list.filter((entity) => !keys.has(entityKey(entity)))
   }
   const added = without(found, chosen)
   const takesAway = take === 'remove' || (take === 'toggle' && added.length === 0)
@@ -69,4 +71,8 @@ export function select(focus: Focus | null, found: Entity[], units: Units, take:
   return entities.length > 0 ? { kind: 'entities', entities, units } : null
 }
 
-export const roomOf = (focus: Focus | null): Vec[] | null => (focus?.kind === 'room' ? focus.room.vertices : null)
+export function roomOf(focus: Focus | null): RoomPolygon[] | null {
+  if (focus?.kind !== 'room') return null
+  const { net_polygons, vertices, holes } = focus.room
+  return net_polygons ?? [{ points: vertices, holes: holes ?? [] }]
+}

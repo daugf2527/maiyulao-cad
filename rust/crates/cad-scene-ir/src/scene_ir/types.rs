@@ -32,22 +32,23 @@ pub(super) fn measure_hatch(
     use kurbo::Shape;
     use std::cell::Cell;
     let mut indices = Vec::new();
-    // Reserve finer angular resolution for small segments after chord subtraction.
-    let full_steps = 2 * overlay_steps(1.);
-    let refined_steps = |angle: f64, n: usize| {
-        ((angle / TAU * full_steps as f64).ceil() as usize).max(n)
-    };
+    let refined_steps = |angle: f64, n: usize| refined_arc_steps(angle).max(n);
     let extra = Cell::new(0usize);
     let rings = crate::project_hatch_loops(&h.paths, plane, usize::MAX, |angle, n| {
         extra.set(extra.get().saturating_add(refined_steps(angle, n) - n));
         n
     }, |i| indices.push(i));
     let sampled = compute_hatch_area_by_style_with_buf(&rings, h.style, overlay_buf);
-    let hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
+    let mut hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
         h, plane, &rings, &indices,
     ));
-    let (points, mut paths) = pack_hatch(rings, h.style);
     let xy = SceneMat2D::projected(*plane);
+    for lp in &mut hatch_geom.boundary_loops {
+        if let Some(path) = h.paths.get(lp.index) {
+            lp.curve = hatch_perimeter::loop_curve(path, &xy);
+        }
+    }
+    let (points, mut paths) = pack_hatch(rings, h.style);
     // Kurbo's Arc::area covers a full ellipse, irrespective of sweep.
     let whole = match h.paths.as_slice() {
         [path] if path.edges.len() == 1 && indices.len() == 1 =>
@@ -81,6 +82,71 @@ pub(super) fn measure_hatch(
         indices: indices.into_boxed_slice(), sampled, method, fallback, xy,
     });
     (points, paths, hatch_geom, area)
+}
+
+/// Steps of an arc spanning `angle` radians when the area of a HATCH is refined: twice the
+/// full-turn density that keeps the chord deficit within `AREA_REL_ERROR`, since the small
+/// segments left after subtracting chords need the finer resolution.
+fn refined_arc_steps(angle: f64) -> usize {
+    (angle / TAU * (2 * overlay_steps(1.)) as f64).ceil() as usize
+}
+
+/// Most points the refined rings of one HATCH's loops may hold, as when refining its area.
+pub const MAX_HATCH_CURVE_POINTS: usize = MAX_OVERLAY_CONIC_POINTS;
+
+/// The ring of a loop rebuilt from its `HatchBoundaryLoop::curve`, with each arc sampled as
+/// finely as `measure_hatch` samples it to refine the row's `area`, so a Boolean operation on
+/// the loops measures that area instead of the display chords in `points`. Edges join as the
+/// fill joins them: an end that is not where the next edge starts gets its own point.
+///
+/// `budget` is what the loops of the HATCH may still add; `None` once a loop would pass it,
+/// or for an edge without points, an arc sweeping more than a full turn, or a non-finite point.
+pub fn hatch_curve_ring(
+    curve: &[crate::entity_geom::hatch::HatchLoopEdge],
+    budget: &mut usize,
+) -> Option<Vec<[f64; 2]>> {
+    use crate::entity_geom::hatch::HatchLoopEdge;
+    let mut ring: Vec<[f64; 2]> = Vec::new();
+    for (i, edge) in curve.iter().enumerate() {
+        let next = curve[(i + 1) % curve.len()].start();
+        let end = match edge {
+            HatchLoopEdge::Lines { points } => {
+                let (&last, body) = points.split_last()?;
+                *budget = budget.checked_sub(points.len())?;
+                ring.extend_from_slice(body);
+                last
+            }
+            HatchLoopEdge::Arc { center, u, v, start_angle, sweep, start, end } => {
+                // A slack of a few ulps keeps a full turn whose angles were rounded.
+                if !(sweep.is_finite() && sweep.abs() <= TAU * (1. + 1e-12)) {
+                    return None;
+                }
+                let n = refined_arc_steps(sweep.abs()).max(4);
+                *budget = budget.checked_sub(n + 1)?;
+                let arc = crate::transform::ProjectedArc {
+                    center: (center[0], center[1]),
+                    u: (u[0], u[1]),
+                    v: (v[0], v[1]),
+                    start: *start_angle,
+                    sweep: *sweep,
+                };
+                ring.push(*start);
+                if shallow::use_chord(*sweep) {
+                    let chord = shallow::ChordArc::new(arc, [*start, *end]);
+                    ring.extend((1..n).map(|k| chord.sample(k as f64 / n as f64)));
+                } else {
+                    ring.extend((1..n).map(|k| {
+                        <[f64; 2]>::from(arc.point(arc.start + arc.sweep * k as f64 / n as f64))
+                    }));
+                }
+                *end
+            }
+        };
+        if next != Some(end) {
+            ring.push(end);
+        }
+    }
+    (ring.len() >= 3 && ring.iter().flatten().all(|c| c.is_finite())).then_some(ring)
 }
 
 /// Exclusive ends of projected rings in the shared point buffer.
@@ -261,23 +327,26 @@ impl SceneEntity {
     }
 
     /// The loops of a HATCH in `points`, `None` for any other entity.
+    ///
+    /// Read from `hatch.boundary_loops`, the one description of the loops, so `loops` and the
+    /// input of `booleanPolygons()` never disagree. A viewport clip replaces those loops with
+    /// the cut rings (see `derived_boundary_loops`), whose `index` is the ring position.
     pub fn hatch_loops(&self) -> Option<Vec<HatchLoopRange>> {
-        use crate::entity_geom::hatch::{loop_nesting, loop_roles};
         let (paths, hatch) = (self.hatch_paths.as_deref()?, self.hatch.as_deref()?);
-        let range = |i: usize, index, role, parent_index| {
-            let start = i.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
-            HatchLoopRange { index, role, parent_index, start, count: paths.ends[i] - start }
-        };
-        if paths.metric.is_some() {
-            return Some(hatch.boundary_loops.iter().enumerate()
-                .map(|(i, l)| range(i, l.index, l.role, l.parent_index)).collect());
-        }
-        // A viewport cut the row into new rings, which the stored loops do not describe.
-        let rings: Vec<_> = self.hatch_rings().map(<[_]>::to_vec).collect();
-        let nesting = loop_nesting(&rings);
-        let roles = loop_roles(&nesting);
-        Some(nesting.into_iter().zip(roles).enumerate()
-            .filter_map(|(i, (info, role))| Some(range(i, i, role?, info?.parent))).collect())
+        // Measured loops follow the rings in order; loops of cut rings name their ring.
+        let in_ring_order = paths.metric.is_some();
+        Some(hatch.boundary_loops.iter().enumerate().filter_map(|(i, l)| {
+            let ring = if in_ring_order { i } else { l.index };
+            let end = *paths.ends.get(ring)?;
+            let start = ring.checked_sub(1).map_or(0, |previous| paths.ends[previous]);
+            Some(HatchLoopRange {
+                index: l.index,
+                role: l.role,
+                parent_index: l.parent_index,
+                start,
+                count: end - start,
+            })
+        }).collect())
     }
 
     pub(super) fn filled_rings(&self, paths: &HatchPaths) -> Vec<Vec<[f64; 2]>> {
@@ -294,6 +363,17 @@ impl SceneEntity {
                 0.5 * (self.bbox[1] + self.bbox[3]),
             ]
         })
+    }
+
+    /// Placement anchor of a text-bearing row in scene coordinates: the already-transformed
+    /// MULTILEADER content anchor when there is one, else the first point. The first point of a
+    /// MULTILEADER is its leader tip, not where the text sits, so query paging, inspect.texts
+    /// and text listings must all go through this to keep one order (#1182).
+    pub fn text_anchor(&self) -> Option<[f64; 2]> {
+        self.multileader
+            .as_deref()
+            .and_then(|m| m.content_at)
+            .or_else(|| self.points.first().copied())
     }
 
     // A clamped spline can return to its start without a DXF closure flag.
@@ -1020,6 +1100,39 @@ pub struct CachedAllLoops {
 }
 
 impl CachedAllLoops {
+    /// Empty summary used when a fast Web request intentionally skips closed-loop polygonization.
+    pub fn empty_skipped() -> Self {
+        Self {
+            overlay_error: OverlayError::default(),
+            clip_area: None,
+            #[cfg(any(test, feature = "test-probes"))]
+            traces: Vec::new(),
+            rows: Vec::new(),
+            total_net_area: None,
+            total_gross_area: None,
+            total_net_area_lower_bound: None,
+            total_gross_area_lower_bound: None,
+            area_certainty: AreaCertainty::Unavailable,
+            hatch_area: 0.0,
+            total_net_area_m2: None,
+            overlay_shapes_count: 0,
+            open_segments_processed: 0,
+            stitched_open_cycles: 0,
+            by_layer_net_area: HashMap::new(),
+            by_layer_certainty: HashMap::new(),
+            loops_incomplete: true,
+            degraded: true,
+            degraded_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            partial_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            loop_work_used: None,
+            loop_work_limit: None,
+            loop_elapsed_ms: None,
+            excluded_nonplot_layers: Vec::new(),
+            gap_tol_applied: None,
+            gap_snapped_count: 0,
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         let loops = self;
         storage(&loops.rows)
@@ -1096,6 +1209,9 @@ pub(super) struct LeasedCanonical {
 
 // Ranges cover the projected rows only, excluding the paper frame.
 pub(super) struct ViewportRows {
+    pub(super) masks: Vec<Vec<[f64; 2]>>,
+    pub(super) rectangular: bool,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) rows: std::ops::Range<usize>,
     pub(super) handle: u64,
     pub(super) scale: f64,
@@ -1220,6 +1336,8 @@ pub struct NormalizedScene {
     pub(super) doc_id: Option<Box<str>>,
     pub(super) doc_reasons: Vec<String>,
     pub active_layout: String,
+    /// Identity of the selected block record, independent of the decoded tab name.
+    pub is_model_space: bool,
     pub ucs_deg: f64,
     pub units: DrawingUnits,
     pub layers: LayerTable,
@@ -1244,6 +1362,10 @@ pub struct NormalizedScene {
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
+    /// Subset of `invalid_entities_skipped` already flagged by `entity_has_invalid_coords`, so
+    /// loader-probed scenes do not double-report them as both `invalid_coordinates` and
+    /// `skipped_scene_inputs`.
+    pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
     pub(super) xref_issues: Vec<XrefIssue>,
@@ -1255,9 +1377,10 @@ pub struct NormalizedScene {
     pub pdf_scale_provenance: Option<crate::CalibratedScale>,
     pub spline_errors: Vec<String>,
     pub(super) omitted_regions: region_area::OmittedRegions,
+    pub(super) unknown_underlay_extents: usize,
     // Other wire projections contribute length but never enter the planar loop solver.
     pub projection_errors: Vec<String>,
-    /// World-space dimension protocol samples for dimensional-homogeneity `m_per_cad` resolution.
+    /// Host-only dimension samples in world coordinates for `m_per_cad` resolution.
     pub dim_samples: Vec<crate::DimScaleSample>,
     pub(super) query_enrich: Option<Arc<OnceLock<Arc<dyn std::any::Any + Send + Sync>>>>,
     pub(super) cached_all_loops: OnceLock<LeasedAllLoops>,
@@ -1280,9 +1403,26 @@ impl NormalizedScene {
         })
     }
 
+    /// Counts rejected scene entities not already covered by the loader's `invalid_coordinates`
+    /// probe, so a single NaN/Inf entity is never double-reported as both `invalid_coordinates`
+    /// and `skipped_scene_inputs`.
+    pub(super) fn skipped_inputs_reason(&self) -> Option<String> {
+        let has_doc_invalid = self
+            .doc_reasons
+            .iter()
+            .any(|r| r.starts_with("invalid_coordinates("));
+        let count = if has_doc_invalid {
+            self.invalid_entities_skipped
+                .saturating_sub(self.invalid_coords_skipped)
+        } else {
+            self.invalid_entities_skipped
+        };
+        (count > 0).then(|| crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(count))
+    }
+
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle
-    /// limits, missing/cyclic XREFs, spline/projection errors, plot unit errors, and document
-    /// probe reasons), deduplicated in deterministic order.
+    /// limits, missing/cyclic XREFs, spline/projection errors, underlays of unknown size, plot unit
+    /// errors, and document probe reasons), deduplicated in deterministic order.
     pub fn degraded_reasons(&self) -> Vec<String> {
         let mut reasons = self.placement_reasons();
         reasons.extend(self.omitted_regions.reason());
@@ -1297,11 +1437,17 @@ impl NormalizedScene {
                 reasons.push(reason);
             }
         };
+        if let Some(reason) = self.skipped_inputs_reason() {
+            push_unique(reason);
+        }
         for r in &self.spline_errors {
             push_unique(r.clone());
         }
         for r in &self.projection_errors {
             push_unique(r.clone());
+        }
+        if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
+            push_unique(r);
         }
         if self.missing_xrefs_count > 0 {
             push_unique(
@@ -1335,6 +1481,19 @@ impl NormalizedScene {
             push_unique(r.clone());
         }
         reasons
+    }
+
+    /// Reasons the geometry of the canonical view carries: splines and projections that failed,
+    /// underlays of unknown size and regions without an area.
+    fn geometry_reasons(&self) -> Vec<String> {
+        self.spline_errors
+            .iter()
+            .chain(&self.projection_errors)
+            .cloned()
+            .chain(leaf_visit::unknown_extents_reason(self.unknown_underlay_extents))
+            .chain(self.skipped_inputs_reason())
+            .chain(self.omitted_regions.reason())
+            .collect()
     }
 
     pub fn quantity_degradations(&self) -> Vec<String> {
@@ -1413,6 +1572,32 @@ pub struct CanonicalProjectionSpec<'a> {
     pub shared_rtree: Option<&'a Arc<RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>>>,
 }
 
+fn canonical_geometry_for_entity(ent: &SceneEntity) -> Option<cad_kernel::CanonicalGeometry> {
+    if let Some(hatch) = ent.hatch.as_deref() {
+        let rings: Vec<Vec<[f64; 2]>> = hatch
+            .boundary_loops
+            .iter()
+            .map(|loop_| loop_.points.clone())
+            .collect();
+        let polygons = cad_kernel::canonical_polygons_from_rings(&rings);
+        if !polygons.is_empty() {
+            return Some(cad_kernel::CanonicalGeometry::Polygons { polygons });
+        }
+    }
+    if ent.closed && ent.points.len() >= 3 {
+        return Some(cad_kernel::CanonicalGeometry::Polygons {
+            polygons: vec![cad_kernel::CanonicalPolygon {
+                exterior: ent.points.clone(),
+                holes: Vec::new(),
+            }],
+        });
+    }
+    (ent.points.len() >= 2).then(|| cad_kernel::CanonicalGeometry::Polyline {
+        points: ent.points.clone(),
+        closed: ent.closed,
+    })
+}
+
 pub fn build_canonical_scene_shared(
     spec: CanonicalProjectionSpec<'_>,
 ) -> cad_kernel::CanonicalScene {
@@ -1471,12 +1656,14 @@ impl NormalizedScene {
                 flags |= cad_kernel::canonical_scene::FLAG_IS_TEXT;
             }
             entities.push(cad_kernel::CanonicalEntity {
+                source_document_id: ent.source_document_id,
                 handle: ent.handle,
                 etype: ent.etype.clone(),
                 layer: ent.layer.clone(),
                 bbox: ent.bbox,
                 length: ent.length,
                 area: ent.area,
+                geometry: canonical_geometry_for_entity(ent),
                 text: ent.text.clone(),
                 block_path: ent.block_path.clone(),
                 insert_handle_path: ent.insert_handle_path.clone(),
@@ -1498,13 +1685,7 @@ impl NormalizedScene {
                 invalid_entities_skipped: self.invalid_entities_skipped,
                 occluded_entities_count: self.occluded_entities_count,
                 bbox_outliers_excluded: 0,
-                degraded_reasons: self
-                    .spline_errors
-                    .iter()
-                    .chain(&self.projection_errors)
-                    .cloned()
-                    .chain(self.omitted_regions.reason())
-                    .collect(),
+                degraded_reasons: self.geometry_reasons(),
             },
             shared_rtree: Some(&self.entity_rtree),
         })
@@ -1578,9 +1759,7 @@ impl NormalizedScene {
                 // scene to future fallible callers.
                 self.unavailable_canonical
                     .get_or_init(|| {
-                        let mut reasons = self.spline_errors.clone();
-                        reasons.extend_from_slice(&self.projection_errors);
-                        reasons.extend(self.omitted_regions.reason());
+                        let mut reasons = self.geometry_reasons();
                         reasons.push(reason);
                         Box::new(cad_kernel::CanonicalScene::from_entities(
                                 self.path.clone(),

@@ -1,4 +1,4 @@
-import { useEffect, useEffectEvent, useRef, useState, type DragEvent, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
 import { ANTHROPIC } from '../../../shared/chat'
@@ -15,12 +15,18 @@ import { FileTray } from './FileRow'
 import { QuestionBar } from './QuestionBar'
 import { RequestCard, type Progress } from './RequestCard'
 import { RestBar } from './RestBar'
-import { keepPress } from './keepPress'
+import { takeLostKeyboard } from './keyboard'
 import { withMentions, type Mention } from './mentions'
+import { modelChoice } from './modelChoice'
 import { Notice, SetUp } from './SetUp'
-import { useChat, type About } from './useChat'
+import type { About } from './messages'
+import { useChat } from './useChat'
+import { useDrop } from './useDrop'
+import { useEdit } from './useEdit'
 import { useFiles } from './useFiles'
-import { useModel } from './useModel'
+import { useLeaveDock } from './useLeaveDock'
+import { useSettings } from './useSettings'
+import type { SigningIn } from './useSignIn'
 import { useStatus } from './useStatus'
 
 type Props = {
@@ -33,36 +39,41 @@ type Props = {
   /** The bar on the drawing is in use. */
   wide: boolean
   first?: DOMRect
+  signIn: SigningIn
   onWide: (wide: boolean) => void
   onOpen: () => void
   onClose: () => void
   onProblem: (error: unknown) => void
 }
 
-/** Remembers where the person said yes to. Another service is another question. The number goes up when more is sent than the notice said before. */
-const AGREED = 'maiyulao-ai-agreed-2'
-/** A drawing that is dropped on the chat opens, as anywhere else on the page. */
-const DRAWING = /\.(?:dwg|dxf)$/i
+const isOutdated = (problem: unknown) => problem instanceof ApiError && ['AI_SIGNED_OUT', 'AI_OTHER_SERVICE'].includes(problem.code)
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
-export default function Ask({ about, changing, inPanel, panel, wide, first, onWide, onOpen, onClose, onProblem }: Props) {
+export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onProblem }: Props) {
   const { t } = useI18n()
   const { ask } = t
   const status = useStatus()
-  const [agreed, setAgreed] = useState(() => localStorage.getItem(AGREED))
+  const { settings, isPending, change } = useSettings(onProblem)
   const [draft, setDraft] = useState('')
   const [mentions, setMentions] = useState<Mention[]>([])
   const files = useFiles()
+  const edit = useEdit()
   const [progress, setProgress] = useState<Progress>()
-  const [isOver, setIsOver] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
-  const choice = useModel(status.data ?? { state: 'missing' })
+  const choice = modelChoice(status.data ?? { state: 'missing' }, settings, change)
+  // Another service is another question.
   const service = status.data?.runsOn ?? ANTHROPIC
-  const isReady = status.data?.state === 'ready' && agreed === service
+  const isReady = status.data?.state === 'ready' && settings.agreed.includes(service)
   const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
     service: canSend ? service : undefined,
     about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search,
+    onUndone: (message) => {
+      const { isEdited, problem } = message
+      if (isOutdated(problem)) void status.refetch()
+      if (isEdited) edit.start(message, true)
+      else if (problem) onProblem(problem)
+    },
   })
   const { messages, running, request } = chat
   const bar = useRef<HTMLDivElement>(null)
@@ -74,84 +85,71 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
   const [unseen, setUnseen] = useState(false)
   if (before.running !== running || before.inPanel !== inPanel) {
     setBefore({ running, inPanel })
-    setUnseen(!inPanel && (unseen || (before.running && last?.state !== 'stopped')) && !running)
+    setUnseen(!inPanel && (unseen || (before.running && chat.outcome !== 'stopped')) && !running)
   }
 
   const isDockOpen = wide && !inPanel
   /** What is written stays in sight. Only an empty bar gets small by itself. */
   const isEmpty = draft.trim() === '' && mentions.length === 0 && files.all.length === 0
-  const leave = useEffectEvent((event: Event) => {
-    const { target } = event
-    if (!(target instanceof Element) || !target.isConnected || dock.current?.contains(target)) return
-    // The first click on the drawing only leaves the question. It must not select or draw something by accident.
-    const isInUse = isEmpty || dock.current?.contains(document.activeElement)
-    if (event instanceof PointerEvent && event.button === 0 && isInUse && target.closest('[data-viewer]')) keepPress(event)
-    if (isEmpty) onWide(false)
-  })
-  useEffect(() => {
-    if (!isDockOpen) return
-    const elsewhere = (event: Event) => leave(event)
-    document.addEventListener('pointerdown', elsewhere, true)
-    document.addEventListener('focusin', elsewhere)
-    return () => {
-      document.removeEventListener('pointerdown', elsewhere, true)
-      document.removeEventListener('focusin', elsewhere)
-    }
-  }, [isDockOpen])
+  useLeaveDock(dock, isDockOpen, isEmpty, () => onWide(false))
 
   const retry = () => void status.refetch()
   /** What has to be done before the first question. */
   const todo: ReactNode =
     status.isError ? <Problem error={status.error} onRetry={retry} />
-    : !status.data || status.isPlaceholderData || isReady ? null
-    : status.data.state !== 'ready' ? <SetUp state={status.data.state} checking={status.isFetching} onRetry={retry} />
+    : !status.data || status.isPlaceholderData || isPending || isReady ? null
+    : status.data.state !== 'ready' ? <SetUp state={status.data.state} signIn={signIn} checking={status.isFetching} onCheck={retry} />
     : (
       <Notice
         service={service}
+        pays={status.data.pays}
         onAgree={() => {
-          localStorage.setItem(AGREED, service)
-          setAgreed(service)
+          change({ agree: service })
           bar.current?.querySelector('textarea')?.focus()
         }}
       />
     )
 
   // The account or service can change while the page is open.
-  const code = last?.problem instanceof ApiError ? last.problem.code : undefined
   const { refetch } = status
   useEffect(() => {
-    if (code === 'AI_SIGNED_OUT' || code === 'AI_OTHER_SERVICE') void refetch()
-  }, [code, refetch])
+    if (isOutdated(last?.problem)) void refetch()
+  }, [last?.problem, refetch])
+  // The button that was pressed is gone, and the question is next.
+  useEffect(() => {
+    // In the panel, a finger would bring up the keyboard over the answer.
+    const isInUse = isDockOpen || (inPanel && window.matchMedia('(pointer: fine)').matches)
+    if (isInUse && !signIn.way) takeLostKeyboard(bar.current?.querySelector('textarea') ?? null)
+  }, [isDockOpen, inPanel, signIn.way])
 
   const send = () => {
-    chat.send(withMentions(draft, mentions, ask), files.all)
-    files.clear()
+    chat.send({ question: withMentions(draft.trim(), mentions, ask), text: draft.trim(), mentions, files: files.all })
+    files.set([])
     setDraft('')
     setMentions([])
     onWide(false)
     onOpen()
   }
   const exampleButtons = Object.values(ask.questions).slice(0, 3).map((example) => (
-    <button key={example} type="button" className="card px-2.5 py-1.5 text-left" onClick={() => chat.send(example)}>{example}</button>
+    <button key={example} type="button" className="card px-2.5 py-1.5 text-left" onClick={() => chat.send({ question: example, text: example, mentions: [], files: [] })}>{example}</button>
   ))
-  const addFiles = (added: File[]) => {
-    files.add(added)
-    // The next letters are about them. A question of the AI keeps the keyboard.
+  /** The next letters are for the question. A finger would only bring up the keyboard, and a question of the AI keeps it. */
+  const toQuestion = () => {
     if (window.matchMedia('(pointer: fine)').matches) bar.current?.querySelector('textarea')?.focus({ preventScroll: true })
   }
-  const drop = {
-    'data-takes-files': '',
-    onDragOver: ({ dataTransfer }: DragEvent) => dataTransfer.types.includes('Files') && setIsOver(true),
-    onDragLeave: ({ currentTarget, relatedTarget }: DragEvent) => !currentTarget.contains(relatedTarget as Node | null) && setIsOver(false),
-    onDrop: (event: DragEvent) => {
-      setIsOver(false)
-      const dropped = [...event.dataTransfer.files]
-      if (DRAWING.test(dropped[0]?.name ?? '')) return
-      event.preventDefault()
-      event.stopPropagation()
-      addFiles(dropped)
-    },
+  const addFiles = (added: File[]) => {
+    files.add(added)
+    toQuestion()
   }
+  const sendEdit = () => {
+    if (!edit.open) return
+    const { id, mentions: kept } = edit.open
+    const text = edit.open.text.trim()
+    chat.edit(id, { question: withMentions(text, kept, ask), text, mentions: kept, files: edit.files.all })
+    edit.close()
+    toQuestion()
+  }
+  const { isOver, drop } = useDrop(addFiles)
   const composer = (
     <Composer
       ref={bar}
@@ -173,7 +171,10 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
       selected={about.selected.length}
       onSend={send}
       onStop={chat.stop}
-      onNew={messages.length > 0 ? chat.startNew : undefined}
+      onNew={messages.length > 0 ? () => {
+        edit.close()
+        chat.startNew()
+      } : undefined}
       onLeave={inPanel ? onClose : () => onWide(false)}
     />
   )
@@ -211,7 +212,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
           selected={about.selected.length}
           draft={draft || (files.all.length > 0 ? ask.aboutFiles : '')}
           doing={doing}
-          unseen={unseen ? (last?.state === 'failed' ? 'failed' : 'ready') : undefined}
+          unseen={unseen ? (chat.outcome === 'failed' ? 'failed' : 'ready') : undefined}
           onOpen={() => onWide(true)}
           onStop={chat.stop}
           onChat={messages.length > 0 ? onOpen : undefined}
@@ -229,7 +230,19 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, onWi
               {todo ?? <><p className="mb-1 text-muted">{ask.intro}</p>{exampleButtons}</>}
             </ScrollArea>
           ) : (
-            <Conversation messages={messages} lastQuestion={question} onAgain={chat.again} />
+            <Conversation
+              messages={messages}
+              lastQuestion={question}
+              edit={edit}
+              isBusy={running}
+              canSend={canSend}
+              onEdit={sendEdit}
+              onAgain={(id) => {
+                chat.again(id)
+                toQuestion()
+              }}
+              pays={status.data?.pays === 'use'}
+            />
           )}
           {inPanel && (
             <div ref={fluidHeight} className="flex min-h-0 flex-col justify-end p-2 pt-1">

@@ -26,7 +26,7 @@ pub(super) fn has_custom_loop_budget() -> bool {
 /// - `MAIYULAO_CAD_LOOP_BUDGET_MS` / `CADPEEK_LOOP_BUDGET_MS`: deterministic `ms * WORK_UNITS_PER_MS` cap.
 /// - `MAIYULAO_CAD_LOOP_MAX_CONTOURS` / `CADPEEK_LOOP_MAX_CONTOURS`: max closed-contour cap.
 /// - Unset (default): applies [`DEFAULT_LOOP_WORK_BUDGET`] as a safety guard while preserving
-///   parallel component evaluation and periodic cooperative cancellation checks.
+///   parallel evaluation of pre-admitted groups and periodic cooperative cancellation checks.
 pub(super) struct LoopWorkBudget {
     custom_active: bool,
     budget_ms: Option<u64>,
@@ -129,7 +129,10 @@ impl LoopWorkBudget {
     }
 
     pub(super) fn trip(&self, stage: &'static str) {
-        let _ = self.first_stage.set(stage);
+        if self.first_stage.set(stage).is_ok() {
+            crate::cad_trace!("area.loop_budget_exceeded", "stage" => stage,
+                "work_used" => self.work_used(), "work_limit" => self.effective_work_limit());
+        }
         self.exceeded.store(true, Relaxed);
     }
 
@@ -184,12 +187,10 @@ impl LoopWorkBudget {
         if let Some(mc) = self.max_contours {
             parts.push(format!("max_contours={mc}"));
         }
-        if self.custom_active {
-            let stage = self.first_stage.get().copied().unwrap_or("loop_solver");
-            let used = self.work_used();
-            parts.push(format!("work_used={used}"));
-            parts.push(format!("stage={stage}"));
-        }
+        let stage = self.first_stage.get().copied().unwrap_or("loop_solver");
+        let used = self.work_used();
+        parts.push(format!("work_used={used}"));
+        parts.push(format!("stage={stage}"));
         Some(format!("loop_budget_exceeded({})", parts.join(",")))
     }
 }

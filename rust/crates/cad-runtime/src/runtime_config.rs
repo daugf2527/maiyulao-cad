@@ -17,7 +17,7 @@ pub const DEFAULT_WORKING_SET_MB: usize = 3072;
 /// Default raw file byte budget for JS `cad.open()` / `eval --max-open-bytes` (`256 MiB`, paired with `3 GiB` working set).
 pub const DEFAULT_MAX_OPEN_DOC_BYTES: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_DOC_CACHE_MB: usize = 192;
-pub const DEFAULT_SCENE_CACHE_MB: usize = 128;
+pub const DEFAULT_SCENE_CACHE_MB: usize = 512;
 pub const DEFAULT_SURFACE_CACHE_MB: usize = 16;
 pub const DEFAULT_FONT_CACHE_ENTRIES: usize = 4;
 pub const DEFAULT_FONT_CACHE_MB: usize = 64;
@@ -81,7 +81,6 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_OVERLAY_POINT_BUDGET", legacy_alias: Some("CADPEEK_OVERLAY_POINT_BUDGET"), description: "Maximum overlay polygon vertex budget" },
     EnvVarSpec { primary: "MAIYULAO_POLYGONIZER", legacy_alias: Some("CADPEEK_POLYGONIZER"), description: "Select polygonizer engine (`legacy` enables fallback)" },
     EnvVarSpec { primary: "MAIYULAO_SHX_DIR", legacy_alias: Some("CADPEEK_SHX_DIR"), description: "Extra AutoCAD .shx font directories (platform path list) searched before the standard ones" },
-    EnvVarSpec { primary: "MAIYULAO_OCR_SIDECAR", legacy_alias: Some("CADPEEK_OCR_SIDECAR"), description: "Optional offline stroke-OCR sidecar executable path" },
     EnvVarSpec { primary: "MAIYULAO_DISABLE_DOMAIN_LEXICONS", legacy_alias: Some("MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN"), description: "Turn off all domain lexicons when any of its names is 1/true/yes/on (ablation)" },
     EnvVarSpec { primary: "MAIYULAO_NO_TITLEBLOCK_LEXICON", legacy_alias: None, description: "Second legacy name of MAIYULAO_DISABLE_DOMAIN_LEXICONS" },
     EnvVarSpec { primary: "MAIYULAO_DISABLE_PROJECT_CONSISTENCY", legacy_alias: None, description: "Turn off the project consistency checks of directory and sheet-set audits when 1/true/yes/on" },
@@ -92,6 +91,22 @@ pub const ENV_VAR_SPECS: &[EnvVarSpec] = &[
     EnvVarSpec { primary: "MAIYULAO_WEB_SAMPLES_DIR", legacy_alias: None, description: "Sample CAD drawings directory override for the web viewer" },
     EnvVarSpec { primary: "MAIYULAO_WEB_MAX_STORED_MB", legacy_alias: None, description: "Max stored web session/upload disk budget in MiB (default 4096)" },
     EnvVarSpec { primary: "MAIYULAO_WEB_DEV_PROXY", legacy_alias: None, description: "Enable frontend dev-server proxy mode when set to 1/true/yes/on" },
+];
+
+/// A runtime variable whose feature was removed. Nothing reads it any more; `doctor` names it
+/// while it is still set, so the removal never goes unnoticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredEnvVar {
+    pub name: &'static str,
+    pub note: &'static str,
+}
+
+const OCR_SIDECAR_RETIRED_NOTE: &str = "The external stroke-OCR sidecar was removed, so this variable has no effect. Stroked text is reported as geometric ROIs instead (`inspect`: exploded_stroke_text.candidate_text_rois; PDF import: stroked_text_rois) for a VLM to read.";
+
+/// Retired variables, each with what replaced it.
+pub const RETIRED_ENV_VARS: &[RetiredEnvVar] = &[
+    RetiredEnvVar { name: "MAIYULAO_OCR_SIDECAR", note: OCR_SIDECAR_RETIRED_NOTE },
+    RetiredEnvVar { name: "CADPEEK_OCR_SIDECAR", note: OCR_SIDECAR_RETIRED_NOTE },
 ];
 
 /// Immutable, strongly-typed snapshot of all `L1..L5` runtime configuration knobs.
@@ -143,7 +158,6 @@ pub struct RuntimeConfig {
     pub polygonizer_legacy: bool,
     /// Variable that supplied the SHX search directories, and its raw path-list value.
     pub shx_dir: Option<(&'static str, OsString)>,
-    pub ocr_sidecar: Option<String>,
     pub domain_lexicons_disabled: bool,
     pub project_consistency_disabled: bool,
     pub web_host: Option<String>,
@@ -252,6 +266,19 @@ impl RuntimeConfig {
         EnvLookup { lookup: |key: &str| std::env::var_os(key) }.shx_dir()
     }
 
+    /// [`RETIRED_ENV_VARS`] that are set in the process environment, a blank value included.
+    pub fn retired_env_vars_from_env() -> Vec<RetiredEnvVar> {
+        Self::retired_env_vars_from_lookup(|key| std::env::var_os(key))
+    }
+
+    /// [`Self::retired_env_vars_from_env`] over an arbitrary OS-string lookup closure.
+    pub fn retired_env_vars_from_lookup<F>(mut lookup: F) -> Vec<RetiredEnvVar>
+    where
+        F: FnMut(&str) -> Option<OsString>,
+    {
+        RETIRED_ENV_VARS.iter().copied().filter(|v| lookup(v.name).is_some()).collect()
+    }
+
     /// Build a [`RuntimeConfig`] from a pure UTF-8 lookup closure (zero global env mutation).
     pub fn from_lookup<'a, F>(mut lookup: F) -> Self
     where
@@ -322,7 +349,6 @@ impl RuntimeConfig {
             overlay_point_budget: env.usize_opt("MAIYULAO_OVERLAY_POINT_BUDGET", Some("CADPEEK_OVERLAY_POINT_BUDGET")),
             polygonizer_legacy: env.text("MAIYULAO_POLYGONIZER", Some("CADPEEK_POLYGONIZER")).is_some_and(|v| v.trim() == "legacy"),
             shx_dir: env.shx_dir(),
-            ocr_sidecar: env.text("MAIYULAO_OCR_SIDECAR", Some("CADPEEK_OCR_SIDECAR")).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
             // Any of the three names turns the switch on, so a falsy one never masks another.
             domain_lexicons_disabled: ["MAIYULAO_DISABLE_DOMAIN_LEXICONS", "MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN", "MAIYULAO_NO_TITLEBLOCK_LEXICON"]
                 .into_iter()
@@ -456,27 +482,19 @@ mod tests {
     }
 
     #[test]
-    fn shx_dir_and_ocr_sidecar_prefer_primary_and_keep_legacy_names() {
+    fn shx_dir_prefers_primary_and_keeps_legacy_name() {
         let legacy = RuntimeConfig::from_lookup(|k| match k {
             "CADPEEK_SHX_DIR" => Some("/old/shx"),
-            "CADPEEK_OCR_SIDECAR" => Some(" /old/ocr "),
             _ => None,
         });
         assert_eq!(legacy.shx_dir, Some(("CADPEEK_SHX_DIR", OsString::from("/old/shx"))));
-        assert_eq!(legacy.ocr_sidecar.as_deref(), Some("/old/ocr"));
 
         let primary = RuntimeConfig::from_lookup(|k| match k {
             "MAIYULAO_SHX_DIR" => Some("/new/shx"),
             "CADPEEK_SHX_DIR" => Some("/old/shx"),
-            "MAIYULAO_OCR_SIDECAR" => Some("/new/ocr"),
-            "CADPEEK_OCR_SIDECAR" => Some("/old/ocr"),
             _ => None,
         });
         assert_eq!(primary.shx_dir, Some(("MAIYULAO_SHX_DIR", OsString::from("/new/shx"))));
-        assert_eq!(primary.ocr_sidecar.as_deref(), Some("/new/ocr"));
-
-        let blank = RuntimeConfig::from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then_some("  "));
-        assert_eq!(blank.ocr_sidecar, None);
     }
 
     #[test]
@@ -523,6 +541,26 @@ mod tests {
     }
 
     #[test]
+    fn retired_ocr_sidecar_names_are_reported_but_never_read() {
+        assert!(RuntimeConfig::retired_env_vars_from_lookup(|_| None).is_empty());
+        let blank_legacy =
+            RuntimeConfig::retired_env_vars_from_lookup(|k| (k == "CADPEEK_OCR_SIDECAR").then(OsString::new));
+        assert_eq!(blank_legacy.iter().map(|v| v.name).collect::<Vec<_>>(), ["CADPEEK_OCR_SIDECAR"]);
+        let both = RuntimeConfig::retired_env_vars_from_lookup(|k| {
+            matches!(k, "MAIYULAO_OCR_SIDECAR" | "CADPEEK_OCR_SIDECAR").then(|| OsString::from("/opt/ocr"))
+        });
+        assert_eq!(both.iter().map(|v| v.name).collect::<Vec<_>>(), ["MAIYULAO_OCR_SIDECAR", "CADPEEK_OCR_SIDECAR"]);
+        for v in RETIRED_ENV_VARS {
+            assert!(!v.note.is_empty());
+            assert!(
+                ENV_VAR_SPECS.iter().all(|s| s.primary != v.name && s.legacy_alias != Some(v.name)),
+                "{} is registered as live and retired at once",
+                v.name
+            );
+        }
+    }
+
+    #[test]
     fn runtime_config_defaults_match_documented_budgets() {
         let cfg = RuntimeConfig::from_lookup(|_| None);
         assert_eq!((cfg.font_cache_entries, cfg.font_cache_mb), (DEFAULT_FONT_CACHE_ENTRIES, DEFAULT_FONT_CACHE_MB));
@@ -541,7 +579,7 @@ mod tests {
         assert!(cfg.mcp_structured);
         assert!(!cfg.verify_content);
         assert!(!cfg.polygonizer_legacy);
-        assert_eq!((&cfg.shx_dir, &cfg.ocr_sidecar), (&None, &None));
+        assert_eq!(cfg.shx_dir, None);
         assert!(!cfg.domain_lexicons_disabled && !cfg.project_consistency_disabled);
         assert_eq!(cfg.web_host, None);
         assert_eq!(cfg.web_port, None);

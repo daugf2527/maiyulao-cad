@@ -15,10 +15,12 @@ pub(crate) mod r12;
 mod r12_handles;
 pub(crate) mod references;
 pub mod spec_audit;
+mod table_roundtrip;
 
 pub(crate) use conservation::{
     close, near, normalize_table_roundtrip_common, same_attributes, same_block_identity,
     same_common, same_entity_geometry, same_owned, same_review, same_spline_shape,
+    same_viewport_projection,
 };
 pub(crate) use fidelity::{
     verify_doc_settings, writeback_differences, writeback_fidelity_report,
@@ -260,6 +262,7 @@ impl<'a> WritebackTransaction<'a> {
             encode_budget: None,
             expected: None,
             storage: None,
+            native: None,
         };
         self.stage_with_policy(write, policy, verify)
     }
@@ -315,12 +318,21 @@ impl<'a> WritebackTransaction<'a> {
             _ => None,
         };
         let encoded = storage.as_ref().map_or(doc, |s| &s.doc);
+        // An R2010+ DWG holds a table's content in its record, not in the DXF
+        // roundtrip carriers the pinned acadrust would still write (#853).
+        let native = if is_dwg {
+            table_roundtrip::prepare(encoded)?
+        } else {
+            None
+        };
+        let encoded = native.as_ref().map_or(encoded, |n| &n.doc);
         let policy = StagePolicy {
             is_dwg,
             allowed_invalid,
             encode_budget,
             expected: Some(doc),
             storage: storage.as_ref(),
+            native: native.as_ref(),
         };
         self.stage_with_policy(
             |writer| {
@@ -512,6 +524,8 @@ struct StagePolicy<'a> {
     /// Document being written, used to verify the DWG code page and restore synthesized R12 handles.
     expected: Option<&'a CadDocument>,
     storage: Option<&'a annotation_storage::Storage>,
+    /// Table roundtrip carriers the encoder left out of an R2010+ DWG.
+    native: Option<&'a table_roundtrip::Native>,
 }
 
 /// Only the immutable cad.open handle may publish an unchanged source snapshot.
@@ -595,6 +609,12 @@ fn stage_drawing_inner(
         if let (true, Some(expected)) = (policy.is_dwg, policy.expected) {
             fidelity::verify_code_page(expected, &reread)?;
             r12_handles::restore_synthesized_handles(expected, &mut reread);
+            // Undo the encoder's forms in reverse order of `stage`: the table
+            // carriers were left out last (from the annotation storage form),
+            // so they come back first.
+            if let Some(native) = policy.native {
+                native.align(expected, &mut reread)?;
+            }
             if let Some(storage) = policy.storage {
                 storage.align(expected, &mut reread)?;
             }
@@ -649,6 +669,7 @@ mod tests {
                 allowed_invalid: None,
                 encode_budget: None,
                 storage: None,
+                native: None,
                 expected: Some(&expected),
             };
             let err = stage_drawing_inner(
@@ -683,6 +704,7 @@ mod tests {
             encode_budget: Some(encode_budget),
             expected: None,
             storage: None,
+            native: None,
         };
         let _staged = stage_drawing_inner(
             &target,

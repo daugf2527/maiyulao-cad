@@ -35,6 +35,8 @@
   --color-good-soft: var(--good-soft);
   --color-bad: var(--bad);
   --color-bad-soft: var(--bad-soft);
+  /* Only for the icon of Claude. */
+  --color-claude: #d97757;
 }
 
 /* Black and white with cool greys. The logo's orange is the only accent; accent-ink is the same orange, readable as text. */
@@ -440,13 +442,45 @@
   .turns[aria-expanded='true'] > .lucide-chevron-down {
     rotate: 180deg;
   }
+  /* The row below a message (MessageTools.tsx). The one below the last answer always shows, and a finger cannot point. */
+  .message-tools {
+    height: var(--control);
+    margin-block: -4px;
+    opacity: 0;
+    transition: opacity 150ms ease-out;
+  }
+  /* The last icon ends where the message ends, and not its larger button. */
+  .message-tools-end {
+    margin-right: calc((11px - var(--control)) / 2);
+  }
+  .message:hover > .message-tools,
+  .message-tools:is([data-shown], :has(:focus-visible)) {
+    opacity: 1;
+  }
+  @media (pointer: coarse) {
+    .message-tools {
+      margin-block: 0;
+      opacity: 1;
+    }
+  }
+  /* Only an icon, without a ground. */
+  .control.quiet:is(:hover, :active):not(:disabled) {
+    background: none;
+  }
   /* Both icons are in the same place. The one that is off is small and turned away. */
   .turning {
     display: inline-grid;
+    /* The square is smaller than the arrow, which makes the cell as wide as itself. */
+    place-items: center;
   }
-  .turning > svg {
+  .turning > * {
     grid-area: 1 / 1;
     transition: scale 260ms var(--ease-fluid), rotate 260ms var(--ease-fluid), opacity 160ms ease-out;
+  }
+  /* These fill their whole box, and lucide leaves an edge free. At 12px they look as large as its icons of 14px. */
+  .ai-icon {
+    font-size: 12px;
+    pointer-events: none;
   }
   .turning > [data-off] {
     scale: 0.3;

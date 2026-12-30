@@ -12,7 +12,6 @@ import os
 import subprocess
 from pathlib import Path
 
-from cadpeek import _rust_core
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CRATE_ROOT = REPO_ROOT / "rust" / "cadpeek_rs"
@@ -24,17 +23,20 @@ def _compute_source_hash(crate_root: Path) -> str:
         p = crate_root / top
         if p.is_file():
             files.append((top, p))
-    src_dir = crate_root / "src"
-    for p in src_dir.rglob("*"):
-        if not p.is_file():
-            continue
-        if any(
-            part.startswith(".") or part == "target" or part.endswith("~") or part.endswith(".swp")
-            for part in p.relative_to(crate_root).parts
-        ):
-            continue
-        rel = p.relative_to(crate_root).as_posix()
-        files.append((rel, p))
+    for root, src_dir in (
+        (crate_root, crate_root / "src"),
+        (crate_root.parent, crate_root.parent / "plugins"),
+    ):
+        for p in src_dir.rglob("*"):
+            if not p.is_file():
+                continue
+            if any(
+                part.startswith(".") or part == "target" or part.endswith("~") or part.endswith(".swp")
+                for part in p.relative_to(root).parts
+            ):
+                continue
+            rel = p.relative_to(root).as_posix()
+            files.append((rel, p))
 
     crates_root = crate_root.parent / "crates"
     if crates_root.is_dir():
@@ -99,7 +101,24 @@ def _find_cli_binary() -> Path:
     return CRATE_ROOT / "target" / "release" / "maiyulao-cad"
 
 
+def test_plugin_only_change_updates_build_fingerprint(tmp_path: Path):
+    crate = tmp_path / "rust" / "cadpeek_rs"
+    crate.mkdir(parents=True)
+    plugin = crate.parent / "plugins" / "domains" / "example.rs"
+    plugin.parent.mkdir(parents=True)
+    original = _compute_source_hash(crate)
+    plugin.write_text("fn area() {}", encoding="utf-8")
+    first = _compute_source_hash(crate)
+    assert first != original
+    plugin.write_text("fn area() -> usize { 1 }", encoding="utf-8")
+    assert _compute_source_hash(crate) != first
+    plugin.rename(plugin.with_suffix(".rs.swp"))
+    assert _compute_source_hash(crate) == original
+
+
 def test_cli_pyo3_and_source_tree_build_id_match():
+    from cadpeek import _rust_core
+
     expected_src_hash = _compute_source_hash(CRATE_ROOT)
     expected_git_head = _read_git_head(CRATE_ROOT)
     expected_build_id = f"{expected_git_head[:12]}-{expected_src_hash[:16]}"

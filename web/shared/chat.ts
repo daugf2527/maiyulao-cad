@@ -46,6 +46,8 @@ export const ANTHROPIC = 'Anthropic'
 
 export type AiStatus = {
   state: 'ready' | 'missing' | 'signed-out'
+  /** Who pays: a plan of Claude, or the person for each use. Not known for another service or an older program. */
+  pays?: 'plan' | 'use'
   /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
   runsOn?: string
   /** What the person can choose from, as the AI program itself tells. Without a list there is no choice. */
@@ -54,9 +56,31 @@ export type AiStatus = {
   model?: string
 }
 
+/** The two ways to sign in. Both belong to the AI program, and the page never sees a password or a key. */
+export const SIGN_INS = ['plan', 'console'] as const
+export type SignIn = (typeof SIGN_INS)[number]
+
+/** What the person chose, for every browser on this computer. Never a password, a key or who is signed in. */
+export type AiSettings = {
+  /** The services that the person agreed to send to. */
+  agreed: string[]
+  search: boolean
+  model?: string
+  effort?: string
+}
+/** Only what changes. Null takes the choice back. */
+export type SettingsChange = { agree?: string; search?: boolean; model?: string; effort?: string | null }
+
+/** The page names this many of the questions before. The newest one that the helper knows is enough. */
+export const MAX_KEPT = 100
+
 export type Question = {
   /** Made by the page, one for each chat. */
   chat: string
+  /** Made by the page, a new one for each time that a question is sent. */
+  turn: string
+  /** The turns before this question that still count, oldest first. The AI remembers nothing of any other. */
+  after: string[]
   /** The service the person agreed to use for this question. */
   service: string
   question: string
@@ -79,7 +103,8 @@ export type ChatEvent =
   | { type: 'request'; request: Request }
   /** The AI does not wait for a reply any more, with or without one. */
   | { type: 'request-end'; id: string; reply?: Reply }
-  | { type: 'end'; problem?: ChatProblem }
+  /** `cost` is in US dollars, as the AI program estimates it. */
+  | { type: 'end'; problem?: ChatProblem; cost?: number }
 
 /** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */
 export type ChatProblem = { code: string; message: string; resetsAt?: number }

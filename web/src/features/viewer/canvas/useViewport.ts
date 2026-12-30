@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import type { Box, Drawing } from '../../../../shared/types'
 import { blankBox } from '../../../../shared/blankSheet'
+import { createRafThrottle } from '../../../lib/rafThrottle'
 import type { Units } from '../../../lib/types'
 import { glideTo, type Glide } from './glide'
 import { boxToSheet, carryView, fitRect, zoomAt, type Sheet, type Size, type View } from './view'
@@ -80,6 +81,13 @@ export function useViewport(drawing: Drawing, units?: Units) {
   useEffect(() => {
     const root = rootRef.current
     if (!root) return
+    let pending: { factor: number; at: { x: number; y: number } } | null = null
+    const flushWheel = createRafThrottle(() => {
+      const next = pending
+      pending = null
+      if (!next) return
+      setView((v) => v && zoomAt(v, next.at, next.factor, limits))
+    })
     const onWheel = (event: WheelEvent) => {
       event.preventDefault()
       const rect = root.getBoundingClientRect()
@@ -87,10 +95,14 @@ export function useViewport(drawing: Drawing, units?: Units) {
       const step = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY
       const speed = event.ctrlKey ? PINCH_SPEED : WHEEL_SPEED
       const factor = Math.exp(-Math.max(-160, Math.min(160, step)) * speed)
-      setView((v) => v && zoomAt(v, at, factor, limits))
+      pending = { factor: (pending?.factor ?? 1) * factor, at }
+      flushWheel.schedule()
     }
     root.addEventListener('wheel', onWheel, { passive: false })
-    return () => root.removeEventListener('wheel', onWheel)
+    return () => {
+      flushWheel.cancel()
+      root.removeEventListener('wheel', onWheel)
+    }
   }, [limits, setView])
 
   // Remembers where the view came to rest, so ZOOM can go back to it.

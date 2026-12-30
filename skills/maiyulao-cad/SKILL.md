@@ -1,9 +1,9 @@
 ---
 name: maiyulao-cad
-description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.4.0 (zero AutoCAD/ODA/Python required).
+description: Draw, edit, inspect, query, measure, render (PNG/JPEG/OCG-PDF/SVG/tiles/GeoJSON/DWG-split), audit (with AEC/MCAD/standards profiles), RANSAC-aligned diff, and annotate binary AutoCAD .dwg, .dxf, and .dst sheet sets using pure-Rust maiyulao-cad v13.5.0 (zero AutoCAD/ODA/Python required).
 ---
 
-# `maiyulao-cad` v13.4.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
+# `maiyulao-cad` v13.5.0 — Agent-Native CAD SOP (JS-First `cad_eval` + 7 Core CLI Verbs)
 
 > **Unified `CanonicalScene` / `RichSceneIR` Architecture + Default JS/TS Compiler MCP (`cad_eval`) + 7 Orthogonal CLI Primitives**: Zero-dependency pure-Rust **Eyes + Caliper + Calculator** for CAD (`.dwg` / `.dxf` / `.dst` / `.dws` / `.dwt`) with in-process JS/TS execution (zero Node.js), `ezpz` 2D constraint solver (`cad.sketch()`), `petgraph` parametric dependency graph (`cad.ir()`), `i_overlay` polygon offset/booleans, native binary `.dwg` output, and pluggable **AEC / TianZheng / MCAD PMI / Standards** vertical semantic packs.
 
@@ -174,11 +174,12 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier diff with `--auto-align` (RANSAC + Umeyama), `--with-axes`, `-o redline.jpg|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Markup / CLI JSON create & edit** | Review notes/clouds, or legacy file-based `--create plan.json` / `--edit ops.json`. |
 
-> **System & Shortcuts**: `eval` (in-process JS/TS CLI; use `eval --dts` for declarations), `doctor --json`, `mcp`. Hidden compatibility aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) remain supported.
+> **System & Shortcuts**: `eval` (in-process JS/TS CLI; use `eval --dts` for declarations), `doctor --json`, `mcp`. The 16 hidden legacy aliases (`crop`, `pdf`, `svg`, `tile`, `search`, `loops`, `stats`, `frames`, `health`, `batch`, `catalog-search`, `match-symbol`, `axes`, `cross-check`, `overlay-check`, `pmi`) were removed in v13.5.0: use `render` (`-o *.pdf|*.svg`, `--tiles`, `--split-frames`), `query --text`, `measure --loops`, `inspect <dir>`, `audit`, or `eval`.
 
 ## 4. MCP Profiles, Sandboxes & Context Persistence
 - **Default compiler server (1 tool)**: `maiyulao-cad mcp` exposes only **`cad_eval`**. Call `{"code":"return cad.dts();"}` for the full TypeScript declarations, or run `maiyulao-cad eval --dts` in CLI mode.
 - **No MCP profile switch**: do not use the retired `--profile` variants; the current server contract is the single `cad_eval` tool.
+- **API stability**: `cad.*` exports, CLI verbs and `cad_eval` follow the [API stability and deprecation policy](https://github.com/daugf2527/maiyulao-cad/blob/main/docs/api_stability.md). Deprecated APIs carry `@deprecated since X.Y.Z, removal N.0.0; use ...` in `cad.dts()`; migrate before that major release.
 - **External XREF Sandbox**: defaults to `SameDirOrSubdir`; pass `--allow-external-xrefs` for `AllowLocal`.
 - **Enterprise Standards**: `--standards <.dws|.dwt|.toml>` checks layer names, ACI colors, lineweights, text/dim styles.
 - **Autodesk `.dst` Sheet Sets**: native pure-Rust `.dst` reading links sheet numbers, titles, layouts, and callouts into `ProjectIR`.

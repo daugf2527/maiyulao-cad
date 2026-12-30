@@ -4,7 +4,9 @@
 # Pin version:
 #   $env:MAIYULAO_CAD_VERSION="v8.0.0"; irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
 param(
-    [switch]$SkipVerify
+    [switch]$SkipVerify,
+    # Skip the Start Menu shortcut to the double-click web viewer launcher (#892).
+    [switch]$NoShortcut
 )
 $ErrorActionPreference = "Stop"
 # Windows 7 / Server 2008 R2 PowerShell defaults to TLS 1.0; GitHub requires TLS 1.2+.
@@ -13,10 +15,19 @@ try {
 } catch {}
 
 $Repo = "daugf2527/maiyulao-cad"
-$FallbackVersion = "v13.3.0"
+$FallbackVersion = "v13.5.0"
 
 # Pinned official release SHA-256 checksums (prevents mirror tampering even when binaries come via mirrors)
 $BuiltinSha256 = @{
+    "v13.5.0" = @{
+        "maiyulao-cad-v13.5.0-android-aarch64.tar.gz" = "f37e2ba567f320a6aa8539167e0578d2052f75b50cc1932beb492793bbe0b8b7"
+        "maiyulao-cad-v13.5.0-darwin-arm64.tar.gz" = "0b36b4392776c748e0816344ebf7f51c467e9cff2198386165e62cf2f02a842e"
+        "maiyulao-cad-v13.5.0-darwin-x86_64.tar.gz" = "0b8beaa522b689395f6662a21cb0a6c9446c731e4e816f2b7e657c9b8f071459"
+        "maiyulao-cad-v13.5.0-linux-aarch64.tar.gz" = "2808b9b09243c87e237fed519895dcbb096f526d8ce0a9dd7bba06080c559be6"
+        "maiyulao-cad-v13.5.0-linux-x86_64.tar.gz" = "75a9b7e7f6f839c4f62b0043a97dabbe96a4c359ef81ed7950dd71f93bfacc79"
+        "maiyulao-cad-v13.5.0-windows-x86_64.zip" = "f8016454cc9305946f9c25488f83ac290ba5313684749edd82d9ad45a6cca611"
+        "maiyulao-cad-v13.5.0-windows-x86_64-win7.zip" = "0e7199efb401c02f1f72d8758b70b43e81efc86e930ccfa3eceb9f08795bab2c"
+    }
     "v13.3.0" = @{
         "maiyulao-cad-v13.3.0-android-aarch64.tar.gz" = "15e2654b78a1552eb012653321dc41c3b643575636e14250887d13dffe532bbd"
         "maiyulao-cad-v13.3.0-darwin-arm64.tar.gz" = "6ed6516077cf0782c02314361b2879b7750fadf9ef34a5f073e012f0c843feb0"
@@ -251,6 +262,30 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     [void][MaiyulaoCad.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$Result)
 }
 
+function Add-WebViewerShortcut {
+    # Start Menu entry for the launcher shipped in newer archives: it runs
+    # `maiyulao-cad.exe web --open [file]` in a visible console, so closing that window
+    # stops the viewer, and a .dwg/.dxf dropped on the shortcut opens directly.
+    param([string]$Dir)
+    $Launcher = Join-Path $Dir "Maiyulao-CAD-Web.cmd"
+    if (-not (Test-Path -LiteralPath $Launcher)) {
+        return $null
+    }
+    $Programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::Programs)
+    if (-not $Programs) {
+        return $null
+    }
+    $LinkPath = Join-Path $Programs "Maiyulao CAD Web Viewer.lnk"
+    $Shell = New-Object -ComObject WScript.Shell
+    $Link = $Shell.CreateShortcut($LinkPath)
+    $Link.TargetPath = $Launcher
+    $Link.WorkingDirectory = $Dir
+    $Link.IconLocation = (Join-Path $Dir "maiyulao-cad.exe") + ",0"
+    $Link.Description = "Open DWG/DXF drawings in the Maiyulao CAD web viewer"
+    $Link.Save()
+    return $LinkPath
+}
+
 function Add-UserPathEntry {
     param(
         [string]$Dir,
@@ -374,6 +409,17 @@ try {
     $BinPath = Join-Path $InstallDir "maiyulao-cad.exe"
     Write-Host "Installed to $BinPath"
     & $BinPath --version
+    if (-not $NoShortcut -and $env:MAIYULAO_NO_SHORTCUT -ne "1") {
+        try {
+            $LinkPath = Add-WebViewerShortcut -Dir $InstallDir
+            if ($LinkPath) {
+                Write-Host "Start Menu: $LinkPath (double-click, or drop a .dwg/.dxf on it)"
+            }
+        } catch {
+            Write-Warning "Could not create the Start Menu shortcut: $($_.Exception.Message)"
+        }
+    }
+    Write-Host "Web viewer: maiyulao-cad web --open [drawing.dwg]  (close the window or Ctrl+C to stop)"
 } finally {
     Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
 }

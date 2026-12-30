@@ -1,5 +1,5 @@
-import { createElement, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode, type Ref } from 'react'
-import { AtSignIcon, BoxIcon, ChevronDownIcon, GlobeIcon, LayersIcon, PaperclipIcon, PlusIcon, SlashIcon, SquarePenIcon, UploadIcon, XIcon } from 'lucide-react'
+import { createElement, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type Ref } from 'react'
+import { AtSignIcon, ChevronDownIcon, GlobeIcon, PaperclipIcon, PlusIcon, SlashIcon, SquarePenIcon } from 'lucide-react'
 import { MAX_QUESTION } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { count, lookUp } from '../../lib/format'
@@ -7,25 +7,24 @@ import { IconButton } from '../../ui/Buttons'
 import { fluidHeight } from '../../ui/fluidHeight'
 import { joinRefs } from '../../ui/joinRefs'
 import { tip } from '../../ui/tip'
+import { DropHint } from './DropHint'
 import { EffortSlider } from './EffortSlider'
 import { FileTray } from './FileRow'
 import { Glow } from './Glow'
-import { takeKeyboard } from './keyboard'
-import { isSame, MAX_MENTIONS, withMentions, type Mention } from './mentions'
+import { fitText, isComposing, takeKeyboard, takePaste } from './keyboard'
+import { Chip, MentionRow } from './MentionRow'
+import { isSame, KIND_ICONS, MAX_MENTIONS, withMentions, type Mention } from './mentions'
 import { PickList, type PickItem } from './PickList'
 import { SendButton } from './SendButton'
 import { matching, optionId, typedBefore, withQuestion } from './typed'
-import type { ModelChoice } from './useModel'
+import type { ModelChoice } from './modelChoice'
 import type { Files } from './useFiles'
 import { useExample } from './useExample'
 import { useNames } from './useNames'
-import { pastesFiles } from './readFile'
 
-const MAX_HEIGHT = 140
 const MAX_ROWS = 60
 const TAB = 'Tab'
 const ICON = 'size-3.5'
-const KIND_ICONS = { layer: LayersIcon, block: BoxIcon }
 
 type Opened = 'more' | 'model' | 'effort' | 'questions' | 'names'
 
@@ -88,9 +87,7 @@ export function Composer({
   const { names, loading } = useNames(docId, layout, list === 'names')
 
   useLayoutEffect(() => {
-    if (!box.current) return
-    box.current.style.height = '0'
-    box.current.style.height = `${Math.min(MAX_HEIGHT, window.innerHeight / 6, box.current.scrollHeight)}px`
+    if (box.current) fitText(box.current)
   }, [draft])
   useEffect(() => {
     // In the chat, a finger would only bring up the keyboard over the answer.
@@ -134,7 +131,7 @@ export function Composer({
 
   const items = ((): PickItem[] => {
     if (list === 'model') {
-      return models.map(({ id, name, isOlder }) => ({ id, name, note: isOlder ? ask.older : undefined, checked: id === model?.id, pick: () => choice.setModel(id) }))
+      return models.map(({ id, name, isOlder }) => ({ id, name, note: isOlder ? ask.older : undefined, checked: id === model?.id, pick: () => choice.change({ model: id }) }))
     }
     if (list === 'questions') {
       const all = Object.entries(ask.questions).map(([name, question]) => ({
@@ -147,7 +144,7 @@ export function Composer({
       return matching(left, query, MAX_ROWS).map((one) => ({
         id: `${one.kind} ${one.name}`,
         name: one.name,
-        icon: createElement(KIND_ICONS[one.kind], { className: 'size-3.5' }),
+        icon: createElement(KIND_ICONS[one.kind], { className: ICON }),
         note: `${ask.kinds[one.kind]} ${count(one.count ?? 0)}`,
         pick: () => mention({ kind: one.kind, name: one.name }),
       }))
@@ -157,7 +154,7 @@ export function Composer({
       { id: 'files', name: ask.addFiles, icon: <PaperclipIcon className={ICON} />, note: ask.fileKinds, pick: () => onPickFiles() },
       { id: 'names', name: ask.addNames, icon: <AtSignIcon className={ICON} />, note: '@', pick: () => open('names') },
       { id: 'questions', name: ask.addQuestion, icon: <SlashIcon className={ICON} />, note: '/', pick: () => open('questions') },
-      { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.setSearch(!search) },
+      { id: 'search', name: ask.steps.search, icon: <GlobeIcon className={ICON} />, checked: search, pick: () => choice.change({ search: !search }) },
       ...(onNew ? [{ id: 'new', name: ask.startNew, icon: <SquarePenIcon className={ICON} />, pick: onNew }] : []),
     ]
   })()
@@ -174,8 +171,7 @@ export function Composer({
   const effortName = effort ? (lookUp(ask.efforts, effort) ?? effort) : ask.defaultEffort
 
   const onKeyDown = (event: KeyboardEvent) => {
-    // Enter and Escape first belong to the Chinese input. Safari only tells so with the old key code.
-    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
+    if (isComposing(event)) return
     const { key } = event
     if (key === 'Escape') {
       event.stopPropagation()
@@ -231,34 +227,18 @@ export function Composer({
       onClick={() => !root.current?.contains(document.activeElement) && backToText()}
     >
       <Glow on={atMost} moving={focused || running} text={draft} />
-      {isOver && (
-        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-xl bg-raised font-medium text-accent-ink">
-          <span className="absolute inset-0 rounded-xl bg-accent-soft shadow-[inset_0_0_0_1px_var(--accent)]" />
-          <UploadIcon className="relative size-3.5" aria-hidden="true" /><span className="relative">{ask.dropFiles}</span>
-        </div>
-      )}
+      {isOver && <DropHint />}
       <div ref={fluidHeight} className="relative">
         <FileTray className="px-1.5 pt-1.5" files={files} onRemoved={backToText} />
-        {(mentions.length > 0 || search) && (
-          <div className="flex flex-wrap gap-1 px-1.5 pt-1.5">
-            {mentions.map((one) => (
-              <Chip
-                key={`${one.kind} ${one.name}`}
-                icon={createElement(KIND_ICONS[one.kind], { className: 'size-3' })}
-                name={one.name}
-                remove={ask.remove(one.name)}
-                onRemove={() => {
-                  onMentions(mentions.filter((other) => other !== one))
-                  backToText()
-                }}
-              />
-            ))}
-            {search && <Chip icon={<GlobeIcon className="size-3" />} name={ask.steps.search} hint={ask.searchOn} remove={ask.remove(ask.steps.search)} onRemove={() => {
-              choice.setSearch(false)
-              backToText()
-            }} />}
-          </div>
-        )}
+        <MentionRow mentions={mentions} onChange={(next) => {
+          onMentions(next)
+          backToText()
+        }}>
+          {search && <Chip icon={<GlobeIcon className="size-3" />} name={ask.steps.search} hint={ask.searchOn} remove={ask.remove(ask.steps.search)} onRemove={() => {
+            choice.change({ search: false })
+            backToText()
+          }} />}
+        </MentionRow>
       </div>
       <div className="relative">
         <textarea
@@ -282,12 +262,7 @@ export function Composer({
             setDismissed(null)
             setActive(0)
           }}
-          onPaste={(event) => {
-            const { clipboardData } = event
-            if (!pastesFiles(clipboardData.files, clipboardData.getData('text/plain'))) return
-            event.preventDefault()
-            files.add([...clipboardData.files])
-          }}
+          onPaste={(event) => takePaste(event, files.add)}
           onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
           onPointerDown={() => setOpened(null)}
         />
@@ -314,7 +289,7 @@ export function Composer({
         <span className="flex-1" />
         <SendButton running={running} ready={isComplete} onSend={onSend} onStop={onStop} />
       </div>
-      {list === 'effort' && model && <EffortSlider id={listId} efforts={model.efforts} effort={effort} onChange={choice.setEffort} place={place} />}
+      {list === 'effort' && model && <EffortSlider id={listId} efforts={model.efforts} effort={effort} onChange={(next) => choice.change({ effort: next ?? null })} place={place} />}
       {hasList && (
         <PickList
           id={listId}
@@ -327,15 +302,5 @@ export function Composer({
         />
       )}
     </div>
-  )
-}
-
-function Chip({ icon, name, hint = name, remove, onRemove }: { icon: ReactNode; name: string; hint?: string; remove: string; onRemove: () => void }) {
-  return (
-    <span className="pop flex h-(--control) max-w-full items-center gap-1.5 rounded-lg bg-(--press) pr-1 pl-2 text-xs text-body">
-      <span className="shrink-0 text-muted" aria-hidden="true">{icon}</span>
-      <span {...tip(hint)} className="max-w-36 truncate">{name}</span>
-      <button type="button" aria-label={remove} className="grid size-4.5 shrink-0 place-items-center rounded text-muted hover:bg-(--hover) hover:text-ink" onClick={onRemove}><XIcon className="size-3" /></button>
-    </span>
   )
 }

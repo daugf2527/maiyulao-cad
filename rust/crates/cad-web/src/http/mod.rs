@@ -123,6 +123,7 @@ impl ServerRuntime {
             drop(h.join());
         }
         self.app.store.clean_up();
+        self.app.backend.on_clear_docs();
     }
 
     pub fn shutdown_and_join(&mut self) {
@@ -378,6 +379,7 @@ fn handle_streaming_upload(
         match res {
             Ok(doc) if doc.bytes < len => {
                 ctx.app.store.remove_doc(&doc.id);
+                ctx.app.backend.on_doc_removed(&doc.file);
                 Err(WebError::bad_request("BAD_REQUEST", "Incomplete upload body."))
             }
             other => other,
