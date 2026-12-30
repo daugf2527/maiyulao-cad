@@ -60,7 +60,7 @@ def _indexed_labels(out_dir):
     return labels, manifest["indexed_labels"]
 
 
-def _viewport_sheet(tmp_path):
+def _viewport_sheet(tmp_path, add_model=None):
     (tmp_path / ".git").mkdir(exist_ok=True)  # Stop CAD context discovery at this fixture.
     doc = ezdxf.new("R2018", setup=True)
     doc.header["$INSUNITS"] = 4
@@ -74,6 +74,8 @@ def _viewport_sheet(tmp_path):
     msp.add_circle((25000, 9000), 500, dxfattribs=m)  # outside the viewport
     msp.add_text("NEAR_TXT", height=300, dxfattribs={**m, "insert": (2000, 2000)})
     msp.add_text("FAR_TXT", height=300, dxfattribs={**m, "insert": (21000, 2500)})
+    if add_model:
+        add_model(msp, m)
     lay = doc.layouts.new("SheetA")
     lay.page_setup(size=(420, 297), margins=(0, 0, 0, 0), units="mm")
     # The sheet border puts FAR_TXT's paper position (310, 125) on a generated tile.
@@ -109,6 +111,67 @@ def test_geojson_cuts_model_content_at_the_viewport_window(tmp_path):
     frames = [f for f in model if f["properties"].get("etype") == "LWPOLYLINE"]
     assert any(sorted(map(tuple, f["geometry"]["coordinates"][0]))[:1] == [(100.0, 100.0)]
                for f in frames), frames
+
+
+def _segments(geometry):
+    if geometry["type"] == "LineString":
+        paths = [geometry["coordinates"]]
+    else:
+        assert geometry["type"] == "MultiLineString", geometry
+        paths = geometry["coordinates"]
+    return [(a, b) for path in paths for a, b in zip(path, path[1:])]
+
+
+def _runs_along_window_right_edge(segments):
+    """A piece along x = 250 is the window's own edge, which the outline never draws."""
+    return any(abs(a[0] - VP[2]) < 1e-3 and abs(b[0] - VP[2]) < 1e-3
+               and (abs(a[1] - b[1]) > 1e-3) for a, b in segments)
+
+
+def test_geojson_cuts_closed_outlines_as_drawn_strokes(tmp_path):
+    def add_outlines(msp, m):
+        # Encloses the whole window (paper -100..400): nothing of it is drawn inside.
+        msp.add_lwpolyline([(-20000, -20000), (30000, -20000), (30000, 30000), (-20000, 30000)],
+                           close=True, dxfattribs=m)
+        # Paper (200..300, 120..180): its left, top and bottom sides show up to x = 250.
+        msp.add_lwpolyline([(10000, 2000), (20000, 2000), (20000, 8000), (10000, 8000)],
+                           close=True, dxfattribs=m)
+        # Paper centre (250, 150), radius 20: its left half shows.
+        msp.add_circle((15000, 5000), 2000, dxfattribs=m)
+
+    drawing = _viewport_sheet(tmp_path, add_outlines)
+    out_dir = _tiles(tmp_path, drawing, "SheetA", "geojson", "gj")
+    features = json.loads((out_dir / "features.geojson").read_text())["features"]
+    model = [f for f in features if f["properties"]["layer"] == "M"]
+    corners = {(VP[0], VP[1]), (VP[2], VP[1]), (VP[2], VP[3]), (VP[0], VP[3])}
+    for feature in model:
+        for x, y in _coords(feature["geometry"]):
+            assert VP[0] - EPS <= x <= VP[2] + EPS and VP[1] - EPS <= y <= VP[3] + EPS, feature
+            # Only the enclosing frame cut as a filled area would reach a window corner.
+            assert all(abs(x - cx) > 1e-3 or abs(y - cy) > 1e-3 for cx, cy in corners), feature
+
+    def outline(feature):
+        xs = [x for x, _ in _coords(feature["geometry"])]
+        ys = [y for _, y in _coords(feature["geometry"])]
+        return min(xs) > VP[0] + 100 and min(ys) > 100 and max(ys) < 200
+
+    rect = [f for f in model if f["properties"]["etype"] == "LWPOLYLINE" and outline(f)]
+    assert len(rect) == 1, model
+    assert rect[0]["properties"]["closed"] is True
+    segs = _segments(rect[0]["geometry"])
+    length = sum(((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5 for a, b in segs)
+    assert length == pytest.approx(50 + 60 + 50, abs=1e-3), segs
+    assert not _runs_along_window_right_edge(segs), segs
+    assert min(x for a, b in segs for x in (a[0], b[0])) == pytest.approx(200.0, abs=1e-3)
+
+    circles = [f for f in model if f["properties"]["etype"] == "CIRCLE"]
+    assert len(circles) == 1, model  # the far circle outside the window stays gone
+    assert circles[0]["properties"]["radius"] == pytest.approx(20.0)  # paper mm, as unclipped
+    segs = _segments(circles[0]["geometry"])
+    assert segs and not _runs_along_window_right_edge(segs), segs
+    for x, y in (p for s in segs for p in s):
+        assert ((x - 250) ** 2 + (y - 150) ** 2) ** 0.5 == pytest.approx(20.0, abs=1e-3)
+        assert x <= VP[2] + EPS
 
 
 def test_tiles_index_skips_labels_outside_the_viewport_window(tmp_path):
@@ -167,3 +230,4 @@ def test_unclipped_model_space_is_exported_whole(tmp_path):
     line = [f for f in features if f["geometry"]["type"] == "LineString"]
     assert line and line[0]["geometry"]["coordinates"] == [[-50000, 5000], [50000, 5000]]
     assert "FAR_TXT" in _texts(features)
+

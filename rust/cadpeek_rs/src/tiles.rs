@@ -2498,8 +2498,18 @@ fn circle_ring(center: [f64; 2], radius: f64) -> Option<Vec<[f64; 2]>> {
     )
 }
 
+fn paths_geom(paths: &[Vec<[f64; 2]>]) -> Option<GeoGeom<'_>> {
+    match paths {
+        [] => None,
+        [path] => Some(GeoGeom::LineString { coordinates: path }),
+        _ => Some(GeoGeom::MultiLineString { coordinates: GeoLines::Paths(paths) }),
+    }
+}
+
 /// The feature left of a primitive its clip chain cuts (issue #1251), in output coordinates;
-/// `None` when nothing of it is visible.
+/// `None` when nothing of it is visible. A cut closed polyline or circle keeps the `etype`,
+/// `closed` and `radius` of its source entity, while its geometry is the stroke pieces the tiles
+/// draw, as `LineString`/`MultiLineString`.
 fn clipped_feature<'a>(
     prim: &RichPrimitive,
     shape: &'a Shape,
@@ -2507,19 +2517,13 @@ fn clipped_feature<'a>(
     r4: impl Fn(f64) -> f64,
 ) -> Option<GeoFeature<'a>> {
     let (geometry, etype, closed, radius) = match (prim, shape) {
-        (RichPrimitive::StrokePolyline { .. }, Shape::Areas(a)) => {
-            (area_geom(a)?, "LWPOLYLINE", Some(true), None)
+        (RichPrimitive::StrokePolyline { pts, closed, .. }, Shape::Paths(p)) => {
+            let closed = *closed && pts.len() >= 3;
+            let etype = if closed { "LWPOLYLINE" } else { "POLYLINE" };
+            (paths_geom(p)?, etype, Some(closed), None)
         }
-        (RichPrimitive::StrokePolyline { .. }, Shape::Paths(p)) => {
-            let geometry = match p.as_slice() {
-                [] => return None,
-                [path] => GeoGeom::LineString { coordinates: path },
-                _ => GeoGeom::MultiLineString { coordinates: GeoLines::Paths(p) },
-            };
-            (geometry, "POLYLINE", Some(false), None)
-        }
-        (RichPrimitive::Circle { radius, .. }, Shape::Areas(a)) => {
-            (area_geom(a)?, "CIRCLE", None, Some(r4(*radius)))
+        (RichPrimitive::Circle { radius, .. }, Shape::Paths(p)) => {
+            (paths_geom(p)?, "CIRCLE", None, Some(r4(*radius)))
         }
         (RichPrimitive::FilledContours { .. }, Shape::Areas(a)) => (area_geom(a)?, "HATCH", None, None),
         (RichPrimitive::StrokeSegments(_), Shape::Segments(s)) if !s.is_empty() => {
@@ -2665,15 +2669,19 @@ fn export_ir_to_geojson(
                 .count();
             break;
         }
-        if matches!(prim, RichPrimitive::StrokeSegments(d) if d.segments.len() > MAX_GEOJSON_SEGMENTS) {
-            truncated_segment_features += 1;
-        }
+        let truncated =
+            matches!(prim, RichPrimitive::StrokeSegments(d) if d.segments.len() > MAX_GEOJSON_SEGMENTS);
         if let Visible::Pieces(shape) = clip.primitive(prim) {
             let shape = shape.map(&to_xy);
             if let Some(feat) = clipped_feature(prim, &shape, layer_of(prim.style_id()), r4) {
                 write_feat(&mut count, &feat)?;
+                // A feature clipped away entirely was not exported, so it was not truncated.
+                truncated_segment_features += usize::from(truncated);
             }
             continue;
+        }
+        if truncated {
+            truncated_segment_features += 1;
         }
         match prim {
             RichPrimitive::StrokePolyline {

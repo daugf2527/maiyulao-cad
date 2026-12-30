@@ -9,6 +9,10 @@
 //! inverted region keeps what lies outside. Lines and areas are cut exactly with `geo`'s boolean
 //! operations (`i_overlay`); points are tested boundary-inclusive. A region with fewer than three
 //! finite vertices does not clip, as the raster mask builder skips it.
+//!
+//! What is cut follows what the tiles paint: a closed polyline or a circle is a stroked outline,
+//! so it is cut as the closed path it draws, and only a fill (`FilledContours`) is cut as an area.
+//! Cutting an outline as an area would export the region's own edges as if they were drawn.
 
 use std::cell::OnceCell;
 
@@ -135,13 +139,13 @@ impl<'a> ClipView<'a> {
         };
         match prim {
             RichPrimitive::StrokePolyline { pts, closed, .. } if *closed && pts.len() >= 3 => {
-                self.areas(clip_id, &[vec![pts.clone()]]).map(Shape::Areas)
+                self.outline(clip_id, pts)
             }
             RichPrimitive::StrokePolyline { pts, .. } => {
                 self.lines(clip_id, std::slice::from_ref(pts)).map(Shape::Paths)
             }
             RichPrimitive::Circle { center, radius, .. } => match super::circle_ring(*center, *radius) {
-                Some(ring) => self.areas(clip_id, &[vec![ring]]).map(Shape::Areas),
+                Some(ring) => self.outline(clip_id, &ring),
                 None => Visible::Whole,
             },
             RichPrimitive::StrokeSegments(data) => {
@@ -181,6 +185,19 @@ impl<'a> ClipView<'a> {
                 area.shape.intersects(&pt)
             }
         })
+    }
+
+    /// Visible pieces of a closed outline (a closed polyline, a circle's ring). The tiles stroke
+    /// it without filling it, so it is cut as its closed path: an outline that encloses the whole
+    /// region shows nothing, and no piece ever runs along the region's edge.
+    pub(super) fn outline(&self, clip_id: Option<u32>, ring: &[[f64; 2]]) -> Visible<Shape> {
+        let mut path = ring.to_vec();
+        if let (Some(&first), Some(&last)) = (path.first(), path.last()) {
+            if first != last {
+                path.push(first);
+            }
+        }
+        self.lines(clip_id, std::slice::from_ref(&path)).map(Shape::Paths)
     }
 
     /// Visible pieces of open polylines, each split wherever it leaves the visible area.
@@ -465,6 +482,75 @@ mod tests {
             Shape::Segments(vec![[[-1.0, 0.0], [1.0, 0.0]], [[1.0, 0.0], [2.0, 1.0]]]).map(keep_right),
             Shape::Segments(vec![[[2.0, 0.0], [4.0, 1.0]]])
         );
+    }
+
+    /// Segments of the visible pieces of an outline, asserting it came back cut.
+    fn cut_segments(visible: Visible<Shape>) -> Vec<[[f64; 2]; 2]> {
+        let Visible::Pieces(Shape::Paths(pieces)) = visible else {
+            panic!("the outline crosses the region edge and must come back as cut paths");
+        };
+        pieces.iter().flat_map(|p| p.windows(2).map(|w| [w[0], w[1]])).collect()
+    }
+
+    fn seg_len(s: &[[f64; 2]; 2]) -> f64 {
+        (s[1][0] - s[0][0]).hypot(s[1][1] - s[0][1])
+    }
+
+    /// Whether some non-degenerate piece runs along the vertical line `x`: an edge that is
+    /// never drawn, as an outline cut like a filled area would gain.
+    fn runs_along_x(segs: &[[[f64; 2]; 2]], x: f64) -> bool {
+        segs.iter()
+            .any(|s| seg_len(s) > TOL && (s[0][0] - x).abs() < TOL && (s[1][0] - x).abs() < TOL)
+    }
+
+    #[test]
+    fn closed_outlines_are_cut_as_strokes_never_filled() {
+        let regions = [
+            region(square(0.0, 0.0, 10.0, 10.0), false, None),
+            region(square(0.0, 0.0, 10.0, 10.0), true, None),
+        ];
+        let view = ClipView::new(&regions);
+        let hidden = Visible::Pieces(Shape::Paths(Vec::new()));
+        // A frame around the whole window draws nothing inside it, so it shows nothing there;
+        // behind an inverted region it lies wholly in the kept outside.
+        let frame = square(-5.0, -5.0, 15.0, 15.0);
+        assert_eq!(view.outline(Some(0), &frame), hidden);
+        assert_eq!(view.outline(Some(1), &frame), Visible::Whole);
+        // An outline inside the window is whole (it keeps its own Polygon export), and gone
+        // behind the inverted region; an already closed ring behaves like an open one.
+        let mut inner = square(2.0, 2.0, 3.0, 3.0);
+        assert_eq!(view.outline(Some(0), &inner), Visible::Whole);
+        inner.push(inner[0]);
+        assert_eq!(view.outline(Some(0), &inner), Visible::Whole);
+        assert_eq!(view.outline(Some(1), &inner), hidden);
+        // Across the right edge only the three drawn sides survive on each side of x = 10,
+        // 5 + 6 + 5 long, and no piece runs along the window edge.
+        let across = square(5.0, 2.0, 15.0, 8.0);
+        for (clip_id, lo, hi) in [(Some(0), 5.0, 10.0), (Some(1), 10.0, 15.0)] {
+            let segs = cut_segments(view.outline(clip_id, &across));
+            let length: f64 = segs.iter().map(seg_len).sum();
+            assert!((length - 16.0).abs() < TOL, "{clip_id:?}: {segs:?}");
+            assert!(!runs_along_x(&segs, 10.0), "{clip_id:?}: {segs:?}");
+            for p in segs.iter().flatten() {
+                assert!((lo - TOL..=hi + TOL).contains(&p[0]), "{clip_id:?}: {segs:?}");
+            }
+        }
+        // A circle is routed through the same stroke cut: half its ring, never its chord.
+        let circle = |radius: f64| RichPrimitive::Circle {
+            center: [10.0, 5.0],
+            radius,
+            style: crate::rich_ir::StyleId(0),
+            width_mul: 1.0,
+            force_solid: false,
+            clip_id: Some(0),
+        };
+        let segs = cut_segments(view.primitive(&circle(2.0)));
+        assert!(!segs.is_empty());
+        assert!(!runs_along_x(&segs, 10.0), "{segs:?}");
+        for p in segs.iter().flatten() {
+            assert!(p[0] <= 10.0 + TOL, "{segs:?}");
+        }
+        assert_eq!(view.primitive(&circle(50.0)), hidden);
     }
 
     #[test]
