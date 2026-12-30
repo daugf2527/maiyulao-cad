@@ -342,10 +342,11 @@ fn is_column_or_shaft_layer_lexicon(layer: &str) -> bool {
         return false;
     }
     let up = layer.to_ascii_uppercase();
-    let hit = up.contains("COL")
-        || up.contains("PILLAR")
-        || up.contains("SHAFT")
-        || up.contains("DUCT")
+    // A duct or air terminal is not a structural penetration. Require an
+    // explicit shaft/column token or an overriding project rule.
+    let hit = up.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
+        matches!(word, "COL" | "COLS" | "COLUMN" | "COLUMNS" | "PILLAR" | "PILLARS" | "SHAFT" | "SHAFTS")
+    })
         || layer.contains('柱')
         || layer.contains("管井")
         || layer.contains("风井");
@@ -360,7 +361,8 @@ fn is_non_wall_layer_lexicon(layer: &str) -> bool {
         return false;
     }
     let up = layer.to_ascii_uppercase();
-    let hit = up.contains("AXIS")
+    let hit = up.split(|c: char| !c.is_ascii_alphabetic()).any(|word| matches!(word, "DUCT" | "DUCTS"))
+        || up.contains("AXIS")
         || up.contains("AXES")
         || up.contains("GRID")
         || up.contains("DOTE")
@@ -438,8 +440,12 @@ pub fn classify_entity_role(
                     crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_axis");
                     return EntityRole::AxisGridline;
                 }
+                "symbol" | "door_swing" | "door_swing_symbol" => {
+                    crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_symbol");
+                    return EntityRole::NonWall;
+                }
                 "non_wall" | "ignore" | "furniture" | "table" | "schedule" | "annotation"
-                | "dim" | "text" | "border" => {
+                | "dim" | "text" | "border" | "joint" => {
                     crate::rule_telemetry::record_hit("takeoff_defaults.semantic_layer_non_wall");
                     return EntityRole::NonWall;
                 }

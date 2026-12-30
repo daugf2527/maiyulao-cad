@@ -646,10 +646,14 @@ pub(super) fn compute_strict_containment_depths_budgeted(
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&a, &b| nodes[b].area.total_cmp(&nodes[a].area));
 
-    let items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = (0..k)
+    // A parent must have strictly larger area, even when its box matches.
+    // Index that monotone condition so entire subtrees can be discarded.
+    type ParentBox = GeomWithData<Rectangle<[f64; 3]>, usize>;
+    let items: Vec<ParentBox> = (0..k)
         .map(|i| {
             let b = nodes[i].bbox;
-            GeomWithData::new(Rectangle::from_corners([b[0], b[1]], [b[2], b[3]]), i)
+            let a = nodes[i].area;
+            GeomWithData::new(Rectangle::from_corners([b[0], b[1], a], [b[2], b[3], a]), i)
         })
         .collect();
     let tree = RTree::bulk_load(items);
@@ -658,12 +662,12 @@ pub(super) fn compute_strict_containment_depths_budgeted(
     // is actually queried as a candidate parent).
     let mut outer_edge_trees: Vec<Option<EdgeRTree>> = vec![None; k];
     let mut depths = vec![0usize; k];
-    struct PossibleParent([f64; 4], f64);
-    impl rstar::SelectionFunction<GeomWithData<Rectangle<[f64; 2]>, usize>> for PossibleParent {
-        fn should_unpack_parent(&self, env: &AABB<[f64; 2]>) -> bool {
-            let [x0, y0] = env.lower();
-            let [x1, y1] = env.upper();
-            bbox_contained_in(self.0, [x0, y0, x1, y1], self.1)
+    struct PossibleParent([f64; 4], f64, f64);
+    impl rstar::SelectionFunction<ParentBox> for PossibleParent {
+        fn should_unpack_parent(&self, env: &AABB<[f64; 3]>) -> bool {
+            let [x0, y0, _] = env.lower();
+            let [x1, y1, max_area] = env.upper();
+            max_area > self.2 && bbox_contained_in(self.0, [x0, y0, x1, y1], self.1)
         }
     }
     let mut cands: Vec<usize> = Vec::new();
@@ -686,7 +690,7 @@ pub(super) fn compute_strict_containment_depths_budgeted(
         let area_i = nodes[i].area;
         cands.clear();
         let mut step_visits = 0u64;
-        for cand in tree.locate_with_selection_function(PossibleParent(bi, eps)) {
+        for cand in tree.locate_with_selection_function(PossibleParent(bi, eps, area_i)) {
             visits += 1;
             step_visits += 1;
             let j = cand.data;
@@ -710,6 +714,7 @@ pub(super) fn compute_strict_containment_depths_budgeted(
                 depths[b]
                     .cmp(&depths[a])
                     .then_with(|| nodes[a].area.total_cmp(&nodes[b].area))
+                    .then_with(|| a.cmp(&b))
             });
         }
         for &j in &cands {
@@ -1441,19 +1446,16 @@ pub(super) fn partitioned_area_with_identity(
         }
         (result, local, duplicates, #[cfg(any(test, feature = "test-probes"))] detail)
     };
-    let results: Vec<_> = if !budget.loop_work.is_active() && comps.len() >= 2 && input_count >= 128 {
-        let request = cad_kernel::request_ctx::RequestContext::capture();
-        cad_runtime::compute_pool::run_in_compute_pool(|| {
-            comps.into_par_iter().map(|comp| request.run(|| eval_comp(comp))).collect()
-        })
-    } else {
-        comps.into_iter().map(eval_comp).collect()
-    };
+    // Even the implicit work ceiling and the curve point allowance are shared.
+    // Costs depend on nesting and cannot be reserved from a bbox alone. Admit
+    // components in source order. Same-depth jobs still run in parallel once
+    // overlay_groups has reserved their cost in order.
+    let results = comps.into_iter().map(eval_comp);
     let mut total_net = 0.0_f64;
     let mut total_gross = 0.0_f64;
     let mut total_shapes = 0usize;
     let mut used_curve_discretization = false;
-    let incomplete = results.iter().any(|r| r.0.is_none());
+    let mut incomplete = false;
     #[cfg(any(test, feature = "test-probes"))]
     let mut trace = trace;
     for entry in results {
@@ -1465,7 +1467,10 @@ pub(super) fn partitioned_area_with_identity(
             map.extend(entry.2);
         }
         stats.merge(entry.1, 1.);
-        let Some((net, gross, cnt, curved_bool)) = entry.0 else { continue };
+        let Some((net, gross, cnt, curved_bool)) = entry.0 else {
+            incomplete = true;
+            continue;
+        };
         total_net += net;
         total_gross += gross;
         total_shapes += cnt;
@@ -1551,9 +1556,15 @@ pub(super) fn contours_by_depth_budgeted<'a>(
     eps_len: f64,
     loop_budget: Option<&overlay_budget::LoopWorkBudget>,
 ) -> Option<Vec<Vec<&'a ContourNode>>> {
-    if unique.len() > 1000 { crate::cad_trace!("area.nesting", "nodes" => unique.len()); }
+    if unique.len() > 1000 {
+        crate::cad_trace!("area.nesting", "nodes" => unique.len(),
+            "work_used" => loop_budget.map(|lb| lb.work_used()));
+    }
     let depths = compute_strict_containment_depths_budgeted(unique, eps_len, loop_budget)?;
-    if unique.len() > 1000 { crate::cad_trace!("area.nested", "nodes" => unique.len()); }
+    if unique.len() > 1000 {
+        crate::cad_trace!("area.nested", "nodes" => unique.len(),
+            "work_used" => loop_budget.map(|lb| lb.work_used()));
+    }
     let max_depth = depths.iter().copied().max().unwrap_or(0);
     let mut by_depth = vec![Vec::new(); max_depth + 1];
     for (node, depth) in unique.iter().zip(depths) {
@@ -1664,6 +1675,19 @@ pub fn compute_closed_loops_with_gap_tol<'a>(
     gap_tol_opt: Option<f64>,
 ) -> std::borrow::Cow<'a, LoopOverlaySummary> {
     measure_geometry(scene, layers, bbox_filter, gap_tol_opt, false, false, false)
+}
+
+/// Use the request budget for layer unions. Never populate the whole-scene cache.
+pub fn compute_layer_areas(
+    scene: &NormalizedScene,
+    layers: &[String],
+    bbox: Option<[f64; 4]>,
+    nonplot: bool,
+    occluded: bool,
+) -> LoopOverlaySummary {
+    compute_closed_loops_with_all_opts_budgeted(
+        scene, layers, bbox, None, nonplot, occluded, LoopWork::LayersOnly,
+    )
 }
 
 pub fn compute_closed_loops_with_all_opts<'a>(
@@ -1822,6 +1846,7 @@ pub struct CollectedSceneAreaInputs<'a> {
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
         if r.starts_with("invalid_plot_paper_units") {
             reasons.push(r.clone());
@@ -2386,6 +2411,7 @@ pub fn collect_scene_area_inputs<'a, 's, 'b: 's>(
 
 pub(super) enum LoopWork {
     Whole,
+    LayersOnly,
     Reserved { layers: bool, plan: Option<stitch::LinePlan> },
     WithLayers,
     NativePaper(Vec<usize>),
@@ -2441,8 +2467,7 @@ struct CompletedSpace {
     budget: spline_nodes::SamplingBudget,
     raw_loops: Vec<RawLoopWorld>,
     aliases: FxHashMap<usize, usize>,
-    net_space: f64,
-    overlay_curved: bool,
+    whole: Option<(f64, bool)>,
 }
 
 struct AreaReportScope<'a> {
@@ -2658,9 +2683,11 @@ impl LayerTotals {
                     ));
                 }
             }
-        } else if inputs.len() == 1 && inputs.values().next().is_some_and(|v| v.len() == whole_len) {
+        } else if let Some((net, curved)) = space.whole.filter(|_| {
+            inputs.len() == 1 && inputs.values().next().is_some_and(|v| v.len() == whole_len)
+        }) {
             if let Some((key, _)) = inputs.into_iter().next() {
-                self.accumulate(key, space.net_space * inv_scale2, space.overlay_curved);
+                self.accumulate(key, net * inv_scale2, curved);
             }
             return;
         }
@@ -2732,7 +2759,9 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     #[cfg(not(test))]
     let overlay_budget = OverlayBudget::default();
     let native_paper = matches!(work, LoopWork::NativePaper(_));
-    let compute_per_layer = native_paper || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
+    let layers_only = matches!(work, LoopWork::LayersOnly);
+    let compute_per_layer = native_paper || layers_only
+        || matches!(work, LoopWork::WithLayers | LoopWork::Reserved { layers: true, .. });
     let reserved = matches!(work, LoopWork::Reserved { .. });
     let norm_bbox = bbox_filter.map(normalize_bbox);
     let cont_axes = norm_bbox.map(bbox_axis_eps);
@@ -2847,7 +2876,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
-    let mut used_curve_approx = false;
+    let mut used_curve_approx = scene.projection_errors.iter().any(|r| r.starts_with("helix_"));
     let mut trace_overlay_calls = 0usize;
     let mut clip_area = None;
 
@@ -3122,8 +3151,18 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
         // Only the prefix belongs to the whole space. Independent layer reconstructions
         // may overlap it and must never contribute to the whole-space union or row IDs.
+        if layers_only {
+            // Keep the shared noding and exact contours, but do not compute or
+            // cache a cross-layer union. A single layer still needs its own solve.
+            completed_spaces.push(CompletedSpace {
+                scale, deferred, all_overlay_inputs, by_layer_inputs, bounds, budget,
+                raw_loops: Vec::new(), aliases: FxHashMap::default(), whole: None,
+            });
+            continue;
+        }
         let whole_len = all_overlay_inputs.len();
         crate::cad_trace!("area.before_overlay",
+            "work_used" => overlay_budget.loop_work.work_used(),
             "contours" => whole_len,
             "layers" => by_layer_inputs.len(),
             "deferred_layers" => deferred.is_some(),
@@ -3180,7 +3219,8 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
                 )
             };
         overlay_error.merge(space_error, inv_scale);
-        crate::cad_trace!("area.after_overlay", "incomplete" => incomplete);
+        crate::cad_trace!("area.after_overlay", "incomplete" => incomplete,
+            "work_used" => overlay_budget.loop_work.work_used());
         trace_overlay_calls += 1;
         used_curve_approx |= overlay_curved;
         let world_net = net_space * inv_scale2;
@@ -3216,7 +3256,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         }
         let space = CompletedSpace {
             scale, deferred, all_overlay_inputs, by_layer_inputs,
-            bounds, budget, raw_loops, aliases, net_space, overlay_curved,
+            bounds, budget, raw_loops, aliases, whole: Some((net_space, overlay_curved)),
         };
         if compute_per_layer {
             completed_spaces.push(space);
@@ -3233,20 +3273,24 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     }
     for (_space_idx, mut space) in completed_spaces.into_iter().enumerate() {
         if !any_area_degraded && !overlay_budget.loop_work.is_exceeded() {
-            if !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model") {
+            if let Some((net_space, _)) = space.whole.filter(|_| {
+                !scene.model_clips.is_empty() && scene.is_model_space
+            }) {
                 clip_area = Some(if clip_area.is_some() || space.scale != 1.0 {
                     Err("multiple_model_spaces")
                 } else {
                     source::clip_area(
                         scene, &space.all_overlay_inputs,
                         space.raw_loops.iter().map(|r| (r.inputs.clone(), &r.origins)),
-                        space.net_space, &layer_budget,
+                        net_space, &layer_budget,
                     )
                 });
             }
             layer_totals.collect(&mut space, &scope, &layer_budget);
         }
-        space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
+        if !layers_only {
+            space.publish(&scope, &mut rows, &mut ring_buffer, _space_idx);
+        }
     }
 
     if overlay_budget.loop_work.is_cancelled() || layer_budget.loop_work.is_cancelled()
@@ -3283,8 +3327,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         partial_reasons.push(lb_reason);
     }
     if overlay_budget.exhausted() {
-        // Which component runs first depends on Rayon scheduling. Do not
-        // expose schedule-dependent partial sums or estimated precision.
+        // A partial conic overlay cannot certify the total or its precision.
         any_area_degraded = true;
         any_incomplete = true;
         total_gross_area = 0.;
@@ -3331,7 +3374,11 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         } else {
             AreaCertainty::Exact
         };
-        (Some(total_net_area), Some(total_gross_area), None, None, certainty)
+        if layers_only {
+            (None, None, None, None, AreaCertainty::Unavailable)
+        } else {
+            (Some(total_net_area), Some(total_gross_area), None, None, certainty)
+        }
     };
     if !incomplete_layers.is_empty() && !any_area_degraded {
         let mut counts = std::collections::BTreeMap::new();
@@ -3362,6 +3409,8 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
 
     crate::cad_trace!(
         "area.loops_summary",
+        "layers_only" => layers_only,
+        "work_used" => layer_budget.loop_work.work_used(),
         "compute_per_layer" => compute_per_layer,
         "open_segs" => open_segments_processed,
         "restitch_layers" => trace_per_layer_restitch_layers,
@@ -3371,14 +3420,14 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
         "degraded" => degraded
     );
 
-    let work = if overlay_budget.loop_work.is_active() || overlay_budget.loop_work.is_exceeded()
-        || layer_budget.loop_work.is_exceeded()
+    let work = if !loop_budget_tripped
+        && (overlay_budget.loop_work.is_active() || layer_budget.loop_work.is_exceeded())
     {
         &layer_budget.loop_work
     } else {
         &overlay_budget.loop_work
     };
-    let loop_work_used = work.is_active().then(|| work.work_used());
+    let loop_work_used = (work.is_active() || work.is_exceeded()).then(|| work.work_used());
     let loop_work_limit = if layer_budget.loop_work.is_exceeded() {
         layer_budget.loop_work.work_limit()
     } else {

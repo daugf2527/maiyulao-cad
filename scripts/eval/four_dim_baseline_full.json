@@ -1,0 +1,42 @@
+{
+  "schema": 2,
+  "mode": "full",
+  "corpus_sha": "b3687f526e1d51a689ef070fbde667e1e830ba38",
+  "source_run_id": 52499351643,
+  "source_commit": "8a98cd79d7453b8890fc4ffca322b6b803827d72",
+  "env": {
+    "profile": "release",
+    "runner_class": "github-hosted",
+    "observed_wall_s": 2534.62
+  },
+  "note": "Seeded from nightly run 52499351643 (546 files). perf_budgets intentionally unset until first clean 8c16g release baseline run.",
+  "ratchet_floors": {
+    "draw": 326,
+    "render": 549,
+    "takeoff": 609,
+    "pdf-dwg": 494,
+    "perf": 24
+  },
+  "ratchet_ceilings": {
+    "draw": {
+      "diff": 63,
+      "refused": 6
+    },
+    "render": {
+      "diff": 3,
+      "refused": 0
+    },
+    "takeoff": {
+      "diff": 5,
+      "refused": 0
+    },
+    "pdf-dwg": {
+      "diff": 406,
+      "refused": 0
+    },
+    "perf": {
+      "diff": 0,
+      "refused": 0
+    }
+  }
+}

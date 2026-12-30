@@ -127,7 +127,7 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
 
 
 # Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
-# ``actions: read`` is granted only to jobs that consume artifacts of *another*
+# ``actions: read`` is granted only to the release CI gate and jobs consuming artifacts of another
 # release.yml run (REST ``GET /actions/runs/{id}[/artifacts]`` and
 # ``actions/download-artifact`` with ``run-id`` + ``github-token``), which GitHub
 # documents as requiring a token with ``actions:read``.
@@ -137,6 +137,7 @@ ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
         "publish-recovered-arm": {"contents": "write", "id-token": "write"},
         "publish-pypi": {"contents": "read", "id-token": "write"},
         "publish-recovered-python": {"contents": "read", "id-token": "write"},
+        "release-ci": {"contents": "read", "actions": "read"},
         "resolve-reuse": {"contents": "read", "actions": "read"},
         "reuse-verified-artifacts": {"contents": "read", "actions": "read"},
         "reuse-macos-arm64": {"contents": "read", "actions": "read"},
@@ -151,7 +152,11 @@ ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
         "merge": {"contents": "read", "packages": "write"},
     },
     "ci.yml": {},
-    "nightly.yml": {},
+    "nightly.yml": {
+        # Only on schedule/workflow_dispatch (never pull_request): peter-evans/create-pull-request
+        # opens a manual-merge ratchet proposal branch and PR from the nightly report artifact.
+        "ratchet-propose": {"contents": "write", "pull-requests": "write"},
+    },
 }
 
 READ_ONLY_PERMISSIONS = {"contents": "read"}
@@ -211,11 +216,11 @@ def _release_workflow() -> dict:
     return yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
 
 
-def test_actions_read_is_granted_only_to_cross_run_artifact_consumers() -> None:
-    """Every job holding ``actions: read`` must actually read another run's artifacts, and nothing else may hold it."""
+def test_actions_read_is_granted_only_to_ci_gate_and_cross_run_artifact_consumers() -> None:
+    """Every job holding ``actions: read`` must actually inspect CI runs or read cross-run artifacts."""
     jobs = _release_workflow()["jobs"]
     holders = {j for j, cfg in jobs.items() if (cfg.get("permissions") or {}).get("actions")}
-    assert holders == {"resolve-reuse", "reuse-verified-artifacts", "reuse-macos-arm64"}
+    assert holders == {"release-ci", "resolve-reuse", "reuse-verified-artifacts", "reuse-macos-arm64"}
     for job_id in holders:
         perms = jobs[job_id]["permissions"]
         assert perms["actions"] == "read", f"{job_id} must never get actions: {perms['actions']}"
@@ -228,6 +233,9 @@ def test_actions_read_is_granted_only_to_cross_run_artifact_consumers() -> None:
             for st in steps
         )
         runs_api = any("/actions/runs/" in str(st.get("run", "")) for st in steps)
+        if job_id == "release-ci":
+            assert any("release_ci_gate.py verify-release" in str(st.get("run", "")) for st in steps)
+            continue
         assert cross_run_download or runs_api, f"{job_id} holds actions: read without any cross-run artifact access"
 
 

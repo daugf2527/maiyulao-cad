@@ -325,6 +325,16 @@ pub(super) fn disjoint_area_floor(nodes: &[&ContourNode]) -> f64 {
 }
 
 pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, false)
+}
+
+/// The complete same-depth union is at least as large as its largest input.
+/// This lower bound does not hold after clipping to a viewport.
+pub(super) fn union_overlay_steps(nodes: &[&ContourNode]) -> OverlaySampling {
+    overlay_plan(nodes, true)
+}
+
+fn overlay_plan(nodes: &[&ContourNode], whole_union: bool) -> OverlaySampling {
     let max_area = nodes.iter().map(|n| n.area).fold(0.0, f64::max);
     let conic_area: f64 = nodes
         .iter()
@@ -358,9 +368,20 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
     // The area lost to n chords is bounded by |det| * angle^3 / (12 n^2).
     // Allocate n proportional to the cube root of that coefficient, retaining
     // the same total area tolerance even for short arcs on very large circles.
-    if count > MAX_OVERLAY_CONIC_POINTS && max_area > 0.0 && weight.is_finite() && weight > 0.0 {
-        let area_floor = disjoint_area_floor(nodes).max(max_area);
+    let oversized = count > MAX_OVERLAY_CONIC_POINTS;
+    if (oversized || whole_union) && max_area.is_finite() && max_area > 0.0
+        && weight.is_finite() && weight > 0.0
+    {
+        // Two overlapping inputs cannot improve on the largest area.
+        let area_floor = if oversized || nodes.len() > 2 {
+            disjoint_area_floor(nodes).max(max_area)
+        } else {
+            max_area
+        };
         let factor = (weight / (12.0 * AREA_REL_ERROR * area_floor)).sqrt();
+        if !factor.is_finite() || factor <= 0. {
+            return plan;
+        }
         plan.weighted = Some(factor);
         plan.estimated = plan.total_samples(nodes);
         if plan.estimated > MAX_OVERLAY_CONIC_POINTS {
@@ -374,7 +395,8 @@ pub(super) fn compute_level_overlay_steps(nodes: &[&ContourNode]) -> OverlaySamp
                         }).take(4).collect::<Vec<_>>())))).collect::<Vec<_>>());
         }
         crate::cad_trace!("area.adaptive_sampling", "nodes" => nodes.len(),
-            "uniform_points" => count, "weighted_points" => weight * factor);
+            "uniform_points" => count, "weighted_points" => plan.estimated,
+            "area_floor" => area_floor, "conic_allowance" => area_floor * AREA_REL_ERROR);
     }
     plan
 }
@@ -840,7 +862,9 @@ fn resolve_model_scene_for_ps(
     doc: &CadDocument,
     scene_ps: &NormalizedScene,
 ) -> Result<Arc<NormalizedScene>, CadError> {
-    if let Some(sc) = try_cached_model_scene(doc, scene_ps) {
+    let model = crate::model_layout_name(doc)
+        .ok_or_else(|| CadError::invalid_args("Missing model space layout"))?;
+    if let Some(sc) = try_cached_model_scene(doc, scene_ps, &model) {
         return Ok(sc);
     }
     let parent_path_opt = (!scene_ps.path.is_empty()).then(|| Path::new(scene_ps.path.as_str()));
@@ -851,23 +875,30 @@ fn resolve_model_scene_for_ps(
         build_scene_with_references(
             doc,
             parent_path_opt,
-            "Model",
+            &model,
             false,
-            &default_shx_dirs(),
+            &[],
             &model_xrefs,
         )
         .map_err(|e| CadError::from_message(&e))?,
     ))
 }
 
-fn try_cached_model_scene(doc: &CadDocument, scene_ps: &NormalizedScene) -> Option<Arc<NormalizedScene>> {
+fn try_cached_model_scene(
+    doc: &CadDocument, scene_ps: &NormalizedScene, model: &str,
+) -> Option<Arc<NormalizedScene>> {
     if scene_ps.path.is_empty() || doc.block_records.iter().any(crate::fidelity_ext::is_xref_block) {
         return None;
     }
-    if !Path::new(&scene_ps.path).is_file() {
+    // A single-page PDF snapshot has an empty Model placeholder. Never cache it
+    // as the first page when measuring independent sheets in the same process.
+    let path = Path::new(&scene_ps.path);
+    if !path.is_file() || (path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+        && doc.model_space_entities().next().is_none())
+    {
         return None;
     }
-    load_or_build_scene_with_rotate(&scene_ps.path, "Model", false).ok()
+    load_or_build_scene_with_rotate(&scene_ps.path, model, false).ok()
 }
 
 struct VpCullInput<'a> {
@@ -1005,7 +1036,7 @@ pub fn paperspace_measure_with_opts(
     };
     let area_scale = s_mult * s_mult;
     let paper_units = resolve_space_units(doc, raw_layout);
-    let model_units = resolve_space_units(doc, "Model");
+    let model_units = resolve_drawing_units(doc);
 
     // Locate layout entities & collect viewport clip-boundary handles so clip definitions don't pollute `paper`.
     let layer_states = crate::build_layer_states(doc);
@@ -1557,9 +1588,8 @@ pub fn extract_closed_loops_with_opts(
         let layer_states = crate::build_layer_states(doc);
         crate::resolve_measure_layout_with_reason(doc, layout, &layer_states)?
     };
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
     let scene = load_scene_snapshot(path, &effective_layout, auto_rotate, Some((&cached_doc, version)))?;
-    let mut res = if is_paperspace {
+    let mut res = if !scene.is_model_space {
         let (bd, native) = paperspace_measure_with_opts(
             &cached_doc.doc,
             &effective_layout,
@@ -1772,11 +1802,11 @@ fn collect_layout_viewports(
     canon_layers: &HashMap<String, String>,
     raw_layout: &str,
 ) -> Result<Vec<PaperViewportDescriptor>, crate::CadError> {
-    if raw_layout.eq_ignore_ascii_case("Model") {
+    let (_, block, raw_ents, _) =
+        crate::resolve_active_layout(doc, raw_layout, layer_states).map_err(crate::CadError::runtime)?;
+    if Some(block) == crate::model_block_handle(doc) {
         return Ok(Vec::new());
     }
-    let (_, _, raw_ents, _) =
-        crate::resolve_active_layout(doc, raw_layout, layer_states).map_err(crate::CadError::runtime)?;
     let mut out = Vec::new();
     for e in raw_ents {
         let EntityType::Viewport(vp_box) = e else {
@@ -1844,16 +1874,15 @@ pub fn extract_paperspace_viewports(
     let layer_states = crate::build_layer_states(doc);
     let canon_layers = build_layer_canon_map(doc);
     if layout.eq_ignore_ascii_case("all") {
-        let (_, _, _, summaries) =
-            crate::resolve_active_layout(doc, "Model", &layer_states).map_err(crate::CadError::runtime)?;
+        let model = crate::model_block_handle(doc);
         let mut all = Vec::new();
-        for s in summaries {
-            if !s.name.eq_ignore_ascii_case("Model") {
+        for (raw_name, block) in crate::collect_layouts(doc) {
+            if Some(block) != model {
                 all.extend(collect_layout_viewports(
                     doc,
                     &layer_states,
                     &canon_layers,
-                    &s.name,
+                    &raw_name,
                 )?);
             }
         }
@@ -1892,6 +1921,21 @@ mod tests {
         let h = l.handle;
         doc.layers.add(l).unwrap();
         h
+    }
+
+    #[test]
+    fn paper_model_scene_ignores_unused_shx_styles() {
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        let mut style = acadrust::tables::TextStyle::new("UNUSED");
+        style.font_file = "unused_model_1077.shx".into();
+        doc.text_styles.add(style).unwrap();
+
+        // No file path forces a fresh model scene for the paper-space measurement.
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert!(model.missing_shx_fonts.is_empty(), "{:?}", model.missing_shx_fonts);
+        assert!(paper.missing_shx_fonts.is_empty());
     }
 
     #[test]
@@ -1966,6 +2010,44 @@ mod tests {
             let reg = evaluate_clipped_model_region(&unculled, &[clip_model], false);
             assert!((reg.net_area.unwrap() - entry.model.total_net_area.unwrap()).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn paper_named_model_keeps_its_viewport_bound_to_the_model_record() {
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 100., 50.);
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.width = 120.;
+        vp.height = 80.;
+        vp.view_height = 80.;
+        vp.view_center = acadrust::Vector3::new(50., 25., 0.);
+        doc.add_paper_space_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+
+        // Simulate a missing reverse link: only LAYOUT identifies its owning record.
+        let model = doc.block_records.get_mut("*Model_Space").unwrap();
+        model.layout = Handle::NULL;
+        for obj in doc.objects.values_mut() {
+            if let acadrust::objects::ObjectType::Layout(layout) = obj {
+                layout.name = if layout.block_record == model.handle { "Modelo" } else { "Model" }.into();
+            }
+        }
+        doc.header.show_model_space = false;
+        let states = crate::build_layer_states(&doc);
+        let (name, reason, active) = crate::resolve_measure_layout_with_reason(&doc, "auto", &states).unwrap();
+        assert_eq!(name, "Modelo");
+        assert_eq!(reason, "measure_defaults_to_model_space");
+        assert_eq!(active.as_deref(), Some("Model"));
+        assert!(crate::resolve_measure_layout_with_reason(&doc, "missing", &states).is_err());
+
+        let paper = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        assert!(!paper.is_model_space);
+        assert_eq!(paper.units.units_source, "plot_settings");
+        let (bd, _) = paperspace_measure_with_opts(&doc, "Model", &paper, &Default::default()).unwrap();
+        assert_eq!(bd.viewports.len(), 1);
+        assert_eq!(bd.model_visible_union.total_net_area, Some(5000.));
+        assert_eq!(bd.model_visible_union.units_source, "insunits");
+        assert_eq!(extract_paperspace_viewports(&doc, "all").unwrap().len(), 1);
     }
 
     #[test]
