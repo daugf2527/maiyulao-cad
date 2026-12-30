@@ -290,7 +290,7 @@ fn collect_block_def_postorder(
                     value: m.value.clone(),
                     height: m.height,
                     width: m.rectangle_width,
-                    rotation_deg: m.rotation.to_degrees().rem_euclid(360.0),
+                    rotation_deg: cad_kernel::mtext_rotation_deg(m),
                 });
             }
             EntityType::Ellipse(el) => {
@@ -427,5 +427,45 @@ mod tests {
         assert_eq!(serialized[0]["entities"][0]["type"], "circle");
         assert_eq!(serialized[1]["entities"][0]["type"], "line");
         assert_eq!(serialized[1]["entities"][1]["type"], "insert");
+    }
+
+    fn mtext_rotation_in_block(rotation_deg: f64, axis: Option<Vector3>) -> f64 {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("NOTE_BLK");
+        br.handle = doc.allocate_handle();
+        doc.block_records.add(br).expect("add block");
+        let mut m = acadrust::entities::MText::new();
+        m.value = "NOTE".into();
+        m.height = 2.5;
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis;
+        let h = doc.add_entity(EntityType::MText(Box::new(m))).expect("add mtext");
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&id| id != h);
+        }
+        doc.block_records.get_mut("NOTE_BLK").expect("block").entity_handles.push(h);
+        let defs = extract_referenced_block_definitions(&doc, &["NOTE_BLK".to_string()]);
+        let json = serde_json::to_value(&defs).expect("serialize block defs");
+        assert_eq!(json[0]["entities"][0]["type"], "mtext");
+        json[0]["entities"][0]["rotation_deg"].as_f64().expect("rotation_deg")
+    }
+
+    #[test]
+    fn block_mtext_reports_the_loaded_dwg_direction() {
+        // A DWG MTEXT stores its baseline only as the X axis; `rotation` stays 0.
+        let (s, c) = 30_f64.to_radians().sin_cos();
+        let got = mtext_rotation_in_block(0.0, Some(Vector3::new(c, s, 0.0)));
+        assert!((got - 30.0).abs() < 1e-9, "{got}");
+        // A negative axis angle is reported in [0, 360).
+        let got = mtext_rotation_in_block(0.0, Some(Vector3::new(0.0, -1.0, 0.0)));
+        assert!((got - 270.0).abs() < 1e-9, "{got}");
+    }
+
+    #[test]
+    fn block_mtext_without_an_axis_keeps_the_angle() {
+        let got = mtext_rotation_in_block(-30.0, None);
+        assert!((got - 330.0).abs() < 1e-9, "{got}");
+        let got = mtext_rotation_in_block(45.0, Some(Vector3::new(0.0, 0.0, 0.0)));
+        assert!((got - 45.0).abs() < 1e-9, "{got}");
     }
 }

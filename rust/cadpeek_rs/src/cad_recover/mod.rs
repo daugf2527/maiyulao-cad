@@ -1382,6 +1382,7 @@ mod tests {
             stroked_text_suspected: true,
             unsupported_shadings: 0,
             unsupported_patterns: 0,
+            skipped_unmapped_glyphs: 0,
             approximate_clips: 0,
             scale_ratio: None,
             scale_source: "uncalibrated",
@@ -1585,6 +1586,61 @@ mod tests {
         for h in &hex_set(&glyphs) {
             assert_eq!(ends_after.get(h), ends_before.get(h), "glyph stroke {h} rewritten");
         }
+    }
+
+    /// A horizontal 3600 and a vertical 4800 exploded dimension whose vertical label is an MTEXT
+    /// whose baseline is given by `rotation_deg` and the DWG X axis `axis`.
+    fn recover_with_vertical_mtext_label(rotation_deg: f64, axis: Option<Vector3>) -> usize {
+        use acadrust::entities::{MText, Solid, Text};
+        let s = 1.0_f64 / 20.0_f64;
+        let mut doc = CadDocument::new();
+        let arrow = |d: &mut CadDocument, pts: [[f64; 2]; 3]| {
+            let v = |p: [f64; 2]| Vector3::new(p[0] * s, p[1] * s, 0.0);
+            d.add_entity(EntityType::Solid(Solid::new(v(pts[0]), v(pts[1]), v(pts[2]), v(pts[2]))))
+                .unwrap();
+        };
+        add_line(&mut doc, [0.0, -100.0 * s], [0.0, -720.0 * s]);
+        add_line(&mut doc, [3600.0 * s, -100.0 * s], [3600.0 * s, -720.0 * s]);
+        arrow(&mut doc, [[0.0, -600.0], [220.0, -560.0], [220.0, -640.0]]);
+        arrow(&mut doc, [[3600.0, -600.0], [3380.0, -560.0], [3380.0, -640.0]]);
+        add_line(&mut doc, [220.0 * s, -600.0 * s], [3380.0 * s, -600.0 * s]);
+        let mut t = Text::with_value("3600", Vector3::new(1600.0 * s, -540.0 * s, 0.0));
+        t.height = 130.0 * s;
+        doc.add_entity(EntityType::Text(t)).unwrap();
+
+        add_line(&mut doc, [-100.0 * s, 0.0], [-720.0 * s, 0.0]);
+        add_line(&mut doc, [-100.0 * s, 4800.0 * s], [-720.0 * s, 4800.0 * s]);
+        arrow(&mut doc, [[-600.0, 0.0], [-560.0, 220.0], [-640.0, 220.0]]);
+        arrow(&mut doc, [[-600.0, 4800.0], [-560.0, 4580.0], [-640.0, 4580.0]]);
+        add_line(&mut doc, [-600.0 * s, 220.0 * s], [-600.0 * s, 4580.0 * s]);
+        // Same label centre as the vertical TEXT in the test above.
+        let mut m = MText::new();
+        m.value = "4800".into();
+        m.height = 130.0 * s;
+        m.insertion_point = Vector3::new(-485.0 * s, 2250.8 * s, 0.0);
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis;
+        doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+        run_structural_recovery(&mut doc, &mut Recovery::default(), false, &HashSet::new()).dimensions_recovered
+    }
+
+    #[test]
+    fn exploded_dimensions_read_the_loaded_direction_of_mtext_labels() {
+        // DXF angle and DWG X axis describe the same vertical label: both must pair up.
+        let by_angle = recover_with_vertical_mtext_label(90.0, None);
+        let by_axis = recover_with_vertical_mtext_label(0.0, Some(Vector3::new(0.0, 1.0, 0.0)));
+        let by_reversed_axis = recover_with_vertical_mtext_label(0.0, Some(Vector3::new(0.0, -1.0, 0.0)));
+        assert_eq!(by_angle, 2);
+        assert_eq!(by_axis, by_angle);
+        assert_eq!(by_reversed_axis, by_angle);
+
+        // A DWG label turned 45 degrees is neither along the vertical dimension nor horizontal.
+        // Reading the zero `rotation` field instead would have paired it as horizontal text.
+        let (s, c) = 45_f64.to_radians().sin_cos();
+        let skewed = recover_with_vertical_mtext_label(0.0, Some(Vector3::new(c, s, 0.0)));
+        assert!(skewed < by_axis, "skewed={skewed} by_axis={by_axis}");
+        // The angle is the fallback only when the axis carries no direction.
+        assert_eq!(recover_with_vertical_mtext_label(90.0, Some(Vector3::new(0.0, 0.0, 0.0))), by_angle);
     }
 
     #[test]

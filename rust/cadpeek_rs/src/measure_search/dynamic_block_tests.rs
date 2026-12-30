@@ -848,3 +848,77 @@ fn block_record_tag_names_a_parent_found_only_by_its_owner() {
         assert!(batch.iter().all(|info| info.canonical_block_name == "Parent"));
     }
 }
+
+#[test]
+fn block_rows_follow_the_record_space_when_a_paper_layout_is_named_model() {
+    // A paper layout may carry the name "Model" while the model layout is renamed; the
+    // space is decided by the block record, and dynamic rows still group by their parent.
+    let mut doc = CadDocument::new();
+    for (name, anonymous) in [("Door", false), ("*U1", true), ("*U2", true), ("*U3", true)] {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = anonymous;
+        doc.block_records.add(record).unwrap();
+    }
+    let definition = doc.block_records.get("Door").unwrap().handle;
+    let tagged = |name: &str, x: f64| {
+        let mut insert = Insert::new(name, Vector3::new(x, 0.0, 0.0));
+        let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+        tag.add_value(XDataValue::Handle(definition));
+        insert.common.extended_data.add_record(tag);
+        EntityType::Insert(insert)
+    };
+    doc.add_paper_space_entity(tagged("*U1", 0.0)).unwrap();
+    doc.add_paper_space_entity(tagged("*U2", 10.0)).unwrap();
+    // An untagged *U name proves nothing: it stays its own static row.
+    doc.add_paper_space_entity(EntityType::Insert(Insert::new("*U3", Vector3::new(20.0, 0.0, 0.0))))
+        .unwrap();
+    doc.add_entity(tagged("*U1", 0.0)).unwrap();
+
+    let model = doc.block_records.get("*Model_Space").unwrap().handle;
+    let mut paper_name = None;
+    for obj in doc.objects.values_mut() {
+        if let ObjectType::Layout(layout) = obj {
+            if layout.block_record == model {
+                layout.name = "Modelo".into();
+            } else if paper_name.is_none() {
+                layout.name = "Model".into();
+                paper_name = Some(layout.block_record);
+            }
+        }
+    }
+    assert!(paper_name.is_some(), "fixture needs a paper layout");
+
+    let rows = |layout: &str| {
+        let scene = scene_ir::build_normalized_scene(&doc, layout, &[]).unwrap();
+        let scope = QuantityScope {
+            effective_layout: layout,
+            layer_set: &HashSet::new(),
+            norm_region: None,
+            include_nonplot_layers: false,
+            include_occluded: false,
+        };
+        let mut rows: Vec<_> = collect_quantities(&scene, &scope, None, Some("blocks"))
+            .unwrap()
+            .by_block
+            .into_iter()
+            .map(|r| (r.block, r.canonical_block, r.count, r.dynamic_count))
+            .collect();
+        rows.sort();
+        (scene.is_model_space, rows)
+    };
+
+    let (is_model, paper) = rows("Model");
+    assert!(!is_model, "a paper layout named Model is still paper space");
+    assert_eq!(
+        paper,
+        vec![
+            ("*U3".to_owned(), None, 1, 0),
+            ("Door".to_owned(), Some("Door".to_owned()), 2, 2),
+        ]
+    );
+
+    let (is_model, model_rows) = rows("Modelo");
+    assert!(is_model, "the renamed model layout is model space");
+    assert_eq!(model_rows, vec![("Door".to_owned(), Some("Door".to_owned()), 1, 1)]);
+}

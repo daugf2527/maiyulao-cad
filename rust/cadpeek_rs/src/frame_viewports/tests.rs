@@ -93,6 +93,7 @@ fn split_frames_paper_viewports_keep_model_and_isolate_sheets() {
             None,
             None,
             false,
+            None,
         )
         .unwrap();
         assert_eq!(result.items.len(), 2);
