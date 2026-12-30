@@ -1,6 +1,6 @@
 //! Simple linetypes for wide polylines. Uniform widths use the backend's
 //! dashed stroke. Tapers need the gaps cut before the outline is filled.
-use super::{LwPolyline, Mat4, RichBuildCtx, StyleId};
+use super::{LwPolyline, Mat4, RichBuildCtx, StyleId, THIN_WIDTH};
 use crate::render::{resolve_linetype_pattern, DashPattern, LinetypeScaleCtx};
 use acadrust::Vector3;
 use WideDashFallback::{CutBudget, PatternUnresolved};
@@ -45,7 +45,7 @@ type Vertex = (f64, f64, f64, f64);
 /// Width belongs to the outgoing segment, so the final vertex of an open
 /// polyline may have no width even when all its segments are identical.
 pub(super) fn stroke_width(lp: &LwPolyline, dashed: bool) -> f64 {
-    if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+    if lp.constant_width.is_finite() && lp.constant_width.abs() > THIN_WIDTH {
         return lp.constant_width.abs();
     }
     if !dashed || !lp.constant_width.is_finite() || lp.vertices.len() < 2 {
@@ -54,7 +54,7 @@ pub(super) fn stroke_width(lp: &LwPolyline, dashed: bool) -> f64 {
     let n = lp.vertices.len() - usize::from(!lp.is_closed);
     let width = lp.vertices[0].start_width.abs();
     if width.is_finite()
-        && width > 1e-6
+        && width > THIN_WIDTH
         && lp.vertices[..n]
             .iter()
             .all(|v| v.start_width.abs() == width && v.end_width.abs() == width)

@@ -155,7 +155,7 @@ fn path_dispatched_methods_read_the_layout_passed_to_open() {
                 query: doc.query({ count_only: true }).active_layout,
                 audit: doc.audit().audit.active_layout,
                 render: doc.render("paper.png").layout,
-                note: doc.note("noted.dxf", [{ x: 10, y: 10, message: "CHECK" }]).target_layout,
+                note: doc.annotate("noted.dxf", [{ x: 10, y: 10, message: "CHECK" }]).target_layout,
             },
         };
         "#,

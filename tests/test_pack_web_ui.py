@@ -194,5 +194,37 @@ class TestPackWebUiNegative(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", blob, len(pwu.PACK_MAGIC))[0], len(entries))
 
 
+
+WORKFLOW = REPO_ROOT / ".github/workflows/ci.yml"
+PACK_CHECK_CMD = "python3 scripts/ci/pack_web_ui.py --check"
+
+
+def _static_gates_runs_unconditionally(text: str, cmd: str) -> bool:
+    """`static-gates` 作业无 `if:` 且其脚本里有 `cmd` 这一整行。"""
+    if "\n  static-gates:" not in text:
+        return False
+    static = text.split("\n  static-gates:", 1)[1].split("\n  changes:", 1)[0]
+    return "if:" not in static and any(line.strip() == cmd for line in static.splitlines())
+
+
+class TestPackWebUiCiWiring(unittest.TestCase):
+    """与主干同改 `static-gates` 时的合并冲突若只保留一侧（`--theirs`）会悄悄丢掉本门禁。"""
+
+    def test_ci_runs_pack_check_unconditionally(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertTrue(_static_gates_runs_unconditionally(text, PACK_CHECK_CMD))
+
+    def test_dropped_or_gated_pack_check_is_detected(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        dropped = "\n".join(l for l in text.splitlines() if l.strip() != PACK_CHECK_CMD)
+        self.assertFalse(_static_gates_runs_unconditionally(dropped, PACK_CHECK_CMD))
+        gated = text.replace(
+            "\n  static-gates:\n", "\n  static-gates:\n    if: github.event_name == push\n", 1
+        )
+        self.assertFalse(_static_gates_runs_unconditionally(gated, PACK_CHECK_CMD))
+        # 被注释掉或改成只打印的同名片段不算接线。
+        commented = text.replace(PACK_CHECK_CMD, "# " + PACK_CHECK_CMD, 1)
+        self.assertFalse(_static_gates_runs_unconditionally(commented, PACK_CHECK_CMD))
+
 if __name__ == "__main__":
     unittest.main()

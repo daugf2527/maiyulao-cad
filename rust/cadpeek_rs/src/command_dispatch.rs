@@ -1759,8 +1759,6 @@ pub enum RenderRoute {
     Pdf,
     Svg,
     Raster,
-    /// `render <in>.pdf -o <out>.dwg|.dxf`: materialize exactly one whole PDF page as a drawing.
-    PdfImport(PdfImportPage),
 }
 
 /// The one PDF page a PDF to CAD import writes, resolved strictly from `--layout`.
@@ -1940,48 +1938,6 @@ pub fn validate_render_format_for_ext(
 }
 
 impl<'a> RenderRequest<'a> {
-    /// A PDF to CAD import converts one whole page with no crop and no raster styling, so every
-    /// option it cannot honour is refused before anything is written, never silently dropped.
-    fn validate_pdf_import(&self) -> Result<PdfImportPage, CadError> {
-        if self.bbox.is_some() || self.norm.is_some() {
-            return Err(CadError::invalid_args(
-                "PDF to CAD import (.dwg/.dxf output) converts the whole page and does not crop; \
-                 omit --bbox/--norm, or render a cropped image, .pdf or .svg instead",
-            ));
-        }
-        let unsupported = [
-            (self.source.is_some(), "--source"),
-            (self.preview, "--preview"),
-            (self.tiles, "--tiles"),
-            (self.split_frames, "--split-frames"),
-            (self.export_cad_dir.is_some(), "--export-cad-dir"),
-            (self.plot, "--plot"),
-            (self.stb_layers.is_some(), "--stb-layers"),
-            (!self.layers.is_empty(), "--layer"),
-            (self.format.is_some(), "--format"),
-            (self.labels_json.is_some(), "--labels-json"),
-            (self.grid, "--grid"),
-            (self.ctb.is_some(), "--ctb"),
-            (self.font.is_some(), "--font"),
-            (self.shx_dir.is_some(), "--shx-dir"),
-            (self.epsg.is_some(), "--epsg"),
-            (self.ctx.context.is_some(), "--context"),
-            (self.ctx.save_context, "--save-context"),
-        ];
-        let refused: Vec<&str> = unsupported
-            .iter()
-            .filter(|(set, _)| *set)
-            .map(|(_, flag)| *flag)
-            .collect();
-        if !refused.is_empty() {
-            return Err(CadError::invalid_args(format!(
-                "PDF to CAD import (.dwg/.dxf output) does not support {}; omit them",
-                refused.join(", ")
-            )));
-        }
-        PdfImportPage::parse(self.layout)
-    }
-
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         if self.file.trim().is_empty() {
@@ -2021,7 +1977,10 @@ impl<'a> RenderRequest<'a> {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
         if is_pdf_to_cad(self.file, self.out) {
-            return self.validate_pdf_import().map(RenderRoute::PdfImport);
+            return Err(CadError::invalid_args(
+                "PDF to CAD import moved to `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>` \
+                 (defaults: --mode recover, useSourceIdentity=true). Use `render` for .jpg/.png/.pdf/.svg output.",
+            ));
         }
         if self.source.is_some() {
             return Ok(RenderRoute::Source);
@@ -3430,7 +3389,7 @@ mod tests {
     }
 
     #[test]
-    fn pdf_to_cad_render_routes_to_import_and_refuses_unhonoured_options() {
+    fn pdf_to_cad_render_rejects_and_points_to_import_pdf() {
         assert!(is_pdf_to_cad("in.PDF", "out.dwg"));
         assert!(is_pdf_to_cad("dir/in.pdf", "out.DXF"));
         assert!(!is_pdf_to_cad("in.pdf", "out.pdf"));
@@ -3442,52 +3401,26 @@ mod tests {
         req.file = "pages.pdf";
         for out in ["result.dwg", "result.dxf"] {
             req.out = out;
-            req.layout = "auto";
-            assert_eq!(
-                req.validate_and_route().unwrap(),
-                RenderRoute::PdfImport(PdfImportPage { page: 1, auto: true })
-            );
-            req.layout = "Page 2";
-            assert_eq!(
-                req.validate_and_route().unwrap(),
-                RenderRoute::PdfImport(PdfImportPage { page: 2, auto: false })
-            );
-            for bad in ["Page 0", "Page X", "all"] {
-                req.layout = bad;
-                assert_eq!(req.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
-            }
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs);
+            assert!(err.to_string().contains("import-pdf"), "{err}");
         }
 
-        // A region is refused instead of being dropped while the whole page is written.
+        // Control: an invalid norm still keeps its own typed error ahead of routing,
+        // and raster rendering of the same PDF stays valid.
         let mut region = sample_render_req();
         region.file = "pages.pdf";
         region.out = "result.dwg";
-        region.layout = "Page 2";
-        region.bbox = Some((0.0, 0.0, 1.0, 1.0));
-        let err = region.validate_and_route().unwrap_err();
-        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
-        assert!(err.to_string().contains("does not crop"), "{err}");
-        region.bbox = None;
-        region.norm = Some((0.0, 0.0, 0.1, 0.1));
-        assert!(region.validate_and_route().unwrap_err().to_string().contains("does not crop"));
-        // An invalid norm keeps its own typed error ahead of routing.
         region.norm = Some((1.5, 0.0, 0.2, 0.2));
         assert_eq!(region.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidBBox);
 
         let layers = ["A-WALL".to_owned()];
         let mut opts = sample_render_req();
         opts.file = "pages.pdf";
-        opts.out = "result.dxf";
+        opts.out = "page.png";
         opts.layers = &layers[..];
         opts.grid = true;
         opts.format = Some("png");
-        let err = opts.validate_and_route().unwrap_err();
-        assert_eq!(err.code(), CadErrorCode::InvalidArgs);
-        let msg = err.to_string();
-        assert!(msg.contains("--layer") && msg.contains("--grid") && msg.contains("--format"), "{msg}");
-
-        // Control: the same options stay valid for a raster render of the same PDF.
-        opts.out = "page.png";
         assert_eq!(opts.validate_and_route().unwrap(), RenderRoute::Raster);
     }
 

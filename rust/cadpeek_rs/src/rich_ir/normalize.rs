@@ -26,6 +26,7 @@ use super::{
     explode_bridge, linetype, raster_vpclip, ClipRegion, GradientFillMeta, HatchTilingLine,
     ResolvedColor, RichBuildOptions,
     RichFillRule, RichPrimitive, RichSceneIR, SortOrderIndex, StyleEntry, StyleId, StyleTable,
+    THIN_WIDTH,
 };
 use crate::fidelity_ext::{resolve_xrefs_rs, ResolvedXref};
 use crate::hatch_table::{
@@ -60,10 +61,13 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+mod thin_segments;
 
 // ============================================================================
 // Shared Layout Preparation & Framing (eliminates 4x duplicate framing passes)
@@ -707,16 +711,29 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     if lp.constant_width.is_nan() {
         return None;
     }
-    if lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6 {
+    if lp.constant_width.is_finite() && lp.constant_width.abs() > THIN_WIDTH {
         return Some(lp.constant_width.abs());
     }
     let mut positive = false;
     let mut max_width: f64 = 0.0;
     for v in &lp.vertices {
-        positive |= v.start_width.abs() > 1e-6 || v.end_width.abs() > 1e-6;
+        positive |= !thin_segments::is_thin_segment(v);
         max_width = max_width.max(v.start_width.abs()).max(v.end_width.abs());
     }
     positive.then_some(max_width)
+}
+
+/// The polyline without the frame of its spline fit (vertex flag 16), which AutoCAD hides
+/// (`SPLFRAME` 0). Kept as it is when the frame is all there is.
+fn without_spline_frame(p: &acadrust::entities::Polyline2D) -> Cow<'_, acadrust::entities::Polyline2D> {
+    let frame = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
+    let fitted = p.vertices.iter().filter(|v| v.flags.bits() & frame == 0).count();
+    if fitted == p.vertices.len() || fitted < 2 {
+        return Cow::Borrowed(p);
+    }
+    let mut shown = p.clone();
+    shown.vertices.retain(|v| v.flags.bits() & frame == 0);
+    Cow::Owned(shown)
 }
 
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
@@ -776,7 +793,7 @@ fn tessellate_wide_lwpolyline_world(
         return Vec::new();
     }
     let segs = if lp.is_closed { n } else { n - 1 };
-    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > 1e-6;
+    let use_cw = lp.constant_width.is_finite() && lp.constant_width.abs() > THIN_WIDTH;
     let cw = if use_cw { lp.constant_width.abs() * mat_scale } else { 0.0 };
     let policy = cad_kernel::curves::ArcStepPolicy::PixelAdaptive {
         px_scale,
@@ -791,6 +808,8 @@ fn tessellate_wide_lwpolyline_world(
         let to = &verts[(i + 1) % n];
         let (w0, w1) = if use_cw {
             (cw, cw)
+        } else if thin_segments::is_thin_segment(from) {
+            (0.0, 0.0)
         } else {
             (from.start_width.abs() * mat_scale, from.end_width.abs() * mat_scale)
         };
@@ -4053,7 +4072,7 @@ impl<'a> RichBuildCtx<'a> {
                                 style: style_id,
                                 clip_id,
                             });
-                            return;
+                            return self.emit_thin_segments(lp, &spec, ctx);
                         }
                     }
                 }
@@ -4069,6 +4088,7 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
+                let p = &*without_spline_frame(p);
                 if let Some(lp) = polyline2d_wide_view(p) {
                     let wide = EntityType::LwPolyline(lp);
                     let sub = EmitCtx {
@@ -6046,17 +6066,17 @@ impl<'a> RichBuildCtx<'a> {
                     1.0
                 };
                 let (cr, sr) = (shp.rotation.cos(), shp.rotation.sin());
-                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    shp.normal,
-                    shp.insertion_point.x,
-                    shp.insertion_point.y,
-                    shp.insertion_point.z,
-                );
                 let xf_shape = |lx: f64, ly: f64| -> [f64; 2] {
                     let sx = lx * sz * wf;
                     let sy = ly * sz;
-                    let (wx, wy) = mat.apply(ox + sx * cr - sy * sr, oy + sx * sr + sy * cr);
-                    [wx, wy]
+                    // Shape offsets live in OCS: apply the arbitrary-axis basis before the parent matrix.
+                    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                        shp.normal,
+                        shp.insertion_point.x + sx * cr - sy * sr,
+                        shp.insertion_point.y + sx * sr + sy * cr,
+                        shp.insertion_point.z,
+                    );
+                    mat.apply(wx, wy).into()
                 };
                 // Resolve SHAPE via the actual SHX shape font referenced by its text style;
                 // never guess an unrelated built-in ltypeshp glyph for positive shape numbers.
@@ -8988,5 +9008,79 @@ mod tests {
             assert_eq!(ctx.unsupported_count, 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shape_glyph_offset_follows_ocs_normal() {
+        use acadrust::entities::Shape;
+        use acadrust::tables::TextStyle;
+        let dir = tempfile::tempdir().unwrap();
+        let font_name = format!("shape_ocs_{}.shx", std::process::id());
+        std::fs::write(dir.path().join(&font_name), acadrust::render::acadrust_shx()).unwrap();
+
+        let stroke_points = |normal: Vector3| -> Vec<[f64; 2]> {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new("SHAPE_OCS");
+            style.handle = doc.allocate_handle();
+            style.font_file = font_name.clone();
+            style.is_shape_file = true;
+            let mut shp = Shape::new();
+            shp.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+            shp.size = 10.0;
+            shp.relative_x_scale = 1.0;
+            shp.shape_number = 76; // 'L' — one-sided glyph extending toward +X in OCS
+            shp.style_name = "SHAPE_OCS".into();
+            shp.style_handle = Some(style.handle);
+            shp.normal = normal;
+            doc.text_styles.add(style).unwrap();
+            doc.add_entity(EntityType::Shape(shp)).unwrap();
+            let path = dir.path().join("shape.dxf");
+            let prepared = PreparedLayout::prepare(&doc, &path, "Model", false, true).unwrap();
+            let opts = RichBuildOptions {
+                shx_dir: Some(dir.path().to_string_lossy().into_owned()),
+                ..RichBuildOptions::default()
+            };
+            let ir = build_rich_scene_ir_prepared(&doc, &path, &prepared, &opts);
+            assert_eq!(ir.unsupported_count, 0, "SHAPE glyph did not resolve");
+            let mut pts_all = Vec::new();
+            for p in &ir.primitives {
+                if let RichPrimitive::StrokePolyline { pts, .. } = p {
+                    pts_all.extend(pts.iter().copied());
+                }
+            }
+            assert!(!pts_all.is_empty(), "no stroke polyline for SHAPE");
+            pts_all
+        };
+
+        let pos = stroke_points(Vector3::new(0.0, 0.0, 1.0));
+        let neg = stroke_points(Vector3::new(0.0, 0.0, -1.0));
+        let x_bounds = |pts: &[[f64; 2]]| {
+            (
+                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
+        let (x0, x1) = x_bounds(&pos);
+        let (nx0, nx1) = x_bounds(&neg);
+        assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
+        assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
+        assert!(
+            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
+            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
+        );
+        // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
+        // not on the old WCS-plane rotation of the same offsets.
+        let oblique = Vector3::new(0.6, 0.0, 0.8);
+        let tilted = stroke_points(oblique);
+        let ocs = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(oblique);
+        let raw_glyph = [(0.1388888888888889, 1.0), (0.1388888888888889, 0.0), (0.5833333333333333, 0.0)];
+        let expected: Vec<[f64; 2]> = raw_glyph
+            .iter()
+            .map(|&(lx, ly)| {
+                let p = ocs.transform_point(Vector3::new(lx * 10.0, ly * 10.0, 0.0));
+                [p.x, p.y]
+            })
+            .collect();
+        assert_eq!(tilted, expected, "oblique SHAPE strokes must follow OCS axes");
     }
 }
