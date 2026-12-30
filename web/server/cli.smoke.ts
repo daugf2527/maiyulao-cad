@@ -193,7 +193,7 @@ test('the AI gets real numbers, also after a change, and cannot leave its folder
 
   // The real program can write files, also over the drawing it has open. The next script must not see that.
   const one = JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })
-  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.note("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
+  const harm = `USE ask \`cad.create(${one}, "extra.dxf"); return cad.annotate("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]).ok\``
   const [bad, afterBad, lookAgain] = (await answers(doc.id, `${harm} USE ask \`${count}\` USE look`)).slice(-3)
   assert.equal(bad!.text, 'true', 'the script did write over it')
   assert.equal(afterBad!.text, before!.text)
