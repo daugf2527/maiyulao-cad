@@ -155,3 +155,78 @@ fn summary_does_not_publish_the_remaining_line_as_the_whole_extent() {
         }
     }
 }
+
+#[test]
+fn split_cad_rejects_an_unmeasurable_insert_but_not_an_unused_definition() {
+    use _rust_core::batch_frames::{write_frame_cad_files, FrameCadExportJob, FrameInfo};
+    use acadrust::entities::{Insert, Line};
+    use acadrust::tables::BlockRecord;
+
+    for (runs, attached) in [(8192, true), (8193, false), (8193, true)] {
+        let ws = hermetic_tempdir();
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("LABEL");
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let owner = block.handle;
+        doc.block_records.add(block).unwrap();
+        let mut line = Line::from_coords(0., 1., 0., 5., 1., 0.);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let mut label = styled_label(runs);
+        label.common.owner_handle = owner;
+        doc.add_entity(EntityType::MText(Box::new(label))).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            0., 0., 0., 800., 0., 0.,
+        )))
+        .unwrap();
+        if attached {
+            let ins = Insert::new("LABEL", Vector3::new(100., 130., 0.));
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+        }
+        let path = ws.path().join("source.dxf");
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let sheet = FrameInfo {
+            index: 1,
+            bbox: [0., 0., 800., 600.],
+            width: 800.,
+            height: 600.,
+            aspect_ratio: 800. / 600.,
+            source: "test".into(),
+            layer: "0".into(),
+            drawing_no: None,
+            drawing_no_source: None,
+            drawing_no_confidence: None,
+            drawing_title: None,
+            text_count: 0,
+            table_count: 0,
+            dims_count: 0,
+            table_titles: vec![],
+            table_indices: vec![],
+            design_notes: vec![],
+            design_note_indices: vec![],
+            inferred_scale: None,
+            sub_views: vec![],
+            sub_views_truncated: false,
+            total_sub_views_detected: 0,
+            title_block: None,
+        };
+        let job = FrameCadExportJob {
+            path_str: path.to_str().unwrap(),
+            layout_arg: "Model",
+            ucs_deg: 0.,
+            frames: &[sheet],
+            export_cad_dir: ws.path().to_str().unwrap(),
+            cad_format: "dxf",
+        };
+        let mut items = Vec::new();
+        let result = write_frame_cad_files(&job, &mut items);
+        if runs > 8192 && attached {
+            assert!(result.unwrap_err().message().contains("MTEXT"));
+        } else {
+            assert_eq!(result.unwrap(), "dxf");
+            assert!(items[0].cad_path.is_some());
+        }
+    }
+}

@@ -1686,6 +1686,50 @@ pub fn compute_block_bbox_rec(
     Ok((res, max_sub_inserts, incomplete))
 }
 
+const BLOCK_BBOX_STEPS: usize = 65_536;
+
+/// Rendering can defer an unavailable estimate to the visible geometry walk.
+/// A CAD split has no such walk: a missing box would discard the entity from
+/// every sheet. Recheck only unresolved members of the selected layout and
+/// propagate layout errors without failing on empty or unused definitions.
+pub fn check_unresolved_cad_bounds(
+    doc: &CadDocument,
+    unresolved: &[&EntityType],
+) -> Result<(), crate::CadError> {
+    if unresolved.is_empty() {
+        return Ok(());
+    }
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let source = TextSource { doc, decode: &decode };
+    let layers = HashMap::new();
+    let mut memo = HashMap::new();
+    let mut stack = Vec::new();
+    let mut steps = BLOCK_BBOX_STEPS;
+    for &entity in unresolved {
+        match entity {
+            EntityType::MText(m) => {
+                mtext_visual_corners_2d(m, source)?;
+            }
+            EntityType::Dimension(d) => {
+                dimension_bounds_2d(doc, entity, d, |x, y| (x, y))?;
+            }
+            _ => {
+                if let Some(ins) = cad_kernel::as_insert(entity) {
+                    // A hidden layer can be switched back on in the exported drawing.
+                    let (_, _, incomplete) = compute_block_bbox_rec(
+                        doc, &decode, &ins.block_name, &layers, None, 0,
+                        &mut stack, &mut memo, &mut steps,
+                    )?;
+                    if incomplete && steps == 0 {
+                        return Err(crate::CadError::resource_limit("CAD split block bounds budget exhausted"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn compute_block_bboxes_with_xclip(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
@@ -1694,7 +1738,7 @@ pub fn compute_block_bboxes_with_xclip(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
-    let mut step_budget = 65_536usize;
+    let mut step_budget = BLOCK_BBOX_STEPS;
     let mut out = HashMap::new();
     for br in doc.block_records.iter() {
         if br.name.starts_with("*Model_Space") || br.name.starts_with("*Paper_Space") {
