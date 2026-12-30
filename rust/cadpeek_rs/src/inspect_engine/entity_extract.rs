@@ -58,7 +58,12 @@ pub(crate) fn extract_text_entity(
     let sfont = ctx.primary_decode_font(&t.style);
     let txt = ctx
         .decode_ctx
-        .resolve_entity_field_text(ctx.doc, t.common.xdictionary_handle, sfont)
+        .resolve_entity_field_text(
+            ctx.doc,
+            t.common.xdictionary_handle,
+            sfont,
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+        )
         .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
         .trim()
         .to_string();
@@ -106,7 +111,12 @@ pub(crate) fn extract_mtext_entity(
 ) {
     let sc = placement.mat.scale_est();
     let sfont = ctx.primary_decode_font(&m.style);
-    let field = ctx.decode_ctx.resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont);
+    let field = ctx.decode_ctx.resolve_entity_field_text(
+        ctx.doc,
+        m.common.xdictionary_handle,
+        sfont,
+        crate::decode_ctx::HostTextSyntax::MText,
+    );
     let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx };
     let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont);
     let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));

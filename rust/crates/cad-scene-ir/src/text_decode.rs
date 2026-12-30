@@ -239,12 +239,27 @@ pub fn resolve_field_object_text_with_ctx(
     depth: usize,
 ) -> String {
     let mut visited = std::collections::HashSet::new();
-    resolve_field_object_text_with_ctx_rec(doc, decode_ctx, h, depth, &mut visited)
+    resolve_field_object_text_with_ctx_rec(doc, Some(decode_ctx), h, depth, &mut visited)
 }
 
+/// Cached FIELD value exactly as stored, without decoding it as MTEXT.
+///
+/// The caller decodes it once with the syntax of the entity hosting the field: a
+/// FileName field in a single-line TEXT/ATTRIB is a literal `C:\Projects\…` path,
+/// whereas the same `\P` in an MTEXT host is a paragraph break.
+pub(crate) fn resolve_field_object_raw_text(
+    doc: &CadDocument,
+    h: Handle,
+    depth: usize,
+) -> String {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_object_text_with_ctx_rec(doc, None, h, depth, &mut visited)
+}
+
+/// `decode_ctx` set: every cached value is decoded as MTEXT; `None`: values stay raw.
 fn resolve_field_object_text_with_ctx_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    decode_ctx: Option<&crate::decode_ctx::DocDecodeCtx>,
     h: Handle,
     depth: usize,
     visited: &mut std::collections::HashSet<Handle>,
@@ -253,13 +268,17 @@ fn resolve_field_object_text_with_ctx_rec(
     if depth > MAX_FIELD_OBJECT_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
+    let cached = |raw: &str| match decode_ctx {
+        Some(ctx) => ctx.strip_mtext(raw, ""),
+        None => raw.to_string(),
+    };
     let res = match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
-            let s = decode_ctx.strip_mtext(&f.value_string, "");
+            let s = cached(&f.value_string);
             if !s.is_empty() {
                 s
             } else {
-                let d = decode_ctx.strip_mtext(f.value.display(), "");
+                let d = cached(f.value.display());
                 if !d.is_empty() {
                     d
                 } else if matches!(

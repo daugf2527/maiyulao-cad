@@ -4915,6 +4915,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.doc,
                     t.common.xdictionary_handle,
                     sfont,
+                    crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
                 let txt = field_txt
@@ -5051,6 +5052,7 @@ impl<'a> RichBuildCtx<'a> {
             self.doc,
             m.common.xdictionary_handle,
             &sfont,
+            crate::decode_ctx::HostTextSyntax::MText,
         );
         let raw = field_txt.as_deref().unwrap_or(&m.value);
         let (base_wf, base_h) = resolve_style_wf_h(

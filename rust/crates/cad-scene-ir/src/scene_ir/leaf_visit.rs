@@ -389,7 +389,12 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(self.style_fonts, &t.style);
         let txt = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, t.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                t.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::SingleLine,
+            )
             .filter(|s| s != "####")
             .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
         if txt.is_empty() {
@@ -442,7 +447,12 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(self.style_fonts, &m.style);
         let field = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                m.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::MText,
+            )
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
         let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
