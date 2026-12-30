@@ -233,9 +233,107 @@ pub fn effective_text_rotation_wcs_rad(
     }
 }
 
+/// Readable WCS baseline of OCS-placed single-line text (`TEXT` / `ATTRIB` / `ATTDEF`).
+///
+/// The true advance of the glyphs is the OCS X axis turned by `rotation`. Under a mirroring
+/// OCS (any normal whose arbitrary-axis frame reverses XY orientation, e.g. `(0, 0, -1)`), that
+/// advance runs against the reading direction. Like AutoCAD with `MIRRTEXT = 0`, the text is
+/// shown readable: the baseline is turned around (`dir = -advance`) while the up direction stays
+/// the true OCS Y image, and the horizontal justification swaps (left ↔ right) so the text
+/// still occupies the true advance side of its anchor. Bounds and rendering must both read
+/// this one frame, otherwise the box lands on the opposite side of the insertion point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReadableTextBaseline {
+    /// Unit readable baseline direction in WCS (glyph up is its left normal).
+    pub dir: (f64, f64),
+    /// `dir` is opposite to the true advance, so the horizontal justification swaps.
+    pub reversed: bool,
+}
+
+impl ReadableTextBaseline {
+    /// Readable baseline of text with OCS `ent_normal` and OCS rotation `local_rot` (radians).
+    /// A baseline that projects to a point (text seen edge-on) keeps `local_rot` unreversed.
+    pub fn of_ocs(ent_normal: Vector3, local_rot: f64) -> Self {
+        let (ux, uy) = ocs_to_wcs_2d(ent_normal, local_rot.cos(), local_rot.sin(), 0.0);
+        let len = ux.hypot(uy);
+        if !len.is_finite() || len <= 1e-12 {
+            return Self { dir: (local_rot.cos(), local_rot.sin()), reversed: false };
+        }
+        let reversed = Mat4::from_ocs_arbitrary_axis(ent_normal).is_mirrored_2d();
+        let sign = if reversed { -1.0 } else { 1.0 };
+        Self { dir: (sign * ux / len, sign * uy / len), reversed }
+    }
+
+    /// Readable baseline angle in WCS (radians).
+    #[inline]
+    pub fn rotation_rad(&self) -> f64 {
+        self.dir.1.atan2(self.dir.0)
+    }
+
+    /// Horizontal justification fraction along [`Self::dir`] (`0` left, `0.5` center, `1` right)
+    /// for the entity's own fraction `align_x` measured along its true advance.
+    #[inline]
+    pub fn align_x(&self, align_x: f64) -> f64 {
+        if self.reversed {
+            1.0 - align_x
+        } else {
+            align_x
+        }
+    }
+
+    /// The four corners `(left-bottom, right-bottom, right-top, left-top)` of a `w` × `h` text box
+    /// justified by the entity's own fractions `(align_x, align_y)` at WCS `anchor`.
+    pub fn box_corners(
+        &self,
+        anchor: (f64, f64),
+        (align_x, align_y): (f64, f64),
+        (w, h): (f64, f64),
+    ) -> [(f64, f64); 4] {
+        let ax = self.align_x(align_x);
+        let (cr, sr) = self.dir;
+        let (ox, oy) = anchor;
+        let (lx0, lx1) = (-ax * w, (1.0 - ax) * w);
+        let (ly0, ly1) = (-align_y * h, (1.0 - align_y) * h);
+        let at = |lx: f64, ly: f64| (ox + lx * cr - ly * sr, oy + lx * sr + ly * cr);
+        [at(lx0, ly0), at(lx1, ly0), at(lx1, ly1), at(lx0, ly1)]
+    }
+}
+
 /// Transitional Z-only wrapper delegating to [`effective_text_rotation_wcs_rad`].
 pub fn effective_text_rotation_rad(mat: &KernelMat2D, ent_normal_z: f64, local_rot: f64) -> f64 {
     effective_text_rotation_wcs_rad(mat, Vector3::new(0.0, 0.0, ent_normal_z), local_rot)
+}
+
+/// World glyph height of a text row under entity OCS `ent_normal` and parent [`KernelMat2D`].
+///
+/// The height is the distance from the transformed baseline to the transformed top of a
+/// nominal `height` glyph, measured along the baseline normal. A nonuniform parent can shear
+/// a rotated glyph, so the transformed up vector is projected onto that normal rather than
+/// measured whole: `|height * det(M_b, M_u)| / |M_b|`. This uses the same baseline as
+/// [`effective_text_rotation_wcs_rad`], so the reported height, rotation and transformed
+/// bbox agree. Reflections keep the height positive; a collapsed baseline or a nonfinite
+/// result yields `0.0`.
+pub fn effective_text_height_wcs(
+    mat: &KernelMat2D,
+    ent_normal: Vector3,
+    local_rot: f64,
+    height: f64,
+) -> f64 {
+    let (sin, cos) = local_rot.sin_cos();
+    let (bx0, by0) = ocs_to_wcs_2d(ent_normal, cos, sin, 0.0);
+    let (ux0, uy0) = ocs_to_wcs_2d(ent_normal, -sin, cos, 0.0);
+    let (bx, by) = mat.apply_vec(bx0, by0);
+    let (ux, uy) = mat.apply_vec(ux0, uy0);
+    let length = bx.hypot(by);
+    if length == 0.0 || !length.is_finite() {
+        return 0.0;
+    }
+    let world = height * ((bx / length) * uy - (by / length) * ux);
+    if world.is_finite() {
+        world.abs()
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +394,140 @@ mod tests {
         assert!(mirror.is_conformal());
         assert_eq!(effective_bulge(0.5, mirror.is_mirrored()), -0.5);
         assert_eq!(effective_bulge(0.5, false), 0.5);
+    }
+
+    fn box_x_range(corners: [(f64, f64); 4]) -> (f64, f64, f64, f64) {
+        let xs = corners.map(|c| c.0);
+        let ys = corners.map(|c| c.1);
+        let min = |v: [f64; 4]| v.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = |v: [f64; 4]| v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        (min(xs), min(ys), max(xs), max(ys))
+    }
+
+    #[test]
+    fn readable_baseline_mirrored_ocs_keeps_text_on_true_advance_side() {
+        let neg_z = Vector3::new(0.0, 0.0, -1.0);
+        let pos_z = Vector3::new(0.0, 0.0, 1.0);
+        // Positive case: +Z is the identity frame, nothing reverses.
+        let up = ReadableTextBaseline::of_ocs(pos_z, 0.0);
+        assert!(!up.reversed);
+        assert_close(up.rotation_rad(), 0.0, 1e-12, "+Z rot");
+        assert_eq!(up.align_x(0.0), 0.0);
+        let b = box_x_range(up.box_corners((50.0, 0.0), (0.0, 0.0), (13.0, 2.0)));
+        assert_close(b.0, 50.0, 1e-12, "+Z x0");
+        assert_close(b.2, 63.0, 1e-12, "+Z x1");
+
+        // -Z: true advance is WCS -X, so a left-justified box must lie at x <= anchor.
+        let m = ReadableTextBaseline::of_ocs(neg_z, 0.0);
+        assert!(m.reversed);
+        assert_close(m.rotation_rad(), 0.0, 1e-12, "-Z readable rot");
+        let (x0, y0, x1, y1) = box_x_range(m.box_corners((-50.0, 0.0), (0.0, 0.0), (13.0, 2.0)));
+        assert_close(x0, -63.0, 1e-12, "-Z left x0");
+        assert_close(x1, -50.0, 1e-12, "-Z left x1");
+        assert_close(y0, 0.0, 1e-12, "-Z left y0");
+        assert_close(y1, 2.0, 1e-12, "-Z left y1 (up stays +Y)");
+        // Right justification swaps to the +X side; center stays symmetric.
+        let r = box_x_range(m.box_corners((-50.0, 0.0), (1.0, 0.0), (13.0, 2.0)));
+        assert_close(r.0, -50.0, 1e-12, "-Z right x0");
+        assert_close(r.2, -37.0, 1e-12, "-Z right x1");
+        let c = box_x_range(m.box_corners((-50.0, 0.0), (0.5, 0.0), (13.0, 2.0)));
+        assert_close(c.0, -56.5, 1e-12, "-Z center x0");
+        assert_close(c.2, -43.5, 1e-12, "-Z center x1");
+
+        // Rotated: the box spans the true advance (150°) and the true OCS Y image (60°).
+        let r30 = 30.0_f64.to_radians();
+        let m30 = ReadableTextBaseline::of_ocs(neg_z, r30);
+        assert!(m30.reversed);
+        let true_rot = effective_text_rotation_wcs_rad(&KernelMat2D::identity(), neg_z, r30);
+        assert_close(true_rot.to_degrees(), 150.0, 1e-9, "true advance");
+        let corners = m30.box_corners((-50.0, 0.0), (0.0, 0.0), (10.0, 2.0));
+        // Readable left-bottom corner = anchor + w * true advance; right-bottom is the anchor.
+        assert_close(corners[0].0, -50.0 + 10.0 * true_rot.cos(), 1e-9, "-Z rot30 end x");
+        assert_close(corners[0].1, 10.0 * true_rot.sin(), 1e-9, "-Z rot30 end y");
+        assert_close(corners[1].0, -50.0, 1e-9, "-Z rot30 anchor x");
+        assert_close(corners[1].1, 0.0, 1e-9, "-Z rot30 anchor y");
+        // Readable right-top corner = anchor + h * true OCS Y image (sin30, cos30).
+        assert_close(corners[2].0, -50.0 + 2.0 * r30.sin(), 1e-9, "-Z rot30 top x");
+        assert_close(corners[2].1, 2.0 * r30.cos(), 1e-9, "-Z rot30 top y");
+
+        // Extreme scales: the frame is scale-free, so micro and huge boxes stay on the same side.
+        for (w, h) in [(1e-9, 1e-10), (1e9, 1e8)] {
+            let (x0, _, x1, _) = box_x_range(m.box_corners((-50.0, 0.0), (0.0, 0.0), (w, h)));
+            assert!(x1 <= -50.0 + w * 1e-9 && x0 < x1, "w={w}: [{x0}, {x1}]");
+        }
+        // Non-unit negative normals mirror the same way.
+        let tiny = ReadableTextBaseline::of_ocs(Vector3::new(0.0, 0.0, -1e-6), 0.0);
+        assert!(tiny.reversed);
+        assert_close(tiny.dir.0, m.dir.0, 1e-12, "-1e-6 Z dir.x");
+        assert_close(tiny.dir.1, m.dir.1, 1e-12, "-1e-6 Z dir.y");
+        // Edge-on text (normal +X, rotation 90°: baseline is WCS Z) keeps its raw angle unreversed.
+        let edge = ReadableTextBaseline::of_ocs(Vector3::new(1.0, 0.0, 0.0), 90.0_f64.to_radians());
+        assert!(!edge.reversed);
+        assert_close(edge.rotation_rad().to_degrees(), 90.0, 1e-9, "edge-on rot");
+        assert_eq!(edge.align_x(0.0), 0.0);
+    }
+
+    #[test]
+    fn text_height_follows_the_baseline_normal_under_nonuniform_scale() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let m = KernelMat2D { a: 2.0, b: 0.0, c: 0.0, d: 0.5, tx: 100.0, ty: 100.0 };
+        // Horizontal text keeps |sy|, vertical text keeps |sx| (#1057).
+        assert_close(effective_text_height_wcs(&m, up, 0.0, 2.5), 1.25, 1e-12, "rot0");
+        assert_close(
+            effective_text_height_wcs(&m, up, std::f64::consts::FRAC_PI_2, 2.5),
+            5.0,
+            1e-12,
+            "rot90",
+        );
+        // 45 degrees: |det| / |M b| = 1 / sqrt((4 + 0.25) / 2).
+        let expected45 = 2.5 * 1.0 / ((4.0_f64 + 0.25) / 2.0).sqrt();
+        assert_close(
+            effective_text_height_wcs(&m, up, std::f64::consts::FRAC_PI_4, 2.5),
+            expected45,
+            1e-12,
+            "rot45",
+        );
+        // The mean column scale used before differs whenever sx != sy.
+        assert!((effective_text_height_wcs(&m, up, 0.0, 2.5) - 2.5 * m.scale_est()).abs() > 1.0);
+    }
+
+    #[test]
+    fn text_height_matches_scale_for_conformal_and_reflected_parents() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let (s, c) = 0.7_f64.sin_cos();
+        let conformal = KernelMat2D {
+            a: 3.0 * c,
+            b: -3.0 * s,
+            c: 3.0 * s,
+            d: 3.0 * c,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        for rot in [0.0, 0.3, 1.2, -2.0] {
+            let h = effective_text_height_wcs(&conformal, up, rot, 2.0);
+            assert_close(h, 6.0, 1e-12, "conformal");
+        }
+        let mirrored = KernelMat2D { a: -2.0, b: 0.0, c: 0.0, d: 0.5, tx: 0.0, ty: 0.0 };
+        assert_close(effective_text_height_wcs(&mirrored, up, 0.0, 2.5), 1.25, 1e-12, "mirror x");
+        // Extrusion (0,0,-1) mirrors the OCS; height stays positive.
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let m = KernelMat2D { a: 2.0, b: 0.0, c: 0.0, d: 0.5, tx: 0.0, ty: 0.0 };
+        assert_close(effective_text_height_wcs(&m, down, 0.0, 2.5), 1.25, 1e-12, "ocs -z");
+        // Negative stored height is still a positive world height.
+        assert_close(effective_text_height_wcs(&m, up, 0.0, -2.5), 1.25, 1e-12, "neg height");
+    }
+
+    #[test]
+    fn text_height_is_zero_for_collapsed_or_nonfinite_input() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let flat_x = KernelMat2D { a: 0.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+        assert_eq!(effective_text_height_wcs(&flat_x, up, 0.0, 2.5), 0.0);
+        let flat_y = KernelMat2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, tx: 0.0, ty: 0.0 };
+        assert_eq!(effective_text_height_wcs(&flat_y, up, 0.0, 2.5), 0.0);
+        let id = KernelMat2D::identity();
+        assert_eq!(effective_text_height_wcs(&id, up, 0.0, f64::NAN), 0.0);
+        assert_eq!(effective_text_height_wcs(&id, up, 0.0, f64::INFINITY), 0.0);
+        assert_eq!(effective_text_height_wcs(&id, up, f64::NAN, 2.5), 0.0);
     }
 
     #[test]

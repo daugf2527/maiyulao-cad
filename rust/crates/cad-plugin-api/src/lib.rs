@@ -32,7 +32,7 @@ pub use reason_codes::{classify, ReasonCode, ReasonFamily};
 pub use rule_pack::{
     discover_context_for_drawing, discover_context_for_drawing_bounded, normalize_unit_name,
     save_or_merge_context_toml, unit_conversion_for, unit_conversion_from_insunits,
-    ComplianceRule, CountingRule, ProjectContext, RoomClosureRules, RulePack, RulePackMeta,
+    ComplianceRule, CountingRule, ProjectContext, RoomClosureRules, RoomLabelRules, RulePack, RulePackMeta,
     ScheduleSchemaRule, SemanticLayerRule, SymbolTakeoffRules, TakeoffRules, UnitConversion,
     CONFIDENCE_CONTEXT_VERIFIED, CONTEXT_FILE_NAME,
 };

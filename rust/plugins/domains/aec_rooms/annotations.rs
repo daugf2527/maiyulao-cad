@@ -1,0 +1,124 @@
+//! Room label RulePack regressions. No project terms are embedded in production code.
+#[cfg(test)]
+mod tests {
+    use super::super::{room_label_score, LabelUse};
+    use cad_plugin_api::RulePack;
+
+    #[test]
+    fn room_name_distinguishes_annotations_from_similar_names() -> Result<(), String> {
+        let pack = RulePack::from_toml_str(include_str!("../../../../examples/room-labels.toml"))?;
+        let rules = pack
+            .takeoff
+            .room_labels
+            .as_ref()
+            .ok_or("missing room label rules")?;
+        let score = |text: &str| room_label_score(text, LabelUse::Name(Some(rules)));
+        for note in [
+            "LDH:2.450",
+            "mh： 2.440",
+            "CH:2700",
+            "H1: +2.45 m",
+            "H2:-0.03",
+            "FL:±0.000",
+            "下沉3公分",
+            "下沉 30 毫米",
+            "下沉",
+            "厨房地砖",
+            "地砖",
+            "铺贴",
+            "客厅地砖铺贴",
+            "蒸烤箱",
+            "冰箱",
+            "洗衣机",
+            "背景墙",
+        ] {
+            assert_eq!(rules.name_preference(note), Some(false), "{note}");
+            assert!(score(note) <= 0, "{note}");
+        }
+        for name in [
+            "下沉庭院",
+            "洗衣机房",
+            "地砖展厅",
+            "冰箱展示区",
+            "Laundry Room",
+            "LDH:Studio",
+            "H1: Office",
+            "FL:2 West",
+            "HALL:2",
+            "厨房",
+            "LDH:NaN",
+            "下沉式客厅",
+            "家政服务中心",
+            "洗衣机间",
+            "蒸烤箱展示厅",
+            "地砖库",
+        ] {
+            assert!(score(name) > 0, "{name}");
+        }
+        for name in ["露台", "家政", "庭院"] {
+            assert_eq!(rules.name_preference(name), Some(true));
+            assert!(score(name) > score("Studio"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn room_label_rules_are_explicit_validated_and_round_trip() -> Result<(), String> {
+        let pack = RulePack::from_json_str(
+            r#"{"takeoff":{"room_labels":{
+            "exclude_regex":"^Vent$","prefer_regex":"^(Studio|Vent)$"
+        }}}"#,
+        )?;
+        let rules = pack
+            .takeoff
+            .room_labels
+            .as_ref()
+            .ok_or("missing room label rules")?;
+        assert_eq!(rules.name_preference("Vent"), Some(false));
+        assert_eq!(rules.name_preference("Studio"), Some(true));
+        assert_eq!(rules.name_preference("Vent Room"), None);
+        assert_eq!(rules.name_preference("冰箱"), None);
+        assert_eq!(RulePack::from_toml_str(&pack.to_toml_string()?)?, pack);
+        let empty = RulePack::from_toml_str("[takeoff.room_labels]\nexclude_regex = ''")?;
+        let empty = empty.takeoff.room_labels.as_ref().ok_or("missing room label rules")?;
+        assert_eq!(empty.name_preference("Vent"), None);
+        assert!(RulePack::default().takeoff.is_empty());
+        for pattern in ["[".to_string(), "x".repeat(2049)] {
+            let raw = format!("[takeoff.room_labels]\nexclude_regex = '{pattern}'");
+            let err = RulePack::from_toml_str(&raw).unwrap_err();
+            assert!(err.contains("takeoff.room_labels.exclude_regex"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_room_label_rules_precede_builtin_shape_heuristics() -> Result<(), String> {
+        let pack = RulePack::from_toml_str(
+            "[takeoff.room_labels]\nexclude_regex = '^(B2|12\\.5m2)$'\nprefer_regex = '^(WC|B1|B2|101|2F)$'",
+        )?;
+        let rules = pack.takeoff.room_labels.as_ref().ok_or("missing room label rules")?;
+        let named = |text: &str| room_label_score(text, LabelUse::Name(Some(rules)));
+        let builtin = |text: &str| room_label_score(text, LabelUse::Name(None));
+        // Declared short codes and room numbers are valid names for this project.
+        for name in ["WC", "B1", "101", " 2F "] {
+            assert!(builtin(name) <= 0, "{name}");
+            assert!(named(name) > 0, "{name}");
+        }
+        // Exclusions still win, and the evidence score never reads project rules.
+        assert!(named("B2") <= 0);
+        assert!(named("12.5m2") <= 0);
+        assert_eq!(
+            room_label_score("WC", LabelUse::PlanEvidence),
+            builtin("WC"),
+        );
+        // Unmatched labels keep the built-in result; blank and overlong text stay rejected.
+        for text in ["A", "12.5", "3000x2400", "厨房", "Office", "   "] {
+            assert_eq!(named(text), builtin(text), "{text}");
+        }
+        let long = "WC".repeat(13);
+        let pack = RulePack::from_toml_str("[takeoff.room_labels]\nprefer_regex = '^(WC)+$'")?;
+        let rules = pack.takeoff.room_labels.as_ref().ok_or("missing room label rules")?;
+        assert!(room_label_score(&long, LabelUse::Name(Some(rules))) < 0);
+        Ok(())
+    }
+}
