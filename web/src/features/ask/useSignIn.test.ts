@@ -35,6 +35,12 @@ async function open<T>(use: () => T) {
   return { seen, client, close }
 }
 const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 5)))
+/** Lets the answers and React run until `done` holds, however slow the machine is, and fails with `what` if it never does. */
+async function until(done: () => boolean, what: string) {
+  for (const end = Date.now() + 5_000; !done(); await settle()) assert.ok(Date.now() < end, `still waiting: ${what}`)
+  await settle()
+}
+const isSettings = (call: Call) => call.path.endsWith('/assistant/settings')
 
 test('a sign-in waits, can be cancelled or replaced, and says what went wrong', async () => {
   const { seen, close } = await open(useSignIn)
@@ -51,18 +57,18 @@ test('a sign-in waits, can be cancelled or replaced, and says what went wrong', 
   await settle()
   assert.equal(seen.now.way, 'console', 'the end of the first one changes nothing')
   calls.at(-1)!.answer(503, { code: 'AI_SIGN_IN_FAILED', message: 'No' })
-  await settle()
+  await until(() => seen.now.problem !== undefined, 'the sign-in says what went wrong')
   assert.equal(seen.now.way, undefined)
   assert.equal((seen.now.problem as { code: string }).code, 'AI_SIGN_IN_FAILED')
 
   // The answer comes in lines, with empty ones while the person is still in the browser.
   await act(async () => seen.now.start('plan'))
   calls.at(-1)!.stream('\n\n{"type":"end","problem":{"code":"AI_SIGN_IN_LATE","message":"No"}}\n')
-  await settle()
+  await until(() => seen.now.problem !== undefined, 'the streamed sign-in ends')
   assert.equal((seen.now.problem as { code: string }).code, 'AI_SIGN_IN_LATE')
   await act(async () => seen.now.start('plan'))
   calls.at(-1)!.stream('\n')
-  await settle()
+  await until(() => seen.now.problem !== undefined, 'the broken-off sign-in ends')
   assert.equal((seen.now.problem as { code: string }).code, 'HELPER_DOWN', 'it broke off')
 
   await act(async () => seen.now.start('plan'))
@@ -91,28 +97,34 @@ test('a sign-in in the terminal ends the one that waits', async () => {
 })
 
 test('a choice before the settings arrive is not undone by them', async () => {
+  const before = calls.length
   const { seen, close } = await open(() => useSettings(() => {}))
   await act(async () => seen.now.change({ model: 'opus' }))
-  calls.findLast(({ body }) => !body)!.answer(200, { agreed: ['Anthropic'], search: false, model: 'sonnet' })
-  await settle()
+  const saved = () => calls.slice(before).filter((call) => isSettings(call) && call.body !== undefined)
+  assert.equal(saved().length, 0, 'the choice waits for the first answer')
+  calls.slice(before).findLast((call) => isSettings(call) && call.body === undefined)!.answer(200, { agreed: ['Anthropic'], search: false, model: 'sonnet' })
+  await until(() => saved().length === 1, 'the choice is saved after the first answer')
+  assert.deepEqual(saved()[0].body, { model: 'opus' })
   assert.deepEqual({ ...seen.now.settings }, { agreed: ['Anthropic'], search: false, model: 'opus' })
   await close()
 })
 
 test('a choice counts at once, also when it could not be saved', async () => {
   const problems: unknown[] = []
+  const before = calls.length
   const { seen, close } = await open(() => useSettings((error) => problems.push(error)))
   calls.at(-1)!.answer(200, { agreed: [], search: false, effort: 'high' })
-  await settle()
+  await until(() => !seen.now.isPending, 'the first answer arrives')
   await act(async () => {
     seen.now.change({ agree: 'Anthropic' })
     seen.now.change({ effort: null })
     seen.now.change({ model: 'opus' })
   })
-  await settle()
+  const saved = () => calls.slice(before).filter((call) => isSettings(call) && call.body !== undefined)
+  await until(() => saved().length === 3, 'all three choices are sent')
   assert.deepEqual({ ...seen.now.settings }, { agreed: ['Anthropic'], search: false, effort: undefined, model: 'opus' })
   calls.at(-1)!.answer(500, { code: 'SETTINGS_NOT_SAVED', message: 'No' })
-  await settle()
+  await until(() => problems.length > 0, 'the failed save is reported')
   assert.equal(problems.length, 1)
   assert.equal(seen.now.settings.model, 'opus')
   await close()
