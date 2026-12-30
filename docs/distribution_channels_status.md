@@ -1,7 +1,8 @@
 # `maiyulao-cad` 全渠道上架与分发状态清单
 
-> 版本以 GitHub [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 与 `scripts/ci/sync_versions.py --check` 为准（当前工作区 `v13.5.0`；旧版 `v11.4.0` / `v12.4.0` 等网页缓存已过期）。其他渠道保留历史快照，未随本次同步重新验证。
+> 版本以 GitHub [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 与 `scripts/ci/sync_versions.py --check` 为准（当前工作区 `v14.0.0`；旧版 `v11.4.0` / `v12.4.0` 等网页缓存已过期）。其他渠道保留历史快照，未随本次同步重新验证。
 > 配合发版操作指南使用：[release_and_marketplace_sync.md](./release_and_marketplace_sync.md)
+> 各渠道实时跟版状态请运行 `python3 scripts/channel_version_watch.py --tag vX.Y.Z` 查询；本表只记录渠道机制与人工渠道快照。
 > 推荐 Agent / 绘图入口：使用 JS 编译器 `maiyulao-cad eval --file <script.js>`（或默认 MCP `cad_eval`）；旧 JSON `annotate --create` 仍保留兼容但不再作为主入口。
 
 ---
@@ -10,12 +11,12 @@
 
 | 渠道 | 实测状态 | 线上版本 | 本地配置 / 入口 | 同步与缺口说明 |
 |---|---|---|---|---|
-| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 以 [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准（当前工作区 `v13.5.0`） | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
+| **GitHub Releases** | 以 [发布页](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准 | 以 [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准（当前工作区 `v14.0.0`） | `.github/workflows/release.yml` | 标签触发各平台 CLI、Python wheel 和源码包构建。构建通过后上传产物及 `SHA256SUMS.txt` |
 | **PyPI** (`pip install maiyulao-cad`) | ✅ 已上架 | [当前版本](https://pypi.org/project/maiyulao-cad/) | `pyproject.toml`, `.github/workflows/release.yml` | 已绑定 PyPI OIDC Trusted Publisher（`pypi` environment） |
 | **Homebrew** (自建 Formula) | ✅ 已配置 | — | `Formula/maiyulao-cad.rb` | 每次 GitHub Release 后需同步新 tag 与 `SHA256SUMS` |
 | **一键安装脚本** | ✅ 已配置 | — | `install.sh`, `install.ps1` | 发版后需同步脚本内 `FALLBACK_VERSION` 与内置 `SHA256` |
 | **Docker** | ✅ 已配置 | — | `Dockerfile` | 本地按需构建镜像（约 80 MB 无头运行镜像） |
-| **npm** (`maiyulao-cad`) | ❌ 未上架 | — | `package.json`, `npm/`, `.github/workflows/release.yml` | 包装脚本与 Workflow 已就绪，需配置 `NPM_TOKEN` 并启用发布开关 |
+| **npm** (`maiyulao-cad`) | ✅ 已上架（2026-12-30 实测） | [当前版本](https://www.npmjs.com/package/maiyulao-cad) | `package.json`, `npm/`, `.github/workflows/release.yml` | 由 `ENABLE_NPM_PUBLISH` 开关控制；跟版状态以 `scripts/channel_version_watch.py` 实测为准 |
 | **crates.io** (`maiyulao-cad`) | ❌ 未上架 | — | `rust/cadpeek_rs/Cargo.toml`, `.github/workflows/release.yml` | Workflow 已就绪，需配置 `CARGO_REGISTRY_TOKEN` |
 
 ---
@@ -50,6 +51,6 @@
 
 ## 四、当前版本与历史说明
 
-- 当前工作区版本号由 `scripts/ci/sync_versions.py --check` 统一校验（`13.5.0`）；最新线上资产与 `SHA256SUMS.txt` 请始终以 [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准，发版后按 [release_and_marketplace_sync.md](./release_and_marketplace_sync.md) 同步 Tier-B 安装脚本校验值与 `server.json` MCPB 哈希。
+- 当前工作区版本号由 `scripts/ci/sync_versions.py --check` 统一校验（`14.0.0`）；最新线上资产与 `SHA256SUMS.txt` 请始终以 [Releases latest](https://github.com/daugf2527/maiyulao-cad/releases/latest) 为准，发版后按 [release_and_marketplace_sync.md](./release_and_marketplace_sync.md) 同步 Tier-B 安装脚本校验值与 `server.json` MCPB 哈希。
 - 主仓为 `daugf2527/maiyulao-cad`（v12.0.0 起协议为 `AGPL-3.0-only`）；切勿以第三方分叉或过期搜索缓存作为版本号依据。
 - 无头 CLI 二进制并非桌面 GUI；如经镜像下载 release 包（如 `gh-proxy.com`），请务必使用官方 `SHA256SUMS.txt` 校验完整性。

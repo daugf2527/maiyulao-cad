@@ -139,10 +139,10 @@ def observe(seed, index, placed, render, directory):
     doc, m, kind, truth, scale = build(seed, index, placed)
     path = directory / ("placed.dxf" if placed else "direct.dxf")
     doc.saveas(path)
-    q = cadpeek.query_entities(path, **MODEL)
-    stats = cadpeek.stats_drawing(path, **MODEL)
-    loops = cadpeek.extract_loops(path, include_vertices=False, **MODEL)
-    audit = cadpeek.audit_drawing(path, **MODEL)
+    q = cadpeek.query(path, **MODEL)
+    stats = cadpeek.measure(path, **MODEL)
+    loops = cadpeek.measure(path, include_vertices=False, loops=True, **MODEL)
+    audit = cadpeek.audit(path, **MODEL)
     values = {}
     errors = []
 
@@ -175,17 +175,16 @@ def observe(seed, index, placed, render, directory):
             m[0].translate(17, -13, 0)
         other = path.with_suffix(".changed.dxf")
         doc.saveas(other)
-        check("self_diff", len(cadpeek.diff_drawings(path, path, **MODEL)["changes"]), 0)
-        diff = cadpeek.diff_drawings(path, other, **MODEL)
+        check("self_diff", len(cadpeek.diff(path, path, **MODEL)["changes"]), 0)
+        diff = cadpeek.diff(path, other, **MODEL)
         check("style_diff" if kind == "islands" else "move_diff", bool(diff["changes"]), True)
     if render:
-        frame = cadpeek.inspect_cad(path, **MODEL)["bbox"]
+        frame = cadpeek.inspect(path, **MODEL)["bbox"]
         bounds = [frame[k] for k in ("xmin", "ymin", "xmax", "ymax")]
         values["inspect_bbox"] = bounds
-        for ext, export in [("png", cadpeek.crop_cad), ("pdf", cadpeek.export_pdf),
-                            ("svg", cadpeek.export_svg)]:
+        for ext in ("png", "pdf", "svg"):
             out = path.with_suffix("."+ext)
-            result = export(path, out, **MODEL)
+            result = cadpeek.render(path, out, **MODEL)
             box = (result["pages"][0] if ext == "pdf" else result)["bbox"]
             values[ext+"_bbox"] = box
             if not np.allclose(box, bounds, rtol=1e-9, atol=1e-9):

@@ -71,9 +71,20 @@ fn canteen_audit_skips_schedule_table_cells_and_measure_states_area_scope() {
         .output()
         .expect("spawn render --help");
     assert!(render_help.status.success());
-    let help_text = String::from_utf8_lossy(&render_help.stdout);
+    let render_help_text = String::from_utf8_lossy(&render_help.stdout);
+    assert!(
+        render_help_text.contains("import-pdf"),
+        "render --help must redirect PDF -> DWG/DXF callers to import-pdf:\n{render_help_text}"
+    );
+
+    let import_help = hermetic_cmd()
+        .args(["import-pdf", "--help"])
+        .output()
+        .expect("spawn import-pdf --help");
+    assert!(import_help.status.success());
+    let help_text = String::from_utf8_lossy(&import_help.stdout);
     assert!(
         help_text.contains("recover") && help_text.contains("visual"),
-        "render --help must document recover vs visual default mismatch:\n{help_text}"
+        "import-pdf --help must document unified recover default and visual mode:\n{help_text}"
     );
 }

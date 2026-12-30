@@ -21,7 +21,7 @@ fn point_edge_and_boolean_boundaries_subtract_the_requested_holes() {
     let (ws, measured) = run(r#"
 const outer = [[0,0],[100,0],[100,100],[0,100]];
 const inner = [[20,20],[40,20],[40,40],[20,40]];
-const path = ring => cad.path(ring[0]).lineTo(ring[1]).lineTo(ring[2]).lineTo(ring[3]).close();
+const path = ring => new cad.Path(ring[0]).lineTo(ring[1]).lineTo(ring[2]).lineTo(ring[3]).close();
 const punched = cad.booleanPolygons("difference", outer, [[60,60],[80,60],[80,80],[60,80]]);
 const cases = [
     [path(outer), { holes: [inner.concat([inner[0]])] }],
@@ -56,7 +56,7 @@ fn editing_a_dwg_keeps_the_two_arcs_of_a_bulged_hole() {
 const d = new cad.Drawing({units:"mm"});
 d.line(0,0,1,0).save("base.dwg");
 const tx = cad.open("base.dwg").beginEdit();
-const outer = cad.path([0,0]).lineTo([100,0]).lineTo([100,100]).lineTo([0,100]).close();
+const outer = new cad.Path([0,0]).lineTo([100,0]).lineTo([100,100]).lineTo([0,100]).close();
 tx.hatch(outer, { holes: [[[25,50],[75,50]]], holeBulges: [[1,1]] });
 const saved = tx.commit("edited.dwg", { strict: true });
 return [saved.readback_verified, saved.published];
@@ -125,4 +125,49 @@ return rejected;
     assert!(fill.is_associative);
     assert_eq!(fill.paths.len(), 2);
     assert!(fills.next().is_none());
+}
+
+#[test]
+fn boolean_result_with_a_tangent_hole_hatches_like_the_same_region_issue_1230() {
+    let (ws, got) = run(r#"
+const sq = [[0,0],[100,0],[100,100],[0,100]];
+const diamond = [[50,0],[60,10],[50,20],[40,10]];
+const res = cad.booleanPolygons("difference", [sq], [diamond]);
+const fill = (file, boundary) => {
+  const saved = new cad.Drawing({units:"mm"}).hatch(boundary).save(file);
+  return [saved.readback_verified, cad.measure(file).hatch_area];
+};
+return {
+  area: res.area,
+  holes: res.polygons.map(p => p.holes.length),
+  boolean: fill("boolean.dxf", res),
+  explicit: fill("explicit.dxf", { points: sq, holes: [diamond] }),
+  // A caller's own ring that revisits a vertex is still refused, as before.
+  pinched: (() => {
+    const ring = [[0,100],[0,0],[50,0],[40,10],[50,20],[60,10],[50,0],[100,0],[100,100]];
+    try { new cad.Drawing({units:"mm"}).hatch({ points: ring }).save("pinched.dxf"); return "accepted"; }
+    catch (e) { return String(e); }
+  })(),
+};
+"#);
+    assert_eq!(got["area"].as_f64(), Some(9800.0));
+    assert_eq!(got["holes"], json!([1]));
+    assert!(
+        got["pinched"].as_str().is_some_and(|e| e.contains("invalid hatch polygon or hole")),
+        "{}",
+        got["pinched"]
+    );
+    assert!(!ws.path().join("pinched.dxf").exists());
+    for case in ["boolean", "explicit"] {
+        assert_eq!(got[case][0], true, "{case}");
+        assert_eq!(got[case][1].as_f64(), Some(9800.0), "{case}");
+    }
+    let doc = DxfReader::from_file(ws.path().join("boolean.dxf"))
+        .unwrap()
+        .read()
+        .unwrap();
+    let Some(EntityType::Hatch(fill)) = doc.model_space_entities().next() else {
+        panic!("missing hatch");
+    };
+    assert_eq!(fill.paths.len(), 2);
 }
