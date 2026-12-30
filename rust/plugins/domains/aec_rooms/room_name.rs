@@ -1,0 +1,105 @@
+//! Keep the decoded label as evidence. Only a structured MTEXT measurement
+//! suffix can be removed from a name, never from plan detection.
+use super::{room_label_score, LabelUse, RoomText, EXPLICIT_NAME_SCORE};
+use cad_plugin_api::RoomLabelRules;
+
+impl RoomText {
+    pub(super) fn from_label(
+        text: &str,
+        is_mtext: bool,
+        rules: Option<&RoomLabelRules>,
+        xy: [f64; 2],
+    ) -> Self {
+        let text = text.trim();
+        let (name_end, name_score) = if is_mtext {
+            measured_title(text, rules)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| (text.len(), room_label_score(text, LabelUse::Name(rules))));
+        Self { text: text.to_owned(), name_end, name_score, xy }
+    }
+
+    pub(super) fn name(&self) -> &str {
+        self.text.get(..self.name_end).unwrap_or(&self.text)
+    }
+}
+
+fn measured_title(text: &str, rules: Option<&RoomLabelRules>) -> Option<(usize, i32)> {
+    let (first, rest) = text.split_once(['\n', '\r'])?;
+    let title = first.trim_end();
+    let mut rows = rest.split(['\n', '\r']).map(str::trim).filter(|s| !s.is_empty());
+    if !is_measurement(rows.next()?) || !rows.all(is_measurement) {
+        return None;
+    }
+    // An explicit decision on the original block must survive line extraction.
+    if rules.and_then(|r| r.name_preference(text)).is_some() {
+        return None;
+    }
+    let score = room_label_score(title, LabelUse::Name(rules));
+    // Do not turn the weak generic text fallback into a name for a list of notes.
+    (score == EXPLICIT_NAME_SCORE).then_some((title.len(), score))
+}
+
+fn is_measurement(row: &str) -> bool {
+    let upper = row.to_ascii_uppercase();
+    let number = if let Some(value) = upper.strip_suffix("MM") {
+        value.strip_prefix("层高").or_else(|| value.strip_prefix("净高")).unwrap_or(value)
+    } else if let Some(value) = upper.strip_suffix('㎡')
+        .or_else(|| upper.strip_suffix("M²"))
+        .or_else(|| upper.strip_suffix("M2"))
+    {
+        value.strip_prefix("面积").unwrap_or(value)
+    } else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let n = number.trim();
+    match n.split_once(['.', ',']) {
+        Some((a, b)) => digits(a) && digits(b),
+        None => digits(n),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_room_name_respects_label_rules_and_boundaries() {
+        let rules = RoomLabelRules {
+            exclude_regex: Some(r"^(厨房|OFFICE\n12㎡)$".into()),
+            prefer_regex: Some(r"^(101|厨房)$".into()),
+        };
+        let label = |s| RoomText::from_label(s, true, Some(&rules), [0.; 2]);
+        for (text, name) in [
+            ("OFFICE 101\r\n18.5m2", "OFFICE 101"),
+            ("主卧室\r面积 24 M²", "主卧室"),
+            ("会议室\n层高3000mm", "会议室"),
+            ("101\n12,5㎡\n净高 2700 MM", "101"),
+            ("主卧室\n24㎡\n层高 3000mm\n净高 2900mm", "主卧室"),
+        ] {
+            let rt = label(text);
+            assert_eq!(rt.name(), name);
+            assert!(rt.name_score > 0);
+            assert_eq!(rt.text, text);
+        }
+        for text in [
+            "厨房\n12㎡", "OFFICE\n12㎡", "面积\n18.5㎡", "蒸烤箱\n18.5㎡",
+            "OFFICE\nKITCHEN\n12㎡", "OFFICE\nsheet 3mm", "OFFICE\n1.2.3m2",
+        ] {
+            assert!(label(text).name_score <= 0, "{text}");
+        }
+        let s = "OFFICE\n24㎡";
+        assert!(RoomText::from_label(s, false, None, [0.; 2]).name_score <= 0);
+        assert!(room_label_score(s, LabelUse::PlanEvidence) <= 0);
+        assert_eq!(label("OFFICE 101").name(), "OFFICE 101");
+        let prefer_block = RoomLabelRules {
+            exclude_regex: None,
+            prefer_regex: Some(r"^OFFICE\n24㎡$".into()),
+        };
+        let whole = RoomText::from_label(s, true, Some(&prefer_block), [0.; 2]);
+        assert_eq!(whole.name(), s);
+        assert_eq!(whole.name_score, EXPLICIT_NAME_SCORE);
+    }
+}
