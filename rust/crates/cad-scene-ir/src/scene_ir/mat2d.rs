@@ -21,6 +21,27 @@ pub enum PolyCurveSeg {
     Shallow(crate::transform::ProjectedArc, [[f64; 2]; 2]),
 }
 
+impl PolyCurveSeg {
+    /// Length of a native arc in the scene plane, optionally within a query window.
+    /// Straight spans have their own clipping path in the caller.
+    pub fn arc_length(&self, window: Option<[f64; 4]>) -> Option<f64> {
+        let (arc, ends) = match self {
+            Self::Line(..) => return None,
+            Self::Arc(arc) => (arc, None),
+            Self::Shallow(arc, ends) => (arc, Some(ends)),
+        };
+        let metric = ArcMetric::xy(arc.u, arc.v);
+        Some(match (window, ends) {
+            (None, _) => metric.length(arc.start, arc.sweep),
+            (Some(rect), Some(ends)) => shallow::ChordArc::new(*arc, *ends)
+                .length_in_rect_with(rect, |start, sweep| metric.length(start, sweep)),
+            (Some(rect), None) => arc.intervals_in_rect(rect).into_iter()
+                .map(|(start, sweep)| metric.length(start, sweep))
+                .sum(),
+        })
+    }
+}
+
 pub fn build_poly_curve_segments(
     raw_pts: &[((f64, f64), f64)],
     closed: bool,
@@ -256,15 +277,8 @@ pub fn length_in_rect(ent: &SceneEntity, nb: [f64; 4]) -> f64 {
         let mut total = 0.0_f64;
         for seg in segs.iter() {
             match seg {
-                PolyCurveSeg::Shallow(arc, ends) => {
-                    let metric = ArcMetric::xy(arc.u, arc.v);
-                    total += shallow::ChordArc::new(*arc, *ends)
-                        .length_in_rect_with(nb, |start, sweep| metric.length(start, sweep));
-                }
-                PolyCurveSeg::Arc(arc) => {
-                    for (start, sweep) in arc.intervals_in_rect(nb) {
-                        total += ArcMetric::xy(arc.u, arc.v).length(start, sweep);
-                    }
+                PolyCurveSeg::Shallow(..) | PolyCurveSeg::Arc(..) => {
+                    total += seg.arc_length(Some(nb)).unwrap_or_default();
                 }
                 PolyCurveSeg::Line(p0, p1) => {
                     if let Some(flat) = flat {

@@ -11,6 +11,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 ### 修复
 
 - **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
+- `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
 
 ## [13.5.0] - 2026-12-29
 

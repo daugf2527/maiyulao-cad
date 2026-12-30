@@ -1,0 +1,312 @@
+//! Counts and page bounds (`offset`, `limit`, `max_files`) that eval hands to the native host.
+//!
+//! `__countOptions` in `cad_stdlib.js` and this module accept the same values and fail with
+//! the same `COACH_INVALID_OPTIONS` error, field for field. The native side is the boundary:
+//! a `DrawingDoc` handle method (`doc._h.query(...)`) reaches it without the JS wrapper, and
+//! a count it lets through can no longer be told apart from the default.
+//!
+//! What crosses the VM's JSON host bridge decides what this module can see. An integral JS
+//! number arrives as a JSON integer up to `u64::MAX`, so `Number.MAX_SAFE_INTEGER + 1` comes
+//! in as an exact-looking `u64`; every other finite number arrives as a float. `NaN` and the
+//! infinities never arrive: the bridge refuses to write them as JSON, which is why the JS
+//! wrapper checks them before the call.
+use crate::scene_ir::PageCursor;
+use serde_json::{json, Map, Value};
+
+/// Largest integer every JSON implementation reads exactly (RFC 7493 §2.2,
+/// `Number.MAX_SAFE_INTEGER`). Past it a JS number no longer names one integer.
+pub(super) const MAX_EXACT_JSON_INTEGER: u64 = (1u64 << f64::MANTISSA_DIGITS) - 1;
+
+/// A count option that is not an integer in `0..=MAX_EXACT_JSON_INTEGER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct InvalidCount {
+    pub(super) option: &'static str,
+    /// The JS `typeof` of a value that is not a number, or the number as JS `String()`
+    /// writes it, the text the wrapper reports. The bridge hands over a script's number as a
+    /// JSON integer or float of the same value, so its `f64` is that number exactly; JSON
+    /// text is not used, since it spells numbers its own way (`1e+20`, `1e20`) and changes
+    /// with the `serde_json` release.
+    pub(super) actual: String,
+}
+
+impl InvalidCount {
+    fn new(option: &'static str, value: &Value) -> Self {
+        let actual = match value {
+            Value::Number(n) => n
+                .as_f64()
+                .map_or_else(|| n.to_string(), cad_vm::js_number_to_string),
+            Value::String(_) => "string".to_owned(),
+            Value::Bool(_) => "boolean".to_owned(),
+            Value::Null | Value::Array(_) | Value::Object(_) => "object".to_owned(),
+        };
+        Self { option, actual }
+    }
+
+    pub(super) fn message(&self) -> String {
+        format!("InvalidArgs: {} must be a nonnegative integer", self.option)
+    }
+
+    pub(super) fn how_to_fix(&self) -> String {
+        format!(
+            "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for {}, or null or nothing for the default.",
+            self.option
+        )
+    }
+}
+
+/// The host error the VM raises as a `CoachError`, the same object `__countOptions` throws.
+impl From<InvalidCount> for String {
+    fn from(err: InvalidCount) -> Self {
+        json!({
+            "code": "COACH_INVALID_OPTIONS",
+            "name": "CoachError",
+            "message": err.message(),
+            "detail": {
+                "option": err.option,
+                "actual": err.actual,
+                "how_to_fix": err.how_to_fix(),
+            },
+        })
+        .to_string()
+    }
+}
+
+/// A count or page bound: absent or `null` means the default; otherwise an integer from 0
+/// to `MAX_EXACT_JSON_INTEGER`. JSON does not tell `2` from `2.0` (RFC 8259 §6), so an
+/// integral float in that range counts. A count past `usize::MAX` saturates: no window or
+/// file list can be that long.
+pub(super) fn count_option(
+    opts: Option<&Map<String, Value>>,
+    key: &'static str,
+) -> Result<Option<usize>, InvalidCount> {
+    let Some(value) = opts.and_then(|o| o.get(key)).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let exact = value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|n| n.fract() == 0.0 && *n >= 0.0 && *n <= MAX_EXACT_JSON_INTEGER as f64)
+                .map(|n| n as u64)
+        })
+        .filter(|n| *n <= MAX_EXACT_JSON_INTEGER);
+    exact
+        .map(|n| Some(usize::try_from(n).unwrap_or(usize::MAX)))
+        .ok_or_else(|| InvalidCount::new(key, value))
+}
+
+/// The `offset` and `limit` window, both checked before either is used.
+pub(super) fn page_cursor(
+    opts: Option<&Map<String, Value>>,
+    default_limit: usize,
+) -> Result<PageCursor, InvalidCount> {
+    Ok(PageCursor::new(
+        count_option(opts, "offset")?.unwrap_or(0),
+        count_option(opts, "limit")?.unwrap_or(default_limit),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::doc_handle::DEFAULT_DOC_LIMIT;
+    use super::super::{
+        call_audit_in_process, call_inspect_in_process, call_measure_in_process,
+        call_query_in_process,
+    };
+    use super::*;
+    use crate::command_dispatch::DEFAULT_QUERY_LIMIT;
+
+    /// `-Number.MIN_VALUE`: the negative number closest to zero.
+    fn neg_min_value() -> f64 {
+        -f64::from_bits(1)
+    }
+
+    /// Every invalid count the review names that can cross the JSON host bridge, shaped as the
+    /// bridge delivers it, with the `detail.actual` the error must report: JS `String(value)`
+    /// for a number (checked against Node), `typeof value` otherwise. `NaN` and the infinities
+    /// cannot cross; `compiler_host_query_flags` shows the bridge refusing them.
+    fn invalid_counts() -> Vec<(Value, &'static str)> {
+        vec![
+            (json!(-1), "-1"),
+            (json!(1.5), "1.5"),
+            (json!("2"), "string"),
+            (json!(false), "boolean"),
+            (json!([]), "object"),
+            (json!({}), "object"),
+            // Number.MAX_SAFE_INTEGER + 1: the bridge writes it as an exact u64.
+            (json!(MAX_EXACT_JSON_INTEGER + 1), "9007199254740992"),
+            // Below 1e21 JS writes every digit; JSON libraries write `1e20` or `1e+20`.
+            (json!(1e20), "100000000000000000000"),
+            (json!(f64::MAX), "1.7976931348623157e+308"),
+            (json!(neg_min_value()), "-5e-324"),
+        ]
+    }
+
+    fn assert_coach_error(err: String, call: &str, key: &str, bad: &Value, actual: &str) {
+        let body: Value = serde_json::from_str(&err)
+            .unwrap_or_else(|_| panic!("{call} with {key}={bad} gave an unstructured error: {err}"));
+        let how_to_fix = format!(
+            "Pass an integer from 0 to Number.MAX_SAFE_INTEGER for {key}, or null or nothing for the default."
+        );
+        assert_eq!(
+            body,
+            json!({
+                "code": "COACH_INVALID_OPTIONS",
+                "name": "CoachError",
+                "message": format!("InvalidArgs: {key} must be a nonnegative integer"),
+                "detail": {"option": key, "actual": actual, "how_to_fix": how_to_fix},
+            }),
+            "{call} with {key}={bad}"
+        );
+    }
+
+    fn rejects(got: Result<Value, String>, call: &str, key: &str, bad: &Value, actual: &str) {
+        let err = got.expect_err(&format!("{call} accepted {key}={bad}"));
+        assert_coach_error(err, call, key, bad, actual);
+    }
+
+    #[test]
+    fn every_native_entry_rejects_each_invalid_count_with_the_coach_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.dxf"), "").unwrap();
+        std::fs::write(dir.path().join("b.dxf"), "").unwrap();
+        let root = dir.path().to_str().unwrap();
+        // Never opened: the count must be refused before any file is read.
+        let drawing = dir.path().join("absent.dxf");
+        let drawing = drawing.to_str().unwrap();
+        for key in ["offset", "limit", "max_files"] {
+            for (bad, actual) in invalid_counts() {
+                let opts = json!({ (key): bad.clone() });
+                let opts = opts.as_object();
+                assert_coach_error(count_option(opts, key).unwrap_err().into(), "count_option", key, &bad, actual);
+                if key == "max_files" {
+                    // A drawing path does not use max_files, and a bad one is still refused.
+                    for path in [root, drawing] {
+                        rejects(call_inspect_in_process(path, opts), "inspect", key, &bad, actual);
+                        rejects(call_audit_in_process(path, opts), "audit", key, &bad, actual);
+                    }
+                    continue;
+                }
+                for default_limit in [DEFAULT_QUERY_LIMIT, DEFAULT_DOC_LIMIT] {
+                    let err = page_cursor(opts, default_limit).unwrap_err();
+                    assert_coach_error(err.into(), "page_cursor", key, &bad, actual);
+                }
+                rejects(call_query_in_process(drawing, opts), "query", key, &bad, actual);
+                rejects(call_measure_in_process(drawing, opts), "measure", key, &bad, actual);
+                for (mode, flag) in [
+                    ("query.all", json!({"layout": "all"})),
+                    ("loops", json!({"loops": true})),
+                    ("all", json!({"layout": "all", "instances": true})),
+                    ("rooms", json!({"rooms": true})),
+                ] {
+                    let mut with_mode = flag.as_object().unwrap().clone();
+                    with_mode.insert(key.into(), bad.clone());
+                    let call = if mode == "query.all" {
+                        call_query_in_process(drawing, Some(&with_mode))
+                    } else {
+                        call_measure_in_process(drawing, Some(&with_mode))
+                    };
+                    rejects(call, mode, key, &bad, actual);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn null_counts_fall_back_to_their_defaults() {
+        let nulls = json!({"offset": null, "limit": null, "max_files": null});
+        for key in ["offset", "limit", "max_files"] {
+            assert_eq!(count_option(nulls.as_object(), key).unwrap(), None, "{key}: null");
+            assert_eq!(count_option(Some(&Map::new()), key).unwrap(), None, "{key}: absent");
+            assert_eq!(count_option(None, key).unwrap(), None, "{key}: no options");
+        }
+        for default_limit in [DEFAULT_QUERY_LIMIT, DEFAULT_DOC_LIMIT] {
+            for opts in [None, nulls.as_object()] {
+                let page = page_cursor(opts, default_limit).unwrap();
+                assert_eq!((page.offset, page.limit), (0, default_limit));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.dxf", "b.dxf", "c.dxf"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let root = dir.path().to_str().unwrap();
+        let listed = |opts: Value| {
+            let out = call_inspect_in_process(root, opts.as_object()).unwrap();
+            (out["files_count"].as_u64().unwrap(), out["total_found"].as_u64().unwrap())
+        };
+        assert_eq!(listed(json!({"max_files": null})), (3, 3));
+        assert_eq!(listed(json!({})), (3, 3));
+        assert_eq!(listed(json!({"max_files": 0})), (0, 3));
+        assert_eq!(listed(json!({"max_files": 2.0})), (2, 3));
+        assert_eq!(listed(json!({"max_files": MAX_EXACT_JSON_INTEGER})), (3, 3));
+    }
+
+    #[test]
+    fn count_bounds_are_the_exact_json_integers() {
+        assert_eq!(MAX_EXACT_JSON_INTEGER, 9_007_199_254_740_991, "Number.MAX_SAFE_INTEGER");
+        let max = MAX_EXACT_JSON_INTEGER;
+        let saturated = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+        let accepted = [
+            (json!(0), 0),
+            (json!(0.0), 0),
+            (json!(-0.0), 0),
+            (json!(7.0), 7),
+            (json!(max), max),
+            (json!(max as f64), max),
+        ];
+        for (value, want) in accepted {
+            let opts = json!({ "limit": value.clone() });
+            assert_eq!(count_option(opts.as_object(), "limit").unwrap(), Some(saturated(want)), "limit={value}");
+        }
+        // One past the exact range in either representation, and the far ends of both, each
+        // with the text JS `String()` gives the number the bridge carries (checked against
+        // Node). `max + 2` is no JS number: it reads as the nearest one, `2^53`.
+        let rejected = [
+            (json!(max + 1), "9007199254740992"),
+            (json!(max + 2), "9007199254740992"),
+            (json!((max + 1) as f64), "9007199254740992"),
+            (json!(u64::MAX), "18446744073709552000"),
+            (json!(1e20), "100000000000000000000"),
+            (json!(f64::MAX), "1.7976931348623157e+308"),
+            (json!(i64::MIN), "-9223372036854776000"),
+            (json!(-1.0), "-1"),
+            (json!(-0.5), "-0.5"),
+            (json!(0.5), "0.5"),
+            (json!(f64::EPSILON), "2.220446049250313e-16"),
+            (json!(neg_min_value()), "-5e-324"),
+            (json!(f64::from_bits(1)), "5e-324"),
+        ];
+        for (value, actual) in rejected {
+            let opts = json!({ "offset": value.clone() });
+            let err = count_option(opts.as_object(), "offset").expect_err(&format!("offset={value}"));
+            assert_eq!(err.option, "offset");
+            assert_eq!(err.actual, actual, "offset={value}");
+        }
+    }
+
+    /// `detail.actual` follows JS `Number::toString` across its notation thresholds, so the
+    /// native error reads like the wrapper's for any number (expected text from Node).
+    #[test]
+    fn actual_is_the_text_js_string_gives_the_number() {
+        let cases = [
+            (json!(123.456), "123.456"),
+            (json!(0.000001), "0.000001"),
+            (json!(1e-7), "1e-7"),
+            (json!(-1e-7), "-1e-7"),
+            (json!(1e21), "1e+21"),
+            (json!(1.5e21), "1.5e+21"),
+            (json!(-1.5e-10), "-1.5e-10"),
+        ];
+        for (value, actual) in cases {
+            let opts = json!({ "limit": value.clone() });
+            let err = count_option(opts.as_object(), "limit").expect_err(&format!("limit={value}"));
+            assert_eq!(err.actual, actual, "limit={value}");
+            let body: Value = serde_json::from_str(&String::from(err)).unwrap();
+            assert_eq!(body["detail"]["actual"], actual, "limit={value}");
+            assert_eq!(body["detail"]["option"], "limit");
+        }
+    }
+}
