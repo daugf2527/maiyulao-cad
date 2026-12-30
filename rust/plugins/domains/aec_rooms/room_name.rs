@@ -41,20 +41,33 @@ fn measured_title(text: &str, rules: Option<&RoomLabelRules>) -> Option<(usize, 
     (score == EXPLICIT_NAME_SCORE).then_some((title.len(), score))
 }
 
+const AREA_UNITS: [&str; 5] = ["㎡", "M²", "M2", "平方米", "平米"];
+const AREA_TAGS: [&str; 2] = ["面积", "S"];
+const HEIGHT_TAGS: [&str; 3] = ["层高", "净高", "H"];
+
+/// A measurement row is an optional quantity tag (`面积`, `S`, `层高`, `净高`, `H`),
+/// an optional `:` / `：` / `=` separator, one plain decimal and its unit.
+/// Metres count only after a height tag: a bare `3m` row is not stripped.
 fn is_measurement(row: &str) -> bool {
-    let upper = row.to_ascii_uppercase();
-    let number = if let Some(value) = upper.strip_suffix("MM") {
-        value.strip_prefix("层高").or_else(|| value.strip_prefix("净高")).unwrap_or(value)
-    } else if let Some(value) = upper.strip_suffix('㎡')
-        .or_else(|| upper.strip_suffix("M²"))
-        .or_else(|| upper.strip_suffix("M2"))
-    {
-        value.strip_prefix("面积").unwrap_or(value)
-    } else {
+    let upper = row.trim().to_ascii_uppercase();
+    if let Some(value) = AREA_UNITS.iter().find_map(|unit| upper.strip_suffix(*unit)) {
+        return is_quantity(value, &AREA_TAGS, false);
+    }
+    if let Some(value) = upper.strip_suffix("MM") {
+        return is_quantity(value, &HEIGHT_TAGS, false);
+    }
+    upper.strip_suffix('M').is_some_and(|value| is_quantity(value, &HEIGHT_TAGS, true))
+}
+
+fn is_quantity(value: &str, tags: &[&str], tag_required: bool) -> bool {
+    let value = value.trim();
+    let tagged = tags.iter().find_map(|tag| value.strip_prefix(*tag));
+    if tag_required && tagged.is_none() {
         return false;
-    };
+    }
+    let n = tagged.unwrap_or(value).trim_start();
+    let n = n.strip_prefix([':', '：', '=']).unwrap_or(n).trim();
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let n = number.trim();
     match n.split_once(['.', ',']) {
         Some((a, b)) => digits(a) && digits(b),
         None => digits(n),
@@ -78,6 +91,11 @@ mod tests {
             ("会议室\n层高3000mm", "会议室"),
             ("101\n12,5㎡\n净高 2700 MM", "101"),
             ("主卧室\n24㎡\n层高 3000mm\n净高 2900mm", "主卧室"),
+            ("主卧室\n面积：24㎡", "主卧室"),
+            ("主卧室\n24平米", "主卧室"),
+            ("主卧室\n面积 24.5 平方米", "主卧室"),
+            ("OFFICE 101\nS=18.5m2\nH=2700mm", "OFFICE 101"),
+            ("会议室\n层高3.0m\n净高: 2.7 M", "会议室"),
         ] {
             let rt = label(text);
             assert_eq!(rt.name(), name);
@@ -94,6 +112,14 @@ mod tests {
         assert!(RoomText::from_label(s, false, None, [0.; 2]).name_score <= 0);
         assert!(room_label_score(s, LabelUse::PlanEvidence) <= 0);
         assert_eq!(label("OFFICE 101").name(), "OFFICE 101");
+        // Untagged metres, doubled separators, stray words and a tag on the wrong
+        // quantity are not measurement rows, so the block is never split.
+        for text in [
+            "OFFICE\n3m", "OFFICE\n面积::24㎡", "OFFICE\n约24㎡", "OFFICE\n面积24m",
+            "OFFICE\nH=24㎡", "OFFICE\nS=2700mm", "OFFICE\n层高=",
+        ] {
+            assert_eq!(label(text).name(), text, "{text}");
+        }
         let prefer_block = RoomLabelRules {
             exclude_regex: None,
             prefer_regex: Some(r"^OFFICE\n24㎡$".into()),

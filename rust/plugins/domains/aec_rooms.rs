@@ -5306,24 +5306,30 @@ mod tests {
 
     #[test]
     fn multiline_mtext_room_name_preserves_evidence_and_area() {
-        let mut doc = CadDocument::new();
-        doc.header.insertion_units = 4;
-        let border = |d: f64| [(-d, -d), (6000. + d, -d), (6000. + d, 4000. + d), (-d, 4000. + d)];
-        add_poly(&mut doc, &border(0.), true, "WALL");
-        add_poly(&mut doc, &border(240.), true, "WALL");
-        let mut mt = acadrust::entities::MText::with_value(
-            r"{\fSimSun|b0|i0|c134;主卧室}\P24㎡".to_owned(),
-            Vector3::new(3000., 2000., 0.),
-        ).with_height(250.);
-        mt.common.layer = "TEXT".into();
-        doc.add_entity(EntityType::MText(Box::new(mt))).expect("add room label");
-        let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None)
-            .expect("extract the synthetic room");
-        assert_eq!(report.virtual_rooms.len(), 1);
-        let room = &report.virtual_rooms[0];
-        assert_eq!(room.labels, ["主卧室\n24㎡"]);
-        assert_eq!(room.name.as_deref(), Some("主卧室"));
-        assert_eq!(room.area_m2, Some(24.));
+        for (value, label) in [
+            (r"{\fSimSun|b0|i0|c134;主卧室}\P24㎡", "主卧室\n24㎡"),
+            (r"主卧室\P面积：24平米\P层高3.0m", "主卧室\n面积：24平米\n层高3.0m"),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let border =
+                |d: f64| [(-d, -d), (6000. + d, -d), (6000. + d, 4000. + d), (-d, 4000. + d)];
+            add_poly(&mut doc, &border(0.), true, "WALL");
+            add_poly(&mut doc, &border(240.), true, "WALL");
+            let mut mt = acadrust::entities::MText::with_value(
+                value.to_owned(),
+                Vector3::new(3000., 2000., 0.),
+            ).with_height(250.);
+            mt.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::MText(Box::new(mt))).expect("add room label");
+            let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None)
+                .expect("extract the synthetic room");
+            assert_eq!(report.virtual_rooms.len(), 1, "{value}");
+            let room = &report.virtual_rooms[0];
+            assert_eq!(room.labels, [label]);
+            assert_eq!(room.name.as_deref(), Some("主卧室"), "{value}");
+            assert_eq!(room.area_m2, Some(24.), "{value}");
+        }
     }
 
     #[test]
