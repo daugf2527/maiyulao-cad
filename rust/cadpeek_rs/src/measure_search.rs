@@ -661,14 +661,7 @@ pub fn stats_impl_with_opts(
     } else {
         None
     };
-    let layers_vec: Vec<String> = layer_filter
-        .map(|lf| {
-            lf.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let layers_vec = crate::scene_ir::split_layer_filter_csv(layer_filter);
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let (ps_breakdown, loop_summary) = if is_paperspace {
