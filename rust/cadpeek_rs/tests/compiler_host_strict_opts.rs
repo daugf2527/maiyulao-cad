@@ -201,3 +201,96 @@ fn drawing_rejects_unknown_options_and_accepts_bylayer_byblock_colors() {
     .expect("Sketch documented side enums must work");
     assert_eq!(sk_res["result"]["ok"], true);
 }
+
+#[test]
+fn hatch_and_insert_reject_explicit_bad_options_before_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let out = eval_js(
+        r#"
+        const d = new cad.Drawing();
+        const ring = [[0,0], [10,0], [10,10], [0,10]];
+        const invalid = [];
+        function check(method, key, value, other) {
+            const opts = Object.assign({}, other);
+            opts[key] = value;
+            try {
+                if (method === "hatch") d.hatch(ring, opts);
+                else d.insert("B", [0,0], opts);
+            } catch (e) {
+                if (e instanceof cad.CoachError && e.code === "COACH_INVALID_OPTIONS" &&
+                    e.message.includes(method + "." + key) && Object.is(e.detail.actual, value)) return;
+            }
+            invalid.push(method + "." + key + "=" + String(value));
+        }
+        for (const v of [NaN, Infinity, -Infinity, "2", null, false]) {
+            for (const k of ["scale", "pattern_scale", "angleDeg", "pattern_angle"]) check("hatch", k, v);
+            for (const k of ["scale", "scale_x", "scale_y", "rotation", "rotation_deg"]) check("insert", k, v);
+        }
+        for (const v of [0, -2]) {
+            check("hatch", "scale", v);
+            check("hatch", "pattern_scale", v);
+            check("insert", "scale", v);
+        }
+        check("insert", "scale_x", 0);
+        check("insert", "scale_y", 0);
+        for (const v of ["", "  ", 0, 42, null]) check("hatch", "pattern", v);
+        for (const v of ["yes", 0, null]) check("hatch", "double", v);
+        check("hatch", "scale", NaN, { pattern_scale: 2 });
+        check("hatch", "angleDeg", "45", { pattern_angle: 30 });
+        check("insert", "rotation", "90", { rotation_deg: 0 });
+        check("insert", "rotation_deg", NaN, { rotation: 90 });
+        return { invalid, staged: d.toSpec().entities.length };
+        "#,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(out["result"], serde_json::json!({"invalid": [], "staged": 0}));
+}
+
+#[test]
+fn hatch_and_insert_keep_defaults_alias_precedence_and_mirrors() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let out = eval_js(
+        r#"
+        const d = new cad.Drawing();
+        d.block("B", b => b.line(0, 0, 1, 0));
+        const ring = [[0,0], [10,0], [10,10], [0,10]];
+        d.hatch(ring, { scale: undefined, angleDeg: undefined, pattern: undefined, double: undefined });
+        d.hatch(ring, { pattern: "ANSI31", scale: 2, pattern_scale: 3, angleDeg: 45, pattern_angle: 0, double: false });
+        d.insert("B", [0,0], { rotation_deg: undefined, scale: undefined });
+        d.insert("B", 2, 3, { rotation: 45, rotation_deg: 0, scale_x: -2, scale_y: 3 });
+        d.insert("B", [4,5], { rotation: -30, scale: 2 });
+        const [plain, h, a, b, c] = d.toSpec().entities;
+        d.save("styles.dxf");
+        return [plain.pattern_scale === undefined, plain.pattern_angle === undefined,
+                h.pattern, h.pattern_scale, h.pattern_angle, h.double, a.rotation_deg, a.scale === undefined,
+                b.rotation_deg, b.scale_x, b.scale_y, c.rotation_deg, c.scale];
+        "#,
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(
+        out["result"],
+        serde_json::json!([true, true, "ANSI31", 3, 0, false, 0, true, 0, -2, 3, -30, 2])
+    );
+}
+
+#[test]
+fn invalid_hatch_cannot_publish_a_drawing_or_an_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    for script in [
+        r#"new cad.Drawing().hatch(ring, { scale: NaN }).save("bad.dxf");"#,
+        r#"
+        new cad.Drawing().line(0,0,1,1).save("base.dxf");
+        cad.open("base.dxf").beginEdit().hatch(ring, { pattern_angle: "45" }).commit("bad.dxf");
+        "#,
+    ] {
+        let code = format!("const ring = [[0,0],[10,0],[10,10],[0,10]]; {script}");
+        let err = eval_js(&code, dir.path()).expect_err("bad hatch must fail");
+        assert!(err.contains("COACH_INVALID_OPTIONS"), "{err}");
+        assert!(!dir.path().join("bad.dxf").exists());
+    }
+}

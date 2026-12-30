@@ -42,17 +42,39 @@ fn parse_scale_mode(opts: Option<&Map<String, Value>>) -> Result<PdfScaleMode, S
     Err("InvalidArgs: importPdf scale must be 'auto', 'paper', or a positive finite number".to_owned())
 }
 
-fn parse_curve_mode(opts: Option<&Map<String, Value>>) -> Result<PdfCurveMode, String> {
-    let Some(raw) = opts.and_then(|o| o.get("curveMode").or_else(|| o.get("curve_mode"))) else {
+/// Resolves an option that takes a canonical camelCase key and a snake_case alias.
+///
+/// `parse` reads every spelling the caller supplies, so a value under a shadowed alias is still
+/// refused instead of silently dropped (#994); it sees `None` for an absent key and returns the
+/// option's default. When both spellings are present the canonical key decides, even as an
+/// explicit `null`, and its error is reported before the alias's.
+fn aliased_option<T, E>(
+    opts: Option<&Map<String, Value>>,
+    canonical: &str,
+    alias: &str,
+    parse: impl Fn(&str, Option<&Value>) -> Result<T, E>,
+) -> Result<T, E> {
+    let canonical_value = opts
+        .and_then(|o| o.get(canonical))
+        .map(|raw| parse(canonical, Some(raw)))
+        .transpose()?;
+    let alias_value = parse(alias, opts.and_then(|o| o.get(alias)))?;
+    Ok(canonical_value.unwrap_or(alias_value))
+}
+
+fn parse_curve_mode(opts: Option<&Map<String, Value>>) -> Result<PdfCurveMode, crate::CadError> {
+    aliased_option(opts, "curveMode", "curve_mode", curve_mode_value)
+}
+
+/// One spelling of `curveMode`: absent, `null` or blank is `native`; the error names `key`.
+fn curve_mode_value(key: &str, raw: Option<&Value>) -> Result<PdfCurveMode, crate::CadError> {
+    let Some(raw) = raw.filter(|v| !v.is_null()) else {
         return Ok(PdfCurveMode::Native);
     };
-    if raw.is_null() {
-        return Ok(PdfCurveMode::Native);
-    }
     match raw.as_str().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref s) if s.is_empty() || s == "native" => Ok(PdfCurveMode::Native),
         Some(ref s) if s == "biarc" => Ok(PdfCurveMode::Biarc),
-        _ => Err("InvalidArgs: importPdf curveMode must be 'native' or 'biarc'".to_owned()),
+        _ => Err(crate::CadError::invalid_args(format!("importPdf {key} must be 'native' or 'biarc'"))),
     }
 }
 
@@ -84,13 +106,14 @@ fn parse_image_mode(opts: Option<&Map<String, Value>>) -> Result<PdfImageMode, S
     }
 }
 
-fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> bool {
-    opts.and_then(|o| {
-        o.get("allowPartialHybrid")
-            .or_else(|| o.get("allow_partial_hybrid"))
-    })
-    .and_then(Value::as_bool)
-    .unwrap_or(false)
+/// Reads `allowPartialHybrid` and its snake_case alias `allow_partial_hybrid` (#994).
+///
+/// Every spelling the caller supplies must be a JSON boolean or `null`, like the sibling
+/// switches read through [`import_flag`]: a shadowed alias is still type-checked, so a value
+/// such as `"yes"` is never silently dropped. When both spellings are present the canonical
+/// key decides, even when it is an explicit `null` (the same precedence as `curveMode`).
+fn parse_allow_partial_hybrid(opts: Option<&Map<String, Value>>) -> Result<bool, crate::CadError> {
+    aliased_option(opts, "allowPartialHybrid", "allow_partial_hybrid", flag_value)
 }
 
 /// `allowEmptyPage: true` keeps a blank source page as an explicitly reported empty drawing
@@ -149,6 +172,7 @@ fn build_handoff_detail(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "skipped_unmapped_glyphs": outcome.skipped_unmapped_glyphs,
         "approximate_clips": outcome.approximate_clips,
         "scale_ratio": outcome.scale_ratio,
         "scale_source": outcome.scale_source,
@@ -195,8 +219,8 @@ fn refuse_contentless_page(
         PdfPageContent::Unmaterialized => Err(coach_error(
             "PDF_CONTENT_UNMATERIALIZED",
             &format!(
-                "PDF page {page} of {pages} paints content but none of it could be materialized (unsupported_shadings={}, unsupported_patterns={}, truncated_entities={}); nothing was written. Inspect the page with a multimodal VLM instead of converting it to CAD.",
-                outcome.unsupported_shadings, outcome.unsupported_patterns, outcome.truncated_entities
+                "PDF page {page} of {pages} paints content but none of it could be materialized (unsupported_shadings={}, unsupported_patterns={}, skipped_unmapped_glyphs={}, truncated_entities={}); nothing was written. Inspect the page with a multimodal VLM instead of converting it to CAD.",
+                outcome.unsupported_shadings, outcome.unsupported_patterns, outcome.skipped_unmapped_glyphs, outcome.truncated_entities
             ),
             detail.clone(),
         )),
@@ -241,10 +265,15 @@ fn check_page_convertible(
 }
 
 fn import_flag(opts: Option<&Map<String, Value>>, key: &str) -> Result<bool, crate::error_classify::CadError> {
-    match opts.and_then(|o| o.get(key)) {
+    flag_value(key, opts.and_then(|o| o.get(key)))
+}
+
+/// One spelling of a boolean switch: absent or `null` is off; any other non-boolean is refused.
+fn flag_value(key: &str, raw: Option<&Value>) -> Result<bool, crate::error_classify::CadError> {
+    match raw {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(enabled)) => Ok(*enabled),
-        _ => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
+        Some(_) => Err(crate::error_classify::CadError::invalid_args(format!("{key} must be a boolean"))),
     }
 }
 
@@ -286,7 +315,7 @@ pub fn import_pdf_in_process(
     let curve_mode = parse_curve_mode(opts)?;
     let recover = parse_recover_mode(opts)?;
     let image_mode = parse_image_mode(opts)?;
-    let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_partial = parse_allow_partial_hybrid(opts)?;
     let allow_empty_page = parse_allow_empty_page(opts)?;
 
     let materialization = materialization_options(opts, image_mode, recover)?;
@@ -392,6 +421,7 @@ pub fn import_pdf_in_process(
         "stroked_text_suspected": outcome.stroked_text_suspected,
         "unsupported_shadings": outcome.unsupported_shadings,
         "unsupported_patterns": outcome.unsupported_patterns,
+        "skipped_unmapped_glyphs": outcome.skipped_unmapped_glyphs,
         "approximate_clips": outcome.approximate_clips,
         "stroked_text_rois": stroked_text_rois,
         "dimension_nonplot_layer": outcome.dimension_layer,
@@ -422,7 +452,7 @@ pub(super) fn save_doc_as_in_process(
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-    let allow_partial = parse_allow_partial_hybrid(opts);
+    let allow_partial = parse_allow_partial_hybrid(opts)?;
     let allow_empty_page = parse_allow_empty_page(opts)?;
     if is_pdf && cached.probe.pdf_is_raster_only && !allow_partial {
         return Err(coach_error(
@@ -521,4 +551,373 @@ pub(super) fn save_doc_as_in_process(
         "insertion_units": doc.header.insertion_units,
         "entity_count": doc.entities().count(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    use crate::pdf_ingest::tests::build_book_pdf;
+    use serde_json::{json, Value};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// A full-page scan under one stroked rectangle (the hybrid stamp page) and the bare scan.
+    const HYBRID_STREAM: &str = "q 300 0 0 200 0 0 cm /Im0 Do Q 1 w 10 10 20 10 re S";
+    const RASTER_STREAM: &str = "q 300 0 0 200 0 0 cm /Im0 Do Q";
+
+    fn workspace_with_fixtures() -> (tempfile::TempDir, CompilerEvalOpts) {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, stream) in [("hybrid.pdf", HYBRID_STREAM), ("raster.pdf", RASTER_STREAM)] {
+            std::fs::write(dir.path().join(name), build_book_pdf(&[(300.0, 200.0, stream)], true))
+                .unwrap();
+        }
+        let opts = CompilerEvalOpts { workspace: Some(dir.path().to_path_buf()), ..Default::default() };
+        (dir, opts)
+    }
+
+    fn dir_entries(dir: &Path) -> BTreeSet<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn reopened_entity_count(path: &Path) -> usize {
+        let doc = acadrust::DxfReader::from_file(path).unwrap().read().unwrap();
+        doc.entities().count()
+    }
+
+    /// Asserts each refused call named `key` in its `InvalidArgs` text (not a raster gate) and
+    /// that the workspace holds no output for it: neither the drawing nor its image sidecar.
+    fn assert_invalid_args_without_output(dir: &Path, errors: &[Value]) {
+        let entries = dir_entries(dir);
+        for (i, error) in errors.iter().enumerate() {
+            let key = error["key"].as_str().unwrap();
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains(&format!("InvalidArgs: {key} must be a boolean")), "{i}: {error}");
+            assert!(!message.contains("HANDOFF_TO_VLM"), "{i}: {error}");
+            let (drawing, sidecar) = (format!("invalid-{i}.dxf"), format!("invalid-{i}_images"));
+            assert!(!entries.contains(&drawing) && !entries.contains(&sidecar), "{i}: {error} left {entries:?}");
+        }
+    }
+
+    #[test]
+    fn allow_partial_hybrid_is_checked_before_import_and_save_as() {
+        let (dir, opts) = workspace_with_fixtures();
+        let script = r#"
+const doc = cad.open("hybrid.pdf");
+const cases = [
+  [{ allowPartialHybrid: "true" }, "allowPartialHybrid"],
+  [{ allowPartialHybrid: 1 }, "allowPartialHybrid"],
+  [{ allow_partial_hybrid: "yes" }, "allow_partial_hybrid"],
+  [{ allowPartialHybrid: [], allow_partial_hybrid: true }, "allowPartialHybrid"],
+];
+const errors = [];
+for (const [opts, key] of cases) {
+  for (const run of [path => cad.importPdf("hybrid.pdf", path, opts),
+                     path => doc.saveAs(path, opts)]) {
+    const path = "invalid-" + errors.length + ".dxf";
+    try { run(path); errors.push({ key, message: "accepted" }); }
+    catch (e) { errors.push({ key, message: (e.code || "") + "|" + e.message }); }
+  }
+}
+const saved = doc.saveAs("valid.dxf", { allowPartialHybrid: true });
+doc.close();
+const imported = cad.importPdf("hybrid.pdf", "alias.dxf", { allow_partial_hybrid: true });
+return { errors, saved, imported };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap();
+        let result = &out["result"];
+        let errors = result["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 8, "{result}");
+        assert_invalid_args_without_output(dir.path(), errors);
+
+        assert_eq!(result["saved"]["ok"], true, "{result}");
+        assert_eq!(result["imported"]["ok"], true, "{result}");
+        assert_eq!(result["imported"]["page_content"], "drawing", "{result}");
+        for name in ["valid.dxf", "alias.dxf"] {
+            assert!(reopened_entity_count(&dir.path().join(name)) > 0, "{name}");
+        }
+        // Nothing but the fixtures, the two exports and the alias import's image sidecar.
+        let mut expected: BTreeSet<String> =
+            ["hybrid.pdf", "raster.pdf", "valid.dxf", "alias.dxf"].map(String::from).into();
+        if let Some(sidecar) = result["imported"]["image_sidecar_dir"].as_str() {
+            expected.insert(Path::new(sidecar).file_name().unwrap().to_string_lossy().into_owned());
+        }
+        assert_eq!(dir_entries(dir.path()), expected, "{result}");
+    }
+
+    /// Edge cases around the alias: a shadowed alias is still type-checked, the canonical key
+    /// (even `null` or `false`) decides end to end, validation runs before both raster gates,
+    /// and the gates themselves still refuse without the opt-in, so the positives above prove
+    /// the flag was read rather than ignored. A shadowed `curve_mode` is refused the same way,
+    /// and an `undefined` canonical key is absent at the host boundary, so the alias decides.
+    #[test]
+    fn allow_partial_hybrid_alias_edges_and_gates_end_to_end() {
+        let (dir, opts) = workspace_with_fixtures();
+        let script = r#"
+const hybrid = cad.open("hybrid.pdf");
+const raster = cad.open("raster.pdf");
+const cases = [
+  [{ allowPartialHybrid: true, allow_partial_hybrid: "yes" }, "allow_partial_hybrid"],
+  [{ allowPartialHybrid: null, allow_partial_hybrid: 0 }, "allow_partial_hybrid"],
+  [{ allowPartialHybrid: "false" }, "allowPartialHybrid"],
+  [{ allowPartialHybrid: {} }, "allowPartialHybrid"],
+];
+const errors = [];
+for (const [opts, key] of cases) {
+  for (const run of [path => cad.importPdf("hybrid.pdf", path, opts),
+                     path => cad.importPdf("raster.pdf", path, opts),
+                     path => hybrid.saveAs(path, opts),
+                     path => raster.saveAs(path, opts)]) {
+    const path = "invalid-" + errors.length + ".dxf";
+    try { run(path); errors.push({ key, message: "accepted" }); }
+    catch (e) { errors.push({ key, message: (e.code || "") + "|" + e.message }); }
+  }
+}
+const gate = (path, f) => { try { f(path); return "accepted"; } catch (e) { return e.code || e.message; } };
+const gates = {
+  importDefault: gate("refused-0.dxf", p => cad.importPdf("hybrid.pdf", p)),
+  importCanonicalFalse: gate("refused-1.dxf",
+    p => cad.importPdf("hybrid.pdf", p, { allowPartialHybrid: false, allow_partial_hybrid: true })),
+  importCanonicalNull: gate("refused-2.dxf",
+    p => cad.importPdf("hybrid.pdf", p, { allowPartialHybrid: null, allow_partial_hybrid: true })),
+  saveRasterDefault: gate("refused-3.dxf", p => raster.saveAs(p)),
+  saveRasterCanonicalFalse: gate("refused-4.dxf",
+    p => raster.saveAs(p, { allowPartialHybrid: false, allow_partial_hybrid: true })),
+  importRasterDefault: gate("refused-7.dxf", p => cad.importPdf("raster.pdf", p)),
+  importRasterCanonicalNull: gate("refused-8.dxf",
+    p => cad.importPdf("raster.pdf", p, { allowPartialHybrid: null, allow_partial_hybrid: true })),
+  // A near-miss spelling is not an alias: it is not honoured, so the gate still refuses.
+  importNearMiss: gate("refused-9.dxf", p => cad.importPdf("hybrid.pdf", p, { AllowPartialHybrid: true })),
+  saveRasterNearMiss: gate("refused-10.dxf", p => raster.saveAs(p, { "allow_partial_hybrid ": true })),
+};
+const message = (path, f) => { try { f(path); return "accepted"; } catch (e) { return e.message; } };
+const curveShadowed = {
+  canonicalNative: message("refused-5.dxf", p => cad.importPdf("hybrid.pdf", p,
+    { allowPartialHybrid: true, curveMode: "native", curve_mode: 5 })),
+  canonicalNull: message("refused-6.dxf", p => cad.importPdf("hybrid.pdf", p,
+    { allowPartialHybrid: true, curveMode: null, curve_mode: "spline" })),
+};
+// `undefined` never crosses the host boundary (as in JSON.stringify), so the alias decides.
+const undefinedCanonical = cad.importPdf("hybrid.pdf", "undefined-canonical.dxf",
+  { allowPartialHybrid: undefined, allow_partial_hybrid: true });
+const rasterAlias = raster.saveAs("raster-alias.dxf", { allow_partial_hybrid: true });
+const importBoth = cad.importPdf("hybrid.pdf", "both.dxf", { allowPartialHybrid: true, allow_partial_hybrid: false });
+const rasterImportAlias = cad.importPdf("raster.pdf", "raster-import-alias.dxf", { allow_partial_hybrid: true });
+// ...and a near-miss next to a real spelling is neither validated nor allowed to interfere.
+const nearMissBeside = cad.importPdf("hybrid.pdf", "near-miss.dxf",
+  { allowPartialHybrid: true, AllowPartialHybrid: "yes", "allow_partial_hybrid ": 0 });
+hybrid.close();
+raster.close();
+return { errors, gates, curveShadowed, undefinedCanonical: undefinedCanonical.ok, rasterAlias: rasterAlias.ok,
+         importBoth: importBoth.ok, rasterImportAlias, nearMissBeside: nearMissBeside.ok };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap();
+        let result = &out["result"];
+        let errors = result["errors"].as_array().unwrap();
+        // 4 invalid option sets x (importPdf hybrid, importPdf raster, saveAs hybrid, saveAs raster).
+        assert_eq!(errors.len(), 16, "{result}");
+        assert_invalid_args_without_output(dir.path(), errors);
+
+        let gates = &result["gates"];
+        for name in ["importDefault", "importCanonicalFalse", "importCanonicalNull", "importNearMiss"] {
+            assert_eq!(gates[name], "HYBRID_RASTER_HANDOFF_TO_VLM", "{name}: {result}");
+        }
+        for name in [
+            "saveRasterDefault", "saveRasterCanonicalFalse", "importRasterDefault", "importRasterCanonicalNull",
+            "saveRasterNearMiss",
+        ] {
+            assert_eq!(gates[name], "RASTER_ONLY_HANDOFF_TO_VLM", "{name}: {result}");
+        }
+        let curve_refusal = "InvalidArgs: importPdf curve_mode must be 'native' or 'biarc'";
+        for name in ["canonicalNative", "canonicalNull"] {
+            let text = result["curveShadowed"][name].as_str().unwrap();
+            assert!(text.contains(curve_refusal), "{name}: {result}");
+        }
+        let entries = dir_entries(dir.path());
+        assert!(!entries.iter().any(|e| e.starts_with("refused-")), "{entries:?}");
+        assert_eq!(result["undefinedCanonical"], true, "{result}");
+        assert!(reopened_entity_count(&dir.path().join("undefined-canonical.dxf")) > 0);
+
+        assert_eq!(result["rasterAlias"], true, "{result}");
+        assert_eq!(result["importBoth"], true, "{result}");
+        assert!(reopened_entity_count(&dir.path().join("both.dxf")) > 0);
+        assert_eq!(result["rasterImportAlias"]["ok"], true, "{result}");
+        assert_eq!(result["rasterImportAlias"]["page_content"], "raster_only", "{result}");
+        assert_eq!(result["nearMissBeside"], true, "{result}");
+        assert!(reopened_entity_count(&dir.path().join("near-miss.dxf")) > 0);
+    }
+
+    /// Options holding each `(key, value)` pair whose value is `Some`; `None` leaves the key out.
+    fn options<const N: usize>(pairs: [(&str, Option<&Value>); N]) -> Value {
+        let map: serde_json::Map<String, Value> = pairs
+            .into_iter()
+            .filter_map(|(key, value)| value.map(|v| (key.to_owned(), v.clone())))
+            .collect();
+        Value::Object(map)
+    }
+
+    /// Every number representation serde_json keeps (u64, i64 and f64 with their extremes, signed
+    /// zero, the smallest positive float and floats equal to an integer) and every container
+    /// shape, empty or wrapping a plausible value. No option parsed here takes a number or a
+    /// container, so each of these must be refused by every aliased option.
+    fn json_shape_extremes() -> Vec<Value> {
+        vec![
+            json!(0), json!(1), json!(-1), json!(u64::MAX), json!(i64::MIN),
+            json!(0.5), json!(1.0), json!(-0.0), json!(f64::MIN_POSITIVE), json!(f64::MAX), json!(f64::MIN),
+            json!([]), json!([true]), json!([null]), json!({}), json!({ "value": true }),
+        ]
+    }
+
+    /// Keys that resemble one of the two accepted spellings without being either: case,
+    /// separator, padding, invisible-character and plural variants of both.
+    fn near_miss_keys(canonical: &str, alias: &str) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+        for key in [canonical, alias] {
+            let mut first_upper = key.to_owned();
+            first_upper[..1].make_ascii_uppercase();
+            keys.extend([
+                first_upper,
+                key.to_ascii_lowercase(),
+                key.to_ascii_uppercase(),
+                key.replace('_', "-"),
+                format!(" {key}"),
+                format!("{key} "),
+                format!("{key}s"),
+                format!("{key}\u{200b}"),
+                format!("\u{feff}{key}"),
+            ]);
+        }
+        // Mechanical variants that land on an accepted spelling (the lowercase snake_case alias)
+        // are not near misses; drop them so the property below stays meaningful.
+        keys.retain(|k| k != canonical && k != alias);
+        keys.into_iter().collect()
+    }
+
+    /// The contract every option with a camelCase key and a snake_case alias must meet, checked
+    /// exhaustively over its fixtures (#994):
+    ///
+    /// 1. the 4x4 truth table of well-formed states (absent, `null` and two meaningful values)
+    ///    under each spelling against `expected[canonical][alias]`;
+    /// 2. each invalid value under one spelling against every well-formed state of the other,
+    ///    refused with the exact `InvalidArgs` naming the spelling that carried it;
+    /// 3. every ordered pair of invalid values under both spellings (equal or not), where the
+    ///    canonical key's refusal is reported first;
+    /// 4. near-miss keys are not aliases: adding one, with any value, never changes the result.
+    ///
+    /// Each section also proves its cases were pairwise distinct, so a fixture that collapses
+    /// onto another (or onto a well-formed state) fails here instead of shrinking coverage.
+    fn assert_aliased_option_contract<T: PartialEq + std::fmt::Debug + Copy>(
+        parse: fn(Option<&serde_json::Map<String, Value>>) -> Result<T, crate::CadError>,
+        (canonical, alias): (&str, &str),
+        states: &[Option<Value>; 4],
+        expected: [[T; 4]; 4],
+        invalid: &[Value],
+        refusal: fn(&str) -> crate::CadError,
+    ) {
+        let run = |pairs: [(&str, Option<&Value>); 2], seen: &mut BTreeSet<String>| {
+            let opts = options(pairs);
+            assert!(seen.insert(opts.to_string()), "duplicate case {opts}");
+            (parse(opts.as_object()), opts)
+        };
+        assert_eq!(parse(None), Ok(expected[0][0]), "no options at all is the all-absent default");
+
+        let mut seen = BTreeSet::new();
+        for (ci, c) in states.iter().enumerate() {
+            for (ai, a) in states.iter().enumerate() {
+                let (got, opts) = run([(canonical, c.as_ref()), (alias, a.as_ref())], &mut seen);
+                assert_eq!(got, Ok(expected[ci][ai]), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), states.len() * states.len(), "well-formed states must be distinct");
+
+        let mut seen = BTreeSet::new();
+        for bad in invalid {
+            for other in states {
+                let (got, opts) = run([(canonical, Some(bad)), (alias, other.as_ref())], &mut seen);
+                assert_eq!(got, Err(refusal(canonical)), "{opts}");
+                let (got, opts) = run([(canonical, other.as_ref()), (alias, Some(bad))], &mut seen);
+                assert_eq!(got, Err(refusal(alias)), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), invalid.len() * states.len() * 2, "invalid values must be distinct");
+
+        let mut seen = BTreeSet::new();
+        for bad_canonical in invalid {
+            for bad_alias in invalid {
+                let (got, opts) =
+                    run([(canonical, Some(bad_canonical)), (alias, Some(bad_alias))], &mut seen);
+                assert_eq!(got, Err(refusal(canonical)), "{opts}");
+            }
+        }
+        assert_eq!(seen.len(), invalid.len() * invalid.len());
+
+        let near_misses = near_miss_keys(canonical, alias);
+        assert!(near_misses.len() >= 16, "{near_misses:?}");
+        let stray_values: Vec<Value> =
+            states.iter().flatten().cloned().chain([json!("yes"), json!(1), json!({})]).collect();
+        let bases = states
+            .iter()
+            .flat_map(|c| states.iter().map(move |a| (c.as_ref(), a.as_ref())))
+            .chain([(Some(&invalid[0]), None), (None, Some(&invalid[0]))]);
+        for (c, a) in bases {
+            let base = options([(canonical, c), (alias, a)]);
+            let want = parse(base.as_object());
+            for near_miss in &near_misses {
+                for stray in &stray_values {
+                    let opts = options([(canonical, c), (alias, a), (near_miss.as_str(), Some(stray))]);
+                    assert_eq!(parse(opts.as_object()), want, "{opts} vs {base}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn allow_partial_hybrid_parser_contract() {
+        // Strings that read as booleans or null, then every number and container shape.
+        let mut invalid = vec![json!("true"), json!("false"), json!(""), json!("null"), json!("1")];
+        invalid.extend(json_shape_extremes());
+        assert_eq!(invalid.len(), 21);
+        assert_aliased_option_contract(
+            super::parse_allow_partial_hybrid,
+            ("allowPartialHybrid", "allow_partial_hybrid"),
+            &[None, Some(Value::Null), Some(json!(false)), Some(json!(true))],
+            // EXPECTED[canonical][alias] over [absent, null, false, true]: a present canonical
+            // key decides (null counts as off); only an absent one defers to the alias.
+            [
+                [false, false, false, true],
+                [false, false, false, false],
+                [false, false, false, false],
+                [true, true, true, true],
+            ],
+            &invalid,
+            |key| crate::CadError::invalid_args(format!("{key} must be a boolean")),
+        );
+    }
+
+    /// `curveMode` shares the alias resolution, so it meets the same contract with its own
+    /// well-formed states (written in mixed case and padding, which the parser normalizes).
+    #[test]
+    fn curve_mode_alias_parser_contract() {
+        use crate::pdf_curves::PdfCurveMode::{Biarc, Native};
+        let mut invalid = vec![
+            json!("spline"), json!("biarcs"), json!("nativ"), json!("native biarc"), json!("biarc\u{0}"),
+            json!(true), json!(false), json!(["biarc"]), json!({ "mode": "biarc" }),
+        ];
+        invalid.extend(json_shape_extremes());
+        assert_aliased_option_contract(
+            super::parse_curve_mode,
+            ("curveMode", "curve_mode"),
+            &[None, Some(Value::Null), Some(json!(" Native ")), Some(json!("BIARC"))],
+            [
+                [Native, Native, Native, Biarc],
+                [Native, Native, Native, Native],
+                [Native, Native, Native, Native],
+                [Biarc, Biarc, Biarc, Biarc],
+            ],
+            &invalid,
+            |key| crate::CadError::invalid_args(format!("importPdf {key} must be 'native' or 'biarc'")),
+        );
+    }
 }

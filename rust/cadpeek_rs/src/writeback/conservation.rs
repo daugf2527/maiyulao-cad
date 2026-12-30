@@ -292,7 +292,9 @@ fn same_mtext(a: &MText, b: &MText) -> bool {
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
-        && same_angle(a.rotation, b.rotation)
+        // A DWG MTEXT keeps its direction only in the X axis (rotation stays 0),
+        // a DXF one may carry only group 50: compare the loaded baseline.
+        && same_angle(cad_kernel::mtext_rotation(a), cad_kernel::mtext_rotation(b))
         && close(a.rectangle_width, b.rectangle_width)
 }
 
@@ -823,6 +825,31 @@ mod tests {
         assert!(!matches(resized));
         text.column_data = MText::new().column_data;
         assert!(!matches(text));
+    }
+
+    #[test]
+    fn mtext_compares_the_loaded_baseline_not_the_raw_angle() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let text = |rotation: f64, axis: Option<Vector3>| {
+            let mut t = MText::new();
+            t.rotation = rotation;
+            t.dwg_x_direction = axis;
+            EntityType::MText(Box::new(t))
+        };
+        let up = Some(Vector3::new(0., 1., 0.));
+        // DWG round trip: both sides load rotation 0, only the axis moved.
+        assert!(!same_payload(&text(0., up), &text(0., Some(Vector3::UNIT_X))));
+        assert!(!same_payload(&text(0., up), &text(0., Some(Vector3::new(0., -1., 0.)))));
+        assert!(!same_payload(&text(0., up), &text(0., None)));
+        // DWG against DXF: the same baseline as an axis or as group 50.
+        assert!(same_payload(&text(0., up), &text(FRAC_PI_2, None)));
+        assert!(!same_payload(&text(0., up), &text(0.1 + FRAC_PI_2, None)));
+        // The axis length and a stale angle beside it carry no direction.
+        assert!(same_payload(&text(0., up), &text(0., Some(Vector3::new(0., 7., 0.)))));
+        assert!(same_payload(&text(1., up), &text(0., up)));
+        // A zero axis falls back to the angle, which still wraps by a full turn.
+        assert!(same_payload(&text(0., Some(Vector3::ZERO)), &text(TAU, None)));
+        assert!(same_payload(&text(0., Some(Vector3::new(1., -1e-17, 0.))), &text(0., None)));
     }
 
     #[test]
