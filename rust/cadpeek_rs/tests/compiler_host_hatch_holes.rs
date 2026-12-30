@@ -139,13 +139,25 @@ const fill = (file, boundary) => {
 };
 return {
   area: res.area,
-  shape: res.polygons.map(p => [p.exterior.length, p.holes.length]),
+  holes: res.polygons.map(p => p.holes.length),
   boolean: fill("boolean.dxf", res),
   explicit: fill("explicit.dxf", { points: sq, holes: [diamond] }),
+  // A caller's own ring that revisits a vertex is still refused, as before.
+  pinched: (() => {
+    const ring = [[0,100],[0,0],[50,0],[40,10],[50,20],[60,10],[50,0],[100,0],[100,100]];
+    try { new cad.Drawing({units:"mm"}).hatch({ points: ring }).save("pinched.dxf"); return "accepted"; }
+    catch (e) { return String(e); }
+  })(),
 };
 "#);
     assert_eq!(got["area"].as_f64(), Some(9800.0));
-    assert_eq!(got["shape"], json!([[4, 1]]));
+    assert_eq!(got["holes"], json!([1]));
+    assert!(
+        got["pinched"].as_str().is_some_and(|e| e.contains("invalid hatch polygon or hole")),
+        "{}",
+        got["pinched"]
+    );
+    assert!(!ws.path().join("pinched.dxf").exists());
     for case in ["boolean", "explicit"] {
         assert_eq!(got[case][0], true, "{case}");
         assert_eq!(got[case][1].as_f64(), Some(9800.0), "{case}");

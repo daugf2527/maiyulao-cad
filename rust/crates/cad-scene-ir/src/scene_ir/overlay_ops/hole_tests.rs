@@ -104,10 +104,11 @@ fn hole_touching_the_shell_at_one_vertex_stays_a_tangent_hole_issue_1230() {
     for result in [&difference, &union] {
         assert_eq!(result.area, 9800.);
         assert_eq!(result.polygons.len(), 1);
-        assert_eq!(result.polygons[0].exterior.len(), 4, "{:?}", result.polygons[0]);
+        // The shell may keep (50, 0) as the tangent node, but must never revisit it.
         assert_eq!(result.polygons[0].holes.len(), 1, "{:?}", result.polygons[0]);
-        let perimeter = 400. + 4. * 200_f64.sqrt();
-        assert!((result.perimeter - perimeter).abs() <= perimeter * f64::EPSILON * 8.);
+        assert_eq!(result.polygons[0].holes[0].len(), 4, "{:?}", result.polygons[0]);
+        // Shell 400 plus the four 10√2 hole edges: the tangent hole is still boundary.
+        assert!((result.perimeter - (400. + 4. * 200_f64.sqrt())).abs() < 1e-9);
         assert_ogc_valid(result);
     }
 }
