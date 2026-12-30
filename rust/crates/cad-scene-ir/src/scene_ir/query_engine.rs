@@ -551,6 +551,7 @@ pub fn query_scene_entities_with_opts(
             opts.filter.include_occluded,
             owned_query_row(opts.include_points),
         )
+        .map_err(String::from)
 }
 
 /// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
@@ -910,6 +911,7 @@ pub fn list_block_instances_with_opts(
     };
     QueryPage::load_with_opts(path, layout, opts.auto_rotate, &filter, opts.cursor, true)?
         .instance_rows(Clone::clone)
+        .map_err(String::from)
 }
 
 /// Compatibility wrapper for untouched callers; delegates to [`list_block_instances_with_opts`].

@@ -8,12 +8,19 @@ use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
 /// `lines` short model lines near `centre`, seen by a circular and a rectangular paper
 /// viewport, plus one paper-space line outside both viewports. `unit` scales the model.
 fn clipped_viewports(lines: usize, centre: (f64, f64), unit: f64) -> CadDocument {
+    clipped_viewports_on(lines, centre, unit, &["0"])
+}
+
+/// [`clipped_viewports`] with the model lines cycling through `layers`, so consecutive
+/// primitives of one clip run switch marked-content layers.
+fn clipped_viewports_on(lines: usize, centre: (f64, f64), unit: f64, layers: &[&str]) -> CadDocument {
     let mut doc = CadDocument::new();
     let (cx, cy) = centre;
     for i in 0..lines {
         let y = cy + unit * (i as f64 / lines.max(1) as f64 - 0.5) * 20.;
-        doc.add_entity(EntityType::Line(Line::from_coords(cx - 20. * unit, y, 0., cx + 20. * unit, y, 0.)))
-            .unwrap();
+        let mut line = Line::from_coords(cx - 20. * unit, y, 0., cx + 20. * unit, y, 0.);
+        line.common.layer = layers[i % layers.len()].into();
+        doc.add_entity(EntityType::Line(line)).unwrap();
     }
     doc.add_entity_to_layout(
         EntityType::Line(Line::from_coords(10., 10., 0., 400., 10., 0.)),
@@ -46,6 +53,8 @@ struct ClipLedger {
     clipped_strokes: usize,
     /// Stroked paths painted with no clip in force.
     unclipped_strokes: usize,
+    /// Marked-content sequences (`BMC`/`BDC`) opened while a clip is in force.
+    clipped_marked: usize,
 }
 
 fn ledger(doc: &CadDocument) -> ClipLedger {
@@ -72,7 +81,10 @@ fn ledger(doc: &CadDocument) -> ClipLedger {
                 Some(Open::State { clips: saved }) => clips = saved,
                 other => panic!("Q closes {other:?}"),
             },
-            "BMC" | "BDC" => stack.push(Open::Marked),
+            "BMC" | "BDC" => {
+                out.clipped_marked += usize::from(clips > 0);
+                stack.push(Open::Marked);
+            }
             "EMC" => assert_eq!(stack.pop(), Some(Open::Marked), "EMC crosses a q/Q"),
             "W" | "W*" => {
                 out.clip_ops += 1;
@@ -107,6 +119,22 @@ fn a_clip_chain_is_written_once_per_run_not_once_per_object() {
         assert!(many.clipped_strokes > one.clipped_strokes, "{centre:?} {unit}: {many:?}");
         // The paper-space line sits outside both viewports and keeps no clip.
         assert!(many.unclipped_strokes >= 1, "{centre:?} {unit}: {many:?}");
+    }
+}
+
+#[test]
+fn a_layer_change_inside_a_clip_run_keeps_the_clip_and_nests_marked_content() {
+    // Every model line switches layer, so each primitive of the run closes and reopens a
+    // marked-content sequence; the clip must still be written once, and `ledger` panics if an
+    // `EMC` crosses the `Q` of the clip it was opened in.
+    let one = ledger(&clipped_viewports_on(1, (0., 0.), 1., &["A", "B"]));
+    let many = ledger(&clipped_viewports_on(512, (0., 0.), 1., &["A", "B"]));
+    assert!(one.clip_ops >= 1, "{one:?}");
+    assert_eq!(many.clip_ops, one.clip_ops, "a layer switch reopened the clip: {many:?} vs {one:?}");
+    assert!(many.clipped_strokes >= 512, "{many:?}");
+    if one.clipped_marked > 0 {
+        // Layers are on (the default): the alternating layers open inside the clip.
+        assert!(many.clipped_marked > one.clipped_marked, "{many:?} vs {one:?}");
     }
 }
 

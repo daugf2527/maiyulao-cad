@@ -30,6 +30,23 @@ pub(super) struct NativeSpace<'b> {
 /// Probe builds that never emit native leaves.
 pub(super) const NO_NATIVE_SPACE: NativeSpace<'static> = NativeSpace { name: "", is_model: false };
 
+/// Distance between the transformed baseline and the top of a nominal glyph.
+/// Under anisotropic scaling the up vector may also move along the baseline.
+/// Project it onto the baseline normal instead of measuring the slanted edge.
+fn projected_text_height(mat: &SceneMat2D, normal: acadrust::Vector3, angle: f64, height: f64) -> f64 {
+    let plane = SceneMat2D::projected(Mat4::from_ocs_arbitrary_axis(normal));
+    let axes = mat.mul(&plane);
+    let (sin, cos) = angle.sin_cos();
+    let (bx, by) = axes.apply_vec(cos, sin);
+    let length = bx.hypot(by);
+    if length == 0.0 || !length.is_finite() {
+        return 0.0;
+    }
+    let (ux, uy) = axes.apply_vec(-sin, cos);
+    let world = height * ((bx / length) * uy - (by / length) * ux);
+    if world.is_finite() { world.abs() } else { 0.0 }
+}
+
 pub(super) struct LeafVisitCtx<'b> {
     pub(super) world: Mat4,
     pub(super) mat: SceneMat2D,
@@ -352,7 +369,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
-        let h = (t.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = projected_text_height(&leaf.mat, t.normal, t.rotation, t.height);
         let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -414,7 +431,12 @@ impl<'a> BuildCtx<'a> {
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
         );
-        let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = projected_text_height(
+            &leaf.mat,
+            acadrust::Vector3::UNIT_Z,
+            crate::mtext_layout::mtext_rotation(m),
+            m.height,
+        );
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = bounds
             .and_then(|corners| {
@@ -473,7 +495,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
-        let h = (att.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = projected_text_height(&leaf.mat, att.normal, att.rotation, att.height);
         let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -534,12 +556,14 @@ impl<'a> BuildCtx<'a> {
             attdef.insertion_point.z,
         );
         let (wx, wy) = leaf.mat.apply(ox, oy);
-        let h = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
-        let h_eff = h.max(1e-12);
+        // Keep the approximate axis-aligned box separate from the reported glyph height.
+        let box_height = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
+        let h_eff = box_height.max(1e-12);
         let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
-        let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
+        let bbox = [wx, wy, wx + w.max(box_height * 0.5), wy + h_eff];
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
+        let h = projected_text_height(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
