@@ -1652,6 +1652,31 @@ pub fn transform_insert_local_box_rotated_with_layers(
     }
 }
 
+/// Bounds of an entity whose extent the drawing does not store, such as the page of an attached
+/// PDF, in the coordinates of its owner. `None` leaves the entity to its stored geometry.
+pub type ShownBounds<'a> = &'a dyn Fn(&EntityType) -> Option<(f64, f64, f64, f64)>;
+
+/// How the leaves of a block are measured.
+#[derive(Clone, Copy)]
+pub struct BlockLeafBounds<'a> {
+    pub decode: &'a crate::decode_ctx::DocDecodeCtx,
+    pub shown: Option<ShownBounds<'a>>,
+}
+
+impl BlockLeafBounds<'_> {
+    /// Bounds of a leaf that is neither an insert nor an attribute definition, in the
+    /// coordinates of its block.
+    pub fn leaf(&self, doc: &CadDocument, e: &EntityType) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+        if let Some(bounds) = self.shown.and_then(|shown| shown(e)) {
+            return Ok(Some(bounds));
+        }
+        match e {
+            EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
+            _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: self.decode }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct CachedBlockBbox {
     pub bbox: Option<(f64, f64, f64, f64)>,
@@ -1661,7 +1686,7 @@ pub struct CachedBlockBbox {
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     block_name: &str,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
@@ -1706,7 +1731,7 @@ pub fn compute_block_bbox_rec(
                     if let Some(sub) = cad_kernel::as_insert(other) {
                         let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
                             doc,
-                            decode_ctx,
+                            leaf,
                             &sub.block_name,
                             layer_states,
                             xclip_index,
@@ -1732,8 +1757,7 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y))?,
-                _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx })?,
+                _ => leaf.leaf(doc, e)?,
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -1777,6 +1801,7 @@ pub fn check_unresolved_cad_bounds(
     }
     let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let source = TextSource { doc, decode: &decode };
+    let leaf = BlockLeafBounds { decode: &decode, shown: None };
     let layers = HashMap::new();
     let mut memo = HashMap::new();
     let mut stack = Vec::new();
@@ -1793,7 +1818,7 @@ pub fn check_unresolved_cad_bounds(
                 if let Some(ins) = cad_kernel::as_insert(entity) {
                     // A hidden layer can be switched back on in the exported drawing.
                     let (_, _, incomplete) = compute_block_bbox_rec(
-                        doc, &decode, &ins.block_name, &layers, None, 0,
+                        doc, &leaf, &ins.block_name, &layers, None, 0,
                         &mut stack, &mut memo, &mut steps,
                     )?;
                     if incomplete && steps == 0 {
@@ -1811,7 +1836,19 @@ pub fn compute_block_bboxes_with_xclip(
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
+    compute_block_bboxes_with_shown(doc, layer_states, xclip_index, None)
+}
+
+/// Block bounds where `shown` measures the leaves whose extent the drawing does not store, such
+/// as attached PDF pages, so every insert of the block, at any depth, covers them.
+pub fn compute_block_bboxes_with_shown(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    shown: Option<ShownBounds<'_>>,
+) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
     let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
@@ -1825,7 +1862,7 @@ pub fn compute_block_bboxes_with_xclip(
         stack.clear();
         let result = compute_block_bbox_rec(
             doc,
-            &decode_ctx,
+            &leaf,
             &br.name,
             layer_states,
             xclip_index,
@@ -1872,7 +1909,7 @@ pub fn insert_xclip_box_wcs(
 #[allow(clippy::too_many_arguments)]
 pub fn expand_insert_boxes_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    leaf: &BlockLeafBounds<'_>,
     ins: &acadrust::entities::Insert,
     layer_states: &HashMap<String, LayerState>,
     parent_layer: &str,
@@ -1931,7 +1968,7 @@ pub fn expand_insert_boxes_rec(
                     };
                     expand_insert_boxes_rec(
                         doc,
-                        decode_ctx,
+                        leaf,
                         sub,
                         layer_states,
                         eff_ins_layer,
@@ -1946,11 +1983,7 @@ pub fn expand_insert_boxes_rec(
                 }
                 EntityType::AttributeDefinition(_) => {}
                 _ => {
-                    let raw_bb = match be {
-                        EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
-                        _ => entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: decode_ctx }),
-                    };
-                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(raw_bb) {
+                    if let Some((bx0, by0, bx1, by1)) = estimated_bounds(leaf.leaf(doc, be)) {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];
                         let mut xmin = f64::INFINITY;
                         let mut ymin = f64::INFINITY;
@@ -1986,7 +2019,7 @@ pub fn expand_insert_boxes_rec(
         }
         if let Some(corners) = attrib_visual_corners_2d_with_font(
             att,
-            decode_ctx,
+            leaf.decode,
             doc_style_primary_font(doc, &att.text_style),
         ) {
             let mut xmin = f64::INFINITY;
@@ -2023,7 +2056,7 @@ pub fn expand_insert_boxes_for_smart_bbox(
     let mut stack = Vec::new();
     expand_insert_boxes_rec(
         doc,
-        &decode_ctx,
+        &BlockLeafBounds { decode: &decode_ctx, shown: None },
         ins,
         layer_states,
         "",

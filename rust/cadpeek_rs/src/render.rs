@@ -4123,16 +4123,11 @@ fn compute_scene_and_target_bboxes(
     Ok((scene_bbox, target_bbox))
 }
 
-fn resolve_initial_fallback_reason(
-    probe: &crate::ProbeInfo,
-    has_underlay: bool,
-) -> Option<String> {
+fn resolve_initial_fallback_reason(probe: &crate::ProbeInfo) -> Option<String> {
     if probe.tianzheng_suspected {
         Some("tianzheng_suspected".to_string())
     } else if probe.unknown_entities > 0 {
         Some(format!("unknown_entities={}", probe.unknown_entities))
-    } else if has_underlay {
-        Some("unsupported_UNDERLAY".to_string())
     } else {
         None
     }
@@ -4323,7 +4318,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
-    let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
+    let initial_fallback = resolve_initial_fallback_reason(&probe);
 
     crate::error_classify::validate_theme_typed(opts.theme)?;
     let theme_mode = ThemeMode::parse(opts.theme);
