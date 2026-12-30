@@ -12,6 +12,8 @@
 
 pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
+mod hatch_limits;
+pub(crate) use hatch_limits::HatchLimits;
 pub mod linetype;
 pub mod normalize;
 mod origins;
@@ -692,6 +694,7 @@ pub struct RichSceneIR {
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
+    pub(crate) hatch_limits: HatchLimits,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub hidden_layer_entity_count: usize,
@@ -836,6 +839,7 @@ impl RichSceneIR {
             });
         }
         let mut degraded_reasons = Vec::new();
+        self.hatch_limits.append_reason(&mut degraded_reasons);
         if invalid_parents != 0 {
             degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
         }
