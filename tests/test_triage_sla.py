@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import urllib.error
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,7 +24,7 @@ import triage_sla as ts  # noqa: E402
 NOW = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
 
 
-def _raw(number, *, labels=(), assignees=(), age=timedelta(days=5), idle=None, pr=False):
+def _raw(number, *, labels=(), assignees=(), age=timedelta(days=5), idle=None, pr=False, draft=None):
     created = NOW - age
     updated = NOW - (idle if idle is not None else age)
     raw = {
@@ -37,6 +38,8 @@ def _raw(number, *, labels=(), assignees=(), age=timedelta(days=5), idle=None, p
     }
     if pr:
         raw["pull_request"] = {"url": "x"}
+    if draft is not None:
+        raw["draft"] = draft
     return raw
 
 
@@ -54,21 +57,73 @@ def _plan(*items, policy=DEFAULT_POLICY):
 TRIAGED = {"labels": ("P1-high", "bug"), "assignees": ("alice",)}
 
 
+def _http_error(code, headers=None, body=b""):
+    return urllib.error.HTTPError("https://api.github.com/x", code, "err", headers or {}, io.BytesIO(body))
+
+
 class FakeClient:
-    def __init__(self):
+    def __init__(self, fail=()):
         self.calls = []
+        self.fail = set(fail)  # {("comment", 30), ("ensure",), ...}
+
+    def _record(self, call):
+        self.calls.append(call)
+        if call[:2] in self.fail or call[:1] in self.fail:
+            raise _http_error(403, {"x-ratelimit-remaining": "0"})
 
     def ensure_label(self):
-        self.calls.append(("ensure",))
+        self._record(("ensure",))
 
     def add_label(self, n):
-        self.calls.append(("add", n))
+        self._record(("add", n))
 
     def remove_label(self, n):
-        self.calls.append(("remove", n))
+        self._record(("remove", n))
 
     def comment(self, n, body):
-        self.calls.append(("comment", n, body))
+        self._record(("comment", n, body))
+
+
+class FakeResponse:
+    def __init__(self, body=b"[]", headers=None):
+        self._body = body
+        self.headers = headers or {}
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class ScriptedOpener:
+    """按顺序返回响应或抛出异常的 urlopen 替身，并记录调用。"""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.methods = []
+
+    def __call__(self, req, timeout=None):
+        self.methods.append(req.get_method())
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _client(opener, start=1000.0):
+    clock = {"t": start}
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock["t"] += seconds
+
+    gh = ts.GitHub("o/r", "tok", opener=opener, sleep=sleep, clock=lambda: clock["t"], monotonic=lambda: clock["t"])
+    return gh, sleeps
 
 
 class IssueTriageTests(unittest.TestCase):
@@ -153,6 +208,18 @@ class PullRequestTests(unittest.TestCase):
         plan = _plan(_item(23, pr=True, age=timedelta(days=90), idle=timedelta(hours=2)))
         self.assertEqual(plan.nudge_pr, [])
 
+    def test_draft_pr_is_counted_but_never_nudged(self):
+        draft = _item(24, pr=True, age=timedelta(days=90), idle=timedelta(days=60), draft=True)
+        ready = _item(25, pr=True, age=timedelta(days=90), idle=timedelta(days=60), draft=False)
+        legacy = _item(26, pr=True, age=timedelta(days=90), idle=timedelta(days=60))  # 无 draft 字段
+        plan = _plan(draft, ready, legacy)
+        self.assertTrue(draft.draft)
+        self.assertFalse(legacy.draft)
+        self.assertEqual(plan.open_prs, 3)
+        self.assertEqual([i.number for i in plan.nudge_pr], [25, 26])
+        self.assertEqual([i.number for i in plan.draft_prs], [24])
+        self.assertIn("草稿 PR 1 个不催办", ts.render_report(plan, DEFAULT_POLICY))
+
 
 class ApplyAndReportTests(unittest.TestCase):
     def _mixed_plan(self):
@@ -167,13 +234,33 @@ class ApplyAndReportTests(unittest.TestCase):
         client = FakeClient()
         ts.apply_plan(self._mixed_plan(), client, ts.Policy(), NOW)
         kinds = [c[0] for c in client.calls]
-        self.assertEqual(kinds, ["ensure", "add", "comment", "remove", "comment"])
-        self.assertEqual(client.calls[1], ("add", 30))
-        self.assertIn(ts.ISSUE_MARKER, client.calls[2][2])
+        self.assertEqual(kinds, ["ensure", "comment", "add", "remove", "comment"])
+        self.assertEqual(client.calls[1][1], 30)
+        self.assertIn(ts.ISSUE_MARKER, client.calls[1][2])
+        self.assertEqual(client.calls[2], ("add", 30))
         self.assertEqual(client.calls[3], ("remove", 31))
         self.assertEqual(client.calls[4][1], 32)
         self.assertIn(ts.PR_MARKER, client.calls[4][2])
         self.assertNotIn(("add", 33), client.calls)  # 已处置的 Issue 不催 triage，也不被自动关闭
+
+    def test_failed_reminder_leaves_issue_unlabelled_so_next_run_retries(self):
+        client = FakeClient(fail={("comment", 30)})
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            failures = ts.apply_plan(self._mixed_plan(), client, ts.Policy(), NOW)
+        self.assertNotIn(("add", 30), client.calls)  # 评论失败就不打标签
+        self.assertIn(("remove", 31), client.calls)  # 其余条目照常处理
+        self.assertEqual(client.calls[-1][:2], ("comment", 32))
+        self.assertEqual(len(failures), 1)
+        self.assertIn("#30 comment", failures[0])
+        # 下一轮：仍无标签 -> 仍在 add_label 计划里，提醒不会丢
+        self.assertEqual([i.number for i in _plan(_item(30)).add_label], [30])
+
+    def test_one_failure_does_not_abort_remaining_writes(self):
+        client = FakeClient(fail={("remove", 31), ("ensure",)})
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            failures = ts.apply_plan(self._mixed_plan(), client, ts.Policy(), NOW)
+        self.assertEqual([c[:2] for c in client.calls], [("ensure",), ("remove", 31), ("comment", 32)])
+        self.assertEqual(len(failures), 2)
 
     def test_nothing_to_do_makes_no_calls(self):
         client = FakeClient()
@@ -217,6 +304,54 @@ class ParsingTests(unittest.TestCase):
             ):
                 ts.parse_args(argv)
 
+    def test_explicit_invalid_ceiling_is_a_clean_usage_error(self):
+        for bad in ("abc", "0", "-3", "1.5"):
+            with (
+                self.subTest(bad=bad),
+                self.assertRaises(SystemExit) as ctx,
+                unittest.mock.patch("sys.stderr", io.StringIO()) as err,
+            ):
+                ts.parse_args(["--backlog-ceiling", bad])
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertIn("积压上限必须为正整数", err.getvalue())
+
+    def test_parse_args_does_not_evaluate_env_ceiling(self):
+        with unittest.mock.patch.dict("os.environ", {"TRIAGE_BACKLOG_CEILING": "abc"}):
+            self.assertIsNone(ts.parse_args([]).backlog_ceiling)
+            self.assertEqual(ts.parse_args(["--backlog-ceiling", "7"]).backlog_ceiling, 7)
+
+    def test_env_ceiling(self):
+        cases = {"": None, "  ": None, "120": 120, " 80 ": 80, "abc": None, "0": None, "-5": None}
+        for raw, want in cases.items():
+            with self.subTest(raw=raw), unittest.mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(ts.ceiling_from_env({"TRIAGE_BACKLOG_CEILING": raw}), want)
+                warned = "::warning::" in err.getvalue()
+                self.assertEqual(warned, raw.strip() not in ("", "120", "80"))
+
+    def test_misconfigured_env_ceiling_does_not_abort_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "items.json"
+            path.write_text(json.dumps([_raw(42)]), encoding="utf-8")
+            for bad in ("abc", "0"):
+                env = {"GITHUB_STEP_SUMMARY": "", "TRIAGE_BACKLOG_CEILING": bad}
+                buf, err = io.StringIO(), io.StringIO()
+                with (
+                    self.subTest(bad=bad),
+                    redirect_stdout(buf),
+                    unittest.mock.patch("sys.stderr", err),
+                    unittest.mock.patch.dict("os.environ", env),
+                ):
+                    rc = ts.main(["--items-json", str(path), "--now", NOW.isoformat()])
+                self.assertEqual(rc, 0)
+                self.assertIn("未设置", buf.getvalue())
+                self.assertIn("#42", buf.getvalue())
+                self.assertIn("TRIAGE_BACKLOG_CEILING", err.getvalue())
+            with redirect_stdout(io.StringIO()) as ok_buf, unittest.mock.patch.dict(
+                "os.environ", {"GITHUB_STEP_SUMMARY": "", "TRIAGE_BACKLOG_CEILING": "1"}
+            ):
+                ts.main(["--items-json", str(path), "--now", NOW.isoformat()])
+            self.assertIn("积压上限：1（当前 1，未超出）", ok_buf.getvalue())
+
     def test_offline_cli_report_and_apply_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "items.json"
@@ -229,6 +364,87 @@ class ParsingTests(unittest.TestCase):
             self.assertIn("#41", buf.getvalue())
             with redirect_stdout(io.StringIO()), unittest.mock.patch("sys.stderr", io.StringIO()):
                 self.assertEqual(ts.main(["--items-json", str(path), "--apply"]), 2)
+
+
+class RateLimitTests(unittest.TestCase):
+    def test_retry_delay_follows_github_rules(self):
+        now = 1000.0
+        self.assertEqual(ts.retry_delay(403, {"Retry-After": "7"}, 0, now), 7.0)
+        self.assertEqual(ts.retry_delay(429, {"retry-after": "3"}, 0, now), 3.0)
+        self.assertEqual(ts.retry_delay(403, {"Retry-After": "99999"}, 0, now), ts.MAX_WAIT_S)
+        primary = {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1030"}
+        self.assertEqual(ts.retry_delay(403, primary, 0, now), 31.0)
+        self.assertEqual(ts.retry_delay(429, {}, 0, now), ts.SECONDARY_LIMIT_WAIT_S)
+        self.assertEqual(ts.retry_delay(429, {}, 1, now), 2 * ts.SECONDARY_LIMIT_WAIT_S)
+        body = '{"message": "You have exceeded a secondary rate limit."}'
+        self.assertEqual(ts.retry_delay(403, {"x-ratelimit-remaining": "4000"}, 0, now, body), 60.0)
+        self.assertEqual(ts.retry_delay(502, {}, 0, now), 2.0)
+
+    def test_non_rate_limit_errors_are_not_retried(self):
+        perm = '{"message": "Resource not accessible by integration"}'
+        self.assertIsNone(ts.retry_delay(403, {"x-ratelimit-remaining": "4000"}, 0, 1000.0, perm))
+        for code in (400, 401, 404, 410, 422):
+            with self.subTest(code=code):
+                self.assertIsNone(ts.retry_delay(code, {}, 0, 1000.0))
+
+    def test_request_retries_after_secondary_limit_then_succeeds(self):
+        opener = ScriptedOpener(_http_error(403, {"Retry-After": "5"}), FakeResponse(b'{"id": 1}'))
+        gh, sleeps = _client(opener)
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            data, _ = gh.request("POST", "/repos/o/r/issues/1/comments", {"body": "x"})
+        self.assertEqual(data, {"id": 1})
+        self.assertEqual(opener.methods, ["POST", "POST"])
+        self.assertIn(5.0, sleeps)
+
+    def test_request_gives_up_after_max_attempts(self):
+        opener = ScriptedOpener(*[_http_error(429) for _ in range(ts.MAX_ATTEMPTS)])
+        gh, _ = _client(opener)
+        with unittest.mock.patch("sys.stderr", io.StringIO()), self.assertRaises(urllib.error.HTTPError):
+            gh.request("POST", "/x", {})
+        self.assertEqual(len(opener.methods), ts.MAX_ATTEMPTS)
+
+    def test_permission_error_raises_immediately(self):
+        opener = ScriptedOpener(_http_error(403, {"x-ratelimit-remaining": "10"}, b'{"message":"Forbidden"}'))
+        gh, sleeps = _client(opener)
+        with self.assertRaises(urllib.error.HTTPError):
+            gh.request("POST", "/x", {})
+        self.assertEqual((len(opener.methods), sleeps), (1, []))
+
+    def test_network_error_is_retried(self):
+        opener = ScriptedOpener(urllib.error.URLError("reset"), FakeResponse(b""))
+        gh, sleeps = _client(opener)
+        with unittest.mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(gh.request("GET", "/x")[0], None)
+        self.assertEqual(sleeps, [2.0])
+
+    def test_writes_are_paced_and_reads_are_not(self):
+        opener = ScriptedOpener(*[FakeResponse() for _ in range(5)])
+        gh, sleeps = _client(opener)
+        gh.request("GET", "/a")
+        gh.request("GET", "/b")
+        self.assertEqual(sleeps, [])
+        gh.request("POST", "/c", {})
+        gh.request("POST", "/d", {})
+        gh.request("DELETE", "/e")
+        self.assertEqual(sleeps, [ts.WRITE_INTERVAL_S, ts.WRITE_INTERVAL_S])
+
+    def test_main_exits_nonzero_when_writes_fail(self):
+        class Boom(FakeClient):
+            def open_items(self):
+                return [_raw(50)]
+
+        client = Boom(fail={("comment", 50)})
+        env = {"GITHUB_STEP_SUMMARY": "", "TRIAGE_BACKLOG_CEILING": ""}
+        with (
+            unittest.mock.patch.object(ts, "GitHub", lambda *a, **k: client),
+            unittest.mock.patch.dict("os.environ", env),
+            redirect_stdout(io.StringIO()),
+            unittest.mock.patch("sys.stderr", io.StringIO()) as err,
+        ):
+            rc = ts.main(["--repo", "o/r", "--apply", "--now", NOW.isoformat()])
+        self.assertEqual(rc, 1)
+        self.assertNotIn(("add", 50), client.calls)
+        self.assertIn("1 个写操作失败", err.getvalue())
 
 
 class PolicyConsistencyTests(unittest.TestCase):
@@ -251,6 +467,10 @@ class PolicyConsistencyTests(unittest.TestCase):
         self.assertNotIn("pull_request_target", wf)
         self.assertNotRegex(wf, r"contents:\s*write")
         self.assertIsNone(re.search(r"\bgh (issue|pr) close\b", wf))
+
+    def test_contributing_documents_draft_exemption(self):
+        text = (REPO / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn("Draft PRs are not nudged", text)
 
 
 if __name__ == "__main__":

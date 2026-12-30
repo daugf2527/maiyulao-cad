@@ -13,6 +13,11 @@
   只列入报告，由人工在每周 triage 时关闭（脚本不自动关闭任何 Issue/PR）。
 * PR 超过 ``--stale-pr-days``（默认 14 天）无任何动态，留一条催办评论；
   评论本身刷新 ``updated_at``，因此同一 PR 至多每 14 天被催一次。
+  草稿（draft）PR 是维护者显式「搁置」的处置结果，不催办，只计入开放 PR 数。
+
+写操作按 GitHub REST 二级限流的官方建议执行：写请求之间至少间隔 1 秒，
+遇 403/429 限流时优先遵循 ``Retry-After``，其次 ``x-ratelimit-reset``，
+否则指数退避；单个条目写失败只记录并继续处理其余条目，最终以非零码退出。
 
 默认只读（打印报告 + 写 ``$GITHUB_STEP_SUMMARY``）；``--apply`` 才会写标签/评论。
 只依赖标准库，判定逻辑为纯函数，便于 ``tests/test_triage_sla.py`` 正反例覆盖。
@@ -25,6 +30,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -79,6 +85,7 @@ class Item:
     created_at: datetime
     updated_at: datetime
     url: str = ""
+    draft: bool = False
 
 
 @dataclass
@@ -86,6 +93,7 @@ class Plan:
     add_label: list[Item] = field(default_factory=list)
     remove_label: list[Item] = field(default_factory=list)
     nudge_pr: list[Item] = field(default_factory=list)
+    draft_prs: list[Item] = field(default_factory=list)
     untriaged: list[tuple[Item, tuple[str, ...]]] = field(default_factory=list)
     to_close: list[Item] = field(default_factory=list)
     open_issues: int = 0
@@ -111,6 +119,7 @@ def item_from_api(raw: dict[str, Any]) -> Item:
         created_at=parse_ts(raw["created_at"]),
         updated_at=parse_ts(raw["updated_at"]),
         url=str(raw.get("html_url") or ""),
+        draft=bool(raw.get("draft")),
     )
 
 
@@ -160,7 +169,9 @@ def build_plan(items: Iterable[Item], now: datetime, policy: Policy) -> Plan:
     for item in sorted(items, key=lambda it: it.number):
         if item.is_pr:
             plan.open_prs += 1
-            if now - item.updated_at >= stale:
+            if item.draft:  # 转 draft 是 CONTRIBUTING 认可的处置方式，不再催办
+                plan.draft_prs.append(item)
+            elif now - item.updated_at >= stale:
                 plan.nudge_pr.append(item)
             continue
         plan.open_issues += 1
@@ -209,7 +220,7 @@ def render_report(plan: Plan, policy: Policy) -> str:
         f"- 开放 Issue：{plan.open_issues}；开放 PR：{plan.open_prs}；合计：{total}",
         f"- {ceiling}",
         f"- 超过 {policy.triage_hours:g}h 未完成 triage 的 Issue：{len(plan.untriaged)}",
-        f"- 超过 {policy.stale_pr_days:g} 天无动态的 PR：{len(plan.nudge_pr)}",
+        f"- 超过 {policy.stale_pr_days:g} 天无动态的 PR：{len(plan.nudge_pr)}（草稿 PR {len(plan.draft_prs)} 个不催办）",
         f"- 已处置（duplicate/invalid/wontfix）待关闭的 Issue：{len(plan.to_close)}",
     ]
     sections = (
@@ -223,25 +234,111 @@ def render_report(plan: Plan, policy: Policy) -> str:
     return "\n".join(out) + "\n"
 
 
+WRITE_INTERVAL_S = 1.0  # GitHub 文档：大量写请求之间至少等 1 秒，避免二级限流
+SECONDARY_LIMIT_WAIT_S = 60.0  # 二级限流且无 Retry-After/reset 时至少等 1 分钟
+MAX_ATTEMPTS = 3
+MAX_WAIT_S = 300.0  # 单次等待封顶，保证整轮不超出工作流 timeout
+
+
+def _header(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    value = headers.get(name)
+    if value is None:
+        value = headers.get(name.lower())
+    return None if value is None else str(value)
+
+
+def retry_delay(code: int, headers: Any, attempt: int, now_epoch: float, body: str = "") -> float | None:
+    """按 GitHub REST 限流规范给出重试等待秒数；``None`` 表示不应重试。
+
+    顺序：``Retry-After`` > ``x-ratelimit-remaining: 0`` 时等到 ``x-ratelimit-reset``
+    > 429 或正文声明 rate limit 的 403（二级限流），至少 60s 并指数退避 > 5xx 短退避。
+    普通权限不足的 403 与其余 4xx 不重试。
+    """
+    retry_after = _header(headers, "Retry-After")
+    if retry_after is not None and code in (403, 429, 503):
+        try:
+            return min(max(float(retry_after), 0.0), MAX_WAIT_S)
+        except ValueError:
+            pass
+    if code in (403, 429):
+        if _header(headers, "x-ratelimit-remaining") == "0":
+            reset = _header(headers, "x-ratelimit-reset")
+            try:
+                return min(max(float(reset or "") - now_epoch, 0.0) + 1.0, MAX_WAIT_S)
+            except ValueError:
+                pass
+            return min(SECONDARY_LIMIT_WAIT_S * 2**attempt, MAX_WAIT_S)
+        if code == 429 or "rate limit" in body.casefold():
+            return min(SECONDARY_LIMIT_WAIT_S * 2**attempt, MAX_WAIT_S)
+        return None  # 普通权限不足的 403：重试无意义
+    if code >= 500:
+        return min(2.0 * 2**attempt, MAX_WAIT_S)
+    return None
+
+
 class GitHub:
     """极简 REST 客户端（标准库 urllib）；只用到 triage 所需的几个端点。"""
 
-    def __init__(self, repo: str, token: str, api: str = "https://api.github.com") -> None:
+    def __init__(
+        self,
+        repo: str,
+        token: str,
+        api: str = "https://api.github.com",
+        *,
+        opener: Callable[..., Any] = urllib.request.urlopen,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.repo = repo
         self.token = token
         self.api = api.rstrip("/")
+        self._open = opener
+        self._sleep = sleep
+        self._clock = clock
+        self._monotonic = monotonic
+        self._last_write: float | None = None
+
+    def _pace(self, method: str) -> None:
+        if method == "GET":
+            return
+        if self._last_write is not None:
+            gap = WRITE_INTERVAL_S - (self._monotonic() - self._last_write)
+            if gap > 0:
+                self._sleep(gap)
+        self._last_write = self._monotonic()
 
     def request(self, method: str, path: str, body: Any = None) -> tuple[Any, dict[str, str]]:
         url = path if path.startswith("http") else f"{self.api}{path}"
         data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("Accept", "application/vnd.github+json")
-        req.add_header("X-GitHub-Api-Version", "2022-11-28")
-        if self.token:
-            req.add_header("Authorization", f"Bearer {self.token}")
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            raw = resp.read()
-            return (json.loads(raw) if raw else None), dict(resp.headers)
+        for attempt in range(MAX_ATTEMPTS):
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("Accept", "application/vnd.github+json")
+            req.add_header("X-GitHub-Api-Version", "2022-11-28")
+            if self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            self._pace(method)
+            try:
+                with self._open(req, timeout=30) as resp:
+                    raw = resp.read()
+                    return (json.loads(raw) if raw else None), dict(resp.headers)
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = exc.read().decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001 - 正文只用于判定限流
+                    detail = ""
+                delay = retry_delay(exc.code, exc.headers, attempt, self._clock(), detail)
+                if delay is None or attempt == MAX_ATTEMPTS - 1:
+                    raise
+            except urllib.error.URLError:
+                if attempt == MAX_ATTEMPTS - 1:
+                    raise
+                delay = min(2.0 * 2**attempt, MAX_WAIT_S)
+            print(f"::notice::GitHub {method} {path} 第 {attempt + 1} 次失败，{delay:g}s 后重试", file=sys.stderr)
+            self._sleep(delay)
+        raise AssertionError("unreachable")
 
     def open_items(self) -> list[dict[str, Any]]:
         url: str | None = f"/repos/{self.repo}/issues?state=open&per_page=100"
@@ -283,18 +380,36 @@ def next_link(header: str) -> str | None:
     return m.group(1) if m else None
 
 
-def apply_plan(plan: Plan, client: Any, policy: Policy, now: datetime) -> None:
-    """按计划写标签/评论；不关闭、不合并、不删除任何东西。"""
-    if plan.add_label:
-        client.ensure_label()
+def _try(failures: list[str], what: str, action: Callable[[], None]) -> bool:
+    try:
+        action()
+    except (urllib.error.URLError, OSError) as exc:  # HTTPError 是 URLError 子类
+        failures.append(f"{what}: {exc}")
+        print(f"::warning::triage {what} 失败：{exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def apply_plan(plan: Plan, client: Any, policy: Policy, now: datetime) -> list[str]:
+    """按计划写标签/评论；不关闭、不合并、不删除任何东西。
+
+    单个条目失败不中断其余条目，返回失败描述列表。Issue 先评论后打标签：
+    标签是「已提醒」的幂等标记，评论失败时不打标签，下一轮会重新提醒，
+    提醒不会因标签先落地而永久丢失。
+    """
+    failures: list[str] = []
+    label_ready = not plan.add_label or _try(failures, "ensure label", client.ensure_label)
     facets = {item.number: fs for item, fs in plan.untriaged}
-    for item in plan.add_label:
-        client.add_label(item.number)
-        client.comment(item.number, issue_comment(facets[item.number], policy))
+    for item in plan.add_label if label_ready else ():
+        body = issue_comment(facets[item.number], policy)
+        if _try(failures, f"#{item.number} comment", lambda n=item.number, b=body: client.comment(n, b)):
+            _try(failures, f"#{item.number} add label", lambda n=item.number: client.add_label(n))
     for item in plan.remove_label:
-        client.remove_label(item.number)
+        _try(failures, f"#{item.number} remove label", lambda n=item.number: client.remove_label(n))
     for item in plan.nudge_pr:
-        client.comment(item.number, pr_comment(item, now))
+        body = pr_comment(item, now)
+        _try(failures, f"#{item.number} nudge", lambda n=item.number, b=body: client.comment(n, b))
+    return failures
 
 
 def _positive(kind: Callable[[str], float]) -> Callable[[str], float]:
@@ -311,10 +426,27 @@ def _ceiling(text: str) -> int | None:
     text = (text or "").strip()
     if not text:
         return None
-    value = int(text)
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"积压上限必须为正整数，收到 {text!r}") from None
     if value <= 0:
-        raise argparse.ArgumentTypeError("积压上限必须为正整数")
+        raise argparse.ArgumentTypeError(f"积压上限必须为正整数，收到 {text!r}")
     return value
+
+
+def ceiling_from_env(environ: Any = os.environ) -> int | None:
+    """读仓库变量 ``TRIAGE_BACKLOG_CEILING``。
+
+    该值只影响报告中的一行，误填（``abc``/``0``）不应让整轮巡检失败：
+    降级为未设置并输出 Actions 告警。显式 ``--backlog-ceiling`` 仍走 argparse 严格校验。
+    """
+    raw = environ.get("TRIAGE_BACKLOG_CEILING", "")
+    try:
+        return _ceiling(raw)
+    except argparse.ArgumentTypeError as exc:
+        print(f"::warning::忽略仓库变量 TRIAGE_BACKLOG_CEILING：{exc}", file=sys.stderr)
+        return None
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -322,7 +454,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     ap.add_argument("--triage-hours", type=_positive(float), default=Policy.triage_hours)
     ap.add_argument("--stale-pr-days", type=_positive(float), default=Policy.stale_pr_days)
-    ap.add_argument("--backlog-ceiling", type=_ceiling, default=_ceiling(os.environ.get("TRIAGE_BACKLOG_CEILING", "")))
+    ap.add_argument("--backlog-ceiling", type=_ceiling, default=None, help="默认读仓库变量 TRIAGE_BACKLOG_CEILING")
     ap.add_argument("--apply", action="store_true", help="写标签与评论（默认只读报告）")
     ap.add_argument("--items-json", help="离线：从文件读 /issues 列表 JSON（测试/复盘用）")
     ap.add_argument("--now", help="离线：覆盖当前 UTC 时间（ISO-8601）")
@@ -331,7 +463,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    policy = Policy(args.triage_hours, args.stale_pr_days, args.backlog_ceiling)
+    ceiling = args.backlog_ceiling if args.backlog_ceiling is not None else ceiling_from_env()
+    policy = Policy(args.triage_hours, args.stale_pr_days, ceiling)
     now = parse_ts(args.now) if args.now else datetime.now(timezone.utc)
     client = None
     if args.items_json:
@@ -354,7 +487,10 @@ def main(argv: list[str] | None = None) -> int:
         if client is None:
             print("error: --apply 不能与 --items-json 同用", file=sys.stderr)
             return 2
-        apply_plan(plan, client, policy, now)
+        failures = apply_plan(plan, client, policy, now)
+        if failures:
+            print(f"error: {len(failures)} 个写操作失败：", *failures, sep="\n  ", file=sys.stderr)
+            return 1
     return 0
 
 

@@ -26,7 +26,7 @@ jobs:
     name: Issue/PR triage SLA
     if: github.repository == 'daugf2527/maiyulao-cad'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
       issues: write
