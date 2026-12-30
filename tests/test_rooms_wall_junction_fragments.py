@@ -18,6 +18,7 @@ from pathlib import Path
 
 import ezdxf
 import pytest
+from ezdxf.enums import TextEntityAlignment
 
 ROOT = Path(__file__).resolve().parent.parent
 WALL = 240.0
@@ -125,9 +126,14 @@ def test_named_face_dropped_as_fragments_is_reported(tmp_path: Path, text: str, 
     # A room name inside a 240 x 240 mm junction square: every part of that face is below the
     # minimum, so the face is dropped, and the lost name must show up in `degraded_reasons`.
     # A dimension-like text there cannot name a room and must not degrade the report.
+    # The square is the T junction on the outer skin's bottom edge, one of the parts of the
+    # dropped outer-skin face (an interior cross junction is not), and the text is
+    # middle-centred on it: a room text binds by its extent's centre, which a left-aligned
+    # insert would put on the neighbouring wall strip instead.
     path = _grid_plan(tmp_path, 2, 3)
     doc = ezdxf.readfile(path)
-    doc.modelspace().add_text(text, dxfattribs={"insert": (BAY, BAY), "height": 100, "layer": "TEXT"})
+    label = doc.modelspace().add_text(text, dxfattribs={"height": 100, "layer": "TEXT"})
+    label.set_placement((BAY, 0.0), align=TextEntityAlignment.MIDDLE_CENTER)
     doc.saveas(path)
     out = _measure(path)
     assert out["rooms_count"] == 6, out["rooms"]

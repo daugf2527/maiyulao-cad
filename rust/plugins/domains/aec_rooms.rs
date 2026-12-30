@@ -4668,7 +4668,9 @@ mod tests {
         }
         assert_eq!(overlay_remaining(&[&a[..]; 200], AecRoomsBudget::default().max_overlay_work), None);
     }
-    use acadrust::entities::{Arc, Line, LwPolyline, LwVertex, Text};
+    use acadrust::entities::{
+        Arc, Line, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment,
+    };
     use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 
     fn add_poly(doc: &mut CadDocument, pts: &[(f64, f64)], closed: bool, layer: &str) {
@@ -4787,12 +4789,20 @@ mod tests {
         // below `min_room_area_m2`, so it is dropped, and the lost name must surface as a
         // degradation reason rather than only a trace. A dimension-like text in the same
         // square cannot name a room and must leave the report undegraded.
+        //
+        // The square is the T junction on the outer skin's bottom edge, one of the ten parts
+        // of the dropped outer-skin face; an interior cross junction is not one of them. The
+        // text is middle-centred on it, since a room text binds by its extent's centre and a
+        // left-aligned insert would put that centre on the neighbouring wall strip.
         const REASON: &str = "virtual_rooms_named_faces_below_min_part_area(";
-        let junction = Vector3::new(3600.0, 3600.0, 0.0);
+        let junction = Vector3::new(3600.0, 0.0, 0.0);
         for (text, named) in [("卫生间", true), ("1200", false)] {
             let mut doc = trimmed_wall_grid(2, 3, 3600.0);
-            doc.add_entity(EntityType::Text(Text::with_value(text.to_string(), junction).with_height(100.0)))
-                .unwrap();
+            let mut label = Text::with_value(text.to_string(), junction).with_height(100.0);
+            label.horizontal_alignment = TextHorizontalAlignment::Center;
+            label.vertical_alignment = TextVerticalAlignment::Middle;
+            label.alignment_point = Some(junction);
+            doc.add_entity(EntityType::Text(label)).unwrap();
             let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
             assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
             assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");
