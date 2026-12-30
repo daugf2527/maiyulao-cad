@@ -24,10 +24,15 @@ FRAME_X = (-20.0, 160.0)
 
 
 def wide_shx() -> bytes:
-    """'AutoCAD-86 shapes 1.1' text font: glyphs advance 0.9 of the height, the space 0.6."""
+    """'AutoCAD-86 shapes 1.1' text font: glyphs advance 1.2 of the height, the space 0.8.
+
+    The style sets no width factor, so MTEXT runs are stroked at the MTEXT default width
+    (0.78): a glyph then still advances about 0.94 of the height, well past the line metric.
+    A font advancing only 0.9 of the height lands near the metric there and wraps the same.
+    """
     info = b"WIDE\x00" + bytes([10, 2, 0, 0])
-    shapes = [(0x20, b"\x00\x02\x60\x00")]
-    shapes += [(code, b"\x00\x01\x80\x02\x10\x00") for code in range(0x21, 0x7F)]
+    shapes = [(0x20, b"\x00\x02\x80\x00")]
+    shapes += [(code, b"\x00\x01\xb0\x02\x10\x00") for code in range(0x21, 0x7F)]
     buf = b"AutoCAD-86 shapes 1.1\r\n\x1a" + struct.pack("<HHH", 0, 255, len(shapes) + 1)
     buf += struct.pack("<HH", 0, len(info))
     for code, raw in shapes:
