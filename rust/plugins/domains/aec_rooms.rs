@@ -1353,6 +1353,128 @@ fn collect_door_openings(
     (door_openings, truncated)
 }
 
+/// Inputs for pruning door-swing symbol geometry from room boundary candidates (#1117 item 1).
+struct DoorSwingPruneOpts<'a> {
+    all_segs: &'a mut Vec<RawSeg>,
+    geo_leaf_cands: &'a mut Vec<([f64; 2], [f64; 2], String)>,
+    door_arcs: &'a [DoorArc],
+    wall_arc_candidates: &'a [DoorArc],
+    rules: &'a cad_plugin_api::RoomClosureRules,
+    w_min: f64,
+    mm_to_unit: f64,
+}
+
+fn record_wall_layer_door_arc(
+    e: &crate::scene_ir::SceneEntity,
+    g_min: f64,
+    g_max: f64,
+    out: &mut Vec<DoorArc>,
+) {
+    if let Some(pa) = e.projected_arc.as_deref() {
+        let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
+        let sweep_deg = pa.sweep.abs().to_degrees();
+        if r >= g_min * 0.4 && r <= g_max * 1.25 && (40.0..=190.0).contains(&sweep_deg) {
+            out.push(DoorArc {
+                center: [pa.center.0, pa.center.1],
+                radius: r,
+                start_pt: pa.point(pa.start).into(),
+                end_pt: pa.point(pa.start + pa.sweep).into(),
+            });
+        }
+    }
+}
+
+fn build_door_arc_tree(
+    arcs: &[DoorArc],
+    pad: f64,
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        arcs.iter()
+            .enumerate()
+            .map(|(i, da)| {
+                let x0 = da.center[0].min(da.start_pt[0]).min(da.end_pt[0]) - pad;
+                let y0 = da.center[1].min(da.start_pt[1]).min(da.end_pt[1]) - pad;
+                let x1 = da.center[0].max(da.start_pt[0]).max(da.end_pt[0]) + pad;
+                let y1 = da.center[1].max(da.start_pt[1]).max(da.end_pt[1]) + pad;
+                GeomWithData::new(Rectangle::from_corners([x0, y0], [x1, y1]), i)
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn door_swing_line_matches(a: [f64; 2], b: [f64; 2], da: &DoorArc, end_tol: f64) -> bool {
+    let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    (seg_len - da.radius).abs() <= end_tol
+        && dist_pt_seg(da.center, a, b) <= end_tol
+        && (dist_pt_seg(da.start_pt, a, b) <= end_tol
+            || dist_pt_seg(da.end_pt, a, b) <= end_tol)
+}
+
+/// Remove door-swing arc samples and door-leaf LINEs from boundary/opening-hint candidates.
+/// `door_arcs` itself is kept intact for opening width diagnostics (#1117 item 1).
+fn prune_door_swing_geometry(opts: &mut DoorSwingPruneOpts<'_>) -> usize {
+    if !opts.rules.ignore_door_swings
+        || (opts.door_arcs.is_empty() && opts.wall_arc_candidates.is_empty())
+    {
+        return 0;
+    }
+    let arc_tol = (opts.w_min * 0.5).max(10.0 * opts.mm_to_unit);
+    let end_tol = opts.w_min.max(100.0 * opts.mm_to_unit);
+    let mut swings: Vec<DoorArc> = opts.door_arcs.to_vec();
+    if !opts.wall_arc_candidates.is_empty() {
+        // An explicit-wall-layer arc is a door symbol only when a matching door leaf exists;
+        // this keeps genuine curved walls in the room boundary.
+        for da in opts.wall_arc_candidates {
+            let has_leaf = opts
+                .all_segs
+                .iter()
+                .any(|s| s.from_line && door_swing_line_matches(s.a, s.b, da, end_tol));
+            if has_leaf {
+                swings.push(da.clone());
+            }
+        }
+    }
+    if swings.is_empty() {
+        return 0;
+    }
+    let pad = arc_tol.max(end_tol);
+    let tree = build_door_arc_tree(&swings, pad);
+    let arc_sample_matches = |a: [f64; 2], b: [f64; 2]| -> bool {
+        let env = AABB::from_corners(
+            [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
+            [a[0].max(b[0]) + pad, a[1].max(b[1]) + pad],
+        );
+        let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let da = &swings[nb.data];
+            let d0 = ((a[0] - da.center[0]).hypot(a[1] - da.center[1]) - da.radius).abs();
+            let d1 = ((b[0] - da.center[0]).hypot(b[1] - da.center[1]) - da.radius).abs();
+            d0 <= arc_tol && d1 <= arc_tol && seg_len <= da.radius * 0.6
+        })
+    };
+    let leaf_matches = |a: [f64; 2], b: [f64; 2]| -> bool {
+        let env = AABB::from_corners(
+            [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
+            [a[0].max(b[0]) + pad, a[1].max(b[1]) + pad],
+        );
+        tree.locate_in_envelope_intersecting(env)
+            .any(|nb| door_swing_line_matches(a, b, &swings[nb.data], end_tol))
+    };
+    let before = opts.all_segs.len();
+    opts.all_segs.retain(|s| {
+        if s.curved_wall && arc_sample_matches(s.a, s.b) {
+            return false;
+        }
+        if s.from_line && leaf_matches(s.a, s.b) {
+            return false;
+        }
+        true
+    });
+    opts.geo_leaf_cands
+        .retain(|(a, b, _)| !leaf_matches(*a, *b));
+    before.saturating_sub(opts.all_segs.len())
+}
+
 fn push_solid_hatch_wall_segs(
     e: &crate::scene_ir::SceneEntity,
     sink: &mut HatchSegSink<'_>,
@@ -1471,6 +1593,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut geo_leaf_cands: Vec<([f64; 2], [f64; 2], String)> = Vec::new();
     let mut col_segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     let mut door_arcs: Vec<DoorArc> = Vec::new();
+    let mut wall_arc_candidates: Vec<DoorArc> = Vec::new();
     let mut opening_hints: Vec<OpeningHint> = Vec::new();
     let mut room_texts: Vec<RoomText> = Vec::new();
     let mut island_polys: Vec<(Vec<[f64; 2]>, bool)> = Vec::new();
@@ -1643,6 +1766,7 @@ fn extract_rooms_on_layers_with_budget(
                         });
                     }
                 }
+                if !in_small_repeated_block { record_wall_layer_door_arc(e, g_min, g_max, &mut wall_arc_candidates); }
                 continue;
             }
             if !in_small_repeated_block
@@ -1930,6 +2054,10 @@ fn extract_rooms_on_layers_with_budget(
             s.is_wall_layer || !is_segment_in_excluded_box(s.a, s.b, &sheet_table_bboxes)
         });
     }
+    prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+        all_segs: &mut all_segs, geo_leaf_cands: &mut geo_leaf_cands, door_arcs: &door_arcs,
+        wall_arc_candidates: &wall_arc_candidates, rules: &rules, w_min, mm_to_unit,
+    });
 
     // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp,
     // and always record dropped segments in `degradation` so callers can distinguish truncation (#7.13).
@@ -4967,6 +5095,184 @@ mod tests {
                 assert_holes_conserve_area(r);
             }
         }
+    }
+
+    #[test]
+    fn door_swing_on_wall_layer_does_not_cut_room_area() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(
+            &mut doc,
+            &[
+                (1500.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 3000.0),
+                (4000.0, 3000.0),
+                (4000.0, 0.0),
+                (2400.0, 0.0),
+            ],
+            false,
+            "WALL",
+        );
+        add_poly(
+            &mut doc,
+            &[
+                (1500.0, -200.0),
+                (-200.0, -200.0),
+                (-200.0, 3200.0),
+                (4200.0, 3200.0),
+                (4200.0, -200.0),
+                (2400.0, -200.0),
+            ],
+            false,
+            "WALL",
+        );
+        for x in [1500.0, 2400.0] {
+            let mut jamb = Line::from_coords(x, -200.0, 0.0, x, 0.0, 0.0);
+            jamb.common.layer = "WALL".to_string();
+            doc.add_entity(EntityType::Line(jamb)).unwrap();
+        }
+        // Door leaf + 90-deg swing arc drawn on the wall layer (leaked into boundary candidates).
+        let mut leaf = Line::from_coords(1500.0, 0.0, 0.0, 1500.0, 900.0, 0.0);
+        leaf.common.layer = "WALL".to_string();
+        doc.add_entity(EntityType::Line(leaf)).unwrap();
+        let mut arc = Arc::new();
+        arc.common.layer = "WALL".to_string();
+        arc.center = Vector3::new(1500.0, 0.0, 0.0);
+        arc.radius = 900.0;
+        arc.start_angle = 0.0;
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
+                .with_height(180.0),
+        ))
+        .unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "door_swing_wall.dxf", "Model", false, None)
+            .unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "rooms={:?}", rep.virtual_rooms);
+        let area = rep.virtual_rooms[0].area_m2.unwrap();
+        assert!((area - 12.0).abs() < 0.05, "door swing cut room area: {area}");
+        // Door swing diagnostics must remain intact even though its geometry is pruned.
+        assert!(
+            rep.door_openings
+                .iter()
+                .any(|d| (d.clear_width_mm - 900.0).abs() < 1.0),
+            "door_openings={:?}",
+            rep.door_openings
+        );
+    }
+
+    #[test]
+    fn genuine_curved_wall_is_not_pruned_as_door_swing() {
+        let arc = DoorArc {
+            center: [0.0, 0.0],
+            radius: 900.0,
+            start_pt: [900.0, 0.0],
+            end_pt: [0.0, 900.0],
+        };
+        let mut all_segs = vec![RawSeg {
+            a: [900.0, 0.0],
+            b: [879.0, 135.0],
+            layer: "WALL".into(),
+            handle_hex: "1".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: false,
+            curved_wall: true,
+        }];
+        let mut geo_leaf_cands = Vec::new();
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[],
+            wall_arc_candidates: &[arc.clone()],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 0, "curved wall without a door leaf must survive");
+        assert_eq!(all_segs.len(), 1);
+
+        // With a matching door leaf, both the arc sample and the leaf are pruned.
+        all_segs.push(RawSeg {
+            a: [0.0, 0.0],
+            b: [0.0, 900.0],
+            layer: "WALL".into(),
+            handle_hex: "2".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        });
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[],
+            wall_arc_candidates: &[arc],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 2, "arc sample + door leaf should both be removed");
+        assert!(all_segs.is_empty());
+    }
+
+    #[test]
+    fn door_arc_prunes_leaf_and_honors_rule_toggle() {
+        let da = DoorArc {
+            center: [1500.0, 0.0],
+            radius: 900.0,
+            start_pt: [2400.0, 0.0],
+            end_pt: [1500.0, 900.0],
+        };
+        let seg = |a: [f64; 2], b: [f64; 2], from_line: bool| RawSeg {
+            a,
+            b,
+            layer: "0".into(),
+            handle_hex: "3".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: false,
+            from_line,
+            curved_wall: false,
+        };
+        let mut all_segs = vec![seg([1500.0, 0.0], [1500.0, 900.0], true), seg([0.0, 0.0], [1400.0, 0.0], true)];
+        let mut geo_leaf_cands = vec![([1500.0, 0.0], [1500.0, 900.0], "0".into())];
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[da.clone()],
+            wall_arc_candidates: &[],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 1, "only the door leaf should be pruned");
+        assert_eq!(all_segs.len(), 1);
+        assert!(geo_leaf_cands.is_empty());
+
+        let mut off = rules.clone();
+        off.ignore_door_swings = false;
+        let mut all_segs_off = vec![seg([1500.0, 0.0], [1500.0, 900.0], true)];
+        let mut geo_off = vec![([1500.0, 0.0], [1500.0, 900.0], "0".into())];
+        let removed_off = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs_off,
+            geo_leaf_cands: &mut geo_off,
+            door_arcs: &[da],
+            wall_arc_candidates: &[],
+            rules: &off,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed_off, 0);
+        assert_eq!(all_segs_off.len(), 1);
+        assert_eq!(geo_off.len(), 1);
     }
 
     #[test]
