@@ -3720,10 +3720,24 @@ impl<'a> RichBuildCtx<'a> {
             AttVAlign::Middle => 0.5f32,
             _ => 0.0f32,
         };
+        // Aligned/Fit run from the insertion point over the baseline span, as TEXT does (#1165).
+        let fit = crate::geometry_core::attrib_fit_span(
+            label.horizontal_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
+        let (width_factor, height) = match fit {
+            Some(span) => {
+                let aligned = matches!(label.horizontal_alignment, AttHAlign::Aligned);
+                fit_span_metrics(&label.text, span, aligned, width_factor, height)
+            }
+            None => (width_factor, height),
+        };
         let (align_x, align_y, use_ap) = match label.horizontal_alignment {
             AttHAlign::Center => (0.5f32, v_align, true),
             AttHAlign::Middle => (0.5f32, 0.5f32, true),
             AttHAlign::Right => (1.0f32, v_align, true),
+            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
             _ => (
                 0.0f32,
                 v_align,
@@ -4642,12 +4656,13 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
                         WalkCtx {
-                            mat: &world,
+                            mat: &world.mul(&placement),
                             parent_color: eff_color,
                             parent_lt: &lt_name,
                             parent_layer: eff_layer,
@@ -4894,22 +4909,9 @@ impl<'a> RichBuildCtx<'a> {
                             let p0 = t.insertion_point;
                             let p1 = t.alignment_point.unwrap_or(p0);
                             let span = (p1.x - p0.x).hypot(p1.y - p0.y);
-                            if span > 1e-3 && eff_h > 1e-6 {
-                                let unit_w = crate::estimate_cad_text_width(&txt, eff_h, 0.96)
-                                    .max(0.5 * eff_h * 0.96);
-                                let ratio = span / unit_w;
-                                if t.horizontal_alignment == TextHorizontalAlignment::Aligned {
-                                    // Aligned scales both height and width proportionally to fit the baseline span
-                                    let scale = ratio.clamp(0.30, 1.35);
-                                    (base_wf.min(1.0), eff_h * scale, 0.0f32, v_align_default)
-                                } else {
-                                    // Fit preserves height and compresses/expands horizontal width_factor
-                                    let fit_wf = ratio.clamp(0.25, 1.40);
-                                    (fit_wf, eff_h, 0.0f32, v_align_default)
-                                }
-                            } else {
-                                (base_wf, eff_h, 0.0f32, v_align_default)
-                            }
+                            let aligned = t.horizontal_alignment == TextHorizontalAlignment::Aligned;
+                            let (wf, h) = fit_span_metrics(&txt, span, aligned, base_wf, eff_h);
+                            (wf, h, 0.0f32, v_align_default)
                         }
                         _ => (base_wf, eff_h, 0.0f32, v_align_default),
                     };
@@ -5969,6 +5971,21 @@ struct EntityPlacement<'b> {
     walked_color: Option<ResolvedColor>,
     clip_id: Option<u32>,
     depth: usize,
+}
+
+/// Width factor and height that stretch Aligned/Fit text over its baseline `span`, shared by
+/// TEXT and ATTRIB/ATTDEF: Aligned scales both proportionally, Fit only the width factor.
+fn fit_span_metrics(text: &str, span: f64, aligned: bool, base_wf: f64, eff_h: f64) -> (f64, f64) {
+    if !(span > 1e-3 && eff_h > 1e-6) {
+        return (base_wf, eff_h);
+    }
+    let unit_w = crate::estimate_cad_text_width(text, eff_h, 0.96).max(0.5 * eff_h * 0.96);
+    let ratio = span / unit_w;
+    if aligned {
+        (base_wf.min(1.0), eff_h * ratio.clamp(0.30, 1.35))
+    } else {
+        (ratio.clamp(0.25, 1.40), eff_h)
+    }
 }
 
 /// Decoded ATTRIB or ATTDEF with its original anchor and identity.
@@ -7888,6 +7905,63 @@ mod tests {
             ("ATTRIB", "VALUE", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [98.0, 206.0]),
         ]);
+    }
+
+    #[test]
+    fn aligned_and_fit_attribs_draw_like_text_from_the_insertion_point_1165() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::IDENTITY,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (p0, p1) = (Vector3::new(0.0, 0.0, 0.0), Vector3::new(100.0, 0.0, 0.0));
+        for ((h, th), nz) in [
+            (AttHAlign::Fit, TextHorizontalAlignment::Fit),
+            (AttHAlign::Aligned, TextHorizontalAlignment::Aligned),
+        ]
+        .into_iter()
+        .flat_map(|pair| [(pair, 1.0), (pair, -1.0)])
+        {
+            let normal = Vector3::new(0.0, 0.0, nz);
+            let mut ctx = test_context(&doc);
+            let mut att = AttributeEntity::default();
+            att.value = "ABC".into();
+            att.height = 2.5;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.insertion_point = p0;
+            att.alignment_point = p1;
+            att.normal = normal;
+            let mut t = acadrust::entities::Text::new();
+            t.value = "ABC".into();
+            t.height = 2.5;
+            t.width_factor = 1.0;
+            t.horizontal_alignment = th;
+            t.insertion_point = p0;
+            t.alignment_point = Some(p1);
+            t.normal = normal;
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+            ctx.visit_entity(&EntityType::Text(t), walk, &mut stack);
+            let drawn: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => {
+                    Some((l.anchor_world, l.align_x, l.width_factor, l.height_world, l.rotation_rad))
+                }
+                _ => None,
+            }).collect();
+            assert_eq!(drawn.len(), 2);
+            assert_eq!(drawn[0], drawn[1], "nz={nz}: ATTRIB must draw like TEXT");
+            // A mirrored OCS reverses the readable baseline, so the start becomes the right end.
+            let want_align_x = if nz > 0.0 { 0.0 } else { 1.0 };
+            assert_eq!(drawn[0].0[0].abs() + drawn[0].0[1].abs(), 0.0, "nz={nz}: anchor at p0");
+            assert_eq!(drawn[0].1, want_align_x, "nz={nz}");
+            // The three short glyphs are stretched over the 100-unit baseline.
+            assert!(drawn[0].2 > 1.0 || drawn[0].3 > 2.5);
+        }
     }
 
     #[test]
