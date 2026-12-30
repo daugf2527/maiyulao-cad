@@ -2270,7 +2270,9 @@ where
         prep.ir.cycle_refs_count,
         prep.ir.depth_truncated_count,
     );
+    prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
     let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
+    prep.ir.wide_dash_fallbacks.append_reasons(&mut prep.degraded_reasons);
     let degraded = !prep.degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,

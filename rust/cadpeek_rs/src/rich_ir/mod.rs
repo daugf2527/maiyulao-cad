@@ -727,10 +727,12 @@ pub struct RichSceneIR {
     pub has_image: bool,
     pub has_underlay: bool,
     pub viewport_rendered: bool,
+    pub(crate) wide_dash_fallbacks: normalize::WideDashFallbacks,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<&'static str>,
     pub used_draworder: bool,
     pub complex_linetype_texts: usize,
+    pub(crate) linetype_rep_limits: linetype::RepLimitHits,
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
@@ -864,9 +866,11 @@ impl RichSceneIR {
         if invalid_parents != 0 {
             degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
         }
+        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
         if invalid_clips != 0 {
             degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }
+        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
                 path: self.path.clone(),
