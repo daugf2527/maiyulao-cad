@@ -85,7 +85,7 @@ test('a sign-in in the terminal ends the one that waits', async () => {
   await say('signed-out')
   assert.equal(seen.now.way, 'plan')
   await say('ready')
-  await settle()
+  await until(() => seen.now.way === undefined, 'the sign-in in the terminal ends the one that waits')
   assert.equal(seen.now.way, undefined)
   assert.ok(calls.at(-1)?.signal?.aborted)
   // Another account for a program that is ready.
@@ -113,7 +113,7 @@ test('a choice counts at once, also when it could not be saved', async () => {
   const problems: unknown[] = []
   const before = calls.length
   const { seen, close } = await open(() => useSettings((error) => problems.push(error)))
-  calls.at(-1)!.answer(200, { agreed: [], search: false, effort: 'high' })
+  calls.slice(before).findLast((call) => isSettings(call) && call.body === undefined)!.answer(200, { agreed: [], search: false, effort: 'high' })
   await until(() => !seen.now.isPending, 'the first answer arrives')
   await act(async () => {
     seen.now.change({ agree: 'Anthropic' })
@@ -122,8 +122,9 @@ test('a choice counts at once, also when it could not be saved', async () => {
   })
   const saved = () => calls.slice(before).filter((call) => isSettings(call) && call.body !== undefined)
   await until(() => saved().length === 3, 'all three choices are sent')
+  assert.deepEqual(saved().map(({ body }) => body), [{ agree: 'Anthropic' }, { effort: null }, { model: 'opus' }], 'each choice is sent as made, in order')
   assert.deepEqual({ ...seen.now.settings }, { agreed: ['Anthropic'], search: false, effort: undefined, model: 'opus' })
-  calls.at(-1)!.answer(500, { code: 'SETTINGS_NOT_SAVED', message: 'No' })
+  saved()[2].answer(500, { code: 'SETTINGS_NOT_SAVED', message: 'No' })
   await until(() => problems.length > 0, 'the failed save is reported')
   assert.equal(problems.length, 1)
   assert.equal(seen.now.settings.model, 'opus')
