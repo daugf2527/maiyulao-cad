@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import common
@@ -121,20 +122,22 @@ def main():
     parser.add_argument("--layer", choices=SUITES, action="append")
     parser.add_argument("--full", action="store_true", help="require independent public drawing references")
     parser.add_argument("--timeout", type=int, default=600, help="deadline in seconds per layer")
+    parser.add_argument("--parallel", action="store_true", help="run selected layers concurrently")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent layer processes (default: selected layers)")
     parser.add_argument("--out", type=Path, default=common.OUT / "verification")
     args = parser.parse_args()
     selected = list(dict.fromkeys(args.layer or SUITES))
-    if args.timeout < 1 or (args.full and "independent" not in selected):
-        parser.error("positive timeout required, --full requires the independent layer")
+    if args.timeout < 1 or (args.jobs is not None and args.jobs < 1) or (args.full and "independent" not in selected):
+        parser.error("positive timeout/jobs required, --full requires the independent layer")
     if not __debug__:
         parser.error("verification requires assertions")
     args.out.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="run-", dir=args.out)).resolve()
     print(f"Reports in {run}", flush=True)
     binary = common.cad_bin()
-    env = dict(os.environ, **{key: binary for key in common.CLI_KEYS})
+    base_env = dict(os.environ, **{key: binary for key in common.CLI_KEYS})
     for key in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONOPTIMIZE"):
-        env.pop(key, None)
+        base_env.pop(key, None)
     report = {"schema": 1, "full": args.full, "selected": selected, "layers": {}}
     try:
         build = json.loads(subprocess.check_output([binary, "--version", "--json"], timeout=15))
@@ -145,18 +148,35 @@ def main():
         report.update(status="failed", reason=type(exc).__name__)
         (run / "summary.json").write_text(json.dumps(report, indent=2))
         return 1
-    for name in selected:
+    def execute(name):
         selectors = list(SUITES[name])
+        env = dict(base_env)
         if name == "independent":
             env["CAD_LENGTH_TRACE"] = str(run / "length_trace")
-        if name == "independent" and args.full:
-            selectors.append(FULL)
+            if args.full:
+                selectors.append(FULL)
+        else:
+            env.pop("CAD_LENGTH_TRACE", None)
         try:
             result = run_layer(name, selectors, run, env, args.timeout)
         except OSError as exc:
             result = {"status": "failed", "reason": type(exc).__name__, "cases": []}
+        except Exception as exc:
+            result = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}", "cases": []}
         result["counts"] = {s: sum(c["status"] == s for c in result["cases"])
                             for s in ("passed", "failed", "incomplete")}
+        return name, result
+
+    if args.parallel and len(selected) > 1:
+        workers = min(args.jobs or len(selected), len(selected))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="verify-layer") as pool:
+            futures = [pool.submit(execute, name) for name in selected]
+            completed = (future.result() for future in as_completed(futures))
+            results = dict(completed)
+    else:
+        results = dict(execute(name) for name in selected)
+    for name in selected:
+        result = results[name]
         report["layers"][name] = result
         (run / (name + ".json")).write_text(json.dumps(result, indent=2))
         print(name, result["status"], result["counts"], flush=True)
