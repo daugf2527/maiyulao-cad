@@ -14,7 +14,7 @@ use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
     cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
     filter_overhanging_gridlines, gap_crosses_confirmed_wall, has_col_seg_near,
-    has_opening_hint_near, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
+    door_piers, has_opening_hint_near, quant_dir, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
 };
 use crate::domains::takeoff_defaults::{
     classify_entity_role, effective_room_closure_rules, is_opening_name_lexicon,
@@ -363,6 +363,24 @@ fn poly_interior_point(poly: &[[f64; 2]]) -> [f64; 2] {
     room_sample(&geo::Polygon::new(ring, vec![])).map_or(c, |p| [p.x(), p.y()])
 }
 
+/// A connected box that misses the complete ring boundary lies on just one side
+/// of the ring. A single vertex is then sufficient to classify the whole island.
+/// Keep uncertain contacts (including edge-only crossings) for the real overlay.
+fn island_outside_net_room(
+    face: &[[f64; 2]],
+    children: &[&[[f64; 2]]],
+    vertex: [f64; 2],
+    bbox: [f64; 4],
+) -> bool {
+    use crate::scene_ir::polygon_edges_intersect_bbox;
+    if !point_in_poly(vertex, face) && !polygon_edges_intersect_bbox(face, bbox) {
+        return true;
+    }
+    children.iter().any(|child| {
+        point_in_poly(vertex, child) && !polygon_edges_intersect_bbox(child, bbox)
+    })
+}
+
 /// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
 /// or at the corner of a wall) is an interior obstacle of this room.
 ///
@@ -397,6 +415,136 @@ fn island_obstructs_room(
             let pc = poly_interior_point(&sh[0]);
             child_polys.iter().any(|cp| point_in_poly(pc, cp))
         })
+}
+
+const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
+
+struct PrecompIsland<'a> {
+    sources: &'a RingSources,
+    poly: &'a [[f64; 2]],
+    area: f64,
+    bb: [f64; 4],
+    centroid: [f64; 2],
+    ic: [f64; 2],
+}
+
+/// Whether every vertex of `src` lies within `tol` of the closed ring `target`.
+///
+/// Consecutive vertices of two copies of one ring sit on the same or neighbouring edges of the
+/// other (either winding), so each search starts at the previous hit and widens both ways. A
+/// matching pair therefore costs about `O(|src| + |target|)` and a mismatch stops after one full
+/// sweep, which keeps the check exact for densified (arc / spline) rings of any vertex count.
+fn poly_vertices_near_boundary(src: &[[f64; 2]], target: &[[f64; 2]], tol: f64) -> bool {
+    let n = target.len();
+    if n < 2 {
+        return false;
+    }
+    let near = |p: [f64; 2], i: usize| dist_pt_seg(p, target[i], target[(i + 1) % n]) <= tol;
+    let mut hint = 0usize;
+    src.iter().all(|&p| {
+        let hit = (0..=n / 2).find_map(|k| {
+            let fwd = (hint + k) % n;
+            if near(p, fwd) {
+                return Some(fwd);
+            }
+            let back = (hint + n - k) % n;
+            near(p, back).then_some(back)
+        });
+        match hit {
+            Some(i) => {
+                hint = i;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+fn is_duplicate_island(a: &PrecompIsland<'_>, b: &PrecompIsland<'_>, pos_tol: f64) -> bool {
+    let dist = (a.centroid[0] - b.centroid[0]).hypot(a.centroid[1] - b.centroid[1]);
+    if !dist.is_finite() || dist > pos_tol {
+        return false;
+    }
+    if (0..4).any(|k| (a.bb[k] - b.bb[k]).abs() > pos_tol) {
+        return false;
+    }
+    let area_ref = a.area.max(b.area);
+    if (a.area - b.area).abs() > area_ref * ISLAND_DEDUP_REL_AREA_TOL {
+        return false;
+    }
+    // Centroid, bbox and area are only a signature: distinct shapes (e.g. orthogonal bars at
+    // 45 deg) can share all three, so a copy is confirmed on the boundaries themselves.
+    poly_vertices_near_boundary(a.poly, b.poly, pos_tol)
+        && poly_vertices_near_boundary(b.poly, a.poly, pos_tol)
+}
+
+/// Filter valid islands and deduplicate multi-source copies (closed polylines, solid hatches,
+/// stitched `col_segs` faces) by continuous geometric tolerances instead of `round()` bucketing.
+fn build_deduped_islands<'a>(
+    island_polys: &'a [(Vec<[f64; 2]>, RingSources)],
+    min_island_area_cad: f64,
+    snap_tol: f64,
+) -> Vec<PrecompIsland<'a>> {
+    let pos_tol = if snap_tol.is_finite() && snap_tol > 0.0 {
+        snap_tol
+    } else {
+        0.0
+    };
+    let mut kept: Vec<PrecompIsland<'a>> = Vec::new();
+    let mut centroid_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::new();
+    for (ipoly, sources) in island_polys {
+        if ipoly.len() < 3
+            || ipoly
+                .iter()
+                .any(|p| !p[0].is_finite() || !p[1].is_finite())
+        {
+            continue;
+        }
+        let iarea = poly_signed_area(ipoly).abs();
+        if !iarea.is_finite() || iarea < min_island_area_cad {
+            continue;
+        }
+        let ibb = poly_bbox(ipoly);
+        let centroid = poly_centroid(ipoly);
+        if !ibb.iter().all(|v| v.is_finite())
+            || !centroid[0].is_finite()
+            || !centroid[1].is_finite()
+        {
+            continue;
+        }
+        let ic = if point_in_poly(centroid, ipoly) {
+            centroid
+        } else {
+            poly_interior_point(ipoly)
+        };
+        let cand = PrecompIsland {
+            sources,
+            poly: ipoly.as_slice(),
+            area: iarea,
+            bb: ibb,
+            centroid,
+            ic,
+        };
+        let coord_ulp = centroid[0].abs().max(centroid[1].abs()).max(1.0) * (16.0 * f64::EPSILON);
+        let query_pad = (pos_tol * 1.5).max(coord_ulp);
+        let env = AABB::from_corners(
+            [centroid[0] - query_pad, centroid[1] - query_pad],
+            [centroid[0] + query_pad, centroid[1] + query_pad],
+        );
+        let duplicate = centroid_tree
+            .locate_in_envelope_intersecting(env)
+            .any(|nb| is_duplicate_island(&kept[nb.data], &cand, pos_tol));
+        if duplicate {
+            continue;
+        }
+        let idx = kept.len();
+        kept.push(cand);
+        centroid_tree.insert(GeomWithData::new(
+            Rectangle::from_corners(centroid, centroid),
+            idx,
+        ));
+    }
+    kept
 }
 
 #[inline]
@@ -1489,6 +1637,131 @@ fn collect_door_openings(
     door_openings
 }
 
+/// Inputs for pruning door-swing symbol geometry from room boundary candidates (#1117 item 1).
+struct DoorSwingPruneOpts<'a> {
+    all_segs: &'a mut Vec<RawSeg>,
+    geo_leaf_cands: &'a mut Vec<([f64; 2], [f64; 2], String)>,
+    door_arcs: &'a [DoorArc],
+    wall_arc_candidates: &'a [DoorArc],
+    rules: &'a cad_plugin_api::RoomClosureRules,
+    w_min: f64,
+    mm_to_unit: f64,
+}
+
+/// Door-swing reading of an ARC entity: radius inside the door-width band and a swing-like sweep.
+/// Single source of truth for both Candidate-layer `door_arcs` and explicit-wall-layer candidates.
+fn door_arc_from_entity(e: &crate::scene_ir::SceneEntity, g_min: f64, g_max: f64) -> Option<DoorArc> {
+    let pa = e.projected_arc.as_deref()?;
+    let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
+    let sweep_deg = pa.sweep.abs().to_degrees();
+    (r >= g_min * 0.4 && r <= g_max * 1.25 && (40.0..=190.0).contains(&sweep_deg)).then(|| DoorArc {
+        center: [pa.center.0, pa.center.1],
+        radius: r,
+        start_pt: pa.point(pa.start).into(),
+        end_pt: pa.point(pa.start + pa.sweep).into(),
+    })
+}
+
+fn padded_seg_envelope(a: [f64; 2], b: [f64; 2], pad: f64) -> AABB<[f64; 2]> {
+    AABB::from_corners(
+        [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
+        [a[0].max(b[0]) + pad, a[1].max(b[1]) + pad],
+    )
+}
+
+fn build_door_arc_tree(
+    arcs: &[DoorArc],
+    pad: f64,
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    RTree::bulk_load(
+        arcs.iter()
+            .enumerate()
+            .map(|(i, da)| {
+                // Bound the full swing circle: the center/endpoint box misses the arc's
+                // quadrant extremes once the sweep crosses an axis (180-deg swings, rotated plans).
+                let reach = da.radius + pad;
+                let [cx, cy] = da.center;
+                GeomWithData::new(
+                    Rectangle::from_corners([cx - reach, cy - reach], [cx + reach, cy + reach]),
+                    i,
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn door_swing_line_matches(a: [f64; 2], b: [f64; 2], da: &DoorArc, end_tol: f64) -> bool {
+    let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    (seg_len - da.radius).abs() <= end_tol
+        && dist_pt_seg(da.center, a, b) <= end_tol
+        && (dist_pt_seg(da.start_pt, a, b) <= end_tol
+            || dist_pt_seg(da.end_pt, a, b) <= end_tol)
+}
+
+/// An explicit-wall-layer arc is a door symbol only when a matching door leaf LINE exists, which
+/// keeps genuine curved walls in the boundary. One R-tree pass over the segments (not N x M).
+fn confirmed_wall_layer_swings(all_segs: &[RawSeg], cands: &[DoorArc], end_tol: f64) -> Vec<DoorArc> {
+    if cands.is_empty() {
+        return Vec::new();
+    }
+    let tree = build_door_arc_tree(cands, end_tol);
+    let mut has_leaf = vec![false; cands.len()];
+    for s in all_segs.iter().filter(|s| s.from_line) {
+        for nb in tree.locate_in_envelope_intersecting(padded_seg_envelope(s.a, s.b, end_tol)) {
+            if !has_leaf[nb.data] && door_swing_line_matches(s.a, s.b, &cands[nb.data], end_tol) {
+                has_leaf[nb.data] = true;
+            }
+        }
+    }
+    cands.iter().zip(has_leaf).filter(|(_, ok)| *ok).map(|(da, _)| da.clone()).collect()
+}
+
+/// Remove door-swing arc samples and door-leaf LINEs from boundary/opening-hint candidates.
+/// `door_arcs` itself is kept intact for opening width diagnostics (#1117 item 1).
+fn prune_door_swing_geometry(opts: &mut DoorSwingPruneOpts<'_>) -> usize {
+    if !opts.rules.ignore_door_swings
+        || (opts.door_arcs.is_empty() && opts.wall_arc_candidates.is_empty())
+    {
+        return 0;
+    }
+    let arc_tol = (opts.w_min * 0.5).max(10.0 * opts.mm_to_unit);
+    let end_tol = opts.w_min.max(100.0 * opts.mm_to_unit);
+    let mut swings: Vec<DoorArc> = opts.door_arcs.to_vec();
+    swings.extend(confirmed_wall_layer_swings(opts.all_segs, opts.wall_arc_candidates, end_tol));
+    if swings.is_empty() {
+        return 0;
+    }
+    let pad = arc_tol.max(end_tol);
+    let tree = build_door_arc_tree(&swings, pad);
+    let arc_sample_matches = |a: [f64; 2], b: [f64; 2]| -> bool {
+        let env = padded_seg_envelope(a, b, pad);
+        let seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let da = &swings[nb.data];
+            let d0 = ((a[0] - da.center[0]).hypot(a[1] - da.center[1]) - da.radius).abs();
+            let d1 = ((b[0] - da.center[0]).hypot(b[1] - da.center[1]) - da.radius).abs();
+            d0 <= arc_tol && d1 <= arc_tol && seg_len <= da.radius * 0.6
+        })
+    };
+    let leaf_matches = |a: [f64; 2], b: [f64; 2]| -> bool {
+        tree.locate_in_envelope_intersecting(padded_seg_envelope(a, b, pad))
+            .any(|nb| door_swing_line_matches(a, b, &swings[nb.data], end_tol))
+    };
+    let before = opts.all_segs.len();
+    opts.all_segs.retain(|s| {
+        if s.curved_wall && arc_sample_matches(s.a, s.b) {
+            return false;
+        }
+        if s.from_line && leaf_matches(s.a, s.b) {
+            return false;
+        }
+        true
+    });
+    opts.geo_leaf_cands
+        .retain(|(a, b, _)| !leaf_matches(*a, *b));
+    before.saturating_sub(opts.all_segs.len())
+}
+
 fn push_solid_hatch_wall_segs(
     e: &crate::scene_ir::SceneEntity,
     sink: &mut HatchSegSink<'_>,
@@ -1611,6 +1884,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut geo_leaf_cands: Vec<([f64; 2], [f64; 2], String)> = Vec::new();
     let mut col_segs: Vec<ObstacleSegment> = Vec::new();
     let mut door_arcs: Vec<DoorArc> = Vec::new();
+    let mut wall_arc_candidates: Vec<DoorArc> = Vec::new();
     let mut opening_hints: Vec<OpeningHint> = Vec::new();
     let mut room_texts: Vec<RoomText> = Vec::new();
     let mut island_polys: Vec<(Vec<[f64; 2]>, RingSources)> = Vec::new();
@@ -1790,6 +2064,7 @@ fn extract_rooms_on_layers_with_budget(
                         });
                     }
                 }
+                if !in_small_repeated_block { wall_arc_candidates.extend(door_arc_from_entity(e, g_min, g_max)); }
                 continue;
             }
             if !in_small_repeated_block
@@ -1798,21 +2073,7 @@ fn extract_rooms_on_layers_with_budget(
                     EntityRole::AxisGridline | EntityRole::NonWall | EntityRole::ColumnObstacle
                 )
             {
-                if let Some(pa) = e.projected_arc.as_deref() {
-                    let r = 0.5 * (pa.u.0.hypot(pa.u.1) + pa.v.0.hypot(pa.v.1));
-                    let sweep_deg = pa.sweep.abs().to_degrees();
-                    if r >= g_min * 0.4
-                        && r <= g_max * 1.25
-                        && (40.0..=190.0).contains(&sweep_deg)
-                    {
-                        door_arcs.push(DoorArc {
-                            center: [pa.center.0, pa.center.1],
-                            radius: r,
-                            start_pt: pa.point(pa.start).into(),
-                            end_pt: pa.point(pa.start + pa.sweep).into(),
-                        });
-                    }
-                }
+                door_arcs.extend(door_arc_from_entity(e, g_min, g_max));
             }
             continue;
         }
@@ -2044,6 +2305,10 @@ fn extract_rooms_on_layers_with_budget(
             s.is_wall_layer || !is_segment_in_excluded_box(s.a, s.b, &sheet_table_bboxes)
         });
     }
+    prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+        all_segs: &mut all_segs, geo_leaf_cands: &mut geo_leaf_cands, door_arcs: &door_arcs,
+        wall_arc_candidates: &wall_arc_candidates, rules: &rules, w_min, mm_to_unit,
+    });
 
     // If huge drawing with explicit wall layers, focus on explicit wall layers to keep runtime crisp,
     // and always record dropped segments in `degradation` so callers can distinguish truncation (#7.13).
@@ -2446,6 +2711,7 @@ fn extract_rooms_on_layers_with_budget(
     let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
     if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
+        let mut piers = Vec::new();
         let is_perpendicular_jamb_cap = |idx: usize, checks: &mut u64| -> bool {
             let Some((u_s, _, len_s)) = seg_dirs[idx] else {
                 return false;
@@ -2561,24 +2827,31 @@ fn extract_rooms_on_layers_with_budget(
                 || touches_confirmed_corner(si.b, u_i, &mut step1_checks)
                 || touches_confirmed_corner(sj.a, u_i, &mut step1_checks)
                 || touches_confirmed_corner(sj.b, u_i, &mut step1_checks);
+            let strip = WallStrip {
+                source_pair: Some([si.scene_row, sj.scene_row]),
+                u: u_i, n: n_i, t_min: ov_lo, t_max: ov_hi,
+                n_min: ni_off.min(nj_off), n_max: ni_off.max(nj_off),
+            };
             if corner_adj {
                 confirmed_wall[i] = true;
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
-                push_wall_strip(
-                    WallStrip {
-                        source_pair: Some([si.scene_row, sj.scene_row]),
-                        u: u_i,
-                        n: n_i,
-                        t_min: ov_lo,
-                        t_max: ov_hi,
-                        n_min: ni_off.min(nj_off),
-                        n_max: ni_off.max(nj_off),
-                    },
-                    &mut wall_strips,
-                    &mut seen_strip_keys,
-                    &mut wall_strip_cap_hit,
-                );
+                push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
+            } else if strip.pier_faces(si, sj, strip_key_inv) {
+                piers.push((i, j, strip));
+            }
+        }
+        step1_budget_hit |= step1_checks > budget.max_step1_checks;
+        if !step1_budget_hit && !wall_strip_cap_hit && !piers.is_empty() {
+            crate::cache_version::check_cancelled()?;
+            let run = door_piers(piers, &wall_strips, &cand_segs, g_min..=g_max, strip_key_inv);
+            wall_strip_cap_hit = run.len() > budget.max_wall_strips.saturating_sub(wall_strips.len());
+            let count = if wall_strip_cap_hit { 0 } else { run.len() };
+            for (i, j, strip) in run.into_iter().take(count) {
+                confirmed_wall[i] = true;
+                confirmed_wall[j] = true;
+                wall_pairs_detected += 1;
+                push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
             }
         }
     }
@@ -2813,9 +3086,6 @@ fn extract_rooms_on_layers_with_budget(
     let track_n_tol = (w_min * 0.2).max(12.0 * mm_to_unit);
     let track_n_inv = 1.0 / track_n_tol.max(1e-6);
     let track_cos_tol = 2.5_f64.to_radians().cos();
-    let quant_dir = |u: [f64; 2]| -> (i32, i32) {
-        ((u[0] * 10_000.0).round() as i32, (u[1] * 10_000.0).round() as i32)
-    };
     let mut step2_ops = 0u64;
     let mut step2_budget_hit = false;
 
@@ -3797,33 +4067,10 @@ fn extract_rooms_on_layers_with_budget(
             })
             .collect::<Vec<_>>(),
     );
+    // Exact duplicate rings merge their provenance first; near-duplicate copies
+    // (oblique rounding, stitched faces) are then collapsed by geometric tolerance.
     let island_polys = obstacles::unique(island_polys);
-    // Precompute island area, bbox, and interior point ONCE outside the room loop + index in R*-Tree.
-    struct PrecompIsland<'a> {
-        sources: &'a RingSources,
-        poly: &'a Vec<[f64; 2]>,
-        area: f64,
-        bb: [f64; 4],
-        ic: [f64; 2],
-    }
-    let precomp_islands: Vec<PrecompIsland<'_>> = island_polys
-        .iter()
-        .filter_map(|(ipoly, sources)| {
-            let iarea = poly_signed_area(ipoly).abs();
-            if iarea < min_island_area_cad {
-                return None;
-            }
-            let ibb = poly_bbox(ipoly);
-            let ic = poly_interior_point(ipoly);
-            Some(PrecompIsland {
-                sources,
-                poly: ipoly,
-                area: iarea,
-                bb: ibb,
-                ic,
-            })
-        })
-        .collect();
+    let precomp_islands = build_deduped_islands(&island_polys, min_island_area_cad, snap_tol);
     let island_tree = RTree::bulk_load(
         precomp_islands
             .iter()
@@ -3962,7 +4209,13 @@ fn extract_rooms_on_layers_with_budget(
                     continue;
                 }
             } else {
-                // Embedded / straddling / corner island: measure its in-room part.
+                // Embedded / straddling / corner island. Cull islands proven to lie outside
+                // the net room before charging overlay work (#1065), then measure the
+                // in-room part.
+                let Some(&vertex) = ipoly.first() else { continue };
+                if island_outside_net_room(&cf.pts, &child_polys, vertex, ibb) {
+                    continue;
+                }
                 let Some(left) = overlay_remaining(&[ipoly, cf.pts.as_slice()], remaining) else {
                     degradation.push(format!(
                         "virtual_rooms_overlay_budget_exceeded(processed={f},total={nf},budget={})",
@@ -4599,6 +4852,70 @@ mod tests {
     }
 
     #[test]
+    fn nested_room_with_five_doors_keeps_short_wall_piers() {
+        // The 200 mm square piers are too short for the primary wall-pair pass.
+        // Each doorway has two jambs. A row of columns on its own is not a wall.
+        for (layer, caps, duplicate, shift, jitter, expect_room) in [
+            ("WALL", true, false, 0., 0., true),
+            // A 0.02 mm drafting gap at the first pier crosses a 3 mm grid boundary.
+            ("WALL", true, false, 0., 0.02, true),
+            ("WALL", true, false, 1.49, 0.02, true),
+            ("WALL", true, true, 0., 0., true),
+            ("WALL", false, false, 0., 0., false),
+            ("S-COLUMN", true, false, 0., 0., false),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut line = |x0, y0, x1, y1, layer: &str| {
+                let mut seg = Line::from_coords(x0 + shift, y0 + shift, 0.0, x1 + shift, y1 + shift, 0.0);
+                seg.common.layer = layer.to_string();
+                doc.add_entity(EntityType::Line(seg)).unwrap();
+            };
+            for off in [0., 200.] {
+                let (l, r, b, t) = (-off, 20000. + off, -off, 12000. + off);
+                line(l, b, l, t, "WALL");
+                line(l, t, r, t, "WALL");
+                line(r, t, r, b, "WALL");
+                line(l, b, r, b, "WALL");
+                let (l, r, b, t) = (6800. + off, 13200. - off, 6000. + off, 7400. - off);
+                line(l, b, l, t, "WALL");
+                line(l, t, r, t, "WALL");
+                line(r, t, r, b, "WALL");
+                line(l, b, 7100., b, "WALL");
+                line(12900., b, r, b, "WALL");
+                for x in [8100., 9300., 10500., 11700.] {
+                    line(x, b, x + 200., b, layer);
+                    if caps {
+                        let at = x + off + if x == 8100. && off == 0. { jitter } else { 0. };
+                        line(at, 6000., at, 6200., layer);
+                    }
+                }
+            }
+            if duplicate {
+                line(8300., 6000., 8100., 6000., layer);
+            }
+            for x in [7100., 12900.] {
+                line(x, 6000., x, 6200., "WALL");
+            }
+            for (name, x, y) in [("车间", 3000., 3500.), ("报警阀间", 9100., 6650.)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x + shift, y + shift, 0.)).with_height(180.),
+                )).unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "piers.dxf", "Model", false, None).unwrap();
+            let rooms = &rep.virtual_rooms;
+            assert_eq!(rooms.len(), if expect_room { 2 } else { 1 }, "{layer} caps={caps}: {rooms:?}");
+            if expect_room {
+                let find = |name: &str| rooms.iter().find(|r| r.name.as_deref() == Some(name)).unwrap();
+                let area = 240_000_000. - 6400. * 1400.;
+                assert!((find("车间").area_cad - area).abs() <= jitter * 200.);
+                assert!((find("报警阀间").area_cad - 6000. * 1000.).abs() <= jitter * 200.);
+                assert_eq!(find("报警阀间").virtual_bridges_used, 5);
+            }
+        }
+    }
+
+    #[test]
     fn test_door_line_and_column_pocket_split_double_line_rooms() {
         let mut doc = CadDocument::new();
         doc.header.insertion_units = 4; // mm
@@ -5031,6 +5348,136 @@ mod tests {
         assert_eq!(sheet_table_bboxes, vec![[10000.0, 0.0, 15000.0, 4000.0]]);
     }
 
+    #[test]
+    fn island_cull_preserves_edge_crossings_and_excludes_only_proven_child_interiors() {
+        let corners = [
+            [0., 0.], [30., 0.], [30., 30.], [25., 30.],
+            [25., 5.], [5., 5.], [5., 30.], [0., 30.],
+        ];
+        let mut face = Vec::new();
+        for (&a, &b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+            for i in 0..50 {
+                let t = i as f64 / 50.;
+                face.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+            }
+        }
+        assert_eq!(face.len(), 400);
+        for i in 0..300 {
+            let x = 6. + (i % 15) as f64;
+            let y = 6. + (i / 15) as f64;
+            assert!(island_outside_net_room(&face, &[], [x, y], [x, y, x + 0.5, y + 0.5]));
+        }
+        let child = [[1., 8.], [4., 8.], [4., 14.], [1., 14.]];
+        assert!(island_outside_net_room(&face, &[&child], [2., 9.], [2., 9., 3., 10.]));
+        assert!(!island_outside_net_room(&face, &[&child], [2., 9.], [2., 9., 6., 10.]));
+        // No vertex of either rectangle lies inside the other.
+        let strip = [[0., 0.], [5., 0.], [5., 20.], [0., 20.]];
+        assert!(!island_outside_net_room(&strip, &[], [-1., 9.], [-1., 9., 6., 10.]));
+    }
+
+    #[test]
+    fn exterior_columns_in_corridor_notch_do_not_consume_overlay_budget() {
+        fn extract(with_columns: bool) -> VirtualRoomsReport {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            for d in [0., 200.] {
+                let u = [
+                    (-d, -d), (30000. + d, -d), (30000. + d, 30000. + d),
+                    (25000. - d, 30000. + d), (25000. - d, 5000. + d),
+                    (5000. + d, 5000. + d), (5000. + d, 30000. + d), (-d, 30000. + d),
+                ];
+                add_poly(&mut doc, &u, true, "WALL");
+            }
+            if with_columns {
+                for i in 0..300 {
+                    let x = 6000. + (i % 15) as f64 * 1200.;
+                    let y = 6000. + (i / 15) as f64 * 1100.;
+                    let column = [(x, y), (x + 600., y), (x + 600., y + 600.), (x, y + 600.)];
+                    add_poly(&mut doc, &column, true, "S-COLUMN");
+                }
+            }
+            let budget = AecRoomsBudget { max_overlay_work: 120, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(&doc, "corridor.dxf", "Model", false, budget)
+                .unwrap()
+        }
+        let reference = extract(false);
+        let crowded = extract(true);
+        assert!(!reference.virtual_rooms.is_empty());
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), reference.virtual_rooms.len());
+        for (a, b) in crowded.virtual_rooms.iter().zip(&reference.virtual_rooms) {
+            assert_eq!(a.area_cad, b.area_cad);
+            assert_eq!(a.subtracted_islands, b.subtracted_islands);
+        }
+    }
+
+    #[test]
+    fn island_cull_keeps_boundary_contacts_at_large_offsets() {
+        for offset in [0., 1e9] {
+            let s = |x: f64, y: f64| [offset + x, offset + y];
+            let b = |x0: f64, y0: f64, x1: f64, y1: f64| [offset + x0, offset + y0, offset + x1, offset + y1];
+            let face = [s(0., 0.), s(10., 0.), s(10., 10.), s(0., 10.)];
+            // Strictly outside: culled.
+            assert!(island_outside_net_room(&face, &[], s(11., 5.), b(11., 5., 12., 6.)));
+            // A vertex on the face edge, or a bbox touching only a face corner, is a contact the
+            // overlay must decide.
+            assert!(!island_outside_net_room(&face, &[], s(10., 5.), b(10., 5., 11., 6.)));
+            assert!(!island_outside_net_room(&face, &[], s(10.5, 10.5), b(10., 10., 11., 11.)));
+            // Child interior is proven only while the bbox stays clear of the child boundary.
+            let child = [s(2., 2.), s(6., 2.), s(6., 6.), s(2., 6.)];
+            assert!(island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 4., 4.)));
+            assert!(!island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 6., 4.)));
+            assert!(!island_outside_net_room(&face, &[&child], s(7., 7.), b(7., 7., 8., 8.)));
+        }
+    }
+
+    #[test]
+    fn exterior_curved_columns_in_corridor_notch_do_not_consume_overlay_budget() {
+        fn extract(with_columns: bool) -> VirtualRoomsReport {
+            use acadrust::entities::Circle;
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            for d in [0., 200.] {
+                let u = [
+                    (-d, -d), (30000. + d, -d), (30000. + d, 30000. + d),
+                    (25000. - d, 30000. + d), (25000. - d, 5000. + d),
+                    (5000. + d, 5000. + d), (5000. + d, 30000. + d), (-d, 30000. + d),
+                ];
+                add_poly(&mut doc, &u, true, "WALL");
+            }
+            // Control: an interior CIRCLE column in the corridor's left leg is still subtracted.
+            let mut inner = Circle::from_coords(2500., 15000., 0., 300.);
+            inner.common.layer = "S-COLUMN".into();
+            doc.add_entity(EntityType::Circle(inner)).unwrap();
+            if with_columns {
+                // Closed CIRCLE columns enter as sampled scene rings, far denser than a square.
+                for i in 0..300 {
+                    let x = 6300. + (i % 15) as f64 * 1200.;
+                    let y = 6300. + (i / 15) as f64 * 1100.;
+                    let mut column = Circle::from_coords(x, y, 0., 300.);
+                    column.common.layer = "S-COLUMN".into();
+                    doc.add_entity(EntityType::Circle(column)).unwrap();
+                }
+            }
+            // Covers the control's final overlay (1 + clips + vertices / 4) for any ring under
+            // ~2,000 samples, yet charging the 300 exterior rings (each at least 3 + 1 vertex
+            // unit) would exceed it.
+            let budget = AecRoomsBudget { max_overlay_work: 600, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(&doc, "corridor.dxf", "Model", false, budget)
+                .unwrap()
+        }
+        let reference = extract(false);
+        let crowded = extract(true);
+        assert!(!reference.virtual_rooms.is_empty());
+        assert_eq!(reference.virtual_rooms.iter().map(|r| r.subtracted_islands).sum::<usize>(), 1);
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), reference.virtual_rooms.len());
+        for (a, b) in crowded.virtual_rooms.iter().zip(&reference.virtual_rooms) {
+            assert_eq!(a.area_cad, b.area_cad);
+            assert_eq!(a.subtracted_islands, b.subtracted_islands);
+        }
+    }
+
     /// 10 m × 8 m room (200 mm double-line wall) at drawing scale `u` units/mm shifted by `off`,
     /// with 600 mm square columns given by their lower-left corner in mm (issue #1048).
     fn wall_column_room(u: f64, insunits: i16, off: f64, cols: &[(f64, f64)]) -> VirtualRoomsReport {
@@ -5131,6 +5578,297 @@ mod tests {
     }
 
     #[test]
+    fn door_swing_on_wall_layer_does_not_cut_room_area() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(
+            &mut doc,
+            &[
+                (1500.0, 0.0),
+                (0.0, 0.0),
+                (0.0, 3000.0),
+                (4000.0, 3000.0),
+                (4000.0, 0.0),
+                (2400.0, 0.0),
+            ],
+            false,
+            "WALL",
+        );
+        add_poly(
+            &mut doc,
+            &[
+                (1500.0, -200.0),
+                (-200.0, -200.0),
+                (-200.0, 3200.0),
+                (4200.0, 3200.0),
+                (4200.0, -200.0),
+                (2400.0, -200.0),
+            ],
+            false,
+            "WALL",
+        );
+        for x in [1500.0, 2400.0] {
+            let mut jamb = Line::from_coords(x, -200.0, 0.0, x, 0.0, 0.0);
+            jamb.common.layer = "WALL".to_string();
+            doc.add_entity(EntityType::Line(jamb)).unwrap();
+        }
+        // Door leaf + 90-deg swing arc drawn on the wall layer (leaked into boundary candidates).
+        let mut leaf = Line::from_coords(1500.0, 0.0, 0.0, 1500.0, 900.0, 0.0);
+        leaf.common.layer = "WALL".to_string();
+        doc.add_entity(EntityType::Line(leaf)).unwrap();
+        let mut arc = Arc::new();
+        arc.common.layer = "WALL".to_string();
+        arc.center = Vector3::new(1500.0, 0.0, 0.0);
+        arc.radius = 900.0;
+        arc.start_angle = 0.0;
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0))
+                .with_height(180.0),
+        ))
+        .unwrap();
+
+        let rep = extract_virtual_rooms_from_doc(&doc, "door_swing_wall.dxf", "Model", false, None)
+            .unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "rooms={:?}", rep.virtual_rooms);
+        let area = rep.virtual_rooms[0].area_m2.unwrap();
+        assert!((area - 12.0).abs() < 0.05, "door swing cut room area: {area}");
+        // Door swing diagnostics must remain intact even though its geometry is pruned.
+        assert!(
+            rep.door_openings
+                .iter()
+                .any(|d| (d.clear_width_mm - 900.0).abs() < 1.0),
+            "door_openings={:?}",
+            rep.door_openings
+        );
+    }
+
+    #[test]
+    fn genuine_curved_wall_is_not_pruned_as_door_swing() {
+        let arc = DoorArc {
+            center: [0.0, 0.0],
+            radius: 900.0,
+            start_pt: [900.0, 0.0],
+            end_pt: [0.0, 900.0],
+        };
+        let mut all_segs = vec![RawSeg {
+            a: [900.0, 0.0],
+            b: [879.0, 135.0],
+            layer: "WALL".into(),
+            handle_hex: "1".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: false,
+            curved_wall: true,
+        }];
+        let mut geo_leaf_cands = Vec::new();
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[],
+            wall_arc_candidates: &[arc.clone()],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 0, "curved wall without a door leaf must survive");
+        assert_eq!(all_segs.len(), 1);
+
+        // With a matching door leaf, both the arc sample and the leaf are pruned.
+        all_segs.push(RawSeg {
+            a: [0.0, 0.0],
+            b: [0.0, 900.0],
+            layer: "WALL".into(),
+            handle_hex: "2".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        });
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[],
+            wall_arc_candidates: &[arc],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 2, "arc sample + door leaf should both be removed");
+        assert!(all_segs.is_empty());
+    }
+
+    #[test]
+    fn door_arc_prunes_leaf_and_honors_rule_toggle() {
+        let da = DoorArc {
+            center: [1500.0, 0.0],
+            radius: 900.0,
+            start_pt: [2400.0, 0.0],
+            end_pt: [1500.0, 900.0],
+        };
+        let seg = |a: [f64; 2], b: [f64; 2], from_line: bool| RawSeg {
+            a,
+            b,
+            layer: "0".into(),
+            handle_hex: "3".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: false,
+            from_line,
+            curved_wall: false,
+        };
+        let mut all_segs = vec![seg([1500.0, 0.0], [1500.0, 900.0], true), seg([0.0, 0.0], [1400.0, 0.0], true)];
+        let mut geo_leaf_cands = vec![([1500.0, 0.0], [1500.0, 900.0], "0".into())];
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut geo_leaf_cands,
+            door_arcs: &[da.clone()],
+            wall_arc_candidates: &[],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed, 1, "only the door leaf should be pruned");
+        assert_eq!(all_segs.len(), 1);
+        assert!(geo_leaf_cands.is_empty());
+
+        let mut off = rules.clone();
+        off.ignore_door_swings = false;
+        let mut all_segs_off = vec![seg([1500.0, 0.0], [1500.0, 900.0], true)];
+        let mut geo_off = vec![([1500.0, 0.0], [1500.0, 900.0], "0".into())];
+        let removed_off = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs_off,
+            geo_leaf_cands: &mut geo_off,
+            door_arcs: &[da],
+            wall_arc_candidates: &[],
+            rules: &off,
+            w_min: 60.0,
+            mm_to_unit: 0.001,
+        });
+        assert_eq!(removed_off, 0);
+        assert_eq!(all_segs_off.len(), 1);
+        assert_eq!(geo_off.len(), 1);
+    }
+
+    fn swing_samples(center: [f64; 2], r: f64, a0: f64, sweep: f64, n: usize) -> Vec<RawSeg> {
+        let pt = |t: f64| [center[0] + r * t.cos(), center[1] + r * t.sin()];
+        (0..n)
+            .map(|k| RawSeg {
+                a: pt(a0 + sweep * k as f64 / n as f64),
+                b: pt(a0 + sweep * (k + 1) as f64 / n as f64),
+                layer: "WALL".into(),
+                handle_hex: "A".into(),
+                lineweight_mm: None,
+                in_small_repeated_block: false,
+                is_wall_layer: true,
+                from_line: false,
+                curved_wall: true,
+            })
+            .collect()
+    }
+
+    fn wall_line(a: [f64; 2], b: [f64; 2]) -> RawSeg {
+        RawSeg {
+            a,
+            b,
+            layer: "WALL".into(),
+            handle_hex: "L".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        }
+    }
+
+    #[test]
+    fn door_swing_prune_covers_arc_extremes_beyond_endpoint_box() {
+        // 180-deg swing and a 90-deg swing in a 45-deg rotated plan: their apex samples lie far
+        // outside the center/endpoint box, so every sample must still be pruned once confirmed.
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let q = std::f64::consts::FRAC_PI_4;
+        for (a0, sweep) in [(0.0, std::f64::consts::PI), (q, 2.0 * q)] {
+            let (c, r) = ([1500.0, 0.0], 900.0);
+            let end = [c[0] + r * (a0 + sweep).cos(), c[1] + r * (a0 + sweep).sin()];
+            let da = DoorArc { center: c, radius: r, start_pt: [c[0] + r * a0.cos(), c[1] + r * a0.sin()], end_pt: end };
+            let mut all_segs = swing_samples(c, r, a0, sweep, 47);
+            let n_samples = all_segs.len();
+            all_segs.push(wall_line(c, end));
+            all_segs.push(wall_line([0.0, -200.0], [4000.0, -200.0]));
+            let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+                all_segs: &mut all_segs,
+                geo_leaf_cands: &mut Vec::new(),
+                door_arcs: &[],
+                wall_arc_candidates: &[da],
+                rules: &rules,
+                w_min: 60.0,
+                mm_to_unit: 1.0,
+            });
+            assert_eq!(removed, n_samples + 1, "a0={a0} sweep={sweep}: samples + leaf must go");
+            assert_eq!(all_segs.len(), 1, "the unrelated wall line must survive");
+            assert!(!all_segs[0].curved_wall && (all_segs[0].a[1] + 200.0).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn wall_layer_swing_confirmation_is_per_arc() {
+        // Two wall-layer arcs, only the second has a door leaf: only its samples are pruned.
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let half = std::f64::consts::FRAC_PI_2;
+        let curved = DoorArc { center: [0.0, 0.0], radius: 900.0, start_pt: [900.0, 0.0], end_pt: [0.0, 900.0] };
+        let door = DoorArc { center: [5000.0, 0.0], radius: 900.0, start_pt: [5900.0, 0.0], end_pt: [5000.0, 900.0] };
+        let mut all_segs = swing_samples(curved.center, 900.0, 0.0, half, 12);
+        all_segs.extend(swing_samples(door.center, 900.0, 0.0, half, 12));
+        all_segs.push(wall_line([5000.0, 0.0], [5000.0, 900.0]));
+        let removed = prune_door_swing_geometry(&mut DoorSwingPruneOpts {
+            all_segs: &mut all_segs,
+            geo_leaf_cands: &mut Vec::new(),
+            door_arcs: &[],
+            wall_arc_candidates: &[curved, door],
+            rules: &rules,
+            w_min: 60.0,
+            mm_to_unit: 1.0,
+        });
+        assert_eq!(removed, 13);
+        assert_eq!(all_segs.len(), 12);
+        assert!(all_segs.iter().all(|s| s.curved_wall && s.a[0] < 1000.0 && s.b[0] < 1000.0));
+    }
+
+    #[test]
+    fn half_turn_door_swing_on_wall_layer_keeps_one_room() {
+        // Main before this fix split the room into 10.729 m2 + 1.271 m2 along the 180-deg swing.
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(&mut doc, &[(1500.0, 0.0), (0.0, 0.0), (0.0, 3000.0), (4000.0, 3000.0), (4000.0, 0.0), (2400.0, 0.0)], false, "WALL");
+        add_poly(&mut doc, &[(1500.0, -200.0), (-200.0, -200.0), (-200.0, 3200.0), (4200.0, 3200.0), (4200.0, -200.0), (2400.0, -200.0)], false, "WALL");
+        for (x0, y0, x1, y1) in [(1500.0, -200.0, 1500.0, 0.0), (2400.0, -200.0, 2400.0, 0.0), (1500.0, 0.0, 600.0, 0.0)] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+        let mut arc = Arc::new();
+        arc.common.layer = "WALL".to_string();
+        arc.center = Vector3::new(1500.0, 0.0, 0.0);
+        arc.radius = 900.0;
+        arc.start_angle = 0.0;
+        arc.end_angle = std::f64::consts::PI;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        doc.add_entity(EntityType::Text(
+            Text::with_value("主卧".to_string(), Vector3::new(1800.0, 1500.0, 0.0)).with_height(180.0),
+        ))
+        .unwrap();
+        let rep = extract_virtual_rooms_from_doc(&doc, "door_swing_180.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "rooms={:?}", rep.virtual_rooms);
+        let area = rep.virtual_rooms[0].area_m2.unwrap();
+        assert!((area - 12.0).abs() < 0.05, "180-deg swing cut room area: {area}");
+    }
+
+    #[test]
     fn sliding_wall_column_net_area_is_continuous_and_dedupes_duplicates() {
         // Sliding a column from flush into the wall must shrink the deduction monotonically
         // instead of jumping back to the gross area once it crosses the wall face.
@@ -5178,5 +5916,257 @@ mod tests {
             assert_island_evidence(r, 1, 1, 360_000.0);
         }
         assert!(!rep.degradation.degraded);
+    }
+
+    #[test]
+    fn oblique_half_bucket_square_columns_dedupe_without_clip_cap_drop() {
+        let build_oblique_grid = |rot_deg: f64, col_mm: f64, nx: usize, ny: usize, off: f64| -> CadDocument {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            let rad = rot_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let xf = |x: f64, y: f64| (x * c - y * s + off, x * s + y * c + off);
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                [xf(x0, y0), xf(x1, y0), xf(x1, y1), xf(x0, y1)]
+            };
+            let w = 1500.0 * (nx as f64 + 1.0);
+            let h = 1500.0 * (ny as f64 + 1.0);
+            add_poly(&mut doc, &rect(0.0, 0.0, w, h), true, "WALL");
+            add_poly(&mut doc, &rect(200.0, 200.0, w - 200.0, h - 200.0), true, "WALL");
+            let half = col_mm * 0.5;
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    let cx = 1500.0 * (ix + 1) as f64;
+                    let cy = 1500.0 * (iy + 1) as f64;
+                    add_poly(
+                        &mut doc,
+                        &rect(cx - half, cy - half, cx + half, cy + half),
+                        true,
+                        "S-COLUMN",
+                    );
+                }
+            }
+            let (tx, ty) = xf(450.0, 450.0);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("大厅".to_string(), Vector3::new(tx, ty, 0.0)).with_height(300.0),
+            ))
+            .unwrap();
+            doc
+        };
+
+        // 120 columns of 500x500 mm (0.25 m² = 12.5 * min_island_area_m2) must stay under
+        // max_clips_per_face=128 across oblique rotations and +1e7 world translation.
+        let (nx, ny) = (12, 10);
+        let n_cols = nx * ny;
+        let gross_m2 = (1500.0 * (nx as f64 + 1.0) - 400.0)
+            * (1500.0 * (ny as f64 + 1.0) - 400.0)
+            * 1e-6;
+        let want_500_m2 = gross_m2 - (n_cols as f64) * 0.25;
+        for (deg, off) in [
+            (0.0, 0.0),
+            (-17.3, 0.0),
+            (13.1, 0.0),
+            (45.0, 0.0),
+            (-17.3, 1e7),
+        ] {
+            let doc = build_oblique_grid(deg, 500.0, nx, ny, off);
+            let rep = extract_virtual_rooms_from_doc(&doc, "oblique_120.dxf", "Model", false, None)
+                .unwrap();
+            let ctx = format!("deg={deg} off={off}");
+            assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.subtracted_islands, n_cols, "{ctx}: {r:?}");
+            assert_eq!(r.holes.len(), n_cols, "{ctx}: {r:?}");
+            assert!(
+                (r.area_m2.unwrap() - want_500_m2).abs() < 0.01,
+                "{ctx}: got {:?} vs {want_500_m2}",
+                r.area_m2
+            );
+            assert_holes_conserve_area(r);
+        }
+
+        // 300x300 (4.5x) and 700x700 (24.5x) also sit on exact .5 area-bucket boundaries.
+        for col_mm in [300.0, 700.0] {
+            let doc = build_oblique_grid(-17.3, col_mm, 6, 4, 0.0);
+            let rep = extract_virtual_rooms_from_doc(&doc, "oblique_half.dxf", "Model", false, None)
+                .unwrap();
+            assert!(!rep.degradation.degraded, "col={col_mm}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "col={col_mm}");
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.subtracted_islands, 24, "col={col_mm}: {r:?}");
+            assert_eq!(r.holes.len(), 24, "col={col_mm}: {r:?}");
+            assert_holes_conserve_area(r);
+        }
+
+        // Meter-scale drawing ($INSUNITS=6) rotated with 0.5x0.5 m (12.5x) and wall-embedded 0.5x0.5 m columns.
+        let mut m_doc = CadDocument::new();
+        m_doc.header.insertion_units = 6; // meters
+        let rad = (-17.3_f64).to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let xf_m = |x: f64, y: f64| (x * c - y * s + 1.0e4, x * s + y * c + 1.0e4);
+        let rect_m = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            [xf_m(x0, y0), xf_m(x1, y0), xf_m(x1, y1), xf_m(x0, y1)]
+        };
+        add_poly(&mut m_doc, &rect_m(0.0, 0.0, 10.0, 8.0), true, "WALL");
+        add_poly(&mut m_doc, &rect_m(-0.2, -0.2, 10.2, 8.2), true, "WALL");
+        add_poly(&mut m_doc, &rect_m(2.0, 2.0, 2.5, 2.5), true, "S-COLUMN");
+        add_poly(&mut m_doc, &rect_m(-0.2, 4.0, 0.3, 4.5), true, "S-COLUMN");
+        let (tx, ty) = xf_m(5.0, 5.0);
+        m_doc
+            .add_entity(EntityType::Text(
+                Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(0.25),
+            ))
+            .unwrap();
+        let m_rep =
+            extract_virtual_rooms_from_doc(&m_doc, "oblique_meter.dxf", "Model", false, None)
+                .unwrap();
+        assert!(!m_rep.degradation.degraded, "{:?}", m_rep.degradation);
+        assert_eq!(m_rep.virtual_rooms.len(), 1);
+        let mr = &m_rep.virtual_rooms[0];
+        assert_eq!(mr.subtracted_islands, 2, "{mr:?}");
+        assert_eq!(mr.holes.len(), 2, "{mr:?}");
+        assert!(
+            (mr.area_m2.unwrap() - (80.0 - 0.25 - 0.15)).abs() < 0.005,
+            "{mr:?}"
+        );
+        assert_holes_conserve_area(mr);
+    }
+
+    #[test]
+    fn island_dedup_keeps_the_provenance_of_the_surviving_ring() {
+        // Tolerance dedupe drops a near-duplicate copy whole; the surviving ring must keep its
+        // own exact sources so area evidence can replay it, never borrow the dropped copy's.
+        let snap_tol = 9.0;
+        let ring = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]];
+        let near: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let far: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 2000.0, y]).collect();
+        let polys = [
+            (ring.clone(), RingSources::entity(7)),
+            (near, RingSources::entity(8)),
+            (far, RingSources::entity(9)),
+        ];
+        let kept = build_deduped_islands(&polys, 20_000.0, snap_tol);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].poly, ring.as_slice());
+        assert_eq!(kept[0].sources.scene_rows.iter().copied().collect::<Vec<_>>(), [7]);
+        assert_eq!(kept[1].sources.scene_rows.iter().copied().collect::<Vec<_>>(), [9]);
+    }
+
+    #[test]
+    fn island_dedup_handles_half_grid_boundaries_and_preserves_distinct_shapes() {
+        let snap_tol = 9.0;
+        let min_area = 20_000.0;
+        let square = |cx: f64, cy: f64, half: f64| {
+            vec![
+                [cx - half, cy - half],
+                [cx + half, cy - half],
+                [cx + half, cy + half],
+                [cx - half, cy + half],
+            ]
+        };
+
+        // 1. Centroid straddling (k + 0.5) * snap_tol and area straddling 12.5 * min_area,
+        //    at both origin and +1e7, with reversed winding and extra collinear midpoint vertex.
+        for off in [0.0, 1e7, 5e8] {
+            let cx = off + 100.5 * snap_tol;
+            let cy = off + 200.5 * snap_tol;
+            let a = square(cx - 1e-6, cy - 1e-6, 250.0 - 1e-7);
+            let mut b = square(cx + 1e-6, cy + 1e-6, 250.0 + 1e-7);
+            b.reverse();
+            let mid = [0.5 * (b[0][0] + b[1][0]), 0.5 * (b[0][1] + b[1][1])];
+            b.insert(1, mid);
+            let polys = [(a, RingSources::default()), (b, RingSources::default())];
+            let kept = build_deduped_islands(&polys, min_area, snap_tol);
+            assert_eq!(kept.len(), 1, "off={off}: half-boundary copies must collapse");
+        }
+
+        // 2. Concave L-shaped column with small coordinate perturbation collapses to 1.
+        let l_shape = vec![
+            [0.0, 0.0],
+            [600.0, 0.0],
+            [600.0, 200.0],
+            [200.0, 200.0],
+            [200.0, 600.0],
+            [0.0, 600.0],
+        ];
+        let l_jitter: Vec<[f64; 2]> = l_shape.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let l_polys = [(l_shape, RingSources::default()), (l_jitter, RingSources::default())];
+        let kept_l = build_deduped_islands(&l_polys, min_area, snap_tol);
+        assert_eq!(kept_l.len(), 1, "concave L-column duplicate must collapse");
+
+        // 3. Orthogonal 800x200 and 200x800 bars share centroid & area (and even bbox at 45 deg),
+        //    yet are geometrically distinct and must both survive.
+        for rot_deg in [0.0_f64, 45.0] {
+            let rad = rot_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let rot_poly = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+                pts.iter()
+                    .map(|&[x, y]| [2000.0 + x * c - y * s, 2000.0 + x * s + y * c])
+                    .collect()
+            };
+            let horiz = rot_poly(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]);
+            let vert = rot_poly(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]);
+            let cross_polys = [(horiz, RingSources::default()), (vert, RingSources::default())];
+            let kept = build_deduped_islands(&cross_polys, min_area, snap_tol);
+            assert_eq!(kept.len(), 2, "rot={rot_deg}: distinct cross bars must not collapse");
+        }
+
+        // 4. Concentric squares whose vertices sit within snap_tol (5 mm < 9 mm) but whose
+        //    areas differ by ~4% (> 1e-3) must both survive, as must copies shifted past snap_tol.
+        let inner = square(3000.0, 3000.0, 250.0);
+        let outer = square(3000.0, 3000.0, 255.0);
+        let shifted = square(3000.0 + snap_tol + 1.0, 3000.0, 250.0);
+        let conc_polys = [(inner, RingSources::default()), (outer, RingSources::default()), (shifted, RingSources::default())];
+        let kept_conc = build_deduped_islands(&conc_polys, min_area, snap_tol);
+        assert_eq!(kept_conc.len(), 3, "distinct area or shifted > snap_tol must not collapse");
+
+        // 5. Densified rings (arc / spline tessellation: 400 vertices each, far past any
+        //    vertex-pair budget) still get the boundary check. Orthogonal bars at 45 deg share
+        //    centroid, bbox and area, so only the boundaries tell them apart; a jittered,
+        //    reversed, re-started copy of one densified bar must still collapse.
+        let densify = |pts: &[[f64; 2]], per_edge: usize| -> Vec<[f64; 2]> {
+            let n = pts.len();
+            (0..n)
+                .flat_map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    (0..per_edge).map(move |k| {
+                        let t = k as f64 / per_edge as f64;
+                        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+                    })
+                })
+                .collect()
+        };
+        let rad = 45.0_f64.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let rot45 = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+            pts.iter()
+                .map(|&[x, y]| [5000.0 + x * c - y * s, 5000.0 + x * s + y * c])
+                .collect()
+        };
+        let horiz = densify(
+            &rot45(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]),
+            100,
+        );
+        let vert = densify(
+            &rot45(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]),
+            100,
+        );
+        assert_eq!(horiz.len(), 400);
+        let dense_cross = [(horiz.clone(), RingSources::default()), (vert, RingSources::default())];
+        assert_eq!(
+            build_deduped_islands(&dense_cross, min_area, snap_tol).len(),
+            2,
+            "densified distinct cross bars must not collapse"
+        );
+        let mut copy: Vec<[f64; 2]> = horiz.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        copy.reverse();
+        copy.rotate_left(137);
+        let dense_dup = [(horiz, RingSources::default()), (copy, RingSources::default())];
+        assert_eq!(
+            build_deduped_islands(&dense_dup, min_area, snap_tol).len(),
+            1,
+            "densified copy must collapse"
+        );
     }
 }

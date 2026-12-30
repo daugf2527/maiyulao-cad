@@ -22,6 +22,7 @@ pub struct MeasureStatsOpts<'a> {
     pub include_nonplot_layers: bool,
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
+    pub skip_closed_loops: bool,
 }
 
 impl Default for MeasureStatsOpts<'_> {
@@ -35,6 +36,7 @@ impl Default for MeasureStatsOpts<'_> {
             include_nonplot_layers: false,
             gap_tol: None,
             include_occluded: false,
+            skip_closed_loops: false,
         }
     }
 }
@@ -381,12 +383,11 @@ fn resolve_length_units(
     });
     let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
     let samples = scene.dim_samples_view(bounds);
-    // Samples do not carry source or occlusion metadata. Do not mix in evidence
-    // from another drawing or from hidden dimensions when resolving host units.
-    let unscoped_samples = !samples.is_empty()
+    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
+    let unscoped_samples = !include_occluded && !samples.is_empty()
         && scene.entities.iter().any(|ent| {
             ent.representation == scene_ir::spatial::Representation::Dimension
-                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+                && ent.source_document_id == 0 && ent.occluded_by_wipeout
         });
     let header = scene.units.to_meters;
     let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
@@ -464,7 +465,7 @@ pub fn measure_only_typed(
     let bounds = bbox
         .map(crate::error_classify::validate_region_bbox)
         .transpose()?;
-    let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
+    let (doc, _, version) = crate::doc_loader::load_versioned_doc_for_layout(path, layout, None)?;
     let (active, reason, _) =
         resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
     if only == "lengths" && !cad_scene_ir::is_model_layout(&doc.doc, &active) {
@@ -628,6 +629,7 @@ pub fn stats_impl_with_all_opts(
             include_nonplot_layers,
             gap_tol,
             include_occluded,
+            skip_closed_loops: false,
         },
     )
 }
@@ -673,6 +675,10 @@ fn layer_rows(
     by_layer
 }
 
+fn skipped_loop_summary() -> scene_ir::LoopOverlaySummary {
+    scene_ir::LoopOverlaySummary::empty_skipped()
+}
+
 pub fn stats_impl_with_opts(
     path_str: &str,
     layout_arg: &str,
@@ -687,6 +693,7 @@ pub fn stats_impl_with_opts(
         include_nonplot_layers,
         gap_tol,
         include_occluded,
+        skip_closed_loops,
     } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let norm_region = region_bbox
@@ -698,13 +705,14 @@ pub fn stats_impl_with_opts(
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
         None => 1.0,
     };
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
-    let probe = cached.probe.clone();
+    let (cached, _, version) =
+        crate::doc_loader::load_versioned_doc_for_layout(path_str, layout_arg, None)?;
     let (effective_layout, layout_selection_reason, active_layout_per_tilemode) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
         resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
+    let probe = cached.probe.for_layout(&effective_layout).into_owned();
     let scene = crate::scene_ir::load_scene_snapshot(
         path_str,
         &effective_layout,
@@ -720,14 +728,7 @@ pub fn stats_impl_with_opts(
     } else {
         None
     };
-    let layers_vec: Vec<String> = layer_filter
-        .map(|lf| {
-            lf.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let layers_vec = crate::scene_ir::split_layer_filter_csv(layer_filter);
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let (ps_breakdown, loop_summary) = if is_paperspace {
@@ -747,6 +748,9 @@ pub fn stats_impl_with_opts(
         )?;
         drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
+    } else if skip_closed_loops {
+        drop(cached);
+        (None, std::borrow::Cow::Owned(skipped_loop_summary()))
     } else {
         // Model topology consumes only the immutable scene. Do not pin the
         // decoded document (or its working-set lease) during noding.

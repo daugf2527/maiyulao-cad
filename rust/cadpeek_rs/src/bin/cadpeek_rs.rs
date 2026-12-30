@@ -2866,7 +2866,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
-                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context, skip_closed_loops: false,
                 },
             };
             let bounds = |lay: &str| resolve_bbox_or_norm_opts(

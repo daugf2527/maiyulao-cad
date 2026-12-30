@@ -71,6 +71,86 @@ pub(crate) struct OpeningHint {
     pub span: Option<f64>,
 }
 
+/// Recover short piers only inside a run of double-line doorways (#1117).
+/// A square pier alone gives no evidence of which pair of edges is the wall.
+/// Both ends of the run must already be walls, with a complete jamb across
+/// each side of every opening. Leave the actual bridging to the track pass.
+pub(crate) fn door_piers(
+    candidates: Vec<(usize, usize, WallStrip)>,
+    walls: &[WallStrip],
+    segs: &[RawSeg],
+    door: std::ops::RangeInclusive<f64>,
+    inv: f64,
+) -> Vec<(usize, usize, WallStrip)> {
+    if candidates.is_empty() || walls.len() < 2 {
+        return Vec::new();
+    }
+    let key = |p: [f64; 2]| ((p[0] * inv).round() as i64, (p[1] * inv).round() as i64);
+    // Index both endpoints of each jamb together. A rounded cell boundary
+    // must not split a door when the entire drawing moves by a fraction of
+    // the strip resolution. Check both directions of the same physical edge.
+    let strokes = RTree::bulk_load(segs.iter()
+        .filter(|s| s.is_wall_layer && !s.curved_wall && !s.in_small_repeated_block)
+        .map(|s| [s.a[0], s.a[1], s.b[0], s.b[1]])
+        .collect());
+    let tol = inv.recip();
+    let cap = |s: &WallStrip, t| {
+        let p = |n: f64| [s.u[0] * t + s.n[0] * n, s.u[1] * t + s.n[1] * n];
+        let a = p(s.n_min);
+        let b = p(s.n_max);
+        let covers = |q: [f64; 4]| {
+            strokes.nearest_neighbor(q).is_some_and(|edge| {
+                edge.iter().zip(q).map(|(v, w)| (v - w).powi(2)).sum::<f64>() <= tol * tol
+            })
+        };
+        covers([a[0], a[1], b[0], b[1]]) || covers([b[0], b[1], a[0], a[1]])
+    };
+
+    // Use the same direction and offset resolution as wall tracks and strip
+    // deduplication. Index only the two bounded strip lists, never all pairs.
+    let track = |s: &WallStrip| (quant_dir(s.u), key([s.n_min, s.n_max]));
+    let mut spans: Vec<_> = walls.iter().map(|s| (track(s), s, None)).collect();
+    spans.extend(candidates.iter().enumerate().map(|(i, (_, _, s))| (track(s), s, Some(i))));
+    spans.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.t_min.total_cmp(&b.1.t_min))
+            .then_with(|| a.1.t_max.total_cmp(&b.1.t_max))
+            .then_with(|| a.2.is_some().cmp(&b.2.is_some()))
+    });
+    let mut keep = vec![false; candidates.len()];
+    let mut anchor = None;
+    for (k, &(track_id, s, candidate)) in spans.iter().enumerate() {
+        if k > 0 {
+            let (prior_id, prior, _) = spans[k - 1];
+            // Coincident strokes are the same pier, not a negative-width
+            // opening. Keep every copy so none can reappear as an island.
+            if track_id == prior_id && key([s.t_min, s.t_max]) == key([prior.t_min, prior.t_max]) {
+                continue;
+            }
+            if track_id != prior_id || !door.contains(&(s.t_min - prior.t_max))
+                || !cap(prior, prior.t_max) || !cap(s, s.t_min)
+            {
+                anchor = None;
+            }
+        }
+        if candidate.is_none() {
+            if let Some(left) = anchor {
+                for &(_, _, index) in &spans[left + 1..k] {
+                    if let Some(i) = index {
+                        keep[i] = true;
+                    }
+                }
+            }
+            anchor = Some(k);
+        }
+    }
+    candidates.into_iter().zip(keep).filter_map(|(pier, yes)| yes.then_some(pier)).collect()
+}
+
+pub(crate) fn quant_dir(u: [f64; 2]) -> (i32, i32) {
+    ((u[0] * 10_000.0).round() as i32, (u[1] * 10_000.0).round() as i32)
+}
+
 /// Axis-oriented double-line wall thickness strip (`u` tangent, `n` normal).
 #[derive(Clone)]
 pub(crate) struct WallStrip {
@@ -93,6 +173,16 @@ impl WallStrip {
             n_min: self.n_min,
             n_max: self.n_max,
         }
+    }
+
+    /// The overlap must span both straight wall faces, not just a sliver
+    /// where longer, staggered lines pass one another.
+    pub(crate) fn pier_faces(&self, a: &RawSeg, b: &RawSeg, inv: f64) -> bool {
+        [a, b].iter().all(|s| {
+            let len = (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+            s.is_wall_layer && !s.curved_wall && !s.in_small_repeated_block
+                && (len - (self.t_max - self.t_min)).abs() * inv <= 1.0
+        })
     }
 
     /// True ONLY when this wall strip's interior genuinely penetrates the interior of `face_pts`
