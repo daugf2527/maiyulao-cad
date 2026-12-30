@@ -443,12 +443,26 @@ def _handle_value(handle: str) -> int | None:
 
 
 def added_handles_from_receipt(receipt: dict[str, Any]) -> set[str]:
-    """The handles an edit allocated, read from the `changes` of an `include_changes: true` receipt."""
-    return {
-        str(c["handle_hex"]).upper()
-        for c in receipt.get("changes") or []
-        if isinstance(c, dict) and c.get("op") == "add" and c.get("handle_hex")
-    }
+    """The handles an edit allocated, read from the `changes` of an `include_changes: true` receipt.
+
+    An add that makes several objects (a center mark) lists every one in `handles`.
+    """
+    added: set[str] = set()
+    for c in receipt.get("changes") or []:
+        if isinstance(c, dict) and c.get("op") == "add":
+            added.update(str(h).upper() for h in [c.get("handle_hex"), *(c.get("handles") or [])] if h)
+    return added
+
+
+# Group codes whose value is a handle: the object's own (5, 105), its owner and other pointers
+# (320-369, 390-399, 480-481) and XDATA handles (1005). Objects the export makes move from one export
+# to the next, so a reference to one is compared by what the object holds besides these.
+def _is_handle_code(code: int) -> bool:
+    return code in {5, 105, 1005} or 320 <= code <= 369 or 390 <= code <= 399 or 480 <= code <= 481
+
+
+def _content_signature(grp: Any) -> str:
+    return repr(tuple((t.code, str(t.value)) for t in grp if not _is_handle_code(t.code) and t.code != 102))
 
 
 def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> dict[str, Any]:
@@ -478,7 +492,7 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
                     if t.code == 330:
                         owners[handle] = str(t.value).upper()
                 keys = sorted(str(t.value) for t in grp if t.code == 3)
-                contents[handle] = f"{last}:" + "+".join(keys)
+                contents[handle] = _content_signature(grp)
                 if last == "DICTIONARY" and "ACAD_XREC_ROUNDTRIP" in keys:
                     round_trip[handle] = "+".join(keys)
                 has_dstyle = "ACAD" in xdata_apps and any(str(t.value) == "DSTYLE" for t in grp if t.code == 1000)
@@ -515,7 +529,38 @@ def _snapshot_dxf_tags(dxf_path: Path, first_new_handle: int | None = None) -> d
             del per_handle[handle]
         else:
             row["dict_360"] = tuple(reference(h) for h in row["dict_360"])
-    return {"layers": layers, "seqends": seqends, "handles": per_handle}
+    return {"layers": layers, "seqends": seqends, "handles": per_handle, "owners": owners, "contents": contents}
+
+
+def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_new: int, added: set[str]) -> int:
+    """How many objects past `first_new` do not behave as objects the export made.
+
+    Leaving them out rests on the edit allocating past every handle of the source DWG. Check it on
+    the exports themselves rather than on the allocator: an object the export made moves up with the
+    handles the edit took, while one from the source DWG keeps its handle. Every object the before
+    export holds from `first_new` up must therefore come back in the after export, in the same order,
+    holding the same, at a higher handle. Objects owned by an added entity are the export's data
+    for it, not one of the before export's.
+    """
+
+    def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
+        rows = ((_handle_value(h), h) for h in snapshot["contents"])
+        return sorted((v, h) for v, h in rows if v is not None and v >= first_new)
+
+    def owned_by_added(handle: str) -> bool:
+        at, seen = handle, set()
+        while at not in added and at in s1["owners"] and at not in seen:
+            seen.add(at)
+            at = s1["owners"][at]
+        return at in added
+
+    before = past(s0)
+    after = [(v, h) for v, h in past(s1) if not owned_by_added(h)]
+    misplaced = abs(len(before) - len(after))
+    for (v0, h0), (v1, h1) in zip(before, after):
+        if v1 <= v0 or s0["contents"][h0] != s1["contents"][h1]:
+            misplaced += 1
+    return misplaced
 
 
 def oda_batch_convert_to_dxf(oda_bin: str, dwg_map: dict[str, Path], timeout: int = 90) -> dict[str, Path]:
@@ -544,7 +589,8 @@ def oda_strict_compare_pair(
 
     `added_handles` are the handles the edit allocated (`added_handles_from_receipt`). An edit
     allocates past every handle of the source DWG, so the first of them also bounds which handles
-    in either export belong to objects the export made itself.
+    in either export belong to objects the export made itself. `export_objects_left_in_place`
+    counts the objects past it that kept their handle or changed, which that bound cannot explain.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
@@ -575,9 +621,11 @@ def oda_strict_compare_pair(
     n0 = len(s0["layers"])
     layers_preserved = s1["layers"][:n0] == s0["layers"]
     lost_seqends = sum((s0["seqends"] - s1["seqends"]).values())
+    left_in_place = _export_objects_left_in_place(s0, s1, first_new, excl) if first_new is not None else 0
     clean = (
         layers_preserved
         and lost_seqends == 0
+        and left_in_place == 0
         and retyped_or_layer == 0
         and lw_370_drift == 0
         and dict_360_drift == 0
@@ -593,5 +641,6 @@ def oda_strict_compare_pair(
         "code_360_dict_drift": dict_360_drift,
         "xdata_1001_drift": xdata_drift,
         "dim_dstyle_lost": dstyle_lost,
+        "export_objects_left_in_place": left_in_place,
         "shared_handles_checked": len(shared),
     }
