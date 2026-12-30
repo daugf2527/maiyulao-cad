@@ -151,7 +151,8 @@ impl Runtime {
     fn refresh_instruction_segment(&mut self) {
         self.fuel = self.segment_limit;
         self.line_instructions.clear();
-        self.loop_guard.clear();
+        // Preserve `loop_guard` across host tool suspensions so a loop calling
+        // a host tool repeatedly with identical state cannot bypass detection.
     }
 
 
@@ -186,27 +187,27 @@ impl Runtime {
                 }
                 VmValue::Promise(pid) => format!("{pid:?}").hash(h),
                 VmValue::Reference(id) => {
-                    id.hash(h);
-                    if depth == 0 {
-                        return;
-                    }
                     if let Ok(node) = heap.get(*id) {
                         std::mem::discriminant(node).hash(h);
                         match node {
                             HeapNode::Array(items) => {
                                 items.len().hash(h);
-                                if let Some(first) = items.first() {
-                                    hash_val(first, heap, depth - 1, h);
-                                }
-                                if let Some(last) = items.last() {
-                                    hash_val(last, heap, depth - 1, h);
+                                if depth > 0 {
+                                    if let Some(first) = items.first() {
+                                        hash_val(first, heap, depth - 1, h);
+                                    }
+                                    if let Some(last) = items.last() {
+                                        hash_val(last, heap, depth - 1, h);
+                                    }
                                 }
                             }
                             HeapNode::Object(props) => {
                                 props.len().hash(h);
-                                for (k, v) in props.iter().take(16) {
-                                    k.hash(h);
-                                    hash_val(v, heap, depth - 1, h);
+                                if depth > 0 {
+                                    for (k, v) in props.iter().take(16) {
+                                        k.hash(h);
+                                        hash_val(v, heap, depth - 1, h);
+                                    }
                                 }
                             }
                             HeapNode::Iterator(it) => {
@@ -216,8 +217,10 @@ impl Runtime {
                             HeapNode::Collection(col) => {
                                 format!("{col:?}").len().hash(h);
                             }
-                            _ => {}
+                            _ => id.hash(h),
                         }
+                    } else {
+                        id.hash(h);
                     }
                 }
             }
@@ -292,6 +295,7 @@ impl Runtime {
         let mut roots = self.promises.roots();
         self.callback_roots(&mut roots);
         roots.extend(self.async_promises.iter().copied().map(VmValue::Reference));
+        roots.extend(self.heap.generators.iter().filter(|(_, g)| g.pending()).map(|(id, _)| VmValue::Reference(*id)));
         roots.extend(self.root_result.iter().cloned());
         roots.extend(self.last_root_vm_value.iter().cloned());
         roots.extend(
@@ -320,6 +324,8 @@ impl Runtime {
             roots.extend(frame.constructed.iter().cloned());
             roots.extend(frame.derived_env.map(VmValue::Reference));
             roots.extend(frame.super_env.map(VmValue::Reference));
+            roots.extend(frame.generator.map(VmValue::Reference));
+            roots.extend(frame.generator_function.iter().cloned());
             if let Some(locals) = &frame.vm_locals { roots.extend(locals.values().cloned()); }
             roots.extend(frame.origin.iter().copied().map(VmValue::Reference));
             roots.extend(frame.executor.map(VmValue::Reference));

@@ -161,6 +161,7 @@ impl Compiler {
                     .map(|b| FunctionBody::Block { span: b.span, stmts: &b.stmts })
                     .unwrap_or(FunctionBody::Missing),
                 is_async: false,
+                is_generator: false,
                 lexical_this: false,
                 constructable: true,
                 span: c.span,
@@ -332,6 +333,7 @@ impl Compiler {
                         params: vec![],
                         body: FunctionBody::Block { span: block.body.span, stmts: &block.body.stmts },
                         is_async: false,
+                        is_generator: false,
                         lexical_this: false,
                         constructable: false,
                         span: block.span,
@@ -449,6 +451,7 @@ impl Compiler {
             params: vec![],
             body: FunctionBody::ClassElements(elements),
             is_async: false,
+            is_generator: false,
             lexical_this: false,
             constructable: false,
             span,
