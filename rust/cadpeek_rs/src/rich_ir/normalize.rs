@@ -3033,7 +3033,7 @@ impl<'a> RichBuildCtx<'a> {
                 crate::rich_ir::PositionedTextData {
                     text: ann.text,
                     anchor_world: ann.anchor_world,
-                    height_world: ann.height_world,
+                    height_world: ann.display_height_world,
                     width_factor: 0.85,
                     rotation_rad: ann.rotation_rad,
                     align_x: 0.0,

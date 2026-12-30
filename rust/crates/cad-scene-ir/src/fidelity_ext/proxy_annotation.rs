@@ -14,6 +14,10 @@ const DEGENERATE_LEN: f64 = 1e-12;
 const SYNTH_HEIGHT_OF_EXTENT: f64 = 0.15;
 /// A proxy text never stands taller than this share of the proxy extent.
 const MAX_HEIGHT_OF_EXTENT: f64 = 0.25;
+/// A graphic extent thinner than this share of the text height is degenerate (a flat
+/// stroke or anchor jitter) and bounds nothing: the cap then shrinks no text by more
+/// than `1 / (MIN_EXTENT_OF_HEIGHT * MAX_HEIGHT_OF_EXTENT)` = 400 times.
+const MIN_EXTENT_OF_HEIGHT: f64 = 0.01;
 
 /// Whether a proxy text is an application stub label drawn next to real strokes.
 pub fn should_skip_proxy_stub_text(trimmed: &str, is_placeholder: bool, has_polylines: bool) -> bool {
@@ -22,15 +26,32 @@ pub fn should_skip_proxy_stub_text(trimmed: &str, is_placeholder: bool, has_poly
         && (trimmed.contains("(Aec") || trimmed.contains("Proxy") || trimmed.contains("AcDb"))
 }
 
-/// World height of a proxy text, capped by the proxy extent height `bbox_h` (world units).
-pub fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
-    let extent = bbox_h.filter(|bh| bh.is_finite() && *bh > DEGENERATE_LEN);
-    let raw = if th.is_finite() && th.abs() > DEGENERATE_LEN {
+/// World height of a proxy text as the stream gives it, or synthesized from the proxy
+/// extent height `bbox_h` (world units) when the stream gives none.
+pub fn proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
+    if th.is_finite() && th.abs() > DEGENERATE_LEN {
         th.abs() * scale_est
     } else {
-        extent.map_or(0.0, |bh| bh * SYNTH_HEIGHT_OF_EXTENT)
-    };
-    extent.map_or(raw, |bh| raw.min(bh * MAX_HEIGHT_OF_EXTENT))
+        bbox_h
+            .filter(|bh| bh.is_finite() && *bh > DEGENERATE_LEN)
+            .map_or(0.0, |bh| bh * SYNTH_HEIGHT_OF_EXTENT)
+    }
+}
+
+/// World height of a proxy text, capped by the proxy extent height `bbox_h` (world units).
+pub fn cap_proxy_text_height(th: f64, scale_est: f64, bbox_h: Option<f64>) -> f64 {
+    let raw = proxy_text_height(th, scale_est, bbox_h);
+    bbox_h
+        .filter(|bh| bh.is_finite() && *bh > DEGENERATE_LEN)
+        .map_or(raw, |bh| raw.min(bh * MAX_HEIGHT_OF_EXTENT))
+}
+
+/// Drawn height of a proxy text of world height `height`: capped only by a graphic
+/// extent `frame_h` that is not degenerate next to the text itself.
+fn display_proxy_text_height(height: f64, frame_h: Option<f64>) -> f64 {
+    frame_h
+        .filter(|bh| bh.is_finite() && *bh > DEGENERATE_LEN && *bh >= height * MIN_EXTENT_OF_HEIGHT)
+        .map_or(height, |bh| height.min(bh * MAX_HEIGHT_OF_EXTENT))
 }
 
 /// One proxy annotation placed in world space.
@@ -41,8 +62,11 @@ pub struct ProxyAnnotation {
     /// Plain text with MTEXT codes removed and outer whitespace trimmed.
     pub text: String,
     pub anchor_world: [f64; 2],
-    /// Finite and positive.
+    /// Height the stream gives (or the synthesized one), uncapped, for machine output
+    /// (inspect and scene IR). Finite and positive.
     pub height_world: f64,
+    /// Height to draw with (render): `height_world` capped by the proxy graphics.
+    pub display_height_world: f64,
     /// Baseline angle after the placement transform.
     pub rotation_rad: f64,
 }
@@ -73,6 +97,9 @@ impl ProxyFallback {
         let scale = mat.scale_est();
         let extent_h = self.bounds.map(|((_, y0), (_, y1))| (y1 - y0).abs() * scale);
         let has_polylines = !self.polylines.is_empty();
+        // Only graphics bound a text: the spread of the text anchors alone is line
+        // spacing or jitter, not a frame the text has to fit in.
+        let frame_h = extent_h.filter(|_| has_polylines || self.extent_exceeds_text_anchors());
         // The stream gives a 2D anchor with no baseline angle: the baseline follows the placement.
         let rotation_rad = cad_kernel::mat2d::effective_text_rotation_rad(mat, 1.0, 0.0);
         for (index, (x, y, h, raw)) in self.texts.iter().enumerate() {
@@ -89,7 +116,8 @@ impl ProxyFallback {
                 continue;
             }
             let (wx, wy) = mat.apply(*x, *y);
-            let height_world = cap_proxy_text_height(*h, scale, extent_h);
+            let height_world = proxy_text_height(*h, scale, extent_h);
+            let display_height_world = display_proxy_text_height(height_world, frame_h);
             let usable = wx.is_finite()
                 && wy.is_finite()
                 && height_world.is_finite()
@@ -104,10 +132,24 @@ impl ProxyFallback {
                 text: text.to_string(),
                 anchor_world: [wx, wy],
                 height_world,
+                display_height_world,
                 rotation_rad,
             });
         }
         out
+    }
+
+    /// Whether the bounds reach past the text anchors vertically, so that something
+    /// besides the anchors (an extents record, point-cloud extents) contributed to them.
+    fn extent_exceeds_text_anchors(&self) -> bool {
+        let Some(((_, y0), (_, y1))) = self.bounds else {
+            return false;
+        };
+        let ys = self.texts.iter().map(|t| t.1).filter(|y| y.is_finite());
+        let (lo, hi) = ys.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| {
+            (lo.min(y), hi.max(y))
+        });
+        y0.min(y1) < lo || y0.max(y1) > hi
     }
 }
 
@@ -146,8 +188,10 @@ mod tests {
         assert!((ann.anchor_world[0] - 98.).abs() < 1e-10, "{ann:?}");
         assert!((ann.anchor_world[1] - 10.).abs() < 1e-10, "{ann:?}");
         assert!((ann.rotation_rad - FRAC_PI_2).abs() < 1e-10);
-        // 20 tall in an 8 tall proxy: capped to a quarter of the extent.
-        assert!((ann.height_world - 2.).abs() < 1e-10);
+        // 20 tall in an 8 tall proxy: drawn capped to a quarter of the extent,
+        // while machine output keeps the stream height.
+        assert!((ann.display_height_world - 2.).abs() < 1e-10);
+        assert!((ann.height_world - 20.).abs() < 1e-10);
     }
 
     #[test]
@@ -195,6 +239,53 @@ mod tests {
         assert_eq!(texts, [(0, "AcDbStubLabel"), (1, "Room 101")]);
         // 15% of the 8 tall extent.
         assert!(out.texts.iter().all(|a| (a.height_world - 1.2).abs() < 1e-10));
+        assert!(out.texts.iter().all(|a| (a.display_height_world - 1.2).abs() < 1e-10));
+    }
+
+    #[test]
+    fn anchor_spread_without_graphics_caps_nothing() {
+        // Two lines of plain text, 1.2 apart and 3 tall: the anchor spread is line spacing.
+        let mut pf = fallback(vec![(0., 0., 3., "L1".into()), (0., 1.2, 3., "L2".into())], false);
+        pf.bounds = Some(((0., 0.), (0., 1.2)));
+        let out = place(&pf, &SceneMat2D::identity());
+        assert_eq!(out.texts.len(), 2);
+        for a in &out.texts {
+            assert!((a.height_world - 3.).abs() < 1e-12, "{a:?}");
+            assert!((a.display_height_world - 3.).abs() < 1e-12, "{a:?}");
+        }
+        // Anchors 1e-3 apart: jitter, with or without a flat stroke beside them.
+        for strokes in [false, true] {
+            let texts = vec![(0., 0., 3., "J1".into()), (5., 1e-3, 3., "J2".into())];
+            let mut pf = fallback(texts, strokes);
+            pf.bounds = Some(((0., 0.), (40., 1e-3)));
+            let out = place(&pf, &SceneMat2D::identity());
+            assert_eq!(out.texts.len(), 2, "strokes={strokes}");
+            for a in &out.texts {
+                assert!((a.height_world - 3.).abs() < 1e-12, "strokes={strokes} {a:?}");
+                assert!((a.display_height_world - 3.).abs() < 1e-12, "strokes={strokes} {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn graphic_extent_caps_the_drawn_height_from_its_degeneracy_limit() {
+        // An extents record taller than the anchors bounds the text even with no strokes.
+        let mut pf = fallback(vec![(0., 1., 20., "E1".into())], false);
+        pf.bounds = Some(((0., 0.), (40., 8.)));
+        let a = &place(&pf, &SceneMat2D::identity()).texts[0];
+        assert!((a.display_height_world - 2.).abs() < 1e-12, "{a:?}");
+        assert!((a.height_world - 20.).abs() < 1e-12, "{a:?}");
+
+        // A stroke frame exactly 1% of the text height still caps; just below it does not.
+        let mut at_limit = fallback(vec![(0., 0., 3., "T".into())], true);
+        at_limit.bounds = Some(((0., 0.), (40., 0.03)));
+        let a = &place(&at_limit, &SceneMat2D::identity()).texts[0];
+        assert!((a.display_height_world - 0.0075).abs() < 1e-12, "{a:?}");
+        let mut below = at_limit.clone();
+        below.bounds = Some(((0., 0.), (40., 0.0299)));
+        let a = &place(&below, &SceneMat2D::identity()).texts[0];
+        assert!((a.display_height_world - 3.).abs() < 1e-12, "{a:?}");
+        assert!((a.height_world - 3.).abs() < 1e-12, "{a:?}");
     }
 
     #[test]
@@ -205,5 +296,11 @@ mod tests {
         assert_eq!(cap_proxy_text_height(0.0, 1.0, None), 0.0);
         assert_eq!(cap_proxy_text_height(f64::NAN, 1.0, Some(f64::NAN)), 0.0);
         assert!((cap_proxy_text_height(3.0, 1.0, Some(f64::INFINITY)) - 3.0).abs() < 1e-12);
+        assert!((proxy_text_height(20.0, 1.0, Some(8.0)) - 20.0).abs() < 1e-12);
+        assert!((proxy_text_height(0.0, 2.0, Some(8.0)) - 1.2).abs() < 1e-12);
+        assert_eq!(proxy_text_height(f64::NAN, 1.0, Some(1e-13)), 0.0);
+        assert!((display_proxy_text_height(3.0, Some(f64::NAN)) - 3.0).abs() < 1e-12);
+        assert!((display_proxy_text_height(3.0, Some(0.001)) - 3.0).abs() < 1e-12);
+        assert!((display_proxy_text_height(3.0, None) - 3.0).abs() < 1e-12);
     }
 }

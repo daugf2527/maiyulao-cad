@@ -165,8 +165,8 @@ fn proxy_labels_and_inspect_drop_the_same_unusable_texts() {
         ("ZERO_NOTE", "10\n5\n20\n5\n1\nZ1\n", None),
         // An application stub label beside real proxy strokes.
         ("STUB_NOTE", "10\n0\n20\n0\n10\n40\n20\n0\n40\n2.5\n1\nAcDbStubLabel\n", None),
-        // 20 tall inside an 8 tall proxy: a quarter of the extent.
-        ("REAL_NOTE", "10\n0\n20\n100\n10\n40\n20\n108\n40\n20\n1\nW1\n", Some(("W1", 2.0))),
+        // 20 tall inside an 8 tall proxy: inspect keeps the stream height.
+        ("REAL_NOTE", "10\n0\n20\n100\n10\n40\n20\n108\n40\n20\n1\nW1\n", Some(("W1", 20.0))),
     ] {
         let input = ws.path().join(format!("{class}.dxf"));
         let output = input.with_extension("png");

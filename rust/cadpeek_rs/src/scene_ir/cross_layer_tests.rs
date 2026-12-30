@@ -263,7 +263,8 @@ fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
             "STUB_NOTE",
             vec![(10, "0"), (20, "0"), (10, "40"), (20, "0"), (40, "2.5"), (1, "AcDbStubLabel")],
         ),
-        // 20 units tall inside an 8 unit tall proxy: capped to a quarter of the extent.
+        // 20 units tall inside an 8 unit tall proxy: drawn capped to a quarter of the
+        // extent, while inspect and scene IR keep the stream height.
         (
             "REAL_NOTE",
             vec![(10, "0"), (20, "100"), (10, "40"), (20, "108"), (40, "20"), (1, r"{\C1;W1}")],
@@ -308,7 +309,7 @@ fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
         .collect();
     assert_eq!(texts.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["W1"]);
     let (x, y, h) = (texts[0].x, texts[0].y, texts[0].height);
-    assert!(near(x, 900.0) && near(y, 0.0) && near(h, 2.0), "inspect W1 at ({x}, {y}) h={h}");
+    assert!(near(x, 900.0) && near(y, 0.0) && near(h, 20.0), "inspect W1 at ({x}, {y}) h={h}");
     assert_eq!(texts[0].etype, label.etype);
 
     let scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
@@ -323,7 +324,7 @@ fn proxy_annotations_agree_across_render_inspect_and_scene_ir() {
     );
     let row = proxy_texts[0];
     assert!(near(row.points[0][0], 900.0) && near(row.points[0][1], 0.0), "{row:?}");
-    assert!(near(row.height, 2.0), "{row:?}");
+    assert!(near(row.height, 20.0), "{row:?}");
     assert!(near(row.rotation_deg, 90.0), "{row:?}");
     assert_eq!(row.etype, label.etype);
     // The bbox follows the rotated baseline: the text runs up from the anchor.
