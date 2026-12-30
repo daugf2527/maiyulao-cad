@@ -1,0 +1,14 @@
+$: object
+annotations_added: number
+audit_anomalies_added: number
+degraded: bool
+degraded_reasons: array
+executed: bool
+input_path: string
+layer: string
+lossy_entities_count: number
+ok: bool
+omitted_arch_records: number
+out_dxf_path: string
+target_layout: string
+write_warnings: array

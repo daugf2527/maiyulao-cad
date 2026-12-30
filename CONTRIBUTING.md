@@ -15,7 +15,8 @@ Before writing code, review:
 1. **Claim an issue first / 先认领 Issue**: Before starting work on an issue, check its **Assignees** and leave a brief claim comment in the issue thread to avoid duplicate PRs.（开始处理某个 Issue 前，请先查看 **Assignees**，并在 Issue 评论区简短留言认领，以避免重复提交 PR。）
 2. Fork the repository or create a feature branch from `main` (direct pushes to `main` are restricted).
 3. Keep changes focused and compliant with the automated P2 architecture gates:
-   - Keep core kernel modules (`cad-kernel`, `scene_ir`, `rich_ir`, `topology`, `protocol`) domain-agnostic, zero-lexicon, and scale-adaptive.
+   - Keep core kernel modules (`cad-kernel`, `cad-scene-ir`, `rich_ir`, `topology`, `protocol`) domain-agnostic, zero-lexicon, and scale-adaptive; keep vertical lexicons under `rust/plugins/domains/`.
+   - Keep the 4 core API modules (viewing/inspection, drafting/editing/parametric, PDF↔DWG round-trip, quantity takeoff/audit/diff) and `cad.dts()` / `CAD_PUBLIC_EXPORTS` / CLI (`inspect`, `query`, `measure`, `render`, `audit`, `diff`, `annotate`, `doctor`, `mcp`, `eval`, `web`) aligned whenever adding or changing public APIs.
    - Keep Python (`src/cadpeek/__init__.py`) as a thin PyO3 JSON forwarding layer (`<= 200` lines).
    - Never add broad `#![allow(clippy::all)]`/`#![allow(warnings)]`, production `.unwrap()`/`.expect()`/`panic!()`, new `thread_local!`, new `partial_cmp().unwrap_or()`, new `#[allow(clippy::too_many_arguments)]`, new `>150`-line functions, or scattered `std::env::var`.
    - Include a minimal, synthetic in-memory `acadrust` regression test for every bug fix.

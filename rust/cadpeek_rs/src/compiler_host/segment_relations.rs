@@ -1,5 +1,12 @@
 //! Pure Euclidean 2D segment relation analysis (`doc.segmentRelations(opts)`):
-//! - Optional bbox clipping (`Liang-Barsky`),
+//! - Exact native lengths for ARC and bulged polyline spans. Circular arcs take part in
+//!   deduplication, pairing and cross-layer matching with analytic geometry (`curve`), so a
+//!   curved run follows the same rules as a straight one. Short arcs test their endpoint
+//!   tangents against transverse lines and arcs.
+//! - Optional bbox clipping (Liang-Barsky for lines, angular intervals for curves) on a
+//!   half-open window `[xmin, xmax) x [ymin, ymax)` with the far extent of the measured
+//!   geometry owned by the zone that ends there, so a span lying on a seam shared by two
+//!   adjacent zones is owned by exactly one (`#1110`),
 //! - Short-cap candidate separation by the segment's **native** (pre-clip) length
 //!   (`source length <= max_cap_len`). A long segment shortened only because the `bbox` cut
 //!   it stays a main segment, so per-zone lengths add up to the whole (`#880`); such cut
@@ -20,13 +27,16 @@
 //! Completely domain-agnostic: zero hardcoded layer names or physical thickness heuristics.
 
 use super::doc_handle::{parse_bbox_opt, parse_string_list};
-use super::geometry_audit::{extract_segments, scene_bbox, FlatSegment};
+use super::geometry_audit::{scene_bbox, FlatSegment};
 use crate::scene_ir::NormalizedScene;
 use crate::CadError;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
+
+mod curve;
+mod native;
 
 #[derive(Debug, Clone)]
 struct SegVec {
@@ -48,7 +58,7 @@ struct SegVec {
 struct RelationsCfg {
     target_layers: HashSet<String>,
     against_layers: HashSet<String>,
-    bbox: Option<[f64; 4]>,
+    bbox: Option<ClipWindow>,
     parallel_gap: Option<[f64; 2]>,
     max_cap_len: f64,
     collinear_tol: f64,
@@ -80,9 +90,33 @@ struct LayerAccum {
     unique_len: f64,
     paired_face_len: f64,
     against_matched_len: f64,
+    /// Unique length on non-circular (affinely distorted) arcs: deduplicated against the
+    /// same support only, never paired or matched.
+    affine_arc_len: f64,
 }
 
 impl LayerAccum {
+    fn record_span(&mut self, source: f64, len: f64, clipped: bool, max_cap_len: f64) {
+        self.raw_count += 1;
+        self.raw_len += len;
+        if clipped {
+            self.clipped_count += 1;
+            self.clipped_len += len;
+            self.clipped_src_len += source;
+        }
+        if source <= max_cap_len {
+            self.short_cap_count += 1;
+            self.short_cap_len += len;
+        } else {
+            self.main_count += 1;
+            self.main_len += len;
+            if clipped && len <= max_cap_len {
+                self.clip_short_count += 1;
+                self.clip_short_len += len;
+            }
+        }
+    }
+
     fn add(&mut self, o: &LayerAccum) {
         self.raw_count += o.raw_count;
         self.raw_len += o.raw_len;
@@ -105,6 +139,7 @@ impl LayerAccum {
         self.unique_len += o.unique_len;
         self.paired_face_len += o.paired_face_len;
         self.against_matched_len += o.against_matched_len;
+        self.affine_arc_len += o.affine_arc_len;
     }
 }
 
@@ -182,7 +217,10 @@ fn parse_cfg(
             .into_iter()
             .map(|s| s.to_ascii_lowercase())
             .collect();
-    let bbox = parse_bbox_opt(o.get("bbox")).map_err(CadError::invalid_args)?;
+    // One normalized window for lines and arcs alike, whatever corner order the caller used.
+    let bbox = parse_bbox_opt(o.get("bbox"))
+        .map_err(CadError::invalid_args)?
+        .map(ClipWindow::from_bbox);
     let parallel_gap = parse_parallel_gap(o)?;
     let max_cap_len = parse_nonneg_f64(o, "max_cap_len")?.unwrap_or(0.0);
     let collinear_tol = parse_nonneg_f64(o, "collinear_tol")?
@@ -209,23 +247,124 @@ fn parse_cfg(
     })
 }
 
+/// Analysis window of `opts.bbox` with an explicit owner for every edge (`#1110`).
+///
+/// The window is half-open, `[xmin, xmax) x [ymin, ymax)`: a segment lying on the seam shared
+/// by two adjacent zones belongs to the zone on its max side only, the same ownership rule as
+/// histogram bins and the top-left fill rule of rasterisers. Without it a seam-parallel line
+/// passes the closed test of both zones and its whole length is counted twice, breaking the
+/// per-zone additivity of `#880`. The far extent of the measured geometry is the one seam with
+/// no zone after it, so it is owned by the zone that ends there (`close_far_edges`): that max
+/// edge is closed and a min edge starting at it is open. A partition covering the drawing thus
+/// counts its outermost lines exactly once, and a zone laid past the drawing never reclaims
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipWindow {
+    lo: [f64; 2],
+    hi: [f64; 2],
+    /// Per axis (x, y): `true` when the max edge reaches the far extent and is closed.
+    closed_hi: [bool; 2],
+    /// Per axis (x, y): `true` when the min edge starts at (or past) the far extent and is
+    /// open, leaving lines there to the zone that ends at it.
+    open_lo: [bool; 2],
+}
+
+impl ClipWindow {
+    fn from_bbox(bbox: [f64; 4]) -> Self {
+        Self {
+            lo: [bbox[0].min(bbox[2]), bbox[1].min(bbox[3])],
+            hi: [bbox[0].max(bbox[2]), bbox[1].max(bbox[3])],
+            closed_hi: [false, false],
+            open_lo: [false, false],
+        }
+    }
+
+    /// The closed rectangle `[xmin, ymin, xmax, ymax]` at which curves are cut.
+    fn rect(&self) -> [f64; 4] {
+        [self.lo[0], self.lo[1], self.hi[0], self.hi[1]]
+    }
+
+    /// Half-open ownership of a point already inside the closed `rect`: a point on an open
+    /// edge belongs to the neighbouring zone. Curve pieces are cut exactly at the window edges
+    /// and classified by an interior point, so the test is exact: the open test of one zone is
+    /// the exact complement of the closed test of its neighbour, and a curve piece lying on a
+    /// shared seam (a conic collapsed onto it by a degenerate placement) has exactly one owner.
+    fn owns_point(&self, p: [f64; 2]) -> bool {
+        (0..2).all(|k| {
+            let above_lo = p[k] > self.lo[k] || (!self.open_lo[k] && p[k] >= self.lo[k]);
+            let below_hi = p[k] < self.hi[k] || (self.closed_hi[k] && p[k] <= self.hi[k]);
+            above_lo && below_hi
+        })
+    }
+}
+
+/// Coordinate tie band: values closer than this at the magnitude `scale` are the same
+/// coordinate. It keeps the historical absolute `1e-9` near the origin and grows with the
+/// magnitude (about 4500 ulp) so survey coordinates far from the origin, where `1e-9` is
+/// below one ulp, still absorb rounding noise. Ownership stays exact whatever the band:
+/// the open and closed tests of a shared seam are complementary.
+fn coord_tie_eps(scale: f64) -> f64 {
+    (scale.abs() * 1e-12).max(1e-9)
+}
+
+/// Resolves edge ownership at the far extent of the measured target geometry, its straight
+/// `segs` and its unclipped native `arcs` alike: a max edge reaching it is closed, a min edge
+/// starting at it is open. Called once per query before clipping, never per span, so every
+/// line, arc and reference span is judged against the same ownership, and every zone query on
+/// the same layers sees the same far extent.
+fn close_far_edges(cfg: &mut RelationsCfg, segs: &[FlatSegment], arcs: &[curve::SourceArc]) {
+    let Some(win) = cfg.bbox.as_mut() else {
+        return;
+    };
+    let boxes = segs
+        .iter()
+        .map(|s| [s.x1.min(s.x2), s.y1.min(s.y2), s.x1.max(s.x2), s.y1.max(s.y2)])
+        .chain(curve::source_bounds(arcs));
+    let (near, far) = boxes.fold(
+        ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]),
+        |(n, f), b| ([n[0].min(b[0]), n[1].min(b[1])], [f[0].max(b[2]), f[1].max(b[3])]),
+    );
+    let at_far = |v: f64, k: usize| {
+        far[k].is_finite() && v >= far[k] - coord_tie_eps(v.abs().max(far[k].abs()))
+    };
+    // On an axis where all geometry shares one coordinate there is nothing to partition, so a
+    // window starting on it keeps its closed min edge instead of dropping everything.
+    let spans = |k: usize| far[k] - near[k] > coord_tie_eps(far[k].abs().max(near[k].abs()));
+    let (lo, hi) = (win.lo, win.hi);
+    win.closed_hi = std::array::from_fn(|k| at_far(hi[k], k));
+    win.open_lo = std::array::from_fn(|k| spans(k) && at_far(lo[k], k));
+}
+
 fn clip_segment_bbox(
     a: [f64; 2],
     b: [f64; 2],
-    bbox: [f64; 4],
+    win: &ClipWindow,
 ) -> Option<([f64; 2], [f64; 2])> {
-    let xmin = bbox[0].min(bbox[2]);
-    let ymin = bbox[1].min(bbox[3]);
-    let xmax = bbox[0].max(bbox[2]);
-    let ymax = bbox[1].max(bbox[3]);
+    let [xmin, ymin] = win.lo;
+    let [xmax, ymax] = win.hi;
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let mut t0 = 0.0_f64;
     let mut t1 = 1.0_f64;
-    let checks = [(-dx, a[0] - xmin), (dx, xmax - a[0]), (-dy, a[1] - ymin), (dy, ymax - a[1])];
-    for (p, q) in checks {
-        if p.abs() <= 1e-12 {
-            if q < -1e-9 {
+    let parallel_eps = 1e-12 * dx.abs().max(dy.abs()).max(1.0);
+    // (p, q, half-open, edge, coordinate): a min edge is owned unless it starts at the far
+    // extent; a max edge is owned only when it reaches the far extent.
+    let checks = [
+        (-dx, a[0] - xmin, win.open_lo[0], xmin, a[0]),
+        (dx, xmax - a[0], !win.closed_hi[0], xmax, a[0]),
+        (-dy, a[1] - ymin, win.open_lo[1], ymin, a[1]),
+        (dy, ymax - a[1], !win.closed_hi[1], ymax, a[1]),
+    ];
+    for (p, q, half_open, edge, coord) in checks {
+        if p.abs() <= parallel_eps {
+            // Parallel to this edge: a segment inside the tie band of an open edge lies on the
+            // seam and belongs to the neighbouring zone. The band depends only on the seam and
+            // the segment, never on the rest of the window, so the open test of one zone and
+            // the closed test of its neighbour are exact complements (`q_max = c - x`,
+            // `q_min = x - c`) and each seam line has exactly one owner.
+            let eps = coord_tie_eps(edge.abs().max(coord.abs()));
+            let inside = if half_open { q > eps } else { q >= -eps };
+            if !inside {
                 return None;
             }
         } else {
@@ -245,7 +384,11 @@ fn clip_segment_bbox(
     ((cb[0] - ca[0]).hypot(cb[1] - ca[1]) > 1e-12).then_some((ca, cb))
 }
 
-fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
+fn is_clipped(len: f64, src_len: f64) -> bool {
+    len < src_len - 1e-9 * src_len.max(1.0)
+}
+
+fn make_seg_vec(s: &FlatSegment, bbox: Option<&ClipWindow>) -> Option<SegVec> {
     let src_len = (s.x2 - s.x1).hypot(s.y2 - s.y1);
     if src_len <= 1e-12 || !src_len.is_finite() {
         return None;
@@ -262,7 +405,7 @@ fn make_seg_vec(s: &FlatSegment, bbox: Option<[f64; 4]>) -> Option<SegVec> {
     }
     // Relative tolerance: Liang-Barsky reproduces an uncut segment exactly (t0 = 0, t1 = 1),
     // so any shortfall beyond rounding means the window really trimmed it.
-    let clipped = len < src_len - 1e-9 * src_len.max(1.0);
+    let clipped = is_clipped(len, src_len);
     let len = if clipped { len } else { src_len };
     let (ux_raw, uy_raw) = (dx / len, dy / len);
     // Canonical orientation: `a -> b` always points along +x (or +y when vertical), so the
@@ -600,66 +743,58 @@ fn interval_overlap_with_band(
     out
 }
 
+/// Spans of one side of the analysis: straight pieces and native arc pieces.
+#[derive(Clone, Copy)]
+struct Spans<'a> {
+    lines: &'a [SegVec],
+    arcs: &'a [curve::ArcSpan],
+}
+
+/// Pairing (`parallel_gap`) and cross-layer matching (`against_layers`) of every unique span,
+/// straight or curved, against every partner span of either kind.
 fn evaluate_relations(
-    unique: &[SegVec],
-    against: &[SegVec],
+    unique: Spans<'_>,
+    against: Spans<'_>,
     cfg: &RelationsCfg,
     by_layer: &mut BTreeMap<String, LayerAccum>,
 ) {
     let par_pad = cfg.parallel_gap.map_or(0.0, |g| g[1]);
-    let unique_tree = build_rtree(unique, par_pad);
-    let against_tree = build_rtree(against, cfg.against_max_gap);
+    let (line_tree, arc_tree) = (build_rtree(unique.lines, par_pad), curve::build_tree(unique.arcs, par_pad));
+    let pairs = curve::Partners { lines: unique.lines, line_tree: &line_tree, arcs: unique.arcs, arc_tree: &arc_tree };
+    let gap = cfg.against_max_gap;
+    let (ref_tree, ref_arc_tree) = (build_rtree(against.lines, gap), curve::build_tree(against.arcs, gap));
+    let refs = curve::Partners { lines: against.lines, line_tree: &ref_tree, arcs: against.arcs, arc_tree: &ref_arc_tree };
+    let has_against = !against.lines.is_empty() || !against.arcs.is_empty();
 
-    for (i, u) in unique.iter().enumerate() {
-        let acc = by_layer.entry(u.layer.clone()).or_default();
+    let spans = unique.lines.iter().enumerate().map(|(i, l)| (curve::Prim::Line(l), Some(i), None));
+    let spans = spans.chain(unique.arcs.iter().enumerate().map(|(i, a)| (curve::Prim::Arc(a), None, Some(i))));
+    for (u, skip_line, skip_arc) in spans {
+        let acc = by_layer.entry(u.layer().to_owned()).or_default();
         acc.unique_count += 1;
-        acc.unique_len += u.len;
-
-        if let Some([min_gap, max_gap]) = cfg.parallel_gap {
-            let env = AABB::from_corners(
-                [u.a[0].min(u.b[0]) - max_gap, u.a[1].min(u.b[1]) - max_gap],
-                [u.a[0].max(u.b[0]) + max_gap, u.a[1].max(u.b[1]) + max_gap],
-            );
-            let mut ivs = Vec::new();
-            for entry in unique_tree.locate_in_envelope_intersecting(env) {
-                let j = entry.data;
-                if j == i || (cfg.same_layer_only && unique[j].layer_low != u.layer_low) {
-                    continue;
-                }
-                ivs.extend(interval_overlap_with_band(
-                    u,
-                    &unique[j],
-                    min_gap,
-                    max_gap,
-                    cfg.cos_tol,
-                ));
-            }
-            acc.paired_face_len += sum_intervals(ivs).min(u.len);
+        acc.unique_len += u.len();
+        if u.is_affine() {
+            acc.affine_arc_len += u.len();
+            continue;
         }
-
-        if !against.is_empty() {
-            let env = AABB::from_corners(
-                [
-                    u.a[0].min(u.b[0]) - cfg.against_max_gap,
-                    u.a[1].min(u.b[1]) - cfg.against_max_gap,
-                ],
-                [
-                    u.a[0].max(u.b[0]) + cfg.against_max_gap,
-                    u.a[1].max(u.b[1]) + cfg.against_max_gap,
-                ],
-            );
-            let mut ivs = Vec::new();
-            for entry in against_tree.locate_in_envelope_intersecting(env) {
-                let a_seg = &against[entry.data];
-                ivs.extend(interval_overlap_with_band(
-                    u,
-                    a_seg,
-                    0.0,
-                    cfg.against_max_gap,
-                    cfg.cos_tol,
-                ));
-            }
-            acc.against_matched_len += sum_intervals(ivs).min(u.len);
+        if let Some(band) = cfg.parallel_gap {
+            let q = curve::Query {
+                band,
+                cos_tol: cfg.cos_tol,
+                layer: cfg.same_layer_only.then_some(u.layer_low()),
+                skip_line,
+                skip_arc,
+            };
+            acc.paired_face_len += curve::related_len(u, &pairs, q);
+        }
+        if has_against {
+            let q = curve::Query {
+                band: [0.0, gap],
+                cos_tol: cfg.cos_tol,
+                layer: None,
+                skip_line: None,
+                skip_arc: None,
+            };
+            acc.against_matched_len += curve::related_len(u, &refs, q);
         }
     }
 }
@@ -695,16 +830,19 @@ fn format_layer_json(acc: &LayerAccum) -> Value {
         "unpaired_len": unpaired,
         "against_matched_len": acc.against_matched_len,
         "against_unmatched_len": unmatched,
+        "affine_arc_len": acc.affine_arc_len,
     })
 }
 
 /// Classifies how many endpoints of each short-cap candidate touch a transverse segment of
 /// the same layer. Judged on the **unclipped** source geometry so a `bbox` edge never invents
 /// or removes a connection; parallel neighbours (duplicates, collinear continuations) do not
-/// count, because a closing cap joins strands across their direction.
+/// count, because a closing cap joins strands across their direction. Native arcs are
+/// strands too, tested at the exact foot point with their local tangent.
 fn classify_cap_topology(
     segs: &[FlatSegment],
-    candidates: &[usize],
+    candidates: &[native::Cap],
+    strands: &curve::Strands<'_>,
     cfg: &RelationsCfg,
 ) -> Vec<CapTopology> {
     let tol = cfg.collinear_tol;
@@ -726,23 +864,26 @@ fn classify_cap_topology(
     let tree = RTree::bulk_load(items);
     candidates
         .iter()
-        .map(|&k| {
-            let Some(cap) = full[k].as_ref() else {
-                return CapTopology::Isolated;
-            };
-            let touches = |p: [f64; 2]| {
+        .map(|cap| {
+            let touches = |end: &native::End| {
+                let p = end.point;
+                let [ux, uy] = end.direction;
+                if ux == 0. && uy == 0. {
+                    return false;
+                }
                 let env = AABB::from_corners([p[0] - tol, p[1] - tol], [p[0] + tol, p[1] + tol]);
                 tree.locate_in_envelope_intersecting(env).any(|entry| {
                     let j = entry.data;
-                    let Some(other) = full[j].as_ref().filter(|_| j != k) else {
+                    let Some(other) = full[j].as_ref().filter(|_| Some(j) != cap.line_index) else {
                         return false;
                     };
-                    other.layer_low == cap.layer_low
-                        && (cap.ux * other.ux + cap.uy * other.uy).abs() < cfg.cos_tol
+                    other.layer.eq_ignore_ascii_case(&cap.layer)
+                        && (ux * other.ux + uy * other.uy).abs() < cfg.cos_tol
                         && point_segment_distance(p, other.a, other.b) <= tol
                 })
+                    || strands.touches(p, [ux, uy], &cap.layer, cap.arc_index, cfg.cos_tol)
             };
-            match (touches(cap.a), touches(cap.b)) {
+            match (touches(&cap.ends[0]), touches(&cap.ends[1])) {
                 (true, true) => CapTopology::Bridged,
                 (false, false) => CapTopology::Isolated,
                 _ => CapTopology::Dangling,
@@ -762,52 +903,39 @@ fn collect_seg_vecs(
     segs: &[FlatSegment],
     cfg: &RelationsCfg,
     by_layer: Option<&mut BTreeMap<String, LayerAccum>>,
+    arcs: &curve::Collected,
 ) -> Vec<SegVec> {
+    let mut caps: Vec<native::Cap> = Vec::new();
     // Preserve original indices for topology queries while accumulating in canonical order.
     let mut all: Vec<_> = segs
         .iter()
         .enumerate()
-        .filter_map(|(idx, fs)| make_seg_vec(fs, cfg.bbox).map(|sv| (idx, sv)))
+        .filter_map(|(idx, fs)| make_seg_vec(fs, cfg.bbox.as_ref()).map(|sv| (idx, sv)))
         .collect();
     all.sort_by(|(_, x), (_, y)| canonical_cmp(x, y).then_with(|| x.src_len.total_cmp(&y.src_len)));
     let mut main_segs = Vec::with_capacity(all.len());
-    let mut caps: Vec<(usize, SegVec)> = Vec::new();
     let mut acc_map = by_layer;
-    let has_cap_rule = cfg.max_cap_len > 0.0;
     for (idx, sv) in all {
-        let is_cap = has_cap_rule && sv.src_len <= cfg.max_cap_len;
+        let is_cap = sv.src_len <= cfg.max_cap_len;
         if let Some(map) = acc_map.as_deref_mut() {
-            let acc = map.entry(sv.layer.clone()).or_default();
-            acc.raw_count += 1;
-            acc.raw_len += sv.len;
-            if sv.clipped {
-                acc.clipped_count += 1;
-                acc.clipped_len += sv.len;
-                acc.clipped_src_len += sv.src_len;
-            }
-            if is_cap {
-                acc.short_cap_count += 1;
-                acc.short_cap_len += sv.len;
-            } else {
-                acc.main_count += 1;
-                acc.main_len += sv.len;
-                if has_cap_rule && sv.clipped && sv.len <= cfg.max_cap_len {
-                    acc.clip_short_count += 1;
-                    acc.clip_short_len += sv.len;
-                }
-            }
+            map.entry(sv.layer.clone()).or_default()
+                .record_span(sv.src_len, sv.len, sv.clipped, cfg.max_cap_len);
         }
         if is_cap {
-            caps.push((idx, sv));
+            if acc_map.is_some() {
+                caps.push(native::Cap::line(idx, &segs[idx], &sv));
+            }
         } else {
             main_segs.push(sv);
         }
     }
     if let Some(map) = acc_map {
+        // Arc caps follow line caps; each cap is judged on its own, so order is irrelevant.
+        caps.extend(arcs.caps.iter().cloned());
         if !caps.is_empty() {
-            let idxs: Vec<usize> = caps.iter().map(|(i, _)| *i).collect();
-            let roles = classify_cap_topology(segs, &idxs, cfg);
-            for ((_, sv), role) in caps.iter().zip(roles) {
+            let strands = curve::Strands::new(&arcs.strands, cfg.collinear_tol);
+            let roles = classify_cap_topology(segs, &caps, &strands, cfg);
+            for (sv, role) in caps.iter().zip(roles) {
                 let acc = map.entry(sv.layer.clone()).or_default();
                 match role {
                     CapTopology::Bridged => {
@@ -829,14 +957,17 @@ fn collect_seg_vecs(
     main_segs
 }
 
-fn summarize_relations_output(
-    main_segs: &[SegVec],
-    against_segs: &[SegVec],
+fn summarize_spans(
+    main: Spans<'_>,
+    against: Spans<'_>,
     cfg: &RelationsCfg,
     mut by_layer: BTreeMap<String, LayerAccum>,
 ) -> Value {
-    let unique = deduplicate_collinear(main_segs, cfg);
-    evaluate_relations(&unique, against_segs, cfg, &mut by_layer);
+    let unique = deduplicate_collinear(main.lines, cfg);
+    let unique_tree = build_rtree(&unique, cfg.collinear_tol);
+    let unique_arcs = curve::deduplicate(main.arcs, &unique, &unique_tree, cfg);
+    let unique_spans = Spans { lines: &unique, arcs: &unique_arcs };
+    evaluate_relations(unique_spans, against, cfg, &mut by_layer);
 
     let mut total = LayerAccum::default();
     let mut layer_rows = Map::new();
@@ -857,25 +988,48 @@ fn summarize_relations_output(
     Value::Object(out)
 }
 
+/// Straight-only summary used by the unit tests of the line rules.
+#[cfg(test)]
+fn summarize_relations_output(
+    main_segs: &[SegVec],
+    against_segs: &[SegVec],
+    cfg: &RelationsCfg,
+    by_layer: BTreeMap<String, LayerAccum>,
+) -> Value {
+    let main = Spans { lines: main_segs, arcs: &[] };
+    let against = Spans { lines: against_segs, arcs: &[] };
+    summarize_spans(main, against, cfg, by_layer)
+}
+
 /// Entry point for `DrawingDoc.segmentRelations(opts?)`.
 pub(super) fn eval_segment_relations(
     scene: &NormalizedScene,
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, CadError> {
-    let cfg = parse_cfg(opts, scene)?;
-    let target_flat = extract_segments(scene, &cfg.target_layers);
+    let mut cfg = parse_cfg(opts, scene)?;
+    let mut target_src = Vec::new();
+    let target_flat = native::extract(scene, &cfg.target_layers, |layer, part| {
+        target_src.push(curve::SourceArc { layer: layer.to_owned(), part });
+    });
+    // Edge ownership is resolved once from the whole target geometry, straight and curved,
+    // before any line, arc or reference span is clipped.
+    close_far_edges(&mut cfg, &target_flat, &target_src);
+    let mut against_src = Vec::new();
     let against_flat = if cfg.against_layers.is_empty() {
         Vec::new()
     } else {
-        extract_segments(scene, &cfg.against_layers)
+        native::extract(scene, &cfg.against_layers, |layer, part| {
+            against_src.push(curve::SourceArc { layer: layer.to_owned(), part });
+        })
     };
-
-    let mut by_layer: BTreeMap<String, LayerAccum> = BTreeMap::new();
-    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-    let against_segs = collect_seg_vecs(&against_flat, &cfg, None);
-    Ok(summarize_relations_output(
-        &main_segs,
-        &against_segs,
+    let mut by_layer = BTreeMap::new();
+    let target_arcs = curve::collect(&target_src, &cfg, Some(&mut by_layer));
+    let against_arcs = curve::collect(&against_src, &cfg, None);
+    let main_segs = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), &target_arcs);
+    let against_segs = collect_seg_vecs(&against_flat, &cfg, None, &against_arcs);
+    Ok(summarize_spans(
+        Spans { lines: &main_segs, arcs: &target_arcs.main },
+        Spans { lines: &against_segs, arcs: &against_arcs.main },
         &cfg,
         by_layer,
     ))
@@ -884,6 +1038,8 @@ pub(super) fn eval_segment_relations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod arcs;
+    mod native;
 
     fn mock_flat(handle: u64, layer: &str, a: [f64; 2], b: [f64; 2]) -> FlatSegment {
         FlatSegment {
@@ -924,8 +1080,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), &Default::default());
+        let against = collect_seg_vecs(&against_flat, &cfg, None, &Default::default());
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         assert!((res["raw_len"].as_f64().unwrap() - 13_900.0).abs() < 1e-6);
         assert!((res["short_cap_len"].as_f64().unwrap() - 400.0).abs() < 1e-6);
@@ -948,7 +1104,7 @@ mod tests {
         RelationsCfg {
             target_layers: HashSet::new(),
             against_layers: HashSet::new(),
-            bbox,
+            bbox: bbox.map(ClipWindow::from_bbox),
             parallel_gap: None,
             max_cap_len,
             collinear_tol: 1e-3,
@@ -958,11 +1114,14 @@ mod tests {
         }
     }
 
+    /// Mirrors `eval_segment_relations`: edge ownership is resolved from the target set first.
     fn relations(target: &[FlatSegment], against: &[FlatSegment], cfg: &RelationsCfg) -> Value {
+        let mut cfg = cfg.clone();
+        close_far_edges(&mut cfg, target, &[]);
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(target, cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(against, cfg, None);
-        summarize_relations_output(&main, &against, cfg, by_layer)
+        let main = collect_seg_vecs(target, &cfg, Some(&mut by_layer), &Default::default());
+        let against = collect_seg_vecs(against, &cfg, None, &Default::default());
+        summarize_relations_output(&main, &against, &cfg, by_layer)
     }
 
     fn f(v: &Value, key: &str) -> f64 {
@@ -1013,6 +1172,224 @@ mod tests {
         assert!((sum - 1000.0).abs() < 1e-6, "zones sum {sum}");
         // 80 + 50 are boundary stubs; the 870 middle piece is long and not a stub.
         assert!((clip_short - 130.0).abs() < 1e-6, "clip_short {clip_short}");
+    }
+
+    /// Sums `key` over `zones` with the same options as `cfg`.
+    fn zone_sum(
+        target: &[FlatSegment],
+        against: &[FlatSegment],
+        cfg: &RelationsCfg,
+        zones: &[[f64; 4]],
+        key: &str,
+    ) -> f64 {
+        zones
+            .iter()
+            .map(|z| {
+                let mut c = cfg.clone();
+                c.bbox = Some(ClipWindow::from_bbox(*z));
+                f(&relations(target, against, &c), key)
+            })
+            .sum()
+    }
+
+    /// Additivity up to coordinate rounding: `mag` is the largest coordinate magnitude.
+    fn assert_additive(sum: f64, whole: f64, mag: f64, label: &str) {
+        let tol = 1e-10 * mag.max(1.0) + 1e-9 * whole.abs().max(1.0);
+        assert!((sum - whole).abs() <= tol, "{label}: zones {sum} vs whole {whole} (tol {tol})");
+    }
+
+    /// #1110 repro: an axis line lying on the seam x = 6000 is owned by the zone on its max
+    /// side only, so the two zones add up to the whole instead of counting it twice.
+    #[test]
+    fn issue_1110_seam_parallel_line_is_owned_by_exactly_one_zone() {
+        let segs = [
+            mock_flat(1, "AXIS", [0.0, 0.0], [12000.0, 0.0]),
+            mock_flat(2, "AXIS", [6000.0, 0.0], [6000.0, 8000.0]),
+        ];
+        let whole = relations(&segs, &[], &cfg_with(None, 0.0));
+        approx(&whole, "unique_len", 20000.0);
+        approx(&whole, "raw_len", 20000.0);
+        let a = relations(&segs, &[], &cfg_with(Some([0.0, -1.0, 6000.0, 8000.0]), 0.0));
+        let b = relations(&segs, &[], &cfg_with(Some([6000.0, -1.0, 12000.0, 8000.0]), 0.0));
+        approx(&a, "raw_len", 6000.0);
+        approx(&a, "unique_len", 6000.0);
+        assert_eq!(a["raw_count"].as_u64(), Some(1), "{a}");
+        approx(&b, "raw_len", 14000.0);
+        approx(&b, "unique_len", 14000.0);
+        assert_eq!(b["raw_count"].as_u64(), Some(2), "{b}");
+        approx(&a["by_layer"]["AXIS"], "unique_len", 6000.0);
+        approx(&b["by_layer"]["AXIS"], "unique_len", 14000.0);
+    }
+
+    /// One window on its own: the min edge is owned, an interior max edge is not, and a max
+    /// edge reaching (or passing) the far extent of the geometry is closed.
+    #[test]
+    fn window_edge_ownership_min_closed_interior_max_open_far_max_closed() {
+        let segs = [
+            mock_flat(1, "0", [0.0, 0.0], [0.0, 100.0]), // on the min edge x = 0
+            mock_flat(2, "0", [50.0, 0.0], [50.0, 100.0]), // on x = 50
+            mock_flat(3, "0", [80.0, 0.0], [80.0, 100.0]), // far extent x = 80
+        ];
+        let run = |z: [f64; 4]| relations(&segs, &[], &cfg_with(Some(z), 0.0));
+        // Interior max edge x = 50 is open: the x = 50 line belongs to the next zone.
+        let r = run([0.0, 0.0, 50.0, 100.0]);
+        approx(&r, "raw_len", 100.0);
+        assert_eq!(r["raw_count"].as_u64(), Some(1), "{r}");
+        // Min edge x = 50 owned, far max edge x = 80 closed.
+        let r = run([50.0, 0.0, 80.0, 100.0]);
+        approx(&r, "raw_len", 200.0);
+        // A window past the far extent keeps the far line as before.
+        let r = run([50.0, 0.0, 1e9, 100.0]);
+        approx(&r, "raw_len", 200.0);
+        // Far max edge reached only within rounding noise still closes.
+        let r = run([50.0, 0.0, 80.0 - 1e-12, 100.0]);
+        approx(&r, "raw_len", 200.0);
+        // A window short of the far extent by more than the tie band leaves it out.
+        let r = run([50.0, 0.0, 79.0, 100.0]);
+        approx(&r, "raw_len", 100.0);
+        // Same rule on the y axis: y = 100 is the far top edge of the vertical lines.
+        let flat = [
+            mock_flat(4, "0", [0.0, 0.0], [10.0, 0.0]),
+            mock_flat(5, "0", [0.0, 40.0], [10.0, 40.0]),
+            mock_flat(6, "0", [0.0, 100.0], [10.0, 100.0]),
+        ];
+        let run_y = |z: [f64; 4]| relations(&flat, &[], &cfg_with(Some(z), 0.0));
+        approx(&run_y([0.0, 0.0, 10.0, 40.0]), "raw_len", 10.0);
+        approx(&run_y([0.0, 40.0, 10.0, 100.0]), "raw_len", 20.0);
+        // A swapped bbox describes the same window.
+        approx(&run_y([10.0, 100.0, 0.0, 40.0]), "raw_len", 20.0);
+    }
+
+    /// A 2 x 2 grid with lines on both seams, on every border, a seam duplicate, a diagonal
+    /// through the seam crossing and an interior line, adds up to the whole at tiny, unit and
+    /// huge scales and far from the origin; nested sub-zones add up to their parent zone.
+    #[test]
+    fn grid_partition_with_seam_and_border_lines_is_additive_at_every_scale() {
+        for (scale, offset) in [(1e-6, 0.0), (1.0, 0.0), (1e6, 0.0), (1.0, 1e8), (1e3, -5e7)] {
+            let p = |x: f64, y: f64| [offset + x * scale, offset + y * scale];
+            let ln = |h, a: [f64; 2], b: [f64; 2]| mock_flat(h, "G", p(a[0], a[1]), p(b[0], b[1]));
+            let segs = [
+                ln(1, [0.0, 0.0], [12.0, 0.0]),
+                ln(2, [0.0, 8.0], [12.0, 8.0]),
+                ln(3, [0.0, 0.0], [0.0, 8.0]),
+                ln(4, [12.0, 8.0], [12.0, 0.0]),
+                ln(5, [6.0, 0.0], [6.0, 8.0]),
+                ln(6, [12.0, 4.0], [0.0, 4.0]),
+                ln(7, [6.0, 8.0], [6.0, 0.0]),
+                ln(8, [1.0, 1.0], [11.0, 7.0]),
+                ln(9, [9.0, 2.0], [9.0, 6.0]),
+            ];
+            let zb = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                let (a, b) = (p(x0, y0), p(x1, y1));
+                [a[0], a[1], b[0], b[1]]
+            };
+            let mut cfg = cfg_with(None, 0.0);
+            // Dedup tolerance follows the drawing scale so distinct grid lines never merge.
+            cfg.collinear_tol = 1e-4 * scale;
+            let whole = relations(&segs, &[], &cfg);
+            let mag = offset.abs() + 12.0 * scale;
+            let want_unique = (40.0 + 20.0 + 10.0_f64.hypot(6.0) + 4.0) * scale;
+            assert_additive(f(&whole, "unique_len"), want_unique, mag, "whole unique");
+            let quads = [
+                zb(0.0, 0.0, 6.0, 4.0),
+                zb(6.0, 0.0, 12.0, 4.0),
+                zb(0.0, 4.0, 6.0, 8.0),
+                zb(6.0, 4.0, 12.0, 8.0),
+            ];
+            for key in ["raw_len", "main_len", "unique_len"] {
+                let sum = zone_sum(&segs, &[], &cfg, &quads, key);
+                assert_additive(sum, f(&whole, key), mag, &format!("{key} @ {scale}/{offset}"));
+            }
+            // Nested: the lower-right zone split at x = 9, where line 9 lies on the sub-seam.
+            let parent = zone_sum(&segs, &[], &cfg, &quads[1..2], "unique_len");
+            let subs = [zb(6.0, 0.0, 9.0, 4.0), zb(9.0, 0.0, 12.0, 4.0)];
+            let nested = zone_sum(&segs, &[], &cfg, &subs, "unique_len");
+            assert_additive(nested, parent, mag, &format!("nested @ {scale}/{offset}"));
+            // [6, 9) x [0, 4): bottom border 3 + seam x = 6 once (4); the y = 4 seam and the
+            // x = 9 line sit on its open max edges, the diagonal only touches the corner (6, 4).
+            assert_additive(
+                zone_sum(&segs, &[], &cfg, &subs[..1], "unique_len"),
+                7.0 * scale,
+                mag,
+                &format!("sub-zone ownership @ {scale}/{offset}"),
+            );
+        }
+    }
+
+    /// Lines just off a seam, inside and outside the tie band, keep exactly one owner; the
+    /// in-band line joins the max-side zone like a line exactly on the seam.
+    #[test]
+    fn near_seam_lines_have_one_owner_inside_and_outside_the_tie_band() {
+        let cases = [(0.0, false), (5e-10, false), (-5e-10, false), (1e-6, false), (-1e-6, true)];
+        for (dx, left_owns) in cases {
+            let segs = [
+                mock_flat(1, "0", [6000.0 + dx, 0.0], [6000.0 + dx, 8000.0]),
+                mock_flat(2, "0", [0.0, 0.0], [12000.0, 0.0]),
+            ];
+            let a = relations(&segs, &[], &cfg_with(Some([0.0, -1.0, 6000.0, 8000.0]), 0.0));
+            let b = relations(&segs, &[], &cfg_with(Some([6000.0, -1.0, 12000.0, 8000.0]), 0.0));
+            let whole = relations(&segs, &[], &cfg_with(None, 0.0));
+            let (ua, ub) = (f(&a, "unique_len"), f(&b, "unique_len"));
+            assert!((ua + ub - f(&whole, "unique_len")).abs() < 1e-6, "dx {dx}: {ua} + {ub}");
+            assert_eq!(ua > 6000.0 + 1.0, left_owns, "dx {dx}: left zone {ua}");
+            assert_eq!(ub > 6000.0 + 1.0, !left_owns, "dx {dx}: right zone {ub}");
+        }
+    }
+
+    /// A reference line on the same seam follows the same owner as the target line, so the
+    /// cross-layer matched length adds up across zones as well.
+    #[test]
+    fn seam_reference_line_matches_in_the_owning_zone_only() {
+        let target = [
+            mock_flat(1, "T", [6000.0, 0.0], [6000.0, 8000.0]),
+            mock_flat(2, "T", [0.0, 0.0], [12000.0, 0.0]),
+        ];
+        let against = [mock_flat(3, "R", [6000.0, 0.0], [6000.0, 8000.0])];
+        let mut cfg = cfg_with(None, 0.0);
+        cfg.against_max_gap = 1.0;
+        let whole = relations(&target, &against, &cfg);
+        approx(&whole, "against_matched_len", 8000.0);
+        let zones = [[0.0, -1.0, 6000.0, 8000.0], [6000.0, -1.0, 12000.0, 8000.0]];
+        let mut a_cfg = cfg.clone();
+        a_cfg.bbox = Some(ClipWindow::from_bbox(zones[0]));
+        let a = relations(&target, &against, &a_cfg);
+        approx(&a, "unique_len", 6000.0);
+        approx(&a, "against_matched_len", 0.0);
+        let matched = zone_sum(&target, &against, &cfg, &zones, "against_matched_len");
+        assert!((matched - 8000.0).abs() < 1e-6, "matched {matched}");
+        let unique = zone_sum(&target, &against, &cfg, &zones, "unique_len");
+        assert!((unique - 20000.0).abs() < 1e-6, "unique {unique}");
+    }
+
+    /// When the far extent of the drawing is itself a seam, the zone ending there owns the
+    /// border line and a zone laid past the drawing does not reclaim it, on both axes.
+    #[test]
+    fn zone_past_the_far_extent_does_not_reclaim_the_far_border_line() {
+        let segs = [
+            mock_flat(1, "0", [0.0, 0.0], [6000.0, 0.0]),
+            mock_flat(2, "0", [6000.0, 0.0], [6000.0, 8000.0]),
+            mock_flat(3, "0", [0.0, 8000.0], [6000.0, 8000.0]),
+        ];
+        let cfg = cfg_with(None, 0.0);
+        let whole = relations(&segs, &[], &cfg);
+        approx(&whole, "unique_len", 20000.0);
+        let run = |z: [f64; 4]| relations(&segs, &[], &cfg_with(Some(z), 0.0));
+        approx(&run([0.0, -1.0, 6000.0, 8000.0]), "unique_len", 20000.0);
+        let past_x = run([6000.0, -1.0, 12000.0, 8000.0]);
+        approx(&past_x, "unique_len", 0.0);
+        assert_eq!(past_x["raw_count"].as_u64(), Some(0), "{past_x}");
+        let past_y = run([0.0, 8000.0, 6000.0, 9000.0]);
+        approx(&past_y, "unique_len", 0.0);
+        let zones = [[0.0, -1.0, 6000.0, 8000.0], [6000.0, -1.0, 12000.0, 8000.0]];
+        assert_additive(zone_sum(&segs, &[], &cfg, &zones, "unique_len"), 20000.0, 12000.0, "x");
+        let zones = [[0.0, -1.0, 6000.0, 4000.0], [0.0, 4000.0, 6000.0, 8000.0]];
+        assert_additive(zone_sum(&segs, &[], &cfg, &zones, "unique_len"), 20000.0, 12000.0, "y");
+        // Degenerate axis: every line lies on y = 0, so a window starting at y = 0 keeps them.
+        let flat = [mock_flat(4, "0", [0.0, 0.0], [1000.0, 0.0])];
+        let r = relations(&flat, &[], &cfg_with(Some([0.0, 0.0, 400.0, 10.0]), 0.0));
+        approx(&r, "unique_len", 400.0);
+        let r = relations(&flat, &[], &cfg_with(Some([400.0, 0.0, 1000.0, 0.0]), 0.0));
+        approx(&r, "unique_len", 600.0);
     }
 
     /// A real closing cap stays a cap, keeps its bridged role, and stays a cap when the window
@@ -1151,7 +1528,7 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer));
+        let main = collect_seg_vecs(&flat, &cfg, Some(&mut by_layer), &Default::default());
         summarize_relations_output(&main, &[], &cfg, by_layer)
     }
 
@@ -1375,8 +1752,8 @@ mod tests {
             same_layer_only: false,
         };
         let mut by_layer = BTreeMap::new();
-        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer));
-        let against = collect_seg_vecs(&against_flat, &cfg, None);
+        let main = collect_seg_vecs(&target_flat, &cfg, Some(&mut by_layer), &Default::default());
+        let against = collect_seg_vecs(&against_flat, &cfg, None, &Default::default());
         let res = summarize_relations_output(&main, &against, &cfg, by_layer);
         res["against_matched_len"].as_f64().expect("against_matched_len")
     }

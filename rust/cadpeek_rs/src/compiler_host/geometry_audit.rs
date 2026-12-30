@@ -251,38 +251,41 @@ pub(super) fn extract_segments(
         if !layer_filter.is_empty() && !layer_filter.contains(&e.layer.to_ascii_lowercase()) {
             continue;
         }
-        let kind = e.etype.to_ascii_uppercase();
-        if !matches!(kind.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE" | "POLYLINE2D") {
-            continue;
-        }
-        let pts = &e.points;
-        if pts.len() < 2 {
-            continue;
-        }
-        let pair_count = if e.closed && pts.len() >= 3 {
-            pts.len()
-        } else {
-            pts.len() - 1
-        };
-        for i in 0..pair_count {
-            let p1 = pts[i];
-            let p2 = pts[(i + 1) % pts.len()];
-            let len = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
-            if len <= 1e-12 || !len.is_finite() {
-                continue;
-            }
-            segs.push(FlatSegment {
-                handle: e.handle_hex.clone(),
-                layer: e.layer.clone(),
-                x1: p1[0],
-                y1: p1[1],
-                x2: p2[0],
-                y2: p2[1],
-                length: len,
-            });
-        }
+        append_flat_segments(e, &mut segs);
     }
     segs
+}
+
+pub(super) fn append_flat_segments(e: &SceneEntity, segs: &mut Vec<FlatSegment>) {
+    let kind = e.etype.to_ascii_uppercase();
+    if !matches!(kind.as_str(), "LINE" | "LWPOLYLINE" | "POLYLINE" | "POLYLINE2D") {
+        return;
+    }
+    let pts = &e.points;
+    for pair in pts.windows(2) {
+        segs.extend(FlatSegment::from_points(e, pair[0], pair[1]));
+    }
+    if e.closed && pts.len() >= 3 {
+        segs.extend(FlatSegment::from_points(e, pts[pts.len() - 1], pts[0]));
+    }
+}
+
+impl FlatSegment {
+    pub(super) fn from_points(e: &SceneEntity, p1: [f64; 2], p2: [f64; 2]) -> Option<Self> {
+        let len = (p2[0] - p1[0]).hypot(p2[1] - p1[1]);
+        if len <= 1e-12 || !len.is_finite() {
+            return None;
+        }
+        Some(Self {
+            handle: e.handle_hex.clone(),
+            layer: e.layer.clone(),
+            x1: p1[0],
+            y1: p1[1],
+            x2: p2[0],
+            y2: p2[1],
+            length: len,
+        })
+    }
 }
 
 fn canonical_pair(s: &FlatSegment) -> ([f64; 2], [f64; 2]) {

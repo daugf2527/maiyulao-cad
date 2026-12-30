@@ -448,6 +448,20 @@ struct MeasureArgs {
     /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
     #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     rooms: bool,
+    /// Create a new DWG/DXF in millimeters with replayable net areas and source instances.
+    #[arg(long, requires_all = ["rooms", "json"], conflicts_with_all = ["no_vertices", "save_context"])]
+    net_drawing: Option<String>,
+    /// Recompute embedded net areas and verify all recorded output identities and geometry.
+    #[arg(long, requires = "json", conflicts_with_all = [
+        "rooms", "source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only",
+        "layer", "block", "bbox", "norm", "unit", "scale", "csv_dir", "xlsx", "no_vertices",
+        "layout", "offset", "limit", "context", "save_context", "no_rotate", "gap_tol", "min_area",
+        "include_occluded", "include_nonplot_layers"
+    ])]
+    replay_areas: bool,
+    /// Include the original boundaries, deductions and instance history in a new PDF.
+    #[arg(long, requires = "replay_areas")]
+    evidence_pdf: Option<String>,
     /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
@@ -457,8 +471,8 @@ struct MeasureArgs {
     /// Compare current and source-curve faces per local partition. Does not affect quantities.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     mixed_faces: bool,
-    /// Skip area solving. Return grouped blocks or Model lengths for one layout.
-    #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
+    /// Return grouped blocks, Model lengths or independent Model layer areas without a whole drawing union.
+    #[arg(long, value_parser = ["blocks", "lengths", "layer-areas"], conflicts_with_all = [
         "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,
@@ -812,6 +826,7 @@ EXAMPLES:
   maiyulao-cad measure drawing.dwg --json
   maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
   maiyulao-cad measure drawing.dwg --only lengths --layout Model --json
+  maiyulao-cad measure drawing.dwg --only layer-areas --layout Model --json
   maiyulao-cad measure drawing.dwg --only blocks --json
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
@@ -2771,6 +2786,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 no_rotate,
                 block,
                 loops,
+                net_drawing,
+                replay_areas,
+                evidence_pdf,
                 rooms,
                 symbols,
                 line_faces,
@@ -2792,6 +2810,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 save_context,
                 json,
             } = *boxed;
+            if replay_areas {
+                if let Some(out) = evidence_pdf {
+                    return print_json_pretty(&_rust_core::drawing::export_evidence_pdf(&file, &out)?).map_err(CadError::from);
+                }
+                return print_json_pretty(&_rust_core::drawing::replay_areas(&file)?).map_err(CadError::from);
+            }
+            if net_drawing.is_some() && layout.eq_ignore_ascii_case("all") {
+                return Err(CadError::invalid_args("--net-drawing requires one layout"));
+            }
             let flags = MeasureFlagSpec {
                 layout: &layout,
                 only: only.as_deref(),
@@ -2839,7 +2866,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 options: command_dispatch::LayoutMeasureRequest {
                     file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
                     min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
-                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context, skip_closed_loops: false,
                 },
             };
             let bounds = |lay: &str| resolve_bbox_or_norm_opts(
@@ -2878,6 +2905,11 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
             let (active, reason) = command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
             let bb = bounds(&active)?;
+            if let Some(out) = net_drawing {
+                let report = request.rooms(bb)?;
+                let receipt = _rust_core::drawing::export_net_drawing(&file, &report, &out)?;
+                return print_json_pretty(&receipt).map_err(CadError::from);
+            }
             let region = command_dispatch::measure::MeasureRegion {
                 layout: &active, reason: reason.as_deref(), bbox: bb,
             };
@@ -3089,6 +3121,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         req.ctb,
                         req.font,
                         req.grid,
+                        req.shx_dir,
                     )?;
                     if args.common.json {
                         print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
