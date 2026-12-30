@@ -359,6 +359,134 @@ fn room_clipped_island_parts<'p>(
     }
 }
 
+const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
+
+struct PrecompIsland<'a> {
+    poly: &'a [[f64; 2]],
+    area: f64,
+    bb: [f64; 4],
+    centroid: [f64; 2],
+    ic: [f64; 2],
+}
+
+/// Whether every vertex of `src` lies within `tol` of the closed ring `target`.
+///
+/// Consecutive vertices of two copies of one ring sit on the same or neighbouring edges of the
+/// other (either winding), so each search starts at the previous hit and widens both ways. A
+/// matching pair therefore costs about `O(|src| + |target|)` and a mismatch stops after one full
+/// sweep, which keeps the check exact for densified (arc / spline) rings of any vertex count.
+fn poly_vertices_near_boundary(src: &[[f64; 2]], target: &[[f64; 2]], tol: f64) -> bool {
+    let n = target.len();
+    if n < 2 {
+        return false;
+    }
+    let near = |p: [f64; 2], i: usize| dist_pt_seg(p, target[i], target[(i + 1) % n]) <= tol;
+    let mut hint = 0usize;
+    src.iter().all(|&p| {
+        let hit = (0..=n / 2).find_map(|k| {
+            let fwd = (hint + k) % n;
+            if near(p, fwd) {
+                return Some(fwd);
+            }
+            let back = (hint + n - k) % n;
+            near(p, back).then_some(back)
+        });
+        match hit {
+            Some(i) => {
+                hint = i;
+                true
+            }
+            None => false,
+        }
+    })
+}
+
+fn is_duplicate_island(a: &PrecompIsland<'_>, b: &PrecompIsland<'_>, pos_tol: f64) -> bool {
+    let dist = (a.centroid[0] - b.centroid[0]).hypot(a.centroid[1] - b.centroid[1]);
+    if !dist.is_finite() || dist > pos_tol {
+        return false;
+    }
+    if (0..4).any(|k| (a.bb[k] - b.bb[k]).abs() > pos_tol) {
+        return false;
+    }
+    let area_ref = a.area.max(b.area);
+    if (a.area - b.area).abs() > area_ref * ISLAND_DEDUP_REL_AREA_TOL {
+        return false;
+    }
+    // Centroid, bbox and area are only a signature: distinct shapes (e.g. orthogonal bars at
+    // 45 deg) can share all three, so a copy is confirmed on the boundaries themselves.
+    poly_vertices_near_boundary(a.poly, b.poly, pos_tol)
+        && poly_vertices_near_boundary(b.poly, a.poly, pos_tol)
+}
+
+/// Filter valid islands and deduplicate multi-source copies (closed polylines, solid hatches,
+/// stitched `col_segs` faces) by continuous geometric tolerances instead of `round()` bucketing.
+fn build_deduped_islands<'a>(
+    island_polys: &'a [(Vec<[f64; 2]>, bool)],
+    min_island_area_cad: f64,
+    snap_tol: f64,
+) -> Vec<PrecompIsland<'a>> {
+    let pos_tol = if snap_tol.is_finite() && snap_tol > 0.0 {
+        snap_tol
+    } else {
+        0.0
+    };
+    let mut kept: Vec<PrecompIsland<'a>> = Vec::new();
+    let mut centroid_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::new();
+    for (ipoly, _) in island_polys {
+        if ipoly.len() < 3
+            || ipoly
+                .iter()
+                .any(|p| !p[0].is_finite() || !p[1].is_finite())
+        {
+            continue;
+        }
+        let iarea = poly_signed_area(ipoly).abs();
+        if !iarea.is_finite() || iarea < min_island_area_cad {
+            continue;
+        }
+        let ibb = poly_bbox(ipoly);
+        let centroid = poly_centroid(ipoly);
+        if !ibb.iter().all(|v| v.is_finite())
+            || !centroid[0].is_finite()
+            || !centroid[1].is_finite()
+        {
+            continue;
+        }
+        let ic = if point_in_poly(centroid, ipoly) {
+            centroid
+        } else {
+            poly_interior_point(ipoly)
+        };
+        let cand = PrecompIsland {
+            poly: ipoly.as_slice(),
+            area: iarea,
+            bb: ibb,
+            centroid,
+            ic,
+        };
+        let coord_ulp = centroid[0].abs().max(centroid[1].abs()).max(1.0) * (16.0 * f64::EPSILON);
+        let query_pad = (pos_tol * 1.5).max(coord_ulp);
+        let env = AABB::from_corners(
+            [centroid[0] - query_pad, centroid[1] - query_pad],
+            [centroid[0] + query_pad, centroid[1] + query_pad],
+        );
+        let duplicate = centroid_tree
+            .locate_in_envelope_intersecting(env)
+            .any(|nb| is_duplicate_island(&kept[nb.data], &cand, pos_tol));
+        if duplicate {
+            continue;
+        }
+        let idx = kept.len();
+        kept.push(cand);
+        centroid_tree.insert(GeomWithData::new(
+            Rectangle::from_corners(centroid, centroid),
+            idx,
+        ));
+    }
+    kept
+}
+
 #[inline]
 fn canonical_dir(a: [f64; 2], b: [f64; 2]) -> Option<([f64; 2], [f64; 2], f64)> {
     let dx = b[0] - a[0];
@@ -3809,30 +3937,8 @@ fn extract_rooms_on_layers_with_budget(
             .any(|nb| wall_strips[nb.data].contains_point(pt, strip_margin))
     };
 
-    // Precompute island area, bbox, and interior point ONCE outside the room loop + index in R*-Tree.
-    struct PrecompIsland<'a> {
-        poly: &'a Vec<[f64; 2]>,
-        area: f64,
-        bb: [f64; 4],
-        ic: [f64; 2],
-    }
-    let precomp_islands: Vec<PrecompIsland<'_>> = island_polys
-        .iter()
-        .filter_map(|(ipoly, _)| {
-            let iarea = poly_signed_area(ipoly).abs();
-            if iarea < min_island_area_cad {
-                return None;
-            }
-            let ibb = poly_bbox(ipoly);
-            let ic = poly_interior_point(ipoly);
-            Some(PrecompIsland {
-                poly: ipoly,
-                area: iarea,
-                bb: ibb,
-                ic,
-            })
-        })
-        .collect();
+    // Precompute and deduplicate islands ONCE outside the room loop + index in R*-Tree.
+    let precomp_islands = build_deduped_islands(&island_polys, min_island_area_cad, snap_tol);
     let island_tree = RTree::bulk_load(
         precomp_islands
             .iter()
@@ -3906,7 +4012,6 @@ fn extract_rooms_on_layers_with_budget(
         // column slides from flush-with-the-inner-face into the wall.
         let mut enclosed_islands: Vec<Cow<'_, [[f64; 2]]>> = Vec::new();
         let mut subtracted_island_count = 0usize;
-        let mut seen_island_keys: HashSet<(i64, i64, i64)> = HashSet::new();
         let mut island_cands: Vec<usize> = island_tree
             .locate_in_envelope_intersecting(f_env)
             .map(|nb| nb.data)
@@ -3923,15 +4028,7 @@ fn extract_rooms_on_layers_with_budget(
                 continue;
             }
             let ic = isl.ic;
-            let key = (
-                (ic[0] / snap_tol.max(1e-3)).round() as i64,
-                (ic[1] / snap_tol.max(1e-3)).round() as i64,
-                (iarea / min_island_area_cad.max(1e-6)).round() as i64,
-            );
-            if seen_island_keys.contains(&key) {
-                continue;
-            }
-            let ipoly: &[[f64; 2]] = isl.poly;
+            let ipoly = isl.poly;
             // Fast path: every island vertex inside the room and no room corner reaching into
             // the island's bbox => the whole island is interior.
             let wholly_inside = ibb[0] >= bb[0]
@@ -3947,7 +4044,6 @@ fn extract_rooms_on_layers_with_budget(
                 if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
                     continue;
                 }
-                seen_island_keys.insert(key);
                 subtracted_island_count += 1;
                 enclosed_islands.push(Cow::Borrowed(ipoly));
                 continue;
@@ -3971,7 +4067,6 @@ fn extract_rooms_on_layers_with_budget(
             else {
                 continue;
             };
-            seen_island_keys.insert(key);
             subtracted_island_count += 1;
             enclosed_islands.extend(parts);
         }
@@ -5573,5 +5668,237 @@ mod tests {
             assert_holes_conserve_area(r);
         }
         assert!(!rep.degradation.degraded);
+    }
+
+    #[test]
+    fn oblique_half_bucket_square_columns_dedupe_without_clip_cap_drop() {
+        let build_oblique_grid = |rot_deg: f64, col_mm: f64, nx: usize, ny: usize, off: f64| -> CadDocument {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            let rad = rot_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let xf = |x: f64, y: f64| (x * c - y * s + off, x * s + y * c + off);
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| {
+                [xf(x0, y0), xf(x1, y0), xf(x1, y1), xf(x0, y1)]
+            };
+            let w = 1500.0 * (nx as f64 + 1.0);
+            let h = 1500.0 * (ny as f64 + 1.0);
+            add_poly(&mut doc, &rect(0.0, 0.0, w, h), true, "WALL");
+            add_poly(&mut doc, &rect(200.0, 200.0, w - 200.0, h - 200.0), true, "WALL");
+            let half = col_mm * 0.5;
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    let cx = 1500.0 * (ix + 1) as f64;
+                    let cy = 1500.0 * (iy + 1) as f64;
+                    add_poly(
+                        &mut doc,
+                        &rect(cx - half, cy - half, cx + half, cy + half),
+                        true,
+                        "S-COLUMN",
+                    );
+                }
+            }
+            let (tx, ty) = xf(450.0, 450.0);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("大厅".to_string(), Vector3::new(tx, ty, 0.0)).with_height(300.0),
+            ))
+            .unwrap();
+            doc
+        };
+
+        // 120 columns of 500x500 mm (0.25 m² = 12.5 * min_island_area_m2) must stay under
+        // max_clips_per_face=128 across oblique rotations and +1e7 world translation.
+        let (nx, ny) = (12, 10);
+        let n_cols = nx * ny;
+        let gross_m2 = (1500.0 * (nx as f64 + 1.0) - 400.0)
+            * (1500.0 * (ny as f64 + 1.0) - 400.0)
+            * 1e-6;
+        let want_500_m2 = gross_m2 - (n_cols as f64) * 0.25;
+        for (deg, off) in [
+            (0.0, 0.0),
+            (-17.3, 0.0),
+            (13.1, 0.0),
+            (45.0, 0.0),
+            (-17.3, 1e7),
+        ] {
+            let doc = build_oblique_grid(deg, 500.0, nx, ny, off);
+            let rep = extract_virtual_rooms_from_doc(&doc, "oblique_120.dxf", "Model", false, None)
+                .unwrap();
+            let ctx = format!("deg={deg} off={off}");
+            assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.subtracted_islands, n_cols, "{ctx}: {r:?}");
+            assert_eq!(r.holes.len(), n_cols, "{ctx}: {r:?}");
+            assert!(
+                (r.area_m2.unwrap() - want_500_m2).abs() < 0.01,
+                "{ctx}: got {:?} vs {want_500_m2}",
+                r.area_m2
+            );
+            assert_holes_conserve_area(r);
+        }
+
+        // 300x300 (4.5x) and 700x700 (24.5x) also sit on exact .5 area-bucket boundaries.
+        for col_mm in [300.0, 700.0] {
+            let doc = build_oblique_grid(-17.3, col_mm, 6, 4, 0.0);
+            let rep = extract_virtual_rooms_from_doc(&doc, "oblique_half.dxf", "Model", false, None)
+                .unwrap();
+            assert!(!rep.degradation.degraded, "col={col_mm}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "col={col_mm}");
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.subtracted_islands, 24, "col={col_mm}: {r:?}");
+            assert_eq!(r.holes.len(), 24, "col={col_mm}: {r:?}");
+            assert_holes_conserve_area(r);
+        }
+
+        // Meter-scale drawing ($INSUNITS=6) rotated with 0.5x0.5 m (12.5x) and wall-embedded 0.5x0.5 m columns.
+        let mut m_doc = CadDocument::new();
+        m_doc.header.insertion_units = 6; // meters
+        let rad = (-17.3_f64).to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let xf_m = |x: f64, y: f64| (x * c - y * s + 1.0e4, x * s + y * c + 1.0e4);
+        let rect_m = |x0: f64, y0: f64, x1: f64, y1: f64| {
+            [xf_m(x0, y0), xf_m(x1, y0), xf_m(x1, y1), xf_m(x0, y1)]
+        };
+        add_poly(&mut m_doc, &rect_m(0.0, 0.0, 10.0, 8.0), true, "WALL");
+        add_poly(&mut m_doc, &rect_m(-0.2, -0.2, 10.2, 8.2), true, "WALL");
+        add_poly(&mut m_doc, &rect_m(2.0, 2.0, 2.5, 2.5), true, "S-COLUMN");
+        add_poly(&mut m_doc, &rect_m(-0.2, 4.0, 0.3, 4.5), true, "S-COLUMN");
+        let (tx, ty) = xf_m(5.0, 5.0);
+        m_doc
+            .add_entity(EntityType::Text(
+                Text::with_value("办公区".to_string(), Vector3::new(tx, ty, 0.0)).with_height(0.25),
+            ))
+            .unwrap();
+        let m_rep =
+            extract_virtual_rooms_from_doc(&m_doc, "oblique_meter.dxf", "Model", false, None)
+                .unwrap();
+        assert!(!m_rep.degradation.degraded, "{:?}", m_rep.degradation);
+        assert_eq!(m_rep.virtual_rooms.len(), 1);
+        let mr = &m_rep.virtual_rooms[0];
+        assert_eq!(mr.subtracted_islands, 2, "{mr:?}");
+        assert_eq!(mr.holes.len(), 2, "{mr:?}");
+        assert!(
+            (mr.area_m2.unwrap() - (80.0 - 0.25 - 0.15)).abs() < 0.005,
+            "{mr:?}"
+        );
+        assert_holes_conserve_area(mr);
+    }
+
+    #[test]
+    fn island_dedup_handles_half_grid_boundaries_and_preserves_distinct_shapes() {
+        let snap_tol = 9.0;
+        let min_area = 20_000.0;
+        let square = |cx: f64, cy: f64, half: f64| {
+            vec![
+                [cx - half, cy - half],
+                [cx + half, cy - half],
+                [cx + half, cy + half],
+                [cx - half, cy + half],
+            ]
+        };
+
+        // 1. Centroid straddling (k + 0.5) * snap_tol and area straddling 12.5 * min_area,
+        //    at both origin and +1e7, with reversed winding and extra collinear midpoint vertex.
+        for off in [0.0, 1e7, 5e8] {
+            let cx = off + 100.5 * snap_tol;
+            let cy = off + 200.5 * snap_tol;
+            let a = square(cx - 1e-6, cy - 1e-6, 250.0 - 1e-7);
+            let mut b = square(cx + 1e-6, cy + 1e-6, 250.0 + 1e-7);
+            b.reverse();
+            let mid = [0.5 * (b[0][0] + b[1][0]), 0.5 * (b[0][1] + b[1][1])];
+            b.insert(1, mid);
+            let polys = [(a, true), (b, true)];
+            let kept = build_deduped_islands(&polys, min_area, snap_tol);
+            assert_eq!(kept.len(), 1, "off={off}: half-boundary copies must collapse");
+        }
+
+        // 2. Concave L-shaped column with small coordinate perturbation collapses to 1.
+        let l_shape = vec![
+            [0.0, 0.0],
+            [600.0, 0.0],
+            [600.0, 200.0],
+            [200.0, 200.0],
+            [200.0, 600.0],
+            [0.0, 600.0],
+        ];
+        let l_jitter: Vec<[f64; 2]> = l_shape.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let l_polys = [(l_shape, true), (l_jitter, true)];
+        let kept_l = build_deduped_islands(&l_polys, min_area, snap_tol);
+        assert_eq!(kept_l.len(), 1, "concave L-column duplicate must collapse");
+
+        // 3. Orthogonal 800x200 and 200x800 bars share centroid & area (and even bbox at 45 deg),
+        //    yet are geometrically distinct and must both survive.
+        for rot_deg in [0.0_f64, 45.0] {
+            let rad = rot_deg.to_radians();
+            let (c, s) = (rad.cos(), rad.sin());
+            let rot_poly = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+                pts.iter()
+                    .map(|&[x, y]| [2000.0 + x * c - y * s, 2000.0 + x * s + y * c])
+                    .collect()
+            };
+            let horiz = rot_poly(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]);
+            let vert = rot_poly(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]);
+            let cross_polys = [(horiz, true), (vert, true)];
+            let kept = build_deduped_islands(&cross_polys, min_area, snap_tol);
+            assert_eq!(kept.len(), 2, "rot={rot_deg}: distinct cross bars must not collapse");
+        }
+
+        // 4. Concentric squares whose vertices sit within snap_tol (5 mm < 9 mm) but whose
+        //    areas differ by ~4% (> 1e-3) must both survive, as must copies shifted past snap_tol.
+        let inner = square(3000.0, 3000.0, 250.0);
+        let outer = square(3000.0, 3000.0, 255.0);
+        let shifted = square(3000.0 + snap_tol + 1.0, 3000.0, 250.0);
+        let conc_polys = [(inner, true), (outer, true), (shifted, true)];
+        let kept_conc = build_deduped_islands(&conc_polys, min_area, snap_tol);
+        assert_eq!(kept_conc.len(), 3, "distinct area or shifted > snap_tol must not collapse");
+
+        // 5. Densified rings (arc / spline tessellation: 400 vertices each, far past any
+        //    vertex-pair budget) still get the boundary check. Orthogonal bars at 45 deg share
+        //    centroid, bbox and area, so only the boundaries tell them apart; a jittered,
+        //    reversed, re-started copy of one densified bar must still collapse.
+        let densify = |pts: &[[f64; 2]], per_edge: usize| -> Vec<[f64; 2]> {
+            let n = pts.len();
+            (0..n)
+                .flat_map(|i| {
+                    let (a, b) = (pts[i], pts[(i + 1) % n]);
+                    (0..per_edge).map(move |k| {
+                        let t = k as f64 / per_edge as f64;
+                        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+                    })
+                })
+                .collect()
+        };
+        let rad = 45.0_f64.to_radians();
+        let (c, s) = (rad.cos(), rad.sin());
+        let rot45 = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> {
+            pts.iter()
+                .map(|&[x, y]| [5000.0 + x * c - y * s, 5000.0 + x * s + y * c])
+                .collect()
+        };
+        let horiz = densify(
+            &rot45(&[[-400.0, -100.0], [400.0, -100.0], [400.0, 100.0], [-400.0, 100.0]]),
+            100,
+        );
+        let vert = densify(
+            &rot45(&[[-100.0, -400.0], [100.0, -400.0], [100.0, 400.0], [-100.0, 400.0]]),
+            100,
+        );
+        assert_eq!(horiz.len(), 400);
+        let dense_cross = [(horiz.clone(), true), (vert, true)];
+        assert_eq!(
+            build_deduped_islands(&dense_cross, min_area, snap_tol).len(),
+            2,
+            "densified distinct cross bars must not collapse"
+        );
+        let mut copy: Vec<[f64; 2]> = horiz.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        copy.reverse();
+        copy.rotate_left(137);
+        let dense_dup = [(horiz, true), (copy, true)];
+        assert_eq!(
+            build_deduped_islands(&dense_dup, min_area, snap_tol).len(),
+            1,
+            "densified copy must collapse"
+        );
     }
 }
