@@ -574,6 +574,9 @@ fn refuse_duplicate_entity_handles(doc: &CadDocument) -> Result<(), crate::CadEr
         .chain(doc.views.iter().map(|e| e.handle))
         .chain(doc.vports.iter().map(|e| e.handle))
         .chain(doc.ucss.iter().map(|e| e.handle))
+        // The R13-R2000 viewport-entity table: the DWG writer emits each record under its
+        // own handle, as it does the entries of the eight symbol tables above.
+        .chain(doc.vx_table.iter().map(|e| e.handle))
     {
         check(h, "table entry")?;
     }
@@ -881,6 +884,35 @@ mod tests {
                 "the lowest colliding object is named first: {err}"
             );
         }
+    }
+
+    #[test]
+    fn duplicate_vx_table_entry_handles_are_refused() {
+        let with_vx = |handle: u64| {
+            let mut doc = two_lines(0x4300, 0x4301);
+            let mut record = acadrust::tables::VxTableRecord::new("1");
+            record.handle = acadrust::Handle::new(handle);
+            doc.vx_table.add(record).expect("a new document has no VX record");
+            doc
+        };
+        refuse_duplicate_entity_handles(&with_vx(0x4302))
+            .expect("a VX record with its own handle stages normally");
+
+        let dup = with_vx(0x4301);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dup_vx.dwg");
+        let mut tx = WritebackTransaction::new(&target, true, PublishMode::CreateNew);
+        let err = tx
+            .stage_document(&dup, |_| Ok(()))
+            .expect_err("a VX record sharing an entity handle must be refused");
+        assert_eq!(err.code(), crate::CadErrorCode::LossyWriteRefused, "{err}");
+        assert!(
+            err.to_string().contains(
+                "Duplicate table entry handle 0x4301: an earlier entity already carries it"
+            ),
+            "{err}"
+        );
+        assert!(tx.staged_path().is_none() && !target.exists());
     }
 
     #[test]
