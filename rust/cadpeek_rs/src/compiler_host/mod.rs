@@ -3021,6 +3021,139 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
+    fn tilted_radial_and_angular_dimensions_are_refused_and_keep_their_normal() {
+        let tilt = acadrust::Vector3::new(0.6, 0.0, 0.8);
+        let mut rad = acadrust::entities::DimensionRadius::new(
+            acadrust::Vector3::new(10.0, 20.0, 0.0),
+            acadrust::Vector3::new(15.0, 20.0, 0.0),
+        );
+        let mut dia = acadrust::entities::DimensionDiameter::new(
+            acadrust::Vector3::new(40.0, 0.0, 0.0),
+            acadrust::Vector3::new(20.0, 0.0, 0.0),
+        );
+        let mut ang = acadrust::entities::DimensionAngular3Pt::new(
+            acadrust::Vector3::new(0.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 0.0, 0.0),
+            acadrust::Vector3::new(10.0, 10.0, 0.0),
+        );
+        ang.definition_point = acadrust::Vector3::new(8.0, 3.0, 0.0);
+        let mut degenerate = ang.clone();
+        degenerate.definition_point = degenerate.angle_vertex;
+        for (n, tilted) in [(tilt, true), (acadrust::Vector3::new(0.0, 0.0, 1.0), false), (acadrust::Vector3::new(0.0, 0.0, -1.0), false)] {
+            rad.base.normal = n;
+            dia.base.normal = n;
+            ang.base.normal = n;
+            for (d, subtype) in [
+                (acadrust::entities::Dimension::Radius(rad.clone()), "radius"),
+                (acadrust::entities::Dimension::Diameter(dia.clone()), "diameter"),
+                (acadrust::entities::Dimension::Angular3Pt(ang.clone()), "angular"),
+            ] {
+                let (res, ents, code) = decompile_one_dim(&d);
+                assert_eq!(ents.len(), 1, "{subtype} {n:?}: {ents:?}");
+                assert_eq!(ents[0]["subtype"], json!(subtype), "{ents:?}");
+                if tilted {
+                    assert_eq!(res, Err("Dimension(tilted_ocs)"), "{subtype}: {code}");
+                    assert!(code.is_empty(), "a tilted {subtype} dimension must not be flattened: {code}");
+                    assert_eq!(ents[0]["normal"], json!([0.6, 0.0, 0.8]), "{subtype}: {ents:?}");
+                } else {
+                    // Radial and angular points are WCS: a +Z or -Z plane is written as stored.
+                    assert_eq!(res, Ok(()), "{subtype} {n:?}: {code}");
+                    assert!(code.contains(&format!("mode: \"{subtype}\"")), "{subtype}: {code}");
+                    assert!(ents[0].get("normal").is_none(), "{subtype} is in plan view: {ents:?}");
+                }
+            }
+        }
+        // The tilted angular record keeps its stored points, and a tilted plane is
+        // refused before a degenerate arc could read as merely unsupported.
+        ang.base.normal = tilt;
+        let (_, ents, _) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(ang));
+        assert_eq!((&ents[0]["vertex"], &ents[0]["dim_line_point"]), (&json!([0.0, 0.0]), &json!([8.0, 3.0])), "{ents:?}");
+        degenerate.base.normal = tilt;
+        let (res, ents, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate.clone()));
+        assert_eq!(res, Err("Dimension(tilted_ocs)"), "{code}");
+        assert!(code.is_empty() && ents[0]["normal"] == json!([0.6, 0.0, 0.8]), "{code} {ents:?}");
+        degenerate.base.normal = acadrust::Vector3::new(0.0, 0.0, 1.0);
+        let (res, _, code) = decompile_one_dim(&acadrust::entities::Dimension::Angular3Pt(degenerate));
+        assert_eq!(res, Err("Dimension(unsupported)"), "{code}");
+    }
+
+    #[test]
+    fn decompile_counts_tilted_dimensions_in_loss_report_and_keeps_their_normal() {
+        fn g(code: u16, value: impl std::fmt::Display) -> String {
+            format!("{code}\n{value}\n")
+        }
+        fn dim(layer: &str, kind: u8, pts: &[(u16, [f64; 2])], n: [f64; 3], extra: &str) -> String {
+            let mut s = [g(0, "DIMENSION"), g(8, layer), g(70, kind)].concat();
+            for &(code, [x, y]) in pts {
+                s += &[g(code, x), g(code + 10, y), g(code + 20, 0)].concat();
+            }
+            s + extra + &[g(210, n[0]), g(220, n[1]), g(230, n[2])].concat()
+        }
+        let dir = std::env::temp_dir().join(format!("cadpeek_dim_tilted_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let (tilt, neg, up) = ([0.6, 0.0, 0.8], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]);
+        // Written by hand so the 210 normals reach the reader as an AutoCAD DXF
+        // carries them: 70 = 0 rotated, 4 radius, 5 three-point angular.
+        let entities = [
+            g(0, "SECTION"), g(2, "ENTITIES"),
+            dim("LTILT", 0, &[(10, [10.0, 5.0]), (13, [0.0, 0.0]), (14, [10.0, 0.0])], tilt, &g(50, 30)),
+            dim("LNEG", 0, &[(10, [4.330127018922192, 7.500000000000002]), (13, [0.0, 0.0]), (14, [-10.0, 5.0])], neg, &g(50, 30)),
+            dim("RTILT", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], tilt, &g(40, 2)),
+            dim("ATILT", 5, &[(10, [8.0, 3.0]), (13, [10.0, 0.0]), (14, [10.0, 10.0]), (15, [0.0, 0.0])], tilt, ""),
+            dim("RUP", 4, &[(10, [10.0, 20.0]), (15, [15.0, 20.0])], up, &g(40, 2)),
+            g(0, "ENDSEC"), g(0, "EOF"),
+        ]
+        .concat();
+        std::fs::write(dir.join("tilted_dims.dxf"), entities).expect("write tilted_dims.dxf");
+
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let script = r#"
+const doc = cad.open("tilted_dims.dxf", { layout: "Model", auto_rotate: false });
+const dec = doc.decompile();
+doc.close();
+return { code: dec.code, entities: dec.entities, loss: dec.loss_report };
+"#;
+        let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
+        let res = &out["result"];
+        let code = res["code"].as_str().expect("decompiled code").to_owned();
+        let loss = &res["loss"];
+        assert_eq!(loss["skipped_by_type"], json!({ "Dimension(tilted_ocs)": 3 }), "{loss}");
+        assert_eq!(loss["skipped_by_type"]["Dimension(tilted_ocs)"], json!(3), "{loss}");
+        assert_eq!(loss["skipped_count"], json!(3), "each tilted dimension is counted once: {loss}");
+        assert_eq!(loss["emitted_entity_count"], json!(2), "LNEG and RUP: {loss}");
+        assert_eq!(loss["lossy"], json!(true), "{loss}");
+        for gone in ["LTILT", "RTILT", "ATILT"] {
+            assert!(!code.contains(&format!("layer: \"{gone}\"")), "{gone} must not be flattened: {code}");
+        }
+        let neg_line = code.lines().find(|l| l.contains("layer: \"LNEG\"")).unwrap_or_else(|| panic!("no LNEG: {code}"));
+        assert!(neg_line.contains("rotation_deg: 150,") && neg_line.contains("from: [0, 0], to: [-10, 5]"), "{neg_line}");
+        assert!(code.contains("mode: \"radius\", layer: \"RUP\""), "{code}");
+
+        let ents = res["entities"].as_array().expect("entities");
+        let ent = |layer: &str| ents.iter().find(|e| e["layer"] == json!(layer)).unwrap_or_else(|| panic!("no {layer} in {ents:?}"));
+        // Numbers come back through the script VM, so integral ones arrive as JSON integers.
+        let nums = |v: &Value| -> Vec<f64> {
+            v.as_array()
+                .unwrap_or_else(|| panic!("number array expected: {v}"))
+                .iter()
+                .map(|n| n.as_f64().unwrap_or_else(|| panic!("number expected: {n}")))
+                .collect()
+        };
+        for (layer, subtype) in [("LTILT", "linear"), ("RTILT", "radius"), ("ATILT", "angular")] {
+            assert_eq!(ent(layer)["subtype"], json!(subtype), "{}", ent(layer));
+            assert_eq!(nums(&ent(layer)["normal"]), [0.6, 0.0, 0.8], "{}", ent(layer));
+        }
+        assert!((ent("LTILT")["rotation_deg"].as_f64().expect("deg") - 30.0).abs() < 1e-9, "keeps the OCS angle: {}", ent("LTILT"));
+        assert_eq!(nums(&ent("ATILT")["vertex"]), [0.0, 0.0]);
+        assert!((ent("LNEG")["rotation_deg"].as_f64().expect("deg") - 150.0).abs() < 1e-9, "{}", ent("LNEG"));
+        for layer in ["LNEG", "RUP"] {
+            assert!(ent(layer).get("normal").is_none(), "{layer} is in plan view: {}", ent(layer));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn host_tracks_and_releases_ir_entity_budget() {
         let mut host = CadCompilerHost::new(None, DEFAULT_MAX_OPEN_DOC_BYTES);
         let mut ir = ConstructionIr::new("mm");
