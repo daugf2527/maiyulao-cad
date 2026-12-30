@@ -724,6 +724,10 @@ impl Change {
         } else {
             next.apply_transform(&matrix);
         }
+        // Neither branch above moves the jog AutoCAD keeps as a plain point.
+        if let EntityType::Dimension(dim) = &mut next {
+            super::dim_jog::transform(dim, &matrix).map_err(|e| e.message().to_owned())?;
+        }
         if let (EntityType::Spline(a), EntityType::Spline(b)) = (old, &next) {
             if !crate::writeback::same_spline_shape(a, b, |p| matrix.apply(p)) {
                 return Err("LOSSY_WRITE_REFUSED: transformed spline control net mismatch".into());
@@ -827,6 +831,21 @@ impl Change {
             };
             if !planar || !scaled(extrusion_thickness(before), extrusion_thickness(after)) {
                 return Err("LOSSY_WRITE_REFUSED: output dimensions do not match scale".into());
+            }
+        }
+        // The readback compares the common data without extended data, so check
+        // the jog AutoCAD keeps as a plain point on its own.
+        if let (EntityType::Dimension(before), Some(matrix), Some(_)) =
+            (self.before.as_ref(), self.action.matrix()?, self.modifies_original())
+        {
+            if let Some(at) = super::dim_jog::position(before) {
+                let saved = match read.get_entity(self.handle) {
+                    Some(EntityType::Dimension(d)) => super::dim_jog::position(d),
+                    _ => None,
+                };
+                if !saved.is_some_and(|q| crate::writeback::near(matrix.apply(at), q)) {
+                    return Err("LOSSY_WRITE_REFUSED: dimension jog did not follow its dimension".into());
+                }
             }
         }
         if matches!(self.action, Operation::Delete { .. }) && read.get_entity(self.handle).is_some()
