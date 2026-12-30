@@ -3152,11 +3152,16 @@ mod tests {
         tapered.constant_width = 0.;
         tapered.vertices[0].start_width = 4.;
         tapered.vertices[0].end_width = 2.;
-        for fallback in [tilted, tapered] {
-            let (_, vector, indices) = build(fallback);
-            assert!(indices.is_empty());
-            assert!(matches!(vector.as_slice(), [RichPrimitive::FilledContours { .. }]));
-        }
+        let (_, vector, indices) = build(tilted);
+        assert!(indices.is_empty());
+        assert!(matches!(vector.as_slice(), [RichPrimitive::FilledContours { .. }]));
+        // The second segment of the tapered one has no width, so it is a line of its own.
+        let (_, vector, indices) = build(tapered);
+        assert!(indices.is_empty());
+        assert!(matches!(vector.as_slice(), [
+            RichPrimitive::FilledContours { .. },
+            RichPrimitive::StrokePolyline { pts, constant_width_world, .. },
+        ] if pts.len() == 2 && *constant_width_world == 0.0));
     }
 
     #[test]

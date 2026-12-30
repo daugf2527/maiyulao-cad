@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 /// A plate with a protected bore and a ring of holes that keeps 10 mm to the edge of the plate.
 const PLATE: &str = r#"
-const ir = cad.ir({ units: "mm" }).params({ od: 200, id: 60, pitch: 70, n: 6 });
+const ir = new cad.ConstructionIR({ units: "mm" }).params({ od: 200, id: 60, pitch: 70, n: 6 });
 ir.primitive("plate", { type: "circle", center: [0, 0], radius: "$od / 2" }, { layer: "PLATE" });
 ir.primitive("bore", { type: "circle", center: [0, 0], radius: "$id / 2" }, { layer: "BORE", protected: true });
 ir.primitive("hole", { type: "circle", center: [0, 0], radius: 5 }, { layer: "SEED" });

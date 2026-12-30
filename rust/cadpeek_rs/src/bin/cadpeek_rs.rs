@@ -628,6 +628,51 @@ struct QueryRowArgs {
 }
 
 #[derive(Args)]
+struct ImportPdfArgs {
+    /// Path to source .pdf file
+    file: String,
+    /// Output .dwg or .dxf path (must be a new file)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// 1-based page number to import (conflicts with --layout)
+    #[arg(long, conflicts_with = "layout")]
+    page: Option<usize>,
+    /// Page selector: auto (page 1), "Page N", or N with N >= 1
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Import mode: recover (default: reconstruct dims/dashed/blocks) | visual (raw strokes)
+    #[arg(long, default_value = "recover", value_parser = ["recover", "visual"])]
+    mode: String,
+    /// Scale policy: auto (default), paper, or positive finite ratio
+    #[arg(long, default_value = "auto")]
+    scale: String,
+    /// Curve representation: native (default) | biarc
+    #[arg(long = "curve-mode", default_value = "native", value_parser = ["native", "biarc"])]
+    curve_mode: String,
+    /// Embedded raster image handling: sidecar (default) | skip
+    #[arg(long, default_value = "sidecar", value_parser = ["sidecar", "skip"])]
+    images: String,
+    /// Disable V1 source-identity lineage verification/recovery
+    #[arg(long = "no-source-identity")]
+    no_source_identity: bool,
+    /// Keep recovered dimension primitives separate instead of collapsing
+    #[arg(long = "separate-dimensions")]
+    separate_dimensions: bool,
+    /// Preserve coincident line segments instead of deduplicating
+    #[arg(long = "preserve-coincident-lines")]
+    preserve_coincident_lines: bool,
+    /// Export vector overlays even when the page is raster-only or mostly scanned
+    #[arg(long = "allow-partial-hybrid")]
+    allow_partial_hybrid: bool,
+    /// Write an explicitly empty drawing for a blank source page
+    #[arg(long = "allow-empty-page")]
+    allow_empty_page: bool,
+    /// Output machine-readable JSON metadata
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct DoctorArgs {
     /// Read an existing MAIYULAO_TRACE_JSONL timeline without executing recorded actions
     #[arg(long, value_name = "LOG")]
@@ -845,17 +890,26 @@ EXAMPLES:
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
-  maiyulao-cad render input.pdf -o recovered.dwg --layout \"Page 1\" --json
 AI AGENT NOTES:
   Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
     * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
-    * -o *.dwg/.dxf (from .pdf input) -> vector PDF->CAD import of ONE whole page (defaults to mode='recover', useSourceIdentity=true; JS cad.importPdf defaults to mode='visual' — pass { mode: 'recover' } to match).
-                         --layout takes 'auto' (page 1), 'Page N' or N with N >= 1; 'all', other names, --bbox/--norm and raster-only options are refused before anything is written
     * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
-    * -o *.jpg/.png  -> VLM-optimized raster crop")]
+    * -o *.jpg/.png  -> VLM-optimized raster crop
+  For vector PDF -> DWG/DXF import, use `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>`.")]
     Render(Box<RenderArgs>),
+    /// Import one whole vector PDF page into an editable .dwg or .dxf (defaults: --mode recover, useSourceIdentity=true)
+    #[command(name = "import-pdf", after_long_help = "\
+EXAMPLES:
+  maiyulao-cad import-pdf sheet.pdf -o recovered.dwg --json
+  maiyulao-cad import-pdf sheet.pdf -o page2.dwg --page 2 --mode visual --json
+  maiyulao-cad import-pdf sheet.pdf -o out.dxf --scale paper --no-source-identity --json
+AI AGENT NOTES:
+  * Matches JS `cad.importPdf(pdfPath, outPath, opts)` and Python `cadpeek.import_pdf(pdf_path, out_path, **opts)` identically.
+  * Defaults to `--mode recover` and `useSourceIdentity=true`; pass `--mode visual` for raw unrecovered strokes or `--no-source-identity` to skip V1 lineage verification.
+  * Imports one whole page per drawing (`--page N` or `--layout \"Page N\"`); refuses `--layout all`.")]
+    ImportPdf(Box<ImportPdfArgs>),
     /// Unified engineering QA audit (with objective hygiene findings)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -1776,29 +1830,58 @@ fn execute_crop_cmd(
     Ok(())
 }
 
-/// `render <in>.pdf -o <out>.dwg|.dxf`: import the one page `validate_and_route` resolved.
-/// The trajectory records the requested layout, the page it resolved to and the region policy,
-/// so a caller can check from `flow.trajectory` which page was written and that it is whole.
-fn execute_pdf_import_cmd(
-    req: &RenderRequest<'_>,
-    page: command_dispatch::PdfImportPage,
-    json: bool,
-) -> Result<(), CadError> {
+/// `import-pdf <in>.pdf -o <out>.dwg|.dxf`: import one whole PDF page with the same defaults as
+/// JS `cad.importPdf` (`mode='recover'`, `useSourceIdentity=true`).
+fn execute_pdf_import_cmd(args: &ImportPdfArgs) -> Result<(), CadError> {
     use _rust_core::cad_trace::record_step;
+    let (layout_label, page) = match args.page {
+        Some(0) => {
+            return Err(CadError::invalid_args(
+                "import-pdf --page must be >= 1",
+            ));
+        }
+        Some(n) => (
+            format!("Page {n}"),
+            command_dispatch::PdfImportPage {
+                page: n,
+                auto: false,
+            },
+        ),
+        None => (
+            args.layout.clone(),
+            command_dispatch::PdfImportPage::parse(&args.layout)?,
+        ),
+    };
+    let scale_val = parse_import_scale_arg(&args.scale)?;
     let requested = format!("page={}", page.page);
     record_step(
         "pdf_import.select",
-        req.layout,
+        &layout_label,
         &format!("{requested} ({})", page.selection()),
     );
     record_step("pdf_import.region", "bbox=none norm=none", "full_page");
     let mut opts = serde_json::Map::new();
     opts.insert("page".into(), json!(page.page));
-    opts.insert("mode".into(), json!("recover"));
-    opts.insert("useSourceIdentity".into(), json!(true));
+    opts.insert("mode".into(), json!(args.mode));
+    opts.insert("scale".into(), scale_val);
+    opts.insert("curveMode".into(), json!(args.curve_mode));
+    opts.insert("images".into(), json!(args.images));
+    opts.insert("useSourceIdentity".into(), json!(!args.no_source_identity));
+    if args.separate_dimensions {
+        opts.insert("separateDimensions".into(), json!(true));
+    }
+    if args.preserve_coincident_lines {
+        opts.insert("preserveCoincidentLines".into(), json!(true));
+    }
+    if args.allow_partial_hybrid {
+        opts.insert("allowPartialHybrid".into(), json!(true));
+    }
+    if args.allow_empty_page {
+        opts.insert("allowEmptyPage".into(), json!(true));
+    }
     let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
-        Path::new(req.file),
-        Path::new(req.out),
+        Path::new(&args.file),
+        Path::new(&args.out),
         Some(&opts),
     )
     .map_err(|e| {
@@ -1815,7 +1898,7 @@ fn execute_pdf_import_cmd(
             val["format"].as_str().unwrap_or("?")
         ),
     );
-    if json {
+    if args.json {
         print_json_pretty(&val)?;
     } else {
         println!(
@@ -1824,6 +1907,24 @@ fn execute_pdf_import_cmd(
         );
     }
     Ok(())
+}
+
+fn parse_import_scale_arg(raw: &str) -> Result<Value, CadError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(json!("auto"));
+    }
+    if trimmed.eq_ignore_ascii_case("paper") {
+        return Ok(json!("paper"));
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if n.is_finite() && n > 0.0 {
+            return Ok(json!(n));
+        }
+    }
+    Err(CadError::invalid_args(format!(
+        "import-pdf --scale must be 'auto', 'paper', or a positive finite number (got '{raw}')"
+    )))
 }
 
 fn execute_pdf_cmd(
@@ -3019,9 +3120,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 },
             };
             let route = req.validate_and_route()?;
-            if let RenderRoute::PdfImport(page) = route {
-                return execute_pdf_import_cmd(&req, page, args.common.json);
-            }
             if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
                 let val = run(
@@ -3048,9 +3146,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
             match route {
                 RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
-                RenderRoute::PdfImport(_) => {
-                    return Err(CadError::runtime("PDF to CAD import is dispatched before rule-pack resolution"))
-                }
                 RenderRoute::Preview => {
                     let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
                     if args.common.json {
@@ -3719,6 +3814,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print_annotate_human_summary(&res);
             }
         }
+        Commands::ImportPdf(args) => execute_pdf_import_cmd(&args)?,
         Commands::Web(args) => run_web_cmd(*args)?,
     }
     _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
@@ -4178,8 +4274,8 @@ mod tests {
         assert_eq!(
             visible,
             vec![
-                "annotate", "audit", "diff", "doctor", "eval", "inspect", "mcp", "measure",
-                "query", "render", "web",
+                "annotate", "audit", "diff", "doctor", "eval", "import-pdf", "inspect", "mcp",
+                "measure", "query", "render", "web",
             ]
         );
 
@@ -4223,6 +4319,13 @@ mod tests {
                 "--instances", "--block", "VALVE", "--json",
             ]).unwrap().command,
             Commands::Measure(ref a) if a.instances && a.csv_dir.is_some() && a.block.is_some()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad", "import-pdf", "sheet.pdf", "-o", "out.dwg",
+                "--page", "2", "--mode", "visual", "--no-source-identity", "--scale", "paper", "--json",
+            ]).unwrap().command,
+            Commands::ImportPdf(ref a) if a.page == Some(2) && a.mode == "visual" && a.no_source_identity && a.scale == "paper" && a.json
         ));
         assert!(matches!(
             Cli::try_parse_from([

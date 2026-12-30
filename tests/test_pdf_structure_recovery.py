@@ -190,7 +190,7 @@ class MatrixTest(unittest.TestCase):
                     return rc, payload, err
                 Path(args[-2]).write_bytes(b"%PDF")
                 return 0, {}, ""
-            if args[0] == "render":
+            if args[0] == "import-pdf":
                 Path(args[args.index("-o") + 1]).write_bytes(b"dwg")
                 return 0, {"mode": "recover", "page": 1, "page_count": 1,
                            "use_source_identity": True, "source_entities": 9}, ""
@@ -224,7 +224,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual((row["layout"], row["page"]), ("Model", 1))
         export = next(c for c in calls if c[0] == "render" and c[-2].endswith(".pdf"))
         self.assertEqual(export[export.index("--layout") + 1], "Model")
-        cli = next(c for c in calls if c[0] == "render" and c[1].endswith(".pdf"))
+        cli = next(c for c in calls if c[0] == "import-pdf" and c[1].endswith(".pdf"))
         self.assertEqual(cli[cli.index("--layout") + 1], "Page 1")
         self.assertTrue(all(c[c.index("--layout") + 1] == "Model" for c in calls if c[0] == "query"))
         cells = row["variants"]
@@ -303,7 +303,7 @@ class MatrixTest(unittest.TestCase):
                 # The source was measured, so its signature stays on the row for the report.
                 self.assertEqual(row["source"]["placements"], 2)
                 self.assertTrue(row["source_complete"])
-                self.assertFalse(any(c[0] == "render" and c[1].endswith(".pdf") for c in calls))
+                self.assertFalse(any(c[0] == "import-pdf" for c in calls))
 
     def test_non_object_import_results_are_errors_not_crashes(self) -> None:
         src = (VALVES, [])
