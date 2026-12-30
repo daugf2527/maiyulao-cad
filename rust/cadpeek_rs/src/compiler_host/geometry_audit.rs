@@ -87,12 +87,38 @@ pub(super) fn parse_numeric_dim_text(raw: &str) -> Option<f64> {
 }
 
 /// A top-level entity as the active layout shows it: drawn in the layout itself, or a
-/// model-space entity seen through one of the sheet's viewports. `bbox` is its extent in the
+/// model-space entity seen through one of the sheet's viewports. `viewport_space` is set only
+/// for viewport-projected model rows (e.g. `"Layout2:VP2"`). `bbox` is its extent in the
 /// layout's scene, so every placement of one layout shares one coordinate system.
 pub(super) struct LayoutPlacement<'a> {
     pub entity: &'a EntityType,
-    pub space: String,
+    pub viewport_space: Option<String>,
     pub bbox: Option<[f64; 4]>,
+}
+
+/// Optional filters for [`extract_inserts`].
+pub(super) struct InsertFilter<'a> {
+    pub block: Option<&'a str>,
+    pub layers: &'a HashSet<String>,
+    pub include_hidden: bool,
+}
+
+fn layout_space_kind(scene: &NormalizedScene) -> &'static str {
+    if scene.is_model_space {
+        "model"
+    } else {
+        "paper"
+    }
+}
+
+fn stamp_placement(row: &mut Value, scene: &NormalizedScene, viewport_space: Option<&str>) {
+    if let Some(obj) = row.as_object_mut() {
+        obj.insert("space".into(), json!(layout_space_kind(scene)));
+        obj.insert("active_layout".into(), json!(scene.active_layout));
+        if let Some(vp) = viewport_space {
+            obj.insert("viewport_space".into(), json!(vp));
+        }
+    }
 }
 
 /// The placements of the active layout, in the order `doc.entities()` lists them: its own
@@ -115,10 +141,9 @@ pub(super) fn layout_placements<'a, 's>(
     let model_by_handle: HashMap<u64, &'a EntityType> = if scene.is_model_space {
         HashMap::new()
     } else {
-        doc.block_records
-            .get("*Model_Space")
-            .map(|br| {
-                crate::layout_entities(doc, br.handle)
+        crate::model_block_handle(doc)
+            .map(|bh| {
+                crate::layout_entities(doc, bh)
                     .into_iter()
                     .map(|e| (e.common().handle.value(), e))
                     .collect()
@@ -126,7 +151,7 @@ pub(super) fn layout_placements<'a, 's>(
             .unwrap_or_default()
     };
 
-    let mut own_extent: HashMap<u64, (String, [f64; 4])> = HashMap::new();
+    let mut own_extent: HashMap<u64, [f64; 4]> = HashMap::new();
     let mut seen_through_viewports: Vec<(u64, String, [f64; 4])> = Vec::new();
     let mut viewport_slot: HashMap<(u64, &'s str), usize> = HashMap::new();
     for (source_document_id, handle, space, bbox) in scene_rows {
@@ -136,8 +161,8 @@ pub(super) fn layout_placements<'a, 's>(
         if own_handles.contains(&handle) {
             own_extent
                 .entry(handle)
-                .and_modify(|(_, b)| *b = union_bbox(*b, bbox))
-                .or_insert_with(|| (space.to_owned(), bbox));
+                .and_modify(|b| *b = union_bbox(*b, bbox))
+                .or_insert(bbox);
         } else if model_by_handle.contains_key(&handle) {
             match viewport_slot.get(&(handle, space)) {
                 Some(&slot) => {
@@ -154,15 +179,16 @@ pub(super) fn layout_placements<'a, 's>(
 
     let mut out = Vec::with_capacity(own.len() + seen_through_viewports.len());
     for &entity in own {
-        let (space, bbox) = match own_extent.remove(&entity.common().handle.value()) {
-            Some((space, bbox)) => (space, Some(bbox)),
-            None => (scene.active_layout.clone(), None),
-        };
-        out.push(LayoutPlacement { entity, space, bbox });
+        let bbox = own_extent.remove(&entity.common().handle.value());
+        out.push(LayoutPlacement { entity, viewport_space: None, bbox });
     }
     for (handle, space, bbox) in seen_through_viewports {
         if let Some(&entity) = model_by_handle.get(&handle) {
-            out.push(LayoutPlacement { entity, space, bbox: Some(bbox) });
+            out.push(LayoutPlacement {
+                entity,
+                viewport_space: Some(space),
+                bbox: Some(bbox),
+            });
         }
     }
     out
@@ -239,12 +265,11 @@ pub(super) fn extract_dimensions(
         let bbox = placement.bbox.unwrap_or_else(|| {
             crate::dimension_text_middle_wcs(d).map_or([0.0; 4], |(x, y)| [x, y, x, y])
         });
-        out.push(json!({
+        let mut row = json!({
             "handle": format!("{:X}", c.handle.value()),
             "type": dim_type,
             "layer": scene.layers.canonical_name(&c.layer),
             "layer_hidden": layer_hidden,
-            "space": placement.space,
             "display_text": display_text,
             "raw_text": raw_override,
             "numeric_text": numeric_text,
@@ -252,7 +277,9 @@ pub(super) fn extract_dimensions(
             "is_overridden": is_overridden,
             "mismatch_delta": mismatch_delta,
             "bbox": bbox,
-        }));
+        });
+        stamp_placement(&mut row, scene, placement.viewport_space.as_deref());
+        out.push(row);
     }
     out
 }
@@ -264,12 +291,10 @@ pub(super) fn extract_inserts(
     parent_path: &Path,
     placements: &[LayoutPlacement<'_>],
     scene: &NormalizedScene,
-    block_filter: Option<&str>,
-    layer_filter: &HashSet<String>,
-    include_hidden: bool,
+    filter: &InsertFilter<'_>,
 ) -> Vec<Value> {
     let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
-    let blk_pat = block_filter.map(str::to_ascii_lowercase);
+    let blk_pat = filter.block.map(str::to_ascii_lowercase);
 
     let mut out = Vec::new();
     for placement in placements {
@@ -281,10 +306,10 @@ pub(super) fn extract_inserts(
             continue;
         }
         let layer_hidden = scene.is_layer_hidden(&c.layer);
-        if layer_hidden && !include_hidden {
+        if layer_hidden && !filter.include_hidden {
             continue;
         }
-        if !layer_filter.is_empty() && !layer_filter.contains(&c.layer.to_ascii_lowercase()) {
+        if !filter.layers.is_empty() && !filter.layers.contains(&c.layer.to_ascii_lowercase()) {
             continue;
         }
         if let Some(ref pat) = blk_pat {
@@ -303,19 +328,20 @@ pub(super) fn extract_inserts(
         let x = ins.insert_point.x;
         let y = ins.insert_point.y;
         let bbox = placement.bbox.unwrap_or([x, y, x, y]);
-        out.push(json!({
+        let mut row = json!({
             "handle": format!("{:X}", c.handle.value()),
             "block": ins.block_name,
             "layer": scene.layers.canonical_name(&c.layer),
             "layer_hidden": layer_hidden,
-            "space": placement.space,
             "x": x,
             "y": y,
             "scale": [ins.x_scale(), ins.y_scale()],
             "rotation": ins.rotation.to_degrees(),
             "bbox": bbox,
             "attrs": attrs,
-        }));
+        });
+        stamp_placement(&mut row, scene, placement.viewport_space.as_deref());
+        out.push(row);
     }
     out
 }

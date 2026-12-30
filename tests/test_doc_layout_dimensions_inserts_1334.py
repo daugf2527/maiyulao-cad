@@ -2,8 +2,9 @@
 
 Both read the same top-level entities as ``doc.entities()`` and ``doc.summary()``: on Model only
 model-space entities, on a sheet its own paper-space entities plus each model entity once per
-viewport that shows it, with the bbox in sheet coordinates. Entities inside block definitions (a
-dimension's arrowhead blocks, an INSERT nested in a block) and those of other layouts never show.
+viewport that shows it (with ``viewport_space`` set to ``<layout>:VP<id>`` and bbox in sheet
+coordinates). Entities inside block definitions (a dimension's arrowhead blocks, an INSERT nested
+in a block) and those of other layouts never show.
 """
 from __future__ import annotations
 
@@ -128,7 +129,9 @@ def test_model_lists_only_its_own_top_level_dimensions_and_inserts(synthetic):
         [("MARK", h["MARK"]), ("NEST", h["NEST"])]
     )
     for row in out["dims"] + out["inserts"]:
-        assert not VP_SPACE.search(row["space"]), row
+        assert row["space"] == "model", row
+        assert row["active_layout"] == "Model", row
+        assert "viewport_space" not in row, row
     dim_a = next(d for d in out["dims"] if d["handle"] == h["A"])
     assert dim_a["actual_measurement"] == pytest.approx(1000.0)
     # A real extent in model coordinates, not a degenerate fallback point.
@@ -142,6 +145,10 @@ def test_sheet_without_viewport_shows_no_model_entity(synthetic):
     assert out["dims"][0]["actual_measurement"] == pytest.approx(50.0)
     assert _inside(out["dims"][0]["bbox"], [0, 0, 100, 100])
     assert [(i["block"], i["handle"]) for i in out["inserts"]] == [("TITLE_BLOCK", h["TITLE"])]
+    for row in out["dims"] + out["inserts"]:
+        assert row["space"] == "paper", row
+        assert row["active_layout"] == "Layout1", row
+        assert "viewport_space" not in row, row
 
 
 def test_sheet_shows_model_entities_once_per_viewport_in_sheet_coordinates(synthetic):
@@ -154,7 +161,9 @@ def test_sheet_shows_model_entities_once_per_viewport_in_sheet_coordinates(synth
         [("MARK", h["MARK"]), ("NEST", h["NEST"])]
     )
     for row in out["dims"] + out["inserts"]:
-        assert VP_SPACE.search(row["space"]), row
+        assert row["space"] == "paper", row
+        assert row["active_layout"] == "Layout2", row
+        assert VP_SPACE.search(row["viewport_space"]), row
         assert _inside(row["bbox"], vp_rect, tol=1e-3), row
     # Model measurement, sheet extent: 1000 model units drawn at 60 / 1000.
     dim_a = out["dims"][0]
@@ -168,6 +177,10 @@ def test_real_drawing_model_matches_its_top_level_entities():
     out = _listing(REAL.parent, REAL.name, "Model")
     assert sorted(i["handle"] for i in out["inserts"]) == sorted(out["raw_inserts"])
     assert sorted(d["handle"] for d in out["dims"]) == sorted(out["raw_dims"])
+    for row in out["dims"] + out["inserts"]:
+        assert row["space"] == "model", row
+        assert row["active_layout"] == "Model", row
+        assert "viewport_space" not in row, row
     blocks = {i["block"] for i in out["inserts"]}
     assert "_ArchTick" not in blocks  # arrowheads live inside the dimension blocks
     assert "Rev" not in blocks  # revision tags are on the sheet
@@ -183,10 +196,15 @@ def test_real_sheet_rows_are_its_own_or_seen_through_a_viewport():
     own_dims, own_inserts = [], []
     for kind, rows in (("dims", out["dims"]), ("inserts", out["inserts"])):
         for row in rows:
-            m = VP_SPACE.search(row["space"])
-            if m is None:
+            assert row["space"] == "paper", row
+            assert row["active_layout"] == SHEET, row
+            vp_space = row.get("viewport_space")
+            if vp_space is None:
+                assert "viewport_space" not in row, row
                 (own_dims if kind == "dims" else own_inserts).append(row["handle"])
                 continue
+            m = VP_SPACE.search(vp_space)
+            assert m is not None, row
             assert row["handle"] in model_handles, row
             assert _intersects(row["bbox"], vp_rect[int(m.group(1))]), row
     assert sorted(own_dims) == sorted(out["raw_dims"])

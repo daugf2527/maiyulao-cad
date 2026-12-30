@@ -3,7 +3,7 @@
 use super::decompiler::{decompile_document, decompile_document_with_opts, DecompileOpts};
 use super::geometry_audit::{
     entity_to_rich_json, extract_dimensions, extract_inserts, extract_segments,
-    find_duplicate_segments, layout_placements, point_in_polygon, scene_bbox,
+    find_duplicate_segments, layout_placements, point_in_polygon, scene_bbox, InsertFilter,
 };
 use crate::doc_loader::CachedCadDoc;
 use crate::drawing::lineage::Index;
@@ -26,6 +26,7 @@ pub(super) struct OpenDocHandle {
     pub snapshot: String,
     pub version: crate::cache_version::FileVersion,
     lineage: std::sync::OnceLock<Result<Index, crate::CadError>>,
+    layout_block_handle: std::sync::OnceLock<acadrust::Handle>,
 }
 
 pub(super) fn parse_string_list(v: Option<&Value>) -> Vec<String> {
@@ -387,6 +388,7 @@ impl OpenDocHandle {
             cached,
             version,
             lineage: Default::default(),
+            layout_block_handle: Default::default(),
         })
     }
 
@@ -506,9 +508,11 @@ impl OpenDocHandle {
                     &self.path,
                     &placements,
                     &sc,
-                    block,
-                    &layers,
-                    include_hidden,
+                    &InsertFilter {
+                        block,
+                        layers: &layers,
+                        include_hidden,
+                    },
                 )))
             }
             "segments" => {
@@ -670,9 +674,15 @@ impl OpenDocHandle {
     }
 
     fn top_level_space_entities(&self) -> Result<Vec<&acadrust::EntityType>, String> {
-        let layer_states = self.cached.layer_states();
-        let (_raw_layout, _br_h, ents, _summaries) =
-            crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+        let ents = if let Some(&br_h) = self.layout_block_handle.get() {
+            crate::layout_entities(&self.cached.doc, br_h)
+        } else {
+            let layer_states = self.cached.layer_states();
+            let (_raw_layout, br_h, ents, _summaries) =
+                crate::resolve_active_layout(&self.cached.doc, &self.layout, layer_states)?;
+            let _ = self.layout_block_handle.set(br_h);
+            ents
+        };
         Ok(ents
             .into_iter()
             .filter(|e| {
