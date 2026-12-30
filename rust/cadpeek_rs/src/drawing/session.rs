@@ -392,7 +392,7 @@ fn visit_extent_entity(
     if let EntityType::AttributeDefinition(def) = ent {
         // A cached block also uses the identity matrix. Only depth distinguishes
         // its empty constant defaults and variable templates from standalone tags.
-        if depth > 0 && !matches!(cad_scene_ir::scene_ir::attdef_value(def, true), Ok(v) if !v.trim().is_empty()) {
+        if depth > 0 && cad_scene_ir::scene_ir::attdef_instance_value(def).is_none() {
             return Ok(());
         }
     }

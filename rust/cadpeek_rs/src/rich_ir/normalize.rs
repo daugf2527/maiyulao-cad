@@ -1167,6 +1167,14 @@ impl<'a> PreparedXrefBboxNode<'a> {
                     if !entity_is_visible(xe, &eff_layer_states) {
                         continue;
                     }
+                    // XREF model space has instance semantics (SceneIR walks it with a
+                    // non-empty block path), while the bound helpers below treat an ATTDEF
+                    // as standalone. Drop templates here so both bound branches agree.
+                    if let EntityType::AttributeDefinition(def) = xe {
+                        if crate::scene_ir::attdef_instance_value(def).is_none() {
+                            continue;
+                        }
+                    }
                     let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(
                         &xr.doc,
                         xe,
