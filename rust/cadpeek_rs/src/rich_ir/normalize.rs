@@ -3846,24 +3846,20 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
+        let (align_x, align_y) = match label.horizontal_alignment {
+            AttHAlign::Center => (0.5f32, v_align),
+            AttHAlign::Middle => (0.5f32, 0.5f32),
+            AttHAlign::Right => (1.0f32, v_align),
+            _ => (0.0f32, v_align),
         };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok {
-            label.alignment_point
-        } else {
-            label.insertion_point
-        };
+        // The same anchor query and extents use: an explicit origin alignment point is a
+        // real anchor, not a missing one (#1233).
+        let pt = crate::geometry_core::attribute_anchor_ocs_point(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
@@ -8334,11 +8330,60 @@ mod tests {
                 None
             }
         }).collect();
+        // An explicit origin alignment point is still the anchor of a justified ATTRIB (#1233).
         assert_eq!(labels, [
             ("ATTDEF", "DEFAULT", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [40.0, 320.0]),
-            ("ATTRIB", "VALUE", [98.0, 206.0]),
+            ("ATTRIB", "VALUE", [100.0, 200.0]),
         ]);
+    }
+
+    #[test]
+    fn attributes_draw_at_the_query_anchor_when_aligned_to_the_origin_1233() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::translation(100.0, 50.0, 0.0),
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (ins, origin) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::ZERO);
+        for (h, v, want_x) in [
+            (AttHAlign::Center, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Right, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Middle, AttVAlign::Middle, 100.0),
+            (AttHAlign::Left, AttVAlign::Top, 100.0),
+            (AttHAlign::Left, AttVAlign::Baseline, -900.0),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "HHH".into();
+            att.height = 10.0;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = ins;
+            att.alignment_point = origin;
+            let (qx, qy) = crate::geometry_core::attrib_anchor_xy(&att);
+            let mut def = acadrust::entities::AttributeDefinition::new("TAG".into(), "TAG".into(), "HHH".into());
+            def.height = 10.0;
+            def.width_factor = 1.0;
+            def.horizontal_alignment = h;
+            def.vertical_alignment = v;
+            def.insertion_point = ins;
+            def.alignment_point = origin;
+            let mut ctx = test_context(&doc);
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
+            let anchors: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => Some((l.etype, l.anchor_world)),
+                _ => None,
+            }).collect();
+            assert_eq!(anchors, [("ATTRIB", [want_x, 50.0]), ("ATTDEF", [want_x, 50.0])], "{h:?}/{v:?}");
+            assert_eq!([qx + 100.0, qy + 50.0], [want_x, 50.0], "{h:?}/{v:?}: render == query");
+        }
     }
 
     #[test]

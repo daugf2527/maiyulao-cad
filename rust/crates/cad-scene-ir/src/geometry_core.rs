@@ -804,18 +804,38 @@ pub fn attrib_fit_span(
     Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
-pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
-    let use_align = fit.is_none()
-        && (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-            || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
-        && att.alignment_point.x.is_finite()
-        && att.alignment_point.y.is_finite();
-    let pt = if use_align {
-        att.alignment_point
+/// OCS point an ATTRIB or ATTDEF is anchored at, shared by query, extents, render and the
+/// viewport clip so they can never disagree (#1233).
+///
+/// Any justification other than left/baseline anchors at the alignment point (DXF group 11 is
+/// meaningful whenever group 72 or 74 is nonzero), and an explicit origin is a valid anchor,
+/// as for TEXT (#1206). Aligned/Fit start at the insertion point and span to the alignment
+/// point (#1165). A non-finite alignment point has no defined anchor and keeps the insertion.
+pub fn attribute_anchor_ocs_point(
+    h_align: acadrust::entities::HorizontalAlignment,
+    v_align: acadrust::entities::VerticalAlignment,
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+) -> acadrust::types::Vector3 {
+    let use_align = attrib_fit_span(h_align, insertion, alignment).is_none()
+        && (h_align != acadrust::entities::HorizontalAlignment::Left
+            || v_align != acadrust::entities::VerticalAlignment::Baseline)
+        && alignment.x.is_finite()
+        && alignment.y.is_finite();
+    if use_align {
+        alignment
     } else {
-        att.insertion_point
-    };
+        insertion
+    }
+}
+
+pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    let pt = attribute_anchor_ocs_point(
+        att.horizontal_alignment,
+        att.vertical_alignment,
+        att.insertion_point,
+        att.alignment_point,
+    );
     cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
 }
 
@@ -3912,6 +3932,30 @@ mod attrib_fit_tests {
         // Both points at the origin is a real (zero) span, not an unset point.
         let o = Vector3::new(0.0, 0.0, 0.0);
         assert_eq!(attrib_fit_span(H::Aligned, o, o), Some(0.0));
+    }
+
+    #[test]
+    fn an_explicit_origin_alignment_point_is_the_anchor_1233() {
+        use acadrust::entities::VerticalAlignment as V;
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, o) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
+        for nz in [1.0, -1.0] {
+            for (h, v) in [(H::Center, V::Baseline), (H::Right, V::Baseline), (H::Middle, V::Middle), (H::Left, V::Top)] {
+                let mut att = attrib(h, ins, o, nz);
+                att.vertical_alignment = v;
+                assert_eq!(attribute_anchor_ocs_point(h, v, ins, o), o, "{h:?}/{v:?}");
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)), "nz={nz} {h:?}/{v:?}");
+                let (x0, x1) = x_range(attrib_visual_corners_2d(&att, &decode).expect("box"));
+                assert!(x0 <= 1e-9 && x1 >= -1e-9 && x1 - x0 < 100.0, "nz={nz} {h:?}: {x0} {x1}");
+            }
+        }
+        // Left/baseline has no alignment point, and a non-finite one has no defined anchor.
+        assert_eq!(attribute_anchor_ocs_point(H::Left, V::Baseline, ins, o), ins);
+        let nan = Vector3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(attribute_anchor_ocs_point(H::Center, V::Baseline, ins, nan), ins);
+        // Aligned/Fit keep starting at the insertion point (#1165).
+        assert_eq!(attribute_anchor_ocs_point(H::Fit, V::Baseline, ins, o), ins);
+        assert_eq!(attribute_anchor_ocs_point(H::Aligned, V::Baseline, ins, o), ins);
     }
 
     #[test]
