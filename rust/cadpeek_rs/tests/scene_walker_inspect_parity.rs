@@ -696,3 +696,116 @@ fn block_cycle_layer0_color_inheritance_and_draw_order_parity() {
     assert_eq!(item_b.aci, 3, "ByLayer must resolve inherited A-WALL color 3");
     assert!((item_b.x - 114.0).abs() < 1e-6 && (item_b.y - 205.0).abs() < 1e-6);
 }
+
+/// #1057: under a nonuniform INSERT, inspect must report the glyph height measured on the
+/// transformed baseline normal, the same value scene IR reports, not the mean column scale.
+#[test]
+fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
+    use acadrust::entities::AttributeDefinition;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    for (sx, sy) in [(2.0_f64, 0.5_f64), (-2.0, 0.5), (3.0, 3.0)] {
+        let mut doc = CadDocument::new();
+
+        let mut inner_br = BlockRecord::new("NU_INNER");
+        let h_line = doc
+            .add_entity(EntityType::Text(make_text("inner_anchor", 0.0, -60.0, 1.0)))
+            .unwrap();
+        remove_from_model_space(&mut doc, h_line);
+        inner_br.entity_handles.push(h_line);
+        doc.block_records.add(inner_br).unwrap();
+
+        let mut outer_br = BlockRecord::new("NU_OUTER");
+        for (value, angle, y) in [
+            ("nu_flat", 0.0, 0.0),
+            ("nu_vertical", FRAC_PI_2, -20.0),
+            ("nu_diagonal", FRAC_PI_4, -40.0),
+        ] {
+            let mut t = make_text(value, 0.0, y, 2.5);
+            t.rotation = angle;
+            let h = doc.add_entity(EntityType::Text(t)).unwrap();
+            remove_from_model_space(&mut doc, h);
+            outer_br.entity_handles.push(h);
+        }
+        let h_m = doc
+            .add_entity(EntityType::MText(Box::new(make_mtext("nu_multi", 0.0, 10.0, 2.5))))
+            .unwrap();
+        remove_from_model_space(&mut doc, h_m);
+        outer_br.entity_handles.push(h_m);
+
+        let mut def = AttributeDefinition::default();
+        def.tag = "NU_LABEL".into();
+        def.default_value = "nu_constant".into();
+        def.flags.constant = true;
+        def.height = 2.5;
+        def.rotation = FRAC_PI_2;
+        let h_def = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        remove_from_model_space(&mut doc, h_def);
+        outer_br.entity_handles.push(h_def);
+
+        let mut nested = Insert::new("NU_INNER", Vector3::new(0.0, 20.0, 0.0));
+        let mut att = AttributeEntity::new("NU_CODE".to_string(), "nu_nested".to_string());
+        att.insertion_point = Vector3::new(0.0, 20.0, 0.0);
+        att.height = 2.5;
+        nested.attributes.push(att);
+        let h_nested = doc.add_entity(EntityType::Insert(nested)).unwrap();
+        remove_from_model_space(&mut doc, h_nested);
+        outer_br.entity_handles.push(h_nested);
+        doc.block_records.add(outer_br).unwrap();
+
+        let mut root = Insert::new("NU_OUTER", Vector3::new(100.0, 50.0, 0.0));
+        root.set_x_scale(sx);
+        root.set_y_scale(sy);
+        root.rotation = 0.3;
+        doc.add_entity(EntityType::Insert(root)).unwrap();
+
+        let inspect = inspect_doc_rs("nonuniform.dxf", &doc, ProbeInfo::default(), "Model", false)
+            .expect("inspect_doc_rs");
+        let scene = scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("build_normalized_scene");
+
+        let diagonal = (sx * sy).abs() * 2.0_f64.sqrt() / sx.hypot(sy);
+        let mean = 0.5 * (sx.abs() + sy.abs());
+        for (label, scale) in [
+            ("nu_flat", sy.abs()),
+            ("nu_vertical", sx.abs()),
+            ("nu_diagonal", diagonal),
+            ("nu_multi", sy.abs()),
+            ("nu_constant", sx.abs()),
+            ("nu_nested", sy.abs()),
+        ] {
+            let expected = scale * 2.5;
+            let it = inspect
+                .texts
+                .iter()
+                .find(|t| t.text == label)
+                .unwrap_or_else(|| panic!("inspect missing {label} ({sx}, {sy})"));
+            let se = scene
+                .entities
+                .iter()
+                .find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("scene_ir missing {label} ({sx}, {sy})"));
+            assert!(
+                (it.height - expected).abs() < 1e-9,
+                "{label} ({sx}, {sy}): inspect expected {expected}, got {}",
+                it.height
+            );
+            assert!(
+                (it.height - se.height).abs() < 1e-9,
+                "{label} ({sx}, {sy}): inspect {} != scene_ir {}",
+                it.height,
+                se.height
+            );
+            // Negative control: the old mean-scale value only survives a uniform INSERT.
+            let old = 2.5 * mean;
+            if (sx.abs() - sy.abs()).abs() > 1e-12 {
+                assert!(
+                    (it.height - old).abs() > 1e-3,
+                    "{label} ({sx}, {sy}): inspect still reports mean-scale height {old}"
+                );
+            } else {
+                assert!((it.height - old).abs() < 1e-9, "{label}: uniform control");
+            }
+        }
+    }
+}

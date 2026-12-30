@@ -238,6 +238,38 @@ pub fn effective_text_rotation_rad(mat: &KernelMat2D, ent_normal_z: f64, local_r
     effective_text_rotation_wcs_rad(mat, Vector3::new(0.0, 0.0, ent_normal_z), local_rot)
 }
 
+/// World glyph height of a text row under entity OCS `ent_normal` and parent [`KernelMat2D`].
+///
+/// The height is the distance from the transformed baseline to the transformed top of a
+/// nominal `height` glyph, measured along the baseline normal. A nonuniform parent can shear
+/// a rotated glyph, so the transformed up vector is projected onto that normal rather than
+/// measured whole: `|height * det(M_b, M_u)| / |M_b|`. This uses the same baseline as
+/// [`effective_text_rotation_wcs_rad`], so the reported height, rotation and transformed
+/// bbox agree. Reflections keep the height positive; a collapsed baseline or a nonfinite
+/// result yields `0.0`.
+pub fn effective_text_height_wcs(
+    mat: &KernelMat2D,
+    ent_normal: Vector3,
+    local_rot: f64,
+    height: f64,
+) -> f64 {
+    let (sin, cos) = local_rot.sin_cos();
+    let (bx0, by0) = ocs_to_wcs_2d(ent_normal, cos, sin, 0.0);
+    let (ux0, uy0) = ocs_to_wcs_2d(ent_normal, -sin, cos, 0.0);
+    let (bx, by) = mat.apply_vec(bx0, by0);
+    let (ux, uy) = mat.apply_vec(ux0, uy0);
+    let length = bx.hypot(by);
+    if length == 0.0 || !length.is_finite() {
+        return 0.0;
+    }
+    let world = height * ((bx / length) * uy - (by / length) * ux);
+    if world.is_finite() {
+        world.abs()
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -296,6 +328,69 @@ mod tests {
         assert!(mirror.is_conformal());
         assert_eq!(effective_bulge(0.5, mirror.is_mirrored()), -0.5);
         assert_eq!(effective_bulge(0.5, false), 0.5);
+    }
+
+    #[test]
+    fn text_height_follows_the_baseline_normal_under_nonuniform_scale() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let m = KernelMat2D { a: 2.0, b: 0.0, c: 0.0, d: 0.5, tx: 100.0, ty: 100.0 };
+        // Horizontal text keeps |sy|, vertical text keeps |sx| (#1057).
+        assert_close(effective_text_height_wcs(&m, up, 0.0, 2.5), 1.25, 1e-12, "rot0");
+        assert_close(
+            effective_text_height_wcs(&m, up, std::f64::consts::FRAC_PI_2, 2.5),
+            5.0,
+            1e-12,
+            "rot90",
+        );
+        // 45 degrees: |det| / |M b| = 1 / sqrt((4 + 0.25) / 2).
+        let expected45 = 2.5 * 1.0 / ((4.0_f64 + 0.25) / 2.0).sqrt();
+        assert_close(
+            effective_text_height_wcs(&m, up, std::f64::consts::FRAC_PI_4, 2.5),
+            expected45,
+            1e-12,
+            "rot45",
+        );
+        // The mean column scale used before differs whenever sx != sy.
+        assert!((effective_text_height_wcs(&m, up, 0.0, 2.5) - 2.5 * m.scale_est()).abs() > 1.0);
+    }
+
+    #[test]
+    fn text_height_matches_scale_for_conformal_and_reflected_parents() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let (s, c) = 0.7_f64.sin_cos();
+        let conformal = KernelMat2D {
+            a: 3.0 * c,
+            b: -3.0 * s,
+            c: 3.0 * s,
+            d: 3.0 * c,
+            tx: 0.0,
+            ty: 0.0,
+        };
+        for rot in [0.0, 0.3, 1.2, -2.0] {
+            let h = effective_text_height_wcs(&conformal, up, rot, 2.0);
+            assert_close(h, 6.0, 1e-12, "conformal");
+        }
+        let mirrored = KernelMat2D { a: -2.0, b: 0.0, c: 0.0, d: 0.5, tx: 0.0, ty: 0.0 };
+        assert_close(effective_text_height_wcs(&mirrored, up, 0.0, 2.5), 1.25, 1e-12, "mirror x");
+        // Extrusion (0,0,-1) mirrors the OCS; height stays positive.
+        let down = Vector3::new(0.0, 0.0, -1.0);
+        let m = KernelMat2D { a: 2.0, b: 0.0, c: 0.0, d: 0.5, tx: 0.0, ty: 0.0 };
+        assert_close(effective_text_height_wcs(&m, down, 0.0, 2.5), 1.25, 1e-12, "ocs -z");
+        // Negative stored height is still a positive world height.
+        assert_close(effective_text_height_wcs(&m, up, 0.0, -2.5), 1.25, 1e-12, "neg height");
+    }
+
+    #[test]
+    fn text_height_is_zero_for_collapsed_or_nonfinite_input() {
+        let up = Vector3::new(0.0, 0.0, 1.0);
+        let flat_x = KernelMat2D { a: 0.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+        assert_eq!(effective_text_height_wcs(&flat_x, up, 0.0, 2.5), 0.0);
+        let flat_y = KernelMat2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, tx: 0.0, ty: 0.0 };
+        assert_eq!(effective_text_height_wcs(&flat_y, up, 0.0, 2.5), 0.0);
+        let id = KernelMat2D::identity();
+        assert_eq!(effective_text_height_wcs(&id, up, 0.0, f64::NAN), 0.0);
+        assert_eq!(effective_text_height_wcs(&id, up, 0.0, f64::INFINITY), 0.0);
+        assert_eq!(effective_text_height_wcs(&id, up, f64::NAN, 2.5), 0.0);
     }
 
     #[test]

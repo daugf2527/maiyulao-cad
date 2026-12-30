@@ -76,6 +76,23 @@ impl DrawingScaleContext {
         struct TextHeightSink {
             text_hs: Vec<f64>,
         }
+        /// Sample the glyph height measured on the transformed baseline normal, the same
+        /// value scene IR reports, instead of a direction-blind mean scale (#1057).
+        fn push_world_text_height(
+            out: &mut Vec<f64>,
+            mat: &cad_kernel::mat2d::KernelMat2D,
+            normal: acadrust::types::Vector3,
+            rot: f64,
+            h: f64,
+        ) {
+            if !h.is_finite() || h.abs() <= 1e-6 {
+                return;
+            }
+            let world_h = cad_kernel::mat2d::effective_text_height_wcs(mat, normal, rot, h);
+            if world_h.is_finite() && world_h > 0.0 {
+                out.push(world_h);
+            }
+        }
         impl<'a> cad_kernel::expander::SceneSink<'a> for TextHeightSink {
             fn on_entity(
                 &mut self,
@@ -84,17 +101,21 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return cad_kernel::WalkControl::Stop;
                 }
-                let raw_h = match visit.entity {
-                    EntityType::Text(t) => Some(t.height),
-                    EntityType::MText(m) => Some(m.height),
-                    EntityType::AttributeEntity(a) if !a.flags.invisible => Some(a.height),
+                // (height, OCS normal, baseline angle): MTEXT direction is already WCS.
+                let raw = match visit.entity {
+                    EntityType::Text(t) => Some((t.height, t.normal, t.rotation)),
+                    EntityType::MText(m) => Some((
+                        m.height,
+                        acadrust::types::Vector3::UNIT_Z,
+                        crate::mtext_layout::mtext_rotation(m),
+                    )),
+                    EntityType::AttributeEntity(a) if !a.flags.invisible => {
+                        Some((a.height, a.normal, a.rotation))
+                    }
                     _ => None,
                 };
-                if let Some(h) = raw_h {
-                    if h.is_finite() && h.abs() > 1e-6 {
-                        let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                        self.text_hs.push(h.abs() * scale_est);
-                    }
+                if let Some((h, normal, rot)) = raw {
+                    push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
                 }
                 if self.text_hs.len() >= 2048 {
                     cad_kernel::WalkControl::Stop
@@ -107,11 +128,9 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return;
                 }
-                let h = visit.attrib.height;
-                if h.is_finite() && h.abs() > 1e-6 {
-                    let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                    self.text_hs.push(h.abs() * scale_est);
-                }
+                let a = visit.attrib;
+                let (h, normal, rot) = (a.height, a.normal, a.rotation);
+                push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
             }
         }
         let mut sink = TextHeightSink {
