@@ -134,6 +134,58 @@ fn evenly_wide_polylines_restart_per_vertex_and_keep_their_width() {
     assert_eq!(strokes(&ir), width(vec![(L_SHAPE.to_vec(), false, 0.)]));
 }
 
+/// A scene whose entities all carry the linetype `name`, defined in the `LTYPE` table as `pattern`.
+#[cfg(test)]
+fn scene_with_pattern(entities: Vec<EntityType>, name: &str, pattern: &[f64]) -> RichSceneIR {
+    let mut doc = CadDocument::new();
+    let mut lt = LineType::new(name);
+    for &length in pattern {
+        lt.elements.push(LineTypeElement { length, complex: None });
+    }
+    doc.line_types.add(lt).unwrap();
+    for mut entity in entities {
+        entity.common_mut().linetype = name.into();
+        doc.add_entity(entity).unwrap();
+    }
+    build_rich_scene_ir(&doc, Path::new("plinegen.dxf"), "Model", false, None).unwrap()
+}
+
+#[test]
+fn a_pattern_that_never_lifts_the_pen_keeps_one_path_and_its_joins() {
+    // Every backend strokes these solid at every scale, exactly like CONTINUOUS: only dots or
+    // only dashes, only gaps, or lengths too small to tell apart (#1243).
+    let never_dash: [(&str, &[f64]); 5] = [
+        ("LT_ZEROS", &[0.0, 0.0]),
+        ("LT_NEGZERO", &[0.0, -0.0]),
+        ("LT_NEGONLY", &[-5.0, -2.0]),
+        ("LT_TINY", &[1e-12, -1e-12]),
+        ("LT_DASHONLY", &[6.0]),
+    ];
+    for (name, pattern) in never_dash {
+        for plinegen in [false, true] {
+            let ir = scene_with_pattern(vec![EntityType::LwPolyline(lw(&L_SHAPE, plinegen))], name, pattern);
+            assert_eq!(strokes(&ir), vec![(L_SHAPE.to_vec(), false, 0.)], "{name}, plinegen {plinegen}");
+        }
+    }
+}
+
+#[test]
+fn a_dotted_pattern_still_restarts_at_every_vertex() {
+    // A dot followed by a real gap lifts the pen at some scale, even when the gap is too small to
+    // show at this one, so PLINEGEN off still restarts it at each vertex.
+    let dotted: [(&str, &[f64]); 3] = [
+        ("LT_PENUP", &[0.0, -1.0, 0.0, -1.0]),
+        ("LT_NEGLEAD", &[-0.0, 0.0, -3.0]),
+        ("LT_ZERONEG", &[0.0, -0.0001]),
+    ];
+    for (name, pattern) in dotted {
+        let off = scene_with_pattern(vec![EntityType::LwPolyline(lw(&L_SHAPE, false))], name, pattern);
+        assert_eq!(strokes(&off), open_runs(&L_SHAPE), "{name}");
+        let on = scene_with_pattern(vec![EntityType::LwPolyline(lw(&L_SHAPE, true))], name, pattern);
+        assert_eq!(strokes(&on), vec![(L_SHAPE.to_vec(), false, 0.)], "{name}");
+    }
+}
+
 #[test]
 fn classic_polyline_reads_plinegen_from_flag_bit_128() {
     let off = classic(&L_SHAPE, None);

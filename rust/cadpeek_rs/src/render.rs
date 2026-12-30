@@ -1593,20 +1593,16 @@ pub(crate) fn resolve_linetype_pattern(ctx: &LinetypeScaleCtx<'_>) -> DashPatter
     name_fallback_dash_px(trimmed, ctx.fallback_scale)
 }
 
-fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
-    let LinetypeScaleCtx {
-        world_lt_scale,
-        pt_per_world_unit,
-        stroke_width_pt,
-        path_len_pt,
-        paper_space_linetype_scaling,
-        measurement_metric,
-        ..
-    } = *ctx;
+/// One cycle of an `LTYPE` pattern as alternating `(pen_down, is_dot, world_length)` runs that
+/// start with pen-down, plus the world length a dot is drawn at. This is the part of
+/// [`elems_to_vector_dash_vec`] that no scale, zoom or backend changes: `Err(Solid)` for a
+/// pattern that never lifts or never lowers the pen, `Err(Unresolved)` for one that cannot be
+/// brought into a dash/gap cycle or whose lengths all vanish.
+fn normalize_linetype_cycle(elems: &[f64]) -> Result<(Vec<(bool, bool, f64)>, f64), DashPattern> {
     let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
     for &v in elems {
         if !v.is_finite() {
-            return DashPattern::Unresolved;
+            return Err(DashPattern::Unresolved);
         }
         let is_dash = v >= 0.0;
         let is_dot = v == 0.0;
@@ -1622,14 +1618,7 @@ fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPa
     }
     // Authoritative solid check: no pen-down/pen-up alternation -> strictly solid.
     if norm.len() < 2 {
-        return DashPattern::Solid;
-    }
-    if !world_lt_scale.is_finite()
-        || world_lt_scale <= 0.0
-        || !pt_per_world_unit.is_finite()
-        || pt_per_world_unit <= 0.0
-    {
-        return DashPattern::Unresolved;
+        return Err(DashPattern::Solid);
     }
     // Cyclic normalization: if the pattern begins with a gap, rotate it to the end and
     // coalesce with a trailing gap so [gap, dash, gap] becomes [dash, gap1+gap2].
@@ -1661,18 +1650,57 @@ fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPa
         }
     }
     if norm.len() < 2 || norm.len() % 2 != 0 {
-        return DashPattern::Unresolved;
+        return Err(DashPattern::Unresolved);
     }
     let min_nz_world = norm
         .iter()
         .filter(|x| !x.1 && x.2 > 1e-12)
         .map(|x| x.2)
         .fold(f64::INFINITY, f64::min);
-    let dot_world = if min_nz_world.is_finite() {
-        min_nz_world * 0.24
-    } else {
-        return DashPattern::Unresolved;
+    if !min_nz_world.is_finite() {
+        return Err(DashPattern::Unresolved);
+    }
+    Ok((norm, min_nz_world * 0.24))
+}
+
+/// Whether a resolved linetype name can draw a gap at any scale, in any backend. `false` for
+/// the solid spellings and for an `LTYPE` pattern that [`normalize_linetype_cycle`] rejects
+/// (no gap, no dash, or only vanishing lengths): every backend then strokes it solid, exactly
+/// like `CONTINUOUS`. A name with no `LTYPE` entry follows the same name fallback as
+/// [`resolve_linetype_pattern`].
+pub(crate) fn linetype_can_dash(linetypes: &HashMap<String, Vec<f64>>, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if solid_linetype(&lower) {
+        return false;
+    }
+    let base = strip_linetype_xref_prefix(&lower);
+    match linetypes.get(lower.as_str()).or_else(|| linetypes.get(base)) {
+        Some(elems) => normalize_linetype_cycle(elems).is_ok(),
+        None => matches!(name_fallback_dash_px(&lower, 1.0), DashPattern::Dashes(_)),
+    }
+}
+
+fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
+    let LinetypeScaleCtx {
+        world_lt_scale,
+        pt_per_world_unit,
+        stroke_width_pt,
+        path_len_pt,
+        paper_space_linetype_scaling,
+        measurement_metric,
+        ..
+    } = *ctx;
+    let (norm, dot_world) = match normalize_linetype_cycle(elems) {
+        Ok(cycle) => cycle,
+        Err(pattern) => return pattern,
     };
+    if !world_lt_scale.is_finite()
+        || world_lt_scale <= 0.0
+        || !pt_per_world_unit.is_finite()
+        || pt_per_world_unit <= 0.0
+    {
+        return DashPattern::Unresolved;
+    }
     let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
 
     let eval_at_scale = |scale_pt: f64| -> Option<Vec<f32>> {

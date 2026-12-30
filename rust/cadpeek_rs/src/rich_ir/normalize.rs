@@ -2068,8 +2068,10 @@ impl<'a> RichBuildCtx<'a> {
     /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
     /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
     /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
-    /// one pattern runs on along the whole polyline. A continuous linetype looks the same either
-    /// way, so it keeps one path and its joins. Zero-length segments draw nothing either way.
+    /// one pattern runs on along the whole polyline. A linetype that can never draw a gap looks
+    /// the same either way, so it keeps one path and its joins: `CONTINUOUS` and its spellings,
+    /// but also an `LTYPE` pattern every backend strokes solid (no gap, no dash, or only
+    /// vanishing lengths). Zero-length segments draw nothing either way.
     fn emit_planar_polyline(
         &mut self,
         spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
@@ -2079,7 +2081,8 @@ impl<'a> RichBuildCtx<'a> {
     ) {
         use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
         let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
-        if plinegen || one_segment || crate::render::is_solid_linetype_name(style.lt_name) {
+        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
+        if plinegen || one_segment || !can_dash {
             let pts = sample_planar_bulge_world(spec, px_scale);
             self.emit_polyline_with_linetype(pts, spec.closed, style);
         } else {
