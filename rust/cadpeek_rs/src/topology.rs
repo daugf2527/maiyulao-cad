@@ -2232,18 +2232,53 @@ fn match_exact_diff_entities(
     (matched_a, matched_b, coincident, nearby)
 }
 
+/// L-inf Hausdorff distance between two axis-aligned bounding boxes.
+/// Returns `None` if any coordinate difference is non-finite (`NaN` / `±inf`), avoiding
+/// chained `f64::max` silently dropping `NaN` terms (#1239).
+fn bbox_bounds_dist(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> Option<f64> {
+    let deltas =
+        [(a.0 - b.0).abs(), (a.1 - b.1).abs(), (a.2 - b.2).abs(), (a.3 - b.3).abs()];
+    if !deltas.iter().all(|d| d.is_finite()) {
+        return None;
+    }
+    deltas.into_iter().reduce(f64::max)
+}
+
+/// Canonical order-independent key for deterministic tie-breaking across file permutations.
+/// Uses geometry, type, layer, text, and quantized signature before raw file indices.
+fn diff_ent_canonical_cmp(a: &DiffEnt, b: &DiffEnt) -> std::cmp::Ordering {
+    a.bbox
+        .0
+        .total_cmp(&b.bbox.0)
+        .then_with(|| a.bbox.1.total_cmp(&b.bbox.1))
+        .then_with(|| a.bbox.2.total_cmp(&b.bbox.2))
+        .then_with(|| a.bbox.3.total_cmp(&b.bbox.3))
+        .then_with(|| a.anchor_xy.0.total_cmp(&b.anchor_xy.0))
+        .then_with(|| a.anchor_xy.1.total_cmp(&b.anchor_xy.1))
+        .then_with(|| a.etype.cmp(b.etype))
+        .then_with(|| a.layer.cmp(&b.layer))
+        .then_with(|| a.text_val.cmp(&b.text_val))
+        .then_with(|| a.exact_sig.cmp(&b.exact_sig))
+}
+
 /// Maximum-cardinality matching of the bipartite graph `edges` (`(b, a)`, best first).
 ///
-/// A greedy pass in the given order seeds the matching, then Kuhn's augmenting paths (Berge's
-/// theorem) run until none is left, so the number of pairs is the maximum whatever order the
-/// entities come in. Only the count is guaranteed: an augmenting path may move a seeded edge
-/// when another maximum matching would have kept it, so this is not a minimum-cost assignment.
-/// Returns the pairs as `(b, a)`.
+/// A greedy pass in the given edge order seeds the matching, then Kuhn's augmenting paths
+/// (Berge's theorem) visit `b` vertices in first-appearance order in `edges` (not raw file-B
+/// index order `0..n_b`) until none is left. When `edges` is sorted best-edge-first with
+/// canonical geometric tie-breaking, both cardinality and root priority are independent of
+/// file-B entity order for distinct-cost/distinct-shape inputs. This is still max-cardinality
+/// with cost-ordered roots, not an exact minimum-weight LSAP (e.g. Jonker-Volgenant) when
+/// edge costs cross globally. Returns the pairs as `(b, a)`.
 fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
     let mut mate_a: Vec<Option<usize>> = vec![None; n_a];
     let mut mate_b: Vec<Option<usize>> = vec![None; n_b];
+    let mut root_order: Vec<usize> = Vec::new();
     for &(b, a) in edges {
+        if adj[b].is_empty() {
+            root_order.push(b);
+        }
         adj[b].push(a);
         if mate_b[b].is_none() && mate_a[a].is_none() {
             mate_b[b] = Some(a);
@@ -2258,8 +2293,8 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
     // O(E) each, which matters when many copies within tolerance outnumber the other side.
     let mut seen = vec![0usize; n_a];
     let mut epoch = 1usize;
-    for root in 0..n_b {
-        if mate_b[root].is_some() || adj[root].is_empty() {
+    for root in root_order {
+        if mate_b[root].is_some() {
             continue;
         }
         let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
@@ -4130,15 +4165,15 @@ pub fn diff_impl_opts_with_theme(
         let bcy = 0.5 * (b.1 + b.3);
         (acx - bcx).hypot(acy - bcy)
     };
-    // Hausdorff distance of the two boxes under L-inf: it sees size as well as position, so
-    // concentric circles or rectangles of different size are not tied at zero (#1239).
-    let bbox_bounds_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
-        (a.0 - b.0).abs().max((a.1 - b.1).abs()).max((a.2 - b.2).abs()).max((a.3 - b.3).abs())
-    };
     // (bounds distance, center distance, layer differs, text differs, bi, ai, unchanged within tol)
     let mut cand_pairs: Vec<(f64, f64, bool, bool, usize, usize, bool)> = Vec::new();
     for (bi, eb) in ents_b.iter().enumerate() {
-        if matched_b[bi] {
+        if matched_b[bi]
+            || !(eb.bbox.0.is_finite()
+                && eb.bbox.1.is_finite()
+                && eb.bbox.2.is_finite()
+                && eb.bbox.3.is_finite())
+        {
             continue;
         }
         let env = AABB::from_corners(
@@ -4151,7 +4186,13 @@ pub fn diff_impl_opts_with_theme(
             if matched_a[ai] || ea.etype != eb.etype {
                 continue;
             }
+            let Some(bounds_d) = bbox_bounds_dist(ea.bbox, eb.bbox) else {
+                continue;
+            };
             let d = bbox_center_dist(ea.bbox, eb.bbox);
+            if !d.is_finite() {
+                continue;
+            }
             let is_text_bearing = matches!(
                 eb.etype,
                 "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
@@ -4168,7 +4209,7 @@ pub fn diff_impl_opts_with_theme(
             // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
             let within = diff_geom_within_tol(ea, eb, eff_unchanged_tol, true);
             cand_pairs.push((
-                bbox_bounds_dist(ea.bbox, eb.bbox),
+                bounds_d,
                 d,
                 ea.layer != eb.layer,
                 ea.text_val != eb.text_val,
@@ -4183,6 +4224,8 @@ pub fn diff_impl_opts_with_theme(
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| diff_ent_canonical_cmp(&ents_b[a.4], &ents_b[b.4]))
+            .then_with(|| diff_ent_canonical_cmp(&ents_a[a.5], &ents_a[b.5]))
             .then_with(|| a.4.cmp(&b.4))
             .then_with(|| a.5.cmp(&b.5))
     });
@@ -4196,7 +4239,9 @@ pub fn diff_impl_opts_with_theme(
         matched_b[bi] = true;
         unchanged += 1;
     }
-    for (_sd, _cd, _ld, _td, bi, ai, within) in cand_pairs {
+    // A maximum-cardinality matching over `within_edges` leaves no free in-tolerance pair, so the
+    // second pass only considers pairs outside tolerance (`!c.6`).
+    for (_, _, _, _, bi, ai, _) in cand_pairs.into_iter().filter(|c| !c.6) {
         if matched_a[ai] || matched_b[bi] {
             continue;
         }
@@ -4204,11 +4249,6 @@ pub fn diff_impl_opts_with_theme(
         matched_b[bi] = true;
         let ea = &ents_a[ai];
         let eb = &ents_b[bi];
-        // A maximum matching leaves no in-tolerance pair with both sides free.
-        if within {
-            unchanged += 1;
-            continue;
-        }
         modified += 1;
         let detail = if ea.text_val != eb.text_val {
             format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
@@ -5163,6 +5203,61 @@ mod tests {
         assert_eq!(max_bipartite_matching(2, 2, &[(1, 1), (0, 0), (0, 1)]), vec![(0, 0), (1, 1)]);
         assert_eq!(max_bipartite_matching(2, 1, &[(0, 0), (1, 0)]), vec![(0, 0)]);
         assert!(max_bipartite_matching(3, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn max_bipartite_matching_is_invariant_to_file_b_order_for_distinct_costs() {
+        // A = [a0, a1], B = [b0, b1, b2] with canonical edges (b, a, cost):
+        //   (b0, a0, 0.1), (b1, a0, 0.2), (b0, a1, 0.9), (b2, a0, 0.9).
+        // Visiting roots in raw file-B order let [b0, b2, b1] augment b2 (0.9) into a0 before
+        // b1 (0.2). First-appearance root order from sorted edges keeps {(b0, a1), (b1, a0)}
+        // across every permutation of B.
+        let canonical_edges = [(0usize, 0usize, 0.1_f64), (1, 0, 0.2), (0, 1, 0.9), (2, 0, 0.9)];
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for perm in perms {
+            let mut file_pos = [0usize; 3];
+            for (idx, &canon_b) in perm.iter().enumerate() {
+                file_pos[canon_b] = idx;
+            }
+            let mut ranked: Vec<(f64, usize, usize, usize, usize)> = canonical_edges
+                .iter()
+                .map(|&(cb, a, cost)| (cost, cb, a, file_pos[cb], a))
+                .collect();
+            ranked.sort_by(|x, y| {
+                x.0.total_cmp(&y.0)
+                    .then_with(|| x.1.cmp(&y.1))
+                    .then_with(|| x.2.cmp(&y.2))
+            });
+            let edges: Vec<(usize, usize)> = ranked.iter().map(|r| (r.3, r.4)).collect();
+            let mut matched: Vec<(usize, usize)> = max_bipartite_matching(3, 2, &edges)
+                .into_iter()
+                .map(|(fb, a)| (perm[fb], a))
+                .collect();
+            matched.sort_unstable();
+            assert_eq!(matched, vec![(0, 1), (1, 0)], "perm={perm:?} edges={edges:?}");
+        }
+    }
+
+    #[test]
+    fn bbox_bounds_dist_rejects_non_finite_coordinates() {
+        assert_eq!(bbox_bounds_dist((0.0, 0.0, 100.0, 100.0), (0.0, 0.0, 100.5, 100.5)), Some(0.5));
+        assert_eq!(bbox_bounds_dist((-10.0, -5.0, 10.0, 5.0), (-10.0, -5.0, 10.0, 5.0)), Some(0.0));
+        let finite = (0.0, 0.0, 10.0, 10.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(bbox_bounds_dist((bad, 0.0, 10.0, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, bad, 10.0, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, 0.0, bad, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, 0.0, 10.0, bad), finite), None);
+            assert_eq!(bbox_bounds_dist(finite, (bad, 0.0, 10.0, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, bad, 10.0, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, 0.0, bad, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, 0.0, 10.0, bad)), None);
+        }
+        // Finite difference overflowing to infinity must also be rejected.
+        assert_eq!(
+            bbox_bounds_dist((f64::MAX, 0.0, f64::MAX, 0.0), (-f64::MAX, 0.0, 0.0, 0.0)),
+            None
+        );
     }
 
     /// Exhaustive maximum for small graphs, independent of the augmenting-path code.
