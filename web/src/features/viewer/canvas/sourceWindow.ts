@@ -7,11 +7,12 @@ export type Window = { view: View; size: Size }
 /**
  * The part of the drawing that has to be painted to fill the screen. Objects that are shown in another place, such as
  * under the pointer during MOVE, come from there and not from what the screen shows. `move` is that change in screen
- * pixels. After a turn it is the box around that part.
+ * pixels. After a turn it is the box around that part. A move that squeezes everything onto a line or a point has no
+ * part to come from, so it gets what the screen shows.
  */
 export function sourceWindow(view: View, screen: Size, move?: Matrix): Window {
-  if (!move) return { view, size: screen }
-  const back = invert(move)
+  const back = move && invert(move)
+  if (!back) return { view, size: screen }
   const { width, height } = screen
   const corners = [{ x: 0, y: 0 }, { x: width, y: 0 }, { x: width, y: height }, { x: 0, y: height }].map((corner) => applyTo(back, corner))
   const [xs, ys] = [corners.map(({ x }) => x), corners.map(({ y }) => y)]
