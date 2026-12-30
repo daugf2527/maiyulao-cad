@@ -1346,6 +1346,20 @@ pub fn find_missing_render_shx_fonts_with_registry(
     missing_shx_fonts(doc, reg, true)
 }
 
+/// Apply the render policy with explicit directories layered over a drawing's
+/// bundled, configured and system fonts. Leave the shared registry unchanged.
+pub fn find_missing_render_shx_fonts_with_dirs(
+    doc: &CadDocument,
+    registry: &Arc<ShxFontRegistry>,
+    extra_dirs: &[PathBuf],
+) -> Vec<String> {
+    if extra_dirs.is_empty() {
+        return find_missing_render_shx_fonts_with_registry(doc, registry);
+    }
+    let overlay = ShxFontRegistry::with_dirs_under(Arc::clone(registry), extra_dirs);
+    find_missing_render_shx_fonts_with_registry(doc, &overlay)
+}
+
 fn missing_shx_fonts(doc: &CadDocument, reg: &ShxFontRegistry, render_only: bool) -> Vec<String> {
     // Even a LINE can draw SHX shapes or text via a complex LTYPE (DXF 340).
     let mut direct_only = render_only && !doc.line_types.iter().any(|lt| lt.is_complex());

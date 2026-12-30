@@ -213,6 +213,34 @@ pub struct HatchBoundaryLoop {
 pub struct HatchGeometry {
     pub pattern: HatchPatternMeta,
     pub boundary_loops: Vec<HatchBoundaryLoop>,
+    /// The hatch style (DXF group 75) that fills `boundary_loops`. Absent while the loops
+    /// are the stored boundary paths, which `pattern.style` fills. Set when the loops were
+    /// replaced by rings that already are the filled surface (see
+    /// [`HatchGeometry::replace_with_filled_rings`]): re-solving those with the authored
+    /// style would read the holes of the resolved fill as boundaries again (an `Ignore`
+    /// hatch would fill them). `pattern.style` keeps describing the source entity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary_style: Option<&'static str>,
+}
+
+/// The name of a hatch style as `pattern.style` and `boundary_style` write it.
+pub fn hatch_style_name(style: HatchStyleType) -> &'static str {
+    match style {
+        HatchStyleType::Normal => "Normal",
+        HatchStyleType::Outer => "Outer",
+        HatchStyleType::Ignore => "Ignore",
+    }
+}
+
+impl HatchGeometry {
+    /// Replace the loops by `rings`, the resolved filled surface of the row (the pieces a
+    /// viewport clip cut the fill into), which `style` fills. The row's packed paths must
+    /// be filled with the same `style`, so `loops`, `booleanPolygons()` and the drawn fill
+    /// read one surface.
+    pub fn replace_with_filled_rings(&mut self, rings: &[Vec<[f64; 2]>], style: HatchStyleType) {
+        self.boundary_loops = derived_boundary_loops(rings);
+        self.boundary_style = Some(hatch_style_name(style));
+    }
 }
 
 /// Bounding box of the finite points of a contour.
@@ -453,11 +481,7 @@ pub fn extract_hatch_geometry(
     let [a, b, c, d, _, _] = plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
 
-    let style_str = match h.style {
-        HatchStyleType::Normal => "Normal",
-        HatchStyleType::Outer => "Outer",
-        HatchStyleType::Ignore => "Ignore",
-    };
+    let style_str = hatch_style_name(h.style);
     let pattern_type = match h.pattern_type {
         HatchPatternType::UserDefined => "user_defined",
         HatchPatternType::Predefined => "predefined",
@@ -553,6 +577,7 @@ pub fn extract_hatch_geometry(
     HatchGeometry {
         pattern,
         boundary_loops,
+        boundary_style: None,
     }
 }
 
@@ -702,6 +727,16 @@ mod tests {
         let sparse = derived_boundary_loops(&[vec![[f64::NAN, 0.0]], square(0.0, 0.0, 1.0)]);
         assert_eq!(sparse.len(), 1);
         assert_eq!((sparse[0].index, sparse[0].role), (1, "outer"));
+        // Rings that replace the stored paths name the style that fills them, while the
+        // authored style of the entity stays; loops of stored paths name none.
+        let mut h = Hatch::new();
+        h.style = HatchStyleType::Ignore;
+        let mut geom = extract_hatch_geometry(&h, &Mat4::IDENTITY, &rings, &[0, 1, 2, 3]);
+        assert_eq!(geom.boundary_style, None);
+        geom.replace_with_filled_rings(&rings[..2], HatchStyleType::Normal);
+        assert_eq!((geom.boundary_style, geom.pattern.style), (Some("Normal"), "Ignore"));
+        let roles: Vec<_> = geom.boundary_loops.iter().map(|l| (l.index, l.role, l.parent_index)).collect();
+        assert_eq!(roles, [(0, "outer", None), (1, "hole", Some(0))]);
     }
 
     /// The rings of #911: a rectangle with a notch in its bottom edge (76 units²) and the

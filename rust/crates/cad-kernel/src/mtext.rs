@@ -6,7 +6,38 @@
 //! via the callback in [`parse_mtext_spans_with_decoder`].
 
 use acadrust::entities::mtext_format::{parse_mtext, MTextDocument, StackingType};
+use acadrust::entities::MText;
 use acadrust::io::dxf::code_page::{decode_legacy_escapes_in, LegacyEncoding};
+
+/// WCS direction of an MTEXT baseline, in radians.
+///
+/// A DWG MTEXT stores its baseline only as the X-axis vector (DXF group 11),
+/// and the loader leaves `rotation` at 0. A DXF MTEXT may give either; the
+/// reader already resolves group 50 to WCS. So the stored axis wins whenever it
+/// has a usable XY component, and the angle is only the fallback. Every reader
+/// of the MTEXT direction (render, query, UCS, diff, decompile, recovery) must
+/// go through this one function so they all agree.
+pub fn mtext_rotation(m: &MText) -> f64 {
+    m.dwg_x_direction
+        .filter(|dir| dir.x.is_finite() && dir.y.is_finite() && dir.x.abs() + dir.y.abs() > 1e-12)
+        .map_or(m.rotation, |dir| dir.y.atan2(dir.x))
+}
+
+/// [`mtext_rotation`] in degrees, in the half-open range `[0, 360)`.
+///
+/// `rem_euclid` alone keeps the sign of `-0.0` and can round a tiny negative
+/// angle (an axis just below +X) up to exactly `360.0`; both fold to `0.0`
+/// here. Every exported MTEXT `rotation_deg` goes through this one function so
+/// the block, decompile and query outputs share one range. A non-finite angle
+/// stays non-finite so callers can still reject it.
+pub fn mtext_rotation_deg(m: &MText) -> f64 {
+    let deg = mtext_rotation(m).to_degrees().rem_euclid(360.0);
+    if deg == 0.0 || deg >= 360.0 {
+        0.0
+    } else {
+        deg
+    }
+}
 
 /// Map ASCII superscript-eligible characters (`0-9+-=()ni`) to Unicode superscripts.
 pub fn map_unicode_superscript(s: &str) -> Option<String> {
@@ -690,5 +721,84 @@ mod tests {
         assert!(w_narrow < w_std && w_std < w_wide && w_wide < w_cjk);
         let w_multi = estimate_cad_text_width("AB\n\u{56FE}\u{53F7}", 5.0, f64::NAN);
         assert!((w_multi - 2.0 * 5.0 * 0.85).abs() < 1e-9);
+    }
+
+    fn mtext_with(rotation_deg: f64, axis: Option<(f64, f64, f64)>) -> MText {
+        let mut m = MText::new();
+        m.rotation = rotation_deg.to_radians();
+        m.dwg_x_direction = axis.map(|(x, y, z)| acadrust::Vector3::new(x, y, z));
+        m
+    }
+
+    fn assert_deg(actual_rad: f64, expected_deg: f64) {
+        let delta = (actual_rad.to_degrees() - expected_deg + 180.0).rem_euclid(360.0) - 180.0;
+        assert!(delta.abs() < 1e-9, "got {} degrees, expected {expected_deg}", actual_rad.to_degrees());
+    }
+
+    #[test]
+    fn mtext_rotation_prefers_the_stored_dwg_axis_over_the_zero_angle() {
+        // A DWG loader leaves `rotation` at 0 and keeps the baseline in the axis.
+        for deg in [30.0, 90.0, 135.0, 180.0, 270.0, 359.0] {
+            let (s, c) = f64::to_radians(deg).sin_cos();
+            assert_deg(mtext_rotation(&mtext_with(0.0, Some((c, s, 0.0)))), deg);
+        }
+        // The axis wins even when the angle disagrees, and its length does not matter.
+        assert_deg(mtext_rotation(&mtext_with(10.0, Some((0.0, 1e6, 0.0)))), 90.0);
+        assert_deg(mtext_rotation(&mtext_with(10.0, Some((1e-9, 0.0, 0.0)))), 0.0);
+        // Only the XY projection decides the angle on a tilted axis.
+        assert_deg(mtext_rotation(&mtext_with(0.0, Some((0.8, 0.0, -0.6)))), 0.0);
+    }
+
+    #[test]
+    fn mtext_rotation_falls_back_to_the_angle_without_a_usable_axis() {
+        // DXF MTEXT with only group 50.
+        assert_deg(mtext_rotation(&mtext_with(170.0, None)), 170.0);
+        assert_deg(mtext_rotation(&mtext_with(-30.0, None)), 330.0);
+        // A zero, purely vertical or non-finite axis carries no baseline direction.
+        for axis in [
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 1.0),
+            (f64::NAN, 1.0, 0.0),
+            (1.0, f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0, 0.0),
+        ] {
+            assert_deg(mtext_rotation(&mtext_with(45.0, Some(axis))), 45.0);
+        }
+    }
+
+    fn assert_half_open_deg(m: &MText, expected: f64) {
+        let got = mtext_rotation_deg(m);
+        assert!((0.0..360.0).contains(&got) && got.is_sign_positive(), "{got} outside [0, 360)");
+        assert!((got - expected).abs() < 1e-9, "got {got} degrees, expected {expected}");
+    }
+
+    #[test]
+    fn mtext_rotation_deg_reports_the_axis_in_the_half_open_turn() {
+        // atan2 reports a downward axis as -90; the exported angle is 270.
+        assert_half_open_deg(&mtext_with(0.0, Some((0.0, -1.0, 0.0))), 270.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, 0.0, 0.0))), 180.0);
+        assert_half_open_deg(&mtext_with(0.0, Some((-1.0, -0.0, 0.0))), 180.0);
+        let (s, c) = f64::to_radians(-30.0).sin_cos();
+        assert_half_open_deg(&mtext_with(0.0, Some((c, s, 0.0))), 330.0);
+        // Fallback angles outside one turn fold into it as well.
+        assert_half_open_deg(&mtext_with(-30.0, None), 330.0);
+        assert_half_open_deg(&mtext_with(720.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(-360.0, None), 0.0);
+        assert_half_open_deg(&mtext_with(359.5, None), 359.5);
+    }
+
+    #[test]
+    fn mtext_rotation_deg_never_reports_a_full_turn_or_negative_zero() {
+        // A tiny negative angle rounds to exactly 360.0 under rem_euclid alone.
+        assert_eq!((-1e-17_f64).to_degrees().rem_euclid(360.0), 360.0);
+        for axis in [(1.0, -1e-17, 0.0), (1.0, -f64::MIN_POSITIVE, 0.0), (1.0, -0.0, 0.0)] {
+            let got = mtext_rotation_deg(&mtext_with(0.0, Some(axis)));
+            assert!(got == 0.0 && got.is_sign_positive(), "{axis:?} -> {got}");
+        }
+        let got = mtext_rotation_deg(&mtext_with(-0.0, None));
+        assert!(got == 0.0 && got.is_sign_positive(), "{got}");
+        // A non-finite fallback angle stays non-finite for callers to reject.
+        assert!(mtext_rotation_deg(&mtext_with(f64::NAN, None)).is_nan());
+        assert!(mtext_rotation_deg(&mtext_with(f64::INFINITY, None)).is_nan());
     }
 }
