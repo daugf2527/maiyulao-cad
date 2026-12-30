@@ -130,13 +130,27 @@ def _sheet_grid(xlsx: Path, sheet_name: str):
     return grid
 
 
-def _layers_footer(xlsx: Path):
-    """(formula, cached) of the Layers sheet's ``Closed Area`` footer."""
+def _layers_comments(xlsx: Path) -> dict[str, str]:
+    """{cell_ref: comment_text} from any comment XML part in the workbook."""
+    comments: dict[str, str] = {}
+    with zipfile.ZipFile(xlsx) as zf:
+        for name in zf.namelist():
+            if not re.fullmatch(r"xl/comments\d+\.xml", name):
+                continue
+            root = ET.fromstring(zf.read(name))
+            for c in root.iter(f"{{{_NS['m']}}}comment"):
+                comments[c.get("ref")] = "".join(t.text or "" for t in c.iter(f"{{{_NS['m']}}}t"))
+    return comments
+
+
+def _layers_footer_meta(xlsx: Path):
+    """(footer_row, area_col, certainty_col, grid) of the Layers sheet."""
     grid = _sheet_grid(xlsx, "Layers")
     header_row = next(r for (r, col), (_, v) in grid.items() if col == "A" and v == "Layer")
     area_col = next(col for (r, col), (_, v) in grid.items() if r == header_row and v == "Closed Area")
+    cert_col = next(col for (r, col), (_, v) in grid.items() if r == header_row and v == "Area Certainty")
     footer_row = next(r for (r, col), (_, v) in grid.items() if col == "A" and v == "Total" and r > header_row)
-    return grid[(footer_row, area_col)]
+    return footer_row, area_col, cert_col, grid
 
 
 def test_unavailable_closed_area_footer_is_not_a_fabricated_zero(tmp_path: Path) -> None:
@@ -144,10 +158,13 @@ def test_unavailable_closed_area_footer_is_not_a_fabricated_zero(tmp_path: Path)
     assert data["total_closed_area"] is None
     assert [l["closed_area"] for l in data["by_layer"]] == [None] * len(data["by_layer"])
 
-    formula, cached = _layers_footer(xlsx)
+    footer_row, area_col, cert_col, grid = _layers_footer_meta(xlsx)
+    formula, cached = grid[(footer_row, area_col)]
     assert formula is None, f"footer is still a formula: {formula!r} (cached {cached!r})"
     assert not isinstance(cached, float), f"footer caches a number: {cached!r}"
     assert cached == "unavailable"
+    assert grid[(footer_row, cert_col)][1] == "union (non-additive)"
+    assert f"{area_col}{footer_row}" not in _layers_comments(xlsx)
 
 
 def _summary_net_area_cell(xlsx: Path):
@@ -161,12 +178,20 @@ def _assert_footer_is_drawing_area(data, xlsx: Path) -> float:
     total = data["total_closed_area"]
     assert total is not None and total > 0
     assert data["total_net_area"] == pytest.approx(total)
-    formula, cached = _layers_footer(xlsx)
+    footer_row, area_col, cert_col, grid = _layers_footer_meta(xlsx)
+    formula, cached = grid[(footer_row, area_col)]
     ref, summary_value = _summary_net_area_cell(xlsx)
     assert formula is not None and "SUM(" not in formula.upper(), f"footer sums the column: {formula!r}"
     assert formula.lstrip("=") == ref, f"footer must reference {ref}, got {formula!r}"
     assert cached == pytest.approx(total)
     assert cached == pytest.approx(summary_value)
+    assert grid[(footer_row, cert_col)][1] == "union (non-additive)"
+    expected_comment = (
+        f"Drawing net area (={ref}), cross-layer union; "
+        "per-layer closed areas are independent and non-additive."
+    )
+    comment = _layers_comments(xlsx).get(f"{area_col}{footer_row}", "")
+    assert expected_comment in comment, f"missing footer comment: {comment!r}"
     return cached
 
 
