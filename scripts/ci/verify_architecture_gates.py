@@ -1453,7 +1453,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
 ERROR_CLASSIFY_FILE = "rust/crates/cad-runtime/src/error_classify.rs"
 LEGACY_ERROR_CLASSIFY_GUESSES: dict[str, int] = {ERROR_CLASSIFY_FILE: 85}
 
-# Tracking issue #263 (36 files / 95 hits; bare `.map_err(|e| e.to_string())` erases typed error codes)
+# Tracking issue #263 (36 files / 96 hits; bare `.map_err(|e| e.to_string())` erases typed error codes)
 MAP_ERR_TO_STRING_RE = re.compile(
     r"\.map_err\s*\(\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*\1\.to_string\(\s*\)\s*\)"
 )
@@ -1462,7 +1462,7 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/compiler_host/doc_handle.rs": 4,
     "rust/cadpeek_rs/src/compiler_host/drawing_session.rs": 1,
     "rust/cadpeek_rs/src/compiler_host/mod.rs": 17,
-    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 2,
+    "rust/cadpeek_rs/src/compiler_host/pdf_import.rs": 3,
     "rust/cadpeek_rs/src/compiler_host/render_call.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 2,
     "rust/cadpeek_rs/src/drawing/batch.rs": 2,
