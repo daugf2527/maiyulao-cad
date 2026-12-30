@@ -53,6 +53,21 @@ fn replay(ws: &Path, dec: &Value) {
 /// Rewrites the ATTRIB whose value is `value` in a DXF text, one group code at
 /// a time, the way a grip edit in another CAD program changes only that ATTRIB.
 fn edit_attrib(ws: &Path, value: &str, edit: impl Fn(&str, f64) -> f64) {
+    rewrite_attrib(ws, value, |code, text| {
+        let v = text.parse::<f64>().ok()?;
+        let next = edit(code, v);
+        (next != v).then(|| format!("{next:?}"))
+    });
+}
+
+/// Retypes the value of the ATTRIB whose value is `value` and leaves every
+/// placement group code alone, the way editing only the text in another CAD
+/// program does.
+fn retype_attrib(ws: &Path, value: &str, next: &str) {
+    rewrite_attrib(ws, value, |code, text| (code == "1" && text == value).then(|| next.to_owned()));
+}
+
+fn rewrite_attrib(ws: &Path, value: &str, edit: impl Fn(&str, &str) -> Option<String>) {
     let path = ws.join("source.dxf");
     let text = std::fs::read_to_string(&path).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
@@ -71,11 +86,8 @@ fn edit_attrib(ws: &Path, value: &str, edit: impl Fn(&str, f64) -> f64) {
             hit += 1;
             for i in (start..end).step_by(2) {
                 let code = lines[i].trim().to_owned();
-                if let Ok(v) = lines[i + 1].trim().parse::<f64>() {
-                    let next = edit(&code, v);
-                    if next != v {
-                        lines[i + 1] = format!("{next:?}");
-                    }
+                if let Some(next) = edit(&code, lines[i + 1].trim()) {
+                    lines[i + 1] = next;
                 }
             }
         }
@@ -245,4 +257,60 @@ fn negative_scale_attributes_placed_apart_are_reported_lossy() {
     };
     assert_eq!(untouched(&src).len(), 2);
     same_rows(&untouched(&src), &untouched(&copy));
+}
+
+/// Readable text reflected across its baseline (MIRRTEXT=0, negative X scale)
+/// starts one advance back, so its placement depends on the value replay
+/// passes: empty, CJK, 255 characters, a tag left to its default, down to 1e-3
+/// and up to 1e4 at 1e6 coordinates.
+const VALUE_SOURCE: &str = r#"
+const d = new cad.Drawing({ units: "mm" });
+d.block("B", (b) => {
+  b.line(2, 3, 12, 3);
+  b.attdef("T", 5, 4, { height: 2.5, default: "x", rotation_deg: 15 });
+  b.attdef("U", -1, -2, { height: 1, default: "dflt" });
+}, { base_point: [2, 3] });
+d.insert("B", 10, 10, { scale_x: -1, scale_y: 1, attrs: { T: "", U: "short" } });
+d.insert("B", 20, -10, { scale_x: -2, scale_y: 3, rotation_deg: 90, attrs: { T: "图号A", U: "b" } });
+d.insert("B", 1e6, -1e6, { scale_x: -1e4, scale_y: 1e4, rotation_deg: 181, attrs: { T: "W".repeat(255), U: "c" } });
+d.insert("B", -5, 5, { scale_x: -1e-3, scale_y: 1e-3, attrs: { T: "tiny" } });
+d.save("source.dxf");
+"#;
+
+#[test]
+fn reflected_readable_attributes_replay_with_their_own_values() {
+    let ws = workspace();
+    eval(ws.path(), VALUE_SOURCE);
+    let dec = decompile(ws.path());
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], false, "{report}");
+    assert!(report["skipped_by_type"].get(LOSS).is_none(), "{report}");
+    assert!(report["skipped_by_type"].get("Insert(attributes)").is_none(), "{report}");
+    replay(ws.path(), &dec);
+    let (src, copy) = (attribs(ws.path(), "source.dxf"), attribs(ws.path(), "copy.dxf"));
+    // Eight ATTRIBs; the empty one has no text to list.
+    assert_eq!(src.len(), 7);
+    // The tag the source left to its default replays as that default.
+    assert!(src.iter().any(|r| r.0 == "dflt"));
+    same_rows(&src, &copy);
+}
+
+#[test]
+fn reflected_readable_attributes_retyped_in_place_are_reported_by_advance() {
+    let ws = workspace();
+    eval(ws.path(), VALUE_SOURCE);
+    // Retyped without moving: replay starts the new value one advance of its
+    // own back, so only a value of another advance comes back elsewhere.
+    retype_attrib(ws.path(), "c", "");
+    retype_attrib(ws.path(), "short", "longer text");
+    retype_attrib(ws.path(), "b", "c");
+    let dec = decompile(ws.path());
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], true, "{report}");
+    assert_eq!(report["skipped_by_type"][LOSS], 2, "{report}");
+    assert_eq!(report["replayable"], true, "{report}");
+    let code = dec["code"].as_str().unwrap();
+    for value in ["\"U\":\"c\"", "\"U\":\"longer text\"", "\"U\":\"\""] {
+        assert!(code.contains(value), "missing {value} in {code}");
+    }
 }

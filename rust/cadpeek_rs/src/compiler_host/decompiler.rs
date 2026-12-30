@@ -1912,13 +1912,16 @@ enum AttribReplay {
 }
 
 /// Replays `attach` for `ins` as the emitted call writes it. `attrs` carries
-/// values only, so replay re-derives every ATTRIB from each emitted ATTDEF and
-/// the INSERT transform (`drawing::derived_attribute`); an instance moved by
-/// grips, mirrored under another MIRRTEXT or restyled apart from its
-/// definition comes back reset (#1013). `attach` derives one ATTRIB per
+/// values only, so replay re-derives every ATTRIB from each emitted ATTDEF,
+/// the INSERT transform and the emitted value (`drawing::derived_attribute`);
+/// an instance moved by grips, mirrored under another MIRRTEXT or restyled
+/// apart from its definition comes back reset (#1013). The value is part of
+/// the derivation: a reflection that keeps text readable shifts the start
+/// point by the text's own advance width. `attach` derives one ATTRIB per
 /// ATTDEF, so a frame any ATTDEF cannot take refuses the whole INSERT.
 fn attributes_replay(
     ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
     block_key: &str,
     at: [f64; 2],
     rot_deg: f64,
@@ -1934,9 +1937,14 @@ fn attributes_replay(
     )
     .with_scale(scale[0], scale[1], 1.0)
     .with_rotation(rot_deg.rem_euclid(360.0).to_radians());
+    // `attach` takes each ATTDEF's value from `attrs` by tag, case-blind, and
+    // falls back to the definition's default for a tag `attrs` leaves out.
+    let values: HashMap<String, &str> =
+        attrs.iter().map(|(tag, value)| (tag.to_ascii_uppercase(), value.as_str())).collect();
     let mut derived = BTreeMap::new();
     for (tag, d) in defs {
-        match crate::drawing::derived_attribute(d, None, base, &replayed, ctx.replay_mirror_text) {
+        let value = values.get(tag.as_str()).map(|v| (*v).to_owned());
+        match crate::drawing::derived_attribute(d, value, base, &replayed, ctx.replay_mirror_text) {
             Ok(attr) => {
                 derived.insert(tag.as_str(), attr);
             }
@@ -2094,7 +2102,7 @@ fn emit_insert_or_skip(
                 .get(&block_key)
                 .is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)));
         let replay = if can_attach {
-            attributes_replay(ins, &block_key, [x, y], rot_deg, [sx, sy], ctx)
+            attributes_replay(ins, &attrs, &block_key, [x, y], rot_deg, [sx, sy], ctx)
         } else {
             AttribReplay::Refused
         };

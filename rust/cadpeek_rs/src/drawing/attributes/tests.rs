@@ -3,6 +3,10 @@ use crate::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{entities::AttributeDefinition, tables::BlockRecord, DwgReader, DxfReader};
 
 fn placed(sx: f64, sy: f64, degrees: f64, mirror: bool) -> AttributeEntity {
+    placed_value(sx, sy, degrees, mirror, Values::new())
+}
+
+fn placed_value(sx: f64, sy: f64, degrees: f64, mirror: bool, values: Values) -> AttributeEntity {
     let mut doc = CadDocument::new();
     doc.header.mirror_text = mirror;
     let mut block = BlockRecord::new("PART");
@@ -19,7 +23,7 @@ fn placed(sx: f64, sy: f64, degrees: f64, mirror: bool) -> AttributeEntity {
     let mut ins = Insert::new("PART", Vector3::new(20., 30., 0.))
         .with_scale(sx, sy, 1.)
         .with_rotation(std::f64::consts::FRAC_PI_2);
-    attach(&mut doc, &mut ins, Values::new()).unwrap();
+    attach(&mut doc, &mut ins, values).unwrap();
     ins.attributes.remove(0)
 }
 
@@ -187,6 +191,59 @@ fn derived_attribute_is_what_attach_places_under_either_mirrtext() {
             }
         }
     }
+}
+
+// A reflection that keeps text readable (MIRRTEXT=0) moves the start point
+// back by the text's own advance, so the value is part of what `attach`
+// places. Decompile derives with the value replay passes (#1013).
+#[test]
+fn derived_attribute_places_the_value_attach_places() {
+    let wide = "W".repeat(255);
+    let values = ["", "A", "x", "图号A", wide.as_str()];
+    for mirror in [false, true] {
+        for (sx, sy) in [(-2., 0.5), (-1., 1.), (-1e4, 1e-3), (-1e-3, 1e4), (2., -0.5), (-2., -0.5)] {
+            for degrees in [0., 90., 271.] {
+                for value in values {
+                    let given = Values::from([("id".to_owned(), value.to_owned())]);
+                    let attached = placed_value(sx, sy, degrees, mirror, given);
+                    let ins = Insert::new("PART", Vector3::new(20., 30., 0.))
+                        .with_scale(sx, sy, 1.)
+                        .with_rotation(std::f64::consts::FRAC_PI_2);
+                    let derived = derived_attribute(
+                        &part_definition(degrees),
+                        Some(value.to_owned()),
+                        Vector3::ZERO,
+                        &ins,
+                        mirror,
+                    )
+                    .unwrap();
+                    let case = format!("{value:?} at scale ({sx}, {sy}), {degrees} deg, MIRRTEXT={mirror}");
+                    assert_eq!(derived.value, value, "{case}");
+                    assert_eq!(derived.insertion_point, attached.insertion_point, "{case}");
+                    assert_eq!(derived.alignment_point, attached.alignment_point, "{case}");
+                    assert_eq!(derived.rotation, attached.rotation, "{case}");
+                }
+            }
+        }
+    }
+    // The advance only moves a readable text reflected across its baseline
+    // direction; a glyph reflection or a reflection along it keeps the start.
+    let start = |sx: f64, sy: f64, mirror: bool, value: &str| {
+        let ins = Insert::new("PART", Vector3::new(20., 30., 0.)).with_scale(sx, sy, 1.);
+        derived_attribute(&part_definition(0.), Some(value.into()), Vector3::ZERO, &ins, mirror)
+            .unwrap()
+            .insertion_point
+    };
+    assert_ne!(start(-2., 0.5, false, "A"), start(-2., 0.5, false, "AAAA"));
+    assert_ne!(start(-2., 0.5, false, ""), start(-2., 0.5, false, "A"));
+    assert_eq!(start(-2., 0.5, true, "A"), start(-2., 0.5, true, "AAAA"));
+    assert_eq!(start(2., -0.5, false, "A"), start(2., -0.5, false, "AAAA"));
+    assert_eq!(start(2., 0.5, false, "A"), start(2., 0.5, false, "AAAA"));
+    // With no value `attach` places the definition's default.
+    let ins = Insert::new("PART", Vector3::ZERO).with_scale(-2., 0.5, 1.);
+    let default = derived_attribute(&part_definition(0.), None, Vector3::ZERO, &ins, false).unwrap();
+    let given = derived_attribute(&part_definition(0.), Some("A".into()), Vector3::ZERO, &ins, false).unwrap();
+    assert_eq!(default.insertion_point, given.insertion_point);
 }
 
 #[test]
