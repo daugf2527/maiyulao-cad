@@ -202,6 +202,12 @@ fn families_are_closed() {
     assert_eq!(ReasonCode::HatchPathLimit.family().as_str(), "budget");
     assert_eq!(ReasonCode::MaxFilesTruncated.family().as_str(), "pagination");
     assert_eq!(ReasonCode::CanonicalUnresolvedClip.family().as_str(), "topology");
+    assert_eq!(ReasonCode::VirtualRoomsStep1BudgetExceeded.family().as_str(), "budget");
+    assert_eq!(ReasonCode::VirtualRoomsFaceClipCapSkipped.family().as_str(), "budget");
+    assert_eq!(ReasonCode::VirtualRoomsAmbiguousCompoundNames.family().as_str(), "semantic");
+    assert_eq!(ReasonCode::VirtualRoomsGeometryContractInvalid.family().as_str(), "topology");
+    assert_eq!(ReasonCode::VirtualRoomsUnprojectedTarchExcluded.family().as_str(), "unsupported");
+    assert_eq!(ReasonCode::VirtualRoomsExtractionFailed.family().as_str(), "other");
     assert_eq!(ReasonCode::Unclassified.family().as_str(), "other");
 }
 
@@ -370,6 +376,15 @@ fn classify_known_templates() {
         ("wide_dash_cut_budget", "wide_dash_cut_budget"),
         ("wide_dash_pattern_unresolved", "wide_dash_pattern_unresolved"),
         ("hatch_path_limit(2)", "hatch_path_limit"),
+        (
+            "virtual_rooms_face_clip_cap_skipped(skipped=1,max_clips=140,cap=128)",
+            "virtual_rooms_face_clip_cap_skipped",
+        ),
+        (
+            "virtual_rooms_extraction_failed(layout Model: loop budget (a=1))",
+            "virtual_rooms_extraction_failed",
+        ),
+        ("virtual_rooms_unprojected_tarch_excluded", "virtual_rooms_unprojected_tarch_excluded"),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
@@ -390,6 +405,10 @@ fn classify_unknown_is_unclassified() {
         "frame_x_jpg_export_failed",
         "Missing_Xrefs(2)",
         "hatch_path_limit_extra(2)",
+        "virtual_rooms_step1_budget_exceeded_extra(checks=1)",
+        "virtual_rooms_extraction(failed)",
+        "Virtual_Rooms_Extraction_Failed(io)",
+        "virtual_rooms_(1)",
         "top1_text_height",
     ] {
         assert_eq!(classify(raw), ReasonCode::Unclassified, "{raw:?}");
@@ -468,4 +487,25 @@ fn virtual_room_diagnostics_are_registered_in_both_directions() {
         assert!(emitted.contains(code), "missing room diagnostic: {code}");
     }
     assert_eq!(classify("virtual_rooms_new_unknown(limit=1)"), ReasonCode::Unclassified);
+}
+
+/// 端到端：`degraded_hints` 对房间原因给出登记码与登记文案，未登记的同前缀原因仍落到兜底。
+#[test]
+fn virtual_room_reasons_surface_in_degraded_hints() {
+    let reasons = [
+        serde_json::json!("virtual_rooms_face_clip_cap_skipped(skipped=1,max_clips=140,cap=128)"),
+        serde_json::json!("virtual_rooms_geometry_contract_invalid(rooms=2)"),
+        serde_json::json!("virtual_rooms_new_unknown(limit=1)"),
+    ];
+    let hints = _rust_core::agent_hints::degraded_hints(&reasons);
+    let expected = [
+        ReasonCode::VirtualRoomsFaceClipCapSkipped,
+        ReasonCode::VirtualRoomsGeometryContractInvalid,
+        ReasonCode::Unclassified,
+    ];
+    assert_eq!(hints.len(), expected.len());
+    for (hint, code) in hints.iter().zip(expected) {
+        assert_eq!(hint["reason_code"], code.as_str());
+        assert_eq!(hint["message"], code.message());
+    }
 }
