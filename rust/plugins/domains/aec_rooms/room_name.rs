@@ -66,12 +66,32 @@ fn is_quantity(value: &str, tags: &[&str], tag_required: bool) -> bool {
         return false;
     }
     let n = tagged.unwrap_or(value).trim_start();
-    let n = n.strip_prefix([':', '：', '=']).unwrap_or(n).trim();
+    is_plain_number(n.strip_prefix([':', '：', '=']).unwrap_or(n).trim())
+}
+
+/// A plain decimal (`24`, `18.5`, `12,5`) or a thousands-grouped value (`1,234.5`,
+/// `1.234,5`, `12,345`). Groups of three follow a 1–3 digit lead without a leading
+/// zero and share one separator; the decimal mark, if any, is the other one. This is
+/// the grouping `cad_kernel::format_units::parse_claimed_area_m2` reads, held to whole
+/// tokens so `1.2.3` or `1,234,5` never pass as a quantity.
+fn is_plain_number(n: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match n.split_once(['.', ',']) {
-        Some((a, b)) => digits(a) && digits(b),
-        None => digits(n),
+        None => return digits(n),
+        Some((a, b)) if digits(a) && digits(b) => return true,
+        Some(_) => {}
     }
+    [(',', '.'), ('.', ',')].into_iter().any(|(group, mark)| {
+        let (int, frac) = n.split_once(mark).unwrap_or((n, "0"));
+        let mut groups = int.split(group);
+        let lead = groups.next().unwrap_or_default();
+        int.contains(group)
+            && (1..=3).contains(&lead.len())
+            && digits(lead)
+            && !lead.starts_with('0')
+            && groups.all(|g| g.len() == 3 && digits(g))
+            && digits(frac)
+    })
 }
 
 #[cfg(test)]
@@ -96,6 +116,11 @@ mod tests {
             ("主卧室\n面积 24.5 平方米", "主卧室"),
             ("OFFICE 101\nS=18.5m2\nH=2700mm", "OFFICE 101"),
             ("会议室\n层高3.0m\n净高: 2.7 M", "会议室"),
+            // Thousands grouping in either convention is still one quantity.
+            ("OFFICE 101\n1,234.5㎡", "OFFICE 101"),
+            ("主卧室\n面积 1.234,5 M²", "主卧室"),
+            ("OFFICE 101\nS=12,345,678 m2\nH=3,000mm", "OFFICE 101"),
+            ("会议室\n层高 1.200.000 MM", "会议室"),
         ] {
             let rt = label(text);
             assert_eq!(rt.name(), name);
@@ -117,6 +142,11 @@ mod tests {
         for text in [
             "OFFICE\n3m", "OFFICE\n面积::24㎡", "OFFICE\n约24㎡", "OFFICE\n面积24m",
             "OFFICE\nH=24㎡", "OFFICE\nS=2700mm", "OFFICE\n层高=",
+            // Malformed grouping: mixed or misplaced separators, short or long groups,
+            // a zero-led group, a dangling mark.
+            "OFFICE\n1,234,5㎡", "OFFICE\n1.234.5㎡", "OFFICE\n1,234.5.6㎡",
+            "OFFICE\n1,23,456㎡", "OFFICE\n1,2345,678㎡", "OFFICE\n01,234.5㎡",
+            "OFFICE\n1,234.㎡", "OFFICE\n,234㎡", "OFFICE\n1234,567.8㎡",
         ] {
             assert_eq!(label(text).name(), text, "{text}");
         }
