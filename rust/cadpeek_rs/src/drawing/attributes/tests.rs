@@ -209,6 +209,38 @@ fn right_attribute_far_from_the_origin_keeps_full_precision() {
 }
 
 #[test]
+fn attribute_with_an_unusable_group_11_keeps_the_start_readers_draw_932() {
+    // A finite XY over a non-finite elevation is not a group 11 the readers place the
+    // text by (`AttribPlacement::anchors_at_alignment_point`): they draw from group 10,
+    // so a new value must not move that start along the baseline.
+    let doc = CadDocument::new();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (h, v) in [
+            (HorizontalAlignment::Right, VerticalAlignment::Baseline),
+            (HorizontalAlignment::Center, VerticalAlignment::Baseline),
+            (HorizontalAlignment::Middle, VerticalAlignment::Top),
+        ] {
+            let mut a = AttributeEntity::simple("TAG", "AA");
+            a.set_alignment(h, v);
+            a.insertion_point = Vector3::new(-16., 0., 0.);
+            a.alignment_point = Vector3::new(0., 0., bad);
+            assert_eq!(anchor_fraction(&a), None, "{h:?} {v:?} {bad}");
+            replace_value(&doc, &mut a, "AAAA".into(), None);
+            assert_eq!(a.insertion_point, Vector3::new(-16., 0., 0.), "{h:?} {v:?} {bad}");
+            assert_eq!(a.value, "AAAA");
+        }
+    }
+    // The same point with a finite elevation is the anchor, so the start does move.
+    let mut a = AttributeEntity::simple("TAG", "AA");
+    a.set_alignment(HorizontalAlignment::Right, VerticalAlignment::Baseline);
+    a.insertion_point = Vector3::new(-16., 0., 0.);
+    a.alignment_point = Vector3::ZERO;
+    assert_eq!(anchor_fraction(&a).map(|j| j.align_x), Some(1.));
+    replace_value(&doc, &mut a, "AAAA".into(), None);
+    assert!(near(a.insertion_point, Vector3::new(-32., 0., 0.)), "{:?}", a.insertion_point);
+}
+
+#[test]
 fn centered_attribute_rotates_along_the_text_baseline_only() {
     let doc = CadDocument::new();
     let mut a = AttributeEntity::simple("TAG", "AA");

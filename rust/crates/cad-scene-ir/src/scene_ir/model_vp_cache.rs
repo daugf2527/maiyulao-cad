@@ -838,20 +838,22 @@ fn conservative_justified_text_bounds(
         return ConservativeBounds::Unbounded;
     }
     // Group 11 is part of the text whenever the justification stores it (the anchor,
-    // or the end of an Aligned/Fit baseline), including at the block origin. Scene
-    // geometry anchors at any finite XY there, so a non-finite elevation leaves the
-    // text unbounded rather than dropping the point it is drawn at.
-    if text.justification().stores_alignment_point
-        && text.alignment_point.x.is_finite()
-        && text.alignment_point.y.is_finite()
-    {
-        let (ax, ay) = ocs.apply_xyz_xy(
-            text.alignment_point.x,
-            text.alignment_point.y,
-            text.alignment_point.z,
-        );
-        if !extend_bb(&mut bb, ax, ay) {
-            return ConservativeBounds::Unbounded;
+    // or the end of an Aligned/Fit baseline), including at the block origin. An anchor
+    // with a non-finite elevation is not drawn: scene geometry falls back to group 10
+    // (`AttribPlacement::anchor_ocs`), which the box already holds. Aligned and Fit
+    // still take their span from its finite XY, so that text stays unbounded.
+    let justification = text.justification();
+    let g11 = text.alignment_point;
+    if justification.stores_alignment_point && g11.x.is_finite() && g11.y.is_finite() {
+        if !g11.z.is_finite() {
+            if !justification.anchor_is_alignment_point {
+                return ConservativeBounds::Unbounded;
+            }
+        } else {
+            let (ax, ay) = ocs.apply_xyz_xy(g11.x, g11.y, g11.z);
+            if !extend_bb(&mut bb, ax, ay) {
+                return ConservativeBounds::Unbounded;
+            }
         }
     }
     let h = text.height.abs();
@@ -2646,12 +2648,35 @@ mod bounds_3d_tests {
             att.alignment_point = Vector3::new(bad, 0.0, 0.0);
             assert!(!contains_origin(&att), "{bad}");
         }
-        // A non-finite elevation under a drawn anchor must never be culled.
-        att.alignment_point = Vector3::new(0.0, 0.0, f64::NAN);
-        assert_eq!(
-            conservative_attrib_bounds(&att, &Mat4::IDENTITY),
-            ConservativeBounds::Unbounded
-        );
+        // A non-finite elevation makes group 11 unusable as the anchor: scene geometry
+        // draws from group 10 (`AttribPlacement::anchor_ocs`), so the box holds group 10
+        // and not the origin. Aligned and Fit still span to the finite XY of group 11,
+        // so those are never culled.
+        let holds_group_10 = |b: ConservativeBounds| match b {
+            ConservativeBounds::Finite([x0, y0, x1, y1]) => {
+                x0 <= 1e6 && 1e6 <= x1 && y0 <= -1e6 && -1e6 <= y1
+            }
+            other => panic!("expected finite bounds, got {other:?}"),
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            att.alignment_point = Vector3::new(0.0, 0.0, bad);
+            for (h, v) in [(H::Right, V::Baseline), (H::Center, V::Middle), (H::Left, V::Top)] {
+                att.set_alignment(h, v);
+                assert!(
+                    holds_group_10(conservative_attrib_bounds(&att, &Mat4::IDENTITY)),
+                    "{h:?} {v:?} {bad}"
+                );
+                assert!(!contains_origin(&att), "{h:?} {v:?} {bad}");
+            }
+            for h in [H::Aligned, H::Fit] {
+                att.set_alignment(h, V::Baseline);
+                assert_eq!(
+                    conservative_attrib_bounds(&att, &Mat4::IDENTITY),
+                    ConservativeBounds::Unbounded,
+                    "{h:?} {bad}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2699,10 +2724,22 @@ mod bounds_3d_tests {
             att.set_alignment(h, v);
             assert_eq!(bounds(&def), conservative_attrib_bounds(&att, &Mat4::IDENTITY));
         }
-        // A non-finite elevation under the drawn anchor, or a non-finite height, is never culled.
+        // A non-finite elevation makes group 11 unusable as the anchor: the ATTDEF is
+        // drawn from group 10, so the box holds group 10 and not the origin. An Aligned
+        // ATTDEF still spans to the finite XY of group 11 and is never culled.
         def.set_alignment(H::Center, V::Baseline);
         def.alignment_point = Vector3::new(0.0, 0.0, f64::INFINITY);
+        match bounds(&def) {
+            ConservativeBounds::Finite([x0, y0, x1, y1]) => {
+                assert!(x0 <= 1e6 && 1e6 <= x1 && y0 <= -1e6 && -1e6 <= y1, "{x0} {y0} {x1} {y1}")
+            }
+            other => panic!("expected finite bounds, got {other:?}"),
+        }
+        assert!(!contains_origin(&def));
+        def.set_alignment(H::Aligned, V::Baseline);
         assert_eq!(bounds(&def), ConservativeBounds::Unbounded);
+        // A non-finite height is never culled.
+        def.set_alignment(H::Center, V::Baseline);
         def.alignment_point = Vector3::ZERO;
         def.height = f64::NAN;
         assert_eq!(bounds(&def), ConservativeBounds::Unbounded);

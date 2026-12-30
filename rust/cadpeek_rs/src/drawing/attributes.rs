@@ -7,7 +7,7 @@ use acadrust::{
     objects::ObjectType,
     CadDocument, EntityType, Handle, Vector3,
 };
-use crate::geometry_core::{attrib_justification, AttribJustification};
+use crate::geometry_core::{attrib_justification, AttribJustification, AttribPlacement};
 use std::collections::{BTreeMap, HashSet};
 
 #[cfg(test)]
@@ -51,8 +51,12 @@ pub(super) fn fresh_identity(doc: &mut CadDocument, ins: &mut Insert) {
 /// at any height, and Aligned (3) and Fit (5) change height or width factor
 /// instead, so none of those has a start to shift when only the value changes.
 fn anchor_fraction(attr: &AttributeEntity) -> Option<AttribJustification> {
-    let justification = attrib_justification(attr.horizontal_alignment, attr.vertical_alignment);
-    (justification.anchor_is_alignment_point && justification.align_x > 0.)
+    // The readers' own test (`AttribPlacement::anchors_at_alignment_point`): a group 11
+    // they cannot use, a non-finite elevation included, leaves the text at group 10,
+    // so the edit keeps that start rather than shift the text it draws.
+    let placement = AttribPlacement::from(attr);
+    let justification = placement.justification();
+    (placement.anchors_at_alignment_point() && justification.align_x > 0.)
         .then_some(justification)
 }
 

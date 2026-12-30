@@ -3844,21 +3844,23 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let justification = crate::geometry_core::attrib_justification(
-            label.horizontal_alignment,
-            label.vertical_alignment,
-        );
+        // The anchor comes from the one placement scene geometry, inspect and the
+        // title-block join read (`AttribPlacement::anchor_xy`), so the preview never
+        // keeps its own copy of when group 11 is usable.
+        let placement = crate::geometry_core::AttribPlacement {
+            insertion_point: label.insertion_point,
+            alignment_point: label.alignment_point,
+            normal: label.normal,
+            height: label.height,
+            rotation: label.rotation,
+            width_factor: label.width_factor,
+            horizontal: label.horizontal_alignment,
+            vertical: label.vertical_alignment,
+        };
+        let justification = placement.justification();
         let align_x = justification.align_x as f32;
         let align_y = justification.align_y as f32;
-        let ap_ok = justification.anchor_is_alignment_point
-            && label.alignment_point.x.is_finite()
-            && label.alignment_point.y.is_finite();
-        let pt = if ap_ok {
-            label.alignment_point
-        } else {
-            label.insertion_point
-        };
-        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
+        let (ox, oy) = placement.anchor_xy();
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
         let (rotation_rad, baseline) = readable_text_rot_wcs(label.rotation, label.normal, &mat);
@@ -8384,25 +8386,36 @@ mod tests {
     fn anchored_attribute_with_a_non_finite_group_11_draws_from_group_10_932() {
         let doc = CadDocument::new();
         let transform = Mat4::translation(100., 200., 0.);
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut ctx = test_context(&doc);
-            let walk = WalkCtx {
-                mat: &transform,
-                parent_color: ResolvedColor::Aci(7),
-                parent_lt: "continuous",
-                parent_layer: "0",
-                clip_id: None,
-                depth: 1,
-            };
-            let mut att = AttributeEntity::simple("TAG", "AAAA");
-            att.set_alignment(AttHAlign::Right, AttVAlign::Baseline);
-            att.insertion_point = Vector3::new(-16., -5., 0.);
-            att.alignment_point = Vector3::new(bad, 0., 0.);
-            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
-            let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
-                panic!("expected a single attribute label for {bad}");
-            };
-            assert_eq!(label.anchor_world, [84., 195.], "{bad}");
+        // A finite XY over a non-finite elevation is just as unusable: the OCS mapping
+        // multiplies Z by 0, which keeps a NaN, so it would leave the label at NaN.
+        let bad_points = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .flat_map(|bad| [Vector3::new(bad, 0., 0.), Vector3::new(0., 0., bad)]);
+        for bad in bad_points {
+            for (h, v) in [
+                (AttHAlign::Right, AttVAlign::Baseline),
+                (AttHAlign::Middle, AttVAlign::Top),
+                (AttHAlign::Left, AttVAlign::Bottom),
+            ] {
+                let mut ctx = test_context(&doc);
+                let walk = WalkCtx {
+                    mat: &transform,
+                    parent_color: ResolvedColor::Aci(7),
+                    parent_lt: "continuous",
+                    parent_layer: "0",
+                    clip_id: None,
+                    depth: 1,
+                };
+                let mut att = AttributeEntity::simple("TAG", "AAAA");
+                att.set_alignment(h, v);
+                att.insertion_point = Vector3::new(-16., -5., 0.);
+                att.alignment_point = bad;
+                ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut Vec::new());
+                let [RichPrimitive::PositionedText(label)] = ctx.primitives.as_slice() else {
+                    panic!("expected a single attribute label for {h:?} {v:?} {bad:?}");
+                };
+                assert_eq!(label.anchor_world, [84., 195.], "{h:?} {v:?} {bad:?}");
+            }
         }
     }
 

@@ -3942,6 +3942,15 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("{bad}: falls back to group 10"));
             assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]), "{bad}");
+            // So is a finite XY over a non-finite elevation: joining at it would turn the
+            // whole candidate's position NaN and lose the title block.
+            let tb = justified_title_block_932(|att| {
+                att.set_alignment(H::Right, V::Baseline);
+                att.insertion_point = Vector3::new(1050.0, 10.0, 0.0);
+                att.alignment_point = Vector3::new(-9_000.0, -9_000.0, bad);
+            })
+            .unwrap_or_else(|| panic!("z {bad}: falls back to group 10"));
+            assert_eq!(tb.attribute_bbox, Some([1020.0, 5.0, 1050.0, 10.0]), "z {bad}");
         }
         // Group 11 really drives the join: a Right ATTRIB anchored outside the sheet is
         // rejected even though its stale group 10 lies inside it.

@@ -896,15 +896,28 @@ impl AttribPlacement {
         attrib_justification(self.horizontal, self.vertical)
     }
 
+    /// Whether the text is placed by group 11: the justification anchors it there and
+    /// all three coordinates are finite. Every reader and `cad.edit` decide by this, so
+    /// a group 11 one of them cannot use is never the anchor for another.
+    pub fn anchors_at_alignment_point(&self) -> bool {
+        let p = self.alignment_point;
+        self.justification().anchor_is_alignment_point
+            && p.x.is_finite()
+            && p.y.is_finite()
+            && p.z.is_finite()
+    }
+
     /// The effective anchor in the entity's OCS, elevation included: a finite group 11
     /// whenever the justification places the text by it, at the block origin too; group
     /// 10 otherwise. Callers that map it through a full 3D transform (an INSERT cell)
     /// keep the elevation [`Self::anchor_xy`] folds in.
+    ///
+    /// Group 11 is usable only when all three coordinates are finite: every OCS and
+    /// INSERT mapping multiplies the elevation (by 0 for an upright OCS, which keeps a
+    /// NaN), so a non-finite group 11 Z would turn the anchor itself non-finite and drop
+    /// the text, where the DXF fallback is group 10.
     pub fn anchor_ocs(&self) -> acadrust::Vector3 {
-        let use_align = self.justification().anchor_is_alignment_point
-            && self.alignment_point.x.is_finite()
-            && self.alignment_point.y.is_finite();
-        if use_align {
+        if self.anchors_at_alignment_point() {
             self.alignment_point
         } else {
             self.insertion_point
@@ -4019,7 +4032,20 @@ mod attrib_justification_tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             att.alignment_point = Vector3::new(0.0, bad, 0.0);
             assert!(same(attrib_anchor_xy(&att), (-16.0, -5.0)), "{bad}");
+            // So is a finite XY over a non-finite elevation: the upright OCS multiplies
+            // Z by 0, which keeps a NaN, so using it would drop the text altogether.
+            att.alignment_point = Vector3::new(0.0, 0.0, bad);
+            for (h, v) in [(H::Right, V::Baseline), (H::Middle, V::Top), (H::Left, V::Bottom)] {
+                att.set_alignment(h, v);
+                assert_eq!(AttribPlacement::from(&att).anchor_ocs(), att.insertion_point);
+                assert!(same(attrib_anchor_xy(&att), (-16.0, -5.0)), "{h:?} {v:?} z {bad}");
+            }
+            att.set_alignment(H::Right, V::Baseline);
         }
+        // A finite elevation keeps group 11 as the anchor, elevation included.
+        att.alignment_point = Vector3::new(3.0, 4.0, -7.5);
+        assert_eq!(AttribPlacement::from(&att).anchor_ocs(), Vector3::new(3.0, 4.0, -7.5));
+        assert!(same(attrib_anchor_xy(&att), (3.0, 4.0)));
     }
 
     #[test]
@@ -4093,6 +4119,13 @@ mod attrib_justification_tests {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             def.alignment_point = Vector3::new(bad, 0.0, 0.0);
             assert!(same(attdef_anchor_xy(&def), (-1e6, 1e6)), "{bad}");
+            // A non-finite elevation under a finite XY is just as unusable, and the box
+            // is then laid out from group 10 like the anchor.
+            def.alignment_point = Vector3::new(0.0, 0.0, bad);
+            assert!(same(attdef_anchor_xy(&def), (-1e6, 1e6)), "z {bad}");
+            let c = attdef_visual_corners_2d(&def, "AAAA").expect("fallback corners");
+            assert!(c.iter().all(|(x, y)| x.is_finite() && y.is_finite()), "{c:?}");
+            assert!(same((c[0].0 + c[1].0, c[0].1), (-2e6, 1e6)), "{c:?}");
         }
         // Blank text has no box.
         assert_eq!(attdef_visual_corners_2d(&def, " \t"), None);
