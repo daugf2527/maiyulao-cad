@@ -1429,9 +1429,10 @@ pub fn paperspace_measure_with_opts(
         _ => None,
     };
     let mut combined_degraded_reasons = std::mem::take(&mut paper_summary.degraded_reasons);
-    for vp in &viewport_entries {
-        merge_viewport_reasons(&mut combined_degraded_reasons, &vp.degraded_reasons);
-    }
+    merge_viewport_reasons(
+        &mut combined_degraded_reasons,
+        viewport_entries.iter().map(|vp| vp.degraded_reasons.as_slice()),
+    );
     if any_vp_noding_degraded
         && !combined_degraded_reasons
             .iter()
@@ -1870,22 +1871,46 @@ fn counted_reason_name(reason: &str) -> Option<&str> {
         .then_some(name)
 }
 
-/// Fold one viewport's reasons into the layout's reasons.
+/// Fold every viewport's reasons into the layout's reasons.
 ///
 /// The paper scene walks the ModelSpace once per viewport, so its counted reasons
 /// (`unresolved_block_refs(N)`, `missing_xrefs(N)`, `block_cycle_refs(N)`, ...) already total
 /// every viewport. A viewport's model region reports the same kind with the count of a single
 /// ModelSpace walk; adding it beside the layout's total would publish two different counts for
-/// one cause. A counted kind the layout lacks, and every other reason, is still added once.
-fn merge_viewport_reasons(layout: &mut Vec<String>, viewport: &[String]) {
-    for reason in viewport {
-        let covered = match counted_reason_name(reason) {
-            Some(name) => layout.iter().any(|r| counted_reason_name(r) == Some(name)),
-            None => layout.contains(reason),
-        };
-        if !covered {
-            layout.push(reason.clone());
+/// one cause, so the layout's count wins. A counted kind the layout lacks is summed over all
+/// viewports, matching that per-viewport-walk total, and published once at the position it
+/// first appeared. Every other reason is added once.
+fn merge_viewport_reasons<'a>(
+    layout: &mut Vec<String>,
+    viewports: impl IntoIterator<Item = &'a [String]>,
+) {
+    let layout_kinds: std::collections::HashSet<String> = layout
+        .iter()
+        .filter_map(|r| counted_reason_name(r).map(str::to_owned))
+        .collect();
+    // Viewport-only counted kind -> (index in `layout`, running total).
+    let mut summed: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    for reason in viewports.into_iter().flatten() {
+        match counted_reason_name(reason) {
+            Some(name) if layout_kinds.contains(name) => {}
+            Some(name) => {
+                // `counted_reason_name` admits only ASCII digits, so a failed parse is overflow.
+                let count = reason[name.len() + 1..reason.len() - 1]
+                    .parse::<usize>()
+                    .unwrap_or(usize::MAX);
+                if let Some((_, total)) = summed.get_mut(name) {
+                    *total = total.saturating_add(count);
+                } else {
+                    summed.insert(name.to_owned(), (layout.len(), count));
+                    layout.push(String::new());
+                }
+            }
+            None if layout.contains(reason) => {}
+            None => layout.push(reason.clone()),
         }
+    }
+    for (name, (index, total)) in summed {
+        layout[index] = format!("{name}({total})");
     }
 }
 
@@ -1940,24 +1965,65 @@ mod tests {
             "block_cycle_refs(1)".to_string(),
             "unresolved_curve_containment".to_string(),
         ];
-        merge_viewport_reasons(&mut layout, &first);
-        merge_viewport_reasons(&mut layout, &first);
-        merge_viewport_reasons(&mut layout, &["block_cycle_refs(3)".to_string()]);
+        let third = ["block_cycle_refs(3)".to_string()];
+        merge_viewport_reasons(&mut layout, [&first[..], &first[..], &third[..]]);
+        // The layout's counted kinds keep its own totals; a kind only the viewports report is
+        // summed over every viewport (1 + 1 + 3), never just the first viewport's count.
         assert_eq!(
             layout,
             [
                 "unresolved_block_refs(2)",
                 "missing_xrefs(4)",
-                "block_cycle_refs(1)",
+                "block_cycle_refs(5)",
                 "unresolved_curve_containment",
             ],
         );
 
-        // Nothing from the paper scene: the viewport's own reasons are published once.
+        // Nothing from the paper scene: a single viewport's reasons are published once as-is.
         let mut empty = Vec::new();
-        merge_viewport_reasons(&mut empty, &first);
-        merge_viewport_reasons(&mut empty, &[]);
+        merge_viewport_reasons(&mut empty, [&first[..], &[][..]]);
         assert_eq!(empty, first);
+
+        // No viewports at all leaves the layout untouched.
+        let mut untouched = vec!["unresolved_block_refs(2)".to_string()];
+        merge_viewport_reasons(&mut untouched, std::iter::empty::<&[String]>());
+        assert_eq!(untouched, ["unresolved_block_refs(2)"]);
+    }
+
+    #[test]
+    fn viewport_only_counted_kinds_sum_across_viewports_and_saturate() {
+        // Two different viewport-only kinds interleaved with plain reasons keep first-seen order.
+        let mut layout = vec!["unresolved_curve_containment".to_string()];
+        merge_viewport_reasons(
+            &mut layout,
+            [
+                &["missing_xrefs(2)".to_string(), "unresolved_curve_containment".to_string()][..],
+                &["block_cycle_refs(1)".to_string(), "missing_xrefs(3)".to_string()][..],
+                &["conic_overlay_point_budget".to_string(), "block_cycle_refs(4)".to_string()][..],
+            ],
+        );
+        assert_eq!(
+            layout,
+            [
+                "unresolved_curve_containment",
+                "missing_xrefs(5)",
+                "block_cycle_refs(5)",
+                "conic_overlay_point_budget",
+            ],
+        );
+
+        // Totals saturate instead of wrapping, and an over-long digit run counts as usize::MAX.
+        let mut huge = Vec::new();
+        let max = format!("missing_xrefs({})", usize::MAX);
+        merge_viewport_reasons(
+            &mut huge,
+            [
+                &[max.clone()][..],
+                &["missing_xrefs(7)".to_string()][..],
+                &["block_cycle_refs(99999999999999999999999999)".to_string()][..],
+            ],
+        );
+        assert_eq!(huge, [max, format!("block_cycle_refs({})", usize::MAX)]);
     }
 
     fn ensure_layer(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
