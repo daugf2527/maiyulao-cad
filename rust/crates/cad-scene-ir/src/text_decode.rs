@@ -692,11 +692,33 @@ pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 
 /// Build lowercase TextStyle name -> (width_factor, fixed_height) lookup table.
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
-    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);
     for st in doc.text_styles.iter() {
         map.insert(st.name.to_ascii_lowercase(), text_style_wf_h(st));
     }
+    alias_empty_text_style_to_standard(&mut map);
     map
+}
+
+/// DXF reads an entity whose text style name is empty (group 7 present but
+/// blank) as Standard. Lowercase-keyed style lookup tables get an `""` entry
+/// carrying Standard's value, so such TEXT/MTEXT/ATTRIB measure and render with
+/// the file's Standard instead of the no-style fallback.
+pub fn alias_empty_text_style_to_standard<V: Clone>(map: &mut HashMap<String, V>) {
+    if let Some(standard) = map.get("standard").cloned() {
+        map.entry(String::new()).or_insert(standard);
+    }
+}
+
+/// The text style table name an entity's style name refers to: DXF reads an
+/// empty (or blank) name as Standard. For direct `doc.text_styles` lookups
+/// that do not go through a map built with `alias_empty_text_style_to_standard`.
+pub fn entity_text_style_name(name: &str) -> &str {
+    if name.trim().is_empty() {
+        "Standard"
+    } else {
+        name
+    }
 }
 
 /// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
@@ -861,6 +883,42 @@ pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
             !vec3_is_valid(&o.upper_left_corner) || !vec3_is_valid(&o.lower_right_corner)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod empty_text_style_tests {
+    use super::*;
+
+    #[test]
+    fn empty_style_name_resolves_to_the_files_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.width_factor = 0.7;
+            st.height = 3.0;
+        }
+        let map = build_text_style_map(&doc);
+        assert_eq!(map.get(""), Some(&(0.7, 3.0)));
+        assert_eq!(map.get(""), map.get("standard"));
+        assert_eq!(resolve_style_wf_h(&map, "", None, 5.0, 1.0), (0.7, 5.0));
+        assert_eq!(
+            resolve_style_wf_h(&map, "", None, 5.0, 1.0),
+            resolve_style_wf_h(&map, "STANDARD", None, 5.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn empty_style_alias_needs_standard_and_never_overrides() {
+        let mut map: HashMap<String, u8> = HashMap::new();
+        map.insert("notes".into(), 1);
+        alias_empty_text_style_to_standard(&mut map);
+        assert!(!map.contains_key(""), "no Standard, no alias");
+
+        map.insert("standard".into(), 2);
+        map.insert(String::new(), 9);
+        alias_empty_text_style_to_standard(&mut map);
+        assert_eq!(map.get(""), Some(&9));
     }
 }
 

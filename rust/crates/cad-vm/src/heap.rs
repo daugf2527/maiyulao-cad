@@ -230,6 +230,12 @@ pub(super) struct Heap {
     #[serde(default)]
     constructable: BTreeSet<String>,
     #[serde(default)]
+    pub(crate) generators: BTreeMap<HeapId, super::runtime::Generator>,
+    #[serde(default)]
+    pub(crate) generator_functions: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) async_generator_functions: BTreeSet<String>,
+    #[serde(default)]
     realm_ready: bool,
     #[serde(default)]
     descriptors: BTreeMap<HeapId,BTreeMap<String,PropertyMeta>>,
@@ -326,6 +332,16 @@ impl Heap {
                 id
             };
             self.constructable.insert(key);
+        }
+        let old_gens = std::mem::take(&mut self.generator_functions);
+        for id in old_gens {
+            let key = if renamed.contains(&id) { format!("{prefix}{id}") } else { id };
+            self.generator_functions.insert(key);
+        }
+        let old_agens = std::mem::take(&mut self.async_generator_functions);
+        for id in old_agens {
+            let key = if renamed.contains(&id) { format!("{prefix}{id}") } else { id };
+            self.async_generator_functions.insert(key);
         }
     }
     pub(super) fn function_length(&self, id: &str) -> usize {
@@ -727,6 +743,13 @@ impl Heap {
             pending.extend(self.prototypes.get(&id).copied().flatten());
             pending.extend(self.method_homes.get(&id).copied());
             if let Some(VmValue::Reference(init)) = self.class_initializers.get(&id) { pending.push(*init); }
+            if let Some(generator) = self.generators.get(&id) {
+                for value in generator.roots() {
+                    if let VmValue::Reference(child) = value {
+                        pending.push(child);
+                    }
+                }
+            }
             if let Some(elements) = self.private_elements.get(&id) {
                 for element in elements.values() {
                     let values = match element {
@@ -790,6 +813,7 @@ impl Heap {
         self.array_properties.retain(|id, _| live.contains(id));
         self.frozen.retain(|id| live.contains(id));
         self.dates.retain(|id, _| live.contains(id));
+        self.generators.retain(|id, _| live.contains(id));
         self.prototypes.retain(|id,_|live.contains(id));
         self.class_constructors.retain(|id,_|live.contains(id));
         self.readonly_bindings.retain(|id,_|live.contains(id));

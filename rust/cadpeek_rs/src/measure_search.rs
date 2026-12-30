@@ -366,12 +366,11 @@ fn resolve_length_units(
     });
     let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
     let samples = scene.dim_samples_view(bounds);
-    // Samples do not carry source or occlusion metadata. Do not mix in evidence
-    // from another drawing or from hidden dimensions when resolving host units.
-    let unscoped_samples = !samples.is_empty()
+    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
+    let unscoped_samples = !include_occluded && !samples.is_empty()
         && scene.entities.iter().any(|ent| {
             ent.representation == scene_ir::spatial::Representation::Dimension
-                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+                && ent.source_document_id == 0 && ent.occluded_by_wipeout
         });
     let header = scene.units.to_meters;
     let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(

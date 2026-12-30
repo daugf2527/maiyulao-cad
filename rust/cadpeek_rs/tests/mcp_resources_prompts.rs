@@ -538,3 +538,28 @@ fn prompts_get_errors() {
     assert_eq!(*result_of(&ping, "ping"), json!({}), "ping after prompts/get errors");
     assert!(session.finish().is_empty(), "unexpected extra MCP output");
 }
+
+/// --workspace 指向文件时，mcp 与 eval 都以参数错误退出：退出码 2，stdout 为空，stderr 为完整文案
+#[test]
+fn workspace_must_be_a_directory() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/public_dwgs/lineweights.dwg"
+    );
+    let cases: [&[&str]; 2] = [
+        &["mcp", "--workspace", file],
+        &["eval", "--code", "return 1;", "--workspace", file],
+    ];
+    for args in cases {
+        let out = hermetic_cmd()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run maiyulao-cad");
+        assert_eq!(out.status.code(), Some(2), "{}", args[0]);
+        assert!(out.stdout.is_empty(), "{}", args[0]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let expected = format!("InvalidArgs: --workspace '{file}' exists and is not a directory");
+        assert!(stderr.contains(&expected), "{}: {stderr}", args[0]);
+    }
+}

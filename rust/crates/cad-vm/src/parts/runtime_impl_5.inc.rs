@@ -595,30 +595,18 @@ impl Runtime {
                             .context("missing VM locals")?
                             .insert(destination, VmValue::Number(JsNumber::new(length as f64)));
                     }
+                    Op::GeneratorStart => { self.suspend_generator_start()?; }
+                    Op::Yield { value, destination, return_target, delegated } => {
+                        let value = { let locals = self.frames.last().context("missing active frame")?.locals()?; eval(&value, locals, &mut self.heap)? };
+                        self.suspend_generator_yield(value, destination, return_target, delegated)?;
+                    }
                     Op::Await { value, destination } => {
-                        let value = {
-                            let locals = self.frames.last().context("missing active frame")?.locals()?;
-                            eval(&value, locals, &mut self.heap)?
-                        };
+                        let value = { let locals = self.frames.last().context("missing active frame")?.locals()?; eval(&value, locals, &mut self.heap)? };
                         let id = super::promise::ContinuationId(self.next_continuation);
-                        self.next_continuation = self
-                            .next_continuation
-                            .checked_add(1)
-                            .context("continuation id exhausted")?;
-                        let boundary = self
-                            .frames
-                            .iter()
-                            .rposition(|frame| frame.completion.is_some())
-                            .unwrap_or(0);
+                        self.next_continuation = self.next_continuation.checked_add(1).context("continuation id exhausted")?;
+                        let boundary = self.frames.iter().rposition(|frame| frame.completion.is_some() || frame.generator.is_some_and(|id| self.is_async_generator(id))).unwrap_or(0);
                         let frames = self.frames.split_off(boundary);
-                        self.continuations.insert(
-                            id,
-                            SuspendedCoroutine {
-                                frames,
-                                destination,
-                                at: at.clone(),
-                            },
-                        );
+                        self.continuations.insert(id, SuspendedCoroutine { frames, destination, at: at.clone() });
                         if let VmValue::Reference(promise) = value {
                             if matches!(self.heap.get(promise)?, HeapNode::Promise { .. }) {
                                 self.promises
@@ -667,21 +655,17 @@ impl Runtime {
                         } else {
                             None
                         };
-                        if let Some(promise) = frame.completion {
+                        if let Some(id) = frame.generator {
+                            self.complete_generator_return(id, value, frame.destination)?;
+                        } else if let Some(promise) = frame.completion {
                             self.resolve_async(Some(promise), value)?;
                         } else if frame.task_callback {
                             // Ignore microtask return value.
                         } else if let Some(parent) = self.frames.last_mut() {
                             if let Some(dest) = frame.destination {
-                                parent
-                                    .vm_locals
-                                    .as_mut()
-                                    .context("missing parent VM locals")?
-                                    .insert(dest, value);
+                                parent.vm_locals.as_mut().context("missing parent VM locals")?.insert(dest, value);
                             }
-                        } else {
-                            self.resolve_async(None, value)?;
-                        }
+                        } else { self.resolve_async(None, value)?; }
                         if let Some((init, receiver)) = initializer {
                             self.invoke_receiver(init, receiver, vec![], None)?;
                         }

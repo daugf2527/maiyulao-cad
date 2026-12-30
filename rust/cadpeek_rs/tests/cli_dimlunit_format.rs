@@ -243,3 +243,66 @@ fn blockless_feet_inches_dimension_query_text_matches_render() {
         "render must produce vector geometry: {svg_text:.400}"
     );
 }
+
+/// #1146: block-less decimal dimensions (`DIMLUNIT` 2 and 6) must report through `query` the
+/// text the renderer draws from the resolved DimStyle: DIMRND, DIMDEC, DIMZIN and DIMDSEP all
+/// apply, instead of a fixed 4-decimal trimmed number.
+#[test]
+fn blockless_decimal_dimension_query_text_follows_dimstyle() {
+    use acadrust::entities::{Dimension, DimensionLinear};
+    use acadrust::tables::DimStyle;
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let src = dir.path().join("blockless_decimal.dxf");
+    let mut doc = CadDocument::new();
+    // (style, DIMLUNIT, DIMDEC, DIMZIN, DIMRND, DIMDSEP, length, expected query text)
+    let cases: [(&str, i16, i16, i16, f64, i16, f64, &str); 6] = [
+        ("RND5", 2, 0, 8, 5.0, 46, 123.0, "125"),
+        ("DEC0", 2, 0, 0, 0.0, 46, 12.6, "13"),
+        ("DEC2", 2, 2, 0, 0.0, 46, 12.3456789, "12.35"),
+        ("DEC3_Z0", 2, 3, 0, 0.0, 46, 100.0, "100.000"),
+        ("COMMA", 2, 2, 0, 0.0, 44, 12.3456789, "12,35"),
+        ("WINDOWS", 6, 1, 8, 0.0, 46, 7.26, "7.3"),
+    ];
+    for (i, &(name, lunit, dec, zin, rnd, dsep, len, _)) in cases.iter().enumerate() {
+        let mut style = DimStyle::new(name);
+        style.dimlunit = lunit;
+        style.dimdec = dec;
+        style.dimzin = zin;
+        style.dimrnd = rnd;
+        style.dimdsep = dsep;
+        doc.dim_styles.add(style).unwrap();
+        let y = i as f64 * 50.0;
+        let mut d = DimensionLinear::horizontal(Vector3::new(0.0, y, 0.0), Vector3::new(len, y, 0.0));
+        d.definition_point = Vector3::new(len, y + 10.0, 0.0);
+        d.base.style_name = name.to_string();
+        doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d))))
+            .unwrap();
+    }
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+        .args(["query", src.to_str().unwrap(), "--type", "DIMENSION", "--json"])
+        .output()
+        .expect("spawn maiyulao-cad");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let q: serde_json::Value = serde_json::from_slice(&out.stdout).expect("query json");
+    let rows = q["entities"].as_array().expect("entities");
+    assert_eq!(rows.len(), cases.len(), "{q}");
+    let mut got: Vec<(f64, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["bbox"][1].as_f64().unwrap_or(0.0),
+                r["text"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let got: Vec<String> = got.into_iter().map(|(_, t)| t).collect();
+    let expected: Vec<String> = cases.iter().map(|c| c.7.to_string()).collect();
+    assert_eq!(got, expected, "query text must follow DIMRND/DIMDEC/DIMZIN/DIMDSEP: {q}");
+}

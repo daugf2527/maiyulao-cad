@@ -55,6 +55,8 @@ impl Runtime {
             work_origin: None,
             derived_env: None,
             super_env: None,
+            generator: None,
+            generator_function: None,
         })
     }
     /// The object a required library gives: each method a tool value.
@@ -461,33 +463,17 @@ impl Runtime {
                         && (f.parameter_scope || (!f.vars.contains(name) && !f.lexical.contains(name)))
                 });
                 ensure!(self.frames.len() < 64, "program call depth limit");
-                let is_async = f.is_async;
-                let lexical_this = f.lexical_this;
-                let mut frame = Self::vm_frame(
-                    &self.program,
-                    &mut self.heap,
-                    Some(environment),
-                    &function,
-                    args,
-                    destination,
-                )?;
+                let (is_async, is_generator, lexical_this) = (f.is_async, f.is_generator, f.lexical_this);
+                let mut frame = Self::vm_frame(&self.program, &mut self.heap, Some(environment), &function, args, destination)?;
+                if is_generator { frame.generator_function = Some(callee.clone()); }
                 if !lexical_this {
                     let env = frame.env.context("function scope missing")?;
                     self.heap.define_binding(env, "\0this", receiver)?;
-                    let home = if let VmValue::Reference(id) = callee {
-                        self.heap
-                            .method_home(id)
-                            .map(VmValue::Reference)
-                            .unwrap_or(VmValue::Undefined)
-                    } else {
-                        VmValue::Undefined
-                    };
+                    let home = match callee { VmValue::Reference(id) => self.heap.method_home(id).map(VmValue::Reference).unwrap_or(VmValue::Undefined), _ => VmValue::Undefined };
                     self.heap.define_binding(env, "\0home", home)?;
                 }
-                if let (Some(name), Some(env)) = (self_name, frame.env) {
-                    self.heap.define_binding(env, &name, callee.clone())?;
-                }
-                if is_async {
+                if let (Some(name), Some(env)) = (self_name, frame.env) { self.heap.define_binding(env, &name, callee.clone())?; }
+                if is_async && !is_generator {
                     let promise = self.promises.create_heap_promise(&mut self.heap)?;
                     self.async_promises.push(promise);
                     self.store(frame.destination.take(), VmValue::Reference(promise))?;
@@ -515,6 +501,7 @@ impl Runtime {
                     return self.invoke_method(args[0].clone(),"then",args[1..].to_vec(),destination,true);
                 }
                 if name=="Iterator.identity" {self.store(destination,receiver)?;return Ok(None);}
+                if self.try_dispatch_generator_native(&name,&receiver,&args,&destination)? {return Ok(None);}
                 if name=="String.iterator" {let frame=Self::vm_frame(&self.program,&mut self.heap,self.module_env,"$$stringIterator",vec![receiver],destination)?;self.push_frame(frame);return Ok(None);}
 
                 if name=="Function.hasInstance" {let frame=Self::vm_frame(&self.program,&mut self.heap,self.module_env,"$$ordinaryHasInstance",vec![args.first().cloned().unwrap_or(VmValue::Undefined),receiver],destination)?;self.push_frame(frame);return Ok(None);}
