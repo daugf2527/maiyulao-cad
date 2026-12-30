@@ -442,9 +442,36 @@
   .turns[aria-expanded='true'] > .lucide-chevron-down {
     rotate: 180deg;
   }
+  /* The row below a message (MessageTools.tsx). The one below the last answer always shows, and a finger cannot point. */
+  .message-tools {
+    height: var(--control);
+    margin-block: -4px;
+    opacity: 0;
+    transition: opacity 150ms ease-out;
+  }
+  /* The last icon ends where the message ends, and not its larger button. */
+  .message-tools-end {
+    margin-right: calc((11px - var(--control)) / 2);
+  }
+  .message:hover > .message-tools,
+  .message-tools:is([data-shown], :has(:focus-visible)) {
+    opacity: 1;
+  }
+  @media (pointer: coarse) {
+    .message-tools {
+      margin-block: 0;
+      opacity: 1;
+    }
+  }
+  /* Only an icon, without a ground. */
+  .control.quiet:is(:hover, :active):not(:disabled) {
+    background: none;
+  }
   /* Both icons are in the same place. The one that is off is small and turned away. */
   .turning {
     display: inline-grid;
+    /* The square is smaller than the arrow, which makes the cell as wide as itself. */
+    place-items: center;
   }
   .turning > * {
     grid-area: 1 / 1;
