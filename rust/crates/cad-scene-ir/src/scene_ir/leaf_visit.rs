@@ -1846,11 +1846,14 @@ mod tests {
         use acadrust::tables::BlockRecord;
         use acadrust::Vector3;
 
-        // This pins the unresolved-font placeholder: a SHAPE whose glyph cannot be found is drawn
-        // as the anchor diamond of half-size `size / 2` in its OCS. The SHAPE below names no style
-        // and the document has no shape-file (or unnamed) style a nameless SHAPE could fall back
-        // to, so no SHX can resolve and the expectations stay the placeholder even once SHAPE
-        // bounds follow the real strokes of a resolved glyph (#1096). Every factor here
+        // This pins the SHAPE anchor placeholder: the diamond of half-size `size / 2` in the
+        // SHAPE's OCS. Today `visit_shape` never resolves SHX glyphs at all, so EVERY SHAPE is
+        // drawn as this placeholder regardless of its style; the fixture is NOT what selects the
+        // placeholder now. The SHAPE below additionally names no style and the document has no
+        // shape-file (or unnamed) style a nameless SHAPE could fall back to, so its glyph stays
+        // unresolvable and the expectations remain the placeholder even after SHAPE bounds
+        // follow the real strokes of a resolved glyph (#1096); the precondition assert below
+        // only guards that future-proofing, not the current behaviour. Every factor here
         // (unit/axis-aligned OCS basis, integer scales, half-size 5) is exact in binary floating
         // point, so the anchor diamond and its bbox are compared bit-exactly.
         for (normal, scale, expected_bbox, expected_pts) in [
