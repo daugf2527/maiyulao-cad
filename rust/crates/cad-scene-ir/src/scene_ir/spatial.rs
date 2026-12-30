@@ -22,6 +22,7 @@ pub enum Representation {
     HatchBoundary,
     TextAnchor,
     SampledHelix,
+    HelixFallback { sampling_limited: bool },
     ShapeAnchor,
     Leader,
     InfiniteLineAnchor,

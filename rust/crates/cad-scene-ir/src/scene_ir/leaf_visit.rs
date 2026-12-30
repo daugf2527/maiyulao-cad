@@ -257,31 +257,59 @@ impl<'a> BuildCtx<'a> {
         hx: &acadrust::entities::Helix,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
+        use std::f64::consts::TAU;
+        const MAX_SEGMENTS: usize = 512;
+        const PER_TURN: usize = 24;
+
         let mut local = crate::curves::eval_spline_2d(&hx.spline);
-        if local.len() < 2 && hx.radius.abs() > 1e-12 {
-            let turns = hx.turns.abs().clamp(0.25, 64.0);
-            let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
-            let r0 = (hx.start_point.x - hx.axis_base_point.x)
-                .hypot(hx.start_point.y - hx.axis_base_point.y)
-                .max(1e-12);
+        let mut representation = Representation::SampledHelix;
+        let mut arc = None;
+        if local.len() < 2 {
+            let turns = hx.turns.abs();
             let r1 = hx.radius.abs();
-            let a0 = (hx.start_point.y - hx.axis_base_point.y)
-                .atan2(hx.start_point.x - hx.axis_base_point.x);
-            let dir = if hx.handedness { 1.0 } else { -1.0 };
+            let sweep = if hx.handedness { TAU * turns } else { -TAU * turns };
+            if turns == 0. || !sweep.is_finite() || !r1.is_finite() || r1 == 0. {
+                *self.projection_errors.entry("helix_invalid_parameters").or_default() += 1;
+                return None;
+            }
+            let requested = (turns * PER_TURN as f64).ceil() as usize;
+            let steps = requested.clamp(16, MAX_SEGMENTS);
+            let sampling_limited = requested > steps;
+            if sampling_limited {
+                *self.projection_errors.entry("helix_sampling_budget").or_default() += 1;
+            }
+            representation = Representation::HelixFallback { sampling_limited };
+            let (cx, cy) = (hx.axis_base_point.x, hx.axis_base_point.y);
+            let (dx, dy) = (hx.start_point.x - cx, hx.start_point.y - cy);
+            let r0 = dx.hypot(dy);
+            let a0 = dy.atan2(dx);
+            // Keep the full sweep for metrics, including non-uniform INSERT transforms.
+            if (r0 - r1).abs() <= f64::EPSILON * r0.max(r1) * 16. {
+                arc = Some(crate::transform::ProjectedArc {
+                    center: leaf.mat.apply(cx, cy),
+                    u: leaf.mat.apply_vec(r0, 0.),
+                    v: leaf.mat.apply_vec(0., r0),
+                    start: a0,
+                    sweep,
+                });
+            }
             local = (0..=steps)
                 .map(|i| {
-                    let t = i as f64 / steps as f64;
-                    let r = r0 + (r1 - r0) * t;
-                    let ang = a0 + dir * t * turns * std::f64::consts::TAU;
-                    (
-                        hx.axis_base_point.x + r * ang.cos(),
-                        hx.axis_base_point.y + r * ang.sin(),
-                    )
+                    // Reserve one complete turn when downsampling. Otherwise a whole
+                    // number of turns per step can collapse every sample to one point.
+                    let phase = if !sampling_limited {
+                        turns * (i as f64 / steps as f64)
+                    } else if i <= PER_TURN {
+                        i as f64 / PER_TURN as f64
+                    } else {
+                        let f = (i - PER_TURN) as f64 / (steps - PER_TURN) as f64;
+                        1. + (turns - 1.) * f
+                    };
+                    let r = r0 + (r1 - r0) * (phase / turns);
+                    let ang = a0 + sweep.signum() * TAU * phase.fract();
+                    (cx + r * ang.cos(), cy + r * ang.sin())
                 })
                 .collect();
-        }
-        if local.len() < 2 {
-            return None;
         }
         let pts: Vec<[f64; 2]> = local
             .into_iter()
@@ -290,11 +318,15 @@ impl<'a> BuildCtx<'a> {
                 [wx, wy]
             })
             .collect();
-        let bbox = bbox_from_points(&pts)?;
-        let len = polyline_perimeter(&pts, false);
+        let (bbox, len) = if let Some(arc) = arc {
+            let (x0, y0, x1, y1) = arc.bbox()?;
+            ([x0, y0, x1, y1], ArcMetric::xy(arc.u, arc.v).length(arc.start, arc.sweep))
+        } else {
+            (bbox_from_points(&pts)?, polyline_perimeter(&pts, false))
+        };
         self.push_entity(
             SceneEntity {
-                representation: Representation::SampledHelix,
+                representation,
                 handle: leaf.handle,
                 handle_hex: leaf.handle_hex,
                 etype: "HELIX".to_string(),
@@ -1148,26 +1180,19 @@ impl<'a> BuildCtx<'a> {
             }
         }
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
-        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
-            let clean = self.decode_ctx.strip_mtext(raw_txt, "");
-            if clean.is_empty()
-                || !tx.is_finite()
-                || !ty.is_finite()
-                || self.proxy_banners.is_proxy_banner(&clean, &pf.class_name)
-            {
-                continue;
-            }
-            let (wx, wy) = leaf.mat.apply(*tx, *ty);
-            if !wx.is_finite() || !wy.is_finite() {
-                continue;
-            }
-            let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
-            let h_eff = h.max(1e-12);
-            let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
-            let tb = [wx, wy, wx + est_w, wy + h_eff];
+        // Render and inspect admit proxy texts by this same rule.
+        let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
+            let (tb, _) = custom_span_bbox_and_anchors(
+                &ann.text,
+                ann.anchor_world,
+                ann.height_world,
+                ann.rotation_rad,
+                (0.0, 0.0),
+            );
             res.bbox = merge_bbox_opt(res.bbox, Some(tb));
             res.emitted_texts = true;
-            let raw_text = raw_text_if_formatted(raw_txt, &clean);
+            let raw_text = raw_text_if_formatted(&pf.texts[ann.index].3, &ann.text);
             self.push_entity(
                 SceneEntity {
                     representation: Representation::ProxyText,
@@ -1177,16 +1202,16 @@ impl<'a> BuildCtx<'a> {
                     layer: leaf.layer.clone(),
                     space: leaf.space.to_string(),
                     block_path: Arc::clone(leaf.block_path),
-                    sub_id: Some(format!("t{t_idx}")),
+                    sub_id: Some(format!("t{}", ann.index)),
                     bbox: tb,
-                    text: Some(clean),
+                    text: Some(ann.text),
                     raw_text,
-                    points: vec![[wx, wy]],
+                    points: vec![ann.anchor_world],
                     length: 0.0,
                     area: 0.0,
                     closed: false,
-                    height: h,
-                    rotation_deg: 0.0,
+                    height: ann.height_world,
+                    rotation_deg: ann.rotation_rad.to_degrees(),
                     ..Default::default()
                 },
                 leaf.clips,
@@ -1792,5 +1817,40 @@ mod tests {
         // A leaf outside the native model space never inherits model identity by label.
         assert_eq!(fallback_height("模型", true, "Model"), 3.5);
         assert_eq!(fallback_height("模型", true, "模型:VP2"), 3.5);
+    }
+}
+
+#[cfg(test)]
+mod helix_tests {
+    use crate::scene_ir::build_normalized_scene;
+    use acadrust::{entities::Helix, CadDocument, EntityType, Vector3};
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn helix_fallback_preserves_sweep_and_limits_only_the_samples() {
+        for (turns, right) in [(0.1, true), (64., true), (100.25, false), (512., true)] {
+            let mut doc = CadDocument::new();
+            let mut helix = Helix::new();
+            helix.start_point = Vector3::new(10., 0., 0.);
+            helix.radius = 10.;
+            helix.turns = turns;
+            helix.handedness = right;
+            doc.add_entity(EntityType::Helix(Box::new(helix))).unwrap();
+            let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+            let row = scene.entities.iter().find(|e| e.etype == "HELIX").unwrap();
+            let angle = if right { TAU * turns } else { -TAU * turns };
+            assert!((row.length - 10. * angle.abs()).abs() < 1e-8, "{turns}: {}", row.length);
+            assert!(row.points.len() <= 513);
+            let last = row.points.last().unwrap();
+            assert!((last[0] - 10. * angle.cos()).abs() < 1e-8);
+            assert!((last[1] - 10. * angle.sin()).abs() < 1e-8);
+            let areas = scene.closed_loops_all();
+            let limited = turns >= 64.;
+            assert_eq!(areas.degraded_reasons.iter().any(|r| r == "helix_sampling_budget(1)"), limited);
+            if limited {
+                assert_ne!(areas.area_certainty, crate::scene_ir::AreaCertainty::Exact);
+                assert_eq!(row.bbox, [-10., -10., 10., 10.]);
+            }
+        }
     }
 }

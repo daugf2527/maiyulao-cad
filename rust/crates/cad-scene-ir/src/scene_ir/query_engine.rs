@@ -459,13 +459,7 @@ pub fn entity_page<'a, Row>(
     }
 
     let anchor_xy = |e: &SceneEntity| -> (f64, f64) {
-        if let Some(c) = e.multileader.as_deref().and_then(|m| m.content_at) {
-            (c[0], c[1])
-        } else if let Some(p) = e.points.first() {
-            (p[0], p[1])
-        } else {
-            (e.bbox[0], e.bbox[1])
-        }
+        e.text_anchor().map_or((e.bbox[0], e.bbox[1]), |p| (p[0], p[1]))
     };
     let cmp_indices = |&ia: &usize, &ib: &usize| {
         let ea = &scene.entities[ia];
@@ -767,7 +761,25 @@ pub fn query_layouts_paged(
     serde_json::to_value(typed).map_err(|e| e.to_string())
 }
 
+/// Split a comma-separated `layer_filter` into trimmed, non-empty layer names.
+///
+/// Single CSV contract for every `layer_filter: Option<&str>` block-instance entry, identical to
+/// CLI `--layer` (`parse_csv_list`) and SDK `stats_drawing(layer_filter=...)`. Commas (and
+/// leading/trailing spaces) can never appear in an AutoCAD layer name, so `"A,B"` always means
+/// the two layers `A` and `B`; blank tokens are dropped, and an all-blank filter means no filter.
+pub fn split_layer_filter_csv(layer_filter: Option<&str>) -> Vec<String> {
+    layer_filter
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// List expanded block instances (including MINSERT grid rows/cols & ATTRIBs) with cursor pagination.
+///
+/// `layer_filter` is comma-separated; see [`split_layer_filter_csv`].
 pub fn list_block_instances_in_scene_paged(
     scene: &NormalizedScene,
     block_filter: Option<&str>,
@@ -780,7 +792,7 @@ pub fn list_block_instances_in_scene_paged(
         scene,
         block_filter,
         bbox,
-        layer_filter.as_slice(),
+        split_layer_filter_csv(layer_filter).as_slice(),
         PageCursor::new(offset, limit),
         |_| {},
         Clone::clone,
@@ -926,7 +938,7 @@ pub fn list_block_instances_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let layers = layer_filter.map(str::to_owned);
+    let layers = split_layer_filter_csv(layer_filter);
     list_block_instances_with_opts(
         path,
         layout,
@@ -953,7 +965,7 @@ pub fn list_block_instances_rs(
     layer_filter: Option<&str>,
     limit: usize,
 ) -> Result<BlockInstancesResult, String> {
-    let layers = layer_filter.map(str::to_owned);
+    let layers = split_layer_filter_csv(layer_filter);
     list_block_instances_with_opts(
         path,
         layout,

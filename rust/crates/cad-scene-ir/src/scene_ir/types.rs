@@ -32,22 +32,23 @@ pub(super) fn measure_hatch(
     use kurbo::Shape;
     use std::cell::Cell;
     let mut indices = Vec::new();
-    // Reserve finer angular resolution for small segments after chord subtraction.
-    let full_steps = 2 * overlay_steps(1.);
-    let refined_steps = |angle: f64, n: usize| {
-        ((angle / TAU * full_steps as f64).ceil() as usize).max(n)
-    };
+    let refined_steps = |angle: f64, n: usize| refined_arc_steps(angle).max(n);
     let extra = Cell::new(0usize);
     let rings = crate::project_hatch_loops(&h.paths, plane, usize::MAX, |angle, n| {
         extra.set(extra.get().saturating_add(refined_steps(angle, n) - n));
         n
     }, |i| indices.push(i));
     let sampled = compute_hatch_area_by_style_with_buf(&rings, h.style, overlay_buf);
-    let hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
+    let mut hatch_geom = Box::new(crate::entity_geom::hatch::extract_hatch_geometry(
         h, plane, &rings, &indices,
     ));
-    let (points, mut paths) = pack_hatch(rings, h.style);
     let xy = SceneMat2D::projected(*plane);
+    for lp in &mut hatch_geom.boundary_loops {
+        if let Some(path) = h.paths.get(lp.index) {
+            lp.curve = hatch_perimeter::loop_curve(path, &xy);
+        }
+    }
+    let (points, mut paths) = pack_hatch(rings, h.style);
     // Kurbo's Arc::area covers a full ellipse, irrespective of sweep.
     let whole = match h.paths.as_slice() {
         [path] if path.edges.len() == 1 && indices.len() == 1 =>
@@ -81,6 +82,71 @@ pub(super) fn measure_hatch(
         indices: indices.into_boxed_slice(), sampled, method, fallback, xy,
     });
     (points, paths, hatch_geom, area)
+}
+
+/// Steps of an arc spanning `angle` radians when the area of a HATCH is refined: twice the
+/// full-turn density that keeps the chord deficit within `AREA_REL_ERROR`, since the small
+/// segments left after subtracting chords need the finer resolution.
+fn refined_arc_steps(angle: f64) -> usize {
+    (angle / TAU * (2 * overlay_steps(1.)) as f64).ceil() as usize
+}
+
+/// Most points the refined rings of one HATCH's loops may hold, as when refining its area.
+pub const MAX_HATCH_CURVE_POINTS: usize = MAX_OVERLAY_CONIC_POINTS;
+
+/// The ring of a loop rebuilt from its `HatchBoundaryLoop::curve`, with each arc sampled as
+/// finely as `measure_hatch` samples it to refine the row's `area`, so a Boolean operation on
+/// the loops measures that area instead of the display chords in `points`. Edges join as the
+/// fill joins them: an end that is not where the next edge starts gets its own point.
+///
+/// `budget` is what the loops of the HATCH may still add; `None` once a loop would pass it,
+/// or for an edge without points, an arc sweeping more than a full turn, or a non-finite point.
+pub fn hatch_curve_ring(
+    curve: &[crate::entity_geom::hatch::HatchLoopEdge],
+    budget: &mut usize,
+) -> Option<Vec<[f64; 2]>> {
+    use crate::entity_geom::hatch::HatchLoopEdge;
+    let mut ring: Vec<[f64; 2]> = Vec::new();
+    for (i, edge) in curve.iter().enumerate() {
+        let next = curve[(i + 1) % curve.len()].start();
+        let end = match edge {
+            HatchLoopEdge::Lines { points } => {
+                let (&last, body) = points.split_last()?;
+                *budget = budget.checked_sub(points.len())?;
+                ring.extend_from_slice(body);
+                last
+            }
+            HatchLoopEdge::Arc { center, u, v, start_angle, sweep, start, end } => {
+                // A slack of a few ulps keeps a full turn whose angles were rounded.
+                if !(sweep.is_finite() && sweep.abs() <= TAU * (1. + 1e-12)) {
+                    return None;
+                }
+                let n = refined_arc_steps(sweep.abs()).max(4);
+                *budget = budget.checked_sub(n + 1)?;
+                let arc = crate::transform::ProjectedArc {
+                    center: (center[0], center[1]),
+                    u: (u[0], u[1]),
+                    v: (v[0], v[1]),
+                    start: *start_angle,
+                    sweep: *sweep,
+                };
+                ring.push(*start);
+                if shallow::use_chord(*sweep) {
+                    let chord = shallow::ChordArc::new(arc, [*start, *end]);
+                    ring.extend((1..n).map(|k| chord.sample(k as f64 / n as f64)));
+                } else {
+                    ring.extend((1..n).map(|k| {
+                        <[f64; 2]>::from(arc.point(arc.start + arc.sweep * k as f64 / n as f64))
+                    }));
+                }
+                *end
+            }
+        };
+        if next != Some(end) {
+            ring.push(end);
+        }
+    }
+    (ring.len() >= 3 && ring.iter().flatten().all(|c| c.is_finite())).then_some(ring)
 }
 
 /// Exclusive ends of projected rings in the shared point buffer.
@@ -297,6 +363,17 @@ impl SceneEntity {
                 0.5 * (self.bbox[1] + self.bbox[3]),
             ]
         })
+    }
+
+    /// Placement anchor of a text-bearing row in scene coordinates: the already-transformed
+    /// MULTILEADER content anchor when there is one, else the first point. The first point of a
+    /// MULTILEADER is its leader tip, not where the text sits, so query paging, inspect.texts
+    /// and text listings must all go through this to keep one order (#1182).
+    pub fn text_anchor(&self) -> Option<[f64; 2]> {
+        self.multileader
+            .as_deref()
+            .and_then(|m| m.content_at)
+            .or_else(|| self.points.first().copied())
     }
 
     // A clamped spline can return to its start without a DXF closure flag.
