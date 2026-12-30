@@ -37,11 +37,24 @@ ALLOWED_FIXTURE_LICENSES = {
 FORBIDDEN_LICENSE_TOKENS = ("GPL", "LGPL", "AGPL", "LIBREDWG", "CC-BY-SA", "UNLICENSED")
 
 
+_PROVENANCE_ROW_RE = re.compile(r"^\|\s*`")
+
+
 def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]:
+    """Parse a fixture provenance manifest into ``{path: row}``.
+
+    A path may be registered exactly once, even when both rows are identical:
+    two branches that each register the same fixture merge as two non-adjacent
+    hunks without a textual conflict, so the duplicate must fail here, naming
+    both lines, rather than letting one row silently shadow the other.
+    """
     rows: dict[str, dict[str, str]] = {}
-    for raw_line in md_path.read_text(encoding="utf-8").splitlines():
+    first_line: dict[str, int] = {}
+    for lineno, raw_line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
-        if not line.startswith("| `"):
+        # A data row's first cell is a backticked path; cell padding is
+        # insignificant in Markdown tables, so ``|   `x``` is the same row.
+        if not _PROVENANCE_ROW_RE.match(line):
             continue
         cells = [c.strip() for c in line.strip("|").split("|")]
         if len(cells) < 6:
@@ -52,7 +65,11 @@ def _parse_markdown_provenance_table(md_path: Path) -> dict[str, dict[str, str]]
         lic = cells[3].strip("`")
         sha = cells[4].strip("`").lower()
         source = cells[5]
-        assert rel_path not in rows, f"Duplicate provenance entry for {rel_path} in {md_path}"
+        assert rel_path not in rows, (
+            f"Duplicate provenance entry for {rel_path} in {md_path}: "
+            f"lines {first_line.get(rel_path)} and {lineno}; keep exactly one row"
+        )
+        first_line[rel_path] = lineno
         rows[rel_path] = {
             "bytes": size_str,
             "format": fmt,
@@ -184,6 +201,89 @@ def test_fixture_provenance_check_rejects_one_byte_edit() -> None:
     data = b"name: CI\n"
     row = _provenance_row("x", data)
     assert _fixture_provenance_errors("tests/fixtures/x.yml", b"name: CJ\n", row)
+
+
+_MANIFEST_HEAD = (
+    "# Provenance\n\n"
+    "| Path | Bytes | Format | License | SHA-256 | Source |\n"
+    "|---|---|---|---|---|---|\n"
+)
+
+
+def _manifest_row(rel: str, sha: str = "a" * 64, source: str = "Repository-authored fixture") -> str:
+    return f"| `{rel}` | 9 | YAML | `MIT` | `{sha}` | {source} |\n"
+
+
+def test_provenance_parser_accepts_distinct_rows(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD + _manifest_row("tests/fixtures/a.yml") + _manifest_row("tests/fixtures/b.yml"),
+        encoding="utf-8",
+    )
+    rows = _parse_markdown_provenance_table(md)
+    assert set(rows) == {"tests/fixtures/a.yml", "tests/fixtures/b.yml"}
+    assert rows["tests/fixtures/a.yml"]["sha256"] == "a" * 64
+
+
+def test_provenance_parser_accepts_empty_table(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(_MANIFEST_HEAD, encoding="utf-8")
+    assert _parse_markdown_provenance_table(md) == {}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        # Byte-identical copy: what a clean merge of two branches that both
+        # registered the same fixture produces (PR #1097 vs #1095).
+        _manifest_row("tests/fixtures/a.yml"),
+        # Same path, different description and digest.
+        _manifest_row("tests/fixtures/a.yml", sha="b" * 64, source="Another origin text"),
+        # Same path with extra cell padding must still be recognised.
+        "|   `tests/fixtures/a.yml`   | 9 | YAML | `MIT` | `" + "a" * 64 + "` | Repository-authored fixture |\n",
+    ],
+    ids=["identical", "divergent", "padded"],
+)
+def test_provenance_parser_rejects_duplicate_rows_with_both_line_numbers(tmp_path: Path, second: str) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD
+        + _manifest_row("tests/fixtures/a.yml")
+        + _manifest_row("tests/fixtures/b.yml")
+        + second,
+        encoding="utf-8",
+    )
+    with pytest.raises(AssertionError, match=r"Duplicate provenance entry for tests/fixtures/a\.yml .*lines 5 and 7"):
+        _parse_markdown_provenance_table(md)
+
+
+def test_provenance_parser_does_not_conflate_paths_sharing_a_prefix(tmp_path: Path) -> None:
+    md = tmp_path / "PROVENANCE.md"
+    md.write_text(
+        _MANIFEST_HEAD + _manifest_row("tests/fixtures/a.yml") + _manifest_row("tests/fixtures/a.yml.bak"),
+        encoding="utf-8",
+    )
+    assert set(_parse_markdown_provenance_table(md)) == {"tests/fixtures/a.yml", "tests/fixtures/a.yml.bak"}
+
+
+@pytest.mark.parametrize(
+    "manifest", ["tests/fixtures/PROVENANCE.md", "tests/fixtures/public_dwgs/PROVENANCE.md"]
+)
+def test_every_provenance_manifest_registers_each_path_once(manifest: str) -> None:
+    md = REPO_ROOT / manifest
+    seen: dict[str, int] = {}
+    dupes: list[str] = []
+    for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), start=1):
+        if not _PROVENANCE_ROW_RE.match(line.strip()):
+            continue
+        m = re.match(r"^\|\s*`([^`]+)`\s*\|", line.strip())
+        if not m:
+            continue
+        if m.group(1) in seen:
+            dupes.append(f"{m.group(1)} (lines {seen[m.group(1)]} and {lineno})")
+        seen.setdefault(m.group(1), lineno)
+    assert seen, f"{manifest} has no provenance rows"
+    assert not dupes, f"{manifest} registers paths more than once: {dupes}"
 
 
 def test_frozen_pre_993_workflow_provenance_agrees_with_its_blob_pin() -> None:
