@@ -591,7 +591,7 @@ pub fn compute_health_rs(
     path_str: &str,
     layout_arg: &str,
     auto_rotate: bool,
-) -> Result<DrawingHealthReport, String> {
+) -> Result<DrawingHealthReport, crate::CadError> {
     compute_health_filtered_rs(path_str, layout_arg, auto_rotate, None, &[])
 }
 
@@ -601,7 +601,7 @@ pub fn compute_health_filtered_rs(
     auto_rotate: bool,
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
-) -> Result<DrawingHealthReport, String> {
+) -> Result<DrawingHealthReport, crate::CadError> {
     health_for_scope(path_str, layout_arg, auto_rotate, bbox_filter, layers, None)
 }
 
@@ -645,7 +645,7 @@ pub fn audit_with_health(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
     gap_tol: Option<f64>,
-) -> Result<(AuditOutcome, DrawingHealthReport), String> {
+) -> Result<(AuditOutcome, DrawingHealthReport), crate::CadError> {
     let ctx = audit_with_health_and_context(&AuditWithHealthOpts {
         path_str,
         layout_arg,
@@ -661,7 +661,7 @@ pub fn audit_with_health(
 /// (and any request-scoped `NormalizedScene`) with downstream audit domain enrichers.
 pub(crate) fn audit_with_health_and_context(
     opts: &AuditWithHealthOpts<'_>,
-) -> Result<AuditWithHealthContext, String> {
+) -> Result<AuditWithHealthContext, crate::CadError> {
     let audit = crate::topology::audit_impl_opts_with_gap_tol(
         opts.path_str,
         opts.layout_arg,
@@ -742,7 +742,7 @@ fn health_for_scope(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
     existing: Option<&AuditOutcome>,
-) -> Result<DrawingHealthReport, String> {
+) -> Result<DrawingHealthReport, crate::CadError> {
     health_for_scope_with_precomputed(&HealthScopeOpts {
         path_str,
         layout_arg,
@@ -757,7 +757,7 @@ fn health_for_scope(
 
 pub(crate) fn health_for_scope_with_precomputed(
     opts: &HealthScopeOpts<'_>,
-) -> Result<DrawingHealthReport, String> {
+) -> Result<DrawingHealthReport, crate::CadError> {
     let path_str = opts.path_str;
     let layout_arg = opts.layout_arg;
     let auto_rotate = opts.auto_rotate;
@@ -795,7 +795,7 @@ pub(crate) fn health_for_scope_with_precomputed(
     };
 
     let p = Path::new(path_str);
-    let cached = crate::load_cad_doc_cached(path_str)?;
+    let cached = crate::doc_loader::load_cad_doc_cached_typed(path_str)?;
     let doc = &cached.doc;
     // Health only reads dimension anomalies and drawing regime, both determined
     // before gap repair. Preserve standalone health's best-effort fallback.
@@ -1095,13 +1095,15 @@ fn add_entity_in_target_layout(
     doc: &mut CadDocument,
     entity: EntityType,
     raw_layout: &str,
-) -> Result<acadrust::Handle, String> {
+) -> Result<acadrust::Handle, crate::CadError> {
     if raw_layout.eq_ignore_ascii_case("Model") {
-        doc.add_entity(entity)
-            .map_err(|e| format!("Failed adding entity to ModelSpace: {e}"))
+        doc.add_entity(entity).map_err(|e| {
+            crate::CadError::runtime(format!("Failed adding entity to ModelSpace: {e}"))
+        })
     } else {
-        doc.add_entity_to_layout(entity, raw_layout)
-            .map_err(|e| format!("Failed adding entity to layout '{raw_layout}': {e}"))
+        doc.add_entity_to_layout(entity, raw_layout).map_err(|e| {
+            crate::CadError::runtime(format!("Failed adding entity to layout '{raw_layout}': {e}"))
+        })
     }
 }
 
@@ -1112,13 +1114,15 @@ fn add_revcloud_callout(
     text_style: &str,
     bbox: (f64, f64, f64, f64),
     note: &CalloutPlacement,
-) -> Result<[acadrust::Handle; 3], String> {
+) -> Result<[acadrust::Handle; 3], crate::CadError> {
     if !note.cloud_x.is_finite()
         || !note.cloud_y.is_finite()
         || !note.text_x.is_finite()
         || !note.text_y.is_finite()
     {
-        return Err("ReviewAnnotation coordinates must be finite numbers".to_string());
+        return Err(crate::CadError::invalid_args(
+            "ReviewAnnotation coordinates must be finite numbers",
+        ));
     }
     let (r, text_h, _span) = resolve_callout_scale(bbox, note.radius);
     let color = severity_color(note.severity.as_deref());
@@ -1271,21 +1275,23 @@ fn verify_review_entities(
     handles: &[acadrust::Handle],
     layer: &str,
     layout: &str,
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     let layouts = crate::collect_layouts(reread);
     let Some((_, record)) = layouts.iter().find(|(name, _)| name.eq_ignore_ascii_case(layout)) else {
-        return Err("Annotated layout missing on readback".into());
+        return Err(crate::CadError::runtime("Annotated layout missing on readback"));
     };
     if !reread.layers.contains(layer) {
-        return Err("Review layer missing on readback".into());
+        return Err(crate::CadError::runtime("Review layer missing on readback"));
     }
     for &handle in handles {
         let Some(entity) = reread.get_entity(handle) else {
-            return Err("Review entity missing on readback".into());
+            return Err(crate::CadError::runtime("Review entity missing on readback"));
         };
         let valid = expected.get_entity(handle).is_some_and(|e| same_review(e, entity));
         if !valid || entity.common().layer != layer || entity.common().owner_handle != *record {
-            return Err(format!("Review entity readback mismatch at handle {handle}"));
+            return Err(crate::CadError::runtime(format!(
+                "Review entity readback mismatch at handle {handle}"
+            )));
         }
     }
     Ok(())
@@ -1299,7 +1305,7 @@ pub fn annotate_review_dxf_rs(
     notes: &[ReviewAnnotation],
     include_audit_anomalies: bool,
     layer_name: Option<&str>,
-) -> Result<AnnotateReviewOutcome, String> {
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
     annotate_review_dxf_with_opts(
         input_path,
         out_dxf_path,
@@ -1351,7 +1357,7 @@ pub fn annotate_review_dxf_with_opts(
     layer_name: Option<&str>,
     layout: &str,
     auto_rotate: bool,
-) -> Result<AnnotateReviewOutcome, String> {
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
     annotate_review_dxf_typed(
         input_path,
         out_dxf_path,
@@ -1366,7 +1372,6 @@ pub fn annotate_review_dxf_with_opts(
             overlay: false,
         },
     )
-    .map_err(String::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1380,7 +1385,7 @@ pub fn annotate_review_dxf_with_strict_opts(
     auto_rotate: bool,
     allow_lossy_dwg: bool,
     strict_lossless: bool,
-) -> Result<AnnotateReviewOutcome, String> {
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
     annotate_review_dxf_typed(
         input_path,
         out_dxf_path,
@@ -1395,7 +1400,6 @@ pub fn annotate_review_dxf_with_strict_opts(
             overlay: false,
         },
     )
-    .map_err(String::from)
 }
 
 fn map_annotate_publish_error(
@@ -1537,41 +1541,44 @@ fn verify_overlay_xref_readback(
     block_name: &str,
     expected_path: &str,
     insert_handle: acadrust::Handle,
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     let Some(br) = reread.block_records.get(block_name) else {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "XREF overlay block record '{block_name}' missing on readback"
-        ));
+        )));
     };
     if !br.flags.is_xref || !br.flags.is_xref_overlay {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "XREF overlay block record '{block_name}' lost overlay flags on readback"
-        ));
+        )));
     }
     if br.xref_path != expected_path {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "XREF overlay path mismatch on readback (expected '{expected_path}', got '{}')",
             br.xref_path
-        ));
+        )));
     }
     let Some(ins) = reread
         .get_entity(insert_handle)
         .and_then(cad_kernel::as_insert)
     else {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "XREF overlay Insert entity missing on readback at handle {insert_handle}"
-        ));
+        )));
     };
     if ins.block_name != block_name {
-        return Err(format!(
+        return Err(crate::CadError::runtime(format!(
             "XREF overlay Insert block mismatch on readback (expected '{block_name}', got '{}')",
             ins.block_name
-        ));
+        )));
     }
     Ok(())
 }
 
-fn ensure_review_layer(doc: &mut CadDocument, layer_name: Option<&str>) -> Result<String, String> {
+fn ensure_review_layer(
+    doc: &mut CadDocument,
+    layer_name: Option<&str>,
+) -> Result<String, crate::CadError> {
     let target_layer = layer_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1583,9 +1590,9 @@ fn ensure_review_layer(doc: &mut CadDocument, layer_name: Option<&str>) -> Resul
             layer.line_type.clone_from(&line_type.name);
         }
         layer.handle = doc.allocate_handle();
-        doc.layers
-            .add(layer)
-            .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
+        doc.layers.add(layer).map_err(|e| {
+            crate::CadError::runtime(format!("Failed to create layer '{target_layer}': {e}"))
+        })?;
     }
     Ok(target_layer)
 }
@@ -1673,7 +1680,7 @@ fn annotate_xref_overlay_typed(
     let text_style = pick_text_style(&overlay_doc);
     let mut review_handles = Vec::new();
     for p in &placements {
-        crate::cache_version::check_cancelled()?;
+        crate::cache_version::check_cancelled_typed()?;
         review_handles.extend(add_revcloud_callout(
             &mut overlay_doc,
             overlay_layout,
@@ -1841,7 +1848,7 @@ pub fn annotate_review_dxf_typed(
     let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
         .saturating_mul(2);
     let _annotate_budget =
-        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
+        crate::memory_budget::reserve_typed("annotate clone & encode", clone_est)?;
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
     let mut doc = (*doc_arc).clone();
 
@@ -1876,7 +1883,7 @@ pub fn annotate_review_dxf_typed(
     let text_style = pick_text_style(&doc);
     let mut review_handles = Vec::new();
     for p in &placements {
-        crate::cache_version::check_cancelled()?;
+        crate::cache_version::check_cancelled_typed()?;
         review_handles.extend(add_revcloud_callout(
             &mut doc, &raw_layout, &target_layer, &text_style, robust_bbox, p,
         )?);
@@ -2372,7 +2379,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err1.contains("Refusing to overwrite original CAD file"));
+        assert!(err1.to_string().contains("Refusing to overwrite original CAD file"));
 
         // Non-identical path string resolving to the same canonical file
         let alias = in_p
@@ -2388,7 +2395,7 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err2.contains("Refusing to overwrite original CAD file"));
+        assert!(err2.to_string().contains("Refusing to overwrite original CAD file"));
     }
 
     #[test]
@@ -3113,7 +3120,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            err.starts_with("LOSSY_WRITE_REFUSED:") && err.contains("0x54B->0"),
+            err.to_string().starts_with("LOSSY_WRITE_REFUSED:")
+                && err.message().contains("0x54B->0"),
             "unexpected strict refusal: {err}"
         );
         assert_eq!(fs::read(&out_dxf_strict).unwrap(), b"PRE_EXISTING_TARGET");
@@ -3188,7 +3196,7 @@ mod tests {
                             true,
                         )
                     });
-                    assert!(res.unwrap_err().starts_with("Cancelled"));
+                    assert!(res.unwrap_err().to_string().starts_with("Cancelled"));
                 } else {
                     // Contradictory strict+lossy workers must fail cleanly
                     let res = annotate_review_dxf_with_strict_opts(
@@ -3202,7 +3210,7 @@ mod tests {
                         true,
                         true,
                     );
-                    assert!(res.unwrap_err().starts_with("LOSSY_WRITE_REFUSED"));
+                    assert!(res.unwrap_err().to_string().starts_with("LOSSY_WRITE_REFUSED"));
                 }
             }));
         }
@@ -3265,7 +3273,10 @@ mod tests {
                 None,
             )
             .unwrap_err();
-            assert!(err.contains("Refusing to overwrite original CAD file"), "got: {err}");
+            assert!(
+                err.to_string().contains("Refusing to overwrite original CAD file"),
+                "got: {err}"
+            );
         }
         assert_eq!(fs::read(&src).unwrap(), orig_bytes);
     }
@@ -3304,7 +3315,7 @@ mod tests {
             )
         })
         .unwrap_err();
-        assert!(err.contains("Cancelled"), "expected Cancelled error, got: {err}");
+        assert!(err.to_string().contains("Cancelled"), "expected Cancelled error, got: {err}");
         assert_eq!(
             fs::read(&dst).unwrap(),
             sentinel,
@@ -3378,5 +3389,104 @@ mod tests {
         .unwrap();
         assert!(dwg_out.ok && dwg_out.out_dxf_path.is_empty());
         assert!(dwg_bytes.starts_with(b"AC10"));
+    }
+
+    #[test]
+    fn overlay_readback_errors_ignore_words_in_user_file_names() {
+        use acadrust::tables::BlockRecord;
+        let handle = acadrust::Handle::new(0x99);
+        let missing =
+            verify_overlay_xref_readback(&CadDocument::new(), "FileNotFound", "a.dwg", handle)
+                .unwrap_err();
+        assert_eq!(missing.code(), crate::CadErrorCode::RuntimeError);
+        let missing_text = "XREF overlay block record 'FileNotFound' missing on readback";
+        assert_eq!(missing.message(), missing_text);
+
+        let mut doc = CadDocument::new();
+        doc.block_records.add(BlockRecord::new("FileNotFound")).unwrap();
+        let flags =
+            verify_overlay_xref_readback(&doc, "FileNotFound", "a.dwg", handle).unwrap_err();
+        assert_eq!(flags.code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(
+            flags.message(),
+            "XREF overlay block record 'FileNotFound' lost overlay flags on readback"
+        );
+
+        let record = doc.block_records.get_mut("FileNotFound").unwrap();
+        record.flags.is_xref = true;
+        record.flags.is_xref_overlay = true;
+        record.xref_path = "other.dwg".into();
+        let path = verify_overlay_xref_readback(&doc, "FileNotFound", "empty drawing.dwg", handle)
+            .unwrap_err();
+        assert_eq!(path.code(), crate::CadErrorCode::RuntimeError);
+        let path_text =
+            "XREF overlay path mismatch on readback (expected 'empty drawing.dwg', got 'other.dwg')";
+        assert_eq!(path.message(), path_text);
+
+        let insert =
+            verify_overlay_xref_readback(&doc, "FileNotFound", "other.dwg", handle).unwrap_err();
+        assert_eq!(insert.code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(
+            insert.message(),
+            format!("XREF overlay Insert entity missing on readback at handle {handle}")
+        );
+
+        let wrong_insert = doc
+            .add_entity(EntityType::Insert(acadrust::entities::Insert::new(
+                "OTHER",
+                Vector3::ZERO,
+            )))
+            .unwrap();
+        let block = verify_overlay_xref_readback(&doc, "FileNotFound", "other.dwg", wrong_insert)
+            .unwrap_err();
+        assert_eq!(block.code(), crate::CadErrorCode::RuntimeError);
+        assert_eq!(
+            block.message(),
+            "XREF overlay Insert block mismatch on readback (expected 'FileNotFound', got 'OTHER')"
+        );
+
+        for err in [missing, flags, path, insert, block] {
+            assert_publish_refusals(err);
+        }
+    }
+
+    #[test]
+    fn review_readback_errors_keep_their_text_and_lossy_codes() {
+        let mut expected = CadDocument::new();
+        let layer = ensure_review_layer(&mut expected, None).unwrap();
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        line.common.layer = layer.clone();
+        let handle = expected.add_entity(EntityType::Line(line)).unwrap();
+        let verify = |reread: &CadDocument, layout: &str| {
+            verify_review_entities(&expected, reread, &[handle], &layer, layout)
+        };
+        verify(&expected, "Model").unwrap();
+
+        let no_layer = CadDocument::new();
+        let mut no_entity = CadDocument::new();
+        ensure_review_layer(&mut no_entity, None).unwrap();
+        let mut changed = expected.clone();
+        changed.get_entity_mut(handle).unwrap().common_mut().layer = "0".into();
+        for (reread, layout, text) in [
+            (&expected, "NoSuch", "Annotated layout missing on readback".to_string()),
+            (&no_layer, "Model", "Review layer missing on readback".to_string()),
+            (&no_entity, "Model", "Review entity missing on readback".to_string()),
+            (&changed, "Model", format!("Review entity readback mismatch at handle {handle}")),
+        ] {
+            let err = verify(reread, layout).unwrap_err();
+            assert_eq!(err.code(), crate::CadErrorCode::RuntimeError);
+            assert_eq!(err.message(), text);
+            assert_publish_refusals(err);
+        }
+    }
+
+    /// A readback failure refuses a strict or DWG publication and keeps its text.
+    fn assert_publish_refusals(err: crate::CadError) {
+        let text = err.message().to_owned();
+        let strict = map_annotate_publish_error(err.clone(), true, false, false);
+        assert_eq!(strict, crate::CadError::lossy_write_refused(text.clone()));
+        let dwg = map_annotate_publish_error(err.clone(), false, true, false);
+        assert_eq!(dwg, crate::CadError::lossy_dwg_write_refused(text));
+        assert_eq!(map_annotate_publish_error(err.clone(), false, false, false), err);
     }
 }

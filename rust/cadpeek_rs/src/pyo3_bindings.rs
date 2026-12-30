@@ -567,7 +567,7 @@ fn annotate_review_dxf_json(
         }));
         match res {
             Err(_) => Err("Rust annotate_review_dxf panicked safely inside catch_unwind".to_string()),
-            Ok(Err(e)) => Err(e),
+            Ok(Err(e)) => Err(e.into()),
             Ok(Ok(outcome)) => serde_json::to_string(&outcome).map_err(|e| e.to_string()),
         }
     });
