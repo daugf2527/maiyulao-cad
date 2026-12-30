@@ -44,7 +44,12 @@ export const queries = {
   inspect: aboutSheet('inspect', api.inspect),
   inspectInfo: aboutSheet('inspect-info', api.inspectInfo),
   layers: aboutSheet('layers', api.layers),
-  measure: aboutSheet('measure', api.measure),
+  measure: (id: string, layout: string, fast = false) =>
+    queryOptions({
+      queryKey: fast ? ['measure', id, layout, 'fast'] : ['measure', id, layout],
+      queryFn: ({ signal }) => api.measure(id, layout, signal, fast),
+      placeholderData: keepSheet(layout),
+    }),
   rooms: aboutSheet('rooms', api.rooms),
   audit: aboutSheet('audit', api.audit),
   drawing: (id: string, layout: string, theme: Theme, allowBinary = true) =>
@@ -66,7 +71,10 @@ export const queries = {
         }
         const cached = client.getQueryData(auto.queryKey)
         // Retry after a bad SVG must ask for a new picture.
-        if (cached?.layout === layout && !client.getQueryData(queryKey)) return cached
+        if (cached?.layout === layout && !client.getQueryData(queryKey)) {
+          client.removeQueries({ queryKey: auto.queryKey, exact: true })
+          return cached
+        }
         return api.drawing(id, layout, theme, signal)
       },
       placeholderData: keepSheet(layout),

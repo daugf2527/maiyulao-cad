@@ -89,7 +89,11 @@ pub fn post_new_doc(
 }
 
 pub fn delete_doc(app: &AppState, id: &str) -> Result<HttpResponse, WebError> {
+    let removed_file = app.store.get_doc(id).ok().map(|d| d.file);
     app.store.remove_doc(id);
+    if let Some(file) = removed_file {
+        app.backend.on_doc_removed(&file);
+    }
     HttpResponse::json(200, &json!({ "ok": true }))
 }
 
@@ -252,7 +256,7 @@ fn binary_attachment_response(file: WebBinaryFile) -> Result<HttpResponse, WebEr
                 format!("attachment; filename*=UTF-8''{encoded_name}"),
             ),
         ],
-        body: file.data,
+        body: file.data.into(),
         close_connection: false,
     })
 }

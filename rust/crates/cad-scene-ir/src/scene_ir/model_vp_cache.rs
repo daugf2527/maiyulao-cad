@@ -2121,6 +2121,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             handle_hex,
             etype,
         };
+        let invalid_before = self.ctx.invalid_entities_skipped;
         let bounds = self.ctx.visit_leaf_entity(e, leaf, &mut placed_parts);
         self.retain_origin(first, e.common());
         self.ctx.parent_nonplot = prev_nonplot;
@@ -2129,8 +2130,22 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.ctx.current_entity_lineweight_mm = prev_lw;
         self.ctx.current_entity_color = prev_ec;
 
-        if bounds.is_none() && self.ctx.entities.len() == first && crate::cad_trace::is_enabled() {
+        let dropped = bounds.is_none() && self.ctx.entities.len() == first;
+        // A leaf the loader probe calls invalid (NaN/Inf/out-of-range coordinates, radius,
+        // angle or bulge) carries no defined geometry. Count it when its visitor dropped it
+        // without counting, so `invalid_entities_skipped` never reads 0 while such an entity
+        // was silently left out of every length, area and loop total.
+        let invalid_dropped = dropped
+            && self.ctx.invalid_entities_skipped == invalid_before
+            && !cad_kernel::is_insert(e)
+            && crate::text_decode::entity_has_invalid_coords(e);
+        if invalid_dropped {
+            self.ctx.invalid_entities_skipped += 1;
+            self.ctx.invalid_coords_skipped += 1;
+        }
+        if dropped && crate::cad_trace::is_enabled() {
             let reason = match e {
+                _ if invalid_dropped => "invalid_coordinates",
                 EntityType::AttributeDefinition(a) => {
                     attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
                 }
@@ -2269,6 +2284,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 pub(super) struct ViewportFinalizeSpec<'a> {
     pub(super) vp: &'a Viewport,
     pub(super) vp_scale: f64,
+    pub(super) model_to_paper: [f64; 16],
     pub(super) vp_box: [f64; 4],
     pub(super) vp_clip_poly: Option<&'a [[f64; 2]]>,
     pub(super) before_len: usize,
@@ -2409,6 +2425,9 @@ pub(super) fn finalize_viewport_suffix(
     });
     if spec.before_len < ctx.entities.len() {
         viewport_rows.push(ViewportRows {
+            masks: effective_vp_clips,
+            rectangular: vp_clip.is_none(),
+            model_to_paper: spec.model_to_paper,
             rows: spec.before_len..ctx.entities.len(),
             handle: spec.vp.common.handle.value(),
             scale: spec.vp_scale,
