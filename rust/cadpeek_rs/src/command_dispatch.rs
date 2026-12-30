@@ -199,7 +199,7 @@ pub fn validate_stats_csv_mode(
 /// Canonicalize `measure --only` / `cad_measure(only=...)` mode values.
 pub fn canonical_measure_only(value: &str) -> Option<&'static str> {
     let value = value.trim();
-    ["blocks", "lengths"]
+    ["blocks", "lengths", "layer-areas"]
         .into_iter()
         .find(|mode| mode.eq_ignore_ascii_case(value))
 }
@@ -2675,7 +2675,7 @@ pub struct MeasureFlagSpec<'a> {
 }
 
 impl<'a> MeasureFlagSpec<'a> {
-    /// Validate measure options and return canonical `only` mode (`Some("blocks"|"lengths")`) if set.
+    /// Validate measure options and return the canonical projection if set.
     pub fn validate(&self) -> Result<Option<&'static str>, CadError> {
         let only_canon = self.only.and_then(canonical_measure_only);
         let has_stats_export = self.has_csv_dir || self.has_xlsx;

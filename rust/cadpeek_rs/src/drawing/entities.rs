@@ -1,5 +1,4 @@
 use super::{
-    dimensions::dimension,
     schema::{Item, Point, Shape},
 };
 use crate::expander::{insert_entity, resolve_block_record};
@@ -594,9 +593,9 @@ pub(super) fn add_item(
                 points, bulges, holes, hole_bulges, edges, hole_edges,
             })?;
             if let EntityType::Hatch(h) = &mut hatch {
-                super::properties::pattern(
+                super::properties::pattern_in(
+                    doc,
                     h,
-                    doc.header.measurement,
                     super::properties::HatchStyleOpts {
                         name: pattern.as_deref(),
                         scale: pattern_scale,
@@ -607,7 +606,7 @@ pub(super) fn add_item(
                         custom_lines: pattern_lines.as_deref(),
                         gradient: gradient.as_ref(),
                     },
-                )?;
+                ).map_err(|e| e.message().to_owned())?;
             }
             hatch
         }
@@ -688,36 +687,9 @@ pub(super) fn add_item(
             let spec = TableBuildSpec::from_shape(table).ok_or("expected a table")?;
             build_table_entity(doc, spec)?
         }
-        Dimension {
-            vertex,
-            text_override,
-            mode,
-            style,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-        } => dimension(
-            doc,
-            mode,
-            vertex,
-            from,
-            to,
-            axis,
-            rotation_deg,
-            dim_line_point,
-            text_middle_point,
-            ext_line_rotation_deg,
-            offset,
-            index,
-            &layer,
-            style.as_deref().unwrap_or("Standard"),
-            text_override,
-        )?,
+        shape @ Dimension { .. } => super::dim_modes::entity(doc, shape, &layer, index)
+            .map_err(|e| e.message().to_owned())?,
+        CenterMark { .. } => return Err("center_mark is added as lines".into()),
     };
     super::properties::apply(
         doc,

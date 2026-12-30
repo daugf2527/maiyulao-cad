@@ -63,6 +63,9 @@ pub(super) fn infer_dimension_height(entities: &[Value]) -> f64 {
         .unwrap_or(2.5)
 }
 
+/// DIMCEN over DIMTXT, as in AutoCAD's imperial Standard style (0.09 to 0.18).
+pub(super) const CENTER_MARK_PER_HEIGHT: f64 = 0.5;
+
 pub(super) fn set_dimension_height(doc: &mut CadDocument, h: f64) -> Result<(), CadError> {
     let style = doc
         .dim_styles
@@ -75,6 +78,7 @@ pub(super) fn set_dimension_height(doc: &mut CadDocument, h: f64) -> Result<(), 
     style.dimasz = h * 0.7;
     style.dimexe = h * 0.5;
     style.dimexo = h * 0.25;
+    style.dimcen = h * CENTER_MARK_PER_HEIGHT;
     style.dimgap = 0.0;
     Ok(())
 }

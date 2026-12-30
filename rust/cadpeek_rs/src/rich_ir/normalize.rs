@@ -527,37 +527,30 @@ impl<'a> PreparedLayout<'a> {
     }
 }
 
+/// World rotation of readable OCS text and the readable baseline it was read from.
+///
+/// Under a mirroring OCS the baseline runs against the true advance
+/// ([`cad_kernel::ReadableTextBaseline`]); callers whose justification is not centered must
+/// read it through [`cad_kernel::ReadableTextBaseline::align_x`] so the glyphs stay on the
+/// true side of the anchor, exactly where `query` puts their bounds.
+#[inline]
+fn readable_text_rot_wcs(
+    local_rot: f64,
+    entity_normal: acadrust::types::Vector3,
+    mat: &SceneMat2D,
+) -> (f64, cad_kernel::ReadableTextBaseline) {
+    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(entity_normal, local_rot);
+    (effective_text_rot(baseline.rotation_rad(), 1.0, mat), baseline)
+}
+
+/// [`readable_text_rot_wcs`] for text whose horizontal justification is centered.
 #[inline]
 fn effective_text_rot_wcs(
     local_rot: f64,
     entity_normal: acadrust::types::Vector3,
     mat: &SceneMat2D,
 ) -> f64 {
-    readable_text_rotation(local_rot, entity_normal, mat).0
-}
-
-/// Also report whether the entity OCS reversed the baseline for readability.
-/// A parent INSERT already acts on the rotated baseline and the anchor together.
-fn readable_text_rotation(
-    local_rot: f64,
-    entity_normal: acadrust::types::Vector3,
-    mat: &SceneMat2D,
-) -> (f64, bool) {
-    let mirrored = Mat4::from_ocs_arbitrary_axis(entity_normal).is_mirrored_2d();
-    let mir = if mirrored { -1.0 } else { 1.0 };
-    let (raw_ux, raw_uy) = cad_kernel::transform::ocs_to_wcs_2d(
-        entity_normal,
-        local_rot.cos(),
-        local_rot.sin(),
-        0.0,
-    );
-    let (ux, uy) = (mir * raw_ux, mir * raw_uy);
-    let projected_ocs_rot = if ux.abs() + uy.abs() < 1e-12 {
-        local_rot
-    } else {
-        uy.atan2(ux)
-    };
-    (effective_text_rot(projected_ocs_rot, 1.0, mat), mirrored)
+    readable_text_rot_wcs(local_rot, entity_normal, mat).0
 }
 
 #[inline]
@@ -3602,7 +3595,10 @@ impl<'a> RichBuildCtx<'a> {
         let handle = c.handle.value();
         match self.origin_path {
             OriginPath::Off => {}
-            OriginPath::Indexed(path) => self.origins.runs.record(span, (handle != 0).then_some((handle, path))),
+            OriginPath::Indexed { path, source_document_id } => self.origins.runs.record(
+                span,
+                (handle != 0).then_some((handle, path, source_document_id)),
+            ),
             OriginPath::Pdf { .. } => {
                 if let Some(pdf) = &mut self.pdf {
                     self.origin_path.record(&mut self.sources, pdf, span, (c, kind, layer));
@@ -3852,8 +3848,7 @@ impl<'a> RichBuildCtx<'a> {
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
-        // Mirrored OCS reverses the readable baseline, as for TEXT (#1086).
-        let (rotation_rad, mirrored) = readable_text_rotation(label.rotation, label.normal, &mat);
+        let (rotation_rad, baseline) = readable_text_rot_wcs(label.rotation, label.normal, &mat);
         self.primitives.push(RichPrimitive::PositionedText(Box::new(
             crate::rich_ir::PositionedTextData {
                 text: label.text,
@@ -3861,7 +3856,7 @@ impl<'a> RichBuildCtx<'a> {
                 height_world: height * mat_scale,
                 width_factor,
                 rotation_rad,
-                align_x: if mirrored { 1.0 - align_x } else { align_x },
+                align_x: baseline.align_x(f64::from(align_x)) as f32,
                 align_y,
                 underlined: label.underlined,
                 primary_font,
@@ -5005,6 +5000,7 @@ impl<'a> RichBuildCtx<'a> {
                     self.doc,
                     t.common.xdictionary_handle,
                     sfont,
+                    crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
                 let txt = field_txt
@@ -5040,7 +5036,7 @@ impl<'a> RichBuildCtx<'a> {
                     };
                     let (ox, oy) = text_anchor_ocs(t);
                     let (wx, wy) = mat.apply(ox, oy);
-                    let (trot, mirrored) = readable_text_rotation(t.rotation, t.normal, &mat);
+                    let (trot, baseline) = readable_text_rot_wcs(t.rotation, t.normal, &mat);
                     let (pf, bf) = self.style_font_pair(&t.style);
                     self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                         text: txt,
@@ -5048,7 +5044,7 @@ impl<'a> RichBuildCtx<'a> {
                         height_world: eff_h_final * mat_scale,
                         width_factor: wf,
                         rotation_rad: trot,
-                        align_x: if mirrored { 1.0 - align_x } else { align_x },
+                        align_x: baseline.align_x(f64::from(align_x)) as f32,
                         align_y,
                         underlined,
                         primary_font: pf,
@@ -5141,6 +5137,7 @@ impl<'a> RichBuildCtx<'a> {
             self.doc,
             m.common.xdictionary_handle,
             &sfont,
+            crate::decode_ctx::HostTextSyntax::MText,
         );
         let raw = field_txt.as_deref().unwrap_or(&m.value);
         let (base_wf, base_h) = resolve_style_wf_h(
@@ -6258,7 +6255,11 @@ impl LayoutOutput {
         sources.track_placements = matches!(self, Self::Pdf);
         match self {
             Self::Paint => return (sources, OriginPath::Off, None),
-            Self::Indexed => return (sources, OriginPath::Indexed(0), None),
+            Self::Indexed => return (
+                sources,
+                OriginPath::Indexed { path: 0, source_document_id: 0 },
+                None,
+            ),
             Self::OriginIndex(filter) => sources.collect(&prepared.resolved_xrefs, filter),
             Self::Pdf if crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow() => {
                 sources.collect(&prepared.resolved_xrefs, None);
@@ -6494,6 +6495,7 @@ fn normalize_layout<'a>(
         ctx.note_unsupported("INVALID_ENTITY_LINEAGE");
     }
     let scene = RichSceneIR {
+        path: parent_path.to_string_lossy().into_owned(),
         raw_layout: prepared.raw_layout.clone(),
         active_layout: prepared.decoded_layout.clone(),
         ucs_deg: prepared.ucs_deg,
