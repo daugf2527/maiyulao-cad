@@ -1596,6 +1596,7 @@ struct RichBuildCtx<'a> {
     exploded_fallbacks: usize,
     raster_quads: usize,
     nonrect_vpclips: usize,
+    hatch_limits: super::HatchLimits,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     hidden_layer_entity_count: usize,
@@ -4209,6 +4210,22 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    /// Project at most `limit` accepted loops and record the entity when the budget
+    /// dropped a ring of at least `min_points` points, the shortest ring the caller draws.
+    fn limited_hatch_loops(
+        &mut self,
+        e: &EntityType,
+        paths: &[acadrust::entities::BoundaryPath],
+        plane: &Mat4,
+        (limit, min_points): (usize, usize),
+    ) -> Vec<Vec<[f64; 2]>> {
+        let (loops, lost) = super::hatch_limits::project_within_budget(paths, plane, limit, min_points);
+        if lost {
+            self.hatch_limits.record(self.parent_path, e.common().handle);
+        }
+        loops
+    }
+
     fn emit_hatch_entity(&mut self, h: &acadrust::entities::Hatch, ctx: &EmitCtx<'_>) {
         let &EmitCtx {
             e,
@@ -4222,7 +4239,13 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let eff_layer_lower = ctx.eff_layer_lower.as_str();
-                if self.subpixel_cull && h.paths.len() > 2048 {
+                const HATCH_LIMIT: usize = 2048;
+                const INVALID_LOOP_LIMIT: usize = 512;
+                // A filled or stroked boundary ring needs three points; an invalid loop stroke needs two.
+                const MIN_RING_POINTS: usize = 3;
+                const MIN_STROKE_POINTS: usize = 2;
+                if self.subpixel_cull && h.paths.len() > HATCH_LIMIT {
+                    self.hatch_limits.record(self.parent_path, e.common().handle);
                     return self.skip_entity(e, "hatch_path_limit");
                 }
                 let polydisplay = if h.is_mpolygon {
@@ -4233,8 +4256,8 @@ impl<'a> RichBuildCtx<'a> {
                     None
                 };
                 let plane = crate::hatch_plane(h, &world);
-                let mut loops = crate::hatch_boundary_loops(&h.paths, &plane, 2048);
-                loops.retain(|ring| ring.len() >= 3);
+                let mut loops = self.limited_hatch_loops(e, &h.paths, &plane, (HATCH_LIMIT, MIN_RING_POINTS));
+                loops.retain(|ring| ring.len() >= MIN_RING_POINTS);
                 // For `MPOLYGON`, stroke boundary loops + `mpolygon_invalid_loops` unless `POLYDISPLAY == 1` (fill only).
                 if h.is_mpolygon && polydisplay != Some(1) {
                     for ring in &loops {
@@ -4250,8 +4273,10 @@ impl<'a> RichBuildCtx<'a> {
                         });
                     }
                     if !h.mpolygon_invalid_loops.is_empty() {
-                        for pts in crate::hatch_boundary_loops(&h.mpolygon_invalid_loops, &plane, 512) {
-                            if pts.len() >= 2 {
+                        let budget = (INVALID_LOOP_LIMIT, MIN_STROKE_POINTS);
+                        let invalid = self.limited_hatch_loops(e, &h.mpolygon_invalid_loops, &plane, budget);
+                        for pts in invalid {
+                            if pts.len() >= MIN_STROKE_POINTS {
                                 self.primitives.push(RichPrimitive::StrokePolyline {
                                     pts,
                                     closed: true,
@@ -6235,6 +6260,7 @@ fn normalize_layout<'a>(
         exploded_fallbacks: 0,
         raster_quads: 0,
         nonrect_vpclips: 0,
+        hatch_limits: Default::default(),
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         hidden_layer_entity_count: 0,
@@ -6330,6 +6356,7 @@ fn normalize_layout<'a>(
         exploded_fallbacks: ctx.exploded_fallbacks,
         raster_quads: ctx.raster_quads,
         nonrect_vpclips: ctx.nonrect_vpclips,
+        hatch_limits: ctx.hatch_limits,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
@@ -7775,6 +7802,89 @@ mod tests {
     };
 
     #[test]
+    fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {
+        use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, LineEdge, PolylineEdge};
+        use acadrust::entities::Hatch;
+        use acadrust::types::Vector2;
+
+        let mut ring = BoundaryPath::with_flags(BoundaryPathFlags::POLYLINE);
+        let points = vec![Vector2::new(0., 0.), Vector2::new(3., 0.), Vector2::new(3., 4.)];
+        ring.add_edge(BoundaryEdge::Polyline(PolylineEdge::new(points, true)));
+        // One line edge: an accepted two-point loop that no filled HATCH can draw.
+        let mut segment = BoundaryPath::new();
+        segment.add_edge(BoundaryEdge::Line(LineEdge { start: Vector2::new(0., 0.), end: Vector2::new(5., 0.) }));
+        let rings = |count: usize| vec![ring.clone(); count];
+        let with = |mut paths: Vec<BoundaryPath>, tail: &[&BoundaryPath]| {
+            paths.extend(tail.iter().map(|path| (*path).clone()));
+            paths
+        };
+        let degenerate = BoundaryPath::new();
+        // (paths, MPOLYGON invalid loops or None for a plain HATCH, POLYDISPLAY, subpixel_cull)
+        let render = |paths: Vec<BoundaryPath>, invalid: Option<Vec<BoundaryPath>>, display: &str, cull| {
+            let mut doc = CadDocument::new();
+            assert!(doc.set_drawing_variable("POLYDISPLAY", display));
+            let mut hatch = Hatch::solid();
+            hatch.is_mpolygon = invalid.is_some();
+            hatch.paths = paths;
+            hatch.mpolygon_invalid_loops = invalid.unwrap_or_default();
+            let entity = EntityType::Hatch(Box::new(hatch));
+            let mut ctx = test_context(&doc);
+            ctx.subpixel_cull = cull;
+            let walk = || WalkCtx {
+                mat: &Mat4::IDENTITY,
+                parent_color: ResolvedColor::Aci(7),
+                parent_lt: "continuous",
+                parent_layer: "0",
+                clip_id: None,
+                depth: 0,
+            };
+            ctx.visit_entity(&entity, walk(), &mut Vec::new());
+            let drawn = ctx.primitives.len();
+            // Visiting the same handle again, as a second INSERT or viewport would, counts it once.
+            ctx.visit_entity(&entity, walk(), &mut Vec::new());
+            let mut reasons = Vec::new();
+            ctx.hatch_limits.append_reason(&mut reasons);
+            (drawn, reasons)
+        };
+        let warning = vec!["hatch_path_limit(1)".to_owned()];
+        let clean = |(_, reasons): (usize, Vec<String>)| reasons.is_empty();
+
+        // HATCH boundary budget: 2048 accepted loops stay clean, the 2049th is reported.
+        assert!(clean(render(rings(2048), None, "0", false)));
+        assert_eq!(render(rings(2049), None, "0", false).1, warning);
+        // Zero-extent paths are skipped by the projector anywhere in the list.
+        assert!(clean(render(with(rings(2048), &[&degenerate, &degenerate]), None, "0", false)));
+        // A two-point loop past the budget would have been discarded anyway: no false positive.
+        assert!(clean(render(with(rings(2048), &[&segment, &degenerate, &segment]), None, "0", false)));
+        // A drawable ring behind it is a real loss.
+        assert_eq!(render(with(rings(2048), &[&segment, &ring]), None, "0", false).1, warning);
+
+        // MPOLYGON invalid loop strokes: 512 stay clean, the 513th is reported unless POLYDISPLAY 1 hides them.
+        for display in ["0", "2"] {
+            assert!(clean(render(rings(1), Some(rings(512)), display, false)), "{display}");
+            assert_eq!(render(rings(1), Some(rings(513)), display, false).1, warning, "{display}");
+            // Invalid loops stroke two-point rings, so a segment past the budget is lost.
+            let tail = with(rings(512), &[&degenerate, &segment]);
+            assert_eq!(render(rings(1), Some(tail), display, false).1, warning, "{display}");
+            assert!(clean(render(rings(1), Some(with(rings(512), &[&degenerate])), display, false)), "{display}");
+        }
+        // POLYDISPLAY 2 strokes one boundary and exactly 512 invalid loops, with no fill.
+        assert_eq!(render(rings(1), Some(rings(513)), "2", false), (513, warning.clone()));
+        // POLYDISPLAY 1 fills only, so no invalid loop is stroked or lost.
+        assert!(clean(render(rings(1), Some(rings(513)), "1", false)));
+        // The boundary budget applies to every POLYDISPLAY mode; both limits on one entity count once.
+        for display in ["0", "1", "2"] {
+            assert_eq!(render(rings(2049), Some(Vec::new()), display, false).1, warning, "{display}");
+            assert_eq!(render(rings(2049), Some(rings(513)), display, false).1, warning, "{display}");
+        }
+
+        // Large scenes skip the whole HATCH by raw path count, before projection.
+        assert!(clean(render(with(rings(2047), &[&degenerate]), None, "0", true)));
+        assert_eq!(render(with(rings(2048), &[&degenerate]), None, "0", true), (0, warning.clone()));
+        assert_eq!(render(rings(2049), Some(Vec::new()), "1", true), (0, warning));
+    }
+
+    #[test]
     fn a_closed_spline_with_open_ends_gets_a_closing_line() {
         let points = [(0., 0.), (4., 6.), (9., 5.), (12., 0.), (15., 3.)].map(|(x, y)| Vector3::new(x, y, 0.));
         let spline = acadrust::entities::Spline::from_control_points(3, points.to_vec());
@@ -7855,6 +7965,7 @@ mod tests {
             exploded_fallbacks: 0,
             raster_quads: 0,
             nonrect_vpclips: 0,
+            hatch_limits: Default::default(),
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             hidden_layer_entity_count: 0,

@@ -4409,6 +4409,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,

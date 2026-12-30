@@ -38,6 +38,7 @@ jobs:
           python3 -m unittest tests/test_visual_audit.py
           python3 -m unittest tests/test_ci_install_deps.py
           python3 -m unittest tests/test_ci_path_filters.py
+          python3 -m unittest tests/test_ratchet_propose.py
 
   changes:
     name: Detect Changed Paths
