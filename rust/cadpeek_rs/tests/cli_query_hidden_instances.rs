@@ -50,3 +50,29 @@ fn text_and_json_count_the_same_hidden_instances() {
         assert_eq!(text.contains("| FROZEN |"), total == 2, "{flags:?}: {text}");
     }
 }
+
+#[test]
+fn instances_with_an_entity_type_are_refused_as_a_usage_error() {
+    let dir = hermetic_tempdir();
+    let file = dir.path().join("blocks.dxf");
+    std::fs::write(&file, DXF).expect("write fixture");
+
+    for flags in [
+        &["--type", "LINE", "--instances"][..],
+        &["--type", "INSERT,LINE"],
+    ] {
+        let out = hermetic_cmd()
+            .args(["query", path_str(&file), "--json"])
+            .args(flags)
+            .output()
+            .expect("run CLI");
+        assert_eq!(out.status.code(), Some(2), "{flags:?}");
+        let body: Value = serde_json::from_slice(&out.stdout).expect("pure JSON");
+        assert_eq!(body["error_code"], "INVALID_ARGS", "{flags:?}: {body}");
+        assert_eq!(
+            body["message"],
+            "InvalidArgs: query INSERT instances separately from expanded entity types",
+            "{flags:?}"
+        );
+    }
+}
