@@ -34,6 +34,137 @@ pub struct CanonicalClipRegion {
     pub parent_clip: Option<u32>,
 }
 
+/// One resolved polygon shell and its holes in shared Scene-IR coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanonicalPolygon {
+    pub exterior: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
+
+/// Geometry carried by a canonical entity so measurement, rendering evidence, and writeback
+/// can consume the same resolved rings instead of rebuilding a lossy outline.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CanonicalGeometry {
+    Polyline { points: Vec<[f64; 2]>, closed: bool },
+    Segments { segments: Vec<([f64; 2], [f64; 2])> },
+    Polygons { polygons: Vec<CanonicalPolygon> },
+    Circle { center: [f64; 2], radius: f64 },
+}
+
+impl CanonicalGeometry {
+    /// Construct canonical polygon geometry while preserving component and hole grouping.
+    #[inline]
+    pub fn polygons(polygons: Vec<CanonicalPolygon>) -> Option<Self> {
+        (!polygons.is_empty()).then_some(Self::Polygons { polygons })
+    }
+
+    /// Borrow polygon components when this geometry represents an areal shape.
+    #[inline]
+    pub fn polygon_components(&self) -> Option<&[CanonicalPolygon]> {
+        match self {
+            Self::Polygons { polygons } => Some(polygons),
+            _ => None,
+        }
+    }
+}
+
+/// Return the resolved rings that a fill consumer should use for canonical polygon geometry.
+/// Shells, holes, and disconnected components are kept in deterministic polygon order.
+pub fn canonical_fill_rings(geometry: &CanonicalGeometry) -> Vec<Vec<[f64; 2]>> {
+    match geometry {
+        CanonicalGeometry::Polygons { polygons } => polygons
+            .iter()
+            .flat_map(|polygon| {
+                std::iter::once(polygon.exterior.clone()).chain(polygon.holes.iter().cloned())
+            })
+            .collect(),
+        CanonicalGeometry::Polyline { points, closed } if *closed && points.len() >= 3 => {
+            vec![points.clone()]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Classify resolved rings into shells, holes, and disconnected components using the
+/// kernel's existing nesting rules. Invalid rings are omitted without shifting source indices.
+pub fn canonical_polygons_from_rings(rings: &[Vec<[f64; 2]>]) -> Vec<CanonicalPolygon> {
+    let loops = crate::entity_geom::hatch::derived_boundary_loops(rings);
+    let mut shells = std::collections::BTreeMap::<usize, usize>::new();
+    let mut polygons = Vec::new();
+    for lp in &loops {
+        if matches!(lp.role, "outer" | "disjoint" | "island") {
+            shells.insert(lp.index, polygons.len());
+            polygons.push(CanonicalPolygon {
+                exterior: lp.points.clone(),
+                holes: Vec::new(),
+            });
+        }
+    }
+    for lp in loops.iter().filter(|lp| lp.role == "hole") {
+        if let Some(&polygon) = lp.parent_index.as_ref().and_then(|index| shells.get(index)) {
+            polygons[polygon].holes.push(lp.points.clone());
+        }
+    }
+    polygons
+}
+
+#[inline]
+pub fn canonical_polygons_area(polygons: &[CanonicalPolygon]) -> f64 {
+    polygons
+        .iter()
+        .map(|polygon| {
+            let outer = crate::geom2d::contour_signed_area(&polygon.exterior).abs();
+            let holes = polygon
+                .holes
+                .iter()
+                .map(|hole| crate::geom2d::contour_signed_area(hole).abs())
+                .sum::<f64>();
+            (outer - holes).max(0.0)
+        })
+        .sum()
+}
+
+#[inline]
+pub fn canonical_polygons_perimeter(polygons: &[CanonicalPolygon]) -> f64 {
+    polygons
+        .iter()
+        .map(|polygon| {
+            crate::geom2d::polyline_perimeter(&polygon.exterior, true)
+                + polygon
+                    .holes
+                    .iter()
+                    .map(|hole| crate::geom2d::polyline_perimeter(hole, true))
+                    .sum::<f64>()
+        })
+        .sum()
+}
+
+/// Return the shared 2D length and net area for canonical geometry.
+pub fn canonical_geometry_metrics(geometry: &CanonicalGeometry) -> (f64, f64) {
+    match geometry {
+        CanonicalGeometry::Polyline { points, closed } => (
+            crate::geom2d::polyline_perimeter(points, *closed),
+            closed.then(|| crate::geom2d::contour_signed_area(points).abs()).unwrap_or(0.0),
+        ),
+        CanonicalGeometry::Segments { segments } => (
+            segments
+                .iter()
+                .map(|(a, b)| (b[0] - a[0]).hypot(b[1] - a[1]))
+                .sum(),
+            0.0,
+        ),
+        CanonicalGeometry::Polygons { polygons } => (
+            canonical_polygons_perimeter(polygons),
+            canonical_polygons_area(polygons),
+        ),
+        CanonicalGeometry::Circle { radius, .. } => {
+            let r = radius.abs();
+            (std::f64::consts::TAU * r, std::f64::consts::PI * r * r)
+        }
+    }
+}
+
 /// Compact 8-byte visual & visibility flags attached to each [`CanonicalEntity`].
 pub const FLAG_CLOSED: u16 = 1 << 0;
 pub const FLAG_OCCLUDED: u16 = 1 << 1;
@@ -43,12 +174,17 @@ pub const FLAG_IS_TEXT: u16 = 1 << 3;
 /// Single canonical world-space leaf entity in [`CanonicalScene`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalEntity {
+    /// Snapshot-local source document identity. Host is 0, resolved XREFs are 1..N.
+    #[serde(default)]
+    pub source_document_id: usize,
     pub handle: u64,
     pub etype: String,
     pub layer: String,
     pub bbox: [f64; 4],
     pub length: f64,
     pub area: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geometry: Option<CanonicalGeometry>,
     pub text: Option<String>,
     pub block_path: Arc<[String]>,
     /// INSERT handles including MINSERT cells, distinct from block names.
@@ -61,6 +197,14 @@ pub struct CanonicalEntity {
 }
 
 impl CanonicalEntity {
+    /// Recompute the published metrics from the carried geometry evidence.
+    #[inline]
+    pub fn recompute_metrics(&self) -> Option<(f64, f64)> {
+        self.geometry
+            .as_ref()
+            .map(canonical_geometry_metrics)
+    }
+
     #[inline]
     pub fn is_closed(&self) -> bool {
         (self.flags & FLAG_CLOSED) != 0
@@ -226,12 +370,14 @@ mod tests {
     fn test_canonical_scene_rtree_query_and_extents_conservation() {
         let entities = vec![
             CanonicalEntity {
+                source_document_id: 0,
                 handle: 1,
                 etype: "LINE".into(),
                 layer: "0".into(),
                 bbox: [0.0, 0.0, 100.0, 50.0],
                 length: 111.8,
                 area: 0.0,
+                geometry: None,
                 text: None,
                 block_path: Arc::default(),
                 insert_handle_path: Arc::default(),
@@ -240,12 +386,14 @@ mod tests {
                 flags: 0,
             },
             CanonicalEntity {
+                source_document_id: 0,
                 handle: 2,
                 etype: "LWPOLYLINE".into(),
                 layer: "WALL".into(),
                 bbox: [200.0, 200.0, 300.0, 300.0],
                 length: 400.0,
                 area: 10000.0,
+                geometry: None,
                 text: None,
                 block_path: Arc::from(["ROOM_A".into()]),
                 insert_handle_path: Arc::default(),

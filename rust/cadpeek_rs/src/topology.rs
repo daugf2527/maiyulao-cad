@@ -1144,12 +1144,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
-    let scene_evidence = crate::scale_consensus::SceneScaleEvidence::extract(
-        &scene.entities,
-        bbox_filter,
-        false,
-        false,
-    );
+    let scene_evidence = scene.host_scale_evidence(bbox_filter, false);
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
@@ -1454,6 +1449,37 @@ pub(crate) fn audit_doc_filtered_with_source(
 /// Maximum items listed in DiffOutcome::changes and representation_only_changes; counts stay exact.
 pub const DIFF_CHANGES_LIMIT: usize = 500;
 
+/// Tier 3 pairs straight segments per layer. A skipped layer falls back to
+/// added/removed entities, so distinguish it from a capped list of proven matches.
+#[derive(Default)]
+struct DiffSegmentBudget {
+    skipped_layers: usize,
+    max_segments: usize,
+}
+
+impl DiffSegmentBudget {
+    const LIMIT: usize = 20_000;
+
+    fn allows_layer(&mut self, a: usize, b: usize) -> bool {
+        let segments = a.max(b);
+        if segments <= Self::LIMIT {
+            return true;
+        }
+        self.skipped_layers += 1;
+        self.max_segments = self.max_segments.max(segments);
+        false
+    }
+
+    fn report(&self, degradation: &mut cad_kernel::DegradationMeta) {
+        if self.skipped_layers > 0 {
+            degradation.push(format!(
+                "resource_limit_exceeded(diff_representation_segment_limit={},layers={},max_segments={})",
+                Self::LIMIT, self.skipped_layers, self.max_segments
+            ));
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct DiffItem {
     pub status: &'static str, // "added" | "removed" | "modified"
@@ -1521,6 +1547,10 @@ pub struct DiffOutcome {
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Distinct B-side entities proved equivalent before applying the listing cap.
+    pub representation_only_total: usize,
+    /// Some proven matches are omitted from the list. Independent of changes_truncated.
+    pub representation_only_truncated: bool,
     /// Document-wide derivations, independent of layout and geometric tolerance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lineage: Option<crate::drawing::lineage::LineageDiff>,
@@ -1637,20 +1667,28 @@ fn block_turn_and_scale_within_tol(
     turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
 }
 
+/// Scale-adaptive straightness / bulge-equivalence test for one polyline edge `p0 -> p1`.
+///
+/// Bulge is dimensionless (`tan(theta / 4)`); the arc's sagitta is exactly
+/// `0.5 * chord * |bulge|`, so a bulge (or bulge delta) is negligible only when that sagitta is
+/// within `tol` (floored by the edge's own float-noise `segment_zero_eps`). A fixed absolute
+/// bulge cutoff instead hides 5 mm arcs on 100 m chords (#1143). Non-finite input is never within
+/// tolerance (NaN comparisons are `false`).
+fn bulge_sagitta_within_tol(p0: [f64; 2], p1: [f64; 2], bulge_delta: f64, tol: f64) -> bool {
+    let chord = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    0.5 * chord * bulge_delta.abs() <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
-fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
+fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: bool) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
-        || ea.attribute_change(eb, tol).is_some()
+        || (check_attributes && ea.attribute_change(eb, tol).is_some())
     {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
     match (&ea.geom, &eb.geom) {
-        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => {
-            let fwd = pt_d(*a0, *b0).max(pt_d(*a1, *b1));
-            let rev = pt_d(*a0, *b1).max(pt_d(*a1, *b0));
-            fwd.min(rev) <= tol
-        }
+        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => same_segment(*a0, *a1, *b0, *b1, tol),
         (DiffGeom::Conic(a), DiffGeom::Conic(b)) => conic_within_tol(a, b, tol),
         (
             DiffGeom::Polyline {
@@ -1673,9 +1711,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             // Scale-adaptive sagitta tolerance: `delta_sagitta = 0.5 * chord_len * |b1 - b2| <= tol`
             // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
-                let db = (b1 - b2).abs();
-                let chord = pt_d(p0, p1);
-                0.5 * chord * db <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+                bulge_sagitta_within_tol(p0, p1, b1 - b2, tol)
             };
             let widths_match = |i: usize, j: usize, rev: bool| {
                 let [a, b] = wa[i];
@@ -1916,6 +1952,51 @@ impl DiffEnt {
     }
 }
 
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    matched_a: &mut [bool],
+    matched_b: &mut [bool],
+    tolerance: Option<f64>,
+) -> usize {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut count = 0;
+    for (bi, eb) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+            continue;
+        };
+        if let Some(pos) = list.iter().rposition(|&ai| {
+            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                || diff_geom_within_tol(&a[ai], eb, tol, true)
+        }) {
+            matched_a[list.swap_remove(pos)] = true;
+            matched_b[bi] = true;
+            count += 1;
+        }
+    }
+    count
+}
+
 /// 2D orientation-preserving similarity transform:
 /// `x' = a * x - b * y + tx`, `y' = b * x + a * y + ty`
 /// where `scale = hypot(a, b)` and `rot_rad = atan2(b, a)`.
@@ -2129,6 +2210,184 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
     } else {
         None
     }
+}
+
+/// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
+/// Coincident pairs are reserved before tolerance neighbors (`match_diff_signatures`), so the
+/// auto-align evidence count and the final diff share one non-transitive-safe pairing.
+/// Returns `(matched_a, matched_b, coincident, nearby)`.
+fn match_exact_diff_entities(
+    ents_a: &[DiffEnt],
+    ents_b: &[DiffEnt],
+    eff_unchanged_tol: f64,
+) -> (Vec<bool>, Vec<bool>, usize, usize) {
+    let mut matched_a = vec![false; ents_a.len()];
+    let mut matched_b = vec![false; ents_b.len()];
+    let coincident = match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, None);
+    let nearby = if coincident < ents_a.len().min(ents_b.len()) {
+        match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
+    } else {
+        0
+    };
+    (matched_a, matched_b, coincident, nearby)
+}
+
+fn unmatched_diff_index(
+    ents_a: &[DiffEnt],
+    matched_a: &[bool],
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
+    for (ai, ea) in ents_a.iter().enumerate() {
+        if !matched_a[ai] {
+            rem_a_items.push(GeomWithData::new(
+                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
+                ai,
+            ));
+        }
+    }
+    RTree::bulk_load(rem_a_items)
+}
+
+/// Each complete straight polyline contributes at most one independent
+/// correspondence. Reserve its lines only if every drawn edge has a distinct mate.
+///
+/// The edges are exactly the ones `diff` itself draws: a closed polyline's closing edge
+/// included, an open polyline's trailing bulge (which belongs to no edge) ignored. An edge is
+/// straight by the sagitta criterion of `bulge_sagitta_within_tol`, and a zero-length edge (a
+/// repeated vertex, e.g. a closed outline whose last vertex repeats its first) draws nothing,
+/// so it is skipped as in Tier 3 rather than voiding the whole outline.
+fn exploded_support(
+    polys: &[DiffEnt], used_poly: &[bool], lines: &[DiffEnt], used_line: &mut [bool], tol: f64,
+) -> usize {
+    let mut candidates = polys.iter().zip(used_poly).filter_map(|(poly, &used)| {
+        let DiffGeom::Polyline { pts, bulges, widths, closed } = &poly.geom else { return None };
+        if used || pts.len() < 2 || pts.len() > DiffSegmentBudget::LIMIT
+            || widths.iter().flatten().any(|w| w.abs() > tol)
+        {
+            return None;
+        }
+        let n = pts.len();
+        let drawn = if *closed { n } else { n - 1 };
+        let mut edges = Vec::with_capacity(drawn);
+        for i in 0..drawn {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            if !bulge_sagitta_within_tol(p, q, bulges.get(i).copied().unwrap_or(0.), tol) {
+                return None;
+            }
+            // A closed two-vertex polyline's straight closing edge retraces its only edge.
+            let retrace = *closed && n < 3 && i + 1 == drawn;
+            if !retrace
+                && (p[0] - q[0]).hypot(p[1] - q[1])
+                    > cad_kernel::ScaleContext::segment_zero_eps(p, q)
+            {
+                edges.push((p, q));
+            }
+        }
+        (!edges.is_empty()).then_some((&poly.layer, edges))
+    }).peekable();
+    if candidates.peek().is_none() || !lines.iter().zip(&*used_line)
+        .any(|(e, &used)| !used && matches!(e.geom, DiffGeom::Line(..)))
+    {
+        return 0;
+    }
+    let tree = unmatched_diff_index(lines, used_line);
+    let mut count = 0;
+    let mut reserved = Vec::new();
+    for (layer, edges) in candidates {
+        reserved.clear();
+        for &(p, q) in &edges {
+            let bounds = AABB::from_corners(
+                [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
+                [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
+            );
+            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+                let j = item.data;
+                let DiffGeom::Line(a, b) = lines[j].geom else { return None };
+                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                    .then_some(j)
+            });
+            let Some(j) = found else { break };
+            used_line[j] = true;
+            reserved.push(j);
+        }
+        if reserved.len() == edges.len() {
+            count += 1;
+        } else {
+            for &j in &reserved {
+                used_line[j] = false;
+            }
+        }
+    }
+    count
+}
+
+fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    dist(a, c).max(dist(b, d)).min(dist(a, d).max(dist(b, c))) <= tol
+}
+
+/// Compare geometry across bins. A color or linetype change can be
+/// reported after alignment without invalidating its spatial evidence.
+/// Stream hits instead of allocating a second pair list.
+fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+    let (mut used, mut matched_b, coincident, nearby) = match_exact_diff_entities(a, b, tol);
+    let mut count = coincident + nearby;
+    if count == a.len().min(b.len()) {
+        return count;
+    }
+    let tree = unmatched_diff_index(a, &used);
+    for (bi, e) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let bounds = AABB::from_corners(
+            [e.bbox.0 - tol, e.bbox.1 - tol],
+            [e.bbox.2 + tol, e.bbox.3 + tol],
+        );
+        for item in tree.locate_in_envelope_intersecting(bounds) {
+            let ai = item.data;
+            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
+                used[ai] = true;
+                matched_b[bi] = true;
+                count += 1;
+                break;
+            }
+        }
+    }
+    drop(tree);
+    if count < a.len().min(b.len()) {
+        count += exploded_support(a, &used, b, &mut matched_b, tol);
+        count += exploded_support(b, &matched_b, a, &mut used, tol);
+    }
+    count
+}
+
+fn improves_alignment(
+    original: &[DiffEnt],
+    aligned: &[DiffEnt],
+    target: &[DiffEnt],
+    tol: f64,
+    info: &mut DiffAlignmentInfo,
+) -> bool {
+    let baseline = alignment_support(original, target, tol);
+    let support = alignment_support(aligned, target, tol);
+    // A two-point similarity interpolates its defining pair exactly. Those
+    // two correspondences alone cannot confirm a drawing-wide transformation.
+    if support > baseline && (info.inliers != 2 || support > 2) {
+        return true;
+    }
+    *info = DiffAlignmentInfo {
+        requested: true,
+        applied: false,
+        method: if baseline > 0 { "already_aligned" } else { "insufficient_landmarks" }.to_string(),
+        scale: 1.0,
+        rotation_deg: 0.0,
+        translation: [0.0, 0.0],
+        inliers: 0,
+        total_landmarks: info.total_landmarks,
+        rms_error: 0.0,
+    };
+    false
 }
 
 fn estimate_diff_alignment_ransac(
@@ -3747,8 +4006,12 @@ pub fn diff_impl_opts_with_theme(
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
+    let explicit_tol = tol_opt
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t * (1.0 - 1e-9));
+    let mut eff_unchanged_tol = explicit_tol.unwrap_or(base_unchanged_tol);
     let alignment = if auto_align {
-        let (sim_opt, info) =
+        let (sim_opt, mut info) =
             estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
         if let Some(sim) = sim_opt {
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
@@ -3759,64 +4022,35 @@ pub fn diff_impl_opts_with_theme(
                 Some(sim),
                 q_step,
             )?;
-            ents_a = aligned_a;
-            unresolved_a = unresolved;
+            let residual_tol = info.rms_error * 2.5;
+            let candidate_tol = explicit_tol.unwrap_or_else(|| {
+                residual_tol.max(tol * 0.15).min(tol.max(scale_b.collinear_tol()))
+            });
+            // Compare at equal precision, allowing measured fit noise up to the
+            // final match tolerance. The post-fit tolerance floor alone can
+            // conceal a real small translation when scoring the identity.
+            let evidence_tol = explicit_tol.unwrap_or_else(|| {
+                base_unchanged_tol.max(residual_tol.min(candidate_tol))
+            });
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+                eff_unchanged_tol = candidate_tol;
+                ents_a = aligned_a;
+                unresolved_a = unresolved;
+            }
         }
         Some(info)
     } else {
         None
     };
-    let align_match_eps = alignment
-        .as_ref()
-        .filter(|a| a.applied)
-        .map(|a| {
-            (a.rms_error * 2.5)
-                .max(tol * 0.15)
-                .min(tol.max(scale_b.collinear_tol()))
-        });
-
     let total_a = ents_a.len();
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
-        .map(|t| t * (1.0 - 1e-9))
-        .or(align_match_eps)
-        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
-    let mut matched_a = vec![false; total_a];
-    let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
-
-    // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
-    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    for (ai, ea) in ents_a.iter().enumerate() {
-        if !matched_a[ai] {
-            rem_a_items.push(GeomWithData::new(
-                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
-                ai,
-            ));
-        }
-    }
-    let tree_a = RTree::bulk_load(rem_a_items);
+    let (mut matched_a, mut matched_b, coincident, nearby) =
+        match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = coincident + nearby;
+    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -3881,8 +4115,8 @@ pub fn diff_impl_opts_with_theme(
         // Continuous translation-invariant R*-tree metric check (`V6-13`):
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
+        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
             unchanged += 1;
             continue;
         }
@@ -3915,6 +4149,8 @@ pub fn diff_impl_opts_with_theme(
     // side within `eff_unchanged_tol` are classified as `representation_only_changes` (zero real
     // geometric edits reported in `changes`).
     let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut representation_only_total = 0;
+    let mut segment_budget = DiffSegmentBudget::default();
     {
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
             match g {
@@ -3933,13 +4169,29 @@ pub fn diff_impl_opts_with_theme(
                     widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                    if pts.len() < 2
                         || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
                     {
                         return None;
                     }
-                    let mut segs = Vec::with_capacity(pts.len());
                     let n = pts.len();
+                    // An edge is straight only when its arc sagitta `0.5 * chord * |bulge|`
+                    // is within `eff_unchanged_tol` (the same scale-adaptive criterion as
+                    // Tier 2), never by a fixed dimensionless bulge cutoff (#1143). Every drawn
+                    // edge is checked, a closed polyline's closing edge included; the trailing
+                    // bulge of an open polyline belongs to no edge.
+                    let drawn_edges = if *closed { n } else { n - 1 };
+                    if !(0..drawn_edges).all(|i| {
+                        bulge_sagitta_within_tol(
+                            pts[i],
+                            pts[(i + 1) % n],
+                            bulges.get(i).copied().unwrap_or(0.0),
+                            eff_unchanged_tol,
+                        )
+                    }) {
+                        return None;
+                    }
+                    let mut segs = Vec::with_capacity(pts.len());
                     let edge_cnt = if *closed && n >= 3 { n } else { n - 1 };
                     for i in 0..edge_cnt {
                         let p0 = pts[i];
@@ -3971,13 +4223,6 @@ pub fn diff_impl_opts_with_theme(
                 }
             }
         }
-        let seg_match = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2], t: f64| -> bool {
-            let d = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-            let fwd = d(a0, b0).max(d(a1, b1));
-            let rev = d(a0, b1).max(d(a1, b0));
-            fwd.min(rev) <= t
-        };
-
         let mut sorted_layers: Vec<&str> = a_by_layer.keys().copied().collect();
         sorted_layers.sort_unstable();
         for ly in sorted_layers {
@@ -4010,7 +4255,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                 }
             }
-            if b_segs.is_empty() || a_segs.len() > 20_000 || b_segs.len() > 20_000 {
+            if b_segs.is_empty() || !segment_budget.allows_layer(a_segs.len(), b_segs.len()) {
                 continue;
             }
 
@@ -4046,7 +4291,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                     let (bi, q0, q1) = b_segs[sbi];
                     if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && seg_match(p0, p1, q0, q1, tol_seg)
+                        && same_segment(p0, p1, q0, q1, tol_seg)
                     {
                         chosen = Some(sbi);
                         break;
@@ -4087,6 +4332,7 @@ pub fn diff_impl_opts_with_theme(
                 for ai in &rep_a {
                     matched_a[*ai] = true;
                 }
+                representation_only_total += rep_b.len();
                 let mut sorted_rep_b: Vec<usize> = rep_b.iter().copied().collect();
                 sorted_rep_b.sort_unstable();
                 for bi in sorted_rep_b {
@@ -4194,6 +4440,7 @@ pub fn diff_impl_opts_with_theme(
     }
 
     let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
+    segment_budget.report(&mut degradation);
     if unresolved_a + unresolved_b > 0 {
         degradation.push("curve_geometry_unresolved");
     }
@@ -4232,6 +4479,8 @@ pub fn diff_impl_opts_with_theme(
         changes_truncated,
         revclouds_truncated,
         total_changes,
+        representation_only_total,
+        representation_only_truncated: representation_only_total > representation_only_changes.len(),
         representation_only_changes,
         lineage,
         alignment,

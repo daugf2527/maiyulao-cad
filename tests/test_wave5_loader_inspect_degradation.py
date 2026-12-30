@@ -307,6 +307,73 @@ def test_issue_35_zero_radius_conics_and_missing_xrefs_surface_degraded_reasons(
     assert not any("missing_xrefs" in r for r in (insp_ok.get("degraded_reasons") or []))
 
 
+def test_issue_1225_zero_sweep_arc_and_ellipse_surface_degenerate_dropped(
+    tmp_path: Path,
+) -> None:
+    """Issue #1225: an ARC/ELLIPSE with a valid radius/axis but equal start/end parameters
+    has no sweep and is dropped by projection; inspect/query/measure must all report
+    `degenerate_entities_dropped(2)` instead of silently losing it. Representable arcs
+    (full turn, tiny sweep) must stay materialized and non-degraded.
+    """
+    hdr = (
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nLINE\n5\nA0\n8\nW\n10\n0\n20\n0\n30\n0\n11\n100\n21\n0\n31\n0\n"
+    )
+    ellipse = (
+        "0\nELLIPSE\n5\n{h}\n8\nW\n100\nAcDbEntity\n100\nAcDbEllipse\n"
+        "10\n0\n20\n0\n30\n0\n11\n20\n21\n0\n31\n0\n40\n0.5\n41\n{s}\n42\n{e}\n"
+    )
+    end = "0\nENDSEC\n0\nEOF\n"
+
+    zero_sweep = tmp_path / "zero_sweep_conics.dxf"
+    zero_sweep.write_text(
+        hdr
+        + "0\nARC\n5\nA1\n8\nW\n10\n50\n20\n50\n30\n0\n40\n10\n50\n30\n51\n30\n"
+        + ellipse.format(h="A2", s="1.0", e="1.0")
+        + end,
+        encoding="utf-8",
+    )
+    insp_wrap = _run_json("inspect", str(zero_sweep), "--json")
+    insp = insp_wrap.get("inspect", insp_wrap)
+    assert insp["degraded"] is True
+    assert "degenerate_entities_dropped(2)" in (insp.get("degraded_reasons") or [])
+    assert insp.get("warning_counts", {}).get("degenerate_entities_dropped") == 2
+
+    q = _run_json("query", str(zero_sweep), "--json")
+    assert q["total"] == 1
+    assert q["degraded"] is True
+    assert "degenerate_entities_dropped(2)" in (q.get("degraded_reasons") or [])
+
+    m_wrap = _run_json("measure", str(zero_sweep), "--json")
+    m = m_wrap.get("measure", m_wrap)
+    assert m["degraded"] is True
+    assert "degenerate_entities_dropped(2)" in (m.get("degraded_reasons") or [])
+
+    # Negative control: full-turn ARC, tiny nonzero sweep ARC, full and partial ELLIPSE
+    # are representable and must neither be dropped nor flagged.
+    valid = tmp_path / "valid_sweep_conics.dxf"
+    valid.write_text(
+        hdr
+        + "0\nARC\n5\nB1\n8\nW\n10\n0\n20\n0\n30\n0\n40\n5\n50\n0\n51\n360\n"
+        + "0\nARC\n5\nB2\n8\nW\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30.001\n"
+        + ellipse.format(h="B3", s="0.0", e="6.283185307179586")
+        + ellipse.format(h="B4", s="1.0", e="2.0")
+        + end,
+        encoding="utf-8",
+    )
+    q_ok = _run_json("query", str(valid), "--json")
+    assert q_ok["total"] == 5
+    assert not any(
+        "degenerate_entities_dropped" in r for r in (q_ok.get("degraded_reasons") or [])
+    )
+    insp_ok_wrap = _run_json("inspect", str(valid), "--json")
+    insp_ok = insp_ok_wrap.get("inspect", insp_ok_wrap)
+    assert not any(
+        "degenerate_entities_dropped" in r for r in (insp_ok.get("degraded_reasons") or [])
+    )
+
+
 def test_issue_41_inspect_and_query_preserve_full_f64_precision_across_scales(
     tmp_path: Path,
 ) -> None:

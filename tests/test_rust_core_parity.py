@@ -13,15 +13,7 @@ import pytest
 
 ezdxf = pytest.importorskip("ezdxf")
 
-from cadpeek import (
-    _rust_core,
-    clear_doc_cache,
-    crop_cad,
-    inspect_cad,
-    query_entities,
-    stats_drawing,
-    version,
-)
+from cadpeek import _rust_core, clear_doc_cache, render, inspect, query, measure, version
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -68,9 +60,9 @@ def test_rust_analytical_truth_on_binary_dwg_with_zero_oda(tmp_path: Path):
     dxf_p = _build_ground_truth_dxf(tmp_path / "parity.dxf")
     bin_dwg = compile_dxf_to_binary_dwg(dxf_p, tmp_path / "parity.dwg", oda_version="ACAD2018")
 
-    ins_rs = inspect_cad(bin_dwg)
-    st_rs = stats_drawing(bin_dwg)
-    q_rs = query_entities(bin_dwg, types=["TEXT", "MTEXT"])
+    ins_rs = inspect(bin_dwg)
+    st_rs = measure(bin_dwg)
+    q_rs = query(bin_dwg, types=["TEXT", "MTEXT"])
 
     assert ins_rs["active_layout"] == "Model"
     assert ins_rs["visible_entities"] == 7
@@ -89,7 +81,7 @@ def test_rust_analytical_truth_on_binary_dwg_with_zero_oda(tmp_path: Path):
     # Two PUMP_UNIT inserts expand r=2.0 circles (+ 8*pi perimeter)
     assert st_rs["total_linear_length"] == pytest.approx(240.0 + 2 * 2 * math.pi * 10.0 + 2 * 2 * math.pi * 2.0, rel=1e-2)
 
-    st_wall = stats_drawing(bin_dwg, layer_filter="WALL")
+    st_wall = measure(bin_dwg, layers="WALL")
     assert [r["layer"] for r in st_wall["by_layer"]] == ["WALL"]
     assert st_wall["by_layer"][0]["closed_area"] == pytest.approx(3200.0, rel=1e-2)
 
@@ -98,7 +90,7 @@ def test_rust_core_clean_error_on_corrupted_dwg(tmp_path: Path):
     bad_dwg = tmp_path / "bad.dwg"
     bad_dwg.write_bytes(b"AC1032" + b"\xff\x00\xde\xad" * 64)
     with pytest.raises(RuntimeError):
-        stats_drawing(bad_dwg)
+        measure(bad_dwg)
 
 
 def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path):
@@ -117,11 +109,11 @@ def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path):
     clear_doc_cache()
 
     light_jpg = tmp_path / "light.jpg"
-    crop_cad(bin_dwg, light_jpg, theme="color", coord_grid=True)
+    render(bin_dwg, light_jpg, theme="color", coord_grid=True)
     assert light_jpg.is_file() and light_jpg.stat().st_size > 2000
 
     dark_jpg = tmp_path / "dark.jpg"
-    crop_cad(bin_dwg, dark_jpg, theme="dark")
+    render(bin_dwg, dark_jpg, theme="dark")
     assert dark_jpg.is_file() and dark_jpg.stat().st_size > 1500
     with Image.open(dark_jpg) as im_d:
         rgb_d = im_d.convert("RGB")
@@ -130,7 +122,7 @@ def test_rust_renderer_zero_oda_light_dark_crop_and_grid(tmp_path: Path):
         assert bright_px > 100
 
     crop_jpg = tmp_path / "crop.jpg"
-    crop_cad(bin_dwg, crop_jpg, bbox=(0.0, 0.0, 80.0, 40.0), coord_grid=True)
+    render(bin_dwg, crop_jpg, bbox=(0.0, 0.0, 80.0, 40.0), coord_grid=True)
     assert crop_jpg.is_file() and crop_jpg.stat().st_size > 1500
     clear_doc_cache()
 
@@ -145,7 +137,7 @@ def test_rust_renderer_paperspace_viewport_and_ctb(tmp_path: Path):
     doc.saveas(str(ps_dxf))
 
     out_vp = tmp_path / "vp.jpg"
-    res_vp = crop_cad(ps_dxf, out_vp, layout="Layout1")
+    res_vp = render(ps_dxf, out_vp, layout="Layout1")
     assert res_vp.get("ok") is True and out_vp.is_file() and out_vp.stat().st_size > 500
 
 

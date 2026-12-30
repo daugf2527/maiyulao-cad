@@ -76,7 +76,18 @@ Just tell your AI in plain words; it picks the right command. For example:
 
 What it does: open and read DWG/DXF without CAD, automatic quantity takeoff (block counts, line lengths, net areas to CSV/JSON), faked-dimension checks, revision diff with redlines, DWG to searchable vector PDF/SVG/JPG, and AI drawing/editing that always writes a new file and never overwrites your original. GB, ISO, DIN, JIS and KS title blocks, `.shx` rebar fonts and TianZheng entities are supported.
 
-Using the command line yourself? One command shows everything: `maiyulao-cad --help`. Python (`pip install maiyulao-cad`), Node.js and Docker are available too.
+### Four Core API Modules
+
+All four entry surfaces — **CLI** (`maiyulao-cad`), **MCP** (`cad_eval`), **embedded JS/TS** (`cad.*` — 37 exports; call `cad.help()` for a ≤2 KiB 4-module index or `cad.dts()` for full types), and **Python** (`cadpeek` PyO3 thin wrapper) — share one pure-Rust kernel organized around four modules:
+
+| Module | What it covers | CLI | JS/TS (`cad_eval`) |
+| --- | --- | --- | --- |
+| **1. Viewing & Inspection** | Read structure, title blocks, tables, layers, spatial R-tree query, render JPG/PNG/SVG, local browser WebUI | `inspect`, `query`, `render`, `web` | `cad.open()`, `cad.inspect()`, `cad.query()`, `cad.render()` |
+| **2. Drafting & Editing** | Non-destructive draw/edit transactions, history, snaps, 2D constraint solver, parametric IR | `annotate`, `eval` | `cad.Drawing`, `cad.EditTransaction`, `cad.EditHistory`, `cad.snap`, `new cad.Sketch()`, `new cad.ConstructionIR()`, `new cad.Path()`, `cad.create()`, `cad.edit()`, `cad.annotate()` |
+| **3. PDF ↔ DWG Round-Trip** | Vector PDF → DWG/DXF (`mode='recover'`, `useSourceIdentity=true` by default; scanned/hybrid pages hand off to VLM); DWG → searchable OCG PDF & split frames | `import-pdf`, `render -o *.pdf` (`--split-frames`) | `cad.importPdf()`, `cad.render()` |
+| **4. Quantity Takeoff & QA** | BOM counts, lengths, net areas, formula `.xlsx`, fake-dimension/standards audit, 3-tier revision diff | `measure`, `audit`, `diff` | `cad.measure()`, `cad.audit()`, `cad.diff()`, `cad.exportXlsx()`, `cad.booleanPolygons()`, `cad.offsetPolygon()`, `cad.layoutLabels()`, `cad.place()`, `cad.match()` |
+
+Using the command line yourself? Run `maiyulao-cad --help` (also `doctor`, `mcp`, `eval`, `web`). Python (`pip install maiyulao-cad`), Node.js and Docker are available too.
 
 ## Accuracy and limitations
 
@@ -99,6 +110,10 @@ If it saved you from installing a multi-gigabyte CAD suite, or helped your AI re
 AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence · TianZheng drawing will not open · view DWG without TianZheng · weld map drawing · pressure piping weld map · batch DWG to PDF · view DWG on Mac · read DWG without AutoCAD · quantity takeoff · AI drawing review · fake dimension audit · block counting · pipe length measurement · room area measurement · BOM extraction · drawing revision diff · redline comparison · sheet frame splitting · DWG MCP · CAD MCP · DWG viewer · DWG editor · AutoCAD alternative · local offline · drawings never upload · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 焊点图怎么画 · DWG批量转PDF · Mac看DWG图纸 · 自动算量 · AI审图 · 查假尺寸 · QQ群450053762
 
 </details>
+
+## Used by
+
+- <a href="https://tzrender.com/"><img src="assets/tzrender.png" width="24" height="24" alt="TZrender" align="absmiddle" /></a> **[TZrender](https://tzrender.com/)**
 
 ## Acknowledgments
 

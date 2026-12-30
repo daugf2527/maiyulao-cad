@@ -19,6 +19,7 @@
 //!    Union-Find, and matching each cluster across the drawing.
 
 use crate::dimensions_scale::{GridTableItem, NativeTableItem};
+use crate::error_classify::CadError;
 use crate::scene_ir::NormalizedScene;
 use crate::symbol_match::{
     bbox_iou, compute_geom_bbox, match_template_from_geoms_with_budget, Circ2, MatchOptions,
@@ -114,15 +115,15 @@ fn estimate_scene_diag_and_unit_to_mm(
         .map(|mm| mm / 1000.0);
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
     );
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
         false,
     );
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
-        crate::scale_consensus::SceneScaleEvidence::extract(&scene.entities, None, false, false);
+        scene.host_scale_evidence(None, false);
     let (resolved_to_m, _cal, _src, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             units.to_m.or(context_to_m),
@@ -901,8 +902,8 @@ pub fn extract_exploded_symbols_from_scene(
     layers: &[String],
     bbox_filter: Option<(f64, f64, f64, f64)>,
     ctx: SymbolTakeoffContext<'_>,
-) -> Result<SymbolTakeoffReport, String> {
-    crate::cache_version::check_cancelled()?;
+) -> Result<SymbolTakeoffReport, CadError> {
+    crate::cache_version::check_cancelled_typed()?;
     let rules: SymbolTakeoffRules = crate::plugin_host::effective_symbol_takeoff_rules(ctx.pack);
     let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
         None
@@ -1115,8 +1116,8 @@ fn match_one_legend_template(
     match_opts: MatchOptions<'_>,
     bbox_filter: Option<(f64, f64, f64, f64)>,
     work_budget: &MatchWorkBudget,
-) -> Result<RawLegendResult, String> {
-    crate::cache_version::check_cancelled()?;
+) -> Result<RawLegendResult, CadError> {
+    crate::cache_version::check_cancelled_typed()?;
     if work_budget.is_exhausted() {
         return Ok(RawLegendResult {
             field_matches: Vec::new(),
@@ -1173,10 +1174,10 @@ fn match_legend_templates_parallel(
     bbox_filter: Option<(f64, f64, f64, f64)>,
     work_budget: &MatchWorkBudget,
     degradation: &mut cad_kernel::DegradationMeta,
-) -> Result<Vec<RawLegendResult>, String> {
+) -> Result<Vec<RawLegendResult>, CadError> {
     use rayon::prelude::*;
     const PARALLEL_LEGEND_THRESHOLD: usize = 4;
-    let per_tpl: Vec<Result<RawLegendResult, String>> =
+    let per_tpl: Vec<Result<RawLegendResult, CadError>> =
         if legend_templates.len() >= PARALLEL_LEGEND_THRESHOLD {
             let request = cad_kernel::request_ctx::RequestContext::capture();
             cad_runtime::compute_pool::run_in_compute_pool(|| {
@@ -1224,7 +1225,7 @@ fn discover_unlabeled_exploded_clusters(
     work_budget: &MatchWorkBudget,
     degradation: &mut cad_kernel::DegradationMeta,
     symbols: &mut Vec<ExplodedSymbolGroup>,
-) -> Result<usize, String> {
+) -> Result<usize, CadError> {
     let clusters = cluster_loose_exploded_primitives(
         opts.index,
         opts.all_table_bboxes,
@@ -1236,7 +1237,7 @@ fn discover_unlabeled_exploded_clusters(
     let mut unlabeled_clusters_count = 0usize;
     let mut probes = 0usize;
     for cl in clusters {
-        crate::cache_version::check_cancelled()?;
+        crate::cache_version::check_cancelled_typed()?;
         if probes >= MAX_AUTO_CLUSTER_PROBES || work_budget.is_exhausted() {
             degradation.push("hypothesis_cap_reached");
             break;
@@ -1655,5 +1656,25 @@ mod tests {
         assert_eq!(clamp_symbol_join_tol(0.01, 0.0), 0.0);
         assert_eq!(clamp_symbol_join_tol(f64::NAN, 0.02), 0.0006);
         assert_eq!(clamp_symbol_join_tol(10.0, f64::NAN), 1e-3);
+    }
+
+    #[test]
+    fn cancelled_request_stops_takeoff_with_the_cancelled_error() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/takeoff_bench/03_layer0_exploded_symbols.dxf"
+        );
+        let (doc, _, _) = crate::doc_loader::load_cached_doc(std::path::Path::new(path)).unwrap();
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .unwrap();
+        let run = || {
+            extract_exploded_symbols_from_scene(&scene, &[], &[], &[], None, Default::default())
+        };
+        assert!(run().is_ok());
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let err = cad_kernel::request_ctx::with_request(Some(flag), run).unwrap_err();
+        assert_eq!(err, CadError::cancelled("request cancelled"));
+        assert_eq!(err.code().as_str(), "RUNTIME_ERROR");
+        assert_eq!(err.to_string(), "Cancelled: request cancelled");
     }
 }
