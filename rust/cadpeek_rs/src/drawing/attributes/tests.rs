@@ -434,7 +434,7 @@ fn template_start_recovers_through_the_scaled_insert_frame_932() {
         attach(&mut doc, &mut ins, Values::new()).unwrap();
         // A writer before #932 changed the value but kept the default's start.
         let stale = ins.attributes[0].insertion_point;
-        ins.attributes[0].set_value("AAAA".into());
+        ins.attributes[0].set_value("AAAA");
         let expected = super::placed(&doc, &ins, &template, Some("A".into()))
             .unwrap()
             .insertion_point;
@@ -454,7 +454,7 @@ fn template_start_recovers_through_the_scaled_insert_frame_932() {
     assert!(attach(&mut doc, &mut overflow, Values::new()).is_err());
     let mut ins = insert(1., 1.);
     attach(&mut doc, &mut ins, Values::new()).unwrap();
-    ins.attributes[0].set_value("AAAA".into());
+    ins.attributes[0].set_value("AAAA");
     let ins = ins.with_scale(1., f64::MAX, 1.);
     assert!(template_starts(&doc, &ins, &values).is_empty());
 }
