@@ -837,6 +837,30 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
+/// A visible constant definition is the attribute instance for every block placement.
+/// Reuse ATTRIB placement and style decoding without materializing it in the document.
+fn constant_attribute_corners(
+    def: &acadrust::entities::AttributeDefinition,
+    source: TextSource<'_>,
+) -> Option<[(f64, f64); 4]> {
+    crate::scene_ir::attdef_value(def, true).ok()?;
+    let att = acadrust::entities::AttributeEntity::from_definition(def, None);
+    attribute_corners_2d(&att, source)
+}
+
+/// Keep the same finite-pair rule for attached and constant attributes.
+fn placed_attribute_bbox(
+    pts: [(f64, f64); 4],
+    mat: &crate::transform::Mat4,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut valid = pts.into_iter().map(|(x, y)| mat.apply_xy(x, y))
+        .filter(|(x, y)| x.is_finite() && y.is_finite());
+    let (x, y) = valid.next()?;
+    Some(valid.fold((x, y, x, y), |(x0, y0, x1, y1), (u, v)| {
+        (x0.min(u), y0.min(v), x1.max(u), y1.max(v))
+    }))
+}
+
 /// Visual corners of a visible attribute, its text decoded with the font of its text style.
 pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
@@ -1112,8 +1136,8 @@ pub fn leaf_entity_bbox_mat4_scaled(
     match e {
         EntityType::Ray(_)
         | EntityType::XLine(_)
-        | EntityType::Viewport(_)
-        | EntityType::AttributeDefinition(_) => None,
+        | EntityType::Viewport(_) => None,
+        EntityType::AttributeDefinition(def) => constant_attribute_corners(def, source).and_then(box_of_4),
         EntityType::Point(p) => {
             let (wx, wy) = world.apply_xyz_xy(p.location.x, p.location.y, p.location.z);
             let b = (wx, wy, wx, wy);
@@ -1679,7 +1703,6 @@ pub fn compute_block_bbox_rec(
                         None
                     }
                 }
-                EntityType::AttributeDefinition(_) => None,
                 EntityType::Dimension(d) => dimension_bounds_2d(doc, e, d, |x, y| (x, y)),
                 _ => entity_raw_bbox_2d_in_doc(e, TextSource { doc, decode: decode_ctx }),
             };
@@ -1845,7 +1868,6 @@ pub fn expand_insert_boxes_rec(
                         out,
                     );
                 }
-                EntityType::AttributeDefinition(_) => {}
                 _ => {
                     let raw_bb = match be {
                         EntityType::Dimension(d) => dimension_bounds_2d(doc, be, d, |x, y| (x, y)),
@@ -2733,6 +2755,11 @@ pub fn exact_insert_bbox_mat4_with_clips(
     let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
+    let decode = std::cell::OnceCell::new();
+    let text_source = || TextSource {
+        doc,
+        decode: decode.get_or_init(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)),
+    };
     let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
@@ -2755,7 +2782,17 @@ pub fn exact_insert_bbox_mat4_with_clips(
                 continue;
             }
             match e {
-                EntityType::AttributeDefinition(_) => {}
+                EntityType::AttributeDefinition(def) => {
+                    if !def.flags.constant || def.flags.invisible {
+                        continue;
+                    }
+                    *leaf_budget = leaf_budget.saturating_sub(1);
+                    if let Some(pts) = constant_attribute_corners(def, text_source()) {
+                        if let Some(b) = placed_attribute_bbox(pts, &cell_m) {
+                            push_clipped_box!(b, &cell_clips);
+                        }
+                    }
+                }
                 other if cad_kernel::is_insert(other) => {
                     let Some(sub) = cad_kernel::as_insert(other) else {
                         continue;
@@ -2823,32 +2860,14 @@ pub fn exact_insert_bbox_mat4_with_clips(
         return ExactInsertBbox::Fallback;
     }
 
-    // Include attached attributes (in parent space OCS; NOT clipped by local_clip, only ancestor `clips`)
-    if !ins.attributes.is_empty() {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
-                continue;
-            }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
-                let mut ax0 = f64::INFINITY;
-                let mut ay0 = f64::INFINITY;
-                let mut ax1 = f64::NEG_INFINITY;
-                let mut ay1 = f64::NEG_INFINITY;
-                for (ax, ay) in pts {
-                    let (wx, wy) = parent_mat.apply_xy(ax, ay);
-                    if wx.is_finite() && wy.is_finite() {
-                        ax0 = ax0.min(wx);
-                        ay0 = ay0.min(wy);
-                        ax1 = ax1.max(wx);
-                        ay1 = ay1.max(wy);
-                    }
-                }
-                push_clipped_box!((ax0, ay0, ax1, ay1), clips);
+    // Attached ATTRIB coordinates already live in the parent frame.
+    for att in &ins.attributes {
+        if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            continue;
+        }
+        if let Some(pts) = attribute_corners_2d(att, text_source()) {
+            if let Some(b) = placed_attribute_bbox(pts, parent_mat) {
+                push_clipped_box!(b, clips);
             }
         }
     }
@@ -3059,6 +3078,41 @@ mod leaf_bbox_tests {
     use acadrust::entities::{Face3D, InvisibleEdgeFlags, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::types::Vector3;
+
+    #[test]
+    fn constant_attribute_extents_follow_the_containing_insert() {
+        use acadrust::entities::{AttributeDefinition, Insert};
+        for (constant, invisible, visible) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let mut doc = CadDocument::new();
+            let mut def = AttributeDefinition::constant("KEY", "CONSTVAL");
+            def.insertion_point = Vector3::new(0.0, 10.0, 0.0);
+            def.height = 2.5;
+            def.flags.constant = constant;
+            def.flags.invisible = invisible;
+            let mut br = BlockRecord::new("LABEL");
+            br.entity_handles.push(doc.add_entity(EntityType::AttributeDefinition(def)).unwrap());
+            doc.block_records.add(br).unwrap();
+            let layers = build_layer_states(&doc);
+            let boxes = compute_block_bboxes(&doc, &layers);
+            let local = visible.then_some((0.0, 10.0, 12.2, 12.5));
+            assert_eq!(boxes.get("LABEL").copied(), local);
+
+            let ins = Insert::new("LABEL", Vector3::new(20.0, 30.0, 0.0));
+            let placed = visible.then_some((20.0, 40.0, 32.2, 42.5));
+            let mut smart = Vec::new();
+            expand_insert_boxes_for_smart_bbox(&doc, &ins, &layers, 1.0, 0.0, false, 0, &mut smart);
+            assert_eq!(smart, placed.into_iter().collect::<Vec<_>>());
+            let mut budget = 8;
+            let exact = exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0,
+            );
+            assert_eq!(exact, ExactInsertBbox::Computed(placed));
+            if visible {
+                assert_eq!(budget, 7);
+            }
+        }
+    }
 
     #[test]
     fn unset_dimension_points_do_not_reach_the_origin_373() {
