@@ -3,6 +3,7 @@
 //!
 //! Pure, `acadrust`-only implementation with zero domain or filesystem dependencies.
 
+use crate::transform::Mat4;
 use acadrust::entities::Dimension;
 use acadrust::tables::DimStyle;
 use acadrust::types::{Matrix3, Vector3};
@@ -348,7 +349,7 @@ pub fn extract_dimension_geometry(
         resolve_dimlfac(doc, d)
     };
     let graphics = if include_graphics {
-        let g = extract_dimension_graphics(doc, d, &xform_pt);
+        let g = extract_dimension_graphics(doc, d, &xform_pt, &xform_dir);
         (!g.is_empty()).then_some(g)
     } else {
         None
@@ -372,12 +373,52 @@ pub fn extract_dimension_geometry(
     }
 }
 
+fn finite_offset(v: f64) -> f64 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Placement of the dimension's graphics in its parent's coordinates. DXF group 12
+/// is an OCS offset; the anonymous drawing plane is at the group 11 elevation.
+/// Block walkers subtract the block base point themselves.
+pub fn dimension_block_placement(d: &Dimension) -> Mat4 {
+    let base = d.base();
+    let p = base.insertion_point;
+    let elevation = finite_offset(base.text_middle_point.z) + finite_offset(p.z);
+    Mat4::from_ocs_arbitrary_axis(base.normal)
+        .mul(&Mat4::translation(finite_offset(p.x), finite_offset(p.y), finite_offset(elevation)))
+}
+
+/// For direct access to the block's children, include the block origin exactly once.
+pub fn dimension_block_transform(doc: &CadDocument, d: &Dimension) -> Mat4 {
+    let origin = crate::expander::block_base_point(doc, d.base().block_name.trim());
+    dimension_block_placement(d).mul(&Mat4::translation(
+        -finite_offset(origin.x), -finite_offset(origin.y), -finite_offset(origin.z),
+    ))
+}
+
+/// Keep circular graphics counterclockwise under a reflected OCS or parent.
+/// A full turn must remain distinct from an empty arc after wrapping.
+fn graphic_arc_angles(arc: &acadrust::entities::Arc, x: [f64; 2], y: [f64; 2]) -> (f64, f64) {
+    let (a, b) = (arc.start_angle, arc.end_angle);
+    let rot = x[1].atan2(x[0]);
+    let mirrored = x[0] * y[1] < x[1] * y[0];
+    if !mirrored && rot == 0.0 {
+        return (a.to_degrees(), b.to_degrees());
+    }
+    if crate::transform::positive_sweep(a, b) == Some(std::f64::consts::TAU) {
+        return (0.0, 360.0);
+    }
+    let (start, end) = if mirrored { (rot - b, rot - a) } else { (rot + a, rot + b) };
+    (start.to_degrees().rem_euclid(360.0), end.to_degrees().rem_euclid(360.0))
+}
+
 /// Extract typed geometric primitives (`lines`, `solids`, `arcs`) from a dimension's
 /// anonymous `*D` block so callers can distinguish extension/dimension lines from arrowheads.
 fn extract_dimension_graphics(
     doc: &CadDocument,
     d: &Dimension,
     xform_pt: &impl Fn(f64, f64) -> Option<[f64; 2]>,
+    xform_dir: &impl Fn(f64, f64) -> Option<[f64; 2]>,
 ) -> DimensionGraphics {
     let mut out = DimensionGraphics::default();
     let base = d.base();
@@ -388,11 +429,11 @@ fn extract_dimension_graphics(
     let Some(dbr) = doc.block_records.get(bname) else {
         return out;
     };
-    let dbp = crate::expander::block_base_point(doc, bname);
-    let ox = base.insertion_point.x - dbp.x;
-    let oy = base.insertion_point.y - dbp.y;
-    let shift_x = if ox.is_finite() { ox } else { 0.0 };
-    let shift_y = if oy.is_finite() { oy } else { 0.0 };
+    let placement = dimension_block_transform(doc, d);
+    let project = |x, y| {
+        let (u, v) = placement.apply_xy(x, y);
+        xform_pt(u, v)
+    };
 
     for &bh in dbr.entity_handles.iter().take(256) {
         let Some(be) = doc.get_entity(bh) else {
@@ -404,8 +445,8 @@ fn extract_dimension_graphics(
         match be {
             EntityType::Line(ln) => {
                 if let (Some(a), Some(b)) = (
-                    xform_pt(ln.start.x + shift_x, ln.start.y + shift_y),
-                    xform_pt(ln.end.x + shift_x, ln.end.y + shift_y),
+                    project(ln.start.x, ln.start.y),
+                    project(ln.end.x, ln.end.y),
                 ) {
                     out.lines.push([a, b]);
                 }
@@ -418,8 +459,8 @@ fn extract_dimension_graphics(
                         let v0 = &pl.vertices[i];
                         let v1 = &pl.vertices[(i + 1) % n];
                         if let (Some(a), Some(b)) = (
-                            xform_pt(v0.location.x + shift_x, v0.location.y + shift_y),
-                            xform_pt(v1.location.x + shift_x, v1.location.y + shift_y),
+                            project(v0.location.x, v0.location.y),
+                            project(v1.location.x, v1.location.y),
                         ) {
                             out.lines.push([a, b]);
                         }
@@ -436,7 +477,7 @@ fn extract_dimension_graphics(
                 let mut poly: Vec<[f64; 2]> = Vec::with_capacity(4);
                 for p in raw {
                     let (ox_p, oy_p) = crate::transform::ocs_to_wcs_2d(so.normal, p.x, p.y, p.z);
-                    if let Some(pt) = xform_pt(ox_p + shift_x, oy_p + shift_y) {
+                    if let Some(pt) = project(ox_p, oy_p) {
                         if poly
                             .last()
                             .is_none_or(|&prev| (prev[0] - pt[0]).hypot(prev[1] - pt[1]) > 1e-9)
@@ -450,29 +491,24 @@ fn extract_dimension_graphics(
                 }
             }
             EntityType::Arc(arc) => {
-                let (cx, cy) = crate::transform::ocs_to_wcs_2d(
-                    arc.normal,
-                    arc.center.x,
-                    arc.center.y,
-                    arc.center.z,
-                );
-                let (px, py) = crate::transform::ocs_to_wcs_2d(
-                    arc.normal,
-                    arc.center.x + arc.radius,
-                    arc.center.y,
-                    arc.center.z,
-                );
-                if let (Some(c), Some(p)) = (
-                    xform_pt(cx + shift_x, cy + shift_y),
-                    xform_pt(px + shift_x, py + shift_y),
+                let plane = placement.mul(&Mat4::from_ocs_arbitrary_axis(arc.normal));
+                let center = plane.transform_point(arc.center);
+                let u = plane.transform_vector(Vector3::UNIT_X);
+                let v = plane.transform_vector(Vector3::UNIT_Y);
+                if let (Some(c), Some(p), Some(x), Some(y)) = (
+                    xform_pt(center.x, center.y),
+                    xform_pt(center.x + u.x * arc.radius, center.y + u.y * arc.radius),
+                    xform_dir(u.x, u.y),
+                    xform_dir(v.x, v.y),
                 ) {
                     let r = (p[0] - c[0]).hypot(p[1] - c[1]);
                     if r.is_finite() && r > 0.0 {
+                        let (start_deg, end_deg) = graphic_arc_angles(arc, x, y);
                         out.arcs.push(DimensionArcGraphic {
                             center: c,
                             radius: r,
-                            start_deg: arc.start_angle.to_degrees(),
-                            end_deg: arc.end_angle.to_degrees(),
+                            start_deg,
+                            end_deg,
                         });
                     }
                 }
@@ -608,6 +644,31 @@ mod tests {
         let g = geom.graphics.expect("graphics");
         assert_eq!(g.lines.len(), 1);
         assert_eq!(g.solids.len(), 1);
+
+        // A quarter arc in the first quadrant becomes a CCW quarter arc in
+        // the second quadrant, just like the extension lines and arrows.
+        let mut arc = acadrust::entities::Arc::from_coords(
+            10., 0., 0., 2., 0., std::f64::consts::FRAC_PI_2,
+        );
+        arc.common.owner_handle = blk_handle;
+        doc.add_entity(EntityType::Arc(arc)).unwrap();
+        let mut full = acadrust::entities::Arc::from_coords(
+            20., 0., 0., 2., 0., std::f64::consts::TAU,
+        );
+        full.common.owner_handle = blk_handle;
+        doc.add_entity(EntityType::Arc(full)).unwrap();
+        let mut mirrored = DimensionLinear::new(Vector3::ZERO, Vector3::new(-50., 0., 0.));
+        mirrored.base.block_name = "*D1".into();
+        mirrored.base.normal = Vector3::new(0., 0., -1.);
+        let dim = Dimension::Linear(mirrored);
+        let identity = |x, y| Some([x, y]);
+        let geom = extract_dimension_geometry(&doc, &dim, 50., None, true, identity, identity);
+        let g = geom.graphics.unwrap();
+        assert_eq!(g.lines[0][1], [-50., 0.]);
+        assert_eq!(g.solids[0][1], [-2., 1.]);
+        assert_eq!(g.arcs[0].center, [-10., 0.]);
+        assert_eq!((g.arcs[0].start_deg, g.arcs[0].end_deg), (90., 180.));
+        assert_eq!(g.arcs[1].end_deg - g.arcs[1].start_deg, 360.);
 
         let mut ang2 = DimensionAngular2Ln::new(
             Vector3::new(1.0, 2.0, 0.0),

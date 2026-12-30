@@ -4648,12 +4648,13 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
                     self.visit_block(
                         bname,
                         WalkCtx {
-                            mat: &world,
+                            mat: &world.mul(&placement),
                             parent_color: eff_color,
                             parent_lt: &lt_name,
                             parent_layer: eff_layer,

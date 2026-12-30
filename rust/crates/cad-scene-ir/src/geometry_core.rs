@@ -1288,11 +1288,9 @@ pub fn dimension_bbox_points_2d(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
     if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
-        let dbp = cad_kernel::block_base_point(doc, bname);
-        let ox = base.insertion_point.x - dbp.x;
-        let oy = base.insertion_point.y - dbp.y;
-        let shift_x = if ox.is_finite() { ox } else { 0.0 };
-        let shift_y = if oy.is_finite() { oy } else { 0.0 };
+        use cad_kernel::transform::Mat4;
+        let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, d);
+        let source = TextSource { doc, decode: &decode_ctx };
         for &bh in dbr.entity_handles.iter().take(256) {
             let Some(be) = doc.get_entity(bh) else {
                 continue;
@@ -1300,37 +1298,33 @@ pub fn dimension_bbox_points_2d(
             if be.common().invisible {
                 continue;
             }
-            match be {
+            let corners = match be {
                 EntityType::Text(t) => {
                     let font = doc_style_primary_font(doc, &t.style);
-                    if let Some(corners) =
-                        text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                    {
-                        for (cx, cy) in corners {
-                            push_valid(cx + shift_x, cy + shift_y);
-                        }
-                    }
+                    text_visual_corners_2d_with_font(t, &decode_ctx, font)
                 }
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
-                    if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(m, TextSource { doc, decode: &decode_ctx }, font)
-                    {
-                        for (cx, cy) in corners {
-                            push_valid(cx + shift_x, cy + shift_y);
-                        }
-                    }
+                    mtext_visual_corners_2d_with_font(m, source, font)
                 }
                 EntityType::Point(_) => {
-                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools)
+                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
+                    continue;
                 }
                 _ => {
-                    if let Some((bx0, by0, bx1, by1)) =
-                        entity_raw_bbox_2d_in_doc(be, TextSource { doc, decode: &decode_ctx })
-                    {
-                        push_valid(bx0 + shift_x, by0 + shift_y);
-                        push_valid(bx1 + shift_x, by1 + shift_y);
+                    if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
+                        be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
+                    ) {
+                        push_valid(x0, y0);
+                        push_valid(x1, y1);
                     }
+                    continue;
+                }
+            };
+            if let Some(corners) = corners {
+                for (cx, cy) in corners {
+                    let (x, y) = placement.apply_xy(cx, cy);
+                    push_valid(x, y);
                 }
             }
         }
