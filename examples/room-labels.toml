@@ -2,6 +2,7 @@
 # maiyulao-cad measure plan.dxf --rooms --context examples/room-labels.toml --json
 # Only room name selection changes. The raw label list and wall evidence are preserved.
 # Match trimmed labels. Exclusions win over preferences. Anchor expressions for whole names.
+# A preferred label is accepted even when it is a short code or a number, such as WC or 101.
 [takeoff.room_labels]
 exclude_regex = '''(?ix)
 ^(

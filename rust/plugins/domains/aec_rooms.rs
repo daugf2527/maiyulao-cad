@@ -17,7 +17,7 @@ use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
     cluster_heavy_lineweight_indices, detect_geometric_opening_hints, dist_pt_seg,
     filter_overhanging_gridlines, gap_crosses_confirmed_wall, has_col_seg_near,
-    has_opening_hint_near, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
+    door_piers, has_opening_hint_near, quant_dir, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
 };
 use crate::domains::takeoff_defaults::{
     classify_entity_role, effective_room_closure_rules, is_opening_name_lexicon,
@@ -166,6 +166,14 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     if t.is_empty() || t.chars().count() > 24 {
         return -10;
     }
+    // Project rules are explicit, so they run before the built-in shape heuristics
+    // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
+    // Never use a name preference to admit or discard room geometry.
+    if let LabelUse::Name(Some(rules)) = usage {
+        if let Some(prefer) = rules.name_preference(t) {
+            return if prefer { 100 } else { -5 };
+        }
+    }
     // Reject pure numbers, dimensions, area strings like "12.5m2", or axis single letters
     if t.chars()
         .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ' ' | '×' | 'x' | 'X' | '°'))
@@ -178,13 +186,6 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     }
     if t.len() <= 2 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
         return -4;
-    }
-    // Project rules are explicit, independent of the optional built-in lexicon.
-    // Never use a name preference to admit or discard room geometry.
-    if let LabelUse::Name(Some(rules)) = usage {
-        if let Some(prefer) = rules.name_preference(t) {
-            return if prefer { 100 } else { -5 };
-        }
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
@@ -2611,6 +2612,7 @@ fn extract_rooms_on_layers_with_budget(
     let jamb_snap = (w_min * 0.4).max(15.0 * mm_to_unit);
     if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
+        let mut piers = Vec::new();
         let is_perpendicular_jamb_cap = |idx: usize, checks: &mut u64| -> bool {
             let Some((u_s, _, len_s)) = seg_dirs[idx] else {
                 return false;
@@ -2726,24 +2728,32 @@ fn extract_rooms_on_layers_with_budget(
                 || touches_confirmed_corner(si.b, u_i, &mut step1_checks)
                 || touches_confirmed_corner(sj.a, u_i, &mut step1_checks)
                 || touches_confirmed_corner(sj.b, u_i, &mut step1_checks);
+            let strip = WallStrip {
+                u: u_i, n: n_i, t_min: ov_lo, t_max: ov_hi,
+                n_min: ni_off.min(nj_off), n_max: ni_off.max(nj_off),
+            };
             if corner_adj {
                 confirmed_wall[i] = true;
                 confirmed_wall[j] = true;
                 wall_pairs_detected += 1;
                 max_detected_wall_thick = max_detected_wall_thick.max(d_perp);
-                push_wall_strip(
-                    WallStrip {
-                        u: u_i,
-                        n: n_i,
-                        t_min: ov_lo,
-                        t_max: ov_hi,
-                        n_min: ni_off.min(nj_off),
-                        n_max: ni_off.max(nj_off),
-                    },
-                    &mut wall_strips,
-                    &mut seen_strip_keys,
-                    &mut wall_strip_cap_hit,
-                );
+                push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
+            } else if strip.pier_faces(si, sj, strip_key_inv) {
+                piers.push((i, j, strip));
+            }
+        }
+        step1_budget_hit |= step1_checks > budget.max_step1_checks;
+        if !step1_budget_hit && !wall_strip_cap_hit && !piers.is_empty() {
+            crate::cache_version::check_cancelled()?;
+            let run = door_piers(piers, &wall_strips, &cand_segs, g_min..=g_max, strip_key_inv);
+            wall_strip_cap_hit = run.len() > budget.max_wall_strips.saturating_sub(wall_strips.len());
+            let count = if wall_strip_cap_hit { 0 } else { run.len() };
+            for (i, j, strip) in run.into_iter().take(count) {
+                confirmed_wall[i] = true;
+                confirmed_wall[j] = true;
+                wall_pairs_detected += 1;
+                max_detected_wall_thick = max_detected_wall_thick.max(strip.n_max - strip.n_min);
+                push_wall_strip(strip, &mut wall_strips, &mut seen_strip_keys, &mut wall_strip_cap_hit);
             }
         }
     }
@@ -2987,9 +2997,6 @@ fn extract_rooms_on_layers_with_budget(
     let track_n_tol = (w_min * 0.2).max(12.0 * mm_to_unit);
     let track_n_inv = 1.0 / track_n_tol.max(1e-6);
     let track_cos_tol = 2.5_f64.to_radians().cos();
-    let quant_dir = |u: [f64; 2]| -> (i32, i32) {
-        ((u[0] * 10_000.0).round() as i32, (u[1] * 10_000.0).round() as i32)
-    };
     let mut step2_ops = 0u64;
     let mut step2_budget_hit = false;
 
@@ -4714,6 +4721,70 @@ mod tests {
         let r = &rep.virtual_rooms[0];
         assert_eq!(r.name.as_deref(), Some("101 会议室"));
         assert!((r.area_m2.unwrap() - 48.0).abs() < 0.05, "room={:?}", r);
+    }
+
+    #[test]
+    fn nested_room_with_five_doors_keeps_short_wall_piers() {
+        // The 200 mm square piers are too short for the primary wall-pair pass.
+        // Each doorway has two jambs. A row of columns on its own is not a wall.
+        for (layer, caps, duplicate, shift, jitter, expect_room) in [
+            ("WALL", true, false, 0., 0., true),
+            // A 0.02 mm drafting gap at the first pier crosses a 3 mm grid boundary.
+            ("WALL", true, false, 0., 0.02, true),
+            ("WALL", true, false, 1.49, 0.02, true),
+            ("WALL", true, true, 0., 0., true),
+            ("WALL", false, false, 0., 0., false),
+            ("S-COLUMN", true, false, 0., 0., false),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut line = |x0, y0, x1, y1, layer: &str| {
+                let mut seg = Line::from_coords(x0 + shift, y0 + shift, 0.0, x1 + shift, y1 + shift, 0.0);
+                seg.common.layer = layer.to_string();
+                doc.add_entity(EntityType::Line(seg)).unwrap();
+            };
+            for off in [0., 200.] {
+                let (l, r, b, t) = (-off, 20000. + off, -off, 12000. + off);
+                line(l, b, l, t, "WALL");
+                line(l, t, r, t, "WALL");
+                line(r, t, r, b, "WALL");
+                line(l, b, r, b, "WALL");
+                let (l, r, b, t) = (6800. + off, 13200. - off, 6000. + off, 7400. - off);
+                line(l, b, l, t, "WALL");
+                line(l, t, r, t, "WALL");
+                line(r, t, r, b, "WALL");
+                line(l, b, 7100., b, "WALL");
+                line(12900., b, r, b, "WALL");
+                for x in [8100., 9300., 10500., 11700.] {
+                    line(x, b, x + 200., b, layer);
+                    if caps {
+                        let at = x + off + if x == 8100. && off == 0. { jitter } else { 0. };
+                        line(at, 6000., at, 6200., layer);
+                    }
+                }
+            }
+            if duplicate {
+                line(8300., 6000., 8100., 6000., layer);
+            }
+            for x in [7100., 12900.] {
+                line(x, 6000., x, 6200., "WALL");
+            }
+            for (name, x, y) in [("车间", 3000., 3500.), ("报警阀间", 9100., 6650.)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x + shift, y + shift, 0.)).with_height(180.),
+                )).unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "piers.dxf", "Model", false, None).unwrap();
+            let rooms = &rep.virtual_rooms;
+            assert_eq!(rooms.len(), if expect_room { 2 } else { 1 }, "{layer} caps={caps}: {rooms:?}");
+            if expect_room {
+                let find = |name: &str| rooms.iter().find(|r| r.name.as_deref() == Some(name)).unwrap();
+                let area = 240_000_000. - 6400. * 1400.;
+                assert!((find("车间").area_cad - area).abs() <= jitter * 200.);
+                assert!((find("报警阀间").area_cad - 6000. * 1000.).abs() <= jitter * 200.);
+                assert_eq!(find("报警阀间").virtual_bridges_used, 5);
+            }
+        }
     }
 
     #[test]

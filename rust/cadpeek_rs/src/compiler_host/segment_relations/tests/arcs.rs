@@ -392,3 +392,109 @@ fn translated_arcs_agree_with_a_dense_sampling_oracle() {
         "{got}"
     );
 }
+
+#[cfg(test)]
+fn zoned_report(lines: &[FlatSegment], parts: &[PolyCurveSeg], bbox: Option<[f64; 4]>) -> Value {
+    let src: Vec<curve::SourceArc> = parts
+        .iter()
+        .map(|&part| curve::SourceArc {
+            layer: "W".into(),
+            part,
+        })
+        .collect();
+    let mut cfg = cfg_with(bbox, 0.);
+    // Mirrors `eval_segment_relations`: ownership comes from lines and arcs before clipping.
+    close_far_edges(&mut cfg, lines, &src);
+    let mut by_layer = BTreeMap::new();
+    let arcs = curve::collect(&src, &cfg, Some(&mut by_layer));
+    let main = collect_seg_vecs(lines, &cfg, Some(&mut by_layer), &arcs);
+    summarize_spans(
+        Spans {
+            lines: &main,
+            arcs: &arcs.main,
+        },
+        Spans {
+            lines: &[],
+            arcs: &[],
+        },
+        &cfg,
+        by_layer,
+    )
+}
+
+/// #1110 for curves: a conic collapsed onto the seam x = 6000 by a degenerate placement lies
+/// on the seam like a straight line and is owned by the max-side zone only; a real arc across
+/// the seam splits between the zones. Both partitions add up to the whole.
+#[test]
+fn seam_ownership_applies_to_curve_pieces() {
+    let collapsed = PolyCurveSeg::Arc(ProjectedArc {
+        center: (6000., 4000.),
+        u: (0., 4000.),
+        v: (0., 0.),
+        start: 0.,
+        sweep: PI,
+    });
+    let crossing = PolyCurveSeg::Arc(ProjectedArc {
+        center: (6000., 0.),
+        u: (3000., 0.),
+        v: (0., 3000.),
+        start: 0.,
+        sweep: PI,
+    });
+    let lines = [mock_flat(1, "W", [0., 0.], [12000., 0.])];
+    let zones = [[0., -1., 6000., 8000.], [6000., -1., 12000., 8000.]];
+    let whole = zoned_report(&lines, &[collapsed, crossing], None);
+    let curved = f(&whole, "affine_arc_len");
+    assert!(curved > 7999. && curved < 8001., "collapsed length {curved}");
+    approx(&whole, "unique_len", 12000. + curved + 3000. * PI);
+    let left = zoned_report(&lines, &[collapsed, crossing], Some(zones[0]));
+    let right = zoned_report(&lines, &[collapsed, crossing], Some(zones[1]));
+    approx(&left, "affine_arc_len", 0.);
+    approx(&left, "unique_len", 6000. + 1500. * PI);
+    approx(&right, "affine_arc_len", curved);
+    approx(&right, "unique_len", 6000. + curved + 1500. * PI);
+    for key in ["raw_len", "main_len", "unique_len"] {
+        let sum = f(&left, key) + f(&right, key);
+        assert!((sum - f(&whole, key)).abs() < 1e-6, "{key}: {sum} vs {}", f(&whole, key));
+    }
+}
+
+/// The far extent includes curved geometry: when an arc reaches past the last straight line,
+/// that line sits on an interior seam, so the zone starting there owns it and the zone ending
+/// there does not; the partition still adds up to the whole.
+#[test]
+fn far_extent_includes_arcs() {
+    let arc = PolyCurveSeg::Arc(ProjectedArc {
+        center: (6000., 0.),
+        u: (3000., 0.),
+        v: (0., 3000.),
+        start: 0.,
+        sweep: PI,
+    });
+    let lines = [mock_flat(1, "W", [6000., 0.], [6000., 3000.])];
+    let whole = zoned_report(&lines, &[arc], None);
+    approx(&whole, "unique_len", 3000. + 3000. * PI);
+    let left = zoned_report(&lines, &[arc], Some([3000., -1., 6000., 4000.]));
+    let right = zoned_report(&lines, &[arc], Some([6000., -1., 9000., 4000.]));
+    approx(&left, "unique_len", 1500. * PI);
+    assert_eq!(left["raw_count"], 1, "{left}");
+    approx(&right, "unique_len", 3000. + 1500. * PI);
+    assert_eq!(right["raw_count"], 2, "{right}");
+    // The zone ending at the arc's far edge x = 9000 closes it.
+    let past = zoned_report(&lines, &[arc], Some([9000., -1., 12000., 4000.]));
+    approx(&past, "unique_len", 0.);
+}
+
+/// A shallow bulge (chord-frame evaluation) cut at a seam splits into exactly two owned pieces.
+#[test]
+fn shallow_bulge_across_a_seam_is_additive() {
+    let mut doc = CadDocument::new();
+    bulge_path(&mut doc, "W", [0., 0.], [12000., 0.], 1e-4);
+    let whole = report(&doc, json!({"layer": "W"}));
+    let zone = |x0: f64, x1: f64| report(&doc, json!({"layer": "W", "bbox": [x0, -10., x1, 10.]}));
+    let (a, b) = (zone(0., 6000.), zone(6000., 12000.));
+    let (ua, ub, uw) = (f(&a, "unique_len"), f(&b, "unique_len"), f(&whole, "unique_len"));
+    assert!(uw > 12000., "{whole}");
+    assert!((ua + ub - uw).abs() < 1e-6, "{ua} + {ub} vs {uw}");
+    assert!((ua - ub).abs() < 1e-6, "symmetric halves {ua} vs {ub}");
+}

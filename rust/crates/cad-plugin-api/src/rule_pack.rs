@@ -844,6 +844,7 @@ impl Default for SymbolTakeoffRules {
 
 /// Optional project-specific room name selection. The geometry and the full
 /// label list are independent of these regexes. Use anchors for exact values.
+/// A matching rule decides the name score before the built-in text heuristics.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct RoomLabelRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
