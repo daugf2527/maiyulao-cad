@@ -3121,6 +3121,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         req.ctb,
                         req.font,
                         req.grid,
+                        req.shx_dir,
                     )?;
                     if args.common.json {
                         print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;

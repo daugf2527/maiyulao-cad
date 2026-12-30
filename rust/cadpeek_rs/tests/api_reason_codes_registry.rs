@@ -15,15 +15,15 @@
 
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
-    FROZEN_V8, FROZEN_V9, REASON_CODES_VERSION,
+    FROZEN_V8, FROZEN_V9, FROZEN_V10, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 9] =
-    [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9];
+const SNAPSHOTS: [&[&str]; 10] =
+    [FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10];
 
 const RESERVED: [&str; 4] = [
     "output_too_large",
@@ -194,6 +194,8 @@ fn families_are_closed() {
         assert!(FAMILIES.contains(&family), "{}: family {family}", code.as_str());
     }
     assert_eq!(ReasonCode::MissingXrefs.family().as_str(), "xref");
+    assert_eq!(ReasonCode::WideDashCutBudget.family().as_str(), "budget");
+    assert_eq!(ReasonCode::WideDashPatternUnresolved.family().as_str(), "unsupported");
     assert_eq!(ReasonCode::OutputTooLarge.family().as_str(), "budget");
     assert_eq!(ReasonCode::MaxFilesTruncated.family().as_str(), "pagination");
     assert_eq!(ReasonCode::CanonicalUnresolvedClip.family().as_str(), "topology");
@@ -251,7 +253,11 @@ fn version_matches_frozen_snapshots() {
     );
     assert_eq!(&FROZEN_V7[FROZEN_V6.len()..], &["pdf_closed_shape_area_lossy"]);
     assert_eq!(&FROZEN_V8[FROZEN_V7.len()..], &["underlay_extent_unknown"]);
-    assert_eq!(&FROZEN_V9[FROZEN_V8.len()..], &["canonical_fill_fallback"]);
+    assert_eq!(
+        &FROZEN_V9[FROZEN_V8.len()..],
+        &["wide_dash_cut_budget", "wide_dash_pattern_unresolved"]
+    );
+    assert_eq!(&FROZEN_V10[FROZEN_V9.len()..], &["canonical_fill_fallback"]);
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -338,6 +344,8 @@ fn classify_known_templates() {
         ("layer_loop_budget_exceeded(6)", "layer_loop_budget_exceeded"),
         ("pdf_closed_shape_area_lossy(2)", "pdf_closed_shape_area_lossy"),
         ("underlay_extent_unknown(3)", "underlay_extent_unknown"),
+        ("wide_dash_cut_budget", "wide_dash_cut_budget"),
+        ("wide_dash_pattern_unresolved", "wide_dash_pattern_unresolved"),
         ("canonical_fill_fallback(3)", "canonical_fill_fallback"),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),

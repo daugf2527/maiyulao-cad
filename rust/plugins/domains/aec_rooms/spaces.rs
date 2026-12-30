@@ -66,7 +66,7 @@ pub(super) fn extract(
             &owned
         }
     };
-    let model = scene.active_layout.eq_ignore_ascii_case("Model");
+    let model = scene.is_model_space;
     let scoped = RoomExtractContext {
         predecoded_tarch: model.then_some(decoded),
         ..*ctx
