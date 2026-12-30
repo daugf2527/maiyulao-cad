@@ -6009,17 +6009,17 @@ impl<'a> RichBuildCtx<'a> {
                     1.0
                 };
                 let (cr, sr) = (shp.rotation.cos(), shp.rotation.sin());
-                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    shp.normal,
-                    shp.insertion_point.x,
-                    shp.insertion_point.y,
-                    shp.insertion_point.z,
-                );
                 let xf_shape = |lx: f64, ly: f64| -> [f64; 2] {
                     let sx = lx * sz * wf;
                     let sy = ly * sz;
-                    let (wx, wy) = mat.apply(ox + sx * cr - sy * sr, oy + sx * sr + sy * cr);
-                    [wx, wy]
+                    // Shape offsets live in OCS: apply the arbitrary-axis basis before the parent matrix.
+                    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                        shp.normal,
+                        shp.insertion_point.x + sx * cr - sy * sr,
+                        shp.insertion_point.y + sx * sr + sy * cr,
+                        shp.insertion_point.z,
+                    );
+                    mat.apply(wx, wy).into()
                 };
                 // Resolve SHAPE via the actual SHX shape font referenced by its text style;
                 // never guess an unrelated built-in ltypeshp glyph for positive shape numbers.
@@ -8948,5 +8948,79 @@ mod tests {
             assert_eq!(ctx.unsupported_count, 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shape_glyph_offset_follows_ocs_normal() {
+        use acadrust::entities::Shape;
+        use acadrust::tables::TextStyle;
+        let dir = tempfile::tempdir().unwrap();
+        let font_name = format!("shape_ocs_{}.shx", std::process::id());
+        std::fs::write(dir.path().join(&font_name), acadrust::render::acadrust_shx()).unwrap();
+
+        let stroke_points = |normal: Vector3| -> Vec<[f64; 2]> {
+            let mut doc = CadDocument::new();
+            let mut style = TextStyle::new("SHAPE_OCS");
+            style.handle = doc.allocate_handle();
+            style.font_file = font_name.clone();
+            style.is_shape_file = true;
+            let mut shp = Shape::new();
+            shp.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+            shp.size = 10.0;
+            shp.relative_x_scale = 1.0;
+            shp.shape_number = 76; // 'L' — one-sided glyph extending toward +X in OCS
+            shp.style_name = "SHAPE_OCS".into();
+            shp.style_handle = Some(style.handle);
+            shp.normal = normal;
+            doc.text_styles.add(style).unwrap();
+            doc.add_entity(EntityType::Shape(Box::new(shp))).unwrap();
+            let path = dir.path().join("shape.dxf");
+            let prepared = PreparedLayout::prepare(&doc, &path, "Model", false, true).unwrap();
+            let opts = RichBuildOptions {
+                shx_dir: Some(dir.path().to_string_lossy().into_owned()),
+                ..RichBuildOptions::default()
+            };
+            let ir = build_rich_scene_ir_prepared(&doc, &path, &prepared, &opts);
+            assert_eq!(ir.unsupported_count, 0, "SHAPE glyph did not resolve");
+            let mut pts_all = Vec::new();
+            for p in &ir.primitives {
+                if let RichPrimitive::StrokePolyline { pts, .. } = p {
+                    pts_all.extend(pts.iter().copied());
+                }
+            }
+            assert!(!pts_all.is_empty(), "no stroke polyline for SHAPE");
+            pts_all
+        };
+
+        let pos = stroke_points(Vector3::new(0.0, 0.0, 1.0));
+        let neg = stroke_points(Vector3::new(0.0, 0.0, -1.0));
+        let x_bounds = |pts: &[[f64; 2]]| {
+            (
+                pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+            )
+        };
+        let (x0, x1) = x_bounds(&pos);
+        let (nx0, nx1) = x_bounds(&neg);
+        assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
+        assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
+        assert!(
+            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
+            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
+        );
+        // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
+        // not on the old WCS-plane rotation of the same offsets.
+        let oblique = Vector3::new(0.6, 0.0, 0.8);
+        let tilted = stroke_points(oblique);
+        let ocs = cad_kernel::transform::Mat4::from_ocs_arbitrary_axis(oblique);
+        let raw_glyph = [(0.1388888888888889, 1.0), (0.1388888888888889, 0.0), (0.5833333333333333, 0.0)];
+        let expected: Vec<[f64; 2]> = raw_glyph
+            .iter()
+            .map(|&(lx, ly)| {
+                let p = ocs.transform_point(Vector3::new(lx * 10.0, ly * 10.0, 0.0));
+                [p.x, p.y]
+            })
+            .collect();
+        assert_eq!(tilted, expected, "oblique SHAPE strokes must follow OCS axes");
     }
 }

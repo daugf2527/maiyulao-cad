@@ -11,7 +11,7 @@ use super::{
     associative,
     batch::{handle, Batch},
     closed_world, document,
-    entities::{add_item, block_record, point, valid_name},
+    entities::{block_record, point, valid_name},
     evidence, layout_space, new_target, properties,
     schema::{Block, LayerSpec, Shape},
     session::{self, parse_drawing_limits},
@@ -242,7 +242,7 @@ fn add_new_blocks(
             } else {
                 0
             };
-            add_item(doc, item, Some(owner), dim).map_err(|e| {
+            super::center_mark::add_items(doc, item, Some(owner), dim).map_err(|e| {
                 CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name))
             })?;
         }

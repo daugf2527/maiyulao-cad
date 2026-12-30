@@ -14,13 +14,18 @@ use bounded_cli::{hermetic_tempdir, path_str, run_json};
 fn text_bounds_and_ink_follow_the_baseline_from_the_world_anchor() {
     let tmp = hermetic_tempdir();
     let dir = tmp.path();
+    check_anchor(dir, 0., 0., "--bbox=-100,-50,100,50");
+    check_anchor(dir, 100., 40., "--bbox=0,0,200,100");
+}
+
+fn check_anchor(dir: &std::path::Path, x: f64, y: f64, window: &str) {
     for z in [1., -1.] {
         for (align, offset) in [(Align::Left, 0.), (Align::Center, 20.), (Align::Right, 40.)] {
-            let name = format!("{align:?}_{z}");
+            let name = format!("{align:?}_{z}_{x}");
             let dxf = dir.join(format!("{name}.dxf"));
             let png = dxf.with_extension("png");
-            // The world anchor is always (100, 40). Only the OCS x axis reverses.
-            let anchor = Vector3::new(z * 100., 40., 0.);
+            // Group 11 at the origin is still an explicit anchor.
+            let anchor = Vector3::new(z * x, y, 0.);
             let insertion = Vector3::new(anchor.x - offset, anchor.y, 0.);
             let mut text = Text::with_value("HHHHHH", insertion).with_height(10.);
             text.normal = Vector3::new(0., 0., z);
@@ -35,10 +40,10 @@ fn text_bounds_and_ink_follow_the_baseline_from_the_world_anchor() {
             let row = &query["entities"][0];
             let angle = row["rotation_deg"].as_f64().unwrap().abs();
             assert_eq!(angle, if z > 0. { 0. } else { 180. }, "{name}: {row}");
-            assert_eq!(row["points"][0][0].as_f64(), Some(100.), "{name}: {row}");
+            assert_eq!(row["points"][0][0].as_f64(), Some(x), "{name}: {row}");
             let [x0, y0, x1, y1]: [f64; 4] =
                 std::array::from_fn(|i| row["bbox"][i].as_f64().unwrap());
-            assert!(x0 < x1 && y0 == 40. && y1 == 50., "{name}: {row}");
+            assert!(x0 < x1 && y0 == y && y1 == y + 10., "{name}: {row}");
             let side = match align {
                 Align::Left => z,
                 Align::Right => -z,
@@ -51,14 +56,18 @@ fn text_bounds_and_ink_follow_the_baseline_from_the_world_anchor() {
             } else {
                 (x0 + x1) / 2.
             };
-            assert_eq!(x_anchor, 100., "{name}: {row}");
+            assert_eq!(x_anchor, x, "{name}: {row}");
+
+            let inspect = run_json(&["inspect", file, "--json"], dir, "inspect");
+            let label = &inspect["inspect"]["texts"][0];
+            assert_eq!(label["x"].as_f64(), Some(x), "{name}: {label}");
+            assert_eq!(label["y"].as_f64(), Some(y), "{name}: {label}");
 
             // A fixed window keeps the anchor on the centre column even if the bbox is wrong.
             let args = [
                 "render",
                 file,
-                "--bbox",
-                "0,0,200,100",
+                window,
                 "--theme",
                 "bw",
                 "--max-px",

@@ -667,15 +667,15 @@ fn resolve_scene_unit_to_mm(
         .map(|mm| mm / 1000.0);
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
     );
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
         false,
     );
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
-        crate::scale_consensus::SceneScaleEvidence::extract(&scene.entities, None, false, false)
+        scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
     let (resolved_to_m, _cal, _source, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(

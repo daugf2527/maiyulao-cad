@@ -1,6 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
+pub(crate) use attributes::{created_mirror_text, derived_attribute};
 mod batch;
 mod blocked;
 mod block_ops;
@@ -9,7 +10,10 @@ mod curves;
 mod dependencies;
 mod derive;
 mod dimensions;
+mod center_mark;
+mod dim_jog;
 mod dim_links;
+mod dim_modes;
 pub(crate) mod geometry;
 mod hatch_loop;
 mod document;
