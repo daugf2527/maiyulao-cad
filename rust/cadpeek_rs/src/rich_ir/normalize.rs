@@ -847,6 +847,112 @@ fn tessellate_wide_lwpolyline_world(
     out
 }
 
+/// Adjust inspect entity boxes for resolved XREFs and PDF underlays (matching `PreparedLayout::prepare`).
+struct InspectOverlayCtx<'a> {
+    doc: &'a CadDocument,
+    path: &'a Path,
+    layer_states: &'a HashMap<String, LayerState>,
+    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    eff_blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    xclip_index: &'a crate::scene_ir::XClipIndex,
+    underlay_pages: &'a UnderlayPages,
+    prepared_xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'a>>,
+    anno_scale: &'a str,
+    rot: Rotation2D,
+}
+
+fn adjust_inspect_xref_and_underlay_boxes<'a>(
+    ctx: &InspectOverlayCtx<'a>,
+    ents: &[&'a EntityType],
+    is_ps: bool,
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
+) -> Vec<&'a acadrust::entities::Viewport> {
+    let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+    for &e in ents {
+        if is_ps {
+            if let EntityType::Viewport(vpe) = e {
+                if is_renderable_ps_viewport(vpe) {
+                    ps_viewports.push(vpe);
+                }
+            }
+        }
+        if !entity_is_visible(e, ctx.layer_states) {
+            continue;
+        }
+        let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
+            continue;
+        };
+        if let Some(page_box) = underlay::shown_bounds(ctx.underlay_pages, ctx.doc, e, ctx.path, |x, y| {
+            let (x, y) = anno.apply(x, y);
+            if ctx.rot.do_rot { rot_xy(x, y, ctx.rot.cos_a, ctx.rot.sin_a) } else { (x, y) }
+        }) {
+            boxes.push(page_box);
+            box_is_text.push(false);
+            continue;
+        }
+        let Some(ins) = cad_kernel::as_insert(e) else {
+            continue;
+        };
+        if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
+            if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
+                ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+            ) {
+                if let Some(pos) = boxes.iter().position(|&b| {
+                    (b.0 - eb.0).abs() < 1e-9
+                        && (b.1 - eb.1).abs() < 1e-9
+                        && (b.2 - eb.2).abs() < 1e-9
+                        && (b.3 - eb.3).abs() < 1e-9
+                }) {
+                    boxes.swap_remove(pos);
+                    if pos < box_is_text.len() {
+                        box_is_text.swap_remove(pos);
+                    }
+                }
+            }
+            if let Some(att_bb) = xref_insert_attrib_only_bbox(
+                ctx.doc, ins, ctx.layer_states, ctx.xclip_index, &anno, ctx.rot,
+            ) {
+                boxes.push(att_bb);
+                box_is_text.push(false);
+            }
+            let mut xboxes = Vec::new();
+            collect_prepared_xref_insert_boxes(
+                &XrefBoxWalk {
+                    parent_doc: ctx.doc,
+                    parent_xclip_index: Some(ctx.xclip_index),
+                    xref_map: ctx.prepared_xref_boxes,
+                    rot: ctx.rot,
+                },
+                ins,
+                anno.embedded(),
+                &[],
+                0,
+                &mut xboxes,
+            );
+            if !xboxes.is_empty() {
+                box_is_text.resize(box_is_text.len() + xboxes.len(), false);
+                boxes.extend(xboxes);
+            }
+        } else if !ctx.underlay_pages.is_empty() {
+            if let (Some(old_eb), Some(new_eb)) = (
+                crate::geometry_core::annotated_entity_bbox(
+                    ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+                ),
+                crate::geometry_core::annotated_entity_bbox(
+                    ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
+                ),
+            ) {
+                if old_eb != new_eb {
+                    boxes.push(new_eb);
+                    box_is_text.push(false);
+                }
+            }
+        }
+    }
+    ps_viewports
+}
+
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
 /// without allocating `SortOrderIndex` or duplicating `ordered_ents`.
 #[allow(clippy::too_many_arguments)]
@@ -866,8 +972,23 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     box_is_text: &mut Vec<bool>,
 ) -> Option<SmartBBoxResult> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
+    let underlay_pages = underlay::load_bounds(doc, path, layer_states, &resolved_xrefs);
+    let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
+    let shown = |e: &EntityType| local.of(e);
+    let owned_blk_bboxes;
+    let eff_blk_bboxes = if !underlay_pages.is_empty() {
+        owned_blk_bboxes = compute_block_bboxes_with_shown(
+            doc,
+            layer_states,
+            Some(xclip_index),
+            Some(&shown),
+        );
+        &owned_blk_bboxes
+    } else {
+        blk_bboxes
+    };
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &UnderlayPages::new())
+        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages)
     } else {
         HashMap::new()
     };
@@ -876,82 +997,31 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         .map(|x| x.block_name.to_ascii_lowercase())
         .collect();
     let is_ps = !raw_layout.eq_ignore_ascii_case("Model");
-    let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
     let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+    let rot = Rotation2D { do_rot, cos_a, sin_a };
 
-    if !prepared_xref_boxes.is_empty() || is_ps {
-        for &e in ents {
-            if is_ps {
-                if let EntityType::Viewport(vpe) = e {
-                    if is_renderable_ps_viewport(vpe) {
-                        ps_viewports.push(vpe);
-                    }
-                }
-            }
-            if !entity_is_visible(e, layer_states) {
-                continue;
-            }
-            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
-                continue;
-            };
-            if let Some(ins) = cad_kernel::as_insert(e) {
-                if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-                    if let Some(eb) = crate::geometry_core::annotated_entity_bbox(
-                        doc,
-                        e,
-                        blk_bboxes,
-                        xclip_index,
-                        &anno,
-                        cos_a,
-                        sin_a,
-                        do_rot,
-                    ) {
-                        if let Some(pos) = boxes.iter().position(|&b| {
-                            (b.0 - eb.0).abs() < 1e-9
-                                && (b.1 - eb.1).abs() < 1e-9
-                                && (b.2 - eb.2).abs() < 1e-9
-                                && (b.3 - eb.3).abs() < 1e-9
-                        }) {
-                            boxes.swap_remove(pos);
-                            if pos < box_is_text.len() {
-                                box_is_text.swap_remove(pos);
-                            }
-                        }
-                    }
-                    let rot = Rotation2D { do_rot, cos_a, sin_a };
-                    if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                        doc,
-                        ins,
-                        layer_states,
-                        xclip_index,
-                        &anno,
-                        rot,
-                    ) {
-                        boxes.push(att_bb);
-                        box_is_text.push(false);
-                    }
-                    let mut xboxes = Vec::new();
-                    collect_prepared_xref_insert_boxes(
-                        &XrefBoxWalk {
-                            parent_doc: doc,
-                            parent_xclip_index: Some(xclip_index),
-                            xref_map: &prepared_xref_boxes,
-                            rot,
-                        },
-                        ins,
-                        anno.embedded(),
-                        &[],
-                        0,
-                        &mut xboxes,
-                    );
-                    if !xboxes.is_empty() {
-                        box_is_text.resize(box_is_text.len() + xboxes.len(), false);
-                        boxes.extend(xboxes);
-                    }
-                }
-            }
-        }
-    }
+    let ps_viewports = if !prepared_xref_boxes.is_empty() || !underlay_pages.is_empty() || is_ps {
+        adjust_inspect_xref_and_underlay_boxes(
+            &InspectOverlayCtx {
+                doc,
+                path,
+                layer_states,
+                blk_bboxes,
+                eff_blk_bboxes,
+                xclip_index,
+                underlay_pages: &underlay_pages,
+                prepared_xref_boxes: &prepared_xref_boxes,
+                anno_scale: &anno_scale,
+                rot,
+            },
+            ents,
+            is_ps,
+            boxes,
+            box_is_text,
+        )
+    } else {
+        Vec::new()
+    };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
     if visible_entities <= 4 {
         expand_sparse_inserts_into_boxes(
@@ -959,10 +1029,10 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 doc,
                 layer_states,
                 xclip_index,
-                blk_bboxes,
+                blk_bboxes: eff_blk_bboxes,
                 xref_names_lower: &xref_names_lower,
-                rot: Rotation2D { do_rot, cos_a, sin_a },
-                shown: None,
+                rot,
+                shown: (!underlay_pages.is_empty()).then_some(&shown),
             },
             ents,
             boxes,
@@ -1607,6 +1677,7 @@ struct RichBuildCtx<'a> {
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
+    in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
@@ -2274,8 +2345,9 @@ impl<'a> RichBuildCtx<'a> {
         mat: SceneMat2D,
         alpha_u8: u8,
     ) -> Option<raster_vpclip::RasterQuadSpec> {
-        let of_page = img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
-            && self.raster_cache.contains_key(Path::new(&img.file_path));
+        let of_page = self.in_underlay_page
+            && img.file_path.starts_with(crate::pdf_images::PAGE_IMAGE)
+            && matches!(self.raster_cache.get(Path::new(&img.file_path)), Some(Some(_)));
         if of_page {
             raster_vpclip::raster_quad_spec_at(self.doc, img, (&img.file_path).into(), mat, alpha_u8)
         } else {
@@ -5779,6 +5851,7 @@ impl<'a> RichBuildCtx<'a> {
         // Dashes are part of the page. No viewport adjusts them.
         let dash_scale = SceneMat2D::projected(mat).scale_est();
         let lt_scale = std::mem::replace(&mut self.vp_lt_scale, dash_scale);
+        let in_underlay = std::mem::replace(&mut self.in_underlay_page, true);
         self.visit_attached_model_space(prep, WalkCtx {
             mat: &mat,
             parent_color: ctx.eff_color,
@@ -5787,6 +5860,7 @@ impl<'a> RichBuildCtx<'a> {
             clip_id,
             depth: ctx.depth,
         });
+        self.in_underlay_page = in_underlay;
         self.vp_lt_scale = lt_scale;
         self.parent_alpha = alpha;
         self.origin_path = origin;
@@ -6296,6 +6370,7 @@ fn normalize_layout<'a>(
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
+        in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
         layout_font,
@@ -7927,6 +8002,7 @@ mod tests {
             complex_linetypes: Arc::new(HashMap::new()),
             merged_linetypes: HashMap::new(),
             in_xref: false,
+            in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
             layout_font: None,

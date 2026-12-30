@@ -12,7 +12,7 @@ use acadrust::objects::{ObjectType, UnderlayDefinition};
 use acadrust::types::Vector3;
 use acadrust::{CadDocument, EntityType};
 use cad_scene_ir::underlay::{clip_outline, page_outline};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,8 +65,9 @@ pub(super) fn file(doc: &CadDocument, underlay: &Underlay, parent_path: &Path) -
 }
 
 fn page_key(doc: &CadDocument, underlay: &Underlay, parent_path: &Path) -> Option<PageKey> {
-    let page = definition(doc, underlay)?.page_name.trim().parse::<usize>().unwrap_or(1);
-    Some((file(doc, underlay, parent_path)?, page.max(1)))
+    let raw = definition(doc, underlay)?.page_name.trim();
+    let page = raw.parse::<usize>().ok().filter(|&p| p >= 1)?;
+    Some((file(doc, underlay, parent_path)?, page))
 }
 
 /// The page that an underlay attaches, if it was read.
@@ -135,24 +136,33 @@ pub(super) fn images(
     (all, bytes)
 }
 
-fn load_page((file, page): &PageKey, room: &mut usize) -> Result<UnderlayPage, CadError> {
-    let size = std::fs::metadata(file).map_or(0, |meta| meta.len());
-    let _reading = crate::memory_budget::reading_pdf(size)?;
-    let [width, height] = read_page_size_mm(file, *page)?;
+fn load_page(
+    (file, page): &PageKey,
+    room: &mut usize,
+    seen_images: &mut HashSet<PathBuf>,
+) -> Result<UnderlayPage, CadError> {
     let loaded = load_single_pdf_page_for_export_with_mode(
         file,
         *page,
         PdfScaleMode::Paper,
         PdfCurveMode::Native,
-        PdfMaterialization { capture_images: true, ..Default::default() },
+        PdfMaterialization {
+            capture_images: true,
+            image_byte_budget: Some(*room),
+            image_seen_keys: (!seen_images.is_empty()).then(|| Arc::new(seen_images.clone())),
+            ..Default::default()
+        },
     )?;
+    let [width, height] = loaded.page_size_mm;
     let complete = !loaded.truncated_entities
         && loaded.skipped_raster_images == 0
         && loaded.unsupported_shadings == 0
-        && loaded.unsupported_patterns == 0;
+        && loaded.unsupported_patterns == 0
+        && loaded.skipped_unmapped_glyphs == 0
+        && loaded.approximate_clips == 0;
     let mut doc = loaded.doc;
     let (images, all_placed) =
-        attach_in_memory(&mut doc, loaded.images, &loaded.entity_stream_order, room);
+        attach_in_memory(&mut doc, loaded.images, &loaded.entity_stream_order, room, seen_images);
     // The page follows the layer of the underlay. Its own layers mean nothing in the drawing.
     for entity in doc.entities_mut() {
         entity.common_mut().layer = "0".to_owned();
@@ -175,9 +185,32 @@ fn load_page((file, page): &PageKey, room: &mut usize) -> Result<UnderlayPage, C
     })
 }
 
+fn load_page_bounds_only((file, page): &PageKey) -> Result<UnderlayPage, CadError> {
+    let [width, height] = read_page_size_mm(file, *page)?;
+    let doc = CadDocument::new();
+    Ok(UnderlayPage {
+        content: ResolvedXref {
+            block_name: String::new(),
+            raw_xref_path: String::new(),
+            resolved_path: file.clone(),
+            is_overlay: false,
+            decode_ctx: crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(file)),
+            layer_states: HashMap::new(),
+            text_styles: HashMap::new(),
+            doc: Arc::new(doc),
+            children: Vec::new(),
+        },
+        images: PageImages::new(),
+        size_in: [width / MM_PER_INCH, height / MM_PER_INCH],
+        complete: true,
+    })
+}
+
 struct Loader {
     pages: UnderlayPages,
     room: usize,
+    seen_images: HashSet<PathBuf>,
+    bounds_only: bool,
 }
 
 impl Loader {
@@ -201,11 +234,18 @@ impl Loader {
             if self.pages.len() >= MAX_PAGES || cad_kernel::request_ctx::request_cancelled() {
                 return;
             }
-            let key = page_key(doc, underlay, path).unwrap_or_default();
+            let Some(key) = page_key(doc, underlay, path) else {
+                self.pages.entry(PageKey::default()).or_insert(None);
+                continue;
+            };
             if self.pages.contains_key(&key) {
                 continue;
             }
-            let page = load_page(&key, &mut self.room);
+            let page = if self.bounds_only {
+                load_page_bounds_only(&key)
+            } else {
+                load_page(&key, &mut self.room, &mut self.seen_images)
+            };
             if let Err(error) = &page {
                 crate::cad_trace!("underlay.load_failed", "page" => key.1, "error" => error.to_string());
             }
@@ -215,7 +255,7 @@ impl Loader {
 
     fn read_xrefs(&mut self, xrefs: &[ResolvedXref]) {
         for xref in xrefs {
-            self.read(&xref.doc, &xref.resolved_path, None);
+            self.read(&xref.doc, &xref.resolved_path, Some(&xref.layer_states));
             self.read_xrefs(&xref.children);
         }
     }
@@ -228,7 +268,30 @@ pub(super) fn load_pages(
     layers: &HashMap<String, LayerState>,
     xrefs: &[ResolvedXref],
 ) -> UnderlayPages {
-    let mut loader = Loader { pages: UnderlayPages::new(), room: MAX_TOTAL_RASTER_DECODED_BYTES };
+    let mut loader = Loader {
+        pages: UnderlayPages::new(),
+        room: MAX_TOTAL_RASTER_DECODED_BYTES,
+        seen_images: HashSet::new(),
+        bounds_only: false,
+    };
+    loader.read(doc, path, Some(layers));
+    loader.read_xrefs(xrefs);
+    loader.pages
+}
+
+/// Read only PDF page dimensions for `inspect.bbox`, avoiding vector/raster decoding.
+pub(super) fn load_bounds(
+    doc: &CadDocument,
+    path: &Path,
+    layers: &HashMap<String, LayerState>,
+    xrefs: &[ResolvedXref],
+) -> UnderlayPages {
+    let mut loader = Loader {
+        pages: UnderlayPages::new(),
+        room: 0,
+        seen_images: HashSet::new(),
+        bounds_only: true,
+    };
     loader.read(doc, path, Some(layers));
     loader.read_xrefs(xrefs);
     loader.pages
@@ -665,5 +728,97 @@ mod tests {
         assert_eq!(ir.unsupported_count, 0, "{:?}", ir.unsupported_kinds);
         // The page lies from 10 to 12 in the reference, 230 to 236 once placed.
         assert_bounds(bounds, [[230.0, 0.0], [236.0, 3.0]]);
+    }
+
+    #[test]
+    fn invalid_page_name_fails_closed_instead_of_drawing_page_one() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        for bad in ["0", "Page 1", "Sheet 2", "", "abc"] {
+            let mut doc = CadDocument::new();
+            attach(&mut doc, "site.pdf", bad, |_| {});
+            let (ir, bounds) = draw(&doc, dir.path());
+            assert!(ir.unsupported_count > 0, "bad page {bad:?} must report unsupported");
+            assert!(bounds.is_none(), "bad page {bad:?} must not emit page 1 bounds");
+        }
+    }
+
+    #[test]
+    fn shared_image_across_pages_is_charged_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let draw_img = "144 0 0 72 0 0 cm /Im0 Do";
+        write_pdf(&dir.path().join("book.pdf"), &[(PAGE, draw_img), (PAGE, draw_img)]);
+        let mut seen = HashSet::new();
+        let mut room = 8; // 2x1 RGBA = exactly 8 bytes
+        let p1 = load_page(&(dir.path().join("book.pdf"), 1), &mut room, &mut seen).unwrap();
+        let p2 = load_page(&(dir.path().join("book.pdf"), 2), &mut room, &mut seen).unwrap();
+        assert!(p1.complete && p2.complete);
+        assert_eq!(room, 0);
+        assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn inspect_bbox_matches_render_bbox_for_pdf_underlay() {
+        let dir = tempfile::tempdir().unwrap();
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, LINE)]);
+        let mut doc = CadDocument::new();
+        attach(&mut doc, "site.pdf", "1", |_| {});
+        let (_, render_bounds) = draw(&doc, dir.path());
+        let path = dir.path().join("host.dxf");
+        let layer_states = crate::build_layer_states(&doc);
+        let ents: Vec<&EntityType> = doc.entities().collect();
+        let mut boxes = Vec::new();
+        let mut is_text = Vec::new();
+        let inspect = crate::rich_ir::normalize::compute_smart_bbox_details_for_inspect(
+            &doc,
+            &path,
+            "Model",
+            &ents,
+            &layer_states,
+            &HashMap::new(),
+            &crate::scene_ir::XClipIndex::default(),
+            1.0,
+            0.0,
+            false,
+            1,
+            &mut boxes,
+            &mut is_text,
+        );
+        assert_eq!(inspect.map(|r| r.sheet), render_bounds);
+    }
+
+    #[test]
+    fn host_image_cannot_hijack_page_image_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let draw_img = "144 0 0 72 0 0 cm /Im0 Do";
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, draw_img)]);
+        let mut seen = HashSet::new();
+        let mut room = MAX_TOTAL_RASTER_DECODED_BYTES;
+        let page = load_page(&(dir.path().join("site.pdf"), 1), &mut room, &mut seen).unwrap();
+        let key = page.images.keys().next().expect("pdf image key").to_string_lossy().into_owned();
+
+        let mut doc = CadDocument::new();
+        attach(&mut doc, "site.pdf", "1", |_| {});
+        let mut spoof =
+            acadrust::entities::RasterImage::new(&key, Vector3::new(10.0, 0.0, 0.0), 2.0, 1.0);
+        spoof.flags = acadrust::entities::raster_image::ImageDisplayFlags::SHOW_IMAGE;
+        doc.add_entity(EntityType::RasterImage(spoof)).unwrap();
+
+        let (ir, _) = draw(&doc, dir.path());
+        let quads = ir.primitives.iter().filter(|p| matches!(p, RichPrimitive::RasterQuad(_))).count();
+        assert_eq!(quads, 1, "only the PDF underlay image may render in-memory pixels");
+    }
+
+    #[test]
+    fn page_image_budget_blocks_decode_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let draw_img = "144 0 0 72 0 0 cm /Im0 Do";
+        write_pdf(&dir.path().join("site.pdf"), &[(PAGE, draw_img)]);
+        let mut seen = HashSet::new();
+        let mut room = 4; // smaller than 2x1 RGBA (8 bytes)
+        let page = load_page(&(dir.path().join("site.pdf"), 1), &mut room, &mut seen).unwrap();
+        assert!(!page.complete, "image exceeding room must mark page incomplete");
+        assert!(page.images.is_empty(), "oversized image must not be decoded");
+        assert_eq!(room, 4);
     }
 }

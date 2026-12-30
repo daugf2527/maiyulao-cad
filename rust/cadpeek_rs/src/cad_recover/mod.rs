@@ -1373,6 +1373,7 @@ mod tests {
             doc,
             page_1based: 1,
             page_count: 1,
+            page_size_mm: [0.0, 0.0],
             vector_entities: 0,
             text_entities: 0,
             raster_images: 0,
