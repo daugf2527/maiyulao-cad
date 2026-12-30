@@ -140,8 +140,16 @@ pub(super) fn mirror(
             text_width: text_width(source, &ctx),
             ..MirrorOptions::default()
         };
+        // An INSERT would hand its one width to every ATTRIB; each moves by its own.
+        let attributes = as_insert_mut(&mut image).map(|ins| std::mem::take(&mut ins.attributes));
         image.apply_mirror_with_options(&transform, options);
         keep_left_anchor(source, &mut image, &transform);
+        if let (Some(mut attributes), Some(ins)) = (attributes, as_insert_mut(&mut image)) {
+            for a in &mut attributes {
+                super::super::attributes::mirror_attribute(a, &transform, mirror_text, &ctx);
+            }
+            ins.attributes = attributes;
+        }
         if keep {
             batch.reserve(1, cost)?;
             out.push(insert(doc, image)?);
