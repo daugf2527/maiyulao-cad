@@ -305,7 +305,12 @@ impl Request {
             let old = positive(h.pattern_scale, "stored pattern_scale (pass pattern too)")
                 .map_err(invalid)?;
             if scale != old {
-                h.scale_pattern_about_origin(scale / old);
+                // acadrust leaves the lines alone for such a factor.
+                let factor = scale / old;
+                if !factor.is_finite() || factor <= 0.0 {
+                    return Err(invalid(format!("pattern_scale {scale} cannot be reached from the stored pattern_scale {old}; pass pattern and pattern_scale")));
+                }
+                h.scale_pattern_about_origin(factor);
                 h.pattern_scale = scale;
             }
         }

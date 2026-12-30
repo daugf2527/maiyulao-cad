@@ -1404,3 +1404,27 @@ fn a_stored_gradient_does_not_block_other_edits() {
     ));
     assert!(!only_hatch(&got).gradient_color.enabled);
 }
+
+/// `scale / stored` can overflow or underflow; the lines cannot follow that.
+#[test]
+fn a_scale_ratio_that_cannot_be_applied_is_refused() {
+    for ext in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let src = create(
+            dir.path(),
+            "made",
+            ext,
+            json!([hatch(json!({"pattern": "ANSI31"}))]),
+        );
+        for (name, stored, asked) in [("over", 1e-308, 10.), ("under", 1e15, 1e-310)] {
+            let src = altered(&src, name, |h| h.pattern_scale = stored);
+            let h = only_hatch(&read(&src));
+            assert_eq!(h.pattern_scale, stored, "{ext}: fixture");
+            refused(
+                &src,
+                json!([set(&h, json!({"pattern_scale": asked}))]),
+                "cannot be reached from the stored pattern_scale",
+            );
+        }
+    }
+}
