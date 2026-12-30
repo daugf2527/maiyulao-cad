@@ -28,7 +28,7 @@ d.raw({
 const saved = d.save("flange-js.dxf");
 
 // Parametric ConstructionIR example (incremental parameter patch with assertion rollback)
-const ir = cad.ir({ units: "mm" });
+const ir = new cad.ConstructionIR({ units: "mm" });
 ir.params({ r_outer: 100, r_bore: 35, bolt_r: 80, bolt_n: 8 });
 ir.primitive("outer", { type: "circle", center: [0, 0], radius: "$r_outer" }, { layer: "OUTER" });
 ir.primitive("bore", { type: "circle", center: [0, 0], radius: "$r_bore" }, { layer: "OUTER" });

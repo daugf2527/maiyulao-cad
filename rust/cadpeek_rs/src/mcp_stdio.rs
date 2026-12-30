@@ -600,7 +600,7 @@ fn handle_request_with_config(
                         "name": "maiyulao-cad",
                         "version": CORE_VERSION
                     },
-                    "instructions": "Use `cad_eval` to run JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad`. Prefer `const doc = cad.open(path)` to reuse the in-memory document cache, filter in Rust (`doc.entities/rawEntities/texts/dimensions/inserts/loops/duplicateSegments`), pass `{ include_hidden: true }` when inspecting frozen/off layers, pass a directory path to `cad.audit(dirPath)` for multi-sheet project consistency, use `cad.sketch()` for 2D constraint solving and `cad.ir()` for parametric dependency graphs, return `doc.render('preview.jpg', ...)` to inspect drawings visually, and call `cad.dts()` for the full TypeScript API declaration."
+                    "instructions": "Use `cad_eval` to run JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad`. Start with `cad.help()` (compact <=2 KiB 4-module directory: view / draw / pdf / qa) or `cad.help('<module|symbol>')` (e.g. `cad.help('pdf')`, `cad.help('Drawing.circle')`); call `cad.dts()` only when you need the full 61 KB TypeScript declaration. Prefer `const doc = cad.open(path)` to reuse the in-memory document cache, filter in Rust, pass `{ include_hidden: true }` for frozen/off layers, use `new cad.Drawing()`, `new cad.Sketch()`, `new cad.ConstructionIR()`, and `new cad.Path()`, and return `doc.render('preview.jpg', ...)` for inline visual inspection."
                 }),
             ))
         }
@@ -925,40 +925,27 @@ fn tool_cad_eval(
 }
 
 const CAD_EVAL_MCP_DESCRIPTION: &str = "\
-Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad` (zero external Node.js, zero Python/ODA). Return any JSON value or use `console.log()`. Call `cad.dts()` or `cad.help()` at runtime for the full TypeScript declaration. Returning a raster render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) automatically attaches the rendered image inline for visual inspection.
+Execute JavaScript/TypeScript in-process against the pure-Rust CAD kernel via global `cad` (zero Node.js, zero Python/ODA). Return any JSON value or use `console.log()`. Returning a raster render result (`out_path` ending in `.jpg`/`.jpeg`/`.png`) automatically attaches the image inline.
 
-API CONTRACT (`globalThis.cad`):
-- Open & cache drawing: `const doc = cad.open(path, { layout?, auto_rotate?, include_hidden?, max_file_bytes? })` -> `DrawingDoc`:
-  - `doc.summary({ include_frames? })` -> `{ path, layout, units, insunits_code, bbox, bbox_unavailable_reason, visible_entity_count, hidden_layer_entity_count, hidden_by_layer, raw_top_level_entity_count, raw_top_level_hidden_count, layers: [{ name, frozen, off, hidden, color, visible_count, hidden_count, raw_top_level_count }], blocks: [{ name, count }], layouts: [{ name, raw_name, entities, annotations, direct_native_tables }], frame_count, frames_computed }` (fast direct metadata walk; set `include_frames: true` only when you need sheet-frame/titleblock detection)
-  - `doc.hiddenLayers()` -> `{ hidden_layer_entity_count, hidden_by_layer }`
-  - `doc.snapshotVersion()` -> string
-  - `doc.entities({ type?, layer?, block?, bbox?, text?, regex?, include_hidden?, expand_blocks?, include_points?, limit? })` -> `EntityInfo[]` (`handle, type, layer, layer_hidden, layer_frozen, color, bbox, center?, start?, end?, radius?, length, area, perimeter?, closed, vertices?, loops?, vertices_omitted?, text?, height?, rotation?, block_name?, scale?, measurement?`)
-  - `doc.rawEntities({ type?, layer?, block?, include_hidden?, offset?, limit? })` -> unexploded top-level space entities (counts each INSERT as 1)
-  - `doc.texts({ layer?, regex?, include_hidden? })` -> `{ handle, type, layer, layer_hidden, layer_frozen, text, x, y, height, rotation, bbox }[]`
-  - `doc.dimensions({ layer?, include_hidden? })` -> `{ handle, type, layer, display_text, numeric_text, actual_measurement, is_overridden, mismatch_delta, bbox }[]`
-  - `doc.inserts({ block?, layer?, include_hidden? })` -> `{ handle, block, layer, x, y, scale, rotation, bbox, attrs }[]`
-  - `doc.loops({ layer?, bbox? })` -> `{ index, layer, area, area_m2, perimeter, bbox, centroid, vertices }[]`
-  - `doc.pointInLoop(x, y, { layer? })` -> `{ inside, loop_index, area }`
-  - `doc.segments({ layer?, include_hidden? })` / `doc.duplicateSegments({ layer?, tol? })` / `doc.segmentRelations({ layer?, against_layer?, parallel_gap?, max_cap_len?, bbox? })` / `doc.viewports({ layout? })`
-  - `doc.decompile({ include_hidden? })` -> `{ snapshot_version, units, layers, blocks, entities, code }`
-  - `doc.decompileIR({ include_hidden? })` -> `ConstructionIR` dependency graph lifted from doc entities
-  - `doc.beginEdit()` -> `EditTransaction`: `.move(targets, dx, dy)`, `.rotate(targets, cx, cy, angleDeg)`, `.scale(targets, cx, cy, factor)`, `.delete(targets)`, `.set(target, patch)`, `.protect({ layers?, handles?, tol? })`, `.commit(outPath)`
-  - `doc.inspect(opts?)`, `doc.query(opts?)`, `doc.measure(opts?)`, `doc.audit(opts?)`, `doc.render(out, opts?)`, `doc.note(out, notes, opts?)`
-- Parametric creation: `const d = new cad.Drawing({ units?: 'mm'|'m'|'in' })`:
-  - `.layer(name, { color?, linetype?, plot? })`, `.line(x1,y1,x2,y2,opts?)`, `.circle(cx,cy,r,opts?)`, `.arc(cx,cy,r,startDeg,endDeg,opts?)`
-  - `.rect(x,y,w,h,opts?)`, `.centeredRect(cx,cy,w,h,opts?)`, `.offsetRect(x,y,w,h,delta,opts?)`, `.polyline(pts,{closed?,bulges?,layer?})`, `.offsetPolyline(pts,delta,opts?)`
-  - `.text(x,y,val,opts?)`, `.mtext(x,y,val,opts?)`, `.linearDim(p1,p2,{offset?,layer?,text?,axis?})`, `.block(name, builderFn, {base_point?})`, `.insert(block,x,y,{layer?,scale?,rotation?,attrs?})`
-  - `.polarArray(n, r, (i,x,y,deg)=>..., {center?,startDeg?,stepDeg?})`, `.axisGrid({xSpans,ySpans,origin?,overhang?})`, `.raw(specEntity)`, `.toSpec()`, `.save(outPath, opts?)`
-  - `save()` writes the whole drawing and can be called again, e.g. for `.dxf` and `.dwg`. `outPath` must be a new file. After a wrong path or a missing definition, correct it and call `save()` again on the same object; if the content itself is invalid, `close()` the drawing and draw it again. Call `toSpec()` before the first `save()`.
-- 2D constraint sketch solver: `cad.sketch(opts?)` / `cad.solveSketch(spec)` -> fluent `.point/.line/.circle/.arc` + constraints (`.fixed/.coincident/.distance/.horizontal/.vertical/.parallel/.perpendicular/.angle/.tangent/.radius/...`) -> `.solve()` (with DOF diagnostics) -> `.emitTo(doc, opts?)`
-- Parametric dependency IR: `cad.ir(opts?)` / `cad.loadIR(json)` -> `.param/.params/.primitive/.sketch/.polarPattern/.linearPattern/.assert/.evaluate()/.patchParams(updates,{allow_protected?})/.patchNode(id,spec)/.inspect()/.toJSON()/.flatten()/.compileTo(outPath)`
-- Top-level helpers: `cad.inspect(fileOrDir, opts?)`, `cad.query(path, opts?)`, `cad.measure(path, opts?)`, `cad.audit(fileOrProjectDir, opts?)` (pass dir for multi-sheet index/callout audit), `cad.diff(a, b, opts?)`, `cad.render(path, out, opts?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.note(path, out, notes)`, `cad.exportXlsx(outPath, spec)` (multi-sheet `.xlsx` with live formulas, `{col}` templates, `total` rows, status highlights & PNG/JPEG images), `cad.assert(cond, msg, detail?)`, `cad.checkAll(fns)`, `cad.assertProtected(before, after, {layers?,handles?,tol?})`, `cad.polarPoints(...)`, `cad.axisGrid(...)`, `cad.dts()`, `cad.help()`.
+DISCOVERY (progressive, do not dump full types upfront):
+- `cad.help()` -> <= 2 KiB directory of the 4 core modules (`view`, `draw`, `pdf`, `qa`)
+- `cad.help('view' | 'draw' | 'pdf' | 'qa')` -> compact module signatures sliced from compiler.d.ts
+- `cad.help('<symbol>' | 'Class.method')` -> exact declaration + JSDoc (e.g. `cad.help('importPdf')`, `cad.help('Drawing.circle')`)
+- `cad.dts()` -> full TypeScript declaration (~61 KB; fetch only when needed)
+
+4 CORE MODULES:
+- view: `cad.open(path, opts?)`, `cad.inspect(pathOrDir, opts?)`, `cad.query(path, opts?)`, `cad.render(path, out, opts?)`
+- draw: `new cad.Drawing(opts?)`, `cad.create(spec, out)`, `cad.edit(path, tx, out)`, `cad.annotate(path, out, notes, opts?)`, `new cad.Sketch()`, `cad.solveSketch(spec)`, `new cad.ConstructionIR()`, `cad.loadIR(json)`, `new cad.Path(pt)`, `cad.createHistory()`, `cad.openHistory()`, `cad.offsetPolygon()`, `cad.booleanPolygons()`, `cad.layoutLabels()`, `cad.place()`, `cad.match()`
+- pdf:  `cad.importPdf(pdfPath, outPath, opts?)` (defaults: `mode: 'recover'`, `useSourceIdentity: true`), `cad.render(path, 'out.pdf')`, `doc.saveAs()`
+- qa:   `cad.measure(path, opts?)`, `cad.audit(pathOrDir, opts?)`, `cad.diff(a, b, opts?)`, `cad.exportXlsx(out, spec)`, `cad.assert()`, `cad.assertProtected()`, `cad.checkAll()`
+
+NOTE: `d.save()` writes the whole drawing to a NEW file (never overwrites). Call `cad.open(path).beginEdit()` for safe edits.
 
 EXAMPLES:
-1. Inspect & hidden layers: `const d = cad.open('plan.dxf'); return { s: d.summary(), hidden: d.texts({ include_hidden: true }).filter(t => t.layer_hidden) };`
-2. Audit fake dims & duplicates: `const d = cad.open('plan.dxf'); return { fake: d.dimensions().filter(x => x.is_overridden && Math.abs(x.mismatch_delta) > 1), dup: d.duplicateSegments() };`
-3. Parametric create: `const w = new cad.Drawing({ units: 'mm' }); w.circle(0,0,100,{layer:'OUTER'}); w.polarArray(8,80,(i,x,y)=>w.circle(x,y,9,{layer:'HOLES'})); return w.save('flange.dxf');`
-4. Safe edit + visual check: `const d = cad.open('a.dxf'); const ms = d.inserts({ block: 'DOOR' }).filter(x => x.y > 1000); d.beginEdit().move(ms, 600, 0).protect({ layers: ['WALL'] }).commit('b.dxf'); return cad.render('b.dxf', 'b.jpg', { max_px: 1200, max_kb: 100 });`";
+1. `const d = cad.open('plan.dxf'); return { s: d.summary(), hidden: d.texts({ include_hidden: true }).filter(t => t.layer_hidden) };`
+2. `const w = new cad.Drawing({ units: 'mm' }); w.circle(0,0,100,{layer:'OUTER'}); w.polarArray(8,80,(i,x,y)=>w.circle(x,y,9,{layer:'HOLES'})); return w.save('flange.dxf');`
+3. `return cad.importPdf('sheet.pdf', 'out.dwg');`
+4. `return { m: cad.measure('plan.dwg'), a: cad.audit('plan.dwg') };`";
 
 /// MCP `tools/list` array exposing only the embedded JS/TS compiler tool `cad_eval`.
 pub fn mcp_tool_definitions() -> Value {
