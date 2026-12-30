@@ -2995,6 +2995,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         .map(|m| m.degraded_reasons.clone())
         .unwrap_or_default();
     ir.wide_dash_fallbacks.append_reasons(&mut tile_degraded_reasons);
+    ir.hatch_limits.append_reason(&mut tile_degraded_reasons);
 
     if fmt == "geojson" {
         let out_root = Path::new(out_dir);

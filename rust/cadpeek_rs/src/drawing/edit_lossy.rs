@@ -11,7 +11,7 @@ use super::{
     associative,
     batch::{handle, Batch},
     closed_world, document,
-    entities::{add_item, block_record, point, valid_name},
+    entities::{block_record, point, valid_name},
     evidence, layout_space, new_target, properties,
     schema::{Block, LayerSpec, Shape},
     session::{self, parse_drawing_limits},
@@ -243,7 +243,7 @@ fn add_new_blocks(
             } else {
                 0
             };
-            add_item(doc, item, Some(owner), dim).map_err(|e| {
+            super::center_mark::add_items(doc, item, Some(owner), dim).map_err(|e| {
                 CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name))
             })?;
         }
@@ -1077,9 +1077,20 @@ fn try_auto_reconnect_ops(ops: &[Value]) -> Option<Vec<Value>> {
     None
 }
 
+/// A `set` of looks or hatch fill only. It never needs a link detached, even when another
+/// operation of the edit does.
+fn keeps_geometry(op: &Value) -> bool {
+    const LOOKS: [&str; 9] = [
+        "op", "handle_hex", "id", "layer", "lineweight", "color", "linetype", "transparency",
+        "linetype_scale",
+    ];
+    let kept = |k: &str| LOOKS.contains(&k) || super::derive::FILL_FIELDS.contains(&k);
+    op["op"] == "set" && op.as_object().is_some_and(|o| o.keys().all(|k| kept(k)))
+}
+
 fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {
     let mut out = BTreeSet::new();
-    for op in ops {
+    for op in ops.iter().filter(|op| !keeps_geometry(op)) {
         if let Some(h) = op["handle_hex"].as_str().and_then(|s| handle(s).ok()) {
             out.insert(h);
         }

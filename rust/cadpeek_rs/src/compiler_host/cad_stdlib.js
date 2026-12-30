@@ -2,7 +2,16 @@
 // Loaded once per VM execution on the same Heap via `CadVm::eval_with_module_bootstrap`.
 const __native = require("__cad_native");
 // Only a traced run asks which line of the script draws each entity.
-const __TRACE_LINES = __native.sourceLine() !== null;
+// Whether the run is traced is asked once, on the first draw, so the bootstrap
+// itself makes no host call and stays snapshot-cacheable. It is a property of
+// the run, never of where that first draw happens: a draw with no script line
+// (e.g. a bound method run from a promise job) records `null` and tracing
+// continues for every later draw, exactly as the eager check did.
+let __TRACE_LINES = null;
+function __maybeTraceLine(arr) {
+  if (__TRACE_LINES === null) __TRACE_LINES = __native.traceEnabled() === true;
+  if (__TRACE_LINES) arr.push(__native.sourceLine());
+}
 
 class CoachError extends Error {
   constructor(code, message, detail) {
@@ -282,6 +291,16 @@ class EntityRef {
   }
   quadrant(index, offset) {
     return snap.quadrant(this, index, offset !== undefined ? { offset: offset } : undefined);
+  }
+  // A request that makes several objects, such as a center mark, names object N `id.N`.
+  part(index) {
+    if (!Number.isInteger(index) || index < 0) {
+      throw new CoachError("COACH_INVALID_REF", "part(index) expects a non-negative integer index", {
+        actual: index,
+        expected: "integer >= 0",
+      });
+    }
+    return new EntityRef(this.id + "." + index, "entity");
   }
 }
 
@@ -816,7 +835,7 @@ class Drawing {
 
   _pushEntity(ent) {
     this._entities.push(ent);
-    if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+    __maybeTraceLine(this._entityLines);
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
       this._flushChunk();
     }
@@ -943,7 +962,7 @@ class Drawing {
       const ent = { type: "line", from: [x1, y1], to: [x2, y2] };
       if (opts) this._applyCommon(ent, opts);
       this._entities.push(ent);
-      if (__TRACE_LINES) this._entityLines.push(__native.sourceLine());
+      __maybeTraceLine(this._entityLines);
       if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
         this._flushChunk();
       }
@@ -1363,7 +1382,7 @@ class Drawing {
 
   stroke(pathObj, opts) {
     if (!__isPath(pathObj)) {
-      throw new CoachError("COACH_INVALID_PATH", "stroke requires a cad.path(...) instance");
+      throw new CoachError("COACH_INVALID_PATH", "stroke requires a new cad.Path(...) instance");
     }
     const o = opts || {};
     const onlyLineBulge = pathObj._segments.every(function (s) { return s.type === "line" || s.type === "bulge"; });
@@ -1587,13 +1606,16 @@ class Drawing {
 
   table(at, cells, opts) {
     const o = opts || {};
-    __checkKeys("table", opts, ["row_height", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("table", opts, ["row_height", "row_heights", "column_width", "column_widths", "text_height", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "table",
       at: __checkPt(at, "table.at"),
       cells: cells,
-      row_height: __checkPos(o.row_height, "table.row_height"),
     };
+    if (Array.isArray(o.row_heights)) {
+      if (o.row_height !== undefined) throw new CoachError("COACH_INVALID_OPTIONS", "table() takes row_height or row_heights, not both", { actual: { row_height: o.row_height, row_heights: o.row_heights } });
+      ent.row_heights = o.row_heights;
+    } else ent.row_height = __checkPos(o.row_height, "table.row_height");
     if (Array.isArray(o.column_widths)) ent.column_widths = o.column_widths;
     else ent.column_width = __checkPos(o.column_width, "table.column_width");
     if (o.text_height !== undefined) ent.text_height = __checkPos(o.text_height, "table.text_height");
@@ -1604,7 +1626,7 @@ class Drawing {
 
   alignedDim(p1, p2, opts) {
     const o = opts || {};
-    __checkKeys("alignedDim", opts, ["of", "offset", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("alignedDim", opts, ["of", "offset", "dim_line_point", "jog_at", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = { type: "dimension", mode: "aligned" };
     if (o.of !== undefined) {
       ent.of = __refId(o.of);
@@ -1614,6 +1636,7 @@ class Drawing {
     }
     if (__isFiniteNum(o.offset)) ent.offset = o.offset;
     if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
     if (o.text !== undefined) ent.text_override = String(o.text);
     if (o.text_override !== undefined) ent.text_override = String(o.text_override);
     if (o.style) ent.style = String(o.style);
@@ -1668,6 +1691,80 @@ class Drawing {
     return this;
   }
 
+  _finishDim(ent, o) {
+    if (o.text !== undefined) ent.text_override = String(o.text);
+    if (o.text_override !== undefined) ent.text_override = String(o.text_override);
+    if (o.style) ent.style = String(o.style);
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
+  ordinateDim(feature, leaderEnd, opts) {
+    const o = opts || {};
+    __checkKeys("ordinateDim", opts, ["axis", "datum", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    const ent = {
+      type: "dimension",
+      mode: "ordinate",
+      from: __checkPt(feature, "ordinateDim.from"),
+      to: __checkPt(leaderEnd, "ordinateDim.to"),
+      axis: o.axis,
+    };
+    if (o.datum !== undefined) ent.datum = __checkPt(o.datum, "ordinateDim.datum");
+    return this._finishDim(ent, o);
+  }
+
+  arcLengthDim(targetOrCenter, optsOrFrom, to, opts) {
+    const ent = { type: "dimension", mode: "arc_length" };
+    let o;
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.vertex = __checkPt(targetOrCenter, "arcLengthDim.vertex");
+      ent.from = __checkPt(optsOrFrom, "arcLengthDim.from");
+      ent.to = __checkPt(to, "arcLengthDim.to");
+      o = opts || {};
+    } else {
+      ent.of = __refId(targetOrCenter);
+      o = optsOrFrom || {};
+    }
+    __checkKeys("arcLengthDim", o, ["offset", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    if (o.offset !== undefined) ent.offset = o.offset;
+    return this._finishDim(ent, o);
+  }
+
+  joggedRadiusDim(targetOrCenter, optsOrRim, opts) {
+    const ent = { type: "dimension", mode: "jogged_radius" };
+    let o;
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.from = __checkPt(targetOrCenter, "joggedRadiusDim.from");
+      ent.to = __checkPt(optsOrRim, "joggedRadiusDim.to");
+      o = opts || {};
+    } else {
+      ent.of = __refId(targetOrCenter);
+      o = optsOrRim || {};
+    }
+    __checkKeys("joggedRadiusDim", o, ["parameter", "center_override", "jog_at", "jog_angle_deg", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    if (o.parameter !== undefined) ent.parameter = o.parameter;
+    if (o.center_override !== undefined) ent.center_override = __checkPt(o.center_override, "center_override");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
+    if (o.jog_angle_deg !== undefined) ent.jog_angle_deg = o.jog_angle_deg;
+    return this._finishDim(ent, o);
+  }
+
+  centerMark(targetOrCenter, opts) {
+    const o = opts || {};
+    __checkKeys("centerMark", opts, ["radius", "size", "style"].concat(__COMMON_OPT_KEYS));
+    const ent = { type: "center_mark" };
+    if (Array.isArray(targetOrCenter) || __isSnapExpr(targetOrCenter)) {
+      ent.center = __checkPt(targetOrCenter, "centerMark.center");
+    } else {
+      ent.of = __refId(targetOrCenter);
+    }
+    if (o.radius !== undefined) ent.radius = o.radius;
+    if (o.size !== undefined) ent.size = o.size;
+    if (o.style) ent.style = String(o.style);
+    this._pushEntity(this._applyCommon(ent, o));
+    return this;
+  }
+
   _addWithRef(specEntity) {
     const ent = Object.assign({}, specEntity);
     if (!ent.id) ent.id = this._allocRefId();
@@ -1702,7 +1799,7 @@ class Drawing {
   _pushDeriveOp(op) {
     this._assertUsable();
     this._operations.push(op);
-    if (__TRACE_LINES) this._operationLines.push(__native.sourceLine());
+    __maybeTraceLine(this._operationLines);
     return this;
   }
 
@@ -1837,7 +1934,7 @@ class Drawing {
       toPt = __checkPt([optsOrX2, y2], "linearDim.to");
       o = opts || {};
     }
-    __checkKeys("linearDim", o, ["offset", "axis", "mode", "dim_line_point", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
+    __checkKeys("linearDim", o, ["offset", "axis", "mode", "dim_line_point", "jog_at", "text", "text_override", "style"].concat(__COMMON_OPT_KEYS));
     const ent = {
       type: "dimension",
       from: fromPt,
@@ -1888,6 +1985,7 @@ class Drawing {
     }
     if (o.style) ent.style = o.style;
     if (o.dim_line_point) ent.dim_line_point = __checkPt(o.dim_line_point, "dim_line_point");
+    if (o.jog_at !== undefined) ent.jog_at = __checkPt(o.jog_at, "jog_at");
     this._pushEntity(this._applyCommon(ent, o));
     return this;
   }
@@ -2314,6 +2412,10 @@ class EditTransaction {
   radialDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.radialDim(targetOrCenter, optsOrRim, opts); }); }
   diameterDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.diameterDim(targetOrCenter, optsOrRim, opts); }); }
   angularDim(vertex, p1, p2, opts) { return this._collect(function (t) { t.angularDim(vertex, p1, p2, opts); }); }
+  ordinateDim(feature, leaderEnd, opts) { return this._collect(function (t) { t.ordinateDim(feature, leaderEnd, opts); }); }
+  arcLengthDim(targetOrCenter, optsOrFrom, to, opts) { return this._collect(function (t) { t.arcLengthDim(targetOrCenter, optsOrFrom, to, opts); }); }
+  joggedRadiusDim(targetOrCenter, optsOrRim, opts) { return this._collect(function (t) { t.joggedRadiusDim(targetOrCenter, optsOrRim, opts); }); }
+  centerMark(targetOrCenter, opts) { return this._collect(function (t) { t.centerMark(targetOrCenter, opts); }); }
   insert(blockName, x, y, opts) { return this._collect(function (t) { t.insert(blockName, x, y, opts); }); }
 
   addLine(x1, y1, x2, y2, opts) { return this._collectRef(function (t) { t.line(x1, y1, x2, y2, opts); }); }
@@ -2603,7 +2705,7 @@ class DrawingDoc {
   audit(opts) { return this._h.audit(__countOptions(opts, ["max_files"])); }
   render(out, opts) { return this._h.render(out, opts || {}); }
   saveAs(out, opts) { return this._h.saveAs(out, opts || {}); }
-  note(out, notes, opts) { return this._h.note(out, notes, opts || {}); }
+  annotate(out, notes, opts) { return this._h.annotate(out, notes, opts || {}); }
   close() { return this._h.close(); }
   dispose() { return this._h.close(); }
 }
@@ -3386,7 +3488,7 @@ return {
   create: function (spec, out, opts) { return __native.compileDrawing(spec, out, opts || {}); },
   importPdf: function (pdfPath, outPath, opts) { return __native.importPdf(pdfPath, outPath, opts || {}); },
   edit: function (path, tx, out, opts) { return __native.commitEdit(path, tx, out, opts || null); },
-  note: function (path, out, notes, opts) { return __native.note(path, out, notes, opts || {}); },
+  annotate: function (path, out, notes, opts) { return __native.annotate(path, out, notes, opts || {}); },
   assert: coachAssert,
   checkAll: checkAll,
   assertProtected: function (beforePath, afterPath, opts) {
@@ -3394,17 +3496,14 @@ return {
   },
   polarPoints: polarPoints,
   axisGrid: axisGrid,
-  sketch: function (opts) { return new Sketch(opts); },
   solveSketch: function (spec) { return __native.solveSketch(spec); },
-  ir: function (opts) { return new ConstructionIR(opts); },
   loadIR: function (json) { return new ConstructionIR(__native.irLoad(json)); },
   offsetPolygon: offsetPolygon,
   booleanPolygons: booleanPolygons,
-  path: function (startPt) { return new Path(startPt); },
   layoutLabels: layoutLabels,
   place: place,
   match: match,
   exportXlsx: exportXlsx,
   dts: function () { return __native.dts(); },
-  help: function () { return __native.dts(); },
+  help: function (topic) { return __native.help(topic === undefined || topic === null ? "" : String(topic)); },
 };

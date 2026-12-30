@@ -626,6 +626,7 @@ fn default_door_facing_angle_deg() -> f64 { 15.0 }
 fn default_min_single_line_wall_mm() -> f64 { 150.0 }
 fn default_area_tight_tol_pct() -> f64 { 2.0 }
 fn default_area_pass_tol_pct() -> f64 { 5.0 }
+fn default_ignore_door_swings() -> bool { true }
 
 /// Physical & geometric parameters for semantic room closure (`[takeoff.room_closure]`).
 ///
@@ -659,6 +660,9 @@ pub struct RoomClosureRules {
     pub area_tight_tol_pct: f64,
     #[serde(default = "default_area_pass_tol_pct")]
     pub area_pass_tol_pct: f64,
+    /// Exclude door-swing arc samples and door-leaf LINEs from room boundary candidates (#1117).
+    #[serde(default = "default_ignore_door_swings")]
+    pub ignore_door_swings: bool,
 }
 
 impl Default for RoomClosureRules {
@@ -677,6 +681,7 @@ impl Default for RoomClosureRules {
             min_single_line_wall_mm: default_min_single_line_wall_mm(),
             area_tight_tol_pct: default_area_tight_tol_pct(),
             area_pass_tol_pct: default_area_pass_tol_pct(),
+            ignore_door_swings: default_ignore_door_swings(),
         }
     }
 }
@@ -837,6 +842,31 @@ impl Default for SymbolTakeoffRules {
     }
 }
 
+/// Optional project-specific room name selection. The geometry and the full
+/// label list are independent of these regexes. Use anchors for exact values.
+/// A matching rule decides the name score before the built-in text heuristics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RoomLabelRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_regex: Option<String>,
+}
+
+impl RoomLabelRules {
+    /// An explicit exclusion takes priority over a preference.
+    pub fn name_preference(&self, label: &str) -> Option<bool> {
+        let matches = |pat: &str| !pat.is_empty() && cached_regex_is_match(pat, label);
+        if self.exclude_regex.as_deref().is_some_and(matches) {
+            Some(false)
+        } else if self.prefer_regex.as_deref().is_some_and(matches) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
 /// Declarative quantity-takeoff rules section on [`RulePack`] (`[takeoff]`).
 ///
 /// Open-source engines consume this strictly as typed configuration; domain packs and
@@ -845,6 +875,8 @@ impl Default for SymbolTakeoffRules {
 pub struct TakeoffRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room_closure: Option<RoomClosureRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_labels: Option<RoomLabelRules>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_takeoff: Option<SymbolTakeoffRules>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -856,6 +888,7 @@ pub struct TakeoffRules {
 impl TakeoffRules {
     pub fn is_empty(&self) -> bool {
         self.room_closure.is_none()
+            && self.room_labels.is_none()
             && self.symbol_takeoff.is_none()
             && self.schedule_schemas.is_empty()
             && self.counting_rules.is_empty()
@@ -943,28 +976,28 @@ impl RulePack {
                 }
             }
         }
-        for (idx, rule) in self.takeoff.counting_rules.iter().enumerate() {
-            for (field, pat_opt) in [
-                ("block_regex", rule.block_regex.as_deref()),
-                ("layer_regex", rule.layer_regex.as_deref()),
-            ] {
-                if let Some(pat) = pat_opt.filter(|s| !s.is_empty()) {
-                    if pat.len() > MAX_PAT_BYTES {
-                        return Err(format!(
-                            "InvalidArgs: takeoff.counting_rules[{idx}].{field} exceeds maximum regex length of {MAX_PAT_BYTES} bytes"
-                        ));
-                    }
-                    regex::RegexBuilder::new(pat)
-                        .size_limit(2 * 1024 * 1024)
-                        .dfa_size_limit(2 * 1024 * 1024)
-                        .build()
-                        .map_err(|e| {
-                            format!(
-                                "InvalidArgs: takeoff.counting_rules[{idx}].{field} invalid regex: {e}"
-                            )
-                        })?;
+        let check = |field: &str, value: &Option<String>| {
+            if let Some(pat) = value.as_deref().filter(|s| !s.is_empty()) {
+                if pat.len() > MAX_PAT_BYTES {
+                    return Err(format!(
+                        "InvalidArgs: takeoff.{field} exceeds maximum regex length of {MAX_PAT_BYTES} bytes"
+                    ));
                 }
+                regex::RegexBuilder::new(pat)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
+                    .map_err(|e| format!("InvalidArgs: takeoff.{field} invalid regex: {e}"))?;
             }
+            Ok(())
+        };
+        for (idx, rule) in self.takeoff.counting_rules.iter().enumerate() {
+            check(&format!("counting_rules[{idx}].block_regex"), &rule.block_regex)?;
+            check(&format!("counting_rules[{idx}].layer_regex"), &rule.layer_regex)?;
+        }
+        if let Some(rules) = &self.takeoff.room_labels {
+            check("room_labels.exclude_regex", &rules.exclude_regex)?;
+            check("room_labels.prefer_regex", &rules.prefer_regex)?;
         }
         Ok(())
     }

@@ -76,6 +76,23 @@ impl DrawingScaleContext {
         struct TextHeightSink {
             text_hs: Vec<f64>,
         }
+        /// Sample the glyph height measured on the transformed baseline normal, the same
+        /// value scene IR reports, instead of a direction-blind mean scale (#1057).
+        fn push_world_text_height(
+            out: &mut Vec<f64>,
+            mat: &cad_kernel::mat2d::KernelMat2D,
+            normal: acadrust::types::Vector3,
+            rot: f64,
+            h: f64,
+        ) {
+            if !h.is_finite() || h.abs() <= 1e-6 {
+                return;
+            }
+            let world_h = cad_kernel::mat2d::effective_text_height_wcs(mat, normal, rot, h);
+            if world_h.is_finite() && world_h > 0.0 {
+                out.push(world_h);
+            }
+        }
         impl<'a> cad_kernel::expander::SceneSink<'a> for TextHeightSink {
             fn on_entity(
                 &mut self,
@@ -84,17 +101,21 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return cad_kernel::WalkControl::Stop;
                 }
-                let raw_h = match visit.entity {
-                    EntityType::Text(t) => Some(t.height),
-                    EntityType::MText(m) => Some(m.height),
-                    EntityType::AttributeEntity(a) if !a.flags.invisible => Some(a.height),
+                // (height, OCS normal, baseline angle): MTEXT direction is already WCS.
+                let raw = match visit.entity {
+                    EntityType::Text(t) => Some((t.height, t.normal, t.rotation)),
+                    EntityType::MText(m) => Some((
+                        m.height,
+                        acadrust::types::Vector3::UNIT_Z,
+                        crate::mtext_layout::mtext_rotation(m),
+                    )),
+                    EntityType::AttributeEntity(a) if !a.flags.invisible => {
+                        Some((a.height, a.normal, a.rotation))
+                    }
                     _ => None,
                 };
-                if let Some(h) = raw_h {
-                    if h.is_finite() && h.abs() > 1e-6 {
-                        let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                        self.text_hs.push(h.abs() * scale_est);
-                    }
+                if let Some((h, normal, rot)) = raw {
+                    push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
                 }
                 if self.text_hs.len() >= 2048 {
                     cad_kernel::WalkControl::Stop
@@ -107,11 +128,9 @@ impl DrawingScaleContext {
                 if self.text_hs.len() >= 2048 {
                     return;
                 }
-                let h = visit.attrib.height;
-                if h.is_finite() && h.abs() > 1e-6 {
-                    let scale_est = visit.world_mat.linear_scale_est().max(1e-6);
-                    self.text_hs.push(h.abs() * scale_est);
-                }
+                let a = visit.attrib;
+                let (h, normal, rot) = (a.height, a.normal, a.rotation);
+                push_world_text_height(&mut self.text_hs, &visit.mat2d, normal, rot, h);
             }
         }
         let mut sink = TextHeightSink {
@@ -239,12 +258,27 @@ pub fn resolve_field_object_text_with_ctx(
     depth: usize,
 ) -> String {
     let mut visited = std::collections::HashSet::new();
-    resolve_field_object_text_with_ctx_rec(doc, decode_ctx, h, depth, &mut visited)
+    resolve_field_object_text_with_ctx_rec(doc, Some(decode_ctx), h, depth, &mut visited)
 }
 
+/// Cached FIELD value exactly as stored, without decoding it as MTEXT.
+///
+/// The caller decodes it once with the syntax of the entity hosting the field: a
+/// FileName field in a single-line TEXT/ATTRIB is a literal `C:\Projects\…` path,
+/// whereas the same `\P` in an MTEXT host is a paragraph break.
+pub(crate) fn resolve_field_object_raw_text(
+    doc: &CadDocument,
+    h: Handle,
+    depth: usize,
+) -> String {
+    let mut visited = std::collections::HashSet::new();
+    resolve_field_object_text_with_ctx_rec(doc, None, h, depth, &mut visited)
+}
+
+/// `decode_ctx` set: every cached value is decoded as MTEXT; `None`: values stay raw.
 fn resolve_field_object_text_with_ctx_rec(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+    decode_ctx: Option<&crate::decode_ctx::DocDecodeCtx>,
     h: Handle,
     depth: usize,
     visited: &mut std::collections::HashSet<Handle>,
@@ -253,13 +287,17 @@ fn resolve_field_object_text_with_ctx_rec(
     if depth > MAX_FIELD_OBJECT_DEPTH || h.is_null() || !visited.insert(h) {
         return String::new();
     }
+    let cached = |raw: &str| match decode_ctx {
+        Some(ctx) => ctx.strip_mtext(raw, ""),
+        None => raw.to_string(),
+    };
     let res = match doc.objects.get(&h) {
         Some(ObjectType::Field(f)) => {
-            let s = decode_ctx.strip_mtext(&f.value_string, "");
+            let s = cached(&f.value_string);
             if !s.is_empty() {
                 s
             } else {
-                let d = decode_ctx.strip_mtext(f.value.display(), "");
+                let d = cached(f.value.display());
                 if !d.is_empty() {
                     d
                 } else if matches!(
@@ -675,32 +713,22 @@ pub fn format_dim_override_text(ov: &str, meas: f64) -> String {
     crate::resolve_dimension_override_text(ov, meas, "")
 }
 
+/// Group 11 is optional. An explicit (0, 0) is a valid anchor or second endpoint.
+pub(crate) fn text_alignment_point(t: &acadrust::entities::Text) -> Option<acadrust::Vector3> {
+    match t.horizontal_alignment {
+        TextHorizontalAlignment::Left
+            if !matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) => None,
+        _ => t.alignment_point,
+    }
+}
+
 pub fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
-    let use_ap = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => true,
-        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => false,
-        _ => matches!(
-            t.vertical_alignment,
-            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-        ),
-    };
-    let pt = if use_ap {
-        if let Some(ap) = t.alignment_point {
-            if ap.x.abs() > 1e-6
-                || ap.y.abs() > 1e-6
-                || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-            {
-                ap
-            } else {
-                t.insertion_point
-            }
-        } else {
-            t.insertion_point
-        }
-    } else {
-        t.insertion_point
+    let pt = match t.horizontal_alignment {
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => t.insertion_point,
+        _ => text_alignment_point(t).unwrap_or(t.insertion_point),
     };
     cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }
@@ -709,11 +737,33 @@ pub use cad_kernel::mtext::{map_unicode_subscript, map_unicode_superscript};
 
 /// Build lowercase TextStyle name -> (width_factor, fixed_height) lookup table.
 pub fn build_text_style_map(doc: &CadDocument) -> HashMap<String, (f64, f64)> {
-    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);
     for st in doc.text_styles.iter() {
         map.insert(st.name.to_ascii_lowercase(), text_style_wf_h(st));
     }
+    alias_empty_text_style_to_standard(&mut map);
     map
+}
+
+/// DXF reads an entity whose text style name is empty (group 7 present but
+/// blank) as Standard. Lowercase-keyed style lookup tables get an `""` entry
+/// carrying Standard's value, so such TEXT/MTEXT/ATTRIB measure and render with
+/// the file's Standard instead of the no-style fallback.
+pub fn alias_empty_text_style_to_standard<V: Clone>(map: &mut HashMap<String, V>) {
+    if let Some(standard) = map.get("standard").cloned() {
+        map.entry(String::new()).or_insert(standard);
+    }
+}
+
+/// The text style table name an entity's style name refers to: DXF reads an
+/// empty (or blank) name as Standard. For direct `doc.text_styles` lookups
+/// that do not go through a map built with `alias_empty_text_style_to_standard`.
+pub fn entity_text_style_name(name: &str) -> &str {
+    if name.trim().is_empty() {
+        "Standard"
+    } else {
+        name
+    }
 }
 
 /// (width factor, fixed height) of a text style. The height is 0 when it is not fixed.
@@ -808,7 +858,7 @@ pub use cad_kernel::geom2d::coord_is_valid;
 
 #[inline]
 pub fn vec3_is_valid(v: &acadrust::Vector3) -> bool {
-    coord_is_valid(v.x) && coord_is_valid(v.y) && coord_is_valid(v.z)
+    cad_kernel::geom2d::xyz_is_valid(v.x, v.y, v.z)
 }
 
 #[inline]
@@ -817,30 +867,20 @@ pub fn vec2_is_valid(v: &acadrust::Vector2) -> bool {
 }
 
 pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
+    // Linear, polyline and conic entities defer to the extractor's own rule so the probe that
+    // reports `invalid_coordinates(N)` and the geometry that every scene/render consumer
+    // measures can never disagree about one entity (e.g. a `POLYLINE2D` vertex Z, a `LEADER`
+    // Z, or a `CIRCLE` center Z that a plan projection multiplies by 0).
+    use cad_kernel::entity_geom::{conic as conic_rule, polyline as poly_rule};
     match e {
-        EntityType::Line(ln) => !vec3_is_valid(&ln.start) || !vec3_is_valid(&ln.end),
+        EntityType::Line(ln) => !poly_rule::line_is_valid(ln),
         EntityType::Point(p) => !vec3_is_valid(&p.location),
-        EntityType::Circle(c) => !vec3_is_valid(&c.center) || !coord_is_valid(c.radius),
-        EntityType::Arc(a) => {
-            !vec3_is_valid(&a.center)
-                || !coord_is_valid(a.radius)
-                || !a.start_angle.is_finite()
-                || !a.end_angle.is_finite()
-        }
-        EntityType::Ellipse(el) => {
-            !vec3_is_valid(&el.center)
-                || !vec3_is_valid(&el.major_axis)
-                || !el.minor_axis_ratio.is_finite()
-        }
-        EntityType::LwPolyline(lp) => {
-            !coord_is_valid(lp.elevation)
-                || lp.vertices.iter().any(|v| !vec2_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline2D(p) => {
-            !coord_is_valid(p.elevation)
-                || p.vertices.iter().any(|v| !vec3_is_valid(&v.location) || !v.bulge.is_finite())
-        }
-        EntityType::Polyline3D(p) => p.vertices.iter().any(|v| !vec3_is_valid(&v.position)),
+        EntityType::Circle(c) => !conic_rule::circle_is_valid(c),
+        EntityType::Arc(a) => !conic_rule::arc_is_valid(a),
+        EntityType::Ellipse(el) => !conic_rule::ellipse_is_valid(el),
+        EntityType::LwPolyline(lp) => !poly_rule::lwpolyline_is_valid(lp),
+        EntityType::Polyline2D(p) => !poly_rule::polyline2d_is_valid(p),
+        EntityType::Polyline3D(p) => !poly_rule::polyline3d_is_valid(p),
         EntityType::Spline(sp) => {
             sp.control_points.iter().any(|p| !vec3_is_valid(p))
                 || sp.fit_points.iter().any(|p| !vec3_is_valid(p))
@@ -871,13 +911,49 @@ pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
                 || !vec3_is_valid(&f.third_corner)
                 || !vec3_is_valid(&f.fourth_corner)
         }
-        EntityType::Leader(ld) => ld.vertices.iter().any(|v| !vec3_is_valid(v)),
+        EntityType::Leader(ld) => !poly_rule::leader_is_valid(ld),
         EntityType::Ray(r) => !vec3_is_valid(&r.base_point) || !vec3_is_valid(&r.direction),
         EntityType::XLine(x) => !vec3_is_valid(&x.base_point) || !vec3_is_valid(&x.direction),
         EntityType::Ole2Frame(o) => {
             !vec3_is_valid(&o.upper_left_corner) || !vec3_is_valid(&o.lower_right_corner)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod empty_text_style_tests {
+    use super::*;
+
+    #[test]
+    fn empty_style_name_resolves_to_the_files_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.width_factor = 0.7;
+            st.height = 3.0;
+        }
+        let map = build_text_style_map(&doc);
+        assert_eq!(map.get(""), Some(&(0.7, 3.0)));
+        assert_eq!(map.get(""), map.get("standard"));
+        assert_eq!(resolve_style_wf_h(&map, "", None, 5.0, 1.0), (0.7, 5.0));
+        assert_eq!(
+            resolve_style_wf_h(&map, "", None, 5.0, 1.0),
+            resolve_style_wf_h(&map, "STANDARD", None, 5.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn empty_style_alias_needs_standard_and_never_overrides() {
+        let mut map: HashMap<String, u8> = HashMap::new();
+        map.insert("notes".into(), 1);
+        alias_empty_text_style_to_standard(&mut map);
+        assert!(!map.contains_key(""), "no Standard, no alias");
+
+        map.insert("standard".into(), 2);
+        map.insert(String::new(), 9);
+        alias_empty_text_style_to_standard(&mut map);
+        assert_eq!(map.get(""), Some(&9));
     }
 }
 

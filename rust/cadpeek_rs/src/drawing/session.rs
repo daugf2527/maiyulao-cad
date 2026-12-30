@@ -20,7 +20,7 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4, TextSource,
+    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::mtext_layout::{collect_linked_mtext_column_widths, LinkedColumnWidths};
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
@@ -300,12 +300,12 @@ fn leaf_extent(
     ent: &EntityType,
     world: &Mat4,
     is_identity: bool,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match ent {
         EntityType::Dimension(d) => {
             dimension_bounds_2d(source.doc, source.linked_columns, ent, d, |x, y| world.apply_xy(x, y))
         }
-        _ => leaf_entity_bbox_mat4(ent, world, is_identity, source),
+        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, source, 1.0),
     }
 }
 
@@ -315,15 +315,17 @@ fn clipped_leaf_extent(
     world: &Mat4,
     is_identity: bool,
     ctx: &ExtentsCtx<'_>,
-) -> Option<(f64, f64, f64, f64)> {
-    let bounds = leaf_extent(ctx.source, ent, world, is_identity)?;
-    match ent {
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let Some(bounds) = leaf_extent(ctx.source, ent, world, is_identity)? else {
+        return Ok(None);
+    };
+    Ok(match ent {
         EntityType::Line(l) if !ctx.clips.is_empty() => {
             let [p0, p1] = [l.start, l.end].map(|p| world.apply_xyz_xy(p.x, p.y, p.z));
             ActiveClip::clip_segments_bbox(&ctx.clips, p0, p1)
         }
         _ => ctx.clips.iter().try_fold(bounds, |b, clip| clip.clamp_box(b)),
-    }
+    })
 }
 
 /// Add the attributes of `ins`. They are stored in the coordinates around the block reference,
@@ -377,13 +379,16 @@ fn visit_extent_entity(
     if hides_leaf {
         return Ok(());
     }
+    if cad_scene_ir::text_decode::entity_has_invalid_coords(ent) {
+        return Err("incomplete or invalid Model geometry".into());
+    }
     let is_identity = depth == 0 || is_planar_identity(world);
     acc.visited = acc.visited.saturating_add(1);
     acc.any_entity = true;
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx) {
+    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -512,7 +517,7 @@ fn is_deferred_raw(raw: &Value) -> bool {
     }
     matches!(
         obj.get("type").and_then(Value::as_str),
-        Some("dimension" | "leader")
+        Some("dimension" | "leader" | "center_mark")
     )
 }
 
@@ -536,6 +541,7 @@ fn item_kind_label(item: &Item) -> &'static str {
         Shape::Multileader { .. } => "multileader",
         Shape::Table { .. } => "table",
         Shape::Dimension { .. } => "dimension",
+        Shape::CenterMark { .. } => "center_mark",
     }
 }
 
@@ -557,9 +563,10 @@ pub(crate) struct NativeDrawingBuilder {
     layouts: Vec<Sheet>,
     /// Shared, so that the copy made by each save does not copy the objects.
     deferred: Arc<Vec<Value>>,
+    /// Number of immediate items preceding each deferred item across all chunks.
+    deferred_after: Arc<Vec<usize>>,
     operations: Vec<Value>,
-    /// The script lines of `deferred` and `operations`, by position.
-    deferred_lines: Vec<(usize, u64)>,
+    /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
     font_file: Option<String>,
     bigfont_file: Option<String>,
@@ -628,8 +635,8 @@ impl NativeDrawingBuilder {
             text_styles: Vec::new(),
             layouts: Vec::new(),
             deferred: Arc::default(),
+            deferred_after: Arc::default(),
             operations: Vec::new(),
-            deferred_lines: Vec::new(),
             operation_lines: Vec::new(),
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
             bigfont_file: opts
@@ -888,7 +895,7 @@ impl NativeDrawingBuilder {
             } else {
                 0
             };
-            entities::add_item(&mut self.doc, item, Some(owner), dim)
+            super::center_mark::add_items(&mut self.doc, item, Some(owner), dim)
                 .map_err(|e| CadError::invalid_args(format!("block {} entities[{i}]: {e}", block.name)))?;
         }
         Ok(())
@@ -925,21 +932,13 @@ impl NativeDrawingBuilder {
                             .and_then(Value::as_str)
                             .is_none_or(|b| !self.batch.costs.contains_key(&b.to_lowercase()))
                 });
+            let idx = self.entity_count();
+            if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities {
+                return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
+            }
             if is_deferred_raw(&raw) || deferred_insert {
-                if self
-                    .immediate_count
-                    .saturating_add(self.deferred.len())
-                    .saturating_add(self.block_entity_count)
-                    .saturating_add(1)
-                    > self.max_entities
-                {
-                    return Err(format!(
-                        "drawing exceeds max_entities ({})",
-                        self.max_entities
-                    ));
-                }
-                self.deferred_lines
-                    .extend(line.map(|line| (self.deferred.len(), line)));
+                self.batch.source_lines.extend(line.map(|line| (idx, line)));
+                Arc::make_mut(&mut self.deferred_after).push(self.immediate_count);
                 Arc::make_mut(&mut self.deferred).push(raw);
                 continue;
             }
@@ -955,18 +954,6 @@ impl NativeDrawingBuilder {
                 _ => document::weight(&item),
             };
             let kind = item_kind_label(&item).to_owned();
-            let idx = self.immediate_count;
-            if idx
-                .saturating_add(self.deferred.len())
-                .saturating_add(self.block_entity_count)
-                .saturating_add(1)
-                > self.max_entities
-            {
-                return Err(format!(
-                    "drawing exceeds max_entities ({})",
-                    self.max_entities
-                ));
-            }
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
                 self.batch.give_back(1, weight);
@@ -1078,7 +1065,7 @@ impl NativeDrawingBuilder {
             }
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
-                    if let Some((x0, y0, x1, y1)) =
+                    if let Ok(Some((x0, y0, x1, y1))) =
                         leaf_extent(source, ent, &Mat4::IDENTITY, true)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
@@ -1150,6 +1137,32 @@ impl NativeDrawingBuilder {
         );
     }
 
+    /// Each item appends one Model handle. Merge the two ordered runs before
+    /// operations, so an explicit draw_order still sees the script's initial stack.
+    fn restore_model_order(&mut self) -> Result<(), CadError> {
+        let n = self.immediate_count;
+        if self.deferred_after.first().is_none_or(|&at| at == n) {
+            return Ok(());
+        }
+        let model = self.doc.block_records.get_mut("*Model_Space")
+            .ok_or_else(|| CadError::runtime("missing Model"))?;
+        let handles = &mut model.entity_handles;
+        if handles.len() != n + self.deferred_after.len() {
+            return Err(CadError::runtime("unexpected Model handle count while restoring draw order"));
+        }
+        // Move each intervening run only once. Copy just the deferred suffix,
+        // leaving all entity handles, references and source-line indices intact.
+        self.batch.restore_input_order();
+        let deferred = handles[n..].to_vec();
+        let mut end = n;
+        for (i, &start) in self.deferred_after.iter().enumerate().rev() {
+            handles.copy_within(start..end, start + i + 1);
+            handles[start + i] = deferred[i];
+            end = start;
+        }
+        Ok(())
+    }
+
     /// Finish the drawing and write it. Save a clone to keep the builder for more changes.
     pub(crate) fn save(mut self, out: &str, opts: Option<&Map<String, Value>>) -> Result<Value, String> {
         let t_save = std::time::Instant::now();
@@ -1171,20 +1184,17 @@ impl NativeDrawingBuilder {
             properties::linetypes(&mut self.doc, lts)?;
         }
         let deferred = std::mem::take(&mut self.deferred);
-        let base_idx = self.immediate_count;
         for (i, item) in deferred.iter().cloned().enumerate() {
             crate::cache_version::check_cancelled()?;
+            // Dimension references use the input index, including earlier immediate items.
+            let idx = self.deferred_after[i] + i;
             self.batch
-                .add(&mut self.doc, item, base_idx + i)
-                .map_err(|e| format!("entities[{}]: {e}", base_idx + i))?;
+                .add(&mut self.doc, item, idx)
+                .map_err(|e| format!("entities[{idx}]: {e}"))?;
         }
-        // `index` of a created entity counts the deferred entities, then the operations.
-        let deferred_lines = std::mem::take(&mut self.deferred_lines);
+        self.restore_model_order().map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
         let base_op = self.batch.created_count();
-        self.batch
-            .source_lines
-            .extend(deferred_lines.into_iter().map(|(i, line)| (base_idx + i, line)));
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
@@ -1273,6 +1283,42 @@ mod tests {
         assert!((ext[1] - 0.0).abs() < 1e-6);
         assert!((ext[2] - 225.0).abs() < 1e-6);
         assert!((ext[3] - 125.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn streamed_save_preserves_deferred_draw_order_across_chunks() {
+        let spec = json!({"units":"mm", "entities": [
+            {"type":"line", "from":[0,0], "to":[0,1]},
+            {"type":"polyline", "id":"outer", "closed":true, "points":[[0,0],[100,0],[100,100],[0,100]]},
+            {"type":"hatch", "refs":["outer"], "associative":true, "pattern":"SOLID"},
+            {"type":"line", "from":[0,50], "to":[100,50]},
+            {"type":"circle", "id":"disk", "center":[50,50], "radius":10},
+            {"type":"line", "from":[0,60], "to":[100,60]}
+        ]});
+        let tmp = tempfile::tempdir().unwrap();
+        let path = |name: &str| tmp.path().join(name).to_string_lossy().into_owned();
+        let order = |file: &str| {
+            let doc = acadrust::DxfReader::from_file(&path(file)).unwrap().read().unwrap();
+            doc.block_records.get("*Model_Space").unwrap().entity_handles.iter()
+                .map(|h| match doc.get_entity(*h).unwrap() {
+                    EntityType::LwPolyline(_) => "boundary",
+                    EntityType::Hatch(_) => "fill",
+                    EntityType::Line(_) => "line",
+                    EntityType::Circle(_) => "circle",
+                    _ => "other",
+                }).collect::<Vec<_>>()
+        };
+        super::super::create(&spec, &path("ordinary.dxf")).unwrap();
+        let expected = order("ordinary.dxf");
+        assert_eq!(expected, ["line", "boundary", "fill", "line", "circle", "line"]);
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        for chunk in spec["entities"].as_array().unwrap().chunks(2) {
+            b.push_chunk(chunk.to_vec()).unwrap();
+        }
+        for file in ["first.dxf", "again.dxf"] {
+            b.clone().save(&path(file), None).unwrap();
+            assert_eq!(order(file), expected);
+        }
     }
 
     #[test]

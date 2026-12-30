@@ -4,7 +4,10 @@
 mod bounded_cli;
 
 use acadrust::{
-    entities::{Dimension, DimensionAligned, DimensionLinear, DimensionOrdinate, Insert},
+    entities::{
+        Dimension, DimensionAligned, DimensionDiameter, DimensionLinear, DimensionOrdinate,
+        DimensionRadius, Insert,
+    },
     tables::BlockRecord,
     CadDocument, DxfWriter, EntityType, Vector3,
 };
@@ -32,6 +35,9 @@ fn inspect_and_query_measure_dimensions_along_their_inserted_axes() {
         vertical.definition_point = Vector3::new(-10., 80., 0.);
         let mut diagonal = DimensionAligned::new(Vector3::ZERO, Vector3::new(30., 40., 0.));
         diagonal.set_offset(5.);
+        let mut radius = DimensionRadius::new(Vector3::new(5., 7., 0.), Vector3::new(105., 7., 0.));
+        radius.base.definition_point = radius.definition_point;
+        let diameter = DimensionDiameter::new(Vector3::new(5., 7., 0.), Vector3::new(35., 47., 0.));
         let feature = Vector3::new(60., 45., 0.);
         let x = DimensionOrdinate::x_ordinate(feature, Vector3::new(75., 90., 0.));
         let y = DimensionOrdinate::y_ordinate(feature, Vector3::new(10., 35., 0.));
@@ -39,6 +45,8 @@ fn inspect_and_query_measure_dimensions_along_their_inserted_axes() {
             Dimension::Linear(horizontal),
             Dimension::Linear(vertical),
             Dimension::Aligned(diagonal),
+            Dimension::Radius(radius),
+            Dimension::Diameter(diameter),
             Dimension::Ordinate(x),
             Dimension::Ordinate(y),
         ] {
@@ -63,8 +71,8 @@ fn inspect_and_query_measure_dimensions_along_their_inserted_axes() {
 
         let dims = inspect["inspect"]["dims"].as_array().unwrap();
         let rows = query["entities"].as_array().unwrap();
-        assert_eq!(dims.len(), 5);
-        assert_eq!(rows.len(), 5);
+        assert_eq!(dims.len(), 7);
+        assert_eq!(rows.len(), 7);
         for dim in dims {
             let row = rows
                 .iter()
@@ -73,7 +81,8 @@ fn inspect_and_query_measure_dimensions_along_their_inserted_axes() {
             let expected = match dim["dim_type"].as_str().unwrap() {
                 "ordinate_x" => 60. * sx.abs(),
                 "ordinate_y" => 45. * sy,
-                "aligned" => (30. * sx).hypot(40. * sy),
+                "aligned" | "diameter" => (30. * sx).hypot(40. * sy),
+                "radius" => 100. * sx.abs(),
                 _ if dim["direction"][0] == 0.0 => 80. * sy,
                 _ => 100. * sx.abs(),
             };

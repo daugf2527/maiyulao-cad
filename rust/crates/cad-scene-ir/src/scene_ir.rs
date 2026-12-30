@@ -222,12 +222,14 @@ struct BuildCtx<'a> {
     depth_truncated_count: usize,
     cycle_refs_count: usize,
     invalid_entities_skipped: usize,
+    invalid_coords_skipped: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: BTreeMap<String, usize>,
     missing_xrefs_count: usize,
     missing_xref_blocks: Vec<String>,
     spline_errors: std::collections::BTreeSet<&'static str>,
     projection_errors: BTreeMap<&'static str, usize>,
+    layout_status: Result<(), crate::CadError>,
     dim_samples: Vec<crate::DimScaleSample>,
     hatch_overlay: Option<FloatOverlay<[f64; 2], i64>>,
 }
@@ -636,7 +638,8 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let raw_pts = crate::dimension_bbox_points_2d(self.doc, &self.text_tables.linked_columns, dim_ent, d);
+        let points = crate::dimension_bbox_points_2d(self.doc, &self.text_tables.linked_columns, dim_ent, d);
+        let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
             .map(|(px, py)| {
@@ -645,7 +648,7 @@ impl<'a> BuildCtx<'a> {
             })
             .collect();
         let bbox = bbox_from_points(&pts)?;
-        if leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox) {
+        if self.source_document_id == 0 && (leaf.clips.is_empty() || self.passes_clips(leaf.clips, bbox)) {
             if let Some(sample) = crate::extract_dim_scale_sample(self.doc, d, bbox, scale) {
                 self.dim_samples.push(sample);
             }
@@ -898,12 +901,14 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
@@ -1419,12 +1424,14 @@ fn build_scene_with_diagnostics(
         depth_truncated_count: 0,
         cycle_refs_count: 0,
         invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: BTreeMap::new(),
         missing_xrefs_count: 0,
         missing_xref_blocks: Vec::new(),
         spline_errors: Default::default(),
         projection_errors: Default::default(),
+        layout_status: Ok(()),
         dim_samples: Vec::new(),
         hatch_overlay: None,
     };
@@ -1765,6 +1772,7 @@ fn build_scene_with_diagnostics(
                             &mut ctx,
                             &mut viewport_rows,
                             model_vp_cache::ViewportFinalizeSpec {
+                                model_to_paper: pvp.vp_mat.0,
                                 vp,
                                 vp_scale,
                                 vp_box,
@@ -1832,6 +1840,7 @@ fn build_scene_with_diagnostics(
     }
 
     crate::cache_version::check_cancelled()?;
+    ctx.layout_status.map_err(|error| error.to_string())?;
     let mut entities = ctx.entities;
     stitch_collinear_scene_text_tokens(&mut entities);
     let occluded_entities_count = apply_wipeout_occlusion(&mut entities);
@@ -1841,6 +1850,7 @@ fn build_scene_with_diagnostics(
     let depth_truncated_count = ctx.depth_truncated_count;
     let cycle_refs_count = ctx.cycle_refs_count;
     let invalid_entities_skipped = ctx.invalid_entities_skipped;
+    let invalid_coords_skipped = ctx.invalid_coords_skipped;
     let missing_xrefs_count = ctx.missing_xrefs_count;
     let hidden_layer_entity_count = ctx.hidden_layer_entity_count;
     let hidden_by_layer = ctx.hidden_by_layer;
@@ -1903,6 +1913,7 @@ fn build_scene_with_diagnostics(
         depth_truncated_count,
         cycle_refs_count,
         invalid_entities_skipped,
+        invalid_coords_skipped,
         missing_xrefs_count,
         missing_xref_blocks,
         xref_issues,
@@ -1925,29 +1936,6 @@ fn build_scene_with_diagnostics(
         loops_init_lock: Mutex::new(()),
         canonical_init_lock: Mutex::new(()),
         _mem_lease: crate::memory_budget::Lease::zero(),
-    })
-}
-
-/// Read authoritative PDF scale provenance (`MAIYULAO_SCALE_PROVENANCE`) persisted in the root
-/// named-objects dictionary when a vector PDF page was calibrated into metric millimetres.
-fn read_pdf_scale_provenance_xrecord(doc: &CadDocument) -> Option<crate::CalibratedScale> {
-    if doc.header.insertion_units == 0 {
-        return None;
-    }
-    let root = doc.named_objects_dictionary()?;
-    let xr_handle = root.get("MAIYULAO_SCALE_PROVENANCE")?;
-    let acadrust::objects::ObjectType::XRecord(xr) = doc.objects.get(&xr_handle)? else {
-        return None;
-    };
-    let has_valid_ratio = xr.entries.iter().any(|e| {
-        e.code == 40
-            && matches!(e.value, acadrust::objects::XRecordValue::Double(v) if v.is_finite() && v > 0.0)
-    });
-    has_valid_ratio.then_some(crate::CalibratedScale {
-        value: 1.0,
-        confidence: "high",
-        n_dims: 1,
-        spread: 0.0,
     })
 }
 

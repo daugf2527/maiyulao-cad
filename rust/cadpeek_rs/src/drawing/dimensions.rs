@@ -4,6 +4,7 @@ use super::{
     schema::{Axis, DimensionMode, Point},
     geometry::coords,
 };
+use crate::CadError;
 use acadrust::{
     entities::{
         Dimension, DimensionAligned, DimensionAngular3Pt, DimensionDiameter, DimensionLinear,
@@ -16,7 +17,7 @@ use serde_json::{json, Value};
 
 /// The factor DIMSCALE puts on every size of a style. It mirrors the rule the
 /// native exploder draws the text with: 0 (annotative) and non-finite count as 1.
-fn dimension_scale(style: &DimStyle) -> f64 {
+pub(super) fn dimension_scale(style: &DimStyle) -> f64 {
     if style.dimscale.is_finite() && style.dimscale != 0. {
         style.dimscale.abs()
     } else {
@@ -44,9 +45,19 @@ pub(super) fn resolve(
         let [s] = path.spans.as_slice() else {
             return Err("expected one span".into());
         };
+        if obj["mode"] == "arc_length" {
+            let (center, from, to) = arc_ends(&path, s).map_err(|e| e.message().to_owned())?;
+            if obj.contains_key("vertex") {
+                return Err("use of or witnesses, not both".into());
+            }
+            obj.insert("vertex".into(), json!(coords(center)));
+            obj.insert("from".into(), json!(coords(from)));
+            obj.insert("to".into(), json!(coords(to)));
+            return Ok(());
+        }
         let (a, b) = match obj["mode"].as_str() {
             Some("aligned") if !path.closed => (s.chord.p0, s.chord.p1),
-            Some("radius" | "diameter") => {
+            Some("radius" | "diameter" | "jogged_radius") => {
                 let arc = s.arc.ok_or("expected circular source")?;
                 let t = match obj.remove("parameter") {
                     Some(t) => t
@@ -69,27 +80,97 @@ pub(super) fn resolve(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Center, start and end of an arc source, counter-clockwise.
+fn arc_ends(
+    path: &Path,
+    span: &super::path::Span,
+) -> Result<(kurbo::Point, kurbo::Point, kurbo::Point), crate::CadError> {
+    let arc = span
+        .arc
+        .filter(|_| !path.closed)
+        .ok_or_else(|| crate::CadError::invalid_args("expected an open arc source"))?;
+    let (a, b) = (span.chord.p0, span.chord.p1);
+    Ok(if arc.sweep_angle < 0. {
+        (arc.center, b, a)
+    } else {
+        (arc.center, a, b)
+    })
+}
+
+/// What every new dimension gets after its geometry.
+pub(super) struct Finish<'a> {
+    pub index: usize,
+    pub layer: &'a str,
+    pub style: &'a str,
+    pub text_override: Option<String>,
+    pub text_middle_point: Option<Point>,
+}
+
+/// Name, style and draw a new dimension into its own `*D` block.
+pub(super) fn finish(
+    doc: &mut CadDocument,
+    mut dim: Dimension,
+    place: Finish<'_>,
+) -> Result<EntityType, CadError> {
+    let style = doc
+        .dim_styles
+        .get(place.style)
+        .ok_or_else(|| CadError::invalid_args("missing dimension style"))?;
+    let (name, sizes) = (style.name.clone(), super::dim_modes::Sizes::of(style));
+    let base = dim.base_mut();
+    if let Some(tmp) = place.text_middle_point {
+        if !tmp.iter().all(|v| v.is_finite()) {
+            return Err(CadError::invalid_args("text_middle_point must be finite"));
+        }
+        base.text_middle_point = point(tmp);
+    }
+    base.text_user_positioned = true;
+    base.style_name = name;
+    base.common.layer = place.layer.into();
+    if let Some(text) = place.text_override {
+        super::properties::check_text(&text).map_err(CadError::invalid_args)?;
+        base.set_text_override(Some(text));
+    }
+    base.block_name = format!("*D{}", place.index);
+    let owner = block_record(doc, &base.block_name, true).map_err(CadError::invalid_args)?;
+    let mut entity = EntityType::Dimension(Box::new(dim));
+    let mut parts = graphics(doc, &entity);
+    if parts.is_empty() {
+        return Err(CadError::runtime("failed to generate dimension graphics"));
+    }
+    if let EntityType::Dimension(dim) = &entity {
+        super::dim_jog::draw(dim, &sizes, &mut parts)?;
+    }
+    super::dim_modes::settle(&mut entity, &sizes, &parts);
+    for mut part in parts {
+        part.common_mut().owner_handle = owner;
+        doc.add_entity(part).map_err(|e| CadError::runtime(e.to_string()))?;
+    }
+    Ok(entity)
+}
+
 pub(super) fn dimension(
     doc: &mut CadDocument,
-    mode: DimensionMode,
-    vertex: Option<Point>,
-    from: Point,
-    to: Point,
-    axis: Option<Axis>,
-    rotation_deg: Option<f64>,
-    dim_line_point: Option<Point>,
-    text_middle_point: Option<Point>,
-    ext_line_rotation_deg: Option<f64>,
-    offset: f64,
-    index: usize,
-    layer: &str,
-    style: &str,
-    text_override: Option<String>,
+    request: &super::dim_modes::Request,
+    place: Finish<'_>,
 ) -> Result<EntityType, String> {
+    let &super::dim_modes::Request {
+        mode,
+        vertex,
+        from,
+        to,
+        axis,
+        rotation_deg,
+        dim_line_point,
+        ext_line_rotation_deg,
+        offset,
+        jog_at,
+        ..
+    } = request;
+    let text_middle_point = place.text_middle_point;
     let a = point(from);
     let b = point(to);
-    let style = doc.dim_styles.get(style).ok_or("missing dimension style")?;
+    let style = doc.dim_styles.get(place.style).ok_or("missing dimension style")?;
     let height = text_height(style);
     let gap = style.dimgap * dimension_scale(style);
     if vertex.is_some() != matches!(mode, DimensionMode::Angular) {
@@ -222,6 +303,9 @@ pub(super) fn dimension(
             } + Vector3::new(-dir.y, dir.x, 0.) * height;
             radial
         }
+        (DimensionMode::Ordinate | DimensionMode::ArcLength | DimensionMode::JoggedRadius, ..) => {
+            return Err("unsupported dimension mode".into())
+        }
         _ => {
             return Err(
                 "linear dimensions require axis or rotation_deg; axis is only valid for linear"
@@ -229,29 +313,10 @@ pub(super) fn dimension(
             )
         }
     };
-    let base = dim.base_mut();
-    if let Some(tmp) = text_middle_point {
-        base.text_middle_point = point(tmp);
+    if let Some(at) = jog_at {
+        super::dim_jog::attach(doc, &mut dim, at).map_err(|e| e.message().to_owned())?;
     }
-    base.text_user_positioned = true;
-    base.style_name = style.name.clone();
-    base.common.layer = layer.into();
-    if let Some(text) = text_override {
-        super::properties::check_text(&text)?;
-        base.set_text_override(Some(text));
-    }
-    base.block_name = format!("*D{index}");
-    let owner = block_record(doc, &base.block_name, true)?;
-    let entity = EntityType::Dimension(Box::new(dim));
-    let parts = graphics(doc, &entity);
-    if parts.is_empty() {
-        return Err("failed to generate dimension graphics".into());
-    }
-    for mut part in parts {
-        part.common_mut().owner_handle = owner;
-        doc.add_entity(part).map_err(|e| e.to_string())?;
-    }
-    Ok(entity)
+    finish(doc, dim, place).map_err(|e| e.message().to_owned())
 }
 
 fn linear(
@@ -355,6 +420,9 @@ fn linear_rotated(
 // The native exploder provides witnesses and formatted text, but omits
 // radial heads and ignores DIMTSZ when building the cached display block.
 fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
+    if let Some(parts) = super::dim_modes::graphics(doc, e) {
+        return with_defpoints(doc, parts);
+    }
     let mut parts = doc.explode_entity(e);
     let EntityType::Dimension(dim) = e else {
         return parts;
@@ -419,6 +487,11 @@ fn graphics(doc: &mut CadDocument, e: &EntityType) -> Vec<EntityType> {
             }
         }
     }
+    with_defpoints(doc, parts)
+}
+
+/// Make the Defpoints layer when a part is on it.
+fn with_defpoints(doc: &mut CadDocument, parts: Vec<EntityType>) -> Vec<EntityType> {
     if parts
         .iter()
         .any(|p| p.common().layer.eq_ignore_ascii_case("Defpoints"))
@@ -498,6 +571,10 @@ pub(super) fn styles(
             style.dimasz = positive(arrow_size, "arrow_size")?;
         } else if !has_source {
             style.dimasz = positive(h * 0.7, "arrow_size")?;
+        }
+
+        if !has_source {
+            style.dimcen = h * super::settings::CENTER_MARK_PER_HEIGHT;
         }
 
         if let Some(decimals) = s.decimals {
@@ -881,7 +958,14 @@ pub(super) fn update(
         d.base.set_text_override(Some(s));
     }
     if offset.is_some() || from.is_some() || to.is_some() {
+        let before = d.definition_point;
         reposition(doc, d, offset, from, to)?;
+        let shift = d.definition_point - before;
+        let across = match dim.as_ref() {
+            Dimension::Linear(d) => Vector3::new(-d.rotation.sin(), d.rotation.cos(), 0.),
+            _ => Vector3::ZERO,
+        };
+        super::dim_jog::carry(dim, |at| at + across * shift.dot(&across)).map_err(|e| e.message().to_owned())?;
     }
     // acadrust explodes an existing *D block verbatim. Regenerate both
     // graphics sets from their witnesses and style, not that cached block.
@@ -890,10 +974,16 @@ pub(super) fn update(
         if let EntityType::Dimension(dim) = &mut detached {
             dim.base_mut().block_name.clear();
         }
-        graphics(doc, &detached)
+        let mut parts = graphics(doc, &detached);
+        if let EntityType::Dimension(dim) = &detached {
+            let style = doc.dim_styles.get(&dim.base().style_name).ok_or("unknown dimension style")?;
+            super::dim_jog::draw(dim, &super::dim_modes::Sizes::of(style), &mut parts)
+                .map_err(|e| e.message().to_owned())?;
+        }
+        Ok::<_, String>(parts)
     };
-    let old = regenerate(&src);
-    let parts = regenerate(&next);
+    let old = regenerate(&src)?;
+    let parts = regenerate(&next)?;
     if ids.is_empty() || ids.len() != old.len() || ids.len() != parts.len() {
         return Err("dimension graphics topology changed".into());
     }

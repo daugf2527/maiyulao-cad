@@ -107,6 +107,103 @@ fn write_wall_proxy(path: &Path, text: &str) {
     std::fs::write(path, dxf).expect("write dxf");
 }
 
+#[test]
+fn proxy_labels_match_inspect_and_exclude_class_banners() {
+    let ws = hermetic_tempdir();
+    for (name, raw, expected) in [
+        ("annotation", r"{\C1;W1}", 1),
+        ("banner", "AecDbWall (AecArchBase70)", 0),
+    ] {
+        let input = ws.path().join(format!("{name}.dxf"));
+        let output = input.with_extension("png");
+        let labels = input.with_extension("json");
+        write_wall_proxy(&input, raw);
+        let info = inspect(&input);
+        let texts = info["texts"].as_array().unwrap();
+        assert_eq!(texts.len(), expected, "{info}");
+        run(&[
+            "render",
+            path_str(&input),
+            "-o",
+            path_str(&output),
+            "--labels-json",
+            path_str(&labels),
+            "--max-px",
+            "512",
+            "--json",
+        ]);
+        let data: Value = serde_json::from_slice(&std::fs::read(labels).unwrap()).unwrap();
+        let items = data["labels"].as_array().unwrap();
+        assert_eq!(items.len(), texts.len(), "{data}");
+        if expected == 1 {
+            assert_eq!(items[0]["text"], "W1");
+            assert_eq!(items[0]["text"], texts[0]["text"]);
+            assert_eq!(items[0]["handle"], "101");
+            assert_eq!(items[0]["handle"], texts[0]["handle"]);
+            assert_eq!(items[0]["etype"], texts[0]["type"]);
+        }
+    }
+}
+
+/// A custom object that no enabler decodes, saved with its plain DXF group codes.
+fn write_custom_proxy(path: &Path, class: &str, codes: &str) {
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n0\n{class}\n5\n1A0\n8\n0\n{codes}\
+         0\nLINE\n5\n1A1\n8\n0\n10\n0\n20\n0\n11\n100\n21\n200\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+    std::fs::write(path, dxf).expect("write dxf");
+}
+
+/// Inspect and the label export admit the same proxy texts, even on extreme input.
+#[test]
+fn proxy_labels_and_inspect_drop_the_same_unusable_texts() {
+    let ws = hermetic_tempdir();
+    for (class, codes, expected) in [
+        // No height and a single anchor: nothing to draw.
+        ("ZERO_NOTE", "10\n5\n20\n5\n1\nZ1\n", None),
+        // An application stub label beside real proxy strokes.
+        ("STUB_NOTE", "10\n0\n20\n0\n10\n40\n20\n0\n40\n2.5\n1\nAcDbStubLabel\n", None),
+        // 20 tall inside an 8 tall proxy: inspect keeps the stream height.
+        ("REAL_NOTE", "10\n0\n20\n100\n10\n40\n20\n108\n40\n20\n1\nW1\n", Some(("W1", 20.0))),
+    ] {
+        let input = ws.path().join(format!("{class}.dxf"));
+        let output = input.with_extension("png");
+        let labels = input.with_extension("json");
+        write_custom_proxy(&input, class, codes);
+        let info = inspect(&input);
+        let texts = info["texts"].as_array().unwrap();
+        run(&[
+            "render",
+            path_str(&input),
+            "-o",
+            path_str(&output),
+            "--labels-json",
+            path_str(&labels),
+            "--max-px",
+            "512",
+            "--json",
+        ]);
+        let data: Value = serde_json::from_slice(&std::fs::read(labels).unwrap()).unwrap();
+        let items = data["labels"].as_array().unwrap();
+        assert_eq!(items.len(), texts.len(), "{class}: {data} vs {info}");
+        let Some((text, height)) = expected else {
+            assert!(texts.is_empty(), "{class}: {info}");
+            continue;
+        };
+        assert_eq!(texts.len(), 1, "{class}: {info}");
+        let (label, row) = (&items[0], &texts[0]);
+        assert_eq!(row["text"], text);
+        assert_eq!(label["text"], row["text"]);
+        assert_eq!(label["handle"], "1A0");
+        assert_eq!(label["handle"], row["handle"]);
+        assert_eq!(label["etype"], row["type"]);
+        assert!((row["height"].as_f64().unwrap() - height).abs() < 1e-9, "{info}");
+        assert_eq!(label["world_xy"], json!([row["x"], row["y"]]), "{data} vs {info}");
+    }
+}
+
 /// The class banner means that the application drew a box in place of its object (#741).
 #[test]
 fn proxy_drawn_as_a_class_banner_needs_the_oda_fallback() {

@@ -9,8 +9,8 @@
 pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, DrawingFiles, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    build_rich_scene_ir_prepared_with_font, DrawingFiles, PreparedLayout, ResolvedColor, RichBuildOptions,
+    RichFillRule, GradientFillMeta, RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
@@ -233,13 +233,14 @@ pub(crate) use cad_shx::cached_shx_registry;
 pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
-    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    let mut m = HashMap::with_capacity(doc.text_styles.len() + 1);
     for ts in doc.text_styles.iter() {
         m.insert(
             ts.name.to_ascii_lowercase(),
             (ts.font_file.clone(), ts.big_font_file.clone()),
         );
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut m);
     m
 }
 
@@ -2838,6 +2839,69 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
     }
 
+    fn emit_filled_contours(
+        &mut self,
+        prim: &RichPrimitive,
+        contours: &[Vec<[f64; 2]>],
+        fill_rule: RichFillRule,
+        use_fill_palette: bool,
+        alpha_override: Option<u8>,
+        gradient: Option<&GradientFillMeta>,
+        style: &StyleEntry,
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let contours = canonical
+            .as_deref()
+            .filter(|rings| !rings.is_empty())
+            .unwrap_or(contours);
+        let rgb = if use_fill_palette {
+            self.lut.resolve_fill_resolved(style.color)
+        } else {
+            self.lut.resolve_resolved(style.color)
+        };
+        self.fill_contours(
+            contours,
+            (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
+            BlendMode::SourceOver,
+            fill_rule,
+            gradient,
+            clip_mask,
+        );
+    }
+
+    fn emit_wipeout_mask(
+        &mut self,
+        prim: &RichPrimitive,
+        polygon: &[[f64; 2]],
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let polygon = canonical
+            .as_deref()
+            .and_then(|rings| rings.first())
+            .map_or(polygon, Vec::as_slice);
+        let (rgba, blend_mode) = if self.transparent_bg {
+            ((0, 0, 0, 255), BlendMode::DestinationOut)
+        } else if self.lut.theme == ThemeMode::Dark {
+            ((0, 0, 0, 255), BlendMode::SourceOver)
+        } else {
+            ((255, 255, 255, 255), BlendMode::SourceOver)
+        };
+        self.fill_contours(
+            std::slice::from_ref(&polygon.to_vec()),
+            rgba,
+            blend_mode,
+            RichFillRule::EvenOdd,
+            None,
+            clip_mask,
+        );
+    }
+
     pub(crate) fn emit_primitive(
         &mut self,
         prim: &RichPrimitive,
@@ -2992,40 +3056,18 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 alpha_override,
                 gradient,
                 ..
-            } => {
-                let rgb = if *use_fill_palette {
-                    self.lut.resolve_fill_resolved(style.color)
-                } else {
-                    self.lut.resolve_resolved(style.color)
-                };
-                let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(
-                    contours,
-                    (rgb.0, rgb.1, rgb.2, alpha),
-                    BlendMode::SourceOver,
-                    *fill_rule,
-                    gradient.as_deref(),
-                    clip_mask,
-                );
-            }
+            } => self.emit_filled_contours(
+                prim,
+                contours,
+                *fill_rule,
+                *use_fill_palette,
+                *alpha_override,
+                gradient.as_deref(),
+                style,
+                clip_mask,
+            ),
             RichPrimitive::WipeoutMask { polygon, .. } => {
-                // A transparent tile has no background color to paint over
-                // previous entities. Remove their covered pixels instead.
-                let (rgba, blend_mode) = if self.transparent_bg {
-                    ((0, 0, 0, 255), BlendMode::DestinationOut)
-                } else if self.lut.theme == ThemeMode::Dark {
-                    ((0, 0, 0, 255), BlendMode::SourceOver)
-                } else {
-                    ((255, 255, 255, 255), BlendMode::SourceOver)
-                };
-                self.fill_contours(
-                    std::slice::from_ref(polygon),
-                    rgba,
-                    blend_mode,
-                    RichFillRule::EvenOdd,
-                    None,
-                    clip_mask,
-                );
+                self.emit_wipeout_mask(prim, polygon, clip_mask);
             }
             RichPrimitive::RasterQuad(rq) => {
                 self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);
@@ -4123,16 +4165,11 @@ fn compute_scene_and_target_bboxes(
     Ok((scene_bbox, target_bbox))
 }
 
-fn resolve_initial_fallback_reason(
-    probe: &crate::ProbeInfo,
-    has_underlay: bool,
-) -> Option<String> {
+fn resolve_initial_fallback_reason(probe: &crate::ProbeInfo) -> Option<String> {
     if probe.tianzheng_suspected {
         Some("tianzheng_suspected".to_string())
     } else if probe.unknown_entities > 0 {
         Some(format!("unknown_entities={}", probe.unknown_entities))
-    } else if has_underlay {
-        Some("unsupported_UNDERLAY".to_string())
     } else {
         None
     }
@@ -4311,7 +4348,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
 fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
         DrawingFiles { path, shx_dir: opts.shx_dir },
@@ -4319,9 +4356,11 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         opts.auto_rotate,
         opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
-    let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
+    let initial_fallback = resolve_initial_fallback_reason(&probe);
 
     crate::error_classify::validate_theme_typed(opts.theme)?;
     let theme_mode = ThemeMode::parse(opts.theme);
@@ -4409,6 +4448,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -4634,10 +4674,25 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn text_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.big_font_file = "gbcbig.shx".to_string();
+        }
+        let m = build_text_style_font_map(&doc);
+        let want = ("tssdeng.shx".to_string(), "gbcbig.shx".to_string());
+        assert_eq!(m.get(""), Some(&want));
+        assert_eq!(m.get("standard"), Some(&want));
+        assert_eq!(crate::inspect_engine::resolve_primary_style_font(&m, ""), "tssdeng.shx");
+    }
 
     #[test]
     fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {

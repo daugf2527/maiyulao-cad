@@ -730,16 +730,19 @@ pub fn resolve_m_per_cad_with_scene_evidence(
     samples: &[DimScaleSample],
     fallback_calibrated: Option<&CalibratedScale>,
     evidence: &SceneScaleEvidence,
-) -> (
-    Option<f64>,
-    Option<CalibratedScale>,
-    String,
-    Option<String>,
-    bool,
-) {
+) -> crate::scale_metrics::ScaleResolution {
+    // Include scene-only evidence (NTS, graphic bars and overrides) before applying the guard.
+    if let (None, Some(factor)) = (explicit_to_m, scale_arg) {
+        let baseline = resolve_m_per_cad_with_scene_evidence(
+            None, None, header_insunits, header_to_m, raw_unit_mismatch, declared_unit_vote,
+            samples, fallback_calibrated, evidence,
+        );
+        return crate::scale_metrics::with_manual_scale(
+            baseline, factor, header_to_m, raw_unit_mismatch, declared_unit_vote,
+        );
+    }
     // Rule 0: Explicit NTS sheet with zero calibrating dims & no graphic scale bar abstains cleanly.
     if explicit_to_m.is_none()
-        && scale_arg.is_none()
         && evidence.is_nts
         && samples.is_empty()
         && evidence.graphic_scale_bar.is_none()
@@ -766,7 +769,7 @@ pub fn resolve_m_per_cad_with_scene_evidence(
             fallback_calibrated,
         );
 
-    if explicit_to_m.is_some() || scale_arg.is_some() {
+    if explicit_to_m.is_some() {
         return (resolved, cal_opt, source, reason, emit_warn);
     }
 
@@ -1294,6 +1297,54 @@ mod tests {
             (1000.0, 50.0), (2000.0, 100.0), (3000.0, 150.0),
         ];
         assert!(detect_override_dim_consensus(&split).is_none());
+    }
+
+    #[test]
+    fn manual_scale_respects_dimension_and_scene_evidence() {
+        let vote = DeclaredUnitVote::Unspecified;
+        let dim = |m| DimScaleSample {
+            bbox: [0.0; 4],
+            dimlfac: 1.0,
+            dimpost_unit_to_m: Some(m),
+            explicit_m_per_cad: None,
+        };
+        let samples = [dim(0.001), dim(0.01)];
+        let (m, _, _, reason, warn) = crate::resolve_m_per_cad_with_vote(
+            None, Some(1.0), 5, Some(0.01), None, &vote, &samples, None,
+        );
+        assert!(m.is_none() && warn);
+        assert_eq!(reason.as_deref(), Some("mixed_dimpost_units"));
+
+        let bar = SceneScaleEvidence {
+            graphic_scale_bar: Some(GraphicScaleBarVote {
+                m_per_cad: 0.001, tick_count: 5, max_dev: 0.0,
+            }),
+            ..Default::default()
+        };
+        let resolve = |scale| resolve_m_per_cad_with_scene_evidence(
+            None, Some(scale), 5, Some(0.01), None, &vote, &[], None, &bar,
+        );
+        let (m, _, source, _, _) = resolve(1.0);
+        assert_eq!(m, Some(0.001));
+        assert_eq!(source, "graphic_scale_bar");
+        let (m, _, _, reason, _) = resolve(2.0);
+        assert!(m.is_none());
+        assert_eq!(reason.as_deref(), Some("manual_scale_requires_explicit_unit"));
+    }
+
+    #[test]
+    fn manual_scale_guard_allows_only_identity_or_the_header() {
+        use crate::scale_metrics::manual_scale_stacks;
+        let mm = Some(0.001);
+        // Identity never stacks, whatever the competing conversion is.
+        assert!(!manual_scale_stacks(1.0, 0.05, mm));
+        // The declared header is the base the factor multiplies.
+        assert!(!manual_scale_stacks(2.0, 0.001, mm));
+        // A DIMLFAC=50 zone or a cm note would apply the drawing scale twice.
+        assert!(manual_scale_stacks(2.0, 0.05, mm));
+        assert!(manual_scale_stacks(0.5, 0.01, mm));
+        // Without a header every conversion is independent of the factor.
+        assert!(manual_scale_stacks(2.0, 0.001, None));
     }
 
     #[test]

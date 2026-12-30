@@ -8,11 +8,12 @@ use crate::dimensions_scale::{
 };
 use crate::geometry_core::{
     attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
-    mtext_value_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
+    checked_mtext_value_corners_2d, proxy_text_etype, text_visual_corners_2d_with_font,
     visual_corners_aabb_xf, TextItem, TextSource,
 };
 use crate::scene_ir::SceneMat2D;
 use crate::text_decode::text_anchor_ocs;
+use cad_kernel::mat2d::effective_text_height_wcs;
 
 pub(crate) struct EntityStyleMeta {
     pub layer: String,
@@ -54,11 +55,15 @@ pub(crate) fn extract_text_entity(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     let sfont = ctx.primary_decode_font(&t.style);
     let txt = ctx
         .decode_ctx
-        .resolve_entity_field_text(ctx.doc, t.common.xdictionary_handle, sfont)
+        .resolve_entity_field_text(
+            ctx.doc,
+            t.common.xdictionary_handle,
+            sfont,
+            crate::decode_ctx::HostTextSyntax::SingleLine,
+        )
         .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
         .trim()
         .to_string();
@@ -91,7 +96,12 @@ pub(crate) fn extract_text_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(t.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            t.normal,
+            t.rotation,
+            t.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
@@ -103,20 +113,24 @@ pub(crate) fn extract_mtext_entity(
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
-) {
-    let sc = placement.mat.scale_est();
+) -> Result<(), crate::CadError> {
     let sfont = ctx.primary_decode_font(&m.style);
-    let field = ctx.decode_ctx.resolve_entity_field_text(ctx.doc, m.common.xdictionary_handle, sfont);
+    let field = ctx.decode_ctx.resolve_entity_field_text(
+        ctx.doc,
+        m.common.xdictionary_handle,
+        sfont,
+        crate::decode_ctx::HostTextSyntax::MText,
+    );
     let linked_columns = &ctx.blk_bboxes.linked_columns;
     let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx, linked_columns };
-    let corners = mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont);
+    let corners = checked_mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont)?;
     let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
     if txt.is_empty() {
-        return;
+        return Ok(());
     }
     let (wx, wy) = placement.mat.apply(m.insertion_point.x, m.insertion_point.y);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let (cox, coy) = corners.map_or((m.insertion_point.x, m.insertion_point.y), |[a, _, c, _]| {
@@ -141,10 +155,17 @@ pub(crate) fn extract_mtext_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(m.height * sc),
+        // MTEXT direction is resolved to WCS, the same input scene IR uses.
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            acadrust::types::Vector3::UNIT_Z,
+            cad_kernel::mtext_rotation(m),
+            m.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
+    Ok(())
 }
 
 pub(crate) fn extract_attrib_entity(
@@ -154,7 +175,6 @@ pub(crate) fn extract_attrib_entity(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     if att.flags.invisible || att.common.invisible {
         return;
     }
@@ -191,7 +211,12 @@ pub(crate) fn extract_attrib_entity(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(att.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            att.normal,
+            att.rotation,
+            att.height,
+        )),
         handle: att_h,
         visual_bbox: vb,
     });
@@ -219,16 +244,20 @@ pub(crate) fn extract_block_const_attdef(
     if txt.is_empty() {
         return;
     }
-    let (ox, oy) = ocs_xy(
-        attdef.normal.z,
+    // ATTDEF group code 10 lives in the entity's own OCS: map it with the full Arbitrary Axis
+    // normal and its z (elevation), the same path query/scene_ir and the title-block join use.
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+        attdef.normal,
         attdef.insertion_point.x,
         attdef.insertion_point.y,
+        attdef.insertion_point.z,
     );
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
         return;
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+    // Keep the approximate axis-aligned box separate from the reported glyph height.
     let h_w = (attdef.height * sc).abs();
     let est_w = estimate_cad_text_width(&txt, h_w.max(1e-4), attdef.width_factor.abs().max(0.1));
     let vb = Some([rx, ry, rx + est_w.max(h_w * 0.5), ry + h_w.max(1e-4)]);
@@ -242,7 +271,12 @@ pub(crate) fn extract_block_const_attdef(
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
-        height: norm_coord(attdef.height * sc),
+        height: norm_coord(effective_text_height_wcs(
+            &placement.mat,
+            attdef.normal,
+            attdef.rotation,
+            attdef.height,
+        )),
         handle: meta.handle,
         visual_bbox: vb,
     });
@@ -350,7 +384,6 @@ fn emit_decoded_tarch_texts(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) -> bool {
-    let sc = placement.mat.scale_est();
     // `DocViewContext`/`EntityPlacement` do not carry the active space flag yet; use
     // Model-space scaling until callers plumb `is_paper` through `walk_bridge`.
     let renderable = dec.renderable(ctx.doc.header.dim_scale, false);
@@ -371,7 +404,13 @@ fn emit_decoded_tarch_texts(
             continue;
         }
         let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-        let world_h = span.height * sc;
+        // Same baseline as `rot`, so height agrees with it under a nonuniform INSERT (#1057).
+        let world_h = effective_text_height_wcs(
+            &placement.mat,
+            acadrust::types::Vector3::UNIT_Z,
+            span.rotation_rad,
+            span.height,
+        );
         let est_w = estimate_cad_text_width(txt, world_h.abs().max(1e-3), 0.85);
         let rot =
             cad_kernel::mat2d::effective_text_rotation_rad(&placement.mat, 1.0, span.rotation_rad);
@@ -406,58 +445,48 @@ pub(crate) fn extract_block_proxy_or_tarch(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    let sc = placement.mat.scale_est();
     let decoded_tarch =
         crate::protocol::decode_single_custom_dxf_entity_scaled(be, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(be, &ctx.decode_ctx);
-    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
-        !p.is_placeholder
-            && p.texts.iter().any(|(_, _, _, raw_txt)| {
-                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
-                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
-            })
-    });
-    if !has_real_proxy_texts {
+    // Render and scene IR admit proxy texts by this same rule.
+    let annotations = pf
+        .as_ref()
+        .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
+        .unwrap_or_default();
+    if annotations.texts.is_empty() {
         if let Some(dec) = decoded_tarch.as_ref() {
             if emit_decoded_tarch_texts(ctx, dec, meta, placement, target) {
                 return;
             }
         }
     }
-
-    if let Some(pf) = pf {
-        if !pf.is_placeholder {
-            let p_etype = proxy_text_etype(&pf.class_name);
-            for (tx, ty, th, raw_txt) in pf.texts {
-                let txt = ctx.decode_ctx.strip_mtext(&raw_txt, "");
-                if txt.is_empty() {
-                    continue;
-                }
-                if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    target.proxy_banners_filtered.record(decoded_tarch.is_some());
-                    continue;
-                }
-                let (wx, wy) = placement.mat.apply(tx, ty);
-                if !wx.is_finite() || !wy.is_finite() || !placement.in_clip(wx, wy) {
-                    continue;
-                }
-                let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                target.texts.push(TextItem {
-                    x: norm_coord(rx),
-                    y: norm_coord(ry),
-                    cx: norm_coord(rx),
-                    cy: norm_coord(ry),
-                    text: txt,
-                    etype: p_etype.to_string(),
-                    layer: meta.layer.clone(),
-                    aci: meta.aci,
-                    rgb: meta.rgb,
-                    height: norm_coord((th * sc).abs()),
-                    handle: meta.handle.clone(),
-                    visual_bbox: None,
-                });
-            }
+    for _ in 0..annotations.banners_filtered {
+        target.proxy_banners_filtered.record(decoded_tarch.is_some());
+    }
+    let Some(pf) = pf else {
+        return;
+    };
+    let p_etype = proxy_text_etype(&pf.class_name);
+    for ann in annotations.texts {
+        let [wx, wy] = ann.anchor_world;
+        if !placement.in_clip(wx, wy) {
+            continue;
         }
+        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+        target.texts.push(TextItem {
+            x: norm_coord(rx),
+            y: norm_coord(ry),
+            cx: norm_coord(rx),
+            cy: norm_coord(ry),
+            text: ann.text,
+            etype: p_etype.to_string(),
+            layer: meta.layer.clone(),
+            aci: meta.aci,
+            rgb: meta.rgb,
+            height: norm_coord(ann.height_world),
+            handle: meta.handle.clone(),
+            visual_bbox: None,
+        });
     }
 }
 
@@ -535,7 +564,6 @@ pub(crate) fn extract_top_proxy_or_tarch(
     h_hex_str: &str,
     accum: &mut ExtractionAccum,
 ) {
-    let sc = placement.mat.scale_est();
     let is_unknown = matches!(e, EntityType::Unknown(_));
     let is_opaque_proxy = is_unknown
         || matches!(
@@ -546,14 +574,12 @@ pub(crate) fn extract_top_proxy_or_tarch(
     let decoded_tarch =
         crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
     let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
-    let has_real_proxy_texts = pf.as_ref().is_some_and(|p| {
-        !p.is_placeholder
-            && p.texts.iter().any(|(_, _, _, raw_txt)| {
-                let t = ctx.decode_ctx.strip_mtext(raw_txt, "");
-                !t.is_empty() && !ctx.proxy_banners.is_proxy_banner(&t, &p.class_name)
-            })
-    });
-    if !has_real_proxy_texts {
+    // Render and scene IR admit proxy texts by this same rule.
+    let annotations = pf
+        .as_ref()
+        .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
+        .unwrap_or_default();
+    if annotations.texts.is_empty() {
         if let Some(dec) = decoded_tarch.as_ref() {
             let mut target = TextExtractTarget {
                 texts: &mut accum.texts,
@@ -593,32 +619,24 @@ pub(crate) fn extract_top_proxy_or_tarch(
             if is_unknown {
                 accum.unknown_decoded_count += 1;
             }
+            for _ in 0..annotations.banners_filtered {
+                accum.proxy_banners_filtered.record(decoded_tarch.is_some());
+            }
             let p_etype = proxy_text_etype(&pf.class_name);
-            for (tx, ty, th, raw_txt) in pf.texts {
-                let txt = ctx.decode_ctx.strip_mtext(&raw_txt, "");
-                if txt.is_empty() || !tx.is_finite() || !ty.is_finite() {
-                    continue;
-                }
-                if ctx.proxy_banners.is_proxy_banner(&txt, &pf.class_name) {
-                    accum.proxy_banners_filtered.record(decoded_tarch.is_some());
-                    continue;
-                }
-                let (wx, wy) = placement.mat.apply(tx, ty);
-                if !wx.is_finite() || !wy.is_finite() {
-                    continue;
-                }
+            for ann in annotations.texts {
+                let [wx, wy] = ann.anchor_world;
                 let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
                 accum.texts.push(TextItem {
                     x: norm_coord(rx),
                     y: norm_coord(ry),
                     cx: norm_coord(rx),
                     cy: norm_coord(ry),
-                    text: txt,
+                    text: ann.text,
                     etype: p_etype.to_string(),
                     layer: meta.layer.clone(),
                     aci: meta.aci,
                     rgb: meta.rgb,
-                    height: norm_coord((th * sc).abs()),
+                    height: norm_coord(ann.height_world),
                     handle: Some(h_hex_str.to_string()),
                     visual_bbox: None,
                 });

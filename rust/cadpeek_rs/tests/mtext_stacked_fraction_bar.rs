@@ -445,6 +445,7 @@ fn dimfrac_dimensions_draw_fraction_bars_and_keep_bounds_consistent() {
                 linked_columns: &cad_scene_ir::mtext_layout::LinkedColumnWidths::new(),
             },
         )
+        .expect("complete layout")
         .expect("mtext visual corners");
         for (cx, cy) in corners {
             assert!(

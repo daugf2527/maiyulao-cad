@@ -6,6 +6,7 @@
 use super::*;
 use crate::entity_geom::shape::shape_bounds;
 use crate::explode::LocalGeometry;
+use cad_kernel::mat2d::effective_text_height_wcs;
 
 mod underlay;
 pub(super) use underlay::{split_reasons, unknown_extents_reason};
@@ -44,6 +45,17 @@ pub(super) struct LeafVisitCtx<'b> {
 }
 
 impl<'a> BuildCtx<'a> {
+    /// A visitor returns no box on failure, but its scene must not be published.
+    pub(super) fn require_layout<T>(&mut self, result: Result<T, crate::CadError>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.layout_status = Err(error);
+                None
+            }
+        }
+    }
+
     pub(super) fn resolve_entity_line_style(
         &mut self,
         common: &EntityCommon,
@@ -241,31 +253,59 @@ impl<'a> BuildCtx<'a> {
         hx: &acadrust::entities::Helix,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
+        use std::f64::consts::TAU;
+        const MAX_SEGMENTS: usize = 512;
+        const PER_TURN: usize = 24;
+
         let mut local = crate::curves::eval_spline_2d(&hx.spline);
-        if local.len() < 2 && hx.radius.abs() > 1e-12 {
-            let turns = hx.turns.abs().clamp(0.25, 64.0);
-            let steps = ((turns * 24.0).round() as usize).clamp(16, 512);
-            let r0 = (hx.start_point.x - hx.axis_base_point.x)
-                .hypot(hx.start_point.y - hx.axis_base_point.y)
-                .max(1e-12);
+        let mut representation = Representation::SampledHelix;
+        let mut arc = None;
+        if local.len() < 2 {
+            let turns = hx.turns.abs();
             let r1 = hx.radius.abs();
-            let a0 = (hx.start_point.y - hx.axis_base_point.y)
-                .atan2(hx.start_point.x - hx.axis_base_point.x);
-            let dir = if hx.handedness { 1.0 } else { -1.0 };
+            let sweep = if hx.handedness { TAU * turns } else { -TAU * turns };
+            if turns == 0. || !sweep.is_finite() || !r1.is_finite() || r1 == 0. {
+                *self.projection_errors.entry("helix_invalid_parameters").or_default() += 1;
+                return None;
+            }
+            let requested = (turns * PER_TURN as f64).ceil() as usize;
+            let steps = requested.clamp(16, MAX_SEGMENTS);
+            let sampling_limited = requested > steps;
+            if sampling_limited {
+                *self.projection_errors.entry("helix_sampling_budget").or_default() += 1;
+            }
+            representation = Representation::HelixFallback { sampling_limited };
+            let (cx, cy) = (hx.axis_base_point.x, hx.axis_base_point.y);
+            let (dx, dy) = (hx.start_point.x - cx, hx.start_point.y - cy);
+            let r0 = dx.hypot(dy);
+            let a0 = dy.atan2(dx);
+            // Keep the full sweep for metrics, including non-uniform INSERT transforms.
+            if (r0 - r1).abs() <= f64::EPSILON * r0.max(r1) * 16. {
+                arc = Some(crate::transform::ProjectedArc {
+                    center: leaf.mat.apply(cx, cy),
+                    u: leaf.mat.apply_vec(r0, 0.),
+                    v: leaf.mat.apply_vec(0., r0),
+                    start: a0,
+                    sweep,
+                });
+            }
             local = (0..=steps)
                 .map(|i| {
-                    let t = i as f64 / steps as f64;
-                    let r = r0 + (r1 - r0) * t;
-                    let ang = a0 + dir * t * turns * std::f64::consts::TAU;
-                    (
-                        hx.axis_base_point.x + r * ang.cos(),
-                        hx.axis_base_point.y + r * ang.sin(),
-                    )
+                    // Reserve one complete turn when downsampling. Otherwise a whole
+                    // number of turns per step can collapse every sample to one point.
+                    let phase = if !sampling_limited {
+                        turns * (i as f64 / steps as f64)
+                    } else if i <= PER_TURN {
+                        i as f64 / PER_TURN as f64
+                    } else {
+                        let f = (i - PER_TURN) as f64 / (steps - PER_TURN) as f64;
+                        1. + (turns - 1.) * f
+                    };
+                    let r = r0 + (r1 - r0) * (phase / turns);
+                    let ang = a0 + sweep.signum() * TAU * phase.fract();
+                    (cx + r * ang.cos(), cy + r * ang.sin())
                 })
                 .collect();
-        }
-        if local.len() < 2 {
-            return None;
         }
         let pts: Vec<[f64; 2]> = local
             .into_iter()
@@ -274,11 +314,15 @@ impl<'a> BuildCtx<'a> {
                 [wx, wy]
             })
             .collect();
-        let bbox = bbox_from_points(&pts)?;
-        let len = polyline_perimeter(&pts, false);
+        let (bbox, len) = if let Some(arc) = arc {
+            let (x0, y0, x1, y1) = arc.bbox()?;
+            ([x0, y0, x1, y1], ArcMetric::xy(arc.u, arc.v).length(arc.start, arc.sweep))
+        } else {
+            (bbox_from_points(&pts)?, polyline_perimeter(&pts, false))
+        };
         self.push_entity(
             SceneEntity {
-                representation: Representation::SampledHelix,
+                representation,
                 handle: leaf.handle,
                 handle_hex: leaf.handle_hex,
                 etype: "HELIX".to_string(),
@@ -341,7 +385,12 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(&self.text_tables.style_fonts, &t.style);
         let txt = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, t.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                t.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::SingleLine,
+            )
             .filter(|s| s != "####")
             .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
         if txt.is_empty() {
@@ -353,7 +402,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, t.normal, t.rotation);
-        let h = (t.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = effective_text_height_wcs(&leaf.mat, t.normal, t.rotation, t.height);
         let bbox = crate::text_visual_corners_2d_with_font(t, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -403,11 +452,16 @@ impl<'a> BuildCtx<'a> {
         let font = resolve_style_font(&self.text_tables.style_fonts, &m.style);
         let field = self
             .decode_ctx
-            .resolve_entity_field_text(self.doc, m.common.xdictionary_handle, font)
+            .resolve_entity_field_text(
+                self.doc,
+                m.common.xdictionary_handle,
+                font,
+                crate::decode_ctx::HostTextSyntax::MText,
+            )
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
         let source = self.text_source();
-        let bounds = crate::mtext_value_corners_2d(m, value, source, font);
+        let bounds = self.require_layout(crate::checked_mtext_value_corners_2d(m, value, source, font))?;
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
             return None;
@@ -424,7 +478,12 @@ impl<'a> BuildCtx<'a> {
             acadrust::Vector3::UNIT_Z,
             crate::mtext_layout::mtext_rotation(m),
         );
-        let h = (m.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = effective_text_height_wcs(
+            &leaf.mat,
+            acadrust::Vector3::UNIT_Z,
+            crate::mtext_layout::mtext_rotation(m),
+            m.height,
+        );
         let _ = AttachmentPoint::MiddleCenter;
         let bbox = bounds
             .and_then(|corners| {
@@ -483,7 +542,7 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let rot_rad = effective_text_rotation_wcs_rad(&leaf.mat, att.normal, att.rotation);
-        let h = (att.height.abs() * leaf.mat.scale_est()).max(0.0);
+        let h = effective_text_height_wcs(&leaf.mat, att.normal, att.rotation, att.height);
         let bbox = crate::attrib_visual_corners_2d_with_font(att, &self.decode_ctx, font)
             .and_then(|corners| {
                 let wpts: Vec<[f64; 2]> = corners
@@ -544,12 +603,14 @@ impl<'a> BuildCtx<'a> {
             attdef.insertion_point.z,
         );
         let (wx, wy) = leaf.mat.apply(ox, oy);
-        let h = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
-        let h_eff = h.max(1e-12);
+        // Keep the approximate axis-aligned box separate from the reported glyph height.
+        let box_height = attdef.height.abs() * leaf.mat.scale_est().max(1e-9);
+        let h_eff = box_height.max(1e-12);
         let w = cad_kernel::estimate_cad_text_width(&txt, h_eff, attdef.width_factor.abs().max(0.1));
-        let bbox = [wx, wy, wx + w.max(h * 0.5), wy + h_eff];
+        let bbox = [wx, wy, wx + w.max(box_height * 0.5), wy + h_eff];
         let attdef_rot_deg =
             effective_text_rotation_wcs_rad(&leaf.mat, attdef.normal, attdef.rotation).to_degrees();
+        let h = effective_text_height_wcs(&leaf.mat, attdef.normal, attdef.rotation, attdef.height);
         self.push_entity(
             SceneEntity {
                 representation: Representation::TextAnchor,
@@ -581,20 +642,34 @@ impl<'a> BuildCtx<'a> {
     ) -> Option<[f64; 4]> {
         let fonts = &self.text_tables.shape_fonts;
         let drawn = shape_bounds(self.doc, shp, fonts, |x, y| leaf.mat.apply(x, y)).map(<[f64; 4]>::from);
-        let bbox = drawn.unwrap_or_else(|| {
-            let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                shp.normal,
-                shp.insertion_point.x,
-                shp.insertion_point.y,
-                shp.insertion_point.z,
-            );
-            let (wx, wy) = leaf.mat.apply(ox, oy);
-            let sz = shp.size.abs() * leaf.mat.scale_est().max(1e-9);
-            let r = (sz * 0.5).max(1e-12);
-            [wx - r, wy - r, wx + r, wy + r]
-        });
-        let [cx, cy] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
-        let pts = vec![[cx, bbox[1]], [bbox[2], cy], [cx, bbox[3]], [bbox[0], cy]];
+        let (bbox, pts) = match drawn {
+            Some(bbox) => {
+                let [cx, cy] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+                (bbox, vec![[cx, bbox[1]], [bbox[2], cy], [cx, bbox[3]], [bbox[0], cy]])
+            }
+            None => {
+                let r = (shp.size.abs() * 0.5).max(1e-12);
+                let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
+                    .into_iter()
+                    .map(|[dx, dy]| {
+                        let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                            shp.normal,
+                            shp.insertion_point.x + dx,
+                            shp.insertion_point.y + dy,
+                            shp.insertion_point.z,
+                        );
+                        leaf.mat.apply(wx, wy).into()
+                    })
+                    .collect();
+                let bbox = [
+                    pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                    pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+                    pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+                    pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+                ];
+                (bbox, pts)
+            }
+        };
         let lbl = shp.shape_name.trim();
         self.push_entity(
             SceneEntity {
@@ -1036,7 +1111,6 @@ impl<'a> BuildCtx<'a> {
                 && renderable.texts.len() == 1;
             let is_dim = dec.dimension_chain().is_some()
                 || matches!(dec.kind, crate::protocol::CustomEntityKind::Dimension);
-            let scale_est = leaf.mat.scale_est().max(1e-9);
             for (t_idx, span) in renderable.texts.iter().enumerate() {
                 let txt = span.text.trim();
                 if txt.is_empty()
@@ -1052,7 +1126,14 @@ impl<'a> BuildCtx<'a> {
                 if !wx.is_finite() || !wy.is_finite() {
                     continue;
                 }
-                let h = (span.height * scale_est).max(0.0);
+                // Same baseline as the rotation below, so height and bbox agree under a
+                // nonuniform INSERT (#1057).
+                let h = effective_text_height_wcs(
+                    &leaf.mat,
+                    acadrust::Vector3::UNIT_Z,
+                    span.rotation_rad,
+                    span.height,
+                );
                 let base_rot =
                     cad_kernel::mat2d::effective_text_rotation_rad(&leaf.mat, 1.0, span.rotation_rad);
                 let rot_rad = if is_dim {
@@ -1139,26 +1220,19 @@ impl<'a> BuildCtx<'a> {
             }
         }
         let p_text_etype = crate::proxy_text_etype(&pf.class_name);
-        for (t_idx, (tx, ty, th, raw_txt)) in pf.texts.iter().enumerate() {
-            let clean = self.decode_ctx.strip_mtext(raw_txt, "");
-            if clean.is_empty()
-                || !tx.is_finite()
-                || !ty.is_finite()
-                || self.proxy_banners.is_proxy_banner(&clean, &pf.class_name)
-            {
-                continue;
-            }
-            let (wx, wy) = leaf.mat.apply(*tx, *ty);
-            if !wx.is_finite() || !wy.is_finite() {
-                continue;
-            }
-            let h = (th.abs() * leaf.mat.scale_est()).max(0.0);
-            let h_eff = h.max(1e-12);
-            let est_w = cad_kernel::estimate_cad_text_width(&clean, h_eff, 0.85).max(h * 0.25);
-            let tb = [wx, wy, wx + est_w, wy + h_eff];
+        // Render and inspect admit proxy texts by this same rule.
+        let annotations = pf.annotations(&leaf.mat, &self.decode_ctx, &self.proxy_banners);
+        for ann in annotations.texts {
+            let (tb, _) = custom_span_bbox_and_anchors(
+                &ann.text,
+                ann.anchor_world,
+                ann.height_world,
+                ann.rotation_rad,
+                (0.0, 0.0),
+            );
             res.bbox = merge_bbox_opt(res.bbox, Some(tb));
             res.emitted_texts = true;
-            let raw_text = raw_text_if_formatted(raw_txt, &clean);
+            let raw_text = raw_text_if_formatted(&pf.texts[ann.index].3, &ann.text);
             self.push_entity(
                 SceneEntity {
                     representation: Representation::ProxyText,
@@ -1168,16 +1242,16 @@ impl<'a> BuildCtx<'a> {
                     layer: leaf.layer.clone(),
                     space: leaf.space.to_string(),
                     block_path: Arc::clone(leaf.block_path),
-                    sub_id: Some(format!("t{t_idx}")),
+                    sub_id: Some(format!("t{}", ann.index)),
                     bbox: tb,
-                    text: Some(clean),
+                    text: Some(ann.text),
                     raw_text,
-                    points: vec![[wx, wy]],
+                    points: vec![ann.anchor_world],
                     length: 0.0,
                     area: 0.0,
                     closed: false,
-                    height: h,
-                    rotation_deg: 0.0,
+                    height: ann.height_world,
+                    rotation_deg: ann.rotation_rad.to_degrees(),
                     ..Default::default()
                 },
                 leaf.clips,
@@ -1652,12 +1726,14 @@ mod tests {
             depth_truncated_count: 0,
             cycle_refs_count: 0,
             invalid_entities_skipped: 0,
+            invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: BTreeMap::new(),
             missing_xrefs_count: 0,
             missing_xref_blocks: Vec::new(),
             spline_errors: Default::default(),
             projection_errors: Default::default(),
+            layout_status: Ok(()),
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
@@ -1783,5 +1859,79 @@ mod tests {
         // A leaf outside the native model space never inherits model identity by label.
         assert_eq!(fallback_height("模型", true, "Model"), 3.5);
         assert_eq!(fallback_height("模型", true, "模型:VP2"), 3.5);
+    }
+
+    #[test]
+    fn shape_in_scaled_insert_applies_scale_once() {
+        use acadrust::entities::{Insert, Shape};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        for (normal, scale, expected_bbox) in [
+            (Vector3::new(0.0, 0.0, 1.0), 3.0, [15.0, 45.0, 45.0, 75.0]),
+            (Vector3::new(0.0, 0.0, -1.0), 2.0, [-30.0, 30.0, -10.0, 50.0]),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut block = BlockRecord::new("SHP_BLK");
+            block.handle = doc.allocate_handle();
+            let mut shp = Shape::new();
+            shp.common.owner_handle = block.handle;
+            shp.insertion_point = Vector3::new(10.0, 20.0, 0.0);
+            shp.size = 10.0;
+            shp.normal = normal;
+            doc.block_records.add(block).unwrap();
+            doc.add_entity(EntityType::Shape(shp)).unwrap();
+
+            let mut ins = Insert::new("SHP_BLK", Vector3::new(0.0, 0.0, 0.0));
+            ins.set_x_scale(scale);
+            ins.set_y_scale(scale);
+            ins.set_z_scale(scale);
+            doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+            let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+            let row = scene.entities.iter().find(|e| e.etype == "SHAPE").unwrap();
+            for (got, want) in row.bbox.iter().zip(expected_bbox.iter()) {
+                assert!(
+                    (got - want).abs() < 1e-8,
+                    "normal={normal:?} scale={scale}: bbox {:?} vs expected {expected_bbox:?}",
+                    row.bbox
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod helix_tests {
+    use crate::scene_ir::build_normalized_scene;
+    use acadrust::{entities::Helix, CadDocument, EntityType, Vector3};
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn helix_fallback_preserves_sweep_and_limits_only_the_samples() {
+        for (turns, right) in [(0.1, true), (64., true), (100.25, false), (512., true)] {
+            let mut doc = CadDocument::new();
+            let mut helix = Helix::new();
+            helix.start_point = Vector3::new(10., 0., 0.);
+            helix.radius = 10.;
+            helix.turns = turns;
+            helix.handedness = right;
+            doc.add_entity(EntityType::Helix(Box::new(helix))).unwrap();
+            let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+            let row = scene.entities.iter().find(|e| e.etype == "HELIX").unwrap();
+            let angle = if right { TAU * turns } else { -TAU * turns };
+            assert!((row.length - 10. * angle.abs()).abs() < 1e-8, "{turns}: {}", row.length);
+            assert!(row.points.len() <= 513);
+            let last = row.points.last().unwrap();
+            assert!((last[0] - 10. * angle.cos()).abs() < 1e-8);
+            assert!((last[1] - 10. * angle.sin()).abs() < 1e-8);
+            let areas = scene.closed_loops_all();
+            let limited = turns >= 64.;
+            assert_eq!(areas.degraded_reasons.iter().any(|r| r == "helix_sampling_budget(1)"), limited);
+            if limited {
+                assert_ne!(areas.area_certainty, crate::scene_ir::AreaCertainty::Exact);
+                assert_eq!(row.bbox, [-10., -10., 10., 10.]);
+            }
+        }
     }
 }
