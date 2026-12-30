@@ -51,6 +51,44 @@ fn incomplete_mtext_is_rejected_before_spatial_filtering() {
     }
 }
 
+#[test]
+fn xref_limit_does_not_silently_drop_the_entire_attachment() {
+    use acadrust::{entities::{Insert, Text}, tables::BlockRecord};
+
+    let ws = hermetic_tempdir();
+    for runs in [8192, 8193] {
+        let mut child = CadDocument::new();
+        let label = Text::with_value("XREF_OK", Vector3::new(0., 10., 0.)).with_height(1.);
+        child.add_entity(EntityType::Text(label)).unwrap();
+        child.add_entity(EntityType::MText(Box::new(styled_label(runs)))).unwrap();
+        let name = format!("child-{runs}.dxf");
+        DxfWriter::new(&child).write_to_file(ws.path().join(&name)).unwrap();
+
+        let mut host = CadDocument::new();
+        let mut block = BlockRecord::new("CHILD");
+        block.flags.is_xref = true;
+        block.xref_path = name;
+        host.block_records.add(block).unwrap();
+        let insert = Insert::new("CHILD", Vector3::new(20., 0., 0.));
+        host.add_entity(EntityType::Insert(insert)).unwrap();
+        let path = ws.path().join(format!("host-{runs}.dxf"));
+        DxfWriter::new(&host).write_to_file(&path).unwrap();
+
+        for verb in ["query", "inspect"] {
+            let out = hermetic_cmd().arg(verb).arg(&path).arg("--json").output().unwrap();
+            let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+            if runs == 8192 {
+                assert!(out.status.success(), "{verb}");
+                let rows = if verb == "query" { &data["entities"] } else { &data["inspect"]["texts"] };
+                assert!(rows.as_array().unwrap().iter().any(|row| row["text"] == "XREF_OK"));
+            } else {
+                assert!(!out.status.success(), "{verb} silently accepted incomplete XREF");
+                assert_eq!(data["error_code"], "RESOURCE_LIMIT");
+            }
+        }
+    }
+}
+
 fn dimension_doc(runs: usize) -> CadDocument {
     use acadrust::entities::{Dimension, DimensionLinear, Line};
     use acadrust::tables::BlockRecord;
