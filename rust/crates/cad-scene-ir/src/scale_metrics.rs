@@ -1347,6 +1347,48 @@ pub fn area_m2_confidence_label(
     }
 }
 
+pub(crate) type ScaleResolution = (
+    Option<f64>,
+    Option<CalibratedScale>,
+    String,
+    Option<String>,
+    bool,
+);
+
+// The caller already scales geometry. Resolve all unit evidence first, then decide
+// whether the resulting conversion can safely be used on the scaled coordinates.
+pub(crate) fn with_manual_scale(
+    baseline: ScaleResolution,
+    factor: f64,
+    header: Option<f64>,
+    mismatch: Option<&UnitMismatchWarning>,
+    vote: &DeclaredUnitVote,
+) -> ScaleResolution {
+    let (resolved, cal, source, reason, warn) = baseline;
+    if reason.as_deref() == Some("no_calibrating_dimensions") {
+        if mismatch.is_some()
+            || matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        {
+            return (
+                None, cal, "uncalibrated".into(),
+                Some("unit_note_conflicts_with_insunits".into()), true,
+            );
+        }
+        // Preserve the existing header-only conversion when no other evidence applies.
+        let reason = header.is_none().then(|| "unitless_header_requires_explicit_unit".into());
+        return (header, cal, "explicit_override".into(), reason, false);
+    }
+    if factor != 1.0 && resolved.is_some_and(|m| {
+        header.is_none_or(|h| (m - h).abs() > h * (16.0 * f64::EPSILON))
+    }) {
+        return (
+            None, cal, "uncalibrated".into(),
+            Some("manual_scale_requires_explicit_unit".into()), false,
+        );
+    }
+    (resolved, cal, source, reason, warn)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_m_per_cad_with_vote(
     explicit_to_m: Option<f64>,
@@ -1357,13 +1399,14 @@ pub fn resolve_m_per_cad_with_vote(
     declared_unit_vote: &DeclaredUnitVote,
     samples: &[DimScaleSample],
     fallback_calibrated: Option<&CalibratedScale>,
-) -> (
-    Option<f64>,
-    Option<CalibratedScale>,
-    String,
-    Option<String>,
-    bool,
-) {
+) -> ScaleResolution {
+    if let (None, Some(factor)) = (explicit_to_m, scale_arg) {
+        let baseline = resolve_m_per_cad_with_vote(
+            None, None, header_insunits, header_to_m, raw_unit_mismatch, declared_unit_vote,
+            samples, fallback_calibrated,
+        );
+        return with_manual_scale(baseline, factor, header_to_m, raw_unit_mismatch, declared_unit_vote);
+    }
     let dimlfac_vals: Vec<f64> = samples.iter().map(|s| s.dimlfac).collect();
     let mut cal_opt = if !dimlfac_vals.is_empty() {
         compute_calibrated_scale_from_ratios(&dimlfac_vals)
@@ -1371,14 +1414,8 @@ pub fn resolve_m_per_cad_with_vote(
         fallback_calibrated.cloned()
     };
 
-    if explicit_to_m.is_some() || scale_arg.is_some() {
-        let m = explicit_to_m.or(header_to_m);
-        let reason = if m.is_none() {
-            Some("unitless_header_requires_explicit_unit".to_string())
-        } else {
-            None
-        };
-        return (m, cal_opt, "explicit_override".to_string(), reason, false);
+    if explicit_to_m.is_some() {
+        return (explicit_to_m, cal_opt, "explicit_override".into(), None, false);
     }
 
     if let Some(conflict_reason) = declared_unit_vote.conflict_reason() {
