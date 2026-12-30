@@ -210,21 +210,27 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     pts
 }
 
-/// Net area of the largest connected part of an overlay result, measured exactly like
-/// `BooleanPolygonsResult::area` (each exterior minus its own holes).
+/// Net area of the largest connected part of a `polygon_difference_components` result.
+///
+/// That producer already ranks its parts by net area (`cad_kernel::geom2d::shape_net_area` in
+/// its local frame), largest first, and `net_sample` and the published `vertices` take
+/// `polygons[0]` as the room's primary part. The gate measures that same part with the same
+/// function rather than re-ranking every part a second time in world coordinates.
 ///
 /// A room is a connected region, so the minimum room area is a per-part gate: disjoint parts
 /// that each fall short of it (the t x t wall flesh left at trimmed double-line wall junctions
 /// and outside corners, #1276) are not a room however many of them one face carries.
 fn largest_part_area(result: &BooleanPolygonsResult) -> f64 {
-    result
-        .polygons
-        .iter()
-        .map(|part| {
-            let holes: f64 = part.holes.iter().map(|hole| poly_signed_area(hole).abs()).sum();
-            (poly_signed_area(&part.exterior).abs() - holes).max(0.0)
-        })
-        .fold(0.0, f64::max)
+    match result.polygons.as_slice() {
+        [] => 0.0,
+        [_] => result.area,
+        [part, ..] => {
+            let rings: Vec<Vec<[f64; 2]>> = std::iter::once(part.exterior.clone())
+                .chain(part.holes.iter().cloned())
+                .collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
+        }
+    }
 }
 
 fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
@@ -4660,19 +4666,40 @@ mod tests {
 
     #[test]
     fn largest_part_area_measures_each_part_net_of_its_own_holes() {
-        let square = |x: f64, y: f64, s: f64| vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
         let empty = BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
         assert_eq!(largest_part_area(&empty), 0.);
-        let parts = BooleanPolygonsResult {
-            polygons: vec![
-                OverlayPolygon { exterior: square(0., 0., 1.), holes: Vec::new() },
-                OverlayPolygon { exterior: square(5., 0., 3.), holes: vec![square(6., 1., 1.)] },
-                OverlayPolygon { exterior: square(1e9, 1e9, 2.), holes: Vec::new() },
-            ],
-            area: 1. + 8. + 4.,
-            perimeter: 0.,
+        let part_area = |p: &OverlayPolygon| {
+            let rings: Vec<Vec<[f64; 2]>> =
+                std::iter::once(p.exterior.clone()).chain(p.holes.iter().cloned()).collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
         };
-        assert!((largest_part_area(&parts) - 8.).abs() < 1e-9);
+        // A 10 x 10 face cut by a vertical strip (x 2..3) and a horizontal strip (y 8..8.5,
+        // x 3..10), with a 1 x 1 shaft in the lower right part: three disjoint parts of
+        // 20, 7 * 8 - 1 = 55 and 7 * 1.5 = 10.5. The largest part is not the first drawn,
+        // carries a hole, and the gate must read it net of that hole at any world offset.
+        let face = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let v_strip = [[2., -1.], [3., -1.], [3., 11.], [2., 11.]];
+        let h_strip = [[2.5, 8.], [11., 8.], [11., 8.5], [2.5, 8.5]];
+        let shaft = [[5., 4.], [6., 4.], [6., 5.], [5., 5.]];
+        for offset in [0., 1e7, 1e9] {
+            let shift = |pts: [[f64; 2]; 4]| pts.map(|[x, y]| [x + offset, y + offset]);
+            let (face, v, h, s) = (shift(face), shift(v_strip), shift(h_strip), shift(shaft));
+            let net = polygon_difference_components(&face, &[&v, &h, &s], [offset, offset]);
+            assert_eq!(net.polygons.len(), 3, "offset={offset}: {:?}", net.polygons);
+            let largest = largest_part_area(&net);
+            assert!((largest - 55.).abs() < 1e-6, "offset={offset}: largest={largest}");
+            assert_eq!(net.polygons[0].holes.len(), 1, "offset={offset}");
+            for part in &net.polygons {
+                assert!(part_area(part) <= largest + 1e-9, "offset={offset}: {part:?}");
+            }
+            assert!((net.area - (20. + 55. + 10.5)).abs() < 1e-6, "offset={offset}: {}", net.area);
+            // One part: the gate is exactly the canonical net area, holes included.
+            let shell = shift([[0., 0.], [2., 0.], [2., 10.], [0., 10.]]);
+            let single = polygon_difference_components(&shell, &[&s], [offset, offset]);
+            assert_eq!(single.polygons.len(), 1);
+            assert_eq!(largest_part_area(&single), single.area);
+            assert!((single.area - 20.).abs() < 1e-6);
+        }
     }
 
     /// `rows` x `cols` bays with trimmed 240 mm double-line walls: one outer-skin ring and one
