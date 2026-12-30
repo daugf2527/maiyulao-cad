@@ -1,0 +1,17 @@
+$: object
+active_layout: string
+count_only: bool
+degraded: bool
+degraded_hints: array
+degraded_reasons: array
+doc_id: string
+group_by: string
+groups: array
+groups[].count: number
+groups[].layer: string
+groups[]: object
+ok: bool
+scope: string
+snapshot_version: string
+total: number
+truncated: bool
