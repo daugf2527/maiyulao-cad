@@ -13,7 +13,7 @@ fn rejects_crlf_and_nul_in_response_headers() {
     let bad_resp = HttpResponse {
         status: 200,
         headers: vec![("X-Bad".to_string(), "val\r\nSet-Cookie: evil=1".to_string())],
-        body: b"{}".to_vec(),
+        body: b"{}".to_vec().into(),
         close_connection: true,
     };
     assert!(write_http_response(&mut out, &bad_resp).is_err());

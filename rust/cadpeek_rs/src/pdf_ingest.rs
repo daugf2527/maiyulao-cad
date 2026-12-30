@@ -1213,7 +1213,8 @@ fn convert_subpaths(path: &BezPath, ctx: &SubpathCtx) -> Vec<RawGeom> {
             }
             // Fill implicitly closes every subpath. A short closing edge is still an
             // edge, even when much smaller than the curve flattening tolerance.
-            let mut pts = flatten_with_spacing(&bez, adaptive_flatten_tol(bb), 0.0);
+            let tol = crate::pdf_clip::fill_flatten_tol(bez.elements(), adaptive_flatten_tol(bb));
+            let mut pts = flatten_with_spacing(&bez, tol, 0.0);
             pts = if ctx.clip.contains_rect(bb) {
                 crate::pdf_guard::dedup_closed_polygon(pts)
             } else {
@@ -2701,13 +2702,11 @@ fn append_decoded_page_to_doc(
     coord_scale_override: Option<f64>,
 ) -> MaterializedPage {
     let force_model = coord_scale_override.is_some();
-    let coord_scale = coord_scale_override.unwrap_or_else(|| {
-        if decoded.page_idx == 0 {
-            decoded.scale.ratio.unwrap_or(1.0)
-        } else {
-            1.0
-        }
-    });
+    // Geometry and text arrive in paper mm on every page; `coord_scale` converts calibrated pages
+    // into model mm (`1.0` leaves uncalibrated/NTS pages in paper mm). Physical sheet dimensions
+    // stay unscaled in `layout.paper_width`/`paper_height` (`plot_paper_units = 1` = mm);
+    // calibration and NTS status live on `probe.pdf_scale_ratio` and `degraded_reasons`.
+    let coord_scale = coord_scale_override.or(decoded.scale.ratio).unwrap_or(1.0);
     let layout_name = if force_model || decoded.page_idx == 0 {
         None
     } else {
@@ -2782,6 +2781,7 @@ struct PdfParallelFoldResult {
     truncated_pages: bool,
     truncated_entities: bool,
     primary_scale: PdfScaleResolution,
+    layout_scales: Vec<PdfScaleResolution>,
 }
 
 fn decode_all_pdf_pages_parallel(
@@ -2806,6 +2806,7 @@ fn decode_all_pdf_pages_parallel(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2846,6 +2847,9 @@ fn decode_all_pdf_pages_parallel(
             let decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
+            } else {
+                // Batches are folded in page order. Keep metadata, never the decoded paths.
+                out.layout_scales.push(decoded.scale.clone());
             }
             let ratio = decoded.raster_coverage_ratio();
             out.max_raster_coverage_ratio = out.max_raster_coverage_ratio.max(ratio);
@@ -2889,6 +2893,7 @@ fn decode_single_pdf_page_fold(
         max_raster_coverage_ratio: 0.0,
         truncated_pages: false,
         truncated_entities: false,
+        layout_scales: Vec::new(),
         primary_scale: PdfScaleResolution {
             ratio: None,
             is_nts: false,
@@ -2927,6 +2932,22 @@ fn decode_single_pdf_page_fold(
     Ok(single)
 }
 
+/// Index the unscaled physical sheet (mm, `plot_paper_units = 1`) without decoding its contents
+/// or applying the drawing scale. Page geometry is scaled into model mm separately when calibrated.
+fn add_pdf_layout(doc: &mut CadDocument, page: &Page<'_>, number: usize) -> Result<(), CadError> {
+    let name = format!("Page {number}");
+    let handle = doc.add_layout(&name).map_err(|err| CadError::parse_error(err.to_string()))?;
+    let Some(acadrust::objects::ObjectType::Layout(layout)) = doc.objects.get_mut(&handle) else {
+        return Err(CadError::parse_error(format!("Missing PDF layout {name}")));
+    };
+    let (width, height) = page.render_dimensions();
+    let mm_per_point = PT_TO_MM * read_page_user_unit(page);
+    layout.plot_paper_units = 1;
+    layout.paper_width = width as f64 * mm_per_point;
+    layout.paper_height = height as f64 * mm_per_point;
+    Ok(())
+}
+
 /// Load a vector PDF file via `hayro-interpret` with full page-directory indexing and either
 /// on-demand single-page decoding (`SinglePage`) or streaming `rayon` parallel batches (`AllPages`).
 pub(crate) fn load_pdf_as_cad_document_scoped(
@@ -2954,11 +2975,8 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     // Index the complete page directory (`Model` + `Page 2` .. `Page N`) upfront with zero
     // arbitrary 100-page truncation so callers can inspect the full catalog and jump directly to
     // any page via `--layout "Page N"`.
-    for page_idx in 1..total_pages {
-        let layout_name = format!("Page {}", page_idx + 1);
-        if let Err(err) = doc.add_layout(&layout_name) {
-            crate::cad_trace!("pdf_ingest.add_layout_failed", "layout" => &layout_name, "error" => format!("{err}"));
-        }
+    for (page_idx, page) in pages.iter().enumerate().skip(1) {
+        add_pdf_layout(&mut doc, page, page_idx + 1)?;
     }
 
     let mut has_dashed = false;
@@ -3046,6 +3064,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
         has_raster_underlay,
         is_raster_only,
         stroked_text_suspected,
+        layout_scales: fold.layout_scales.into(),
         scale_ratio: primary_scale.ratio,
         scale_source: primary_scale.source,
         is_nts: primary_scale.is_nts,
@@ -3415,6 +3434,9 @@ pub(crate) fn rescale_model_entities_in_place(doc: &mut CadDocument, factor: f64
 pub(crate) fn load_pdf_as_cad_document(path: &Path) -> Result<PdfIngestOutcome, CadError> {
     load_pdf_as_cad_document_scoped(path, PdfLoadScope::AllPages)
 }
+
+#[cfg(test)]
+mod page_units_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -5083,6 +5105,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             }
         }
         hits as f64
+    }
+
+    #[test]
+    fn curved_fill_and_clip_keep_thin_areas_after_rotation() {
+        // Four cubic quadrants, then an implicitly closed arch with x(t) = t,
+        // y(t) = 3t(1-t). The arch encloses half the unit square.
+        let ellipse = "1 0 m 1 0.55228475 0.55228475 1 0 1 c \
+            -0.55228475 1 -1 0.55228475 -1 0 c \
+            -1 -0.55228475 -0.55228475 -1 0 -1 c \
+            0.55228475 -1 1 -0.55228475 1 0 c h";
+        let arch = "0 0 m 0.33333333 1 0.66666667 1 1 0 c";
+        for (path, matrix, expected) in [
+            (ellipse, "120 0 0 0.12", PI * 120. * 0.12),
+            (ellipse, "96 72 -0.072 0.096", PI * 120. * 0.12),
+            (ellipse, "30 0 0 30", PI * 900.),
+            (arch, "120 0 0 1", 60.),
+        ] {
+            for paint in ["f", "W n -2 -2 4 4 re f"] {
+                let stream = format!("q {matrix} 180 90 cm {path} {paint} Q");
+                let out = import_clipped_page(&stream, 0);
+                let rings = solid_hatch_rings(&out);
+                assert_eq!(rings.len(), 1, "{stream}");
+                assert_eq!(rings[0].len(), 1, "{stream}");
+                let area = cad_kernel::geom2d::contour_signed_area(&rings[0][0]).abs()
+                    / PT_TO_MM.powi(2);
+                assert!((area - expected).abs() <= expected * 0.001, "{stream}: {area} vs {expected}");
+            }
+        }
     }
 
     #[test]

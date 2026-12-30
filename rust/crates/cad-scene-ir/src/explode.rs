@@ -934,6 +934,75 @@ mod tests {
         );
     }
 
+    /// #1146: a block-less decimal dimension (`DIMLUNIT` 2 or 6) must show the same text through
+    /// `query`/`inspect` (`resolve_dimension_text`) as the renderer draws when it explodes the
+    /// entity, honoring DIMRND, DIMDEC, DIMZIN and DIMDSEP instead of a fixed 4-decimal trim.
+    #[test]
+    fn blockless_decimal_dimension_text_matches_render_issue_1146() {
+        use acadrust::tables::DimStyle;
+
+        // (style setup, measured length, text override, expected shown text)
+        type Setup = fn(&mut DimStyle);
+        let cases: &[(&str, Setup, f64, &str, &str)] = &[
+            ("RND5", |s: &mut DimStyle| { s.dimrnd = 5.0; s.dimdec = 0; }, 123.0, "", "125"),
+            ("DEC0", |s: &mut DimStyle| { s.dimdec = 0; }, 12.6, "", "13"),
+            ("DEC2", |s: &mut DimStyle| { s.dimdec = 2; }, 12.3456789, "", "12.35"),
+            ("DEC3_Z0", |s: &mut DimStyle| { s.dimdec = 3; s.dimzin = 0; }, 100.0, "", "100.000"),
+            ("DEC4_Z8", |s: &mut DimStyle| { s.dimdec = 4; s.dimzin = 8; }, 12.5, "", "12.5"),
+            ("DEC2_Z4", |s: &mut DimStyle| { s.dimdec = 2; s.dimzin = 4; }, 0.5, "", ".50"),
+            ("COMMA", |s: &mut DimStyle| { s.dimdec = 2; s.dimdsep = 44; }, 12.3456789, "", "12,35"),
+            ("U6", |s: &mut DimStyle| { s.dimlunit = 6; s.dimdec = 1; }, 7.26, "", "7.3"),
+            ("POST", |s: &mut DimStyle| { s.dimdec = 2; s.dimpost = "<> mm".to_string(); }, 12.3456789, "", "12.35 mm"),
+            ("WRAP", |s: &mut DimStyle| { s.dimdec = 2; }, 12.3456789, "A<>B", "A12.35B"),
+        ];
+        for &(name, setup, len, text_override, expected) in cases {
+            let mut doc = CadDocument::new();
+            let mut style = DimStyle::new(name);
+            setup(&mut style);
+            doc.dim_styles.add(style).unwrap();
+            let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(len, 0.0, 0.0));
+            dim.definition_point = Vector3::new(len, 10.0, 0.0);
+            dim.base.style_name = name.to_string();
+            dim.base.text = text_override.to_string();
+            let dim = Dimension::Linear(dim);
+
+            let query = crate::resolve_dimension_text(&doc, &dim, 1.0);
+            assert_eq!(query, expected, "{name}: query text");
+
+            let dim_ent = EntityType::Dimension(Box::new(dim));
+            let rendered = explode_blockless_dimension(&doc, &dim_ent)
+                .iter()
+                .find_map(|p| match p {
+                    EntityType::MText(m) => Some(m.value.clone()),
+                    EntityType::Text(t) => Some(t.value.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{name}: exploded dimension must contain text"));
+            let rendered = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None)
+                .strip_mtext(&rendered, "")
+                .trim()
+                .to_string();
+            assert_eq!(query, rendered, "{name}: query must match the rendered text");
+        }
+
+        // Negative cases: an explicit override is shown verbatim, and an empty measurement
+        // never invents a number from the style.
+        let mut doc = CadDocument::new();
+        let mut style = DimStyle::new("DEC3_Z0");
+        style.dimdec = 3;
+        style.dimzin = 0;
+        doc.dim_styles.add(style).unwrap();
+        let mut over = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(100.0, 0.0, 0.0));
+        over.base.style_name = "DEC3_Z0".to_string();
+        over.base.text = "SEE PLAN".to_string();
+        assert_eq!(crate::resolve_dimension_text(&doc, &Dimension::Linear(over), 1.0), "SEE PLAN");
+        let mut empty = DimensionLinear::default();
+        empty.base.style_name = "DEC3_Z0".to_string();
+        empty.base.actual_measurement = -1.0;
+        empty.base.text = "A<>B".to_string();
+        assert_eq!(crate::resolve_dimension_text(&doc, &Dimension::Linear(empty), 1.0), "AB");
+    }
+
     /// `3DFACE` visible-edge extraction has three consumers that share corner order and
     /// visibility flags but deliberately keep different zero-length / validity rules:
     /// - kernel stroke edges: projected 2D length, corners bounded by `MAX_SAFE_COORD`;

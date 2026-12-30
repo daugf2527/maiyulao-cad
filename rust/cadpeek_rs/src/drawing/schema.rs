@@ -246,7 +246,8 @@ pub(super) enum Shape {
     Table {
         at: Point,
         cells: Vec<Vec<String>>,
-        row_height: f64,
+        row_height: Option<f64>,
+        row_heights: Option<Vec<f64>>,
         column_width: Option<f64>,
         column_widths: Option<Vec<f64>>,
         #[serde(default)]

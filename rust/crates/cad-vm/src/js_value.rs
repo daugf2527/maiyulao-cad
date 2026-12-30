@@ -244,7 +244,7 @@ fn to_string_inner(heap: &Heap, value: &VmValue, active: &mut BTreeSet<HeapId>) 
 /// is "max", "tool:read_file" is "read_file"; anonymous functions have "".
 pub(super) fn function_name(id: &str) -> &str {
     if id=="Function.prototype" {return "";}
-    let id = id.strip_prefix("__boot$").unwrap_or(id);
+    let id = id.strip_prefix(crate::runtime::BOOT_FUNCTION_PREFIX).unwrap_or(id);
     let name = id.rsplit('/').next().unwrap_or(id);
     let name = name.split('@').next().unwrap_or(name);
     let name = name.rsplit(['.', ':']).next().unwrap_or(name);
