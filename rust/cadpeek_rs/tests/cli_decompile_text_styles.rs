@@ -195,3 +195,162 @@ fn annotate_create_registers_text_styles_before_blocks_and_entities() {
     let doc = DxfReader::from_file(&out).unwrap().read().unwrap();
     assert_eq!(doc.text_styles.get("NOTE").unwrap().font_file, "romans.shx");
 }
+
+// #1124: a file that redefines Standard must replay with its own Standard, or
+// report the loss. Replay otherwise falls back to the Drawing's simplex.shx /
+// gbcbig.shx / width 1 and every TEXT/MTEXT/ATTDEF on Standard silently moves.
+
+fn mtext_bbox(ws: &Path, file: &str) -> Value {
+    eval(
+        ws,
+        &format!(r#"return cad.open({file:?}).query({{ type: "mtext" }}).entities.map((e) => e.bbox);"#),
+    )
+}
+
+#[test]
+fn decompile_rebuilds_redefined_standard_before_entities_and_nested_blocks() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    let dec = eval(
+        ws,
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.textStyle("Standard", { font_file: "romans.shx", width_factor: 0.5 });
+d.block("INNER", (b) => {
+  b.text(0, 0, "IN_BLK", { height: 2.5 });
+  b.attdef("TAG", 0, 5, { height: 2.5 });
+});
+d.block("OUTER", (b) => { b.insert("INNER", [0, 0]); });
+d.mtext(0, 0, "ABCDEFGH", { height: 5 });
+d.insert("OUTER", [50, 0]);
+d.save("a.dxf");
+const dec = cad.open("a.dxf").decompile();
+return { code: dec.code, loss: dec.loss_report };
+"#,
+    );
+    let code = dec["code"].as_str().expect("code");
+    assert_eq!(dec["loss"]["lossy"], json!(false), "loss={}", dec["loss"]);
+    let def = r#"d.textStyle("Standard", { font_file: "romans.shx", bigfont_file: "", width_factor: 0.5 });"#;
+    let def_at = code.find(def).unwrap_or_else(|| panic!("code={code}"));
+    let first_use = ["d.block(", "d.mtext(", "d.insert("]
+        .iter()
+        .filter_map(|s| code.find(s))
+        .min()
+        .expect("entities emitted");
+    assert!(def_at < first_use, "Standard must be redefined before any entity: code={code}");
+    assert_eq!(code.matches("d.textStyle(").count(), 1, "code={code}");
+    assert!(!code.contains(r#"style: "Standard""#), "code={code}");
+
+    eval(ws, &format!("{code}\nd.save(\"b.dxf\");\nreturn true;\n"));
+    assert_eq!(mtext_bbox(ws, "a.dxf"), mtext_bbox(ws, "b.dxf"));
+    let doc = DxfReader::from_file(ws.join("b.dxf")).unwrap().read().unwrap();
+    let st = doc.text_styles.get("Standard").expect("Standard");
+    assert_eq!(st.font_file, "romans.shx");
+    assert_eq!(st.big_font_file, "");
+    assert!((st.width_factor - 0.5).abs() < 1e-9);
+}
+
+/// One TEXT on "STANDARD" and one MTEXT with no style (DXF reads it as
+/// Standard) under a Standard configured by `configure`.
+fn standard_doc(ws: &Path, file: &str, configure: impl FnOnce(&mut TextStyle)) {
+    let mut doc = CadDocument::new();
+    configure(doc.text_styles.get_mut("Standard").expect("Standard style"));
+    let mut t = Text::with_value("ON_STANDARD", Vector3::new(0.0, 10.0, 0.0));
+    t.height = 2.5;
+    t.style = "STANDARD".to_string();
+    doc.add_entity(EntityType::Text(t)).unwrap();
+    let mut m = MText::with_value("NO_STYLE", Vector3::new(0.0, 0.0, 0.0));
+    m.height = 5.0;
+    m.style = String::new();
+    doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+    DxfWriter::new(&doc).write_to_file(ws.join(file)).unwrap();
+}
+
+#[test]
+fn decompile_standard_round_trips_at_extreme_width_factors_and_fonts() {
+    // (font, bigfont, width factor, emitted?, replayed font, replayed bigfont)
+    let cases: [(&str, &str, f64, bool, &str, &str); 7] = [
+        ("simplex.shx", "gbcbig.shx", 1.0, false, "simplex.shx", "gbcbig.shx"),
+        ("SIMPLEX.SHX", "GBCBIG.SHX", 1.0, false, "simplex.shx", "gbcbig.shx"),
+        // No SHX and no TrueType: loaders fall back to the Drawing default.
+        ("", "", 1.0, false, "simplex.shx", "gbcbig.shx"),
+        ("simplex.shx", "", 1.0, true, "simplex.shx", ""),
+        ("tssdeng.shx", "gbcbig.shx", 0.7, true, "tssdeng.shx", "gbcbig.shx"),
+        ("romans.shx", "", 1e-3, true, "romans.shx", ""),
+        ("romans.shx", "", 100.0, true, "romans.shx", ""),
+    ];
+    for (i, (font, bigfont, wf, emitted, want_font, want_big)) in cases.into_iter().enumerate() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path();
+        standard_doc(ws, "src.dxf", |s| {
+            s.font_file = font.to_string();
+            s.big_font_file = bigfont.to_string();
+            s.true_type_font.clear();
+            s.width_factor = wf;
+        });
+        let dec = eval(
+            ws,
+            r#"const dec = cad.open("src.dxf").decompile(); return { code: dec.code, loss: dec.loss_report };"#,
+        );
+        let code = dec["code"].as_str().expect("code");
+        assert_eq!(dec["loss"]["lossy"], json!(false), "case {i}: loss={}", dec["loss"]);
+        assert_eq!(code.contains("d.textStyle("), emitted, "case {i}: code={code}");
+        assert!(!code.contains("style: "), "case {i}: code={code}");
+
+        eval(ws, &format!("{code}\nd.save(\"b.dxf\");\nreturn true;\n"));
+        let doc = DxfReader::from_file(ws.join("b.dxf")).unwrap().read().unwrap();
+        let st = doc.text_styles.get("Standard").expect("Standard");
+        assert!(st.font_file.eq_ignore_ascii_case(want_font), "case {i}: font={}", st.font_file);
+        assert!(st.big_font_file.eq_ignore_ascii_case(want_big), "case {i}: bigfont={}", st.big_font_file);
+        assert!((st.width_factor - wf).abs() <= wf * 1e-9, "case {i}: wf={}", st.width_factor);
+        assert_eq!(mtext_bbox(ws, "src.dxf"), mtext_bbox(ws, "b.dxf"), "case {i}");
+    }
+}
+
+#[test]
+fn decompile_counts_every_entity_on_an_unrebuildable_standard() {
+    let lossy: [(&str, fn(&mut TextStyle)); 3] = [
+        ("truetype", |s| {
+            s.font_file.clear();
+            s.true_type_font = "Arial".to_string();
+        }),
+        ("oblique", |s| s.oblique_angle = 0.25),
+        ("fixed_height", |s| s.height = 3.0),
+    ];
+    for (label, configure) in lossy {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path();
+        standard_doc(ws, "src.dxf", configure);
+        let dec = eval(
+            ws,
+            r#"const dec = cad.open("src.dxf").decompile(); return { code: dec.code, loss: dec.loss_report };"#,
+        );
+        let code = dec["code"].as_str().expect("code");
+        assert_eq!(dec["loss"]["lossy"], json!(true), "{label}: loss={}", dec["loss"]);
+        assert_eq!(dec["loss"]["skipped_by_type"]["TEXT_STYLE"], json!(2), "{label}: loss={}", dec["loss"]);
+        assert!(!code.contains("d.textStyle("), "{label}: code={code}");
+    }
+}
+
+#[test]
+fn decompile_leaves_out_a_redefined_standard_no_emitted_entity_uses() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    let mut doc = CadDocument::new();
+    {
+        let st = doc.text_styles.get_mut("Standard").expect("Standard style");
+        st.font_file = String::new();
+        st.true_type_font = "Arial".to_string();
+    }
+    add_style_and_text(&mut doc, "NOTE", 0.0, |s| s.width_factor = 0.8);
+    DxfWriter::new(&doc).write_to_file(ws.join("src.dxf")).unwrap();
+    let dec = eval(
+        ws,
+        r#"const dec = cad.open("src.dxf").decompile(); return { code: dec.code, loss: dec.loss_report };"#,
+    );
+    let code = dec["code"].as_str().expect("code");
+    assert_eq!(dec["loss"]["lossy"], json!(false), "loss={}", dec["loss"]);
+    assert!(code.contains(r#"d.textStyle("NOTE", { font_file: "simplex.shx""#), "code={code}");
+    assert!(code.contains(r#"style: "NOTE""#), "code={code}");
+    assert!(!code.contains(r#"d.textStyle("Standard""#), "code={code}");
+}

@@ -233,13 +233,14 @@ pub(crate) use cad_shx::cached_shx_registry;
 pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
-    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    let mut m = HashMap::with_capacity(doc.text_styles.len() + 1);
     for ts in doc.text_styles.iter() {
         m.insert(
             ts.name.to_ascii_lowercase(),
             (ts.font_file.clone(), ts.big_font_file.clone()),
         );
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut m);
     m
 }
 
@@ -1459,28 +1460,38 @@ pub fn register_linetype_name_fallback(f: LinetypeNameFallbackFn) {
     let _ = LINETYPE_NAME_FALLBACK.set(f);
 }
 
-pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
+/// Keep an explicitly solid line distinct from a dash pattern we could not resolve.
+pub(crate) enum DashPattern {
+    Solid,
+    Dashes(Vec<f32>),
+    Unresolved,
+}
+
+fn solid_linetype(name: &str) -> bool {
+    matches!(name, "" | "continuous" | "continous" | "solid" | "bylayer" | "byblock")
+}
+
+/// Whether a name draws solid before any `LTYPE` lookup, with the same
+/// spellings and xref prefixes as `resolve_linetype_pattern`.
+pub(crate) fn is_solid_linetype_name(name: &str) -> bool {
+    solid_linetype(&strip_linetype_xref_prefix(name).to_ascii_lowercase())
+}
+
+fn name_fallback_dash_px(lt_lower: &str, scale: f32) -> DashPattern {
     let base = strip_linetype_xref_prefix(lt_lower);
-    if base.is_empty()
-        || base == "continuous"
-        || base == "continous"
-        || base == "solid"
-        || base == "bylayer"
-        || base == "byblock"
-    {
-        return None;
+    if solid_linetype(base) {
+        return DashPattern::Solid;
     }
     if crate::domain_lexicons_disabled() {
-        return None;
+        return DashPattern::Unresolved;
     }
     crate::ensure_domain_hooks_registered();
-    if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
-        if let Some(res) = hook(base) {
-            return res;
-        }
+    match LINETYPE_NAME_FALLBACK.get().and_then(|hook| hook(base)) {
+        Some(Some(v)) if (scale - 1.0).abs() <= 1e-6 => DashPattern::Dashes(v),
+        Some(Some(v)) => DashPattern::Dashes(v.into_iter().map(|x| x * scale).collect()),
+        Some(None) => DashPattern::Solid,
+        None => DashPattern::Unresolved,
     }
-    // AutoCAD spec: unknown/custom unresolved linetypes render Continuous (solid), never dashed.
-    None
 }
 
 /// Shared linetype scaling context across raster (`render.rs`), SVG (`svg_labels.rs`),
@@ -1557,15 +1568,16 @@ pub(crate) struct RenderResources<'a> {
 /// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
 /// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
 pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option<Vec<f32>> {
+    match resolve_linetype_pattern(ctx) {
+        DashPattern::Dashes(v) => Some(v),
+        DashPattern::Solid | DashPattern::Unresolved => None,
+    }
+}
+
+pub(crate) fn resolve_linetype_pattern(ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
     let trimmed = ctx.lt_lower.trim();
-    if trimmed.is_empty()
-        || trimmed == "continuous"
-        || trimmed == "continous"
-        || trimmed == "solid"
-        || trimmed == "bylayer"
-        || trimmed == "byblock"
-    {
-        return None;
+    if solid_linetype(trimmed) {
+        return DashPattern::Solid;
     }
     let elems_opt = ctx.linetypes.get(trimmed).or_else(|| {
         let base = strip_linetype_xref_prefix(trimmed);
@@ -1576,46 +1588,25 @@ pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option
         }
     });
     if let Some(elems) = elems_opt {
-        return elems_to_vector_dash_vec(
-            elems,
-            ctx.world_lt_scale,
-            ctx.pt_per_world_unit,
-            ctx.stroke_width_pt,
-            ctx.path_len_pt,
-            ctx.paper_space_linetype_scaling,
-            ctx.measurement_metric,
-        );
+        return elems_to_vector_dash_vec(elems, ctx);
     }
-    name_fallback_dash_px(trimmed).map(|v| {
-        if (ctx.fallback_scale - 1.0).abs() <= 1e-6 {
-            v
-        } else {
-            v.into_iter().map(|x| x * ctx.fallback_scale).collect()
-        }
-    })
+    name_fallback_dash_px(trimmed, ctx.fallback_scale)
 }
 
-fn elems_to_vector_dash_vec(
-    elems: &[f64],
-    world_lt_scale: f64,
-    pt_per_world_unit: f64,
-    stroke_width_pt: f32,
-    path_len_pt: f64,
-    paper_space_linetype_scaling: bool,
-    measurement_metric: bool,
-) -> Option<Vec<f32>> {
-    if elems.len() < 2
-        || !world_lt_scale.is_finite()
-        || world_lt_scale <= 0.0
-        || !pt_per_world_unit.is_finite()
-        || pt_per_world_unit <= 0.0
-    {
-        return None;
-    }
+fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
+    let LinetypeScaleCtx {
+        world_lt_scale,
+        pt_per_world_unit,
+        stroke_width_pt,
+        path_len_pt,
+        paper_space_linetype_scaling,
+        measurement_metric,
+        ..
+    } = *ctx;
     let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
     for &v in elems {
         if !v.is_finite() {
-            return None;
+            return DashPattern::Unresolved;
         }
         let is_dash = v >= 0.0;
         let is_dot = v == 0.0;
@@ -1631,7 +1622,14 @@ fn elems_to_vector_dash_vec(
     }
     // Authoritative solid check: no pen-down/pen-up alternation -> strictly solid.
     if norm.len() < 2 {
-        return None;
+        return DashPattern::Solid;
+    }
+    if !world_lt_scale.is_finite()
+        || world_lt_scale <= 0.0
+        || !pt_per_world_unit.is_finite()
+        || pt_per_world_unit <= 0.0
+    {
+        return DashPattern::Unresolved;
     }
     // Cyclic normalization: if the pattern begins with a gap, rotate it to the end and
     // coalesce with a trailing gap so [gap, dash, gap] becomes [dash, gap1+gap2].
@@ -1663,7 +1661,7 @@ fn elems_to_vector_dash_vec(
         }
     }
     if norm.len() < 2 || norm.len() % 2 != 0 {
-        return None;
+        return DashPattern::Unresolved;
     }
     let min_nz_world = norm
         .iter()
@@ -1673,7 +1671,7 @@ fn elems_to_vector_dash_vec(
     let dot_world = if min_nz_world.is_finite() {
         min_nz_world * 0.24
     } else {
-        return None;
+        return DashPattern::Unresolved;
     };
     let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
 
@@ -1723,7 +1721,7 @@ fn elems_to_vector_dash_vec(
     };
 
     if let Some(arr) = eval_at_scale(world_lt_scale * pt_per_world_unit) {
-        return Some(arr);
+        return DashPattern::Dashes(arr);
     }
     // AutoCAD ModelSpace Fit-to-Page paper-space linetype scaling (`$PSLTSCALE == 1`):
     // When a large real-world ModelSpace drawing (e.g. 60m building plan plotted shrunk onto
@@ -1736,9 +1734,11 @@ fn elems_to_vector_dash_vec(
         } else {
             72.0
         };
-        return eval_at_scale(world_lt_scale * beta_paper);
+        if let Some(arr) = eval_at_scale(world_lt_scale * beta_paper) {
+            return DashPattern::Dashes(arr);
+        }
     }
-    None
+    DashPattern::Unresolved
 }
 
 // ---------------------------------------------------------------------------
@@ -4311,7 +4311,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
 fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare_cached(
         &doc,
         path,
@@ -4319,6 +4319,8 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         opts.auto_rotate,
         opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =
         compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
     let initial_fallback = resolve_initial_fallback_reason(&probe, prepared.has_underlay);
@@ -4401,6 +4403,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         prepared.visible_entities,
     );
     let drawn_primitives = emit_out.drawn_no_3d.saturating_add(zbuf_3d_tris);
+    ir.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -4408,6 +4411,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -4418,6 +4422,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
+    ir.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if let Some(mg) = &missing_glyphs {
         degraded_reasons.push(missing_glyphs_degraded_reason(mg));
     }
@@ -4632,10 +4637,25 @@ pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn text_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.big_font_file = "gbcbig.shx".to_string();
+        }
+        let m = build_text_style_font_map(&doc);
+        let want = ("tssdeng.shx".to_string(), "gbcbig.shx".to_string());
+        assert_eq!(m.get(""), Some(&want));
+        assert_eq!(m.get("standard"), Some(&want));
+        assert_eq!(crate::inspect_engine::resolve_primary_style_font(&m, ""), "tssdeng.shx");
+    }
 
     #[test]
     fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {

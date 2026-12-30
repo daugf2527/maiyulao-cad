@@ -248,6 +248,20 @@ pub(super) fn load_snapshot(
     load_snapshot_with_hidden(path_str, layout, auto_rotate, snapshot, window, false)
 }
 
+fn append_document_diagnostics(scene: &mut NormalizedScene, probe: &crate::ProbeInfo) {
+    let blocked = scene.xref_issues.iter().filter(|i| matches!(
+        i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
+    )).count();
+    let model = scene.is_model_space;
+    let probe = probe.for_layout(&scene.active_layout);
+    if !model && !probe.pdf_layout_scales.is_empty() {
+        // The root XRecord in a whole PDF describes page one, even on an NTS sheet.
+        scene.pdf_scale_provenance = probe.pdf_scale_ratio.map(|_| calibrated_pdf_mm());
+        scene.calibrated_scale = scene.pdf_scale_provenance.clone();
+    }
+    crate::append_scene_doc_degraded_reasons(&mut scene.doc_reasons, &probe, blocked, model);
+}
+
 pub(super) fn load_snapshot_with_hidden(
     path_str: &str,
     layout: &str,
@@ -331,20 +345,14 @@ pub(super) fn load_snapshot_with_hidden(
             Some(&mut deps), Some(&mut failures),
         );
         let mut scene = build_scene_with_diagnostics(
-            &cached.doc, Some(path), &key.layout, auto_rotate, &default_shx_dirs(), &xrefs,
+            &cached.doc, Some(path), &key.layout, auto_rotate, &[], &xrefs,
             Some(&failures), window.filter(|_| known.is_none()), include_hidden_layers,
         )?;
         drop(failures);
         drop(xrefs);
         // A large drawing may have bypassed the document cache. Capture the
         // diagnostics from this snapshot before releasing its only owner.
-        let blocked = scene.xref_issues.iter().filter(|i| matches!(
-            i.reason, "sandbox_traversal" | "sandbox_absolute" | "disabled"
-        )).count();
-        crate::append_scene_doc_degraded_reasons(
-            &mut scene.doc_reasons, &cached.probe, blocked,
-            scene.active_layout.eq_ignore_ascii_case("Model"),
-        );
+        append_document_diagnostics(&mut scene, &cached.probe);
         // Lazily initialize query_enrich on first actual query enrichment request so
         // `query --count-only`, `measure`, `audit`, and `loops` never pay upfront full-doc scans.
         scene.query_enrich = Some(Arc::new(OnceLock::new()));

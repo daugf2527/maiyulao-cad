@@ -403,8 +403,8 @@ fn read_next_mcp_message_ex<R: BufRead>(
 /// `Content-Length: N\r\n\r\n` framing or newline-delimited JSON lines.
 pub fn read_next_mcp_message<R: BufRead>(
     reader: &mut R,
-) -> Result<Option<(String, WireFraming)>, String> {
-    read_next_mcp_message_ex(reader).map_err(|e| e.message)
+) -> Result<Option<(String, WireFraming)>, CadError> {
+    read_next_mcp_message_ex(reader).map_err(|e| CadError::runtime(e.message))
 }
 
 fn parse_content_length_header_checked(
@@ -443,29 +443,29 @@ pub fn write_mcp_response<W: Write>(
     writer: &mut W,
     resp: &str,
     framing: WireFraming,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     match framing {
         WireFraming::Newline => {
             writer
                 .write_all(resp.as_bytes())
-                .map_err(|e| format!("MCP stdout write failed: {e}"))?;
+                .map_err(|e| CadError::runtime(format!("MCP stdout write failed: {e}")))?;
             writer
                 .write_all(b"\n")
-                .map_err(|e| format!("MCP stdout newline failed: {e}"))?;
+                .map_err(|e| CadError::runtime(format!("MCP stdout newline failed: {e}")))?;
         }
         WireFraming::ContentLength => {
             let header = format!("Content-Length: {}\r\n\r\n", resp.len());
             writer
                 .write_all(header.as_bytes())
-                .map_err(|e| format!("MCP stdout header write failed: {e}"))?;
+                .map_err(|e| CadError::runtime(format!("MCP stdout header write failed: {e}")))?;
             writer
                 .write_all(resp.as_bytes())
-                .map_err(|e| format!("MCP stdout body write failed: {e}"))?;
+                .map_err(|e| CadError::runtime(format!("MCP stdout body write failed: {e}")))?;
         }
     }
     writer
         .flush()
-        .map_err(|e| format!("MCP stdout flush failed: {e}"))
+        .map_err(|e| CadError::runtime(format!("MCP stdout flush failed: {e}")))
 }
 
 pub(crate) use cad_kernel::request_ctx::{
@@ -494,7 +494,7 @@ pub fn run_mcp_stdio_with_rw_config<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
     config: McpServerConfig,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     crate::ensure_domain_hooks_registered();
     runtime::serve(
         reader,
@@ -506,22 +506,22 @@ pub fn run_mcp_stdio_with_rw_config<R: BufRead, W: Write + Send>(
 pub fn run_mcp_stdio_with_rw<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     run_mcp_stdio_with_rw_config(reader, writer, McpServerConfig::default())
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop with explicit security configuration.
-pub fn run_mcp_stdio_with_config(config: McpServerConfig) -> Result<(), String> {
+pub fn run_mcp_stdio_with_config(config: McpServerConfig) -> Result<(), CadError> {
     runtime::stdio_with_config(config)
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop exposing `cad_eval`.
-pub fn run_mcp_stdio() -> Result<(), String> {
+pub fn run_mcp_stdio() -> Result<(), CadError> {
     run_mcp_stdio_with_config(McpServerConfig::default())
 }
 
 /// Run the blocking JSON-RPC 2.0 `stdio` MCP server loop until EOF.
-pub fn run_mcp_stdio_server() -> Result<(), String> {
+pub fn run_mcp_stdio_server() -> Result<(), CadError> {
     run_mcp_stdio()
 }
 
@@ -623,7 +623,7 @@ fn handle_request_with_config(
         "prompts/list" => Some(jsonrpc_ok(id, prompts::prompts_list())),
         "prompts/get" => Some(match prompts::prompts_get(params) {
             Ok(result) => jsonrpc_ok(id, result),
-            Err(message) => jsonrpc_error(id, -32602, &message),
+            Err(err) => jsonrpc_error(id, -32602, err.message()),
         }),
         _ => Some(jsonrpc_error(
             id,

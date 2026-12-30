@@ -62,7 +62,7 @@ pub fn inspect_impl_with_opts(
     inspect_doc_rs_with_opts(
         path_str,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(layout_arg).into_owned(),
         layout_arg,
         auto_rotate,
         include_occluded,
@@ -352,7 +352,7 @@ fn inspect_and_detect_frames(
     let mut res = inspect_with_rows(
         file,
         &cached.doc,
-        cached.probe.clone(),
+        cached.probe.for_layout(opts.layout).into_owned(),
         InspectRunOptions {
             layout_arg: opts.layout,
             auto_rotate: opts.rotate,

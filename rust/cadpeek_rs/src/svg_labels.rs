@@ -2146,7 +2146,7 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
 ) -> Result<PreparedWebRichIr, crate::CadError> {
     validate_svg_bbox(svg_opts.bbox_override)?;
     let path = Path::new(svg_opts.path);
-    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
+    let (doc, mut probe, _doc_hit) = load_cached_doc(path)?;
     let mut degraded_reasons: Vec<String> = Vec::new();
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
     let prepared = PreparedLayout::prepare(
@@ -2156,6 +2156,8 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
         svg_opts.auto_rotate,
         svg_opts.bbox_override.is_none(),
     )?;
+    // Project onto the sheet actually drawn, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
     let scene_bbox = if let Some(b) = svg_opts.bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
@@ -2260,6 +2262,7 @@ where
         "#ffffff"
     };
     let byte_len = write_svg(&emitter, prep.vp, bg_hex)?;
+    prep.ir.hatch_limits.append_reason(&mut prep.degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut prep.degraded_reasons,
         &prep.doc,
@@ -2270,7 +2273,9 @@ where
         prep.ir.cycle_refs_count,
         prep.ir.depth_truncated_count,
     );
+    prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
     let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
+    prep.ir.wide_dash_fallbacks.append_reasons(&mut prep.degraded_reasons);
     let degraded = !prep.degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,

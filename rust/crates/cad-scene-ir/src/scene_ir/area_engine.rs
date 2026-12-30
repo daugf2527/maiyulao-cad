@@ -1822,6 +1822,7 @@ pub struct CollectedSceneAreaInputs<'a> {
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
+    reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
         if r.starts_with("invalid_plot_paper_units") {
             reasons.push(r.clone());
@@ -2847,7 +2848,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     degraded_reasons.extend(region_area::selection_reason(&omitted_regions));
     let mut any_incomplete = !degraded_reasons.is_empty();
     let mut any_area_degraded = any_incomplete;
-    let mut used_curve_approx = false;
+    let mut used_curve_approx = scene.projection_errors.iter().any(|r| r.starts_with("helix_"));
     let mut trace_overlay_calls = 0usize;
     let mut clip_area = None;
 
@@ -3233,7 +3234,7 @@ pub(super) fn compute_closed_loops_with_all_opts_budgeted(
     }
     for (_space_idx, mut space) in completed_spaces.into_iter().enumerate() {
         if !any_area_degraded && !overlay_budget.loop_work.is_exceeded() {
-            if !scene.model_clips.is_empty() && scene.active_layout.eq_ignore_ascii_case("Model") {
+            if !scene.model_clips.is_empty() && scene.is_model_space {
                 clip_area = Some(if clip_area.is_some() || space.scale != 1.0 {
                     Err("multiple_model_spaces")
                 } else {
