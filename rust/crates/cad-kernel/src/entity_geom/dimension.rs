@@ -9,6 +9,9 @@ use acadrust::types::{Matrix3, Vector3};
 use acadrust::{CadDocument, EntityType};
 use serde::Serialize;
 
+/// Per-dimension budget measured in block handles, before visibility filtering.
+pub const MAX_DIMENSION_GRAPHICS_CHILDREN: usize = 256;
+
 /// Circular arc primitive inside a dimension's anonymous `*D` block.
 #[derive(Debug, Clone, Serialize)]
 pub struct DimensionArcGraphic {
@@ -394,7 +397,7 @@ fn extract_dimension_graphics(
     let shift_x = if ox.is_finite() { ox } else { 0.0 };
     let shift_y = if oy.is_finite() { oy } else { 0.0 };
 
-    for &bh in dbr.entity_handles.iter().take(256) {
+    for &bh in dbr.entity_handles.iter().take(MAX_DIMENSION_GRAPHICS_CHILDREN) {
         let Some(be) = doc.get_entity(bh) else {
             continue;
         };

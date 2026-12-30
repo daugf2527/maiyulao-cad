@@ -1,6 +1,7 @@
 use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
@@ -1229,6 +1230,16 @@ pub fn dimension_bounds_2d(
     Ok(point_bounds(points.into_iter().map(|(x, y)| project(x, y))))
 }
 
+/// A prefix cannot certify the extent of the whole dimension.
+fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::CadError> {
+    if handles.len() > MAX_DIMENSION_GRAPHICS_CHILDREN {
+        return Err(crate::CadError::resource_limit(format!(
+            "DIMENSION graphics exceed the {MAX_DIMENSION_GRAPHICS_CHILDREN}-child limit"
+        )));
+    }
+    Ok(handles)
+}
+
 pub fn dimension_bbox_points_2d(
     doc: &CadDocument,
     dim_ent: &EntityType,
@@ -1313,7 +1324,7 @@ pub fn dimension_bbox_points_2d(
         let oy = base.insertion_point.y - dbp.y;
         let shift_x = if ox.is_finite() { ox } else { 0.0 };
         let shift_y = if oy.is_finite() { oy } else { 0.0 };
-        for &bh in dbr.entity_handles.iter().take(256) {
+        for &bh in checked_dimension_children(&dbr.entity_handles)? {
             let Some(be) = doc.get_entity(bh) else {
                 continue;
             };
