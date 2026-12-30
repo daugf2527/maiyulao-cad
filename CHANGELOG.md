@@ -8,7 +8,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### 绘图与编辑
 
-- **新增坐标、弧长、折弯半径、折弯线性标注与圆心标记 (`#818`)**: `dimension` 增加 `mode: "ordinate" | "arc_length" | "jogged_radius"`（后两者分别保存为 `ARC_DIMENSION`、`LARGE_RADIAL_DIMENSION`），线性/对齐标注增加 `jog_at`（AutoCAD `ACAD_DSTYLE_DIMJAG_POSITION` 扩展数据）；新增 `center_mark` 条目，按 `DIMCENTER` 生成普通直线（非关联 `CENTERMARK` 对象）。折弯角按 AutoCAD 方式写为 `ACAD`/`DSTYLE` 的 `DIMJOGANG` 覆盖；新图的 `Standard` 与不基于其他样式的新标注样式的 `DIMCEN` 现按文字高度的一半设置（原为固定 0.09；已有图纸中的样式不变）。JS 侧对应 `ordinateDim` / `arcLengthDim` / `joggedRadiusDim` / `centerMark`，批量 JSON、`cad.Drawing` 与编辑事务均可用。
+- **新增坐标、弧长、折弯半径、折弯线性标注与圆心标记 (`#818`)**: `dimension` 增加 `mode: "ordinate" | "arc_length" | "jogged_radius"`（后两者分别保存为 `ARC_DIMENSION`、`LARGE_RADIAL_DIMENSION`，需 AC1018 及以上图纸），线性/对齐标注增加 `jog_at`（AutoCAD `ACAD_DSTYLE_DIMJAG_POSITION` 扩展数据）；新增 `center_mark` 条目，按 `DIMCENTER` 生成普通直线（非关联 `CENTERMARK` 对象）。折弯角按 AutoCAD 方式写为 `ACAD`/`DSTYLE` 的 `DIMJOGANG` 覆盖；新图的 `Standard` 与不基于其他样式的新标注样式的 `DIMCEN` 现按文字高度的一半设置（原为固定 0.09；已有图纸中的样式不变）。JS 侧对应 `ordinateDim` / `arcLengthDim` / `joggedRadiusDim` / `centerMark`，批量 JSON、`cad.Drawing` 与编辑事务均可用。
 
 ## [13.5.0] - 2026-12-29
 

@@ -666,33 +666,63 @@ return cad.open("js2.dwg").dimensions().map((x) => [x.is_overridden, Math.round(
     assert_eq!(values, [15.708, 20.0, 30.0, 47.124, 100.0, 120.0, 120.0]);
 }
 
+/// A drawing of `version` that holds one line, written without this crate.
+fn old_drawing(dir: &Path, ext: &str, version: acadrust::DxfVersion) -> std::path::PathBuf {
+    let mut doc = CadDocument::new();
+    doc.version = version;
+    let line = Line::from_points(Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0));
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    let src = dir.join(format!("old.{ext}"));
+    if ext == "dwg" {
+        DwgWriter::write_to_file(&src, &doc).unwrap();
+    } else {
+        acadrust::DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    }
+    src
+}
+
+fn additions() -> Vec<Value> {
+    all_types()
+        .into_iter()
+        .map(|mut v| {
+            v["op"] = json!("add");
+            v.as_object_mut().unwrap().remove("style");
+            v
+        })
+        .collect()
+}
+
+/// ARC_DIMENSION and LARGE_RADIAL_DIMENSION are new in AutoCAD 2004 (AC1018).
 #[test]
-fn an_r2000_drawing_takes_the_types_by_edit_with_their_classes() {
-    use acadrust::{DwgWriter, DxfVersion, DxfWriter, Line, Vector3};
+fn an_r2000_drawing_refuses_arc_length_and_jogged_radius() {
     for ext in ["dxf", "dwg"] {
         let dir = tempfile::tempdir().unwrap();
-        let mut doc = CadDocument::new();
-        doc.version = DxfVersion::AC1015;
-        let line = Line::from_points(Vector3::ZERO, Vector3::new(1.0, 1.0, 0.0));
-        doc.add_entity(EntityType::Line(line)).unwrap();
-        let src = dir.path().join(format!("r2000.{ext}"));
-        if ext == "dwg" {
-            DwgWriter::write_to_file(&src, &doc).unwrap();
-        } else {
-            DxfWriter::new(&doc).write_to_file(&src).unwrap();
+        let src = old_drawing(dir.path(), ext, acadrust::DxfVersion::AC1015);
+        for (n, at) in [(0, 2), (1, 4)] {
+            let (out, result) = edit(&src, json!([additions()[at]]), &format!("no{n}.{ext}"));
+            let said = String::from_utf8_lossy(&result.stderr);
+            assert!(!result.status.success(), "{ext} {at}: accepted");
+            assert!(said.contains("requires AC1018"), "{ext} {at}: {said}");
+            assert!(!out.exists(), "{ext} {at}");
         }
-        let adds: Vec<Value> = all_types()
-            .into_iter()
-            .map(|mut v| {
-                v["op"] = json!("add");
-                v.as_object_mut().unwrap().remove("style");
-                v
-            })
-            .collect();
-        let (out, result) = edit(&src, json!(adds), &format!("out.{ext}"));
+        let rest: Vec<Value> = [0, 1, 5, 6, 7].map(|at| additions()[at].clone()).into();
+        let (out, result) = edit(&src, json!(rest), &format!("out.{ext}"));
         assert!(result.status.success(), "{ext}: {}", String::from_utf8_lossy(&result.stderr));
         let saved = read_native(&out);
-        assert_eq!(saved.version, DxfVersion::AC1015, "{ext}");
+        assert_eq!(saved.version, acadrust::DxfVersion::AC1015, "{ext}");
+        assert_eq!(dimensions(&saved).len(), 3, "{ext}");
+    }
+}
+
+#[test]
+fn an_r2004_drawing_takes_the_types_by_edit_with_their_classes() {
+    for ext in ["dxf", "dwg"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = old_drawing(dir.path(), ext, acadrust::DxfVersion::AC1018);
+        let (out, result) = edit(&src, json!(additions()), &format!("out.{ext}"));
+        assert!(result.status.success(), "{ext}: {}", String::from_utf8_lossy(&result.stderr));
+        let saved = read_native(&out);
+        assert_eq!(saved.version, acadrust::DxfVersion::AC1018, "{ext}");
         let values: Vec<f64> = dimensions(&saved).iter().map(|d| d.measurement()).collect();
         let expected = [30.0, 15.0, ARC_ACROSS_ZERO, ARC_MAJOR, 280.0, 120.0];
         assert!(values.iter().zip(expected).all(|(a, b)| near(*a, b)), "{ext}: {values:?}");

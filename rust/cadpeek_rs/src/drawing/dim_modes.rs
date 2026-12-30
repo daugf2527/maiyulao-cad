@@ -14,7 +14,7 @@ use acadrust::{
     },
     tables::DimStyle,
     xdata::{ExtendedData, ExtendedDataRecord, XDataValue},
-    CadDocument, EntityType, Line, Vector3,
+    CadDocument, DxfVersion, EntityType, Line, Vector3,
 };
 use std::f64::consts::TAU;
 
@@ -176,6 +176,15 @@ fn build(
         return Err(CadError::invalid_args(
             "rotation_deg, dim_line_point and ext_line_rotation_deg are for linear and aligned dimensions",
         ));
+    }
+    // Both classes are new in AutoCAD 2004.
+    if matches!(r.mode, DimensionMode::ArcLength | DimensionMode::JoggedRadius)
+        && doc.version < DxfVersion::AC1018
+    {
+        return Err(CadError::invalid_args(format!(
+            "an arc_length or jogged_radius dimension requires AC1018 (2004)+ (target version is {})",
+            super::document::format_dwg_version(doc.version)
+        )));
     }
     let style = doc.dim_styles.get(place.style).ok_or_else(|| CadError::invalid_args("missing dimension style"))?;
     let sizes = Sizes::of(style);
