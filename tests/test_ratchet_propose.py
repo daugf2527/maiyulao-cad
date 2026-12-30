@@ -8,7 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "eval"))
 
-import four_dim_gate
 import ratchet_propose
 
 
@@ -123,9 +122,10 @@ class TestRatchetPropose(unittest.TestCase):
         self.assertEqual(remaining["case_b.dwg"]["streak_pass"], 0)
 
     def test_run_envelope_detects_profile_and_rss(self) -> None:
-        env = four_dim_gate.build_run_envelope(
+        env = ratchet_propose.build_run_envelope(
             bin_path="/tmp/target/release/maiyulao-cad",
             roots=[ROOT],
+            repo_root=ROOT,
             jobs=4,
             elapsed_s=12.345,
             dimensions={"perf": {"records": [{"peak_rss_mb": 120.5}, {"peak_rss_mb": 240.0}]}},

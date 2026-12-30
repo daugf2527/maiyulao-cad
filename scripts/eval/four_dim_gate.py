@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -40,6 +39,7 @@ from four_dim_metrics import discover_tiered_corpus, load_mupdf, stride_slice
 from four_dim_perf_suite import run_perf_suite
 from four_dim_render_suite import run_render_suite
 from four_dim_takeoff_pdf_suite import run_pdf_dwg_suite, run_takeoff_suite
+from ratchet_propose import build_run_envelope
 
 ALL_DIMS = ("draw", "render", "takeoff", "pdf-dwg", "perf")
 DEFAULT_REPO_RATCHET = HERE / "four_dim_baseline.json"
@@ -266,101 +266,6 @@ def structure_summary_lines(summary: dict[str, dict[str, Any]]) -> list[str]:
     return lines
 
 
-def _detect_profile(bin_path: str, explicit: str | None) -> str:
-    if explicit:
-        return explicit
-    norm = bin_path.replace("\\", "/")
-    for tag in ("release", "ci", "debug"):
-        if f"/target/{tag}/" in norm:
-            return tag
-    return "unknown"
-
-
-def _detect_ram_gib() -> float | None:
-    meminfo = Path("/proc/meminfo")
-    if not meminfo.is_file():
-        return None
-    for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if line.startswith("MemTotal:"):
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                return round(int(parts[1]) / (1024 * 1024), 2)
-    return None
-
-
-def _git_head(cwd: Path) -> str | None:
-    try:
-        cp = subprocess.run(
-            ["git", "-C", str(cwd), "rev-parse", "HEAD"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    sha = cp.stdout.strip()
-    return sha if cp.returncode == 0 and len(sha) >= 7 else None
-
-
-def _extract_peak_rss_mb(dimensions: dict[str, dict[str, Any]]) -> float | None:
-    perf = dimensions.get("perf")
-    if not isinstance(perf, dict):
-        return None
-    samples: list[float] = []
-    for row in perf.get("records") or perf.get("cases") or ():
-        if not isinstance(row, dict):
-            continue
-        for key in ("peak_rss_mb", "rss_mb", "max_rss_mb"):
-            val = row.get(key)
-            if isinstance(val, (int, float)) and val >= 0:
-                samples.append(float(val))
-    return round(max(samples), 2) if samples else None
-
-
-def _detect_corpus_sha(roots: list[Path], explicit: str | None) -> str | None:
-    if explicit:
-        return explicit
-    for root in roots:
-        for candidate in (root, root.parent):
-            if (candidate / ".git").exists():
-                sha = _git_head(candidate)
-                if sha:
-                    return sha
-    return None
-
-
-def build_run_envelope(
-    *,
-    bin_path: str,
-    roots: list[Path],
-    jobs: int,
-    elapsed_s: float,
-    dimensions: dict[str, dict[str, Any]],
-    profile: str | None = None,
-    runner_class: str | None = None,
-    corpus_sha: str | None = None,
-) -> dict[str, Any]:
-    libc_name, libc_ver = platform.libc_ver()
-    resolved_runner = runner_class or os.environ.get("CAD_RUNNER_CLASS")
-    if not resolved_runner:
-        resolved_runner = "github-hosted" if os.environ.get("GITHUB_ACTIONS") == "true" else "local"
-    commit = os.environ.get("GITHUB_SHA") or _git_head(REPO_ROOT)
-    return {
-        "commit": commit,
-        "profile": _detect_profile(bin_path, profile),
-        "runner_class": resolved_runner,
-        "cpu_count": os.cpu_count(),
-        "ram_gib": _detect_ram_gib(),
-        "os": f"{platform.system().lower()}-{platform.release()}",
-        "glibc": libc_ver if libc_name == "glibc" and libc_ver else None,
-        "corpus_sha": _detect_corpus_sha(roots, corpus_sha or os.environ.get("CAD_CORPUS_SHA")),
-        "jobs": jobs,
-        "wall_s": round(elapsed_s, 2),
-        "peak_rss_mb": _extract_peak_rss_mb(dimensions),
-    }
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", default=None, help="Path to maiyulao-cad binary")
@@ -501,6 +406,7 @@ def main(argv: list[str] | None = None) -> int:
     env_meta = build_run_envelope(
         bin_path=bin_path,
         roots=roots,
+        repo_root=REPO_ROOT,
         jobs=ns.jobs,
         elapsed_s=elapsed_s,
         dimensions=results,
