@@ -709,7 +709,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
 
         let mut inner_br = BlockRecord::new("NU_INNER");
         let h_line = doc
-            .add_entity(EntityType::Text(make_text("inner_anchor", 0.0, -60.0, 1.0)))
+            .add_entity(EntityType::Text(Box::new(make_text("inner_anchor", 0.0, -60.0, 1.0))))
             .unwrap();
         remove_from_model_space(&mut doc, h_line);
         inner_br.entity_handles.push(h_line);
@@ -723,7 +723,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         ] {
             let mut t = make_text(value, 0.0, y, 2.5);
             t.rotation = angle;
-            let h = doc.add_entity(EntityType::Text(t)).unwrap();
+            let h = doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
             remove_from_model_space(&mut doc, h);
             outer_br.entity_handles.push(h);
         }
@@ -746,7 +746,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         def.flags.constant = true;
         def.height = 2.5;
         def.rotation = FRAC_PI_2;
-        let h_def = doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        let h_def = doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
         remove_from_model_space(&mut doc, h_def);
         outer_br.entity_handles.push(h_def);
 
@@ -755,7 +755,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         att.insertion_point = Vector3::new(0.0, 20.0, 0.0);
         att.height = 2.5;
         nested.attributes.push(att);
-        let h_nested = doc.add_entity(EntityType::Insert(nested)).unwrap();
+        let h_nested = doc.add_entity(EntityType::Insert(Box::new(nested))).unwrap();
         remove_from_model_space(&mut doc, h_nested);
         outer_br.entity_handles.push(h_nested);
         doc.block_records.add(outer_br).unwrap();
@@ -764,7 +764,7 @@ fn nonuniform_insert_text_height_follows_baseline_normal_parity() {
         root.set_x_scale(sx);
         root.set_y_scale(sy);
         root.rotation = 0.3;
-        doc.add_entity(EntityType::Insert(root)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(root))).unwrap();
 
         let inspect = inspect_doc_rs("nonuniform.dxf", &doc, ProbeInfo::default(), "Model", false)
             .expect("inspect_doc_rs");

@@ -5233,7 +5233,7 @@ mod tests {
         assert!(report(&doc).virtual_rooms.is_empty());
         let note = "LDH:2.450";
         let text = Text::with_value(note.to_owned(), Vector3::new(1800., 1500., 0.)).with_height(180.);
-        doc.add_entity(EntityType::Text(text)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         let original = report(&doc).virtual_rooms;
         assert_eq!(original[0].name.as_deref(), Some(note));
         let pack = cad_plugin_api::RulePack::from_toml_str(
@@ -5260,7 +5260,7 @@ mod tests {
             let at = Vector3::new((left + right) / 2., 1500., 0.);
             let mut text = Text::with_value(note.to_owned(), at).with_height(200.);
             text.common.layer = "TEXT".into();
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         let pack = cad_plugin_api::RulePack::from_toml_str(
             include_str!("../../../examples/room-labels.toml"),

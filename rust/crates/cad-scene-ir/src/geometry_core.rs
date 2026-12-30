@@ -3639,7 +3639,7 @@ mod leaf_bbox_tests {
         add_block(&mut doc, "AT_LIMIT", vec![EntityType::MText(Box::new(styled_runs(MAX_RUNS)))]);
         add_block(&mut doc, "BAD", vec![line, EntityType::MText(Box::new(styled_runs(MAX_RUNS + 1)))]);
         let insert = acadrust::entities::Insert::new("BAD", Vector3::new(100.0, 0.0, 0.0));
-        add_block(&mut doc, "OUTER", vec![EntityType::Insert(insert)]);
+        add_block(&mut doc, "OUTER", vec![EntityType::Insert(Box::new(insert))]);
 
         let layer_states = build_layer_states(&doc);
         let boxes = compute_block_bboxes(&doc, &layer_states);
