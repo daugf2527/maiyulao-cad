@@ -274,6 +274,19 @@ pub(super) enum Shape {
         mode: DimensionMode,
         #[serde(default)]
         offset: f64,
+        /// Origin of an ordinate dimension.
+        datum: Option<Point>,
+        /// The center that a jogged radius dimension shows.
+        center_override: Option<Point>,
+        jog_at: Option<Point>,
+        jog_angle_deg: Option<f64>,
+    },
+    CenterMark {
+        center: Point,
+        radius: Option<f64>,
+        /// DIMCEN on the drawing; negative adds center lines.
+        size: Option<f64>,
+        style: Option<String>,
     },
 }
 
@@ -352,7 +365,7 @@ pub(super) struct HatchGradientSpec {
 }
 
 #[derive(Deserialize, Clone, Copy, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub(super) enum DimensionMode {
     #[default]
     Linear,
@@ -360,6 +373,9 @@ pub(super) enum DimensionMode {
     Radius,
     Diameter,
     Angular,
+    Ordinate,
+    ArcLength,
+    JoggedRadius,
 }
 
 #[derive(Deserialize, Clone, Copy)]

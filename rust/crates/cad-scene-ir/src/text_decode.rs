@@ -696,32 +696,22 @@ pub fn format_dim_override_text(ov: &str, meas: f64) -> String {
     crate::resolve_dimension_override_text(ov, meas, "")
 }
 
+/// Group 11 is optional. An explicit (0, 0) is a valid anchor or second endpoint.
+pub(crate) fn text_alignment_point(t: &acadrust::entities::Text) -> Option<acadrust::Vector3> {
+    match t.horizontal_alignment {
+        TextHorizontalAlignment::Left
+            if !matches!(
+                t.vertical_alignment,
+                TextVerticalAlignment::Top | TextVerticalAlignment::Middle
+            ) => None,
+        _ => t.alignment_point,
+    }
+}
+
 pub fn text_anchor_ocs(t: &acadrust::entities::Text) -> (f64, f64) {
-    let use_ap = match t.horizontal_alignment {
-        TextHorizontalAlignment::Center
-        | TextHorizontalAlignment::Middle
-        | TextHorizontalAlignment::Right => true,
-        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => false,
-        _ => matches!(
-            t.vertical_alignment,
-            TextVerticalAlignment::Top | TextVerticalAlignment::Middle
-        ),
-    };
-    let pt = if use_ap {
-        if let Some(ap) = t.alignment_point {
-            if ap.x.abs() > 1e-6
-                || ap.y.abs() > 1e-6
-                || (t.insertion_point.x.abs() <= 1e-6 && t.insertion_point.y.abs() <= 1e-6)
-            {
-                ap
-            } else {
-                t.insertion_point
-            }
-        } else {
-            t.insertion_point
-        }
-    } else {
-        t.insertion_point
+    let pt = match t.horizontal_alignment {
+        TextHorizontalAlignment::Fit | TextHorizontalAlignment::Aligned => t.insertion_point,
+        _ => text_alignment_point(t).unwrap_or(t.insertion_point),
     };
     cad_kernel::ocs_to_wcs_2d(t.normal, pt.x, pt.y, pt.z)
 }

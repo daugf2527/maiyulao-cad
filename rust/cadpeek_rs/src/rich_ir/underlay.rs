@@ -412,7 +412,7 @@ mod tests {
         for primitive in &ir.primitives {
             assert_eq!(ir.styles.get(primitive.style_id()).unwrap().layer_name, "SITE");
         }
-        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _))| (span.clone(), *h)).collect();
+        let runs: Vec<_> = ir.origins.runs.0.iter().map(|(span, (h, _, _))| (span.clone(), *h)).collect();
         assert_eq!(runs, [(0..2, handle.value())]);
     }
 

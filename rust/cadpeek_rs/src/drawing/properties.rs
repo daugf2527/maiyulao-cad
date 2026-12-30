@@ -14,6 +14,7 @@ use acadrust::{
 use serde::Deserialize;
 use serde_json::Value;
 
+#[derive(Clone)]
 pub(super) enum Weight {
     Hundredths(i16),
     Millimeters(String),
@@ -110,14 +111,14 @@ impl Weight {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RgbColor {
     rgb: [u8; 3],
 }
 
 /// Color of an entity: an ACI number, a name to follow its layer or block, or TrueColor RGB.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum EntityColor {
     Index(serde_json::Number),
@@ -142,7 +143,7 @@ impl EntityColor {
 
 /// Transparency of an entity or layer: AutoCAD percentage 0..=90 (or "0%".."90%"),
 /// plus "ByLayer"/"ByBlock" for entities only.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum EntityTransparency {
     Percent(f64),
