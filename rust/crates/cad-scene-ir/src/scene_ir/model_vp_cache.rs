@@ -2543,7 +2543,7 @@ mod bounds_3d_tests {
         for anchor in [None, Some(Vector3::new(0., 0., 0.))] {
             t.alignment_point = anchor;
             let x = anchor.unwrap_or(start).x;
-            let bounds = conservative_leaf_bounds(&EntityType::Text(t.clone()), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::Text(Box::new(t.clone())), &Mat4::IDENTITY);
             assert!(matches!(bounds, ConservativeBounds::Finite([lo, _, hi, _]) if lo <= x && hi >= x));
             assert_eq!(crate::wcs_view::text_visual_anchor_wcs(&t), [x, 0.]);
             assert_eq!(crate::text_anchor_ocs(&t), (x, 0.));
