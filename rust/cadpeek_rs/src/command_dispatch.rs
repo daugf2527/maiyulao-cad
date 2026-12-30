@@ -22,8 +22,8 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::batch_frames::{
-    check_frame_cad_failures, inspect_directory_rs, split_frames_export_rs,
-    split_frames_export_with_opts, validate_cad_dir_path, validate_output_dir_path,
+    check_frame_cad_failures, inspect_directory_rs, split_frames_export_with_opts,
+    split_frames_export_with_shx_rs, validate_cad_dir_path, validate_output_dir_path,
     validate_split_frames_out_dir, write_frame_cad_files, BatchCatalogOutcome, FramesOutput,
     SplitFramesExportOpts, SplitFramesOutcome,
 };
@@ -1058,7 +1058,7 @@ pub fn audit_all_layouts<'a>(
             );
         }
         metrics.merge_from(&prepared.metrics);
-        areas.push_layout(layout, prepared.metrics.total_net_area_cad, None);
+        areas.push_space(res.paper_space_breakdown.is_none(), prepared.metrics.total_net_area_cad, None);
         signals.get_or_insert(prepared.signals);
     }
     // Same rule as `measure --layout all`: model and paper areas use different coordinate
@@ -2180,6 +2180,23 @@ impl<'a> RasterRenderRequest<'a> {
     }
 }
 
+// Delay the runtime error until valid sibling outputs and all manifests have been written.
+// Only the first failure goes into the command error. The manifest retains every detail.
+fn check_split_render(outcome: &SplitFramesOutcome) -> Result<(), CadError> {
+    if outcome.ok {
+        return Ok(());
+    }
+    let detail = outcome
+        .items
+        .iter()
+        .find_map(|item| item.error.as_ref().map(|e| format!("frame {}: {e}", item.index)))
+        .or_else(|| outcome.pdf_degraded_reasons.first().cloned())
+        .unwrap_or_else(|| "missing output".to_owned());
+    Err(CadError::runtime(format!(
+        "Split-frame export failed ({detail}). See '{}'", outcome.frames_json_path
+    )))
+}
+
 pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
@@ -2246,6 +2263,7 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
             }
             check_frame_cad_failures(&res.items, fmt, cad_dir)?;
         }
+        check_split_render(&res)?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
     let resolved_bbox = resolve_bbox_or_norm_coords(
@@ -2322,6 +2340,8 @@ impl<'a> PdfRenderRequest<'a> {
         error_classify::validate_theme_typed(self.theme)?;
         if self.split_frames {
             validate_split_frame_pdf_crop(self.bbox.is_some() || self.norm.is_some())?;
+            // Same route-time `-o` directory check as the CLI and raster split routes (#997).
+            validate_split_frames_out_dir(self.out)?;
         } else if let Some((u0, v0, u1, v1)) = self.norm {
             error_classify::validate_norm4_typed(u0, v0, u1, v1)?;
         }
@@ -2332,7 +2352,7 @@ impl<'a> PdfRenderRequest<'a> {
 pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput, CadError> {
     req.validate()?;
     if req.split_frames {
-        let res = split_frames_export_rs(
+        let res = split_frames_export_with_shx_rs(
             req.file,
             req.out,
             req.layout,
@@ -2344,7 +2364,9 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
             req.ctb,
             req.font,
             req.grid,
+            req.shx_dir,
         )?;
+        check_split_render(&res)?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
     let bb = resolve_bbox_or_norm_coords(
@@ -3170,7 +3192,7 @@ impl MultiLayoutMeasureAggregator {
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
-            self.push_layout(layout, res.total_net_area, None);
+            self.push_space(res.paper.is_none(), res.total_net_area, None);
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
@@ -3178,7 +3200,7 @@ impl MultiLayoutMeasureAggregator {
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
-            self.push_layout(layout, res.total_net_area, Some(res.total_linear_length));
+            self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
             LayoutMeasurement::Stats(res)
         };
         Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
@@ -3194,14 +3216,24 @@ impl MultiLayoutMeasureAggregator {
         }
     }
 
+    /// Compatibility entry point for callers with canonical space labels only.
     pub fn push_layout(
         &mut self,
         layout_name: &str,
         net_area: Option<f64>,
         linear_length: Option<f64>,
     ) {
+        self.push_space(layout_name.eq_ignore_ascii_case("Model"), net_area, linear_length);
+    }
+
+    fn push_space(
+        &mut self,
+        is_model: bool,
+        net_area: Option<f64>,
+        linear_length: Option<f64>,
+    ) {
         self.layout_count += 1;
-        if layout_name.eq_ignore_ascii_case("Model") {
+        if is_model {
             self.has_model = true;
         } else {
             self.has_paper = true;
@@ -3928,6 +3960,17 @@ mod tests {
                 layers: None,
             };
             assert_eq!(tile.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
+
+            let pdf = PdfRenderRequest {
+                file: "sample.dxf",
+                out: bad_s,
+                layout: "Model",
+                auto_rotate: true,
+                theme: "dark",
+                split_frames: true,
+                ..Default::default()
+            };
+            assert_eq!(pdf.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
         }
 
         // The split manifest slot is part of the same `-o` plan.
@@ -3939,6 +3982,17 @@ mod tests {
             slot_req.validate_and_route().unwrap_err().code(),
             CadErrorCode::InvalidArgs
         );
+
+        let slot_pdf = PdfRenderRequest {
+            file: "sample.dxf",
+            out: manifest_slot.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: true,
+            theme: "dark",
+            split_frames: true,
+            ..Default::default()
+        };
+        assert_eq!(slot_pdf.validate().unwrap_err().code(), CadErrorCode::InvalidArgs);
 
         // Positive: missing nested paths and existing directories still route.
         let mut deep_missing = dir.path().join("fresh");
@@ -3962,7 +4016,27 @@ mod tests {
             tiles_req.tiles = true;
             tiles_req.format = Some("png");
             assert_eq!(tiles_req.validate_and_route().unwrap(), RenderRoute::Tiles);
+            let pdf = PdfRenderRequest {
+                file: "sample.dxf",
+                out: good_s,
+                layout: "Model",
+                auto_rotate: true,
+                theme: "dark",
+                split_frames: true,
+                ..Default::default()
+            };
+            pdf.validate().expect("creatable split PDF out dir");
         }
+        // A non-split PDF `-o` is a file path, so an existing regular file there stays allowed.
+        let doc_pdf = PdfRenderRequest {
+            file: "sample.dxf",
+            out: regular_file.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: true,
+            theme: "dark",
+            ..Default::default()
+        };
+        doc_pdf.validate().expect("non-split PDF out is a file path");
         // A non-split raster `-o` is a file path, so a regular file there stays allowed.
         let mut raster_req = sample_render_req();
         raster_req.out = regular_file.to_str().unwrap();

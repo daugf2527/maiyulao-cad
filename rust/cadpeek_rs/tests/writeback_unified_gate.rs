@@ -776,6 +776,7 @@ fn batch_frames_prunes_ghost_unknown_entities_and_uses_checked_writeback() {
             None,
             None,
             false,
+            None,
         )
         .unwrap_or_else(|e| panic!("split frames {fmt} failed: {e}"));
 
