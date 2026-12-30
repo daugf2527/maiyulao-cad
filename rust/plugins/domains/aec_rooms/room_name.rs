@@ -1,6 +1,7 @@
 //! Keep the decoded label as evidence. Only a structured MTEXT measurement
 //! suffix can be removed from a name, never from plan detection.
 use super::{room_label_score, LabelUse, RoomText, EXPLICIT_NAME_SCORE};
+use cad_kernel::format_units::{parse_exact_claimed_area_m2, parse_grouped_decimal};
 use cad_plugin_api::RoomLabelRules;
 
 impl RoomText {
@@ -41,57 +42,42 @@ fn measured_title(text: &str, rules: Option<&RoomLabelRules>) -> Option<(usize, 
     (score == EXPLICIT_NAME_SCORE).then_some((title.len(), score))
 }
 
-const AREA_UNITS: [&str; 5] = ["㎡", "M²", "M2", "平方米", "平米"];
-const AREA_TAGS: [&str; 2] = ["面积", "S"];
+/// CJK spellings of square metres; the kernel's claimed-area grammar reads them as `㎡`.
+const CJK_AREA_UNITS: [&str; 2] = ["平方米", "平米"];
 const HEIGHT_TAGS: [&str; 3] = ["层高", "净高", "H"];
 
-/// A measurement row is an optional quantity tag (`面积`, `S`, `层高`, `净高`, `H`),
-/// an optional `:` / `：` / `=` separator, one plain decimal and its unit.
-/// Metres count only after a height tag: a bare `3m` row is not stripped.
+/// A measurement row is one whole quantity:
+/// - an area claim exactly as `cad_kernel::format_units` reads it (optional `面积`/`S`/`A` tag,
+///   optional `=`/`:`/`：`, one decimal, `㎡`/`m²`/`m2` or the CJK `平方米`/`平米`), or
+/// - a height: an optional `层高`/`净高`/`H` tag and separator, one decimal and `mm`.
+///   Metres count only after a height tag: a bare `3m` row is not stripped.
+///
+/// Numbers go through the kernel's grouped-decimal grammar, so a room label and an audit
+/// claim never disagree on what `1,234.5` or `1.234,5` means.
 fn is_measurement(row: &str) -> bool {
-    let upper = row.trim().to_ascii_uppercase();
-    if let Some(value) = AREA_UNITS.iter().find_map(|unit| upper.strip_suffix(*unit)) {
-        return is_quantity(value, &AREA_TAGS, false);
+    let row = row.trim();
+    let area = match CJK_AREA_UNITS.iter().find_map(|unit| row.strip_suffix(*unit)) {
+        Some(value) => parse_exact_claimed_area_m2(&format!("{value}㎡")),
+        None => parse_exact_claimed_area_m2(row),
+    };
+    if area.is_some() {
+        return true;
     }
+    let upper = row.to_ascii_uppercase();
     if let Some(value) = upper.strip_suffix("MM") {
-        return is_quantity(value, &HEIGHT_TAGS, false);
+        return is_height(value, false);
     }
-    upper.strip_suffix('M').is_some_and(|value| is_quantity(value, &HEIGHT_TAGS, true))
+    upper.strip_suffix('M').is_some_and(|value| is_height(value, true))
 }
 
-fn is_quantity(value: &str, tags: &[&str], tag_required: bool) -> bool {
+fn is_height(value: &str, tag_required: bool) -> bool {
     let value = value.trim();
-    let tagged = tags.iter().find_map(|tag| value.strip_prefix(*tag));
+    let tagged = HEIGHT_TAGS.iter().find_map(|tag| value.strip_prefix(*tag));
     if tag_required && tagged.is_none() {
         return false;
     }
     let n = tagged.unwrap_or(value).trim_start();
-    is_plain_number(n.strip_prefix([':', '：', '=']).unwrap_or(n).trim())
-}
-
-/// A plain decimal (`24`, `18.5`, `12,5`) or a thousands-grouped value (`1,234.5`,
-/// `1.234,5`, `12,345`). Groups of three follow a 1–3 digit lead without a leading
-/// zero and share one separator; the decimal mark, if any, is the other one. This is
-/// the grouping `cad_kernel::format_units::parse_claimed_area_m2` reads, held to whole
-/// tokens so `1.2.3` or `1,234,5` never pass as a quantity.
-fn is_plain_number(n: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match n.split_once(['.', ',']) {
-        None => return digits(n),
-        Some((a, b)) if digits(a) && digits(b) => return true,
-        Some(_) => {}
-    }
-    [(',', '.'), ('.', ',')].into_iter().any(|(group, mark)| {
-        let (int, frac) = n.split_once(mark).unwrap_or((n, "0"));
-        let mut groups = int.split(group);
-        let lead = groups.next().unwrap_or_default();
-        int.contains(group)
-            && (1..=3).contains(&lead.len())
-            && digits(lead)
-            && !lead.starts_with('0')
-            && groups.all(|g| g.len() == 3 && digits(g))
-            && digits(frac)
-    })
+    parse_grouped_decimal(n.strip_prefix([':', '：', '=']).unwrap_or(n).trim()).is_some()
 }
 
 #[cfg(test)]
@@ -121,6 +107,9 @@ mod tests {
             ("主卧室\n面积 1.234,5 M²", "主卧室"),
             ("OFFICE 101\nS=12,345,678 m2\nH=3,000mm", "OFFICE 101"),
             ("会议室\n层高 1.200.000 MM", "会议室"),
+            // The kernel's claimed-area labels, `A` included, mark an area row too.
+            ("OFFICE 101\nA = 24 m²", "OFFICE 101"),
+            ("主卧室\n面积：1,234.5平米", "主卧室"),
         ] {
             let rt = label(text);
             assert_eq!(rt.name(), name);
@@ -147,6 +136,9 @@ mod tests {
             "OFFICE\n1,234,5㎡", "OFFICE\n1.234.5㎡", "OFFICE\n1,234.5.6㎡",
             "OFFICE\n1,23,456㎡", "OFFICE\n1,2345,678㎡", "OFFICE\n01,234.5㎡",
             "OFFICE\n1,234.㎡", "OFFICE\n,234㎡", "OFFICE\n1234,567.8㎡",
+            // Kernel-strict tokens: no sign, exponent, glued rate or trailing note.
+            "OFFICE\n+24㎡", "OFFICE\n1e3mm", "OFFICE\n12 m2/h", "OFFICE\n24㎡ 南向",
+            "OFFICE\n平米", "OFFICE\nH=1,234,5mm",
         ] {
             assert_eq!(label(text).name(), text, "{text}");
         }
