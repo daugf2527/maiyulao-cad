@@ -4006,7 +4006,9 @@ pub fn diff_impl_opts_with_theme(
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let explicit_tol = tol_opt.filter(|t| *t > 0.0).map(|t| t * (1.0 - 1e-9));
+    let explicit_tol = tol_opt
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t * (1.0 - 1e-9));
     let mut eff_unchanged_tol = explicit_tol.unwrap_or(base_unchanged_tol);
     let alignment = if auto_align {
         let (sim_opt, mut info) =
