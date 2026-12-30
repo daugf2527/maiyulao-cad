@@ -1,21 +1,17 @@
 """卖鱼佬看图王 (Maiyulao CAD) — thin PyO3 JSON wrapper over ``cadpeek._rust_core``.
 Unified 4-module API: view (`probe`/`inspect`/`query`/`render`), draw (`create`/`edit`/`annotate`),
 pdf (`import_pdf`), qa (`measure`/`audit`/`diff`), plus `help`/`dts`/`cad_eval`."""
-
 import json
 from pathlib import Path
 from typing import Any
-
 from . import _rust_core
 
 __version__: str = _rust_core.version()
 version = _rust_core.version
 build_id = _rust_core.build_id
 
-
 def _call_json(fn: Any, *args: Any, **kwargs: Any) -> Any:
     return json.loads(fn(*args, **kwargs))
-
 
 def _csv_layers(layers: str | list[str] | None) -> str | None:
     return layers if layers is None or isinstance(layers, str) else ",".join(layers)
@@ -46,11 +42,9 @@ def probe(path: str | Path) -> dict[str, Any]:
     """Probe DWG/DXF version, proxy flags, and file metadata."""
     return _call_json(_rust_core.probe_file, str(path))
 
-
 def inspect(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, include_occluded: bool = False) -> dict[str, Any]:
     """Inspect a DWG/DXF/PDF file via the authoritative Rust Scene-IR kernel."""
     return _call_json(_rust_core.inspect_file, str(path), layout=layout, auto_rotate=auto_rotate, include_occluded=include_occluded)
-
 
 def query(
     path: str | Path, *, layout: str = "auto", bbox: tuple[float, float, float, float] | None = None,
@@ -75,7 +69,6 @@ def query(
         suggest_links=suggest_links, dependencies=dependencies, include_blocks=include_blocks,
         include_properties=include_properties,
     )
-
 
 def measure(
     path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
@@ -109,7 +102,6 @@ def measure(
         include_occluded=include_occluded, source=source,
     )
 
-
 def render(
     path: str | Path, out_path: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
     theme: str = "color", bbox: tuple[float, float, float, float] | None = None,
@@ -136,11 +128,9 @@ def render(
         font_path=font_path, ctb_path=ctb_path, coord_grid=coord_grid,
     )
 
-
 def audit(path: str | Path, *, layout: str = "auto", auto_rotate: bool = True, gap_tol: float | None = None) -> dict[str, Any]:
     """Audit dimension overrides, closed loops, and leader bindings."""
     return _call_json(_rust_core.audit_file, str(path), layout=layout, auto_rotate=auto_rotate, gap_tol=gap_tol)
-
 
 def diff(
     path_a: str | Path, path_b: str | Path, *, layout: str = "auto", auto_rotate: bool = True,
@@ -152,16 +142,13 @@ def diff(
         tol=tol, redline_pdf=redline_pdf, redline_jpg=redline_jpg, auto_align=auto_align,
     )
 
-
 def create(spec: dict[str, Any], out_path: str | Path) -> dict[str, Any]:
     """Create a new editable Model-space DWG/DXF from an inline drawing specification."""
     return _call_json(_rust_core.create_drawing_json, json.dumps(spec, allow_nan=False), str(out_path))
 
-
 def edit(path: str | Path, spec: dict[str, Any], out_path: str | Path) -> dict[str, Any]:
     """Apply one versioned Model-space transaction (pass strict=True for lossless refusal)."""
     return _call_json(_rust_core.edit_drawing_json, str(path), json.dumps(spec, allow_nan=False), str(out_path))
-
 
 def annotate(
     input_path: str | Path, out_path: str | Path, *, notes: list[dict[str, Any]] | None = None,
@@ -176,11 +163,9 @@ def annotate(
         allow_lossy_dwg=allow_lossy_dwg, strict_lossless=strict_lossless,
     )
 
-
 def import_pdf(pdf_path: str | Path, out_path: str | Path, **opts: Any) -> dict[str, Any]:
     """Materialize one vector PDF page into DWG/DXF (defaults: mode='recover', useSourceIdentity=True)."""
     return cad_eval(f"return cad.importPdf({json.dumps(str(pdf_path))}, {json.dumps(str(out_path))}, {json.dumps(opts)});")["result"]
-
 
 __all__ = [
     "__version__", "_rust_core", "annotate", "audit", "build_id", "cad_eval", "clear_doc_cache",
