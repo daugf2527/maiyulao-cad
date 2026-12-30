@@ -349,6 +349,50 @@ pub fn query_entity_view<'a>(
     )
 }
 
+/// The one meaning of `--block` in both query modes: a case-insensitive substring of the
+/// instance's resolved block name (the dynamic block's own name, e.g. `Window`) or of its raw
+/// block reference (the anonymous `*U40` representation). `pat` is already lower-case.
+fn block_instance_matches(inst: &BlockInstanceRow, pat: &str) -> bool {
+    inst.block_name.to_ascii_lowercase().contains(pat)
+        || inst.raw_block_name.to_ascii_lowercase().contains(pat)
+}
+
+/// Entity-mode `--block`, selecting exactly the entities placed by the instances that
+/// [`block_instance_page`] lists for the same pattern.
+///
+/// `SceneEntity::block_path` carries only raw reference names, so a dynamic block's children
+/// read `*U40` there and its resolved name lives on the instance row alone. An entity belongs to
+/// every instance whose complete placement path prefixes its own `insert_handle_path`, which also
+/// reaches entities nested any depth below a matching ancestor. Rows without an instance (no
+/// placement row was produced for them) still match on their raw `block_path` names.
+struct BlockFilter<'a> {
+    pat: String,
+    placements: HashSet<&'a [String]>,
+}
+
+impl<'a> BlockFilter<'a> {
+    fn new(scene: &'a NormalizedScene, pattern: &str) -> Self {
+        let pat = pattern.to_ascii_lowercase();
+        let placements = scene
+            .block_instances
+            .iter()
+            .filter(|inst| block_instance_matches(inst, &pat))
+            .map(|inst| &*inst.insert_handle_path)
+            .collect();
+        Self { pat, placements }
+    }
+
+    fn matches_entity(&self, ent: &SceneEntity) -> bool {
+        let path = &*ent.insert_handle_path;
+        (!self.placements.is_empty()
+            && (1..=path.len()).any(|depth| self.placements.contains(&path[..depth])))
+            || ent
+                .block_path
+                .iter()
+                .any(|name| name.to_ascii_lowercase().contains(&self.pat))
+    }
+}
+
 pub fn entity_page<'a, Row>(
     scene: &'a NormalizedScene,
     filter: &SceneQueryFilter<'_>,
@@ -368,7 +412,7 @@ pub fn entity_page<'a, Row>(
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
     let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
+    let blk_filter = block_name.map(|s| BlockFilter::new(scene, s));
     let compiled_re = match text_filter {
         Some((pat, true)) => {
             if pat.len() > 2048 {
@@ -415,12 +459,8 @@ pub fn entity_page<'a, Row>(
         ) {
             return;
         }
-        if let Some(ref bn) = blk_filter {
-            if !ent
-                .block_path
-                .iter()
-                .any(|p| p.to_ascii_lowercase() == *bn)
-            {
+        if let Some(ref blk) = blk_filter {
+            if !blk.matches_entity(ent) {
                 return;
             }
         }
@@ -838,9 +878,7 @@ pub fn block_instance_page<'a, Row>(
     let mut total = 0;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
-            if !inst.block_name.to_ascii_lowercase().contains(pat)
-                && !inst.raw_block_name.to_ascii_lowercase().contains(pat)
-            {
+            if !block_instance_matches(inst, pat) {
                 return;
             }
         }

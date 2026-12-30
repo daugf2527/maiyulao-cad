@@ -243,3 +243,66 @@ fn dynamic_block_plain_attributes_edit_losslessly_while_field_attributes_refuse(
     );
     assert!(!ok_expr && !bad_expr_out.exists());
 }
+
+fn query_rows(src: &Path, extra: &[&str]) -> Value {
+    let mut args = vec!["query", src.to_str().unwrap(), "--layout", "Model", "--no-rotate"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["--limit", "0", "--json"]);
+    let (ok, v, err) = run_cli(&args, None);
+    assert!(ok, "query {extra:?} failed: {err}");
+    v
+}
+
+fn handle_path(row: &Value) -> Vec<String> {
+    row.get("insert_handle_path")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Issue #1325: on a real drawing whose `Window` dynamic block is placed through 14 anonymous
+/// `*U` representations, entity-mode `--block` returns exactly the entities of the instances that
+/// `--instances --block` lists, by the dynamic block's own name or its raw `*U` name.
+#[test]
+fn entity_block_filter_follows_dynamic_block_names_like_instance_mode() {
+    let src = fixture("blocks_and_tables_-_metric.dwg");
+    assert!(src.is_file(), "missing fixture {src:?}");
+    let all = query_rows(&src, &[]);
+    let all = all["entities"].as_array().expect("entities");
+    for pattern in ["Window", "window", "Door", "Sink", "*U4", "NoSuchBlock_1325"] {
+        let listed = query_rows(&src, &["--instances", "--block", pattern]);
+        let placements: std::collections::HashSet<Vec<String>> = listed["instances"]
+            .as_array()
+            .expect("instances")
+            .iter()
+            .map(handle_path)
+            .collect();
+        let owned = |row: &Value| {
+            let path = handle_path(row);
+            (1..=path.len()).any(|depth| placements.contains(&path[..depth].to_vec()))
+        };
+        let expected = all.iter().filter(|row| owned(row)).count();
+        let got = query_rows(&src, &["--block", pattern]);
+        assert_eq!(got["total"].as_u64(), Some(expected as u64), "{pattern}");
+        assert_eq!(got["degraded"], json!(false), "{pattern}");
+        assert!(got["entities"].as_array().unwrap().iter().all(owned), "{pattern}");
+        if pattern == "NoSuchBlock_1325" {
+            assert_eq!((listed["total"].as_u64(), expected), (Some(0), 0));
+        } else {
+            assert!(expected > 0, "{pattern}: fixture has no matching rows");
+        }
+    }
+
+    // The dynamic block's rows carry only anonymous names in `block_path`, yet match `Window`.
+    let windows = query_rows(&src, &["--block", "Window"]);
+    let rows = windows["entities"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["block_path"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|name| name.as_str().unwrap().starts_with("*U"))));
+    let listed = query_rows(&src, &["--instances", "--block", "Window"]);
+    let attribs = query_rows(&src, &["--block", "Window", "--type", "ATTRIB"]);
+    assert_eq!(attribs["total"], listed["total"], "one visible attribute per window");
+    assert!(attribs["entities"].as_array().unwrap().iter().all(|r| r["etype"] == "ATTRIB"));
+}

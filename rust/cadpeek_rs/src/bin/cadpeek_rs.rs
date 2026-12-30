@@ -726,7 +726,9 @@ struct QueryArgs {
     /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
     #[arg(long = "type")]
     entity_type: Vec<String>,
-    /// Filter entities or block instances by block name
+    /// Filter entities or block instances by block name: a case-insensitive substring of the
+    /// resolved name (a dynamic block's own name) or the raw `*U` reference. Entities match
+    /// through any enclosing block instance, at any nesting depth.
     #[arg(long)]
     block: Option<String>,
     /// Include full vertex coordinates on each returned entity

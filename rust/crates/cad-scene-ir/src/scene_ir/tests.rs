@@ -4120,3 +4120,93 @@ fn invalid_coords_are_not_double_reported_as_skipped_scene_inputs() {
         ["skipped_scene_inputs(1)", "invalid_coordinates(1)"]
     );
 }
+
+/// Issue #1325: entity-mode `--block` selects exactly the entities placed by the instances that
+/// `--instances --block` lists for the same pattern, by resolved (dynamic) name or raw `*U` name,
+/// with one case-insensitive substring meaning, at any nesting depth.
+#[test]
+fn entity_block_filter_selects_the_children_of_the_instances_instance_mode_lists() {
+    use std::sync::Arc as Shared;
+    let mut doc = CadDocument::new();
+    let mut owners = Vec::new();
+    for name in ["*U7", "CHAIR"] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        owners.push(h);
+    }
+    let line = |x: f64| {
+        let mut ln = Line::default();
+        ln.start = Vector3::new(x, 0.0, 0.0);
+        ln.end = Vector3::new(x + 1.0, 1.0, 0.0);
+        ln
+    };
+    for &owner in &owners {
+        let mut ln = line(0.0);
+        ln.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+    }
+    let mut nested = Insert::new("CHAIR", Vector3::new(5.0, 0.0, 0.0));
+    nested.common.owner_handle = owners[0];
+    doc.add_entity(EntityType::Insert(nested)).unwrap();
+    for x in [0.0, 100.0] {
+        doc.add_entity(EntityType::Insert(Insert::new("*U7", Vector3::new(x, 0.0, 0.0)))).unwrap();
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("CHAIR", Vector3::new(0.0, 50.0, 0.0)))).unwrap();
+    doc.add_entity(EntityType::Line(line(500.0))).unwrap();
+
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // Two `*U7` placements, the CHAIR nested in each, and one top-level CHAIR.
+    assert_eq!(scene.block_instances.len(), 5);
+    // Resolve `*U7` the way a dynamic block representation resolves to its own block name.
+    for row in &mut scene.block_instances {
+        if row.raw_block_name == "*U7" {
+            let d = Shared::clone(&row.definition);
+            row.definition = Shared::new(InsertFields {
+                handle: d.handle,
+                handle_hex: d.handle_hex.clone(),
+                block_name: "Window".into(),
+                canonical_block: Some("Window".into()),
+                raw_block_name: d.raw_block_name.clone(),
+                is_dynamic_block: true,
+                layer: d.layer.clone(),
+                space: d.space.clone(),
+            });
+        }
+    }
+    assert!(scene.entities.iter().all(|e| !e.block_path.iter().any(|p| p == "Window")));
+
+    let lines = ["LINE".to_string()];
+    for (pattern, instances, entities) in [
+        ("Window", 2, 4),
+        ("WINDOW", 2, 4),
+        ("wind", 2, 4),
+        ("*u7", 2, 4),
+        ("CHAIR", 3, 3),
+        ("chai", 3, 3),
+        ("Door", 0, 0),
+        ("Window2", 0, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, instances, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, entities, "{pattern}: entities");
+        for row in &page.entities {
+            let path = &*row.entity.insert_handle_path;
+            assert!(
+                listed.instances.iter().any(|inst| path.starts_with(&inst.insert_handle_path)),
+                "{pattern}: row outside every listed instance"
+            );
+        }
+    }
+    // The model-space LINE never matches a block filter.
+    let filter = SceneQueryFilter { etypes: &lines, ..SceneQueryFilter::default() };
+    let all = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    assert_eq!(all.total, 6);
+}
