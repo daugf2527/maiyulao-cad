@@ -199,3 +199,43 @@ def test_linetype_text_stands_in_its_gap(tmp_path: Path, line, upright):
     assert (min(across), max(across)) == pytest.approx((-1, 1), abs=0.05), corners
     upside_down = abs((degrees + 180) % 360 - 180) > 90.5
     assert upside_down == (line[0][0] > line[1][0] and not upright)
+
+
+@pytest.mark.parametrize("with_file", [True, False])
+def test_geojson_tiles_draw_a_shape_from_its_file(tmp_path: Path, with_file: bool):
+    """A `SHAPE` draws from its file in every output, not only where complex linetypes expand (#803).
+
+    GeoJSON tiles expand no complex linetype. They must still draw the strokes that their own
+    bounds measure, and keep the placeholder only for a shape whose file is missing.
+    """
+    if with_file:
+        # Shape 7 of this file is one stroke of 8 units straight up (vector byte 0x84).
+        _write_shapes(tmp_path / "marks_803.shx", {7: b"\x84"})
+    doc = ezdxf.new("R2013")
+    doc.styles.get_shx("marks_803.shx")
+    doc.modelspace().add_line((0, 0), (10, 0))
+    doc.modelspace().add_shape("S7", insert=(5, 0), size=10)
+    path = tmp_path / "shape.dxf"
+    doc.saveas(path)
+
+    out = _cli("render", path, "-o", tmp_path / "tiles", "--tiles", "--format", "geojson", "--max-zoom", "0")
+    features = json.loads((tmp_path / "tiles" / "features.geojson").read_text())["features"]
+    labels = [f["properties"].get("text") for f in features if f["properties"]["etype"] == "TEXT"]
+    lines = [f["geometry"]["coordinates"] for f in features if f["geometry"]["type"] == "LineString"]
+    top = max(y for f in features for _, y in _coordinates(f["geometry"]))
+    if with_file:
+        assert [[5.0, 0.0], [5.0, 80.0]] in lines, features
+        assert labels == [] and top == 80.0, features
+        assert out["cad_bbox"][3] >= 80.0, out["cad_bbox"]
+    else:
+        assert labels == ["S7"], features
+        assert top < 80.0 and out["cad_bbox"][3] < 80.0, (features, out["cad_bbox"])
+
+
+def _coordinates(geometry):
+    """Every point of a GeoJSON geometry."""
+    if geometry["type"] == "Point":
+        return [geometry["coordinates"]]
+    if geometry["type"] == "LineString":
+        return geometry["coordinates"]
+    return [p for ring in geometry["coordinates"] for p in ring]

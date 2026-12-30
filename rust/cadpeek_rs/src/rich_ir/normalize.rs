@@ -6387,7 +6387,9 @@ fn normalize_layout<'a>(
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut next_prep_id = 1usize;
     let files = DrawingFiles { path: parent_path, shx_dir: opts.shx_dir.as_deref() };
-    let shx_reg = opts.expand_complex_linetypes.then(|| files.shx_registry());
+    // `SHAPE` objects draw from these fonts whether or not complex linetypes are expanded, so every
+    // output draws the strokes that the bounds measure (#803).
+    let shx_reg = Some(files.shx_registry());
     let xref_map = PreparedRichXref::build_map(
         &prepared.layer_states,
         &prepared.resolved_xrefs,
