@@ -2071,6 +2071,47 @@ fn same_attribute_layout(
             .all(|(a, b)| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL)
 }
 
+/// The `attrs` option `emit_insert_or_skip` writes for `ins`, the loss replay
+/// of it reports, if any, and whether replay also adds default ATTRIBs. The
+/// losses are counted only once the INSERT is actually emitted.
+fn insert_attrs_option(
+    ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
+    attr_upper: &HashSet<String>,
+    attrs_valid: bool,
+    block_key: &str,
+    (at, rot_deg, scale): ([f64; 2], f64, [f64; 2]),
+    ctx: &EmitCtx,
+) -> (String, Option<&'static str>, bool) {
+    let attdefs = ctx.block_attdefs.get(block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(block_key)
+        && attdefs.is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)))
+    {
+        // `attrs` carries values only; replay re-derives each ATTRIB from its
+        // ATTDEF, so one the source placed elsewhere comes back moved (#1013).
+        match attributes_replay(ins, attrs, block_key, at, rot_deg, scale, ctx) {
+            AttribReplay::InPlace => (format!(", attrs: {}", json!(attrs)), None),
+            AttribReplay::Misplaced => (
+                format!(", attrs: {}", json!(attrs)),
+                Some("Insert(attribute_placement)"),
+            ),
+            AttribReplay::Refused => (String::new(), Some("Insert(attributes)")),
+        }
+    } else {
+        (String::new(), Some("Insert(attributes)"))
+    };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Dropped attrs are already a
+    // loss; misplaced ones still replay, so added defaults are a second one.
+    let set_loss = attr_loss != Some("Insert(attributes)")
+        && attdefs.is_some_and(|defs| defs.len() > attr_upper.len());
+    (attrs_opt, attr_loss, set_loss)
+}
+
 fn emit_insert_or_skip(
     e: &EntityType,
     meta: &EntityMeta<'_>,
@@ -2162,32 +2203,15 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attdefs = ctx.block_attdefs.get(&block_key);
-    let (attrs_opt, attr_loss) = if attrs.is_empty() {
-        (String::new(), None)
-    } else if attrs_valid
-        && !ctx.bad_attdef_blocks.contains(&block_key)
-        && attdefs.is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)))
-    {
-        // `attrs` carries values only; replay re-derives each ATTRIB from its
-        // ATTDEF, so one the source placed elsewhere comes back moved (#1013).
-        match attributes_replay(ins, &attrs, &block_key, [x, y], rot_deg, [sx, sy], ctx) {
-            AttribReplay::InPlace => (format!(", attrs: {}", json!(attrs)), None),
-            AttribReplay::Misplaced => (
-                format!(", attrs: {}", json!(attrs)),
-                Some("Insert(attribute_placement)"),
-            ),
-            AttribReplay::Refused => (String::new(), Some("Insert(attributes)")),
-        }
-    } else {
-        (String::new(), Some("Insert(attributes)"))
-    };
-    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
-    // without an attrs option. Accepted tags are a unique subset, so a
-    // shorter set means replay adds defaults. Dropped attrs are already a
-    // loss; misplaced ones still replay, so added defaults are a second one.
-    let set_loss = attr_loss != Some("Insert(attributes)")
-        && attdefs.is_some_and(|defs| defs.len() > attr_upper.len());
+    let (attrs_opt, attr_loss, set_loss) = insert_attrs_option(
+        ins,
+        &attrs,
+        &attr_upper,
+        attrs_valid,
+        &block_key,
+        ([x, y], rot_deg, [sx, sy]),
+        ctx,
+    );
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
