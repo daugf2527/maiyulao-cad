@@ -497,3 +497,161 @@ fn split_frames_pdf_with_export_cad_dir_isolates_paperspace_and_reports_partial_
     assert_dwg(Path::new(out_m["items"][1]["cad_path"].as_str().unwrap()));
     assert_pdf(&fail_out.join("frames_all.pdf"));
 }
+
+/// #1092: a directory in a per-sheet file slot fails at write time, after preflight.
+/// Keep successful siblings and finish any requested CAD exports before returning the error.
+#[test]
+fn split_frame_write_failures_reach_the_manifest_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let dxf = dir.path().join("two-sheets.dxf");
+    build_two_sheet_fixture(&dxf);
+    let cad = dir.path().join("cad");
+    let render = |out: &Path, format: &str, with_cad: bool| {
+        let mut args = vec![
+            "render",
+            dxf.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--split-frames",
+            "--format",
+            format,
+            "--max-px",
+            "300",
+            "--json",
+        ];
+        if with_cad {
+            args.extend(["--export-cad-dir", cad.to_str().unwrap()]);
+        }
+        run_raw(&args)
+    };
+
+    // Discover the output stems from a successful run, independent of label extraction.
+    let base = dir.path().join("base");
+    let control = render(&base, "pdf", false);
+    assert!(control.status.success(), "{control:?}");
+    let reference = manifest_items(&base);
+    assert_eq!(reference["ok"], true);
+    assert_eq!(json_items(&reference).len(), 2);
+
+    for (format, blocked, with_cad) in [("jpg", 2, false), ("png", 1, true), ("pdf", 1, false)] {
+        let out = dir.path().join(format);
+        for item in json_items(&reference).iter().take(blocked) {
+            let name = Path::new(item["pdf_path"].as_str().unwrap())
+                .file_name()
+                .unwrap();
+            std::fs::create_dir_all(out.join(name).with_extension(format)).unwrap();
+        }
+        let result = render(&out, format, with_cad);
+        let manifest = manifest_items(&out);
+        assert_eq!(manifest["ok"], false, "{format}: {manifest}");
+        assert_eq!(result.status.code(), Some(1), "{format}: {result:?}");
+        let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error_code"], "RUNTIME_ERROR");
+        assert!(response["message"]
+            .as_str()
+            .unwrap()
+            .contains("frames.json"));
+        let items = json_items(&manifest);
+        assert_eq!(items.len(), 2);
+        let key = format!("{format}_path");
+        for (i, item) in items.iter().enumerate() {
+            if i < blocked {
+                assert!(item[&key].is_null());
+                assert!(item["error"].as_str().unwrap().contains(format));
+            } else {
+                assert!(item["error"].is_null());
+                assert!(Path::new(item[&key].as_str().unwrap()).is_file());
+            }
+            if with_cad {
+                assert_dwg(Path::new(item["cad_path"].as_str().unwrap()));
+            }
+        }
+        if with_cad {
+            assert_eq!(manifest, manifest_items(&cad));
+        }
+        if format == "pdf" {
+            assert_pdf(&out.join("frames_all.pdf"));
+        }
+    }
+}
+
+/// The combined target passes directory preflight but publishing would overwrite
+/// the input. Individual sheets are valid and should still be in the manifest.
+#[test]
+fn required_combined_pdf_failure_preserves_the_source_and_sheets() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let dxf = dir.path().join("two-sheets.dxf");
+    build_two_sheet_fixture(&dxf);
+    let pdf = dir.path().join("frames_all.pdf");
+    let make_pdf = run_raw(&["render", dxf.to_str().unwrap(), "-o", pdf.to_str().unwrap()]);
+    assert!(make_pdf.status.success(), "{make_pdf:?}");
+    let original = std::fs::read(&pdf).unwrap();
+
+    let result = run_raw(&[
+        "render",
+        pdf.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        "pdf",
+        "-o",
+        dir.path().to_str().unwrap(),
+        "--max-px",
+        "300",
+        "--json",
+    ]);
+    assert_eq!(std::fs::read(&pdf).unwrap(), original);
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["error_code"], "RUNTIME_ERROR");
+    assert!(response["message"]
+        .as_str()
+        .unwrap()
+        .contains("frames_all.pdf"));
+    let manifest = manifest_items(dir.path());
+    assert_eq!(manifest["ok"], false);
+    assert!(manifest["combined_pdf_path"].is_null());
+    let reason = manifest["pdf_degraded_reasons"][0].as_str().unwrap();
+    assert!(
+        reason.contains("frames_all.pdf") && reason.contains("overwrite"),
+        "{reason}"
+    );
+    assert!(!json_items(&manifest).is_empty());
+    for item in json_items(&manifest) {
+        assert!(item["error"].is_null());
+        assert_pdf(Path::new(item["pdf_path"].as_str().unwrap()));
+    }
+}
+
+/// A custom combined destination makes the legacy frames_all.pdf copy optional.
+#[test]
+fn custom_pdf_does_not_require_a_default_combined_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let dxf = dir.path().join("two-sheets.dxf");
+    build_two_sheet_fixture(&dxf);
+    let sheets = dir.path().join("sheets");
+    std::fs::create_dir_all(sheets.join("frames_all.pdf")).unwrap();
+    let custom = dir.path().join("custom.pdf");
+    let outcome = _rust_core::batch_frames::export_frames_unified_rs(
+        dxf.to_str().unwrap(),
+        "Model",
+        false,
+        sheets.to_str(),
+        custom.to_str(),
+        "light",
+        300,
+        100,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(outcome.ok);
+    assert_eq!(outcome.combined_pdf_path.as_deref(), custom.to_str());
+    assert_pdf(&custom);
+    assert_eq!(manifest_items(&sheets)["ok"], true);
+}

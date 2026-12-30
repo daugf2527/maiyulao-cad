@@ -158,6 +158,9 @@ declare namespace cad {
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
      * the cut rings: `index` is the position in this list and `edge_types` is ["line"]. */
     boundary_loops?: HatchLoopInfo[];
+    /** The style that fills `boundary_loops` when it is not `pattern.style`: "Normal" for the cut rings of a viewport
+     * clip, which already are the visible fill. `pattern.style` keeps the authored style. booleanPolygons() reads it first. */
+    boundary_style?: "Normal" | "Outer" | "Ignore";
     boundary_loops_omitted?: boolean;
     loop_count?: number;
   }
@@ -201,6 +204,10 @@ declare namespace cad {
     perimeter: number; bbox: [number, number, number, number]; centroid: Pt; vertices: Pt[];
   }
   interface DuplicateSegmentGroup { layer: string; p1: Pt; p2: Pt; length: number; count: number; handles: string[]; }
+  /** Native ARC and polyline arc spans count with their analytic length and follow the same rules
+   *  as straight spans: collinear deduplication, parallel pairing and cross-layer matching use exact
+   *  circular geometry (foot inside the partner, separation in the band, tangents within the angle).
+   *  Short arcs test their endpoint tangents against transverse same-layer lines and arcs. */
   interface SegmentRelationMetrics {
     raw_count: number; raw_len: number;
     /** Short-cap **candidates**: source (pre-`bbox`) length <= `max_cap_len`. A long segment the
@@ -219,6 +226,9 @@ declare namespace cad {
     main_count: number; main_len: number; unique_count: number; unique_len: number;
     collinear_dup_len: number; paired_face_len: number; paired_centerline_approx_len: number;
     unpaired_len: number; against_matched_len: number; against_unmatched_len: number;
+    /** Unique length on non-circular (affinely distorted) arcs: deduplicated against the same
+     *  support only, never paired or matched, so it is also part of `unpaired_len`. */
+    affine_arc_len: number;
   }
   interface SegmentRelationsOpts {
     layer?: string | string[]; layers?: string | string[];
@@ -671,6 +681,27 @@ declare namespace cad {
   function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
+  type PlaceRegion = BBox4 | Pt[] | { exterior: Pt[]; holes?: Pt[][] };
+  interface PlaceOptions {
+    /** Positive candidate step and minimum distance between returned points. */
+    minSpacing: number;
+    /** Grid scans rows from [xmin + margin, ymin + margin], increasing x then y (default).
+     * Boundary samples each inset exterior edge from its start, excluding its end. */
+    mode?: "grid" | "boundary";
+    /** Clearance from the region boundary, holes and obstacles (0 to 1e11 inclusive). Defaults to zero. */
+    margin?: number;
+    /** Select up to this many points by deterministic greedy max-min sampling (1..65536).
+     * Start at the first feasible candidate. Each next candidate maximizes the distance
+     * to its nearest selected point, breaking ties in scan order.
+     * Omit to return all accepted points in scan order. */
+    count?: number;
+  }
+  /** Place points in a region, excluding holes and obstacles including their edges.
+   * At zero margin the outer region edge is allowed. Boxes require xmin < xmax and ymin < ymax.
+   * Coordinates must be finite and within ±1e12. The region and obstacles together may have
+   * up to 65,536 vertices and 256 holes. The candidate limit is 65,536 before filtering.
+   * @example cad.place([0, 0, 8, 4], [], { minSpacing: 2, margin: 1 }).points */
+  function place(region: PlaceRegion, obstacles: PlaceRegion[], opts: PlaceOptions): { points: Pt[] };
   interface MatchResult {
     pairs: Array<{ source_index: number; target_index: number; cost: number }>;
     total_cost: number;
