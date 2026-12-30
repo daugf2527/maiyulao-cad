@@ -1603,39 +1603,14 @@ pub fn write_measure_stats_xlsx(
         cached: sum_of_cells(stats.by_layer.iter().map(|l| l.total_length)),
     });
 
-    let summary_rows = build_measure_summary_rows(
+    let summary_rows = literal_text_rows(build_measure_summary_rows(
         stats,
         &area_certainty_s,
         entities_total.as_ref(),
         inserts_total.as_ref(),
         length_total.as_ref(),
-    );
-    let layer_rows: Vec<Value> = stats
-        .by_layer
-        .iter()
-        .map(|l| {
-            let certainty = serde_json::to_value(l.area_certainty)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_default();
-            let types_s = l
-                .types
-                .iter()
-                .map(|(k, v)| format!("{k}:{v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let hi = !matches!(certainty.as_str(), "exact" | "none" | "");
-            json!({
-                "layer": l.layer,
-                "entity_count": l.entity_count,
-                "total_length": l.total_length,
-                "closed_area": l.closed_area,
-                "area_certainty": certainty,
-                "types": types_s,
-                "_highlight": hi,
-            })
-        })
-        .collect();
+    ));
+    let layer_rows = measure_layer_rows(stats);
     let block_rows: Vec<Value> = stats
         .by_block
         .iter()
@@ -1659,6 +1634,7 @@ pub fn write_measure_stats_xlsx(
             })
         })
         .collect();
+    let block_rows = literal_text_rows(block_rows);
 
     let closed_area_total = layers_closed_area_total_spec(
         stats.total_closed_area,
@@ -1723,6 +1699,38 @@ pub fn write_measure_stats_xlsx(
     .map(|_| ())
 }
 
+/// Layers sheet rows of the measure workbook: one row per layer, drawing strings pinned to
+/// literal text cells (see [`literal_text_rows`]).
+fn measure_layer_rows(stats: &StatsOutput) -> Vec<Value> {
+    let rows: Vec<Value> = stats
+        .by_layer
+        .iter()
+        .map(|l| {
+            let certainty = serde_json::to_value(l.area_certainty)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let types_s = l
+                .types
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let hi = !matches!(certainty.as_str(), "exact" | "none" | "");
+            json!({
+                "layer": l.layer,
+                "entity_count": l.entity_count,
+                "total_length": l.total_length,
+                "closed_area": l.closed_area,
+                "area_certainty": certainty,
+                "types": types_s,
+                "_highlight": hi,
+            })
+        })
+        .collect();
+    literal_text_rows(rows)
+}
+
 /// Footer label of the Layers sheet's `Closed Area` column when the measured area is unavailable.
 const CLOSED_AREA_UNAVAILABLE: &str = "unavailable";
 
@@ -1741,6 +1749,36 @@ fn layers_closed_area_total_spec(
         "sum"
     } else {
         CLOSED_AREA_UNAVAILABLE
+    }
+}
+
+/// Pin every plain string cell of measure rows to a literal `{ "v": s }` text cell.
+///
+/// In the generic `exportXlsx` spec a bare string that starts with `=` is a formula and its
+/// `{column}` tokens are placeholders: that is the API `cad.exportXlsx` offers its callers. The
+/// measure workbook's strings are drawing data instead (layer, block and attribute names, labels
+/// derived from them), which a third-party or crafted DXF/DWG can start with `=`. Writing them as
+/// typed text keeps them identical to the JSON values (the CSV export carries the same names behind
+/// its #5.23 apostrophe guard), never evaluates them on open, and keeps a name such as `={Foo}`
+/// from failing the whole `measure` run. The workbook's own live totals are
+/// already explicit `{ "f": ... }` cells, so they stay formulas. Keys starting with `_` are row
+/// directives (`_highlight`), not cells.
+fn literal_text_rows(rows: Vec<Value>) -> Vec<Value> {
+    rows.into_iter().map(literal_text_row).collect()
+}
+
+fn literal_text_row(row: Value) -> Value {
+    match row {
+        Value::Object(cells) => Value::Object(
+            cells
+                .into_iter()
+                .map(|(key, cell)| match cell {
+                    Value::String(text) if !key.starts_with('_') => (key, json!({ "v": text })),
+                    other => (key, other),
+                })
+                .collect(),
+        ),
+        other => other,
     }
 }
 
@@ -2163,6 +2201,83 @@ mod tests {
         let r = wb.worksheet_range("Unknown").unwrap();
         assert_ne!(r.get((3, 3)), Some(&Data::Float(0.0)));
         assert_eq!(r.get((3, 4)), Some(&Data::Float(2.0)));
+    }
+
+    #[test]
+    fn measure_rows_write_drawing_strings_as_literal_text_not_formulas() {
+        // Drawing names that the generic spec would read as formulas or `{column}` placeholders:
+        // a live external link, an unknown placeholder (used to fail with INVALID_ARGS), a
+        // self-referencing placeholder, nested braces, a lone `=`, leading whitespace before `=`,
+        // a CJK placeholder, the other CSV injection prefixes, and a 255-char DXF-limit name.
+        let long_name = format!("={}", "A".repeat(254));
+        let names: Vec<String> = [
+            "=HYPERLINK(\"http://example.invalid/x\",\"open\")",
+            "={Foo}",
+            "={Layer}",
+            "={{Layer}}",
+            "=",
+            "  =1+1",
+            "={净高}*2",
+            "+1",
+            "-1",
+            "@SUM(1+1)",
+            "WALL",
+            long_name.as_str(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let raw_rows: Vec<Value> = names
+            .iter()
+            .map(|n| json!({ "layer": n, "count": 1, "_highlight": false }))
+            .collect();
+        let rows = literal_text_rows(raw_rows);
+        assert_eq!(rows[1]["layer"], json!({ "v": "={Foo}" }));
+        assert_eq!(rows[1]["count"], json!(1), "numbers stay numbers");
+        assert_eq!(rows[1]["_highlight"], json!(false), "row directives are not cells");
+        // Explicit formula cells and array rows are left as the caller wrote them.
+        let kept = literal_text_rows(vec![
+            json!({ "value": { "f": "=SUM(Layers!B4:B5)", "v": 2 } }),
+            json!(["=1+1"]),
+        ]);
+        assert_eq!(kept[0]["value"], json!({ "f": "=SUM(Layers!B4:B5)", "v": 2 }));
+        assert_eq!(kept[1], json!(["=1+1"]));
+
+        let tmp = tempdir().unwrap();
+        let out = tmp.path().join("measure_literal.xlsx");
+        let spec = json!({
+            "sheets": [{
+                "name": "Layers",
+                "headers": [
+                    { "label": "Layer", "key": "layer", "total": "Total" },
+                    { "label": "Count", "key": "count", "total": "sum" }
+                ],
+                "rows": rows
+            }]
+        });
+        let receipt = export_xlsx_spec(&out, &spec, |_| unreachable!()).unwrap();
+        assert_eq!(receipt["sheets"][0]["formula_cells"], json!(1), "only the SUM footer");
+
+        let mut wb: Xlsx<_> = open_workbook(&out).unwrap();
+        let range = wb.worksheet_range("Layers").unwrap();
+        for (i, name) in names.iter().enumerate() {
+            assert_eq!(
+                range.get((i + 1, 0)),
+                Some(&Data::String(name.clone())),
+                "row {i} keeps the drawing name verbatim"
+            );
+        }
+        // Header on row 1, data on rows 2..=last_data_row, the live footer right after.
+        let last_data_row = names.len() + 1;
+        let footer_total = match range.get((last_data_row, 1)) {
+            Some(Data::Float(f)) => *f,
+            Some(Data::Int(i)) => *i as f64,
+            other => panic!("expected a cached numeric footer, got {other:?}"),
+        };
+        assert_eq!(footer_total, names.len() as f64);
+        let xml = read_zip_entry(&out, "xl/worksheets/sheet1.xml");
+        assert_eq!(xml.matches("<f>").count(), 1, "xml={xml}");
+        assert!(xml.contains(&format!("<f>SUM(B2:B{last_data_row})</f>")), "xml={xml}");
     }
 
     #[test]
