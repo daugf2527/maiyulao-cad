@@ -46,6 +46,8 @@
 1. **PyPI（`pip install maiyulao-cad`）**
    - **机制**：已绑定 PyPI OIDC Trusted Publisher（`release.yml` / environment `pypi`）。
    - 推送 `vX.Y.Z` 标签会触发 GitHub 构建和发布。PyPI、npm 和 crates.io 分别读取 `ENABLE_PYPI_PUBLISH`、`ENABLE_NPM_PUBLISH` 和 `ENABLE_CRATES_PUBLISH`。已启用 PyPI 的标签发布。手动派发需要填写已有标签。若 GitHub Release 已有校验清单和 Python 包，可执行 `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f python_only=true` 单独补发 PyPI。若缺 Apple Silicon wheel，会在 Intel Mac 上交叉编译并检查架构，再追加该文件和校验值。
+   - **发布前 CI 门禁**：自动发版和手动补发默认都要求该标签指向的确切提交在 `main` 的 push CI 中最近一次结果为成功。没有记录、仍在运行、取消或失败都会阻止发布；请按运行日志中的 SHA 检查或重跑对应的 CI，再重试发布。
+   - **历史版本例外**：仅在确需补发时，从 `main` 手动派发同一工作流，显式设置 `skip_ci_gate=true` 和非空的 `ci_gate_skip_reason`。操作人、目标 SHA、理由和运行链接会公开记录在日志及 Actions 摘要中；请勿在理由中填写密钥。此选项不跳过标签和产物的校验。
 2. **Official MCP Registry（`registry.modelcontextprotocol.io`）**
    - **机制**：版本不可变（immutable），每次发版需更新 `server.json` 中的 `version`、`.mcpb` 下载 URL 与 `fileSha256`。
    - **同步方式**：
