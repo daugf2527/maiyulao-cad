@@ -459,13 +459,7 @@ pub fn entity_page<'a, Row>(
     }
 
     let anchor_xy = |e: &SceneEntity| -> (f64, f64) {
-        if let Some(c) = e.multileader.as_deref().and_then(|m| m.content_at) {
-            (c[0], c[1])
-        } else if let Some(p) = e.points.first() {
-            (p[0], p[1])
-        } else {
-            (e.bbox[0], e.bbox[1])
-        }
+        e.text_anchor().map_or((e.bbox[0], e.bbox[1]), |p| (p[0], p[1]))
     };
     let cmp_indices = |&ia: &usize, &ib: &usize| {
         let ea = &scene.entities[ia];
@@ -551,6 +545,7 @@ pub fn query_scene_entities_with_opts(
             opts.filter.include_occluded,
             owned_query_row(opts.include_points),
         )
+        .map_err(String::from)
 }
 
 /// Public API 1: Query normalized entities with RTree spatial filter (`auto_rotate = true`).
@@ -910,6 +905,7 @@ pub fn list_block_instances_with_opts(
     };
     QueryPage::load_with_opts(path, layout, opts.auto_rotate, &filter, opts.cursor, true)?
         .instance_rows(Clone::clone)
+        .map_err(String::from)
 }
 
 /// Compatibility wrapper for untouched callers; delegates to [`list_block_instances_with_opts`].

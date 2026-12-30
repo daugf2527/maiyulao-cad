@@ -152,7 +152,12 @@ declare namespace cad {
   interface HatchLoopInfo {
     index: number; role: "outer" | "hole" | "disjoint" | "island"; parent_index?: number;
     closed: boolean; edge_types: string[]; points: Pt[]; bulges?: number[]; area: number; bbox: BBox4;
+    /** The stored edges of a loop with a circular or elliptic arc or a bulge. `points` chords those arcs for display;
+     * booleanPolygons() samples `curve` as finely as `area`, so the union of one row measures the row's area.
+     * An arc is `center + u·cos(t) + v·sin(t)` for t from `start_angle` through `start_angle + sweep`. */
+    curve?: Array<{ lines: { points: Pt[] } } | { arc: HatchLoopArc }>;
   }
+  interface HatchLoopArc { center: Pt; u: Pt; v: Pt; start_angle: number; sweep: number; start: Pt; end: Pt; }
   interface HatchInfo {
     pattern: Record<string, any>;
     /** The loops of the fill the row shows, the input of booleanPolygons(). In a HATCH cut by a viewport they are
@@ -176,7 +181,8 @@ declare namespace cad {
     area: number; closed: boolean;
     /** HATCH only. Sum of the loops that bound the filled area for its hatch style, in the same units and XY plane as `area`.
      * `outer` counts outer, disjoint and island loops. Each loop is added in full, so a shared edge counts twice.
-     * `exact` is false with spline edges, gaps, reversed edges, or loops that overlap or cross: `total` may differ from the visible outline.
+     * Collapsed straight loops add no length. Collapsed or very thin loops, spline edges, gaps,
+     * reversed edges, overlaps and crossings set `exact` to false. The total may then differ from the visible outline.
      * `null` with `perimeter_unavailable_reason` in a HATCH clipped by a viewport. */
     perimeter?: HatchPerimeter | null;
     perimeter_unavailable_reason?: "viewport_clipped";
