@@ -1846,8 +1846,13 @@ mod tests {
         use acadrust::tables::BlockRecord;
         use acadrust::Vector3;
 
-        // Every factor here (unit/axis-aligned OCS basis, integer scales, half-size 5) is exact in
-        // binary floating point, so the anchor diamond and its bbox are compared bit-exactly.
+        // This pins the unresolved-font placeholder: a SHAPE whose glyph cannot be found is drawn
+        // as the anchor diamond of half-size `size / 2` in its OCS. The SHAPE below names no style
+        // and the document has no shape-file (or unnamed) style a nameless SHAPE could fall back
+        // to, so no SHX can resolve and the expectations stay the placeholder even once SHAPE
+        // bounds follow the real strokes of a resolved glyph (#1096). Every factor here
+        // (unit/axis-aligned OCS basis, integer scales, half-size 5) is exact in binary floating
+        // point, so the anchor diamond and its bbox are compared bit-exactly.
         for (normal, scale, expected_bbox, expected_pts) in [
             (
                 Vector3::new(0.0, 0.0, 1.0),
@@ -1870,7 +1875,13 @@ mod tests {
             shp.insertion_point = Vector3::new(10.0, 20.0, 0.0);
             shp.size = 10.0;
             shp.normal = normal;
+            shp.style_name = Default::default();
+            shp.style_handle = None;
             doc.block_records.add(block).unwrap();
+            assert!(
+                !doc.text_styles.iter().any(|s| s.is_shape_file || s.name.is_empty()),
+                "fixture must leave the SHAPE glyph unresolvable so it exercises the placeholder"
+            );
             doc.add_entity(EntityType::Shape(shp)).unwrap();
 
             let mut ins = Insert::new("SHP_BLK", Vector3::new(0.0, 0.0, 0.0));
