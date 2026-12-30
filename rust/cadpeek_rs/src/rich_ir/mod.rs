@@ -26,6 +26,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use cad_kernel::sort_order::SortOrderIndex;
+
+/// A polyline width no larger than this is no width: the segment is drawn as a line.
+pub(crate) const THIN_WIDTH: f64 = 1e-6;
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
 pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
 

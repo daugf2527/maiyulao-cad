@@ -4,6 +4,12 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ## [Unreleased]
 
+- **Breaking（升级前请检查调用方式，目标大版本 v14.0.0）**：统一四大核心模块（`view` / `draw` / `pdf` / `qa`）API 并瘦身 `cad.help()`：
+  - `cad.help()` 改为 ≤2 KiB 的四大模块速查目录，`cad.help('<module|symbol|Class.method>')` 直接从 `compiler.d.ts` 切片；完整声明仍由 `cad.dts()` 返回。
+  - CLI 新增显式 `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>`，`render` 不再重载 PDF→DWG；CLI、JS `cad.importPdf()` 与 Python `import_pdf()` 默认值统一为 `mode='recover'`、`useSourceIdentity=true`。
+  - JS `CAD_PUBLIC_EXPORTS` 收敛（40 → 37）：移除 `cad.note` / `doc.note`（改用 `cad.annotate()` / `doc.annotate()`）以及重复工厂 `cad.sketch`（改用 `new cad.Sketch()`）、`cad.ir`（改用 `new cad.ConstructionIR()`）、`cad.path`（改用 `new cad.Path()`）。
+  - Python `src/cadpeek/__init__.py` `__all__` 收敛（23 → 19）：统一为 `help`/`dts`/`cad_eval`/`probe`/`inspect`/`query`（`instances=True`）/`render`（按后缀分流）/`measure`（`loops=True`/`rooms=True`）/`audit`/`diff`/`create`/`edit`/`annotate`/`import_pdf`。
+
 ### 新增
 
 - **原地编辑已有填充 (`#818`,HATCHEDIT 部分)**: 编辑操作 `set` 现在可按句柄修改 HATCH 的图案名(含与 `SOLID`、渐变互换)、`pattern_scale`、`pattern_angle`、`pattern_lines`、`gradient`,并可替换非关联填充的边界。比例和角度为最终值,重复设置结果不变;仅存在于图纸中的自定义图案同样可缩放和旋转。关联填充改图案时保留关联;改边界时按现有规则解除关联并在 `degraded_reasons` 中报告,`strict` 编辑则拒绝。
@@ -12,6 +18,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 - **只改外观或图案的 `set` 不再被连带解除关联 (`#818`)**: 同一次编辑中另一操作需要解除关联时，只改颜色、图层、图案等的 `set` 目标保留原有关联，`association_detached_fallback` 只统计真正解除的对象。
 - `query.missing_shx_fonts` 现在与 `inspect` 共用字体注册表，识别图纸目录、配置目录和系统目录下的 SHX 字体（#1077）。当文字样式引用可直接确定时，查询结果会排除未使用样式的缺失字体。需要核对整张图的缺失字体清单时，仍可使用 `cad_shx::find_missing_shx_fonts_with_registry`。
+- **多段线中的细线段不再漏画 (`#984`)**: `LWPOLYLINE` 与二维 `POLYLINE` 只有部分线段带宽度时，宽度为 0 的线段现在按对象的凸度、线型、线宽、图层与颜色画成普通线（PNG / SVG / PDF / 布局出图 / Web 页面一致），带宽度的线段仍按填充绘制。二维样条拟合 `POLYLINE` 的控制框顶点（顶点标志 16）按 AutoCAD 默认（`SPLFRAME` 0）不再画出，全细线与带宽度的情况均如此。
 
 ### 绘图与编辑
 

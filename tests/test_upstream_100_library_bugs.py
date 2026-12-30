@@ -14,7 +14,6 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
-import os
 import resource
 import sys
 from pathlib import Path
@@ -25,7 +24,7 @@ ezdxf = pytest.importorskip("ezdxf")
 pytest.importorskip("PIL")
 from PIL import Image
 
-from cadpeek import _rust_core, clear_doc_cache, crop_cad, inspect_cad, stats_drawing
+from cadpeek import _rust_core, render, inspect, measure
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_synthetic_binary_dwg import compile_dxf_to_binary_dwg
@@ -1277,7 +1276,7 @@ def test_p15_zero_height_mtext_both_rust_and_ezdxf_ezdxf_1372(tmp_path: Path, mo
     p.write_text(txt[:idx] + txt[idx:].replace("\n 40\n1.0\n", "\n 40\n0.0\n", 1), encoding="utf-8")
 
     out = tmp_path / "p15_rust.jpg"
-    crop_cad(p, out)
+    render(p, out)
     _verify_valid_jpeg(out)
 
 
@@ -1292,7 +1291,7 @@ def test_p16_nonuniform_scaled_rotated_nested_insert_both_engines_ezdxf_1500(tmp
     p = tmp_path / "p16.dxf"
     doc.saveas(str(p))
     out = tmp_path / "p16_rust.jpg"
-    crop_cad(p, out)
+    render(p, out)
     _verify_valid_jpeg(out)
 
 
@@ -1322,11 +1321,11 @@ def test_p18_all_frozen_layers_no_empty_shape_error_ezdxf_1096(tmp_path: Path):
     p = tmp_path / "p18.dxf"
     doc.saveas(str(p))
     out = tmp_path / "p18_rust.jpg"
-    info = inspect_cad(p)
+    info = inspect(p)
     assert info["visible_entities"] == 0
     with pytest.raises(ValueError, match="EmptyFile"):
-        crop_cad(p, out)
-    crop_cad(p, out, bbox=(0.0, 0.0, 100.0, 100.0))
+        render(p, out)
+    render(p, out, bbox=(0.0, 0.0, 100.0, 100.0))
     _verify_valid_jpeg(out)
 
 
@@ -1349,8 +1348,8 @@ def test_p20_wrapper_and_rust_core_roundtrip(tmp_path: Path):
     """Thin cadpeek wrapper functions delegate directly to _rust_core without Python fallback."""
     dxf_p = _save_basic(tmp_path / "p20.dxf")
     out_jpg = tmp_path / "p20.jpg"
-    res = crop_cad(dxf_p, out_jpg)
+    res = render(dxf_p, out_jpg)
     assert res.get("ok") is True
     _verify_valid_jpeg(out_jpg)
-    st = stats_drawing(dxf_p)
+    st = measure(dxf_p)
     assert st["total_visible_entities"] >= 2

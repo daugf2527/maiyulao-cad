@@ -21,7 +21,7 @@ fn point_edge_and_boolean_boundaries_subtract_the_requested_holes() {
     let (ws, measured) = run(r#"
 const outer = [[0,0],[100,0],[100,100],[0,100]];
 const inner = [[20,20],[40,20],[40,40],[20,40]];
-const path = ring => cad.path(ring[0]).lineTo(ring[1]).lineTo(ring[2]).lineTo(ring[3]).close();
+const path = ring => new cad.Path(ring[0]).lineTo(ring[1]).lineTo(ring[2]).lineTo(ring[3]).close();
 const punched = cad.booleanPolygons("difference", outer, [[60,60],[80,60],[80,80],[60,80]]);
 const cases = [
     [path(outer), { holes: [inner.concat([inner[0]])] }],
@@ -56,7 +56,7 @@ fn editing_a_dwg_keeps_the_two_arcs_of_a_bulged_hole() {
 const d = new cad.Drawing({units:"mm"});
 d.line(0,0,1,0).save("base.dwg");
 const tx = cad.open("base.dwg").beginEdit();
-const outer = cad.path([0,0]).lineTo([100,0]).lineTo([100,100]).lineTo([0,100]).close();
+const outer = new cad.Path([0,0]).lineTo([100,0]).lineTo([100,100]).lineTo([0,100]).close();
 tx.hatch(outer, { holes: [[[25,50],[75,50]]], holeBulges: [[1,1]] });
 const saved = tx.commit("edited.dwg", { strict: true });
 return [saved.readback_verified, saved.published];

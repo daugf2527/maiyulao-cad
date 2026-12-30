@@ -19,7 +19,7 @@ def detail():
 def test_mixed_edit(tmp_path, ext):
     src = tmp_path / f"source.{ext}"
     out = tmp_path / f"out.{ext}"
-    cadpeek.create_drawing({"units": "mm", "entities": [
+    cadpeek.create({"units": "mm", "entities": [
         {"type": "line", "from": [1, 2], "to": [3, 4]},
         {"type": "circle", "center": [5, 5], "radius": 2},
         {"type": "arc", "center": [3, 0], "radius": 1, "start_deg": 0, "end_deg": 90},
@@ -27,7 +27,7 @@ def test_mixed_edit(tmp_path, ext):
         {"type": "rect", "from": [0, 0], "to": [5, 6]},
     ]}, src)
     original = src.read_bytes()
-    data = cadpeek.query_entities(src, layout="Model", auto_rotate=False)
+    data = cadpeek.query(src, layout="Model", auto_rotate=False)
     handles = {e["etype"]: e["handle_hex"] for e in data["entities"]}
     actions = [
         ("LINE", "rotate", dict(center=[1, 2], angle_deg=90)),
@@ -43,7 +43,7 @@ def test_mixed_edit(tmp_path, ext):
     assert src.read_bytes() == original
     copied = result["changes"][2]["new_handle_hex"]
     assert copied not in handles.values()
-    rows = {e["handle_hex"]: e for e in cadpeek.query_entities(out)["entities"]}
+    rows = {e["handle_hex"]: e for e in cadpeek.query(out)["entities"]}
     assert set(rows) == set(handles.values()) - {handles["TEXT"]} | {copied}
     for t, bbox in {"CIRCLE": [6, 6, 14, 14], "ARC": [3, 0, 4, 1],
                     "LWPOLYLINE": [2, 3, 7, 9], "LINE": [-1, 2, 1, 4]}.items():
@@ -52,7 +52,7 @@ def test_mixed_edit(tmp_path, ext):
     for invalid in (dict(factor=0), dict(factor=-1), dict(etype="LINE"), dict(factor=1)):
         batch = dict(spec, operations=[spec["operations"][0], dict(spec["operations"][1], **invalid)])
         with pytest.raises(ValueError, match="InvalidArgs"):
-            cadpeek.edit_drawing(src, batch, tmp_path / f"bad.{ext}")
+            cadpeek.edit(src, batch, tmp_path / f"bad.{ext}")
     assert set(tmp_path.iterdir()) == {src, out}
 
 
@@ -66,7 +66,7 @@ def test_sheet_native_geometry_and_views(tmp_path):
             image = tmp_path / f"{ext}-{layout}.png"
             run("render", src, "--layout", layout, "-o", image, "--max-px", "800", "--json")
             assert previews.setdefault(layout, image.read_bytes()) == image.read_bytes()
-        q = cadpeek.query_entities(src, layout="Model", auto_rotate=False)
+        q = cadpeek.query(src, layout="Model", auto_rotate=False)
         items = {e["etype"]: e for e in q["entities"]}
         assert set(items) == {"MTEXT", "HATCH", "ELLIPSE", "SPLINE", "DIMENSION"}
         assert "板件开孔" in items["MTEXT"]["text"].splitlines()[1]
@@ -74,8 +74,8 @@ def test_sheet_native_geometry_and_views(tmp_path):
         ops = [dict(op="move", etype=t, handle_hex=e["handle_hex"], delta=[2, 1])
                for t, e in items.items() if t != "DIMENSION"]
         out = tmp_path / f"edited.{ext}"
-        cadpeek.edit_drawing(src, dict(snapshot_version=q["snapshot_version"], operations=ops), out)
-        for row in cadpeek.query_entities(out, layout="Model")["entities"]:
+        cadpeek.edit(src, dict(snapshot_version=q["snapshot_version"], operations=ops), out)
+        for row in cadpeek.query(out, layout="Model")["entities"]:
             dx, dy = (0, 0) if row["etype"] == "DIMENSION" else (2, 1)
             x0, y0, x1, y1 = items[row["etype"]]["bbox"]
             assert row["bbox"] == pytest.approx([x0 + dx, y0 + dy, x1 + dx, y1 + dy])
@@ -108,7 +108,7 @@ def test_sheet_native_geometry_and_views(tmp_path):
 ])
 def test_bad_geometry(tmp_path, invalid):
     with pytest.raises(ValueError, match="InvalidArgs"):
-        cadpeek.create_drawing({"units": "mm", "entities": [invalid]}, tmp_path / "bad.dwg")
+        cadpeek.create({"units": "mm", "entities": [invalid]}, tmp_path / "bad.dwg")
     assert not list(tmp_path.iterdir())
 
 
@@ -122,7 +122,7 @@ def test_invalid_sheet_and_style(tmp_path):
         else:
             spec["dimension_styles"][0]["decimals"] = 9
         with pytest.raises(ValueError, match="InvalidArgs"):
-            cadpeek.create_drawing(spec, tmp_path / "bad.dxf")
+            cadpeek.create(spec, tmp_path / "bad.dxf")
         assert not list(tmp_path.iterdir())
 
 
@@ -136,10 +136,10 @@ def test_requery_copy_in_multiple_views(tmp_path, ext):
     path = tmp_path / f"original.{ext}"
     result = run("annotate", "--create", "-", "-o", path, "--json", stdin=json.dumps(spec))
     assert result["layouts_created"] == 2 and result["viewports_created"] == 3
-    projected = cadpeek.query_entities(path, layout="Layout1")["entities"]
+    projected = cadpeek.query(path, layout="Layout1")["entities"]
     ellipse, = [i for i in projected if i["etype"] == "ELLIPSE"]
     assert ellipse["bbox"] == pytest.approx([27.5, 59.875, 72.5, 80.125])
-    query = cadpeek.query_entities(path, layout="Model")
+    query = cadpeek.query(path, layout="Model")
     original, = [e for e in query["entities"] if e["etype"] == "ELLIPSE"]
     handle = original["handle_hex"]
     for op, arguments, bounds in [
@@ -155,7 +155,7 @@ def test_requery_copy_in_multiple_views(tmp_path, ext):
         edit = run("annotate", path, "--edit", "-", "-o", out, "--json", stdin=json.dumps(request))
         handle = edit["changes"][0].get("new_handle_hex", handle)
         path = out
-        query = cadpeek.query_entities(path, layout="Model")
+        query = cadpeek.query(path, layout="Model")
         ellipses = {e["handle_hex"]: e for e in query["entities"] if e["etype"] == "ELLIPSE"}
         assert ellipses[original["handle_hex"]] == original
         if bounds is None:

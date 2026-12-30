@@ -447,7 +447,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
     bin_path = _resolve_cli_bin()
     _, _, _, m_cli = _run_cli("measure", PUB_DWGS / "lineweights.dwg", "--json")
     assert (m_cli or {}).get("ok") is True
-    assert cadpeek.inspect_cad(PUB_DWGS / "lineweights.dwg").get("ok") is True
+    assert cadpeek.inspect(PUB_DWGS / "lineweights.dwg").get("ok") is True
 
     dm = ezdxf.new("R2007")
     dm.modelspace().add_lwpolyline(
