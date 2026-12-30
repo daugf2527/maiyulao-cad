@@ -439,6 +439,88 @@ fn representation_only(v: &Value) -> &[Value] {
         .unwrap_or_else(|| panic!("representation_only_changes missing: {v}"))
 }
 
+fn auto_diff(a: &Path, b: &Path) -> Value {
+    run_json(&["diff", path_str(a), path_str(b), "--auto-align", "--json"])
+}
+
+fn alignment_grid(dx: f64) -> String {
+    let mut body = String::new();
+    for i in 0..=4 {
+        let x = dx + 300. * f64::from(i);
+        body.push_str(&line_ent((x, 0.), (x, 900.)));
+    }
+    for i in 0..=3 {
+        let y = 300. * f64::from(i);
+        body.push_str(&line_ent((dx, y), (dx + 1200., y)));
+    }
+    for (x, y) in [(150., 150.), (750., 450.), (1050., 750.)] {
+        body.push_str(&format!("0\nCIRCLE\n8\n0\n10\n{}\n20\n{y}\n40\n60\n", x + dx));
+    }
+    body
+}
+
+fn alignment_marks(x: f64) -> String {
+    format!("0\nTEXT\n8\n0\n10\n100\n20\n950\n40\n50\n1\nA1\n\
+             0\nTEXT\n8\n0\n10\n{x}\n20\n950\n40\n50\n1\nA2\n")
+}
+
+#[test]
+fn auto_align_keeps_an_unchanged_grid_when_the_extents_or_one_landmark_change() {
+    let dir = hermetic_tempdir();
+    let grid = alignment_grid(0.);
+    let extra = line_ent((1240., -40.), (1250., -30.));
+    for (case, before, after, unchanged) in [
+        ("bbox", grid.clone(), format!("{grid}{extra}"), 12),
+        ("two", grid.clone() + &alignment_marks(1100.), grid + &alignment_marks(1060.), 13),
+    ] {
+        let a = write_dxf(dir.path(), &format!("{case}_a.dxf"), PLAIN_HEADER, &before);
+        let b = write_dxf(dir.path(), &format!("{case}_b.dxf"), PLAIN_HEADER, &after);
+        let plain = diff_json(&a, &b);
+        let auto = auto_diff(&a, &b);
+        assert_eq!(plain["total_changes"], 1, "{case}: {plain}");
+        assert_eq!(auto["alignment"]["applied"], false, "{case}: {}", auto["alignment"]);
+        assert_eq!(auto["alignment"]["method"], "already_aligned");
+        assert_eq!(auto["alignment"]["scale"], 1.);
+        assert_eq!(auto["alignment"]["translation"], json!([0., 0.]));
+        assert_eq!(auto["unchanged"], unchanged);
+        assert_eq!(auto["changes"], plain["changes"]);
+    }
+}
+
+#[test]
+fn auto_align_preserves_a_real_translation_with_a_small_landmark_residual() {
+    let dir = hermetic_tempdir();
+    let plan = |dx: f64, residual: f64| {
+        let mut body = alignment_grid(dx);
+        for (name, x, y) in [("A1", 100., 150.), ("A2", 1100., 150.),
+                             ("B1", 100., 750.), ("B2", 1100. + residual, 750.)] {
+            body.push_str(&format!("0\nTEXT\n8\n0\n10\n{}\n20\n{y}\n40\n10\n1\n{name}\n", x + dx));
+        }
+        body
+    };
+    let a = write_dxf(dir.path(), "baseline.dxf", PLAIN_HEADER, &plan(0., 0.));
+    let b = write_dxf(dir.path(), "shifted.dxf", PLAIN_HEADER, &plan(8500., 0.1));
+    let auto = auto_diff(&a, &b);
+    assert_eq!(auto["alignment"]["applied"], true, "{auto}");
+    assert!(num(&auto["alignment"], "rms_error") > 0.);
+    assert_eq!(auto["unchanged"], 16);
+}
+
+#[test]
+fn auto_align_needs_evidence_beyond_a_two_point_fit_but_accepts_a_real_grid_shift() {
+    let dir = hermetic_tempdir();
+    let a = write_dxf(dir.path(), "marks_a.dxf", PLAIN_HEADER, &alignment_marks(1100.));
+    let b = write_dxf(dir.path(), "marks_b.dxf", PLAIN_HEADER, &alignment_marks(1060.));
+    assert_eq!(auto_diff(&a, &b)["alignment"]["applied"], false);
+    let a = write_dxf(dir.path(), "grid_a.dxf", PLAIN_HEADER, &alignment_grid(0.));
+    let b = write_dxf(dir.path(), "grid_b.dxf", PLAIN_HEADER, &alignment_grid(8500.));
+    let auto = auto_diff(&a, &b);
+    assert_eq!(auto["alignment"]["applied"], true, "{auto}");
+    assert_eq!(auto["alignment"]["method"], "bbox_fallback");
+    assert_eq!(auto["unchanged"], 12);
+    assert_eq!(auto["total_changes"], 0);
+}
+
 /// 闭合 LWPOLYLINE 矩形 ↔ 4 条 LINE 只是表示差异（representation_only_changes，changes 为空）；
 /// 任一边平移 0.05 × 跨度属真实编辑，不得归为 representation_only
 #[test]

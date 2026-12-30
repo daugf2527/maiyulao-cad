@@ -2131,6 +2131,110 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
+fn match_exact_diff_entities(
+    ents_a: &[DiffEnt],
+    ents_b: &[DiffEnt],
+    eff_unchanged_tol: f64,
+) -> (Vec<bool>, Vec<bool>, usize) {
+    let (total_a, total_b) = (ents_a.len(), ents_b.len());
+    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
+    for (i, e) in ents_a.iter().enumerate() {
+        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
+    }
+    let mut matched_a = vec![false; total_a];
+    let mut matched_b = vec![false; total_b];
+    let mut unchanged = 0usize;
+
+    for (bi, eb) in ents_b.iter().enumerate() {
+        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
+            if let Some(pos) = list.iter().rposition(|&ai| {
+                (matches!(eb.geom, DiffGeom::Other)
+                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
+                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
+            }) {
+                let ai = list.swap_remove(pos);
+                matched_a[ai] = true;
+                matched_b[bi] = true;
+                unchanged += 1;
+            }
+        }
+    }
+    (matched_a, matched_b, unchanged)
+}
+
+fn unmatched_diff_index(
+    ents_a: &[DiffEnt],
+    matched_a: &[bool],
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
+    for (ai, ea) in ents_a.iter().enumerate() {
+        if !matched_a[ai] {
+            rem_a_items.push(GeomWithData::new(
+                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
+                ai,
+            ));
+        }
+    }
+    RTree::bulk_load(rem_a_items)
+}
+
+/// Cross-bin matches must pass the same geometry test as the diff itself.
+/// Stream hits instead of allocating a second pair list.
+fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+    let (mut used, matched_b, mut count) = match_exact_diff_entities(a, b, tol);
+    if count == a.len().min(b.len()) {
+        return count;
+    }
+    let tree = unmatched_diff_index(a, &used);
+    for (bi, e) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let bounds = AABB::from_corners(
+            [e.bbox.0 - tol, e.bbox.1 - tol],
+            [e.bbox.2 + tol, e.bbox.3 + tol],
+        );
+        for item in tree.locate_in_envelope_intersecting(bounds) {
+            let ai = item.data;
+            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol) {
+                used[ai] = true;
+                count += 1;
+                break;
+            }
+        }
+    }
+    count
+}
+
+fn improves_alignment(
+    original: &[DiffEnt],
+    aligned: &[DiffEnt],
+    target: &[DiffEnt],
+    tol: f64,
+    info: &mut DiffAlignmentInfo,
+) -> bool {
+    let baseline = alignment_support(original, target, tol);
+    let support = alignment_support(aligned, target, tol);
+    // A two-point similarity interpolates its defining pair exactly. Those
+    // two correspondences alone cannot confirm a drawing-wide transformation.
+    if support > baseline && (info.inliers != 2 || support > 2) {
+        return true;
+    }
+    *info = DiffAlignmentInfo {
+        requested: true,
+        applied: false,
+        method: if baseline > 0 { "already_aligned" } else { "insufficient_landmarks" }.to_string(),
+        scale: 1.0,
+        rotation_deg: 0.0,
+        translation: [0.0, 0.0],
+        inliers: 0,
+        total_landmarks: info.total_landmarks,
+        rms_error: 0.0,
+    };
+    false
+}
+
 fn estimate_diff_alignment_ransac(
     ents_a: &[DiffEnt],
     ents_b: &[DiffEnt],
@@ -3747,8 +3851,10 @@ pub fn diff_impl_opts_with_theme(
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
+    let explicit_tol = tol_opt.filter(|t| *t > 0.0).map(|t| t * (1.0 - 1e-9));
+    let mut eff_unchanged_tol = explicit_tol.unwrap_or(base_unchanged_tol);
     let alignment = if auto_align {
-        let (sim_opt, info) =
+        let (sim_opt, mut info) =
             estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
         if let Some(sim) = sim_opt {
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
@@ -3759,64 +3865,33 @@ pub fn diff_impl_opts_with_theme(
                 Some(sim),
                 q_step,
             )?;
-            ents_a = aligned_a;
-            unresolved_a = unresolved;
+            let residual_tol = info.rms_error * 2.5;
+            let candidate_tol = explicit_tol.unwrap_or_else(|| {
+                residual_tol.max(tol * 0.15).min(tol.max(scale_b.collinear_tol()))
+            });
+            // Compare at equal precision, allowing measured fit noise up to the
+            // final match tolerance. The post-fit tolerance floor alone can
+            // conceal a real small translation when scoring the identity.
+            let evidence_tol = explicit_tol.unwrap_or_else(|| {
+                base_unchanged_tol.max(residual_tol.min(candidate_tol))
+            });
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+                eff_unchanged_tol = candidate_tol;
+                ents_a = aligned_a;
+                unresolved_a = unresolved;
+            }
         }
         Some(info)
     } else {
         None
     };
-    let align_match_eps = alignment
-        .as_ref()
-        .filter(|a| a.applied)
-        .map(|a| {
-            (a.rms_error * 2.5)
-                .max(tol * 0.15)
-                .min(tol.max(scale_b.collinear_tol()))
-        });
-
     let total_a = ents_a.len();
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
-        .map(|t| t * (1.0 - 1e-9))
-        .or(align_match_eps)
-        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
-    let mut matched_a = vec![false; total_a];
-    let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
-
-    // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
-    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    for (ai, ea) in ents_a.iter().enumerate() {
-        if !matched_a[ai] {
-            rem_a_items.push(GeomWithData::new(
-                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
-                ai,
-            ));
-        }
-    }
-    let tree_a = RTree::bulk_load(rem_a_items);
+    let (mut matched_a, mut matched_b, mut unchanged) =
+        match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -3881,7 +3956,7 @@ pub fn diff_impl_opts_with_theme(
         // Continuous translation-invariant R*-tree metric check (`V6-13`):
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
+        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
         if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
             unchanged += 1;
             continue;
