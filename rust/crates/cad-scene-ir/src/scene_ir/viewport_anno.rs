@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
-    let mut map = HashMap::with_capacity(doc.text_styles.len());
+    let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);
     for st in doc.text_styles.iter() {
         let font = if !st.font_file.trim().is_empty() {
             st.font_file.trim().to_string()
@@ -13,7 +13,26 @@ pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String>
         };
         map.insert(st.name.to_ascii_lowercase(), font);
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut map);
     map
+}
+
+#[cfg(test)]
+mod empty_style_font_tests {
+    use super::*;
+
+    #[test]
+    fn scene_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+        }
+        let map = build_style_font_map(&doc);
+        assert_eq!(resolve_style_font(&map, ""), "tssdeng.shx");
+        assert_eq!(resolve_style_font(&map, ""), resolve_style_font(&map, "STANDARD"));
+        assert_eq!(resolve_style_font(&map, "NO_SUCH_STYLE"), "");
+    }
 }
 
 pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, style_name: &str) -> &'a str {

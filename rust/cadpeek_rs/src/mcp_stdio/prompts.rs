@@ -6,6 +6,7 @@
 //! (or replaced directly when the whole field equals `"<name>"`), so quotes, backslashes,
 //! and special characters in paths stay safely escaped. doctor is a command-line check, not
 //! an MCP tool, so it only appears as a shell command.
+use crate::error_classify::CadError;
 use serde_json::{json, Map, Value};
 
 /// Longest prompt argument value accepted, in bytes. A value is rendered into several example
@@ -261,19 +262,28 @@ pub(super) fn prompts_list() -> Value {
 
 /// The `prompts/get` result; `Err` carries the message of a -32602 error. Arguments the
 /// prompt does not declare are ignored.
-pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, String> {
+pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, CadError> {
     let name = params
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
-        .ok_or("Invalid params: missing prompt 'name'")?;
+        .ok_or_else(|| CadError::invalid_args("Invalid params: missing prompt 'name'"))?;
     let prompt = PROMPTS
         .iter()
         .find(|prompt| prompt.name == name)
-        .ok_or_else(|| format!("Unknown prompt: {}", super::output::clip_echo(name)))?;
+        .ok_or_else(|| {
+            CadError::invalid_args(format!(
+                "Unknown prompt: {}",
+                super::output::clip_echo(name)
+            ))
+        })?;
     let given = match params.and_then(|p| p.get("arguments")) {
         None => None,
         Some(Value::Object(given)) if given.values().all(Value::is_string) => Some(given),
-        Some(_) => return Err("InvalidArgs: prompt arguments must be strings".to_owned()),
+        Some(_) => {
+            return Err(CadError::invalid_args(
+                "InvalidArgs: prompt arguments must be strings",
+            ))
+        }
     };
     let mut values = Vec::new();
     for arg in prompt.args {
@@ -282,13 +292,18 @@ pub(super) fn prompts_get(params: Option<&Value>) -> Result<Value, String> {
             .and_then(Value::as_str)
         {
             Some(value) if value.len() > MAX_ARG_BYTES => {
-                return Err(format!(
+                return Err(CadError::invalid_args(format!(
                     "InvalidArgs: prompt argument '{}' exceeds {MAX_ARG_BYTES} bytes",
                     arg.name
-                ));
+                )));
             }
             Some(value) => values.push((arg.name, value)),
-            None if arg.required => return Err(format!("Missing required argument: {}", arg.name)),
+            None if arg.required => {
+                return Err(CadError::invalid_args(format!(
+                    "Missing required argument: {}",
+                    arg.name
+                )))
+            }
             None => {}
         }
     }
@@ -572,7 +587,11 @@ mod tests {
     #[test]
     fn missing_required_argument_is_error() {
         let get = |params: Value| prompts_get(Some(&params));
-        let missing = |name: &str| Err(format!("Missing required argument: {name}"));
+        let missing = |name: &str| {
+            Err(CadError::invalid_args(format!(
+                "Missing required argument: {name}"
+            )))
+        };
         assert_eq!(get(json!({"name": "read-drawing"})), missing("file"));
         assert_eq!(
             get(json!({"name": "read-drawing", "arguments": {}})),
@@ -595,7 +614,7 @@ mod tests {
     fn unknown_prompt_is_error() {
         assert_eq!(
             prompts_get(Some(&json!({"name": "no-such-prompt"}))),
-            Err("Unknown prompt: no-such-prompt".to_owned())
+            Err(CadError::invalid_args("Unknown prompt: no-such-prompt"))
         );
         for params in [
             None,
@@ -605,7 +624,9 @@ mod tests {
         ] {
             assert_eq!(
                 prompts_get(params.as_ref()),
-                Err("Invalid params: missing prompt 'name'".to_owned()),
+                Err(CadError::invalid_args(
+                    "Invalid params: missing prompt 'name'"
+                )),
                 "{params:?}"
             );
         }
@@ -615,6 +636,7 @@ mod tests {
     fn oversized_name_and_arguments_are_bounded() {
         let name = "n".repeat(1 << 20);
         let error = prompts_get(Some(&json!({"name": name}))).unwrap_err();
+        let error = error.message();
         assert!(error.starts_with("Unknown prompt: nnn"), "{error:.40}");
         assert!(error.len() < 1024, "{} bytes", error.len());
         let get = |file: String| {
@@ -622,7 +644,9 @@ mod tests {
         };
         assert_eq!(
             get("\u{1}".repeat(MAX_ARG_BYTES + 1)),
-            Err(format!("InvalidArgs: prompt argument 'file' exceeds {MAX_ARG_BYTES} bytes"))
+            Err(CadError::invalid_args(format!(
+                "InvalidArgs: prompt argument 'file' exceeds {MAX_ARG_BYTES} bytes"
+            )))
         );
         assert!(get("a".repeat(MAX_ARG_BYTES)).is_ok());
     }
@@ -640,7 +664,9 @@ mod tests {
                 prompts_get(Some(
                     &json!({"name": "read-drawing", "arguments": arguments})
                 )),
-                Err("InvalidArgs: prompt arguments must be strings".to_owned()),
+                Err(CadError::invalid_args(
+                    "InvalidArgs: prompt arguments must be strings"
+                )),
                 "{arguments}"
             );
         }

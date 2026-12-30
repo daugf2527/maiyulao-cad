@@ -222,3 +222,121 @@ fn multileader_with_mtext_and_multiple_branches_exports_structured_fields() {
     assert!(row_no_pts["points"].as_array().unwrap().is_empty());
     assert!(row_no_pts.get("multileader").is_none());
 }
+
+/// #1182: an XREF-attached MULTILEADER must project its text at the transformed content anchor
+/// (not the leader tip), so inspect.texts keeps the child drawing's order and agrees with the
+/// `query --type ANY_TEXT` paging order on the host.
+#[test]
+fn xref_multileader_text_uses_content_anchor_and_matches_query_order() {
+    use acadrust::entities::{Insert, Text};
+    use acadrust::tables::BlockRecord;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("context discovery boundary");
+    let child = dir.path().join("child.dxf");
+    let host = dir.path().join("host.dxf");
+
+    let mut cdoc = CadDocument::new();
+    let mut ml = MultiLeader::new();
+    ml.content_type = LeaderContentType::MText;
+    ml.context
+        .set_text_content("NOTE-1", Vector3::new(80.0, 80.0, 0.0));
+    ml.context.text_height = 4.0;
+    ml.context.arrowhead_size = 2.0;
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(70.0, 80.0, 0.0);
+    root.direction = Vector3::new(1.0, 0.0, 0.0);
+    root.add_line(LeaderLine::from_points(
+        0,
+        vec![Vector3::new(15.0, 15.0, 0.0), Vector3::new(60.0, 60.0, 0.0)],
+    ));
+    ml.context.leader_roots.push(root);
+    cdoc.add_entity(EntityType::MultiLeader(Box::new(ml)))
+        .expect("add mleader");
+    let mut mid = Text::default();
+    mid.value = "MID".to_string();
+    mid.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+    mid.height = 2.5;
+    cdoc.add_entity(EntityType::Text(mid)).expect("add text");
+    DxfWriter::new(&cdoc).write_to_file(&child).expect("write child");
+
+    // Offset the attachment so a raw (untransformed) anchor would also be caught.
+    let (ox, oy) = (100.0, 200.0);
+    let mut hdoc = CadDocument::new();
+    let mut br = BlockRecord::new("CHILD");
+    br.flags.is_xref = true;
+    br.xref_path = "child.dxf".to_string();
+    hdoc.block_records.add(br).expect("xref block record");
+    hdoc.add_entity(EntityType::Insert(Insert::new(
+        "CHILD",
+        Vector3::new(ox, oy, 0.0),
+    )))
+    .expect("add insert");
+    DxfWriter::new(&hdoc).write_to_file(&host).expect("write host");
+
+    let texts_of = |path: &std::path::Path| -> Vec<(String, f64, f64)> {
+        let v = run_cli(&[
+            "inspect",
+            path.to_str().unwrap(),
+            "--layout",
+            "Model",
+            "--no-rotate",
+            "--json",
+        ]);
+        v["inspect"]["texts"]
+            .as_array()
+            .expect("inspect.texts")
+            .iter()
+            .map(|t| {
+                (
+                    t["text"].as_str().unwrap().to_string(),
+                    t["x"].as_f64().unwrap(),
+                    t["y"].as_f64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+
+    let child_texts = texts_of(&child);
+    let host_texts = texts_of(&host);
+    let child_order: Vec<&str> = child_texts.iter().map(|t| t.0.as_str()).collect();
+    let host_order: Vec<&str> = host_texts.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(child_order, ["NOTE-1", "MID"], "child: {child_texts:?}");
+    assert_eq!(host_order, child_order, "host order drifted: {host_texts:?}");
+
+    // Positive: the XREF MULTILEADER sits at its transformed content anchor.
+    let note = host_texts.iter().find(|t| t.0 == "NOTE-1").expect("NOTE-1");
+    assert!(near(note.1, 80.0 + ox) && near(note.2, 80.0 + oy), "{note:?}");
+    // Negative: never the leader tip, raw or transformed.
+    assert!(!(near(note.1, 15.0 + ox) && near(note.2, 15.0 + oy)), "{note:?}");
+    assert!(!(near(note.1, 15.0) && near(note.2, 15.0)), "{note:?}");
+    // Plain TEXT keeps its insertion point anchor.
+    let mid = host_texts.iter().find(|t| t.0 == "MID").expect("MID");
+    assert!(near(mid.1, 50.0 + ox) && near(mid.2, 50.0 + oy), "{mid:?}");
+
+    // Same order and anchors as the query ANY_TEXT pages, page by page.
+    for (offset, (want_text, wx, wy)) in host_texts.iter().enumerate() {
+        let off = offset.to_string();
+        let q = run_cli(&[
+            "query",
+            host.to_str().unwrap(),
+            "--layout",
+            "Model",
+            "--type",
+            "ANY_TEXT",
+            "--include-points",
+            "--no-rotate",
+            "--limit",
+            "1",
+            "--offset",
+            &off,
+            "--json",
+        ]);
+        let row = &q["entities"].as_array().expect("entities")[0];
+        assert_eq!(row["text"].as_str(), Some(want_text.as_str()), "page {offset}");
+        if let Some(c) = row["multileader"]["content_at"].as_array() {
+            assert!(near(c[0].as_f64().unwrap(), *wx) && near(c[1].as_f64().unwrap(), *wy));
+        }
+    }
+}

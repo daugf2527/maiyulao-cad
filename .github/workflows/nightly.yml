@@ -129,6 +129,9 @@ jobs:
           .venv/bin/python scripts/eval/four_dim_gate.py \
             --bin rust/cadpeek_rs/target/release/maiyulao-cad \
             --mode full \
+            --profile release \
+            --runner-class "${{ vars.NIGHTLY_RUNNER_CLASS || 'github-hosted' }}" \
+            --corpus-sha b3687f526e1d51a689ef070fbde667e1e830ba38 \
             --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
             --jobs 4 \
             "${ODA_ARGS[@]}" \
@@ -167,3 +170,61 @@ jobs:
           PY
           cargo update -p acadrust
           cargo test --no-default-features --features cli
+
+  ratchet-propose:
+    name: Propose nightly baseline ratchet PR (manual merge required)
+    needs: [l4-public-oracle]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download 4-dimension nightly corpus report
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: four-dim-nightly-report
+          path: verification
+      - name: Compute deterministic ratchet proposal
+        id: propose
+        run: |
+          if [ ! -f verification/four_dim_nightly_report.json ]; then
+            echo "No nightly report artifact found; skipping ratchet proposal."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          python3 scripts/eval/ratchet_propose.py \
+            --report verification/four_dim_nightly_report.json \
+            --baseline scripts/eval/four_dim_baseline_full.json \
+            --backlog scripts/eval/capability_backlog.json \
+            --out-baseline verification/candidate_baseline_full.json \
+            --out-backlog verification/candidate_backlog.json \
+            --summary-md verification/ratchet_summary.md
+          rc=$?
+          set -e
+          if [ -f verification/ratchet_summary.md ]; then
+            cat verification/ratchet_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -eq 0 ] && [ -f verification/candidate_baseline_full.json ]; then
+            cp verification/candidate_baseline_full.json scripts/eval/four_dim_baseline_full.json
+            if [ -f verification/candidate_backlog.json ]; then
+              cp verification/candidate_backlog.json scripts/eval/capability_backlog.json
+            fi
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Ratchet proposal exited with rc=$rc (no baseline PR created)."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open baseline ratchet PR (never auto-merged)
+        if: steps.propose.outputs.has_changes == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/eval-ratchet-nightly
+          delete-branch: true
+          commit-message: "chore(eval): propose nightly ratchet baseline update"
+          title: "chore(eval): ratchet nightly 546-file baseline"
+          body-path: verification/ratchet_summary.md
+          labels: "eval,ratchet"

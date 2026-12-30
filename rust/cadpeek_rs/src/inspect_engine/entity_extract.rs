@@ -8,7 +8,7 @@ use crate::dimensions_scale::{
 };
 use crate::geometry_core::{
     attrib_anchor_xy, attrib_visual_corners_2d_with_font, entity_bbox_rotated_indexed,
-    mtext_value_corners_2d, ocs_xy, proxy_text_etype, text_visual_corners_2d_with_font,
+    mtext_value_corners_2d, proxy_text_etype, text_visual_corners_2d_with_font,
     visual_corners_aabb_xf, TextItem, TextSource,
 };
 use crate::scene_ir::SceneMat2D;
@@ -218,10 +218,13 @@ pub(crate) fn extract_block_const_attdef(
     if txt.is_empty() {
         return;
     }
-    let (ox, oy) = ocs_xy(
-        attdef.normal.z,
+    // ATTDEF group code 10 lives in the entity's own OCS: map it with the full Arbitrary Axis
+    // normal and its z (elevation), the same path query/scene_ir and the title-block join use.
+    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
+        attdef.normal,
         attdef.insertion_point.x,
         attdef.insertion_point.y,
+        attdef.insertion_point.z,
     );
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {

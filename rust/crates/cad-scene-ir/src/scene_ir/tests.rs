@@ -426,6 +426,69 @@ fn test_mirrored_lwpolyline_bulge_arc_and_text_angle_no_double_negation() {
 }
 
 #[test]
+fn query_text_height_is_perpendicular_to_the_transformed_baseline() {
+    use acadrust::entities::AttributeDefinition;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    for (sx, sy) in [(2.0_f64, 0.5_f64), (-2., 0.5), (3., 3.)] {
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("OUTER");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        doc.block_records.add(block).unwrap();
+        let mut inner = BlockRecord::new("INNER");
+        inner.handle = doc.allocate_handle();
+        doc.block_records.add(inner).unwrap();
+
+        for (value, angle) in [("flat", 0.), ("vertical", FRAC_PI_2), ("diagonal", FRAC_PI_4)] {
+            let mut text = Text::with_value(value, Vector3::new(0., 0., 0.)).with_height(2.5);
+            text.common.owner_handle = owner;
+            text.rotation = angle;
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let mut m = MText::with_value("multi", Vector3::new(0., 10., 0.)).with_height(2.5);
+        m.common.owner_handle = owner;
+        doc.add_entity(EntityType::MText(Box::new(m))).unwrap();
+
+        let mut def = AttributeDefinition::default();
+        def.common.owner_handle = owner;
+        def.tag = "LABEL".into();
+        def.default_value = "constant".into();
+        def.flags.constant = true;
+        def.height = 2.5;
+        def.rotation = FRAC_PI_2;
+        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+
+        let mut nested = Insert::new("INNER", Vector3::new(0., 20., 0.));
+        nested.common.owner_handle = owner;
+        let mut att = AttributeEntity::default();
+        att.tag = "CODE".into();
+        att.value = "nested".into();
+        att.height = 2.5;
+        nested.attributes.push(att);
+        doc.add_entity(EntityType::Insert(nested)).unwrap();
+
+        let mut ins = Insert::new("OUTER", Vector3::new(100., 50., 0.));
+        ins.set_x_scale(sx);
+        ins.set_y_scale(sy);
+        ins.rotation = 0.3;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+        let diagonal = (sx * sy).abs() * 2.0_f64.sqrt() / sx.hypot(sy);
+        for (label, scale) in [
+            ("flat", sy.abs()), ("vertical", sx.abs()), ("diagonal", diagonal),
+            ("multi", sy.abs()), ("constant", sx.abs()), ("nested", sy.abs()),
+        ] {
+            let row = scene.entities.iter().find(|e| e.text.as_deref() == Some(label))
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let expected = scale * 2.5;
+            assert!((row.height - expected).abs() < 1e-10,
+                "{label} ({sx}, {sy}): expected {expected}, got {}", row.height);
+        }
+    }
+}
+
+#[test]
 fn test_minsert_3x4_instances_and_attribs() {
     let mut doc = CadDocument::new();
     let mut br = BlockRecord::new("CHAIR");

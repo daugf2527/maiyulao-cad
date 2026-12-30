@@ -78,6 +78,9 @@ fn raw_dimension_measurement(d: &acadrust::entities::Dimension) -> f64 {
 /// Canonical numeric formatter for dimension measurements (`#48`):
 /// rounds to 4 decimal places with trailing-zero / decimal-point stripping, snaps near-integers,
 /// normalizes `-0`, and returns `""` for non-finite (empty) measurements.
+///
+/// This is a style-free number formatter. Display text of a block-less linear dimension comes
+/// from its resolved `DimStyle` instead (see `effective_dim`, #1146).
 pub fn format_dimension_number(value: f64) -> String {
     if !value.is_finite() {
         return String::new();
@@ -293,12 +296,14 @@ fn format_dim_linear_units(
 
 /// Format a block-less non-angular dimension from its already-scaled numeric value and resolved
 /// `DimStyle` (DIMLUNIT/DIMDEC/DIMFRAC/DIMZIN/DIMDSEP/DIMRND/DIMPOST), without constructing or
-/// exploding a temporary `CadDocument`. Default decimal mode (`DIMLUNIT=2`) is handled by the
-/// caller's legacy path and never reaches this helper (#776).
-fn format_non_decimal_dimension_text(
+/// exploding a temporary `CadDocument`. Every `DIMLUNIT` family goes through here, the decimal
+/// ones (2, 6) included, so `query`/`inspect` show the same value the renderer draws (#776, #1146).
+/// An associative override (`A<>B`) wraps the formatted value the same way the renderer does.
+fn format_blockless_dimension_text(
     shown_numeric: f64,
     style: &acadrust::tables::DimStyle,
     dimpost_eff: &str,
+    override_clean: &str,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Option<String> {
     if !shown_numeric.is_finite() {
@@ -330,7 +335,14 @@ fn format_non_decimal_dimension_text(
     }
     let plain = decode_ctx.strip_mtext(&text, "");
     let trimmed = plain.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(if override_clean.contains("<>") {
+        override_clean.replace("<>", trimmed)
+    } else {
+        trimmed.to_string()
+    })
 }
 
 /// Stretch of the local measurement axis under the accumulated 2D INSERT.
@@ -345,23 +357,32 @@ pub fn dimension_insert_scale(
     if mat.is_conformal() {
         return mat.scale_est();
     }
-    let (ux, uy) = match d {
-        Dimension::Linear(linear) => (linear.rotation.cos(), linear.rotation.sin()),
+    let span_axis = |from: acadrust::Vector3, to: acadrust::Vector3| {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let span = dx.hypot(dy);
+        (span.is_finite() && span > 0.0).then(|| (dx / span, dy / span))
+    };
+    let axis = match d {
+        Dimension::Linear(linear) => Some((linear.rotation.cos(), linear.rotation.sin())),
         Dimension::Ordinate(ordinate) => {
             let (x, y) = ordinate.local_axes();
             let axis = if ordinate.is_ordinate_type_x { x } else { y };
-            (axis.x, axis.y)
+            Some((axis.x, axis.y))
         }
-        Dimension::Aligned(aligned) => {
-            let dx = aligned.second_point.x - aligned.first_point.x;
-            let dy = aligned.second_point.y - aligned.first_point.y;
-            let span = dx.hypot(dy);
-            if !span.is_finite() || span == 0.0 {
-                return mat.scale_est();
-            }
-            (dx / span, dy / span)
+        Dimension::Aligned(a) => span_axis(a.first_point, a.second_point),
+        // These measurements use the distance between two WCS points. A 2D
+        // matrix only describes their full stretch when the span is planar.
+        Dimension::Radius(r) if r.angle_vertex.z == r.definition_point.z => {
+            span_axis(r.angle_vertex, r.definition_point)
         }
-        _ => return mat.scale_est(),
+        Dimension::Diameter(d) if d.angle_vertex.z == d.definition_point.z => {
+            span_axis(d.angle_vertex, d.definition_point)
+        }
+        _ => None,
+    };
+    let Some((ux, uy)) = axis else {
+        return mat.scale_est();
     };
     let (wx, wy) = mat.apply_vec(ux, uy);
     let scale = wx.hypot(wy);
@@ -386,7 +407,7 @@ pub fn effective_dim(
         raw_meas
     };
 
-    let (dimlfac_opt, dimpost_eff, dimlunit_eff, dimpost_from_header) =
+    let (dimlfac_opt, dimpost_eff, _dimlunit_eff, dimpost_from_header) =
         resolve_dim_style_overrides_with_source(doc, d);
     let dimlfac_eff = if angular {
         1.0
@@ -436,18 +457,20 @@ pub fn effective_dim(
     let formatted_from_formula =
         resolve_dimension_override_text(&override_clean, shown_numeric, &dimpost_eff);
 
-    // Non-angular block-less dimensions whose style selects a non-decimal `DIMLUNIT` family
-    // (scientific/engineering/architectural/fractional) format from the resolved style so the
-    // shown value matches the renderer (#776). Angular dimensions use `DIMADEC`/`DIMAZIN`
-    // instead of `DIMLUNIT`, and the default decimal mode (2) keeps its long-standing
-    // trimmed-decimal behavior.
-    let formatted_non_decimal = if !angular
-        && blk_shown.is_empty()
-        && !is_explicit_override
-        && matches!(dimlunit_eff, 1 | 3 | 4 | 5)
-    {
+    // Non-angular block-less dimensions format from the resolved style (DIMRND, DIMDEC, DIMZIN,
+    // DIMDSEP, DIMLUNIT, DIMFRAC) so the shown value matches what the renderer draws for the same
+    // entity (#776, #1146). This covers every `DIMLUNIT`, the decimal families included, just as
+    // the renderer's formatter does. Angular dimensions use `DIMADEC`/`DIMAZIN` instead and keep
+    // the trimmed-number path below.
+    let formatted_from_style = if !angular && blk_shown.is_empty() && !is_explicit_override {
         let style = cad_kernel::entity_geom::dimension::resolve_dim_style(doc, d);
-        format_non_decimal_dimension_text(shown_numeric, &style, &dimpost_eff, &decode_ctx)
+        format_blockless_dimension_text(
+            shown_numeric,
+            &style,
+            &dimpost_eff,
+            &override_clean,
+            &decode_ctx,
+        )
     } else {
         None
     };
@@ -458,7 +481,7 @@ pub fn effective_dim(
         blk_shown.clone()
     } else if blk_shown.contains("<>") {
         resolve_dimension_override_text(&blk_shown, shown_numeric, &dimpost_eff)
-    } else if let Some(formatted) = formatted_non_decimal {
+    } else if let Some(formatted) = formatted_from_style {
         formatted
     } else {
         formatted_from_formula
@@ -1058,6 +1081,7 @@ pub enum DegradedReasonKind {
     MemoryBudgetExceeded,
     DegradedSplineGeometry,
     SceneTruncated,
+    SkippedSceneInputs,
     LoopNodingBudgetExceeded,
     LoopCycleStepLimitReached,
     ConicOverlayPointBudget,
@@ -1085,6 +1109,8 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded
         } else if raw.contains("spline") {
             Self::DegradedSplineGeometry
+        } else if raw.starts_with("skipped_scene_inputs(") {
+            Self::SkippedSceneInputs
         } else if raw.contains("scene_entity_limit_truncated")
             || raw.contains("block_depth_truncated")
             || raw.starts_with("block_cycle_refs(")
@@ -1123,6 +1149,7 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
             | Self::SceneTruncated
+            | Self::SkippedSceneInputs
             | Self::LoopNodingBudgetExceeded
             | Self::LoopCycleStepLimitReached
             | Self::ConicOverlayPointBudget
@@ -1156,6 +1183,7 @@ impl DegradedReasonKind {
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
             Self::SceneTruncated => Some("scene_truncated"),
+            Self::SkippedSceneInputs => Some("skipped_scene_inputs"),
             Self::LoopNodingBudgetExceeded => Some("loop_noding_budget_exceeded"),
             Self::LoopCycleStepLimitReached => Some("loop_cycle_step_limit_reached"),
             Self::ConicOverlayPointBudget => Some("conic_overlay_point_budget"),
@@ -1175,7 +1203,7 @@ impl DegradedReasonKind {
             | Self::InvalidCoordinates => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
-            Self::SceneTruncated => 5,
+            Self::SceneTruncated | Self::SkippedSceneInputs => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
@@ -1193,6 +1221,7 @@ impl DegradedReasonKind {
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
             Self::InvalidCoordinates => format!("invalid_coordinates({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
+            Self::SkippedSceneInputs => format!("skipped_scene_inputs({count})"),
             Self::NonPlanViewport => "non_plan_viewport".to_string(),
             Self::PerspectiveViewport => "perspective_viewport".to_string(),
             Self::LoopNodingBudgetExceeded => "loop_noding_budget_exceeded".to_string(),
