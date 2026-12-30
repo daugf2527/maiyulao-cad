@@ -357,23 +357,32 @@ pub fn dimension_insert_scale(
     if mat.is_conformal() {
         return mat.scale_est();
     }
-    let (ux, uy) = match d {
-        Dimension::Linear(linear) => (linear.rotation.cos(), linear.rotation.sin()),
+    let span_axis = |from: acadrust::Vector3, to: acadrust::Vector3| {
+        let dx = to.x - from.x;
+        let dy = to.y - from.y;
+        let span = dx.hypot(dy);
+        (span.is_finite() && span > 0.0).then(|| (dx / span, dy / span))
+    };
+    let axis = match d {
+        Dimension::Linear(linear) => Some((linear.rotation.cos(), linear.rotation.sin())),
         Dimension::Ordinate(ordinate) => {
             let (x, y) = ordinate.local_axes();
             let axis = if ordinate.is_ordinate_type_x { x } else { y };
-            (axis.x, axis.y)
+            Some((axis.x, axis.y))
         }
-        Dimension::Aligned(aligned) => {
-            let dx = aligned.second_point.x - aligned.first_point.x;
-            let dy = aligned.second_point.y - aligned.first_point.y;
-            let span = dx.hypot(dy);
-            if !span.is_finite() || span == 0.0 {
-                return mat.scale_est();
-            }
-            (dx / span, dy / span)
+        Dimension::Aligned(a) => span_axis(a.first_point, a.second_point),
+        // These measurements use the distance between two WCS points. A 2D
+        // matrix only describes their full stretch when the span is planar.
+        Dimension::Radius(r) if r.angle_vertex.z == r.definition_point.z => {
+            span_axis(r.angle_vertex, r.definition_point)
         }
-        _ => return mat.scale_est(),
+        Dimension::Diameter(d) if d.angle_vertex.z == d.definition_point.z => {
+            span_axis(d.angle_vertex, d.definition_point)
+        }
+        _ => None,
+    };
+    let Some((ux, uy)) = axis else {
+        return mat.scale_est();
     };
     let (wx, wy) = mat.apply_vec(ux, uy);
     let scale = wx.hypot(wy);

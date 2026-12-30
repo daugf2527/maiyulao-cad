@@ -152,7 +152,11 @@ ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
         "merge": {"contents": "read", "packages": "write"},
     },
     "ci.yml": {},
-    "nightly.yml": {},
+    "nightly.yml": {
+        # Only on schedule/workflow_dispatch (never pull_request): peter-evans/create-pull-request
+        # opens a manual-merge ratchet proposal branch and PR from the nightly report artifact.
+        "ratchet-propose": {"contents": "write", "pull-requests": "write"},
+    },
 }
 
 READ_ONLY_PERMISSIONS = {"contents": "read"}
