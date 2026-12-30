@@ -38,6 +38,50 @@ fn parse_json(tag: &str, text: &str) -> Value {
 }
 
 #[test]
+fn area_scale_preserves_unit_conflicts_in_summary_and_loops() {
+    use acadrust::entities::{LwPolyline, Text};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("area_units.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 5; // centimetres
+    let mut square = LwPolyline::new();
+    for (x, y) in [(0., 0.), (1000., 0.), (1000., 1000.), (0., 1000.)] {
+        square.add_point(Vector2::new(x, y));
+    }
+    square.close();
+    doc.add_entity(EntityType::LwPolyline(square)).unwrap();
+    let note = Text::with_value("ALL DIMENSIONS ARE IN MM", Vector3::new(0., 1200., 0.));
+    doc.add_entity(EntityType::Text(note.with_height(10.))).unwrap();
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+
+    for mode in [&[][..], &["--loops"][..]] {
+        let run = |flags: &[&str]| {
+            let base = ["measure", path_str(&path), "--layout", "Model", "--json"];
+            let args = [&base[..], mode, flags].concat();
+            parse_json("area", &cli_stdout(&args, tmp.path()))
+        };
+        let plain = run(&[]);
+        assert_eq!(plain["area_m2_confidence"], "unavailable");
+        for factor in ["1", "2"] {
+            let scaled = run(&["--scale", factor]);
+            assert_eq!(scaled["scale_source"], plain["scale_source"]);
+            assert_eq!(scaled["area_m2_confidence"], "unavailable");
+            assert!(scaled["total_net_area_m2"].is_null());
+            assert!(scaled["header_insunits_area_m2"].is_null());
+            if !mode.is_empty() {
+                assert_eq!(scaled["loops"].as_array().unwrap().len(), 1);
+                assert!(scaled["loops"][0]["area_m2"].is_null());
+            }
+        }
+        let explicit = run(&["--scale", "2", "--unit", "mm"]);
+        assert_eq!(explicit["scale_source"], "explicit_override");
+        assert_eq!(explicit["total_net_area_m2"].as_f64(), Some(4.));
+    }
+}
+
+#[test]
 fn cli_measure_lengths_report_unit_conflict() {
     let tmp = hermetic_tempdir();
     let head = DXF_HEAD

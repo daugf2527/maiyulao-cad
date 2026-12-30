@@ -220,3 +220,135 @@ d.save("e5.dxf");
     );
     assert!(e5.contains("straight adjacent segments"), "e5={e5}");
 }
+
+fn polyline_points(path: &Path) -> Vec<(f64, f64, f64)> {
+    let doc = DxfReader::from_file(path).unwrap().read().unwrap();
+    let poly = doc
+        .entities()
+        .find_map(|e| match e {
+            EntityType::LwPolyline(p) => Some(p),
+            _ => None,
+        })
+        .expect("polyline");
+    poly.vertices
+        .iter()
+        .map(|v| (v.location.x, v.location.y, v.bulge))
+        .collect()
+}
+
+fn assert_points(got: &[(f64, f64, f64)], want: &[(f64, f64, f64)], label: &str) {
+    assert_eq!(got.len(), want.len(), "{label}: got {got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(
+            (g.0 - w.0).abs() < 1e-9 && (g.1 - w.1).abs() < 1e-9 && (g.2 - w.2).abs() < 1e-9,
+            "{label}: got {got:?}, want {want:?}"
+        );
+    }
+}
+
+#[test]
+fn open_polyline_end_point_picks_stay_on_their_end_segments() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    let b = (std::f64::consts::FRAC_PI_8).tan();
+    let res = eval(
+        ws,
+        r#"
+const square = [[0, 0], [100, 0], [100, 100], [0, 100]];
+const corner = (name, op, picks) => {
+  const d = new cad.Drawing({ units: "mm" });
+  d.polyline(square, { id: "p" });
+  d[op]("p", 10, { picks });
+  d.save(name + ".dxf");
+};
+// The last segment's end point, and a pick past it, are on the last segment, not the first.
+corner("interior", "fillet", [[100, 50], [50, 100]]);
+corner("end", "fillet", [[100, 50], [0, 100]]);
+corner("past_end", "fillet", [[100, 50], [-10, 100]]);
+corner("end_first", "fillet", [[0, 100], [100, 50]]);
+corner("chamfer_end", "chamfer", [[100, 50], [0, 100]]);
+// The start point stays on the first segment.
+corner("start", "fillet", [[0, 0], [100, 50]]);
+// A two-segment polyline picked at its end point fillets its only corner.
+const two = new cad.Drawing({ units: "mm" });
+two.polyline([[0, 0], [100, 0], [100, 100]], { id: "p" });
+two.fillet("p", 10, { picks: [[50, 0], [100, 100]] });
+two.save("two.dxf");
+const ends = new cad.Drawing({ units: "mm" });
+ends.polyline([[0, 0], [100, 0], [100, 100]], { id: "p" });
+ends.fillet("p", 10, { picks: [[0, 0], [100, 100]] });
+ends.save("two_ends.dxf");
+return true;
+"#,
+    );
+    assert_eq!(res, json!(true));
+
+    let top_right = [
+        (0.0, 0.0, 0.0),
+        (100.0, 0.0, 0.0),
+        (100.0, 90.0, b),
+        (90.0, 100.0, 0.0),
+        (0.0, 100.0, 0.0),
+    ];
+    for name in ["interior", "end", "past_end", "end_first"] {
+        assert_points(&polyline_points(&ws.join(format!("{name}.dxf"))), &top_right, name);
+    }
+    assert_points(
+        &polyline_points(&ws.join("chamfer_end.dxf")),
+        &[
+            (0.0, 0.0, 0.0),
+            (100.0, 0.0, 0.0),
+            (100.0, 90.0, 0.0),
+            (90.0, 100.0, 0.0),
+            (0.0, 100.0, 0.0),
+        ],
+        "chamfer_end",
+    );
+    assert_points(
+        &polyline_points(&ws.join("start.dxf")),
+        &[
+            (0.0, 0.0, 0.0),
+            (90.0, 0.0, b),
+            (100.0, 10.0, 0.0),
+            (100.0, 100.0, 0.0),
+            (0.0, 100.0, 0.0),
+        ],
+        "start",
+    );
+    let corner = [
+        (0.0, 0.0, 0.0),
+        (90.0, 0.0, b),
+        (100.0, 10.0, 0.0),
+        (100.0, 100.0, 0.0),
+    ];
+    assert_points(&polyline_points(&ws.join("two.dxf")), &corner, "two");
+    assert_points(&polyline_points(&ws.join("two_ends.dxf")), &corner, "two_ends");
+}
+
+#[test]
+fn open_polyline_end_point_picks_still_require_neighbouring_segments() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    // Start and end points of a three-segment polyline are on segments 0 and 2.
+    let err = eval_err(
+        ws,
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.polyline([[0, 0], [100, 0], [100, 100], [0, 100]], { id: "p" });
+d.fillet("p", 10, { picks: [[0, 0], [0, 100]] });
+d.save("bad.dxf");
+"#,
+    );
+    assert!(err.contains("neighbouring"), "err={err}");
+    // Both picks on the last segment, one of them its end point, name a single segment.
+    let err = eval_err(
+        ws,
+        r#"
+const d = new cad.Drawing({ units: "mm" });
+d.polyline([[0, 0], [100, 0], [100, 100]], { id: "p" });
+d.chamfer("p", 10, { picks: [[100, 50], [100, 100]] });
+d.save("same.dxf");
+"#,
+    );
+    assert!(err.contains("neighbouring"), "err={err}");
+}

@@ -1100,6 +1100,39 @@ pub struct CachedAllLoops {
 }
 
 impl CachedAllLoops {
+    /// Empty summary used when a fast Web request intentionally skips closed-loop polygonization.
+    pub fn empty_skipped() -> Self {
+        Self {
+            overlay_error: OverlayError::default(),
+            clip_area: None,
+            #[cfg(any(test, feature = "test-probes"))]
+            traces: Vec::new(),
+            rows: Vec::new(),
+            total_net_area: None,
+            total_gross_area: None,
+            total_net_area_lower_bound: None,
+            total_gross_area_lower_bound: None,
+            area_certainty: AreaCertainty::Unavailable,
+            hatch_area: 0.0,
+            total_net_area_m2: None,
+            overlay_shapes_count: 0,
+            open_segments_processed: 0,
+            stitched_open_cycles: 0,
+            by_layer_net_area: HashMap::new(),
+            by_layer_certainty: HashMap::new(),
+            loops_incomplete: true,
+            degraded: true,
+            degraded_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            partial_reasons: vec!["closed_loops_skipped_fast".to_owned()],
+            loop_work_used: None,
+            loop_work_limit: None,
+            loop_elapsed_ms: None,
+            excluded_nonplot_layers: Vec::new(),
+            gap_tol_applied: None,
+            gap_snapped_count: 0,
+        }
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         let loops = self;
         storage(&loops.rows)
@@ -1326,6 +1359,10 @@ pub struct NormalizedScene {
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub invalid_entities_skipped: usize,
+    /// Subset of `invalid_entities_skipped` already flagged by `entity_has_invalid_coords`, so
+    /// loader-probed scenes do not double-report them as both `invalid_coordinates` and
+    /// `skipped_scene_inputs`.
+    pub invalid_coords_skipped: usize,
     pub missing_xrefs_count: usize,
     pub missing_xref_blocks: Vec<String>,
     pub(super) xref_issues: Vec<XrefIssue>,
@@ -1363,11 +1400,21 @@ impl NormalizedScene {
         })
     }
 
-    /// Counts rejected scene entities, independently of the loader's raw input checks.
+    /// Counts rejected scene entities not already covered by the loader's `invalid_coordinates`
+    /// probe, so a single NaN/Inf entity is never double-reported as both `invalid_coordinates`
+    /// and `skipped_scene_inputs`.
     pub(super) fn skipped_inputs_reason(&self) -> Option<String> {
-        (self.invalid_entities_skipped > 0).then(|| {
-            crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(self.invalid_entities_skipped)
-        })
+        let has_doc_invalid = self
+            .doc_reasons
+            .iter()
+            .any(|r| r.starts_with("invalid_coordinates("));
+        let count = if has_doc_invalid {
+            self.invalid_entities_skipped
+                .saturating_sub(self.invalid_coords_skipped)
+        } else {
+            self.invalid_entities_skipped
+        };
+        (count > 0).then(|| crate::DegradedReasonKind::SkippedSceneInputs.format_with_count(count))
     }
 
     /// Canonical list of scene degradation reasons (MINSERT/entity truncation, block depth/cycle

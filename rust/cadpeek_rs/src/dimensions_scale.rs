@@ -718,7 +718,8 @@ pub(crate) fn append_render_doc_degraded_reasons(
         push_unique(DegradedReasonKind::MissingXrefs.format_with_count(missing_xrefs));
     }
     if probe.invalid_entities > 0 {
-        push_unique(format!("invalid_coordinates({})", probe.invalid_entities));
+        let n = probe.invalid_entities;
+        push_unique(DegradedReasonKind::InvalidCoordinates.format_with_count(n));
     }
     let degen_dropped = probe.degenerate_entities_dropped();
     if degen_dropped > 0 {
