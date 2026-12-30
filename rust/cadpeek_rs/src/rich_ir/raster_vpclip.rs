@@ -41,6 +41,15 @@ pub struct DecodedRasterImage {
     pub source_path: PathBuf,
 }
 
+impl DecodedRasterImage {
+    /// Bytes this image keeps in memory: its pixels and, for a JPEG, the original file.
+    pub fn held_bytes(&self) -> usize {
+        self.rgba_premul
+            .len()
+            .saturating_add(self.raw_jpeg.as_ref().map_or(0, |jpeg| jpeg.len()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RasterQuadSpec {
     pub resolved_path: PathBuf,
@@ -144,6 +153,18 @@ pub fn build_raster_quad_spec(
     mat: KernelMat2D,
     entity_alpha: u8,
 ) -> Option<RasterQuadSpec> {
+    let resolved_path = resolve_raster_image_path(doc, img, parent_path)?;
+    raster_quad_spec_at(doc, img, resolved_path, mat, entity_alpha)
+}
+
+/// [`build_raster_quad_spec`] for an image that is already found.
+pub(crate) fn raster_quad_spec_at(
+    doc: &CadDocument,
+    img: &RasterImage,
+    resolved_path: PathBuf,
+    mat: KernelMat2D,
+    entity_alpha: u8,
+) -> Option<RasterQuadSpec> {
     if !mat.is_finite()
         || !all_finite(&[
             img.insertion_point.x,
@@ -156,8 +177,6 @@ pub fn build_raster_quad_spec(
     {
         return None;
     }
-
-    let resolved_path = resolve_raster_image_path(doc, img, parent_path)?;
 
     let (w_f, h_f) = if img.size.x.is_finite()
         && img.size.y.is_finite()
@@ -319,6 +338,23 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
     decode_raster_image_from_bytes(&bytes, path.to_path_buf(), Some(path))
 }
 
+/// Premultiply RGBA8 for tiny_skia::Pixmap compatibility (r,g,b <= a invariant).
+pub(crate) fn premultiply_rgba(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a16 = a as u16;
+            px[0] = ((px[0] as u16 * a16 + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a16 + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a16 + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Safely decode in-memory raster image bytes (PNG/JPEG/BMP/TIFF/WebP, or headerless Windows DIB)
 /// into premultiplied RGBA8 (top-down row-major).
 pub fn decode_raster_image_from_bytes(
@@ -449,20 +485,7 @@ pub fn decode_raster_image_from_bytes(
     }
 
     let mut buf = rgba.into_raw();
-    // Premultiply RGBA8 for tiny_skia::Pixmap compatibility (r,g,b <= a invariant).
-    for px in buf.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let a16 = a as u16;
-            px[0] = ((px[0] as u16 * a16 + 127) / 255) as u8;
-            px[1] = ((px[1] as u16 * a16 + 127) / 255) as u8;
-            px[2] = ((px[2] as u16 * a16 + 127) / 255) as u8;
-        }
-    }
+    premultiply_rgba(&mut buf);
 
     let raw_jpeg = if format == ImageFormat::Jpeg {
         Some(Arc::new(bytes.to_vec()))
@@ -504,6 +527,22 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn held_bytes_counts_the_pixels_and_a_kept_jpeg() {
+        let mut image = DecodedRasterImage {
+            width: 1,
+            height: 1,
+            rgba_premul: vec![0; 4],
+            raw_jpeg: None,
+            source_path: PathBuf::from("a.png"),
+        };
+        assert_eq!(image.held_bytes(), 4);
+        image.raw_jpeg = Some(Arc::new(vec![0; 3]));
+        assert_eq!(image.held_bytes(), 7);
+        image.rgba_premul.clear();
+        assert_eq!(image.held_bytes(), 3);
     }
 
     #[test]

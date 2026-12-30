@@ -1,4 +1,4 @@
-# Heuristic & Lexicon Governance Policy (`v11.1.0` / R1 P0)
+# Heuristic & Lexicon Governance Policy (established `v11.1.0`, active through `v13.5.0`)
 
 To prevent overfitting to any single drawing standard, design institute template, or language, every heuristic rule, threshold, and lexicon in `maiyulao-cad` follows the governance contract below, automatically enforced in CI by `scripts/ci/verify_architecture_gates.py`.
 
@@ -6,14 +6,14 @@ To prevent overfitting to any single drawing standard, design institute template
 - **Strict Zero-Domain / Zero-CJK / Zero-Vendor Core Kernel** (`lib.rs`, `scene_ir.rs`, `cad_protocol.rs`, `batch_frames.rs`, `decode_ctx.rs`, `protocol.rs`, `render.rs`, `fidelity_ext.rs`, `rich_ir/`, `curves.rs`, `v7_bridge.rs`):
   - **0** production CJK string literals.
   - **0** direct `domains::*` imports outside `lib.rs` hook registration (`OnceLock` hooks wired via `ensure_domain_hooks_registered()`).
-  - **0** vertical vendor markers (`TArch`/`THz`/`Tangent`/`天正`) — isolated in `domains/tarch.rs`.
+  - **0** vertical vendor markers (`TArch`/`THz`/`Tangent`/`天正`) — isolated in `rust/plugins/domains/tarch.rs`.
   - Must rely on geometric, topological, and CAD format-standard signals (`$INSUNITS`, PSLG/grid topology, true `(rowspan, colspan)` cell spans, CAD text-height rank, dominant text orientation, scale-relative tolerances normalized to `med_h` or sheet diagonal).
 - **Allowlisted Format-Standard Unit / Drafting-Modifier Parsers**:
   - `format_units.rs` (`<= 47` literals) + `topology.rs` (`<= 7` literals) — strictly capped at `<= 55` combined CJK literals, paired with EN/ISO equivalents (`mm`/`cm`/`m`, `EQ`/`TYP`/`SYM`/`REF`/`AREA`) and fail-closed conflict rejection (`conflicting_unit_notes`).
   - `format_units.rs` English keyword literals (all-caps `[A-Z .]` string literals) are allowlisted item by item below and CI-capped at `<= 32` occurrences (`[FORMAT-EN-CAP]`); any literal not listed here fails `[FORMAT-EN-UNREGISTERED]`, and every allowlisted token must stay listed here (`[FORMAT-EN-DOC]`). Scope-cue occurrences are additionally capped at `<= 12` (`[FORMAT-EN-SCOPE-CAP]`).
     - Unit-note scope cues (global vs. local unit declaration): `ALL DIMENSION`, `GENERAL NOTE`, `DETAIL`, `SECTION`; non-planar subject cues (values that are not planar lengths): `ELEV`, `EL.`, `COORD`, `STATION`, `SLOPE`.
     - Standard ISO/ASME/GB non-numeric dimension annotation tokens (`is_standard_dim_annotation_token`): `EQ`, `EQUAL`, `TYP`, `TYPICAL`, `REF`, `MIN`, `MAX`, `NTS`, `N.T.S`, `VARIES`, `VAR`, `SIM`, `MATCH`, `VIF`, `VERIFY`, `HOLD`, `TBD`, `UNO`, `CLR`, `CL`.
-- **Domain Layer (`src/domains/titleblock.rs`, `aec.rs`, `aec_rooms.rs`, `tarch.rs`, `mcad.rs`, `arrow_attr.rs`, `project_lexicon.rs`)**:
+- **Domain Layer (`rust/plugins/domains/titleblock.rs`, `aec.rs`, `aec_rooms.rs`, `tarch.rs`, `mcad.rs`, `arrow_attr.rs`, `project_lexicon.rs`)**:
   - Owns all multilingual (ZH/EN/DE/JA/KO) label/boilerplate tables and vertical-industry semantics, consumed read-only via hooks.
   - **Unified Ablation Switch**: `MAIYULAO_DISABLE_DOMAIN_LEXICONS=1`, `MAIYULAO_DISABLE_TITLEBLOCK_DOMAIN=1`, and `MAIYULAO_NO_TITLEBLOCK_LEXICON=1` are unified to a single predicate (`cad_kernel::domain_lexicons_disabled()`, injected from `RuntimeConfig` by the CLI / MCP / PyO3 entry points) with **0/132** byte-level divergence on `dev`.
   - **Sidecar project graph**: `rust/crates/cad-sidecar/src/project_graph.rs` holds no lexicon or regex; its title-metadata, discipline, sheet-role, design-parameter, schedule, equipment, detail-callout and plan-tag heuristics are injected from `domains/project_lexicon.rs` via `register_project_lexicon_hooks` and switched off by the same switch (CI `[SIDECAR-LEXICON]`).

@@ -57,8 +57,8 @@ impl WebCadBackend for StubBackend {
     fn snap_json(&self, _doc_path: &Path, _layout: &str) -> Result<Value, CadError> {
         Ok(json!({ "layers": [], "objects": [], "edges": [], "ends": [] }))
     }
-    fn snap_binary(&self, _doc_path: &Path, _layout: &str) -> Result<Vec<u8>, CadError> {
-        Ok(vec![1, 2, 3, 4])
+    fn snap_binary(&self, _doc_path: &Path, _layout: &str) -> Result<crate::SharedBytes, CadError> {
+        Ok(vec![1u8, 2, 3, 4].into())
     }
     fn render_svg(&self, doc_path: &Path, layout: &str, _theme: &str) -> Result<WebDrawingSvg, CadError> {
         let is_blank_unseen = std::fs::read(doc_path).ok().as_deref() == Some(b"BLANK_UNSEEN");
@@ -71,7 +71,7 @@ impl WebCadBackend for StubBackend {
                 elements: 0,
                 can_order: true,
                 unseen: true,
-                svg_bytes: b"<svg/>".to_vec(),
+                svg_bytes: b"<svg/>".to_vec().into(),
             });
         }
         Ok(WebDrawingSvg {
@@ -82,7 +82,7 @@ impl WebCadBackend for StubBackend {
             elements: 5,
             can_order: true,
             unseen: false,
-            svg_bytes: b"<svg/>".to_vec(),
+            svg_bytes: b"<svg/>".to_vec().into(),
         })
     }
     fn diff(&self, _before: &Path, _after: &Path, _layout: &str) -> Result<Value, CadError> {

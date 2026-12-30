@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use acadrust::entities::raster_image::{ClipBoundary, ImageDisplayFlags, RasterImage};
 use acadrust::objects::{
@@ -18,7 +19,9 @@ use image::{ImageFormat, RgbaImage};
 use xxhash_rust::xxh3::xxh3_128;
 
 use crate::error_classify::CadError;
-use crate::rich_ir::raster_vpclip::{MAX_RASTER_FILE_BYTES, MAX_RASTER_PIXELS};
+use crate::rich_ir::raster_vpclip::{
+    premultiply_rgba, DecodedRasterImage, MAX_RASTER_FILE_BYTES, MAX_RASTER_PIXELS,
+};
 
 /// Image export mode for `cad.importPdf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +55,26 @@ pub(crate) struct PdfImageExportReport {
     pub sidecar_dir: Option<String>,
 }
 
-/// Decode a `hayro-interpret` `Image` into a bounded RGBA8 buffer ready for PNG sidecar export.
-pub(crate) fn extract_raw_raster_image(
+pub(crate) fn image_key(w: u32, h: u32, hash_hex: &str) -> PathBuf {
+    PathBuf::from(format!("{PAGE_IMAGE}{w}x{h}:{hash_hex}"))
+}
+
+fn seen_has_dims(seen: &HashSet<PathBuf>, w: u32, h: u32) -> bool {
+    let prefix = format!("{PAGE_IMAGE}{w}x{h}:");
+    seen.iter().any(|k| k.as_os_str().to_string_lossy().starts_with(&prefix))
+}
+
+/// Decode a `hayro-interpret` `Image` into a bounded RGBA8 buffer, enforcing `remaining` bytes
+/// (allowing exact content matches in `seen` without double-charging) and reserving from
+/// `memory_budget` *before* decoding/allocating the RGBA8 buffer so multi-image PDF pages cannot
+/// spike memory past the layout cap.
+pub(crate) fn extract_raw_raster_image_budgeted(
     image: Image<'_, '_>,
     transform: Affine,
     clip_rect: Option<Rect>,
     layer: String,
-) -> Option<RawRasterImage> {
+    budget: Option<(usize, &HashSet<PathBuf>)>,
+) -> Option<(RawRasterImage, cad_runtime::memory_budget::Reservation<'static>, bool)> {
     let Image::Raster(raster) = image else {
         return None;
     };
@@ -67,11 +83,17 @@ pub(crate) fn extract_raw_raster_image(
     if orig_w == 0 || orig_h == 0 {
         return None;
     }
-    if (orig_w as u64).saturating_mul(orig_h as u64) > MAX_RASTER_PIXELS {
+    let orig_px = (orig_w as u64).saturating_mul(orig_h as u64);
+    if orig_px > MAX_RASTER_PIXELS {
+        return None;
+    }
+    let orig_bytes = usize::try_from(orig_px.saturating_mul(4)).ok()?;
+    if budget.is_some_and(|(cap, seen)| orig_bytes > cap && !seen_has_dims(seen, orig_w, orig_h)) {
         return None;
     }
 
-    let mut extracted: Option<(u32, u32, Vec<u8>)> = None;
+    let mut extracted: Option<(u32, u32, Vec<u8>, cad_runtime::memory_budget::Reservation<'static>)> =
+        None;
     raster.with_rgba(
         |img_data, alpha_opt| {
             let w = img_data.width();
@@ -84,6 +106,14 @@ pub(crate) fn extract_raw_raster_image(
             if (total_bytes as u64) > MAX_RASTER_FILE_BYTES.saturating_mul(4) {
                 return;
             }
+            if budget.is_some_and(|(cap, seen)| total_bytes > cap && !seen_has_dims(seen, w, h)) {
+                return;
+            }
+            let Ok(reservation) =
+                cad_runtime::memory_budget::reserve_typed("pdf_image_rgba", total_bytes)
+            else {
+                return;
+            };
             let alpha_slice = alpha_opt
                 .filter(|a| a.width == w && a.height == h && a.data.len() == px_count as usize)
                 .map(|a| a.data);
@@ -108,27 +138,38 @@ pub(crate) fn extract_raw_raster_image(
                     }
                 }
             }
-            extracted = Some((w, h, rgba));
+            extracted = Some((w, h, rgba, reservation));
         },
         None,
     );
 
-    let (w, h, rgba) = extracted?;
+    let (w, h, rgba, reservation) = extracted?;
     let sx_scale = (orig_w as f64) / (w as f64);
     let sy_scale = (orig_h as f64) / (h as f64);
     let eff_transform = transform * Affine::scale_non_uniform(sx_scale, sy_scale);
     let hash_val = xxh3_128(&rgba);
     let hash_hex = format!("{hash_val:032x}");
-    Some(RawRasterImage {
-        hash_hex,
-        width: w,
-        height: h,
-        rgba,
-        transform: eff_transform,
-        clip_rect,
-        layer,
-        stream_seq: 0,
-    })
+    let key = image_key(w, h, &hash_hex);
+    let already_seen = budget.is_some_and(|(_, seen)| seen.contains(&key));
+    if let Some((cap, _)) = budget {
+        if !already_seen && rgba.len() > cap {
+            return None;
+        }
+    }
+    Some((
+        RawRasterImage {
+            hash_hex,
+            width: w,
+            height: h,
+            rgba,
+            transform: eff_transform,
+            clip_rect,
+            layer,
+            stream_seq: 0,
+        },
+        reservation,
+        already_seen,
+    ))
 }
 
 fn ensure_image_dict(doc: &mut CadDocument) -> Result<Handle, CadError> {
@@ -338,6 +379,81 @@ fn attach_sort_order_by_stream_seq(doc: &mut CadDocument, mut entries: Vec<(Hand
     }
 }
 
+fn placed_image(
+    ri: &RawRasterImage,
+    file: &str,
+    (origin, u_vec, v_vec): (Vector3, Vector3, Vector3),
+) -> RasterImage {
+    let mut image = RasterImage::new(file, origin, ri.width as f64, ri.height as f64);
+    image.u_vector = u_vec;
+    image.v_vector = v_vec;
+    image.common.layer = ri.layer.clone();
+    image.flags = ImageDisplayFlags::SHOW_IMAGE | ImageDisplayFlags::SHOW_NOT_ALIGNED;
+    if let Some(boundary) = compute_optional_clip_boundary(ri) {
+        image.clip_boundary = boundary;
+        image.clipping_enabled = true;
+        image.flags |= ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
+    }
+    image
+}
+
+/// Start of the names of images that exist only in memory.
+pub(crate) const PAGE_IMAGE: &str = "pdf-image:";
+
+/// Decoded images by the name that their `IMAGE` entities carry.
+pub(crate) type PageImages = HashMap<PathBuf, Arc<DecodedRasterImage>>;
+
+/// Put the images of a page into `doc` in the paint order of the page without writing files.
+/// `room` is what is left of the layout byte budget and `seen` tracks image keys already charged
+/// on earlier pages so shared images are never double-deducted. Also returns whether every image
+/// found its place.
+pub(crate) fn attach_in_memory(
+    doc: &mut CadDocument,
+    images: Vec<RawRasterImage>,
+    base_stream_order: &[(Handle, usize)],
+    room: &mut usize,
+    seen: &mut HashSet<PathBuf>,
+) -> (PageImages, bool) {
+    let mut decoded = PageImages::new();
+    let mut complete = true;
+    if images.is_empty() {
+        return (decoded, complete);
+    }
+    let mut order = base_stream_order.to_vec();
+    for mut ri in images {
+        let name = format!("{PAGE_IMAGE}{}x{}:{}", ri.width, ri.height, ri.hash_hex);
+        let key = PathBuf::from(&name);
+        let charged = seen.contains(&key);
+        let known = decoded.contains_key(&key);
+        let frame = compute_wcs_image_frame(&ri, 1.0).filter(|_| charged || known || ri.rgba.len() <= *room);
+        let placed = frame.and_then(|frame| {
+            doc.add_entity(EntityType::RasterImage(placed_image(&ri, &name, frame))).ok()
+        });
+        let Some(handle) = placed else {
+            complete = false;
+            continue;
+        };
+        order.push((handle, ri.stream_seq));
+        if !known {
+            if !charged {
+                *room = room.saturating_sub(ri.rgba.len());
+                seen.insert(key.clone());
+            }
+            premultiply_rgba(&mut ri.rgba);
+            let image = DecodedRasterImage {
+                width: ri.width,
+                height: ri.height,
+                rgba_premul: ri.rgba,
+                raw_jpeg: None,
+                source_path: key.clone(),
+            };
+            decoded.insert(key, Arc::new(image));
+        }
+    }
+    attach_sort_order_by_stream_seq(doc, order);
+    (decoded, complete)
+}
+
 /// Write deduplicated sidecar PNGs into `<out_dir>/<out_stem>_images/` and attach linked
 /// `IMAGE` + `IMAGEDEF` + `IMAGEDEF_REACTOR` records to `doc` in exact PDF stream painter's order.
 pub(crate) fn write_sidecar_images_and_attach(
@@ -399,17 +515,8 @@ pub(crate) fn write_sidecar_images_and_attach(
             (def_handle, rel_path)
         };
 
-        let mut img_ent = RasterImage::new(&rel_path, origin, ri.width as f64, ri.height as f64);
-        img_ent.u_vector = u_vec;
-        img_ent.v_vector = v_vec;
+        let mut img_ent = placed_image(ri, &rel_path, (origin, u_vec, v_vec));
         img_ent.definition_handle = Some(def_handle);
-        img_ent.common.layer = ri.layer.clone();
-        img_ent.flags = ImageDisplayFlags::SHOW_IMAGE | ImageDisplayFlags::SHOW_NOT_ALIGNED;
-        if let Some(cb) = compute_optional_clip_boundary(ri) {
-            img_ent.clip_boundary = cb;
-            img_ent.clipping_enabled = true;
-            img_ent.flags |= ImageDisplayFlags::USE_CLIPPING_BOUNDARY;
-        }
         if let Ok(img_handle) = doc.add_entity(EntityType::RasterImage(img_ent)) {
             let reactor_handle = doc.allocate_handle();
             let mut reactor = ImageDefinitionReactor::new(img_handle);

@@ -91,13 +91,13 @@ def test_window_matches_full_order_and_preserves_cache(tmp_path, monkeypatch, an
               if r["node"] == "query.array_window"]
     assert len(events) == 1 and 0 < events[0]["candidates"] < 550
     opts = {"layout": "Model", "auto_rotate": False, "include_points": True, "limit": 0}
-    local = cadpeek.query_entities(path, bbox=box, **opts)
+    local = cadpeek.query(path, bbox=box, **opts)
     for result in [page, _mcp("query", path, bbox=list(box), no_rotate=True,
                               include_points=True, limit=3, offset=1)]:
         assert result["total"] == len(expected)
         assert result["entities"] == expected[1:4]
     assert local["entities"] == expected
-    assert cadpeek.query_entities(path, **opts)["entities"] == all_rows
+    assert cadpeek.query(path, **opts)["entities"] == all_rows
     instances = cli("query", path, "--instances", "--limit", "0")["instances"]
     assert cli("query", path, "--instances", "--bbox", coords, "--limit", "0")["instances"] == [
         row for row in instances if inside(row)]
@@ -134,8 +134,8 @@ def test_grid_page_order_and_budget(tmp_path, monkeypatch, instances):
     assert result["total"] == 120000 and result["returned"] == 2
     assert not result["truncated"] and not result["degraded"]
     options = {"layout": "Model", "offset": offset, "limit": 2, "auto_rotate": False}
-    py = (cadpeek.block_instances(path, **options) if instances else
-          cadpeek.query_entities(path, include_points=True, **options))
+    py = (cadpeek.query(path, instances=True, **options) if instances else
+          cadpeek.query(path, include_points=True, **options))
     mcp = _mcp("query", path, instances=instances, include_points=not instances,
                no_rotate=True, offset=offset, limit=2)
     assert py[key] == mcp[key] == result[key]

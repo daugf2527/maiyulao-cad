@@ -14,6 +14,7 @@ use acadrust::{
 use serde::Deserialize;
 use serde_json::Value;
 
+#[derive(Clone)]
 pub(super) enum Weight {
     Hundredths(i16),
     Millimeters(String),
@@ -110,14 +111,14 @@ impl Weight {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RgbColor {
     rgb: [u8; 3],
 }
 
 /// Color of an entity: an ACI number, a name to follow its layer or block, or TrueColor RGB.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum EntityColor {
     Index(serde_json::Number),
@@ -142,7 +143,7 @@ impl EntityColor {
 
 /// Transparency of an entity or layer: AutoCAD percentage 0..=90 (or "0%".."90%"),
 /// plus "ByLayer"/"ByBlock" for entities only.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum EntityTransparency {
     Percent(f64),
@@ -464,6 +465,24 @@ pub(crate) fn accepts_hatch_style(opts: &Value) -> bool {
     })
 }
 
+/// [`pattern`] for a hatch of this drawing. HATCH gradient codes 450..470 are
+/// new in AC1018: an older DXF would carry them anyway and the DWG writer drops
+/// them. Only a gradient that is asked for is checked: a stored one (a
+/// down-saved R2000 file) stays as it is.
+pub(super) fn pattern_in(
+    doc: &CadDocument,
+    h: &mut Hatch,
+    opts: HatchStyleOpts<'_>,
+) -> Result<(), crate::CadError> {
+    if opts.gradient.is_some() && doc.version < acadrust::DxfVersion::AC1018 {
+        return Err(crate::CadError::invalid_args(format!(
+            "HATCH gradient requires AC1018 (2004)+ (target version is {}); use a pattern or SOLID",
+            super::document::format_dwg_version(doc.version)
+        )));
+    }
+    pattern(h, doc.header.measurement, opts).map_err(crate::CadError::invalid_args)
+}
+
 pub(super) fn pattern(
     h: &mut Hatch,
     measurement: i16,
@@ -613,6 +632,15 @@ mod hatch_style_tests {
 
     fn gradient() -> Value {
         json!({ "name": "LINEAR", "colors": [{ "pos": 0, "aci": 1 }, { "pos": 1, "rgb": [0, 0, 255] }] })
+    }
+
+    /// No create or conversion target is older than the first gradient
+    /// version, so only a stored drawing can be below it.
+    #[test]
+    fn a_target_older_than_ac1018_cannot_be_asked_for() {
+        for version in ["AC1015", "AC1018"] {
+            assert!(crate::drawing::document::parse_target_dwg_version(Some(version)).is_err());
+        }
     }
 
     #[test]

@@ -12,17 +12,23 @@
 
 pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
+mod hatch_limits;
+pub(crate) use hatch_limits::HatchLimits;
 pub mod linetype;
 pub mod normalize;
 mod origins;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
+mod underlay;
 
 use origins::Origins;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub use cad_kernel::sort_order::SortOrderIndex;
+
+/// A polyline width no larger than this is no width: the segment is drawn as a line.
+pub(crate) const THIN_WIDTH: f64 = 1e-6;
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
 pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
 
@@ -508,6 +514,48 @@ impl RichPrimitive {
         }
     }
 
+    /// Project the primitive into the shared canonical geometry contract. This keeps every
+    /// closed ring, hole, and disconnected component available to non-paint consumers.
+    pub fn canonical_geometry(&self) -> Option<cad_kernel::CanonicalGeometry> {
+        match self {
+            Self::StrokePolyline { pts, closed, .. } if *closed && pts.len() >= 3 => {
+                Some(cad_kernel::CanonicalGeometry::Polygons {
+                    polygons: vec![cad_kernel::CanonicalPolygon {
+                        exterior: pts.clone(),
+                        holes: Vec::new(),
+                    }],
+                })
+            }
+            Self::StrokePolyline { pts, closed, .. } if pts.len() >= 2 => {
+                Some(cad_kernel::CanonicalGeometry::Polyline {
+                    points: pts.clone(),
+                    closed: *closed,
+                })
+            }
+            Self::StrokeSegments(data) => Some(cad_kernel::CanonicalGeometry::Segments {
+                segments: data.segments.clone(),
+            }),
+            Self::FilledContours { contours, .. } if !contours.is_empty() => {
+                let polygons = cad_kernel::canonical_polygons_from_rings(contours);
+                (!polygons.is_empty()).then_some(cad_kernel::CanonicalGeometry::Polygons { polygons })
+            }
+            Self::WipeoutMask { polygon, .. } if polygon.len() >= 3 => {
+                Some(cad_kernel::CanonicalGeometry::Polygons {
+                    polygons: vec![cad_kernel::CanonicalPolygon {
+                        exterior: polygon.clone(),
+                        holes: Vec::new(),
+                    }],
+                })
+            }
+            Self::Circle { center, radius, .. } => Some(cad_kernel::CanonicalGeometry::Circle {
+                center: *center,
+                radius: *radius,
+            }),
+            Self::RasterQuad(_) | Self::PointMarker { .. } | Self::PositionedText(_) => None,
+            _ => None,
+        }
+    }
+
     /// Compute the unrotated CAD WCS axis-aligned bounding box `[xmin, ymin, xmax, ymax]`.
     pub fn world_bbox(&self) -> Option<[f64; 4]> {
         let mut x0 = f64::INFINITY;
@@ -665,6 +713,8 @@ impl std::fmt::Debug for CachedCanonicalCell {
 /// Unified style-aware Rich Scene IR produced by the single frontend normalizer.
 #[derive(Debug, Clone)]
 pub struct RichSceneIR {
+    /// Canonical source path used to bind render/PDF evidence to the input snapshot.
+    pub path: String,
     pub raw_layout: String,
     pub active_layout: String,
     pub ucs_deg: f64,
@@ -681,7 +731,6 @@ pub struct RichSceneIR {
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
-    pub has_underlay: bool,
     pub viewport_rendered: bool,
     pub(crate) wide_dash_fallbacks: normalize::WideDashFallbacks,
     pub unsupported_count: usize,
@@ -692,6 +741,7 @@ pub struct RichSceneIR {
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
+    pub(crate) hatch_limits: HatchLimits,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
     pub hidden_layer_entity_count: usize,
@@ -711,6 +761,60 @@ impl RichSceneIR {
     /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached on demand).
     pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
         self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
+    }
+
+    fn canonical_entity(
+        &self,
+        prim: &RichPrimitive,
+        source: Option<(u64, usize, usize)>,
+        paths: &mut rustc_hash::FxHashMap<usize, (Arc<[String]>, Arc<[String]>)>,
+        clips_len: usize,
+    ) -> (Option<cad_kernel::CanonicalEntity>, bool) {
+        let Some(bbox) = prim.world_bbox() else {
+            return (None, false);
+        };
+        let style_id = prim.style_id().0;
+        let layer = self
+            .styles
+            .get(prim.style_id())
+            .map(|s| s.layer_name.clone())
+            .unwrap_or_default();
+        let (clip_id, invalid_clip) = match prim.clip_id() {
+            None => (0, false),
+            Some(c) if (c as usize) < clips_len && c < u16::MAX as u32 => (c as u16 + 1, false),
+            Some(_) => (0, true),
+        };
+        let (etype, text, handle_hex, flags) = canonical_primitive_meta(prim);
+        let (handle, path_id, source_document_id) = source.map_or_else(
+            || (u64::from_str_radix(&handle_hex, 16).unwrap_or(0), 0, 0),
+            |(handle, path, source_document_id)| (handle, path, source_document_id),
+        );
+        let (block_path, insert_handle_path) =
+            paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
+        let geometry = prim.canonical_geometry();
+        let (length, area) = geometry
+            .as_ref()
+            .map(cad_kernel::canonical_geometry_metrics)
+            .unwrap_or((0.0, 0.0));
+        (
+            Some(cad_kernel::CanonicalEntity {
+                source_document_id,
+                handle,
+                etype: etype.to_string(),
+                layer,
+                bbox,
+                length,
+                area,
+                geometry,
+                text,
+                block_path,
+                insert_handle_path,
+                style_id,
+                clip_id,
+                flags,
+            }),
+            invalid_clip,
+        )
     }
 
     /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
@@ -750,92 +854,22 @@ impl RichSceneIR {
             })
             .collect();
         let mut invalid_clips = 0usize;
-        let mut entities: Vec<cad_kernel::CanonicalEntity> =
-            Vec::with_capacity(self.primitives.len());
+        let mut entities = Vec::with_capacity(self.primitives.len());
         let mut ranges = self.origins.runs.0.iter().peekable();
         let mut paths = rustc_hash::FxHashMap::default();
         for (index, prim) in self.primitives.iter().enumerate() {
-            let Some(bbox) = prim.world_bbox() else {
-                continue;
-            };
-            let style_id = prim.style_id().0;
-            let layer = self
-                .styles
-                .get(prim.style_id())
-                .map(|s| s.layer_name.clone())
-                .unwrap_or_default();
-            let clip_id = match prim.clip_id() {
-                None => 0,
-                Some(c) if (c as usize) < clips.len() && c < u16::MAX as u32 => c as u16 + 1,
-                Some(_) => {
-                    invalid_clips += 1;
-                    0
-                }
-            };
-            let (etype, text, handle_hex, flags) = match prim {
-                RichPrimitive::StrokePolyline { closed, .. } => (
-                    "POLYLINE",
-                    None,
-                    String::new(),
-                    if *closed {
-                        cad_kernel::canonical_scene::FLAG_CLOSED
-                    } else {
-                        0
-                    },
-                ),
-                RichPrimitive::StrokeSegments(_) => ("SEGMENTS", None, String::new(), 0),
-                RichPrimitive::FilledContours { .. } => (
-                    "HATCH",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::WipeoutMask { .. } => (
-                    "WIPEOUT",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::RasterQuad(_) => ("IMAGE", None, String::new(), 0),
-                RichPrimitive::Circle { .. } => (
-                    "CIRCLE",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
-                RichPrimitive::PositionedText(d) => (
-                    d.etype,
-                    Some(d.text.clone()),
-                    d.handle.clone().unwrap_or_default(),
-                    cad_kernel::canonical_scene::FLAG_IS_TEXT,
-                ),
-            };
             while ranges.peek().is_some_and(|r| r.0.end <= index) {
                 ranges.next();
             }
-            let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| source);
-            let handle = source.map(|r| r.0)
-                .or_else(|| u64::from_str_radix(&handle_hex, 16).ok()).unwrap_or(0);
-            let path_id = source.map_or(0, |r| r.1);
-            let (block_path, insert_handle_path) =
-                paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
-            entities.push(cad_kernel::CanonicalEntity {
-                handle,
-                etype: etype.to_string(),
-                layer,
-                bbox,
-                length: 0.0,
-                area: 0.0,
-                text,
-                block_path,
-                insert_handle_path,
-                style_id,
-                clip_id,
-                flags,
-            });
+            let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| *source);
+            let (entity, invalid) = self.canonical_entity(prim, source, &mut paths, clips.len());
+            invalid_clips += usize::from(invalid);
+            if let Some(entity) = entity {
+                entities.push(entity);
+            }
         }
         let mut degraded_reasons = Vec::new();
+        self.hatch_limits.append_reason(&mut degraded_reasons);
         if invalid_parents != 0 {
             degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
         }
@@ -846,7 +880,7 @@ impl RichSceneIR {
         self.linetype_rep_limits.append_reason(&mut degraded_reasons);
         crate::scene_ir::build_canonical_scene_shared(
             crate::scene_ir::CanonicalProjectionSpec {
-                path: String::new(),
+                path: self.path.clone(),
                 active_layout: self.active_layout.clone(),
                 ucs_deg: self.ucs_deg,
                 styles,
@@ -866,6 +900,46 @@ impl RichSceneIR {
     }
 }
 
+fn canonical_primitive_meta(
+    prim: &RichPrimitive,
+) -> (&'static str, Option<String>, String, u16) {
+    match prim {
+        RichPrimitive::StrokePolyline { closed, .. } => (
+            "POLYLINE",
+            None,
+            String::new(),
+            u16::from(*closed) * cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::StrokeSegments(_) => ("SEGMENTS", None, String::new(), 0),
+        RichPrimitive::FilledContours { .. } => (
+            "HATCH",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::WipeoutMask { .. } => (
+            "WIPEOUT",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::RasterQuad(_) => ("IMAGE", None, String::new(), 0),
+        RichPrimitive::Circle { .. } => (
+            "CIRCLE",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
+        RichPrimitive::PositionedText(d) => (
+            d.etype,
+            Some(d.text.clone()),
+            d.handle.clone().unwrap_or_default(),
+            cad_kernel::canonical_scene::FLAG_IS_TEXT,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,6 +949,58 @@ mod tests {
     use acadrust::types::Vector3;
     use acadrust::{CadDocument, EntityType, Handle};
     use std::path::Path;
+
+    #[test]
+    fn canonical_projection_preserves_holes_and_disconnected_regions() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let hole = vec![[2., 2.], [8., 2.], [8., 8.], [2., 8.]];
+        let disjoint = vec![[20., 0.], [23., 0.], [23., 3.], [20., 3.]];
+        let primitive = RichPrimitive::FilledContours {
+            contours: vec![outer, hole, disjoint],
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let geometry = primitive.canonical_geometry().expect("canonical polygons");
+        let cad_kernel::CanonicalGeometry::Polygons { polygons } = &geometry else {
+            panic!("expected polygon geometry");
+        };
+        assert_eq!(polygons.len(), 2);
+        assert_eq!(polygons[0].holes.len(), 1);
+        let (length, area) = cad_kernel::canonical_geometry_metrics(&geometry);
+        assert!((length - 76.).abs() < 1e-9, "length={length}");
+        assert!((area - 73.).abs() < 1e-9, "area={area}");
+        assert_eq!(
+            cad_kernel::canonical_fill_rings(&geometry).len(),
+            3,
+            "canonical fill consumers must receive shell, hole and disconnected rings"
+        );
+    }
+
+    #[test]
+    fn canonical_projection_keeps_source_document_identity_for_xref_runs() {
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives = vec![RichPrimitive::StrokePolyline {
+            pts: vec![[0., 0.], [10., 0.]],
+            closed: false,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: false,
+            explicit_dash_px: None,
+            bezier_cubics: None,
+            style: StyleId(0),
+            clip_id: None,
+        }];
+        rich.origins.runs.record(0..1, Some((42, 0, 7)));
+        let view = rich.to_canonical_scene();
+        assert_eq!(view.entities.len(), 1);
+        assert_eq!(view.entities[0].handle, 42);
+        assert_eq!(view.entities[0].source_document_id, 7);
+    }
 
     #[test]
     fn canonical_keeps_clip_chain_without_aliasing_invalid_indices() {

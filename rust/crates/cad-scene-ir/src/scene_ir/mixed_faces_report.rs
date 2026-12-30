@@ -362,7 +362,7 @@ pub(super) fn run(
         opts.limit.min(128)
     };
     let mut reasons = collect_scene_input_degradations(scene);
-    if scene.invalid_entities_skipped > 0 || scene.cycle_refs_count > 0 {
+    if scene.cycle_refs_count > 0 && scene.invalid_entities_skipped == 0 {
         reasons.push("skipped_scene_inputs".into());
     }
     for (space, indices) in spaces {

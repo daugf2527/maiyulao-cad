@@ -5,6 +5,7 @@
 //! (the standalone `maiyulao-cad` CLI additionally uses `mimalloc` on Linux/macOS/Windows, and Bionic Scudo on Android).
 
 pub mod advanced_tables;
+pub mod area_evidence;
 pub mod batch_frames;
 mod frame_viewports;
 mod bbox_overlap;
@@ -147,6 +148,7 @@ pub mod scene_ir {
             auto_rotate,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn load_scene_snapshot_with_hidden(
@@ -167,6 +169,7 @@ pub mod scene_ir {
             snapshot,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn build_normalized_scene_with_hidden_layers(
@@ -186,6 +189,7 @@ pub mod scene_ir {
             shx_dirs,
             include_hidden_layers,
         )
+        .map_err(String::from)
     }
 
     pub fn hidden_layer_summary_for_file(
@@ -195,6 +199,7 @@ pub mod scene_ir {
     ) -> Result<cad_scene_ir::scene_ir::HiddenLayerSummary, String> {
         crate::ensure_domain_hooks_registered();
         cad_scene_ir::scene_ir::hidden_layer_summary_for_file(path_str, layout, auto_rotate)
+            .map_err(String::from)
     }
 
     pub fn decode_cad_text_for_font(raw: &str, font_name: &str) -> String {

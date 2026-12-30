@@ -1,5 +1,5 @@
 #![cfg(all(feature = "cli", feature = "agent-compiler"))]
-//! `cad.path(...)` arcs must keep their direction and end point in `stroke()` and `hatch()`.
+//! `new cad.Path(...)` arcs must keep their direction and end point in `stroke()` and `hatch()`.
 
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ fn eval(script: &str) -> Result<Value, String> {
 
 /// A 10 x 10 square whose right side holds a half circle of radius 3, bulging out or cut in.
 const SCRIPT: &str = r#"
-const base = () => cad.path([0, 0]).lineTo([10, 0]).lineTo([10, 2]);
+const base = () => new cad.Path([0, 0]).lineTo([10, 0]).lineTo([10, 2]);
 const finish = (p) => p.lineTo([10, 10]).lineTo([0, 10]).close();
 const paths = {
   arc_out: finish(base().arcTo([10, 5], 3, 270, 90)),

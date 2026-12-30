@@ -684,7 +684,9 @@ fn stitch_with_budget(
     };
 
     let cluster_results: Vec<ClusterStitchResult> =
-        if !loop_budget.is_some_and(|lb| lb.is_active())
+        // Both admission and the post-noding charge consume the same budget.
+        // Only independent clusters without a budget can race each other.
+        if loop_budget.is_none()
             && cluster_jobs.len() >= 2
             && finite_segs.len() >= 256
         {
