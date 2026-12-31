@@ -278,8 +278,10 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   const busy = ['pdf', 'svg', 'notes-dwg', 'notes-dxf'].map((kind) => post(`/docs/${id}/export`, { kind, layout: 'Model' }).catch(() => {}))
   const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), turn: randomUUID(), after: [], question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
   await answer.body!.getReader().read()
-  const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
-  const { pid, cwd: answering } = log().findLast((entry) => entry.pid)!
+  const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string; question?: string })
+  // Purges and sign-in checks log a pid too, and a purge of an older chat that `makeRoom` let go may land after this
+  // chat, so look for the chat that was asked FOREVER rather than for the last pid.
+  const { pid, cwd: answering } = log().findLast(({ question, cwd, pid }) => question?.includes('FOREVER') && cwd && pid) ?? {}
   // Every chat of this run is forgotten when the helper stops, not only the last one. Each purge is a program of its own
   // that goes on after the helper and writes to the log, so the folder may only be deleted once all of them are done.
   const chats = [...new Set(log().flatMap(({ cwd }) => (cwd ? [cwd] : [])))]
@@ -304,7 +306,8 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
     return chats.filter((cwd) => !purges.has(cwd))
   }
   const purged = () => unpurged().length === 0
-  for (let i = 0; i < 50 && !(gone() && purged()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
+  // Wait by time rather than by a number of rounds, so that a run with more chats, and so more purges, is not cut short.
+  for (const deadline = Date.now() + 5_000; Date.now() < deadline && !(gone() && purged());) await new Promise((resolve) => setTimeout(resolve, 50))
   assert.ok(gone(), 'AI helper still running after shutdown')
   assert.deepEqual(unpurged(), [], 'chat purge missing after shutdown')
 })
