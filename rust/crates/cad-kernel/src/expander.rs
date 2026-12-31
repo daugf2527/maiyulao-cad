@@ -802,6 +802,22 @@ pub trait WalkHooks<'a> {
         true
     }
 
+    /// Optional spatial pre-filter for the attached `ATTRIB`s one `INSERT` / `MINSERT` cell
+    /// shows, placed by `cell_mat` (the parent matrix moved by the cell offset, #1371).
+    /// Returning `false` skips that cell's visible attributes with
+    /// [`WalkSkipReason::SpatialCulled`], the same pruning [`Self::should_visit_entity`] gives
+    /// the cell's block children.
+    fn should_visit_insert_attribs(
+        &mut self,
+        _doc: &'a CadDocument,
+        _ins: &'a Insert,
+        _cell_mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        true
+    }
+
     /// Evaluate annotative visibility and full 2D affine placement override for `entity`.
     /// Return `None` to hide the entity at the active annotation scale.
     fn eval_annotative(
@@ -1627,6 +1643,7 @@ impl<'a> SceneWalker<'a> {
                 ins_nonplot,
                 depth,
                 rt,
+                hooks,
                 sink,
             );
         }
@@ -1644,6 +1661,7 @@ impl<'a> SceneWalker<'a> {
                     ins_nonplot,
                     depth,
                     rt,
+                    hooks,
                     sink,
                 );
             }
@@ -1864,6 +1882,7 @@ impl<'a> SceneWalker<'a> {
                     ins_nonplot,
                     depth,
                     rt,
+                    hooks,
                     sink,
                 );
             }
@@ -1907,6 +1926,7 @@ impl<'a> SceneWalker<'a> {
         ins_nonplot: bool,
         depth: usize,
         rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
         sink: &mut dyn SceneSink<'a>,
     ) {
         if ins.attributes.is_empty() {
@@ -1930,10 +1950,16 @@ impl<'a> SceneWalker<'a> {
         };
         for eff_mat in cell_mats {
             let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
+            // Each cell's copy is pruned on its own, like that cell's block children.
+            let culled = !hooks.should_visit_insert_attribs(env.doc, ins, &eff_mat, depth, env.space);
             for att in &ins.attributes {
                 if att.flags.invisible || att.common.invisible {
                     let reason = WalkSkipReason::AttributeHidden;
                     sink.on_insert_attrib_skip(att, depth, env.space, reason);
+                    continue;
+                }
+                if culled {
+                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::SpatialCulled);
                     continue;
                 }
                 let att_layer =
@@ -2704,6 +2730,7 @@ mod tests {
             shown: Vec<(String, f64, f64, String)>,
             mats: Vec<Mat4>,
             hidden: usize,
+            culled: usize,
         }
         impl<'a> SceneSink<'a> for AttSink {
             fn on_insert_enter(&mut self, _v: &InsertVisit<'a, '_>) -> WalkControl {
@@ -2727,18 +2754,41 @@ mod tests {
                 _space: &str,
                 reason: WalkSkipReason,
             ) {
-                assert_eq!(reason, WalkSkipReason::AttributeHidden);
-                self.hidden += 1;
+                match reason {
+                    WalkSkipReason::AttributeHidden => self.hidden += 1,
+                    WalkSkipReason::SpatialCulled => self.culled += 1,
+                    other => panic!("unexpected ATTRIB skip {other:?}"),
+                }
             }
             fn on_entity(&mut self, _v: &EntityVisit<'a, '_>) -> WalkControl {
                 WalkControl::Continue
             }
         }
-        let run = |opts: WalkOptions, skip_children: bool, h: acadrust::Handle| {
+        // Each cell's copy is pruned on its own by `should_visit_insert_attribs`.
+        struct CullBelowX(f64, Vec<Mat4>);
+        impl<'a> WalkHooks<'a> for CullBelowX {
+            fn should_visit_insert_attribs(
+                &mut self,
+                _doc: &'a CadDocument,
+                _ins: &'a Insert,
+                cell_mat: &Mat4,
+                _depth: usize,
+                _space: &str,
+            ) -> bool {
+                self.1.push(*cell_mat);
+                cell_mat.apply_xy(105.0, 50.0).0 >= self.0
+            }
+        }
+        let run_with = |opts: WalkOptions, skip_children: bool, h: acadrust::Handle, cull: Option<&mut CullBelowX>| {
             let ents = [doc.get_entity(h).expect("insert entity")];
-            let mut sink = AttSink { skip_children, shown: Vec::new(), mats: Vec::new(), hidden: 0 };
+            let mut sink =
+                AttSink { skip_children, shown: Vec::new(), mats: Vec::new(), hidden: 0, culled: 0 };
             let mut walker = SceneWalker::new(opts);
-            let mut hooks = DefaultWalkHooks;
+            let mut default_hooks = DefaultWalkHooks;
+            let hooks: &mut dyn WalkHooks<'_> = match cull {
+                Some(c) => c,
+                None => &mut default_hooks,
+            };
             walker.walk_entities(
                 &doc,
                 acadrust::Handle::NULL,
@@ -2746,11 +2796,12 @@ mod tests {
                 &ls,
                 Mat4::IDENTITY,
                 "Model",
-                &mut hooks,
+                hooks,
                 &mut sink,
             );
             sink
         };
+        let run = |opts: WalkOptions, skip_children: bool, h: acadrust::Handle| run_with(opts, skip_children, h, None);
         // R_z(90 deg) * (30 c, 20 r) = (-20 r, 30 c); the X/Y scale of 2 must not stretch it.
         let mut expected: Vec<(f64, f64)> = (0..2u16)
             .flat_map(|r| (0..3u16).map(move |c| (105.0 - 20.0 * f64::from(r), 50.0 + 30.0 * f64::from(c))))
@@ -2802,5 +2853,25 @@ mod tests {
             assert_eq!((one.shown[0].1, one.shown[0].2), (7.0, 8.0));
             assert_eq!(one.mats, vec![Mat4::IDENTITY]);
         }
+        // In every mode row 1 (x = 85) is culled, row 0 (x = 105) stays, and hidden ATTRIBs
+        // stay `AttributeHidden`.
+        for (after, on_skip, skip_children) in modes {
+            let opts = WalkOptions {
+                attribs_after_children: after,
+                emit_attribs_on_skip_children: on_skip,
+                ..WalkOptions::default()
+            };
+            let mut hooks = CullBelowX(100.0, Vec::new());
+            let sink = run_with(opts, skip_children, h_grid, Some(&mut hooks));
+            let label = format!("cull after={after} skip_children={skip_children}");
+            assert_eq!(hooks.1.len(), 6, "{label}: asked once per cell");
+            assert_eq!(sink.shown.len(), 3, "{label}: only row 0 survives");
+            assert!(sink.shown.iter().all(|s| (s.1 - 105.0).abs() < 1e-9), "{label}: {:?}", sink.shown);
+            assert_eq!(sink.culled, 3, "{label}: row 1 copies reported SpatialCulled");
+            assert_eq!(sink.hidden, 6, "{label}: hidden ATTRIB never reported as culled");
+        }
+        let mut keep_all = CullBelowX(f64::NEG_INFINITY, Vec::new());
+        let all = run_with(WalkOptions::default(), false, h_grid, Some(&mut keep_all));
+        assert_eq!((all.shown.len(), all.culled), (6, 0), "a hook that keeps every cell prunes nothing");
     }
 }

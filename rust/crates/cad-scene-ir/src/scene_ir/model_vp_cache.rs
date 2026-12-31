@@ -405,6 +405,28 @@ impl ModelBBoxIndex {
         }
     }
 
+    /// Return `false` ONLY when every visible attached `ATTRIB` one `INSERT` / `MINSERT` cell
+    /// shows under `cell_mat` (the parent matrix moved by the cell offset, #1371) is
+    /// guaranteed to fall outside every target box in `cull_boxes`.
+    pub fn should_visit_attribs_under(
+        &self,
+        ins: &Insert,
+        cell_mat: &Mat4,
+        cull_boxes: &PaperSpaceCullBoxes,
+    ) -> bool {
+        if !cell_mat.0.iter().all(|v| v.is_finite())
+            || cell_mat.0[2].abs() > 1e-12
+            || cell_mat.0[6].abs() > 1e-12
+        {
+            return true;
+        }
+        match conservative_attribs_bounds(ins, cell_mat) {
+            ConservativeBounds::Unbounded => true,
+            ConservativeBounds::Empty => false,
+            ConservativeBounds::Finite(bb) => cull_boxes.intersects(bb),
+        }
+    }
+
     /// Unified rich-IR visibility predicate combining conservative box clipping and optional
     /// sub-pixel pruning across arbitrary nesting depths.
     #[inline]
@@ -700,14 +722,11 @@ fn transform_insert_conservative(
         }
     }
     // Attached ATTRIB entities live in parent coordinates and may lie outside the block body.
-    for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
-            continue;
-        }
-        if att.common.xdictionary_handle.is_some() {
-            return ConservativeBounds::Unbounded;
-        }
-        match conservative_attrib_bounds(att, parent_mat) {
+    // A MINSERT shows them in every cell moved by the cell offset (#1371); the offset is affine
+    // in (row, col), so the copies of the corner cells bound every cell's copy.
+    for cell in &corners {
+        let cell_mat = parent_mat.minsert_cell_attrib_matrix(ins, cell.row, cell.col);
+        match conservative_attribs_bounds(ins, &cell_mat) {
             ConservativeBounds::Unbounded => return ConservativeBounds::Unbounded,
             ConservativeBounds::Empty => {}
             ConservativeBounds::Finite(abb) => {
@@ -805,6 +824,25 @@ where
         }
         None => ConservativeBounds::Empty,
     }
+}
+
+/// Conservative union of the visible attached `ATTRIB`s one `INSERT` / `MINSERT` cell shows,
+/// placed by `cell_mat` (the parent matrix moved by the cell offset).
+fn conservative_attribs_bounds(ins: &Insert, cell_mat: &Mat4) -> ConservativeBounds {
+    let mut acc = ConservativeBounds::Empty;
+    for att in &ins.attributes {
+        if att.flags.invisible || att.common.invisible {
+            continue;
+        }
+        if att.common.xdictionary_handle.is_some() {
+            return ConservativeBounds::Unbounded;
+        }
+        acc = acc.merge(conservative_attrib_bounds(att, cell_mat));
+        if matches!(acc, ConservativeBounds::Unbounded) {
+            break;
+        }
+    }
+    acc
 }
 
 fn conservative_attrib_bounds(
@@ -2601,6 +2639,64 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+
+    /// #1371: a MINSERT shows its attached ATTRIBs in every cell, so its conservative bounds must
+    /// cover every cell's copy (a viewport seeing only a far cell's ATTRIB keeps the MINSERT), and
+    /// each cell's copy is culled on its own box.
+    #[test]
+    fn minsert_bounds_cover_every_cell_attrib_and_cull_each_copy_on_its_own() {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("FIX");
+        let bh = doc.allocate_handle();
+        br.handle = bh;
+        doc.block_records.add(br).unwrap();
+        let mut body = acadrust::entities::Line::from_coords(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        body.common.owner_handle = bh;
+        doc.add_entity(EntityType::Line(body)).unwrap();
+
+        let mut ins = Insert::new("FIX", Vector3::new(0.0, 0.0, 0.0));
+        ins.column_count = 10;
+        ins.column_spacing = 1000.0;
+        let mut att = acadrust::entities::AttributeEntity::new("NO".to_string(), "L-01".to_string());
+        att.insertion_point = Vector3::new(500.0, 0.0, 0.0);
+        att.height = 2.5;
+        ins.attributes.push(att);
+        let ins_ent = EntityType::Insert(ins.clone());
+        doc.add_entity(ins_ent.clone()).unwrap();
+        let field_xdict = doc.allocate_handle();
+        let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        let visits = |bx: [f64; 4]| {
+            let boxes = PaperSpaceCullBoxes::single(bx);
+            let cull = RichVisitCull { boxes: Some(&boxes), subpixel: None };
+            idx.should_visit_rich(&doc, &ins_ent, &Mat4::IDENTITY, "", &cull)
+                && idx.should_visit_under(&doc, &ins_ent, &Mat4::IDENTITY, "", &boxes)
+        };
+        // Cell 9 shows its ATTRIB at x = 9500, beyond every cell body (x <= 9001).
+        let at_cell9 = [9490.0, -5.0, 9560.0, 5.0];
+        assert!(visits(at_cell9), "the far cell's ATTRIB keeps the MINSERT in the viewport");
+        assert!(visits([4490.0, -5.0, 4560.0, 5.0]), "an inner cell's ATTRIB keeps it too");
+        assert!(!visits([20_000.0, -5.0, 20_100.0, 5.0]), "a box past every copy still culls");
+        assert!(!visits([9490.0, 500.0, 9560.0, 600.0]), "a box beside the row still culls");
+
+        let boxes = PaperSpaceCullBoxes::single(at_cell9);
+        let cell = |c: u16| Mat4::IDENTITY.minsert_cell_attrib_matrix(&ins, 0, c);
+        assert!(idx.should_visit_attribs_under(&ins, &cell(9), &boxes), "cell 9 copy is in the box");
+        assert!(!idx.should_visit_attribs_under(&ins, &cell(0), &boxes), "cell 0 copy is far away");
+        assert!(!idx.should_visit_attribs_under(&ins, &cell(8), &boxes), "cell 8 copy is far away");
+
+        let mut hidden = ins.clone();
+        hidden.attributes[0].flags.invisible = true;
+        assert!(
+            !idx.should_visit_attribs_under(&hidden, &cell(9), &boxes),
+            "a cell with only hidden ATTRIBs shows nothing to keep"
+        );
+        let mut field = ins.clone();
+        field.attributes[0].common.xdictionary_handle = Some(field_xdict);
+        assert!(
+            idx.should_visit_attribs_under(&field, &cell(0), &boxes),
+            "a FIELD ATTRIB of unknown length is never culled"
+        );
     }
 
     #[test]

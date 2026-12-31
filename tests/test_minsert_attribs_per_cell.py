@@ -144,6 +144,37 @@ def test_invisible_attrib_stays_hidden_in_every_cell(tmp_path):
     assert ">L-01<" not in svg.read_text(encoding="utf-8")
 
 
+def _far_attrib_viewport(path, target_x):
+    # One row of 10 cells 1000 apart; each cell's ATTRIB sits 500 right of its tiny body, and the
+    # only viewport looks at a 100 x 100 window around `target_x`.
+    doc = ezdxf.new("R2018", units=4)
+    doc.blocks.new("FIXTURE").add_line((-1, 0), (1, 0))
+    ref = doc.modelspace().add_blockref("FIXTURE", (0, 0))
+    ref.add_attrib("NO", "L-01", (500, 0), dxfattribs={"height": 2.5})
+    ref.grid(size=(1, 10), spacing=(1000, 1000))
+    vp = doc.layouts.get("Layout1").add_viewport(
+        center=(100, 100), size=(100, 100), view_center_point=(0, 0), view_height=100
+    )
+    vp.dxf.view_target_point = (target_x, 0, 0)
+    doc.saveas(path)
+
+
+@pytest.mark.parametrize(("target_x", "shown"), [(9500.0, 1), (4500.0, 1), (9000.0, 0), (20000.0, 0)])
+def test_paper_viewport_on_a_far_cell_attrib_draws_exactly_that_copy(tmp_path, target_x, shown):
+    # Cell 9 shows its ATTRIB at x = 9500, beyond every cell body (x <= 9001): the MINSERT's
+    # viewport bounds must cover every cell's copy instead of only cell (0, 0)'s at x = 500.
+    path = str(tmp_path / "far_vp.dxf")
+    _far_attrib_viewport(path, target_x)
+    svg = tmp_path / "far_vp.svg"
+    run("render", path, "--layout", "Layout1", "-o", str(svg), "--json")
+    assert svg.read_text(encoding="utf-8").count(">L-01<") == shown
+    if shutil.which("pdftotext"):
+        pdf = tmp_path / "far_vp.pdf"
+        run("render", path, "--layout", "Layout1", "-o", str(pdf), "--json")
+        text = subprocess.run(["pdftotext", str(pdf), "-"], capture_output=True, text=True, check=True).stdout
+        assert text.count("L-01") == shown
+
+
 def test_window_query_keeps_far_attribs_of_pruned_grid_cells(tmp_path):
     # 10 x 10 = 100 cells takes the windowed cell pruning path; each cell's ATTRIB sits 500
     # units away from its circle, so only the ATTRIB bounds can admit the cell into the window.

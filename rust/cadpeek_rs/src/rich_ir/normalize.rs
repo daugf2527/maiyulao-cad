@@ -7303,6 +7303,30 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for RichWalkHooks<'a, '_> {
         )
     }
 
+    /// Prune one cell's attached ATTRIBs exactly where [`Self::should_visit_entity`] prunes that
+    /// cell's block children (PaperSpace viewports, outside XREFs), so a MINSERT another
+    /// viewport only grazes does not emit every cell's copy there (#1371).
+    fn should_visit_insert_attribs(
+        &mut self,
+        _doc: &'a CadDocument,
+        ins: &'a acadrust::entities::Insert,
+        cell_mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        if self.active_prep.get() != 0 || !self.cull_leaves_at_depth {
+            return true;
+        }
+        let (Some(idx), Some(boxes)) = (self.model_bbox_index, self.cull_boxes) else {
+            return true;
+        };
+        let eval_mat = match self.top_rot_mat {
+            Some(ref rot) => rot.mul(cell_mat),
+            None => *cell_mat,
+        };
+        idx.should_visit_attribs_under(ins, &eval_mat, boxes)
+    }
+
     #[inline]
     fn eval_annotative(
         &mut self,
@@ -7922,6 +7946,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 self.ctx.record_hidden_layer_skip(&attrib.common.layer);
                 "layer_hidden"
             }
+            WalkSkipReason::SpatialCulled => "outside_window",
             _ => "attribute_hidden",
         };
         self.ctx
