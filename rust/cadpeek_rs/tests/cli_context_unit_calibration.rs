@@ -57,7 +57,9 @@ fn xlsx_text(path: &Path) -> String {
     let mut text = String::new();
     for i in 0..zip.len() {
         let mut part = zip.by_index(i).unwrap();
-        if part.name().ends_with(".xml") {
+        // zip 9 decodes entry names fallibly; a workbook part with an undecodable
+        // name must fail the test rather than silently drop the Degraded cell.
+        if part.name().expect("XLSX part name").ends_with(".xml") {
             part.read_to_string(&mut text).unwrap();
         }
     }
