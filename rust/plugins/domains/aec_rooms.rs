@@ -1770,6 +1770,31 @@ fn door_arc_from_entity(e: &crate::scene_ir::SceneEntity, g_min: f64, g_max: f64
     })
 }
 
+/// A short pier abuts a continuous wall at one end and has a return line at
+/// the other. That line can itself have paired with the wall. Counting those
+/// two segments as independent wall faces would reject both sides of the pier.
+fn is_capped_corner_pier(
+    faces: [&RawSeg; 2],
+    [a, b]: [&RawSeg; 2],
+    max_width: f64,
+    snap: f64,
+) -> bool {
+    let length = |s: &RawSeg| (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+    let (cap, wall) = if length(a) < length(b) { (a, b) } else { (b, a) };
+    if length(cap) > max_width || length(wall) <= max_width {
+        return false;
+    }
+    // Both ends of the return must terminate on the candidate faces, not
+    // merely cross them. The far ends must land on the same supporting wall.
+    let joins = |p: [f64; 2], face: &RawSeg| {
+        let near = |v: [f64; 2]| (p[0] - v[0]).hypot(p[1] - v[1]) <= snap;
+        (near(face.a) && dist_pt_seg(face.b, wall.a, wall.b) <= snap)
+            || (near(face.b) && dist_pt_seg(face.a, wall.a, wall.b) <= snap)
+    };
+    let [left, right] = faces;
+    (joins(cap.a, left) && joins(cap.b, right)) || (joins(cap.b, left) && joins(cap.a, right))
+}
+
 fn padded_seg_envelope(a: [f64; 2], b: [f64; 2], pad: f64) -> AABB<[f64; 2]> {
     AABB::from_corners(
         [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
@@ -2819,7 +2844,7 @@ fn extract_rooms_on_layers_with_budget(
     if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
         let mut piers = Vec::new();
-        let is_perpendicular_jamb_cap = |idx: usize, checks: &mut u64| -> bool {
+        let is_perpendicular_jamb_cap = |idx: usize, mate: usize, checks: &mut u64| -> bool {
             let Some((u_s, _, len_s)) = seg_dirs[idx] else {
                 return false;
             };
@@ -2862,6 +2887,10 @@ fn extract_rooms_on_layers_with_budget(
             let perp_b = collect_perp(s.b, checks);
             for &(ka, ua, ta0, ta1) in &perp_a {
                 for &(kb, ub, tb0, tb1) in &perp_b {
+                    *checks += 1;
+                    if *checks > budget.max_step1_checks {
+                        return true;
+                    }
                     if ka == kb {
                         continue;
                     }
@@ -2871,7 +2900,10 @@ fn extract_rooms_on_layers_with_budget(
                     }
                     let (b0, b1) = if dot >= 0.0 { (tb0, tb1) } else { (-tb1, -tb0) };
                     let ov = ta1.min(b1) - ta0.max(b0);
-                    if ov >= w_min * 0.5 {
+                    if ov >= w_min * 0.5 && !is_capped_corner_pier(
+                        [s, &cand_segs[mate]], [&cand_segs[ka], &cand_segs[kb]],
+                        w_max, 1.0 / strip_key_inv,
+                    ) {
                         return true;
                     }
                 }
@@ -2923,8 +2955,8 @@ fn extract_rooms_on_layers_with_budget(
                 step1_budget_hit = true;
                 break;
             }
-            if is_perpendicular_jamb_cap(i, &mut step1_checks)
-                || is_perpendicular_jamb_cap(j, &mut step1_checks)
+            if is_perpendicular_jamb_cap(i, j, &mut step1_checks)
+                || is_perpendicular_jamb_cap(j, i, &mut step1_checks)
             {
                 continue;
             }
@@ -6117,6 +6149,22 @@ mod tests {
             from_line: true,
             curved_wall: false,
         }
+    }
+
+    #[test]
+    fn corner_pier_requires_a_return_ending_at_both_faces() {
+        let left = wall_line([0., 0.], [0., 120.]);
+        let right = wall_line([200., 120.], [200., 0.]);
+        let support = wall_line([-6000., 0.], [6000., 0.]);
+        let cap = wall_line([0., 120.], [200., 120.]);
+        let full_wall = wall_line([-6000., 120.], [6000., 120.]);
+        let overhang = wall_line([0., 120.], [210., 120.]);
+        let check = |candidate: &RawSeg| {
+            is_capped_corner_pier([&left, &right], [candidate, &support], 450., 3.)
+        };
+        assert!(check(&cap));
+        assert!(!check(&full_wall));
+        assert!(!check(&overhang));
     }
 
     #[test]
