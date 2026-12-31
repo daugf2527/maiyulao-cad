@@ -151,6 +151,17 @@ pub(crate) fn accepts_table_grid(rows: usize, cols: usize) -> bool {
     rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n <= super::MAX_TABLE_CELLS)
 }
 
+#[test]
+fn table_grid_rule_counts_rows_times_columns_without_overflow() {
+    for (rows, cols) in [(1, 1), (64, 64), (1, 4096), (4096, 1), (2, 2048)] {
+        assert!(accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+    // Empty sides, one cell past the limit, and products that would wrap a usize are refused.
+    for (rows, cols) in [(0, 1), (1, 0), (65, 64), (1, 4097), (4097, 1), (usize::MAX, 2), (2, usize::MAX / 2 + 1)] {
+        assert!(!accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+}
+
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
     use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
 
@@ -274,11 +285,15 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
     {
         return Err("invalid multiline text".into());
     }
-    Ok(value
+    Ok(escape_mtext_literal(value))
+}
+
+pub(crate) fn escape_mtext_literal(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', "\\P"))
+        .replace('\n', "\\P")
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
