@@ -263,6 +263,8 @@ struct FastEntityStats {
     visible: usize,
     solid_3d: usize,
     ole2frame: usize,
+    /// Every direct TEXT/MTEXT with a usable height, including those past the height sample.
+    texts_total: usize,
     heights: Vec<f64>,
 }
 
@@ -277,15 +279,33 @@ fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
         acadrust::EntityType::Ole2Frame(_) => out.ole2frame = out.ole2frame.saturating_add(1),
         _ => {}
     }
-    if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-        let ht = match e {
-            acadrust::EntityType::Text(t) => Some(t.height),
-            acadrust::EntityType::MText(m) => Some(m.height),
-            _ => None,
-        };
-        if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+    let ht = match e {
+        acadrust::EntityType::Text(t) => Some(t.height),
+        acadrust::EntityType::MText(m) => Some(m.height),
+        _ => None,
+    };
+    if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+        out.texts_total = out.texts_total.saturating_add(1);
+        if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
             out.heights.push(v);
         }
+    }
+}
+
+/// Completeness diagnostics every opening summary carries, whichever path built it: how many
+/// texts the sheet has against the capped sample sent, and how many block references the
+/// nesting-depth and cycle guards cut off. Same counters and caps as the shared inspect walker.
+fn opening_limits(
+    summary: &mut Value,
+    texts_total: usize,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+) {
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("texts_total".into(), json!(texts_total));
+        obj.insert("texts_truncated".into(), json!(texts_total > DEFAULT_INSPECT_MAX_TEXTS));
+        obj.insert("depth_truncated_count".into(), json!(depth_truncated_count));
+        obj.insert("cycle_refs_count".into(), json!(cycle_refs_count));
     }
 }
 
@@ -321,44 +341,39 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
         .collect();
     let (expanded, _, clamped) = doc_loader::estimate_expanded_entities_with_clamped(&cached.doc);
     ensure_not_cancelled()?;
-    if clamped == 0
-        && expanded <= MAX_PINNED_SCENE_ENTITIES as u64
-        && ents.len() <= MAX_PINNED_SCENE_ENTITIES
-    {
+    let mut deferred_reason = if clamped > 0 {
+        Some("clamped_array")
+    } else if expanded > MAX_PINNED_SCENE_ENTITIES as u64 || ents.len() > MAX_PINNED_SCENE_ENTITIES {
+        Some("entity_budget")
+    } else {
+        None
+    };
+    let mut deferred_detail: Option<String> = None;
+    if deferred_reason.is_none() {
         // Use the resolved tab rather than "auto": do not scan other paper layouts for
         // title blocks. Field projection skips frames, row retention and table extraction.
-        let (mut info, _) = crate::inspect_engine::inspect_for_output(
-            file, &cached, &raw_layout, true, false,
+        match crate::inspect_engine::inspect_for_output(
+            file, &cached, &raw_layout, PAGE_AUTO_ROTATE, false,
             Some("visible_entities,bbox,texts,needs_oda_fallback,oda_fallback_reason"), false,
-        ).map_err(CadError::from)?;
-        ensure_not_cancelled()?;
-        let texts_total = info.texts.len();
-        info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
-        return Ok(json!({
-            "doc_id": doc_id,
-            "snapshot_version": doc_id,
-            "inspect": {
-                "doc_id": doc_id,
-                "active_layout": info.active_layout,
-                "layouts": info.layouts,
-                "other_layouts": other_layouts,
-                "visible_entities": info.visible_entities,
-                "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
-                "probe": cached.probe,
-                "bbox": info.bbox,
-                "extents_bbox": info.extents_bbox,
-                "texts": info.texts,
-                "texts_total": texts_total,
-                "texts_truncated": texts_total > DEFAULT_INSPECT_MAX_TEXTS,
-                "missing_shx_fonts": [],
-                "missing_shx_fonts_deferred": true,
-                "xrefs": info.xrefs,
-                "needs_oda_fallback": info.needs_oda_fallback,
-                "oda_fallback_reason": info.oda_fallback_reason,
-                "oda_fallback_provisional": true,
-                "expansion_deferred": false,
+        ) {
+            Ok((info, _)) => {
+                ensure_not_cancelled()?;
+                return Ok(expanded_opening(doc_id, info, other_layouts, &cached));
             }
-        }));
+            Err(raw) => {
+                // The entity count above is only a cheap pre-filter. Whether the walker fits is
+                // decided by its own working-set admission (per expanded entity, plus the
+                // inspection reservation) against the budget left in this process. A budget
+                // refusal degrades to the deferred summary; every other error still fails.
+                let err = CadError::from(raw);
+                if err.code() != crate::CadErrorCode::ResourceLimit {
+                    return Err(err);
+                }
+                deferred_reason = Some("resource_limit");
+                deferred_detail = Some(err.to_string());
+            }
+        }
+        ensure_not_cancelled()?;
     }
     // Never interpret definition-space coordinates as placed geometry. For a deferred
     // sheet only top-level visible objects and their direct text samples are available.
@@ -368,6 +383,10 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             push_fast_leaf_stats(e, &mut totals);
         }
     }
+    // Walks block definitions once each (memoized, step-bounded); no placement is expanded.
+    let (depth_truncated_count, cycle_refs_count) =
+        crate::inspect_engine::count_block_limits(&cached.doc, &ents, cached.layer_states());
+    let texts_total = totals.texts_total;
     let text_heights: Vec<Value> = totals.heights.into_iter().map(|ht| json!({ "height": ht })).collect();
     let xrefs: Vec<String> = cached
         .doc
@@ -391,27 +410,62 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             proxy_banners: 0,
         },
     );
-    Ok(json!({
+    let mut summary = json!({
         "doc_id": doc_id,
-        "snapshot_version": doc_id,
-        "inspect": {
-            "doc_id": doc_id,
-            "active_layout": active_layout,
-            "layouts": layouts,
-            "other_layouts": other_layouts,
-            "visible_entities": totals.visible,
-            "expansion_deferred": true,
-            "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
-            "probe": cached.probe,
-            "texts": text_heights,
-            "missing_shx_fonts": [],
-            "missing_shx_fonts_deferred": true,
-            "xrefs": xrefs,
-            "needs_oda_fallback": needs_oda_fallback,
-            "oda_fallback_reason": oda_fallback_reason,
-            "oda_fallback_provisional": true,
-        }
-    }))
+        "active_layout": active_layout,
+        "layouts": layouts,
+        "other_layouts": other_layouts,
+        "visible_entities": totals.visible,
+        "expansion_deferred": true,
+        "expansion_deferred_reason": deferred_reason,
+        "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+        "probe": cached.probe,
+        "texts": text_heights,
+        "missing_shx_fonts": [],
+        "missing_shx_fonts_deferred": true,
+        "xrefs": xrefs,
+        "needs_oda_fallback": needs_oda_fallback,
+        "oda_fallback_reason": oda_fallback_reason,
+        "oda_fallback_provisional": true,
+    });
+    if let (Some(detail), Some(obj)) = (deferred_detail, summary.as_object_mut()) {
+        obj.insert("expansion_deferred_detail".into(), json!(detail));
+    }
+    opening_limits(&mut summary, texts_total, depth_truncated_count, cycle_refs_count);
+    Ok(json!({ "doc_id": doc_id, "snapshot_version": doc_id, "inspect": summary }))
+}
+
+/// Opening summary from the shared inspect walker, the same placement the detail view reads.
+fn expanded_opening(
+    doc_id: String,
+    mut info: crate::InspectOutput,
+    other_layouts: Vec<Value>,
+    cached: &doc_loader::CachedCadDoc,
+) -> Value {
+    let texts_total = info.texts.len();
+    info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
+    let mut summary = json!({
+        "doc_id": doc_id,
+        "active_layout": info.active_layout,
+        "layouts": info.layouts,
+        "other_layouts": other_layouts,
+        "visible_entities": info.visible_entities,
+        "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+        "probe": cached.probe,
+        "bbox": info.bbox,
+        "extents_bbox": info.extents_bbox,
+        "texts": info.texts,
+        "missing_shx_fonts": [],
+        "missing_shx_fonts_deferred": true,
+        "xrefs": info.xrefs,
+        "needs_oda_fallback": info.needs_oda_fallback,
+        "oda_fallback_reason": info.oda_fallback_reason,
+        "oda_fallback_provisional": true,
+        "expansion_deferred": false,
+        "expansion_deferred_reason": Value::Null,
+    });
+    opening_limits(&mut summary, texts_total, info.depth_truncated_count, info.cycle_refs_count);
+    json!({ "doc_id": doc_id, "snapshot_version": doc_id, "inspect": summary })
 }
 
 fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
