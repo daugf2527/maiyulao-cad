@@ -5,18 +5,26 @@ use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 use std::f64::consts::{PI, TAU};
 
 fn office() -> CadDocument {
+    office_at(0., 1., 4)
+}
+
+fn office_at(origin: f64, scale: f64, units: i16) -> CadDocument {
     let mut doc = CadDocument::new();
-    doc.header.insertion_units = 4;
+    doc.header.insertion_units = units;
     for (lo, hi) in [(0., 10000.), (-200., 10200.)] {
         let mut wall = LwPolyline::new();
         wall.common.layer = "WALL".into();
         wall.is_closed = true;
         for (x, y) in [(lo, lo), (hi, lo), (hi, hi), (lo, hi)] {
-            wall.vertices.push(LwVertex::new(Vector2::new(x, y)));
+            wall.vertices.push(LwVertex::new(Vector2::new(
+                origin + x * scale,
+                origin + y * scale,
+            )));
         }
         doc.add_entity(EntityType::LwPolyline(wall)).unwrap();
     }
-    let label = Text::with_value("OFFICE", Vector3::new(5000., 5000., 0.)).with_height(250.);
+    let mid = origin + 5000. * scale;
+    let label = Text::with_value("OFFICE", Vector3::new(mid, mid, 0.)).with_height(250. * scale);
     doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
     doc
 }
@@ -119,5 +127,68 @@ fn only_closed_curves_on_column_layers_are_obstacles() {
             100. - PI * 0.6 * 0.3 - 0.36
         };
         assert!((area - expected).abs() < 0.003, "{layer} {closed}: {area}");
+    }
+}
+
+fn add_column(doc: &mut CadDocument, x: f64, y: f64, side: f64) {
+    let mut column = LwPolyline::new();
+    column.common.layer = "S-COL".into();
+    column.is_closed = true;
+    for (dx, dy) in [(0., 0.), (side, 0.), (side, side), (0., side)] {
+        column
+            .vertices
+            .push(LwVertex::new(Vector2::new(x + dx, y + dy)));
+    }
+    doc.add_entity(EntityType::LwPolyline(column))
+        .expect("column");
+}
+
+#[test]
+fn gross_follows_wall_notches_but_does_not_deduct_a_freestanding_column() {
+    for (embedded, free) in [(2, true), (2, false), (0, true), (0, false)] {
+        let mut doc = office();
+        for i in 0..embedded {
+            // 225 mm projects into the room. The other 425 mm is outside it.
+            add_column(&mut doc, -425., 1700. + f64::from(i) * 4000., 650.);
+        }
+        if free {
+            add_column(&mut doc, 7000., 7000., 600.);
+        }
+        let report = extract_virtual_rooms_from_doc(&doc, "notches.dxf", "Model", false, None)
+            .expect("measure");
+        assert!(!report.degradation.degraded, "{:?}", report.degradation);
+        assert_eq!(report.virtual_rooms.len(), 1);
+        let room = &report.virtual_rooms[0];
+        let gross = 100_000_000. - f64::from(embedded) * 225. * 650.;
+        let net = gross - if free { 600. * 600. } else { 0. };
+        assert_eq!(room.holes.len(), usize::from(free));
+        assert!((room.area_cad - net).abs() < 1., "net {}", room.area_cad);
+        assert!(
+            (room.gross_area_cad - gross).abs() < 1.,
+            "gross {}",
+            room.gross_area_cad
+        );
+        let contour = cad_kernel::geom2d::contour_signed_area(&room.vertices).abs();
+        assert!((room.gross_area_cad - contour).abs() < 1.);
+    }
+}
+
+#[test]
+fn embedded_column_gross_tracks_translated_metre_and_millimetre_outlines() {
+    for (origin, factor, units) in [(5.0e8, 1., 4), (2.0e5, 0.001, 6)] {
+        let mut doc = office_at(origin, factor, units);
+        add_column(
+            &mut doc,
+            origin - 300. * factor,
+            origin + 1700. * factor,
+            600. * factor,
+        );
+        let report = extract_virtual_rooms_from_doc(&doc, "offset.dxf", "Model", false, None)
+            .expect("measure");
+        assert_eq!(report.virtual_rooms.len(), 1);
+        let room = &report.virtual_rooms[0];
+        assert!(room.holes.is_empty());
+        assert_eq!(room.gross_area_cad, room.area_cad);
+        assert!((room.gross_area_cad - 99_820_000. * factor * factor).abs() < 0.01);
     }
 }

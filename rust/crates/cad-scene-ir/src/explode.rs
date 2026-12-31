@@ -652,8 +652,7 @@ pub fn project_exploded_entity_2d(
             }
         }
         EntityType::Polyline3D(pl) => {
-            let pts: Vec<[f64; 2]> = pl
-                .vertices
+            let pts: Vec<[f64; 2]> = cad_kernel::entity_geom::polyline::polyline3d_curve(pl)
                 .iter()
                 .filter_map(|v| project_vec3(cam, v.position))
                 .collect();
@@ -673,7 +672,7 @@ pub fn project_exploded_entity_2d(
             cam,
         ),
         EntityType::Polyline2D(pl) => project_ocs_bulge_poly(
-            pl.vertices
+            cad_kernel::entity_geom::polyline::polyline2d_curve(pl)
                 .iter()
                 .map(|v| ([v.location.x, v.location.y], v.bulge)),
             pl.flags.is_closed(),

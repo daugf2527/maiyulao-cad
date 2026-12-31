@@ -270,11 +270,15 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
     {
         return Err("invalid multiline text".into());
     }
-    Ok(value
+    Ok(escape_mtext_literal(value))
+}
+
+pub(crate) fn escape_mtext_literal(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', "\\P"))
+        .replace('\n', "\\P")
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
