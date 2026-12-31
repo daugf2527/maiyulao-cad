@@ -753,6 +753,9 @@ pub fn stats_impl_with_opts(
         include_occluded,
     };
     let totals = collect_quantities(&scene, &scope, ps_breakdown.as_ref(), None)?;
+    let rebar_marks = crate::plugin_host::measure_rebar_marks(&scene, &crate::plugin_host::RebarMarkScope {
+        layer_set: &layer_set, bbox: norm_region, include_nonplot: include_nonplot_layers, include_occluded,
+    });
     let Quantities {
         breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
@@ -968,6 +971,7 @@ pub fn stats_impl_with_opts(
         by_block,
         by_layer,
         unit_mismatch_warning,
+        rebar_marks,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
         invalid_entities_skipped: scene.invalid_entities_skipped + skipped_nonfinite_len,

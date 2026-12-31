@@ -216,6 +216,113 @@ pub struct DomainAuditResult {
     pub extra_degraded_reasons: Vec<String>,
 }
 
+/// The `measure` scope forwarded to the AEC rebar-mark plugin, so annotation-level rebar marks
+/// honour exactly the layer / bbox / visibility filters that the quantity totals use (#1241).
+#[derive(Debug, Clone, Copy)]
+pub struct RebarMarkScope<'a> {
+    /// Lower-case layer names; empty selects every layer.
+    pub layer_set: &'a HashSet<String>,
+    pub bbox: Option<[f64; 4]>,
+    pub include_nonplot: bool,
+    pub include_occluded: bool,
+}
+
+/// Annotation-level rebar statistics serialized as `measure.rebar_marks` (#1241). Every mark
+/// points back to its text entity; no anchorage, lap, span length or tonnage is derived.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMarksReport {
+    pub basis: &'static str,
+    pub mark_count: usize,
+    pub degraded_count: usize,
+    pub marks: Vec<RebarMark>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub unit_consistency: Option<RebarUnitConsistency>,
+}
+
+/// One parsed text entity with its `handle` / `layer` / `bbox` evidence.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMark {
+    pub handle: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub insert_handle_path: Vec<String>,
+    pub layer: String,
+    pub bbox: [f64; 4],
+    pub raw: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub member: Option<RebarMember>,
+    /// Handle of the member header line this continuation line is stacked under.
+    #[serde(skip_serializing_if = "Option::is_none")] pub member_handle: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub stirrups: Vec<RebarStirrup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub longitudinal: Vec<RebarBarGroup>,
+    pub degraded: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub degraded_reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")] pub unparsed_tokens: Vec<String>,
+}
+
+/// Member header such as `KL4(3) 250x400` or `KZ1 600x500`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarMember {
+    pub code: String,
+    pub kind: &'static str,
+    pub family: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")] pub spans: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub cantilever: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub section_mm: Option<[u32; 2]>,
+}
+
+/// One bar specification: grade symbol, nominal diameter and nominal mass per metre.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarBar {
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")] pub grade_class: Option<&'static str>,
+    pub diameter_mm: u32,
+    pub unit_weight_kg_per_m: f64,
+}
+
+/// Stirrup specification such as `Φ8@100/200(2)`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarStirrup {
+    #[serde(flatten)]
+    pub bar: RebarBar,
+    #[serde(skip_serializing_if = "Option::is_none")] pub count: Option<u32>,
+    pub spacing_mm: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub spacing_non_dense_mm: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub legs: Option<u32>,
+}
+
+/// Longitudinal bar group such as `4Φ22`, `G4Φ12` or `6Φ25 4/2`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarBarGroup {
+    #[serde(flatten)]
+    pub bar: RebarBar,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] pub position: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub role: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub rows: Option<Vec<u32>>,
+}
+
+/// `$INSUNITS` checked against drawn column outlines whose annotated `b x h` is in millimetres.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarUnitConsistency {
+    pub status: &'static str,
+    pub header_insunits: i16,
+    #[serde(skip_serializing_if = "Option::is_none")] pub header_scale_to_m: Option<f64>,
+    pub implied_scale_to_m: f64,
+    #[serde(skip_serializing_if = "Option::is_none")] pub implied_unit: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub suggested_length_scale_to_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub suggested_area_scale_to_m2: Option<f64>,
+    pub evidence_count: usize,
+    pub evidence: Vec<RebarUnitEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub message: Option<String>,
+}
+
+/// One column mark paired with the drawn outline that reproduces its section.
+#[derive(Debug, Clone, Serialize)]
+pub struct RebarUnitEvidence {
+    pub mark_handle: String,
+    pub outline_handle: String,
+    pub section_mm: [u32; 2],
+    pub drawn_size: [f64; 2],
+    pub cad_units_per_mm: f64,
+}
+
 /// Typed arguments forwarded to the rooms-takeoff plugin handler.
 pub struct MeasureRoomsArgs<'a> {
     pub file: &'a str,
@@ -271,6 +378,7 @@ pub struct DomainPluginHost {
     pub new_project_facts: fn() -> OpaqueProjectFacts,
     pub collect_member_facts:
         fn(&str, &CadDocument, &InspectOutput, &[SheetTitleCandidate]) -> OpaqueProjectFacts,
+    pub measure_rebar_marks: fn(&NormalizedScene, &RebarMarkScope<'_>) -> Option<RebarMarksReport>,
 }
 
 static DOMAIN_PLUGIN_HOST: OnceLock<DomainPluginHost> = OnceLock::new();
@@ -347,6 +455,15 @@ pub fn compute_audit_domain_payload(
 pub fn execute_measure_rooms(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
     let h = plugin_host().ok_or_else(|| missing_domain_pack("aec"))?;
     (h.execute_measure_rooms)(args)
+}
+
+/// Annotation-level rebar marks for a ModelSpace `measure` scope (#1241). `None` when the AEC
+/// pack is not compiled in, domain lexicons are ablated, or the scope holds no rebar mark.
+pub fn measure_rebar_marks(
+    scene: &NormalizedScene,
+    scope: &RebarMarkScope<'_>,
+) -> Option<RebarMarksReport> {
+    plugin_host().and_then(|h| (h.measure_rebar_marks)(scene, scope))
 }
 
 /// Execute `axes` via the registered AEC plugin host; returns `(human_summary, json_value)`.

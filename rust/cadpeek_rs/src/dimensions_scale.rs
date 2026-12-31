@@ -1258,6 +1258,9 @@ pub struct StatsOutput {
     pub by_layer: Vec<LayerStatRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit_mismatch_warning: Option<UnitMismatchWarning>,
+    /// Annotation-level rebar marks with entity evidence (#1241); omitted when none are found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebar_marks: Option<crate::plugin_host::RebarMarksReport>,
     #[serde(default)]
     pub depth_truncated_count: usize,
     #[serde(default)]
