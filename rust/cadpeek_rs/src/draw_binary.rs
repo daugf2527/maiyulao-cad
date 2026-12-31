@@ -1,8 +1,11 @@
 //! Compact little-endian `DrawBinaryV1` (`CDRW`) renderer for interactive WebUI Canvas workers.
 //!
 //! Uses Relative-to-Center (RTC) `f32` pixel coordinates (`origin = [width * 0.5, height * 0.5]`),
-//! `16x16` spatial tile batching within draw-order epochs, and descending importance-tier ordering
-//! so progressive workers paint the drawing skeleton on Frame #1 without XML/regex parsing.
+//! `16x16` spatial tile batching that never changes what covers what ([`order_grid`]), and descending
+//! importance-tier file order so progressive workers paint the drawing skeleton on Frame #1 without
+//! XML/regex parsing. The page draws by `order_seq`, not by the order of the file.
+
+mod order_grid;
 
 use std::collections::HashMap;
 
@@ -14,6 +17,7 @@ use crate::render::{
 use crate::rich_ir::{RichFillRule, RichPrimitive, StyleEntry};
 use crate::svg_labels::{prepare_rich_ir_for_svg_opts, PreparedWebRichIr, SvgExportMemOpts};
 use crate::CadError;
+use order_grid::OrderGrid;
 
 const MAGIC: &[u8; 4] = b"CDRW";
 const VERSION: u32 = 1;
@@ -56,7 +60,6 @@ struct StyleKey {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct BatchKey {
-    epoch: u32,
     tile: u16,
     layer_idx: u16,
     style_idx: u16,
@@ -190,7 +193,9 @@ struct DrawEncoder<'a> {
     open_batches: HashMap<BatchKey, usize>,
     batches: Vec<BatchBuf>,
     texts: Vec<TextRec>,
-    epoch: u32,
+    /// The last given `order_seq`. Every batch and text has its own.
+    last_seq: u32,
+    order: OrderGrid,
     elements_written: usize,
     text_elements: usize,
     /// Same pixel-space culler and sliver rule as SVG `<text>` and `--labels-json` (#1426).
@@ -222,13 +227,19 @@ impl<'a> DrawEncoder<'a> {
             open_batches: HashMap::new(),
             batches: Vec::new(),
             texts: Vec::new(),
-            epoch: 0,
+            last_seq: 0,
+            order: OrderGrid::new(prep.vp.width, prep.vp.height),
             elements_written: 0,
             text_elements: 0,
             text_clip: ClipChainCuller::new(&prep.vp, &prep.ir.clips),
         };
         enc.init_ir_clips();
         enc
+    }
+
+    fn next_seq(&mut self) -> u32 {
+        self.last_seq = self.last_seq.saturating_add(1);
+        self.last_seq
     }
 
     #[inline]
@@ -344,23 +355,33 @@ impl<'a> DrawEncoder<'a> {
     ) {
         if coords.is_empty() { return; }
         let mut bb = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        // The whole width on each side: line weights keep their size on screen, so they are wider on the sheet when the
+        // page shows it smaller.
+        let (rgba, pad) = self
+            .styles
+            .get(usize::from(style_idx))
+            .map_or((0, 0.0), |st| (st.stroke_rgba, f32::from_bits(st.stroke_w_bits)));
         if (tag & (3 << 30)) == SUB_CIRCLE && coords.len() == 3 {
             let (cx, cy, r) = (coords[0], coords[1], coords[2].abs());
             union_bb(&mut bb, cx - r, cy - r);
             union_bb(&mut bb, cx + r, cy + r);
+            self.order.touch_box(bb, pad);
         } else {
             for pair in coords.chunks_exact(2) {
                 union_bb(&mut bb, pair[0], pair[1]);
             }
+            self.order.touch_path(coords, (tag & (3 << 30)) == SUB_CLOSED, pad);
         }
+        let below = self.order.last_other(rgba);
         let tile = self.tile_of(bb);
-        let bkey = BatchKey { epoch: self.epoch, tile, layer_idx, style_idx, clip_idx };
+        let bkey = BatchKey { tile, layer_idx, style_idx, clip_idx };
         let bidx = match self.open_batches.get(&bkey).copied() {
-            Some(i) if self.batches[i].coords.len() + coords.len() <= MAX_BATCH_FLOATS => i,
+            Some(i) if self.batches[i].order_seq > below && self.batches[i].coords.len() + coords.len() <= MAX_BATCH_FLOATS => i,
             _ => {
                 let i = self.batches.len();
+                let order_seq = self.next_seq();
                 self.batches.push(BatchBuf {
-                    order_seq: self.epoch,
+                    order_seq,
                     layer_idx,
                     style_idx,
                     clip_idx,
@@ -372,6 +393,7 @@ impl<'a> DrawEncoder<'a> {
                 i
             }
         };
+        self.order.mark(self.batches[bidx].order_seq, rgba);
         let b = &mut self.batches[bidx];
         for (k, v) in bb.into_iter().enumerate() {
             if k < 2 { b.bbox[k] = b.bbox[k].min(v); } else { b.bbox[k] = b.bbox[k].max(v); }
@@ -531,10 +553,10 @@ impl<'a> DrawEncoder<'a> {
             if flat.len() >= 6 { rings.push(flat); }
         }
         if rings.is_empty() || gx1 < -32.0 || gx0 > wf + 32.0 || gy1 < -32.0 || gy0 > hf + 32.0 { return; }
-        self.epoch = self.epoch.saturating_add(1);
+        let fill_rgba = pack_rgba(e.rgb, e.alpha);
         let flags = SF_HAS_FILL | if e.evenodd { SF_EVENODD } else { 0 };
         let style_idx = self.intern_style(StyleKey {
-            stroke_rgba: 0, fill_rgba: pack_rgba(e.rgb, e.alpha), stroke_w_bits: 0, flags, dash_start: 0, dash_len: 0,
+            stroke_rgba: 0, fill_rgba, stroke_w_bits: 0, flags, dash_start: 0, dash_len: 0,
         });
         let mut bb = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut subpaths = Vec::with_capacity(rings.len());
@@ -544,10 +566,12 @@ impl<'a> DrawEncoder<'a> {
             subpaths.push(SUB_CLOSED | ((r.len() / 2) as u32));
             coords.extend_from_slice(&r);
         }
+        let order_seq = self.next_seq();
+        self.order.touch_box(bb, 0.0);
+        self.order.mark(order_seq, fill_rgba);
         self.batches.push(BatchBuf {
-            order_seq: self.epoch, layer_idx: e.layer_idx, style_idx, clip_idx: e.clip_idx, bbox: bb, subpaths, coords,
+            order_seq, layer_idx: e.layer_idx, style_idx, clip_idx: e.clip_idx, bbox: bb, subpaths, coords,
         });
-        self.epoch = self.epoch.saturating_add(1);
         self.elements_written += 1;
     }
 
@@ -580,12 +604,16 @@ impl<'a> DrawEncoder<'a> {
         let bb = text_bbox_rtc(rx, ry, px_h as f32, w_est, rot_f, rx, ry_anchor);
         self.text_strings.extend_from_slice(expanded.as_bytes());
         self.text_ends.push(self.text_strings.len() as u32);
+        let rgba = pack_rgba(e.rgb, p.alpha);
+        let order_seq = self.next_seq();
+        self.order.touch_box(bb, 0.0);
+        self.order.mark(order_seq, rgba);
         self.texts.push(TextRec {
-            order_seq: self.epoch,
+            order_seq,
             layer_idx: e.layer_idx,
             flags,
             clip_idx: self.clip_idx_of(e.clip_id),
-            rgba: pack_rgba(e.rgb, p.alpha),
+            rgba,
             x: rx, y: ry, font_size: px_h as f32, text_len, rot_deg: rot_f, rot_cx: rx, rot_cy: ry_anchor, bbox: bb,
         });
         self.elements_written += 1;
