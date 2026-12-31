@@ -586,6 +586,37 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
     false
 }
 
+// DIMALT appends a conversion to the displayed measurement. Keep the
+// shared imperial parser strict for callers outside dimension auditing.
+fn primary_dimension_text(text: &str) -> &str {
+    let bracketed = text.strip_suffix(']').and_then(|s| s.rsplit_once('['));
+    let Some((primary, alternate)) = bracketed
+        .or_else(|| text.rsplit_once(r"\P"))
+        .or_else(|| text.rsplit_once(r"\X"))
+        .or_else(|| text.rsplit_once('\n'))
+    else {
+        return text;
+    };
+    let alternate = alternate.trim();
+    if !alternate.is_empty()
+        && !alternate.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
+    {
+        return text;
+    }
+    // A bracketed alternate may itself be on a separate line.
+    let primary = primary.trim_end();
+    let primary = primary
+        .strip_suffix(r"\P")
+        .or_else(|| primary.strip_suffix(r"\X"))
+        .unwrap_or(primary)
+        .trim_end();
+    if primary.ends_with(['\'', '"', '′', '″']) {
+        primary
+    } else {
+        text
+    }
+}
+
 /// Parse an engineering dimension string into its physical numeric value in drawing units:
 /// 1. Equal-pitch product equation: `N x P = L_total` (e.g. `4x500=2000`, `4×500=2000`, `4@500=2000`),
 ///    verifying `|N * P - L_total| / L_total <= 0.02` and returning `L_total`.
@@ -594,7 +625,7 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
 /// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`).
 /// 4. Plain leading positive number (fallback).
 pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
-    let trimmed = raw.trim();
+    let trimmed = primary_dimension_text(raw.trim());
     if trimmed.is_empty() {
         return None;
     }
@@ -3604,6 +3635,30 @@ fn build_tb_from_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dimension_audit_uses_primary_value_before_alternate_units() {
+        for (shown, expected) in [
+            (r#"9'-0" [2743]"#, 108.0),
+            (r#"8'-8"[2642]"#, 104.0),
+            ("1-1/4\"\n[33]", 1.25),
+            (r#"1-1/4"\P[33]"#, 1.25),
+            (r#"1'-6 1/2"\X[470 mm]"#, 18.5),
+            ("2′-3″\r\n[686]", 27.0),
+            (r#"9'-0" []"#, 108.0),
+            (r#"8'-8"\X2642"#, 104.0),
+            (r#"1-1/4"\P33 mm"#, 1.25),
+            (r#"Depth=9'-0" [2743]"#, 108.0),
+            (r#"3@3'-0"=9'-0" [2743]"#, 108.0),
+            (r#"2743 [9'-0"]"#, 2743.0),
+            (r#"9'-0""#, 108.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        for note in [r#"9'-0" [TYP]"#, r#"9'-0"\PSEE PLAN"#, "2743 [108]"] {
+            assert_eq!(primary_dimension_text(note), note);
+        }
+    }
 
     #[test]
     fn paper_scale_requires_a_physical_layout_unit() {

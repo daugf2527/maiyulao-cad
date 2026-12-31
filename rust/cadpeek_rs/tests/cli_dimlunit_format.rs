@@ -306,3 +306,31 @@ fn blockless_decimal_dimension_query_text_follows_dimstyle() {
     let expected: Vec<String> = cases.iter().map(|c| c.7.to_string()).collect();
     assert_eq!(got, expected, "query text must follow DIMRND/DIMDEC/DIMZIN/DIMDSEP: {q}");
 }
+
+#[test]
+fn audit_dual_unit_dimensions_agree_with_model_space_calibration() {
+    let src = fixture("annotations/architectural_-_annotation_scaling_and_multileaders.dwg");
+    let report = |command: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+            .arg(command)
+            .arg(&src)
+            .args(["--layout", "Model", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let audit = report("audit");
+    let measure = report("measure");
+    let calibrated = &measure["calibrated_scale"];
+    assert_eq!(calibrated["value"], 1.0);
+    assert_eq!(calibrated["n_dims"], 27);
+    let clusters = audit["scale_clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    assert_eq!(clusters[0]["scale"], calibrated["value"]);
+    assert_eq!(clusters[0]["count"], calibrated["n_dims"]);
+    // 9EA is 108 = 4 + 104 inches. ACA displays 1.25 inches, rounded from 1.28.
+    assert!(audit["dim_chain_anomalies"].as_array().unwrap().iter().all(|a| a["total_handle"] != "9EA"));
+    assert!(audit["dim_anomalies"].as_array().unwrap().iter().all(|a| a["handle"] != "ACA"));
+    assert!(audit["health"]["findings"].as_array().unwrap().iter().all(|f| f["code"] != "OVERRIDDEN_DIMENSIONS"));
+}
