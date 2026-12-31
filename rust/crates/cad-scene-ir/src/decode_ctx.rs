@@ -383,33 +383,28 @@ impl DocDecodeCtx {
         if HostTextSyntax::of_attrib(att) != HostTextSyntax::MText {
             return None;
         }
-        let mut m = if let Some(embedded) = att.embedded_mtext.as_deref() {
-            embedded.clone()
-        } else {
-            let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
-            let mut m = acadrust::entities::MText::new();
-            m.insertion_point = acadrust::Vector3::new(x, y, 0.);
-            m.style.clone_from(&att.text_style);
-            m.height = att.height;
-            m.rotation = cad_kernel::effective_text_rotation_wcs_rad(
-                &cad_kernel::KernelMat2D::identity(), att.normal, att.rotation,
-            );
-            m
-        };
         // Keep the raw field for layout: reparsing the decoded text would turn
         // escaped literals back into MTEXT controls. A stale cache must not win.
+        let field = Self::entity_field_value(doc, att.common.xdictionary_handle)
+            .filter(|raw| !matches!(self.strip_mtext(raw, font_name).trim(), "" | "####"));
+        let mut m = match att.embedded_mtext.as_deref() {
+            Some(embedded) => {
+                let mut m = embedded.clone();
+                if let Some(raw) = field {
+                    m.value = raw;
+                } else if m.value.trim().is_empty() {
+                    m.value.clone_from(&att.value);
+                }
+                m
+            }
+            None => {
+                let value = field.as_deref().unwrap_or(&att.value);
+                let source = crate::geometry_core::TextSource { doc, decode: self };
+                crate::geometry_core::legacy_multiline_attrib_mtext(att, value, source, font_name)
+            }
+        };
         m.common.handle = att.common.handle;
         m.common.xdictionary_handle = None;
-        if let Some(raw) = Self::entity_field_value(doc, att.common.xdictionary_handle) {
-            let plain = self.strip_mtext(&raw, font_name);
-            if !matches!(plain.trim(), "" | "####") {
-                m.value = raw;
-                return Some(m);
-            }
-        }
-        if m.value.trim().is_empty() {
-            m.value.clone_from(&att.value);
-        }
         Some(m)
     }
 
@@ -654,6 +649,34 @@ mod host_text_syntax_tests {
             assert_eq!(note.value, expected);
             assert_eq!(c.strip_mtext(&note.value, ""), c.extract_attrib_text(&doc, &att, ""));
         }
+    }
+
+    #[test]
+    fn flag_only_multiline_attrib_bounds_hold_unwrapped_rows_from_the_baseline_anchor() {
+        use acadrust::entities::mtext_format::MTextLineSpacing;
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        let mut att = AttributeEntity::simple("NOTE", r"A FIRST ROW FAR WIDER THAN TEN UNITS\PB");
+        att.height = 2.5;
+        att.insertion_point = acadrust::Vector3::new(4., 6., 0.);
+        att.is_multiline = true;
+        let m = c.attrib_mtext(&doc, &att, "").unwrap();
+        assert_eq!(m.rectangle_width, 0.0);
+        assert!(matches!(m.attachment_point, acadrust::entities::AttachmentPoint::TopLeft));
+        assert_eq!(m.value, att.value, "width factor 1 defers to the style");
+        let source = crate::geometry_core::TextSource { doc: &doc, decode: &c };
+        let corners = crate::geometry_core::checked_attribute_corners_2d(&att, source)
+            .unwrap()
+            .unwrap();
+        let (xs, ys): (Vec<f64>, Vec<f64>) = corners.into_iter().unzip();
+        let fold = |v: &[f64], f: fn(f64, f64) -> f64| v.iter().copied().reduce(f).unwrap();
+        let pitch = MTextLineSpacing::AtLeast(1.0).line_pitch(2.5, 1.0);
+        assert!((fold(&ys, f64::max) - (6. + 2.5)).abs() < 1e-9, "{corners:?}");
+        assert!((fold(&ys, f64::min) - (6. - pitch)).abs() < 1e-9, "{corners:?}");
+        assert!(fold(&xs, f64::max) - fold(&xs, f64::min) > 10., "{corners:?}");
+        att.width_factor = 0.6;
+        let narrow = c.attrib_mtext(&doc, &att, "").unwrap();
+        assert_eq!(narrow.value, format!(r"\W0.6;{}", att.value));
     }
 
     #[test]

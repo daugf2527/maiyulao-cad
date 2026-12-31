@@ -753,12 +753,35 @@ pub fn checked_mtext_value_corners_2d(
     if value.is_empty() {
         return Ok(None);
     }
+    let decoded = layout_spans(value, font_name, decode_ctx);
+    let (base_wf, base_h) = mtext_base_wf_h(doc, m);
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
+    if layout.incomplete {
+        return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
+    }
+    let Some([x0, y0, x1, y1]) = layout.extent else {
+        return Ok(None);
+    };
+    let (sr, cr) = mtext_rotation(m).sin_cos();
+    // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
+    let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+    Ok(Some(corners.map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr))))
+}
+
+/// MTEXT spans decoded for layout only.
+fn layout_spans(
+    value: &str,
+    font_name: &str,
+    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
+) -> acadrust::entities::mtext_format::MTextDocument {
     let mappers = cad_kernel::mtext::MTextStackMappers {
         superscript: crate::map_unicode_superscript,
         subscript: crate::map_unicode_subscript,
     };
     // Not `decode_mtext_spans`: that one counts undecodable codes, and bounds run many times.
-    let decoded = cad_kernel::mtext::parse_mtext_spans_with_mappers(
+    cad_kernel::mtext::parse_mtext_spans_with_mappers(
         value,
         font_name,
         Some(decode_ctx.legacy_encoding),
@@ -773,22 +796,67 @@ pub fn checked_mtext_value_corners_2d(
             )
             .0
         },
-    );
+    )
+}
+
+fn mtext_base_wf_h(doc: &CadDocument, m: &acadrust::entities::MText) -> (f64, f64) {
     let style = doc.text_styles.get(entity_text_style_name(&m.style)).map(text_style_wf_h);
-    let (base_wf, base_h) = resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH);
-    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
-    let layout = layout_mtext(m, &decoded, base_h, base_wf, opts);
-    if layout.incomplete {
-        return Err(crate::CadError::resource_limit("MTEXT exceeds the styled text run limit"));
-    }
-    let Some([x0, y0, x1, y1]) = layout.extent else {
-        return Ok(None);
+    resolve_wf_h(style, None, m.height, MTEXT_DEFAULT_WIDTH)
+}
+
+/// MTEXT for a multiline ATTRIB that carries the flag but no embedded MTEXT.
+///
+/// Its anchor still means what it means for the single-line record: the insertion or
+/// alignment point of the first row, justified like a TEXT line (#1425). The rows break only
+/// at `\P`, so the box has no wrap width, and the record's own width factor carries over as
+/// a leading `\W` the way the single-line path takes it over the style's. The top-row
+/// attachment only picks the column; the insertion is then moved by the first row's own
+/// laid-out baseline, so its baseline, middle or top lands on the anchor.
+pub(crate) fn legacy_multiline_attrib_mtext(
+    att: &acadrust::entities::AttributeEntity,
+    value: &str,
+    source: TextSource<'_>,
+    font_name: &str,
+) -> acadrust::entities::MText {
+    use acadrust::entities::{AttachmentPoint as A, HorizontalAlignment as H, VerticalAlignment as V};
+    let mut m = acadrust::entities::MText::new();
+    m.style.clone_from(&att.text_style);
+    m.height = att.height;
+    m.rotation = cad_kernel::effective_text_rotation_wcs_rad(
+        &cad_kernel::KernelMat2D::identity(),
+        att.normal,
+        att.rotation,
+    );
+    m.rectangle_width = 0.0;
+    m.attachment_point = match att.horizontal_alignment {
+        H::Center | H::Middle => A::TopCenter,
+        H::Right => A::TopRight,
+        _ => A::TopLeft,
     };
-    let (sr, cr) = mtext_rotation(m).sin_cos();
-    // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
-    let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
-    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
-    Ok(Some(corners.map(|(x, y)| (ox + x * cr - y * sr, oy + x * sr + y * cr))))
+    let wf = att.width_factor;
+    m.value = if wf.is_finite() && wf > 0.1 && (wf - 1.0).abs() >= 1e-3 {
+        format!("\\W{wf};{value}")
+    } else {
+        value.to_owned()
+    };
+    // Same row reference as the single-line ATTRIB label: baseline, half or full height.
+    let rise = match (att.horizontal_alignment, att.vertical_alignment) {
+        (H::Middle, _) | (_, V::Middle) => 0.5,
+        (_, V::Top) => 1.0,
+        _ => 0.0,
+    };
+    let decoded = layout_spans(&m.value, font_name, source.decode);
+    let (base_wf, base_h) = mtext_base_wf_h(source.doc, &m);
+    let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+    let layout = layout_mtext(&m, &decoded, base_h, base_wf, opts);
+    let row = layout
+        .runs
+        .first()
+        .map_or(0.0, |r| r.y - r.y_offset + rise * r.height);
+    let (x, y) = attrib_anchor_xy(att);
+    let (s, c) = mtext_rotation(&m).sin_cos();
+    m.insertion_point = acadrust::Vector3::new(x + row * s, y - row * c, 0.);
+    m
 }
 
 /// Baseline length of an Aligned or Fit ATTRIB/ATTDEF, `None` for any other alignment.

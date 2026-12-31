@@ -72,3 +72,74 @@ fn multiline_attrib_flag_without_payload_does_not_change_single_line_syntax() {
     assert_eq!(multi[1].text, "B");
     assert!(multi[0].anchor_world[1] > multi[1].anchor_world[1]);
 }
+
+/// Rows of a flag-only ATTRIB grouped by baseline, each with its start and joined text.
+fn rows(entity: EntityType) -> Vec<([f64; 2], String, f64)> {
+    let mut out: Vec<([f64; 2], String, f64)> = Vec::new();
+    for run in labels(entity) {
+        match out.last_mut() {
+            Some((at, text, _)) if at[1] == run.anchor_world[1] => text.push_str(&run.text),
+            _ => out.push((run.anchor_world, run.text.clone(), run.width_factor)),
+        }
+    }
+    out
+}
+
+fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+    (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
+}
+
+const LONG_ROW: &str = "A FIRST ROW FAR WIDER THAN TEN DRAWING UNITS";
+
+fn flag_only(value: &str) -> AttributeEntity {
+    let mut att = AttributeEntity::simple("NOTE", value);
+    att.height = 2.5;
+    att.insertion_point = Vector3::new(4., 6., 0.);
+    att.is_multiline = true;
+    att
+}
+
+#[test]
+fn flag_only_multiline_attrib_keeps_a_long_row_whole_with_its_baseline_on_the_anchor() {
+    let got = rows(EntityType::AttributeEntity(flag_only(&format!(r"{LONG_ROW}\PB"))));
+    // MText::new() would wrap at its 10-unit default box; the record has no box at all.
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].1, LONG_ROW);
+    assert_eq!(got[1].1, "B");
+    // Left/baseline: the first row's baseline starts on the insertion point, not a row lower.
+    assert!(near(got[0].0, [104., 206.]), "{got:?}");
+    assert_eq!(got[1].0[0], got[0].0[0]);
+    assert!(got[1].0[1] < 206. - 2.5);
+}
+
+#[test]
+fn flag_only_multiline_attrib_keeps_its_justification_and_width_factor() {
+    use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+    let mut att = flag_only(&format!(r"{LONG_ROW}\PB"));
+    att.width_factor = 0.7;
+    att.horizontal_alignment = H::Right;
+    att.vertical_alignment = V::Top;
+    att.alignment_point = Vector3::new(30., 6., 0.);
+    let got = rows(EntityType::AttributeEntity(att.clone()));
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(got.iter().all(|r| (r.2 - 0.7).abs() < 1e-12), "{got:?}");
+    // Top: the first row hangs one height below the alignment point.
+    assert!((got[0].0[1] - (206. - 2.5)).abs() < 1e-9, "{got:?}");
+    // Right: both rows end on the alignment point, so the short row starts further right.
+    assert!(got[0].0[0] < 130. && got[1].0[0] > got[0].0[0], "{got:?}");
+    att.vertical_alignment = V::Middle;
+    let middle = rows(EntityType::AttributeEntity(att));
+    assert!((middle[0].0[1] - (206. - 1.25)).abs() < 1e-9, "{middle:?}");
+}
+
+#[test]
+fn flag_only_multiline_attrib_rows_follow_its_rotation() {
+    let mut att = flag_only(r"A\PB");
+    att.rotation = std::f64::consts::FRAC_PI_2;
+    let got: Vec<_> = labels(EntityType::AttributeEntity(att)).into_iter().map(|r| (r.text.clone(), r.anchor_world)).collect();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!((got[0].0.as_str(), got[1].0.as_str()), ("A", "B"));
+    assert!(near(got[0].1, [104., 206.]), "{got:?}");
+    // The next row lies below the first in the text's own frame: +X once turned 90 degrees.
+    assert!(got[1].1[0] > 104. + 2.5 && (got[1].1[1] - 206.).abs() < 1e-9, "{got:?}");
+}
