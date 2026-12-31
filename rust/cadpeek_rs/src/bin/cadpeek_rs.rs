@@ -364,7 +364,7 @@ struct InspectArgs {
     /// Include texts occluded behind higher-draw-order WIPEOUT masks
     #[arg(long)]
     include_occluded: bool,
-    /// Max items for texts, dims, and callout_clusters in default summary --json mode
+    /// Max items for texts, dims, callout_clusters, and design_notes in default summary --json mode
     #[arg(long, default_value_t = 80)]
     max_texts: usize,
     /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB; doc_id and degraded_hints are added after pruning and are not counted)

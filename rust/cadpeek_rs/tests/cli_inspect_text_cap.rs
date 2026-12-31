@@ -109,7 +109,11 @@ fn design_note_summary_caps_both_the_sheet_and_its_frame() {
         assert_eq!(summary["design_notes"].as_array().unwrap().len(), cap);
         assert_eq!(summary["design_notes_total"], 85);
         assert_eq!(summary["design_notes_truncated"], true);
-        assert!(summary["hint"].as_str().unwrap().contains("--full to retrieve all design notes"));
+        let hint = summary["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("Raise --max-texts / max_texts or use --full / full to retrieve all design notes"),
+            "{hint}"
+        );
         let frame = &summary["frames"]["frames"][0];
         let len = |key: &str| frame[key].as_array().map_or(0, Vec::len);
         assert_eq!(len("design_notes"), cap);

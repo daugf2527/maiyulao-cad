@@ -355,7 +355,9 @@ impl<'a> InspectBody<'a> {
                 INSPECT_QUERY_HINT.to_owned()
             };
             if design_notes_truncated {
-                msg.push_str(" Use --full to retrieve all design notes.");
+                msg.push_str(
+                    " Raise --max-texts / max_texts or use --full / full to retrieve all design notes.",
+                );
             }
             (Some(msg), TrailingHint::default())
         } else {

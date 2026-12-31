@@ -656,15 +656,30 @@ fn make_room_for_text_recovery(
     pruned: &mut Vec<String>,
     excess: usize,
 ) -> bool {
-    if obj.get("design_notes_truncated").and_then(Value::as_bool) == Some(true)
-        || !obj.get("hint").is_some_and(|hint| json_byte_len(hint) >= excess)
-    {
+    if obj.get("design_notes_truncated").and_then(Value::as_bool) == Some(true) {
         return false;
     }
-    // Dropping the hint key also pays for its name in budget_pruned.
+    let Some(hint) = obj.get("hint") else {
+        return false;
+    };
+    // Count the whole `,"hint":<value>` member against what recording the drop costs:
+    // either `,"hint"` appended to an existing `budget_pruned`, or a fresh
+    // `,"budget_pruned":["hint"]` member when no pruning was recorded yet.
+    let freed = r#","hint":"#.len() + json_byte_len(hint);
+    let mut next_pruned = pruned.clone();
+    next_pruned.push("hint".to_string());
+    let next_pruned_val = serde_json::json!(next_pruned);
+    let next_pruned_len = json_byte_len(&next_pruned_val);
+    let recorded = match obj.get("budget_pruned") {
+        Some(prev) => next_pruned_len.saturating_sub(json_byte_len(prev)),
+        None => r#","budget_pruned":"#.len() + next_pruned_len,
+    };
+    if freed < excess.saturating_add(recorded) {
+        return false;
+    }
     obj.shift_remove("hint");
-    pruned.push("hint".to_string());
-    obj.insert("budget_pruned".into(), serde_json::json!(pruned));
+    *pruned = next_pruned;
+    obj.insert("budget_pruned".into(), next_pruned_val);
     true
 }
 
@@ -859,6 +874,58 @@ mod tests {
         assert!(recovery.contains("--layout \"Model\""));
         assert_eq!(val["design_notes_total"], 0);
         assert!(json_byte_len(&val) <= 1200);
+    }
+
+    #[test]
+    fn text_recovery_counts_new_budget_pruned_member_against_excess() {
+        // `excess` is exactly what dropping the hint member frees; inserting a fresh
+        // `"budget_pruned":["hint"]` member would push the payload back over budget.
+        let base = json!({"active_layout": "Model", "hint": "h".repeat(64)});
+        let freed = r#","hint":"#.len() + json_byte_len(&base["hint"]);
+        let mut obj = base.as_object().unwrap().clone();
+        let mut pruned = Vec::new();
+        assert!(!make_room_for_text_recovery(&mut obj, &mut pruned, freed));
+        assert_eq!(obj, *base.as_object().unwrap());
+        assert!(pruned.is_empty());
+
+        // With room for the new member too, the hint goes and the payload shrinks by >= excess.
+        let excess = freed - r#","budget_pruned":["hint"]"#.len();
+        let before = json_byte_len(&obj);
+        assert!(make_room_for_text_recovery(&mut obj, &mut pruned, excess));
+        assert!(obj.get("hint").is_none());
+        assert_eq!(obj["budget_pruned"], json!(["hint"]));
+        assert_eq!(pruned, vec!["hint".to_string()]);
+        assert!(before - json_byte_len(&obj) >= excess);
+    }
+
+    #[test]
+    fn text_recovery_appends_to_existing_budget_pruned_within_excess() {
+        let base = json!({
+            "active_layout": "Model",
+            "hint": "h".repeat(64),
+            "budget_pruned": ["probe"],
+        });
+        let freed = r#","hint":"#.len() + json_byte_len(&base["hint"]);
+        let appended = r#","hint""#.len();
+        let mut obj = base.as_object().unwrap().clone();
+        let mut pruned = vec!["probe".to_string()];
+        assert!(!make_room_for_text_recovery(&mut obj, &mut pruned, freed - appended + 1));
+        assert_eq!(obj, *base.as_object().unwrap());
+
+        let excess = freed - appended;
+        let before = json_byte_len(&obj);
+        assert!(make_room_for_text_recovery(&mut obj, &mut pruned, excess));
+        assert_eq!(obj["budget_pruned"], json!(["probe", "hint"]));
+        assert_eq!(before - json_byte_len(&obj), excess);
+    }
+
+    #[test]
+    fn text_recovery_keeps_hint_that_explains_truncated_notes() {
+        let base = json!({"design_notes_truncated": true, "hint": "h".repeat(64)});
+        let mut obj = base.as_object().unwrap().clone();
+        let mut pruned = Vec::new();
+        assert!(!make_room_for_text_recovery(&mut obj, &mut pruned, 1));
+        assert_eq!(obj, *base.as_object().unwrap());
     }
 
     #[test]
