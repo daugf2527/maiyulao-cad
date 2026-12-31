@@ -3785,7 +3785,8 @@ impl<'a> RichBuildCtx<'a> {
     fn attribute_label<'b>(&self, att: &'b AttributeEntity) -> Option<AttributeContent<'b>> {
         let font = self.style_font_name(&att.text_style);
         if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, att, font) {
-            return Some(AttributeContent::Multiline(Box::new(m)));
+            let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(att, &m);
+            return Some(AttributeContent::Multiline(Box::new(m), anchor));
         }
         let text = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if text.is_empty() {
@@ -3818,7 +3819,7 @@ impl<'a> RichBuildCtx<'a> {
     ) {
         let label = match content {
             AttributeContent::Single(label) => label,
-            AttributeContent::Multiline(m) => {
+            AttributeContent::Multiline(m, anchor) => {
                 let Some(base) = self.styles.get(style) else {
                     return self.skipped(m.common.handle.value(), "ATTRIB", "missing_style");
                 };
@@ -3834,6 +3835,7 @@ impl<'a> RichBuildCtx<'a> {
                     style_id: style,
                     clip_id,
                     etype: "ATTRIB",
+                    anchor,
                 };
                 return self.emit_mtext_entity(&m, &paint);
             }
@@ -5108,6 +5110,7 @@ impl<'a> RichBuildCtx<'a> {
                     style_id,
                     clip_id,
                     etype: "MTEXT",
+                    anchor: (m.insertion_point.x, m.insertion_point.y),
                 });
             }
             EntityType::AttributeEntity(att) => {
@@ -5213,7 +5216,7 @@ impl<'a> RichBuildCtx<'a> {
             self.next_label_group
         });
         let mut full_text = grp.map(|_| crate::decode_ctx::DocDecodeCtx::plain_mtext(&decoded));
-        let orig_anchor = mat.apply(m.insertion_point.x, m.insertion_point.y);
+        let orig_anchor = mat.apply(ctx.anchor.0, ctx.anchor.1);
         let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
             let (wx, wy) = mat.apply(
                 m.insertion_point.x + lx * cr - ly * sr,
@@ -6216,7 +6219,8 @@ fn fit_span_metrics(text: &str, span: f64, aligned: bool, base_wf: f64, eff_h: f
 
 enum AttributeContent<'a> {
     Single(AttributeLabel<'a>),
-    Multiline(Box<acadrust::entities::MText>),
+    /// The laid-out MTEXT and the ATTRIB's anchor in its parent coordinates.
+    Multiline(Box<acadrust::entities::MText>, (f64, f64)),
 }
 
 /// Style and parent transform shared by MTEXT and embedded ATTRIB runs.
@@ -6231,6 +6235,9 @@ struct MTextPaint<'a> {
     style_id: StyleId,
     clip_id: Option<u32>,
     etype: &'static str,
+    /// The label group's anchor before `mat`: the MTEXT insertion point, or
+    /// for an ATTRIB [`crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy`].
+    anchor: (f64, f64),
 }
 
 /// Decoded ATTRIB or ATTDEF with its original anchor and identity.

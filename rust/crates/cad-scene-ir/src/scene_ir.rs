@@ -329,7 +329,8 @@ impl<'a> BuildCtx<'a> {
             EntityType::Solid(_) | EntityType::Wipeout(_) => self.visit_solid_or_wipeout(e, leaf),
             EntityType::Hatch(h) => self.visit_hatch(h, leaf),
             EntityType::Text(t) => self.visit_text(t, leaf),
-            EntityType::MText(m) => self.visit_mtext(m, leaf),
+            // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
+            EntityType::MText(m) => self.visit_mtext(m, (m.insertion_point.x, m.insertion_point.y), leaf),
             EntityType::AttributeEntity(att) => self.visit_attrib(att, leaf),
             EntityType::AttributeDefinition(attdef) => self.visit_attdef(attdef, leaf),
             EntityType::Shape(shp) => self.visit_shape(shp, leaf),

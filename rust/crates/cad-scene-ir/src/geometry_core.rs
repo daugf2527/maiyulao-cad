@@ -3727,7 +3727,8 @@ mod leaf_bbox_tests {
 
     /// A flag-only multiline ATTRIB (no embedded MTEXT) keeps the box of the
     /// single-line ATTRIB it stands for: one line, the same baseline and height
-    /// band, and the anchor at the same fraction of its width, rotated or not.
+    /// band, and the anchor at the same fraction of its width, rotated or not,
+    /// in a mirroring OCS too (readable baseline, Left and Right swapped).
     #[test]
     fn flag_only_multiline_attrib_measures_like_its_single_line_text() {
         use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
@@ -3743,38 +3744,82 @@ mod leaf_bbox_tests {
             let span = |v: [f64; 4]| (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max));
             (span(along), span(across))
         };
-        for angle in [0., std::f64::consts::FRAC_PI_6] {
-            for (h, v) in [
-                (H::Left, V::Baseline),
-                (H::Center, V::Baseline),
-                (H::Right, V::Baseline),
-                (H::Middle, V::Baseline),
-                (H::Center, V::Top),
-                (H::Right, V::Middle),
-                (H::Left, V::Top),
-            ] {
-                let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "A LONG ATTRIBUTE VALUE WIDER THAN TEN UNITS");
+        for normal in [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)] {
+            for angle in [0., std::f64::consts::FRAC_PI_6] {
+                for (h, v) in [
+                    (H::Left, V::Baseline),
+                    (H::Center, V::Baseline),
+                    (H::Right, V::Baseline),
+                    (H::Middle, V::Baseline),
+                    (H::Center, V::Top),
+                    (H::Right, V::Middle),
+                    (H::Left, V::Top),
+                ] {
+                    let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "A LONG ATTRIBUTE VALUE WIDER THAN TEN UNITS");
+                    att.height = 2.5;
+                    att.normal = normal;
+                    att.rotation = angle;
+                    att.insertion_point = Vector3::new(3., 4., 0.);
+                    att.alignment_point = Vector3::new(40., 9., 0.);
+                    att.horizontal_alignment = h;
+                    att.vertical_alignment = v;
+                    let anchor = attrib_anchor_xy(&att);
+                    let baseline = cad_kernel::ReadableTextBaseline::of_ocs(normal, angle);
+                    let fx = baseline.align_x(attrib_align_fractions(&att).0);
+                    let single = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    att.is_multiline = true;
+                    let multi = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    let case = format!("{h:?}/{v:?} at {angle} normal {normal:?}");
+                    let readable = baseline.rotation_rad();
+                    let ((s0, s1), s_across) = frame(single, anchor, readable);
+                    let ((m0, m1), m_across) = frame(multi, anchor, readable);
+                    let tol = 1e-9 * (1. + s1.abs().max(m1.abs()));
+                    assert!((s_across.0 - m_across.0).abs() < tol, "{case}: baseline {s_across:?} vs {m_across:?}");
+                    assert!((s_across.1 - m_across.1).abs() < tol, "{case}: top {s_across:?} vs {m_across:?}");
+                    assert!((s0 + fx * (s1 - s0)).abs() < tol, "{case}: single {s0}..{s1}");
+                    assert!((m0 + fx * (m1 - m0)).abs() < tol, "{case}: multi {m0}..{m1}");
+                    // Far wider than the 10-unit box `MText::new` starts with.
+                    assert!(m1 - m0 > 10., "{case}: wrapped to {}", m1 - m0);
+
+                    // The ATTRIB's own width factor narrows the rows about the same
+                    // anchor fraction; without it they keep the MTEXT fallback width.
+                    att.width_factor = 0.7;
+                    let narrow = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                    let ((n0, n1), n_across) = frame(narrow, anchor, readable);
+                    let ratio = (n1 - n0) / (m1 - m0);
+                    let expected = 0.7 / crate::mtext_layout::MTEXT_DEFAULT_WIDTH;
+                    assert!((ratio - expected).abs() < 1e-6, "{case}: width ratio {ratio} vs {expected}");
+                    assert!((n0 + fx * (n1 - n0)).abs() < tol, "{case}: narrow {n0}..{n1}");
+                    assert!((n_across.0 - m_across.0).abs() < tol && (n_across.1 - m_across.1).abs() < tol, "{case}");
+                }
+            }
+        }
+    }
+
+    /// AutoCAD has no Aligned/Fit multiline attribute: a flag-only record with one
+    /// keeps the single-line box stretched between its insertion and alignment points.
+    #[test]
+    fn flag_only_multiline_attrib_keeps_the_aligned_and_fit_span() {
+        use acadrust::entities::HorizontalAlignment as H;
+        use acadrust::types::Vector3;
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+        for normal in [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)] {
+            for h in [H::Aligned, H::Fit] {
+                let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "AB");
                 att.height = 2.5;
-                att.rotation = angle;
+                att.normal = normal;
                 att.insertion_point = Vector3::new(3., 4., 0.);
-                att.alignment_point = Vector3::new(40., 9., 0.);
+                att.alignment_point = Vector3::new(40., 4., 0.);
                 att.horizontal_alignment = h;
-                att.vertical_alignment = v;
-                let anchor = attrib_anchor_xy(&att);
-                let (fx, _) = attrib_align_fractions(&att);
                 let single = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
                 att.is_multiline = true;
+                assert!(decode.attrib_mtext(&doc, &att, "").is_none(), "{h:?}");
                 let multi = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
-                let case = format!("{h:?}/{v:?} at {angle}");
-                let ((s0, s1), s_across) = frame(single, anchor, angle);
-                let ((m0, m1), m_across) = frame(multi, anchor, angle);
-                let tol = 1e-9 * (1. + s1.abs().max(m1.abs()));
-                assert!((s_across.0 - m_across.0).abs() < tol, "{case}: baseline {s_across:?} vs {m_across:?}");
-                assert!((s_across.1 - m_across.1).abs() < tol, "{case}: top {s_across:?} vs {m_across:?}");
-                assert!((s0 + fx * (s1 - s0)).abs() < tol, "{case}: single {s0}..{s1}");
-                assert!((m0 + fx * (m1 - m0)).abs() < tol, "{case}: multi {m0}..{m1}");
-                // Far wider than the 10-unit box `MText::new` starts with.
-                assert!(m1 - m0 > 10., "{case}: wrapped to {}", m1 - m0);
+                assert_eq!(multi, single, "{h:?} normal {normal:?}");
+                let (x0, x1) = (multi[0].0.min(multi[1].0), multi[0].0.max(multi[1].0));
+                assert!((x1 - x0 - 37.).abs() < 1e-9, "{h:?}: spans {x0}..{x1}");
             }
         }
     }

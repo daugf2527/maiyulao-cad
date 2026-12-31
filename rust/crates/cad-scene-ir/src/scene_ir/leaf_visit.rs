@@ -438,7 +438,14 @@ impl<'a> BuildCtx<'a> {
         Some(bbox)
     }
 
-    pub(super) fn visit_mtext(&mut self, m: &MText, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
+    /// `anchor` is the MTEXT insertion point, or for a multiline ATTRIB its own
+    /// anchor ([`crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy`]).
+    pub(super) fn visit_mtext(
+        &mut self,
+        m: &MText,
+        (ox, oy): (f64, f64),
+        leaf: LeafVisitCtx<'_>,
+    ) -> Option<[f64; 4]> {
         let font = resolve_style_font(self.style_fonts, &m.style);
         let field = self
             .decode_ctx
@@ -456,8 +463,6 @@ impl<'a> BuildCtx<'a> {
         if txt.is_empty() {
             return None;
         }
-        // DXF spec: MTEXT insertion_point (group codes 10/20/30) is already in WCS (not OCS).
-        let (ox, oy) = (m.insertion_point.x, m.insertion_point.y);
         let (wx, wy) = leaf.mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
             return None;
@@ -523,7 +528,8 @@ impl<'a> BuildCtx<'a> {
         }
         let font = resolve_style_font(self.style_fonts, &att.text_style);
         if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, att, font) {
-            return self.visit_mtext(&m, leaf);
+            let anchor = crate::decode_ctx::DocDecodeCtx::attrib_mtext_anchor_xy(att, &m);
+            return self.visit_mtext(&m, anchor, leaf);
         }
         let txt = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if txt.is_empty() {

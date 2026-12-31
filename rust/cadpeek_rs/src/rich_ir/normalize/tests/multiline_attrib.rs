@@ -77,8 +77,14 @@ fn multiline_attrib_flag_without_payload_does_not_change_single_line_syntax() {
 
 /// A flag-only record next to the single-line ATTRIB it would otherwise be.
 fn flag_only(value: &str, h: H, v: V) -> (AttributeEntity, AttributeEntity) {
+    flag_only_with_normal(value, h, v, Vector3::new(0., 0., 1.))
+}
+
+/// [`flag_only`] in an OCS with extrusion `normal`; `(0, 0, -1)` mirrors it.
+fn flag_only_with_normal(value: &str, h: H, v: V, normal: Vector3) -> (AttributeEntity, AttributeEntity) {
     let mut single = AttributeEntity::simple("NOTE", value);
     single.height = 2.5;
+    single.normal = normal;
     single.insertion_point = Vector3::new(1., 7., 0.);
     single.alignment_point = Vector3::new(5., 7., 0.);
     single.horizontal_alignment = h;
@@ -86,6 +92,11 @@ fn flag_only(value: &str, h: H, v: V) -> (AttributeEntity, AttributeEntity) {
     let mut multi = single.clone();
     multi.is_multiline = true;
     (single, multi)
+}
+
+/// The default extrusion and the mirroring one.
+fn normals() -> [Vector3; 2] {
+    [Vector3::new(0., 0., 1.), Vector3::new(0., 0., -1.)]
 }
 
 fn run_texts(runs: &[Box<crate::rich_ir::PositionedTextData>]) -> Vec<&str> {
@@ -106,59 +117,129 @@ fn multiline_attrib_flag_without_payload_does_not_wrap_a_long_line() {
 
 #[test]
 fn multiline_attrib_flag_without_payload_keeps_the_single_line_baseline() {
-    for (h, v) in [
-        (H::Left, V::Baseline),
-        (H::Left, V::Bottom),
-        (H::Left, V::Middle),
-        (H::Left, V::Top),
-        (H::Middle, V::Baseline),
-        (H::Aligned, V::Baseline),
-    ] {
-        let (single, mut multi) = flag_only("AB", h, v);
-        multi.value = r"AB\PCD".into();
-        let single = labels(EntityType::AttributeEntity(single));
-        let multi = labels(EntityType::AttributeEntity(multi));
-        assert_eq!(run_texts(&multi), ["AB", "CD"], "{h:?}/{v:?}");
-        let s = &single[0];
-        let baseline = s.anchor_world[1] - f64::from(s.align_y) * s.height_world;
-        assert!((multi[0].anchor_world[1] - baseline).abs() < 1e-9, "{h:?}/{v:?}: {} vs {baseline}", multi[0].anchor_world[1]);
-        assert!(multi[1].anchor_world[1] < baseline, "{h:?}/{v:?}: later lines go down");
+    for normal in normals() {
+        for (h, v) in [
+            (H::Left, V::Baseline),
+            (H::Left, V::Bottom),
+            (H::Left, V::Middle),
+            (H::Left, V::Top),
+            (H::Middle, V::Baseline),
+            (H::Right, V::Top),
+        ] {
+            let case = format!("{h:?}/{v:?} normal {normal:?}");
+            let (single, mut multi) = flag_only_with_normal("AB", h, v, normal);
+            multi.value = r"AB\PCD".into();
+            let single = labels(EntityType::AttributeEntity(single));
+            let multi = labels(EntityType::AttributeEntity(multi));
+            assert_eq!(run_texts(&multi), ["AB", "CD"], "{case}");
+            let s = &single[0];
+            // Same readable baseline: a mirroring OCS turns both around alike.
+            for run in &multi {
+                assert!((run.rotation_rad - s.rotation_rad).abs() < 1e-12, "{case}: {} vs {}", run.rotation_rad, s.rotation_rad);
+            }
+            let baseline = s.anchor_world[1] - f64::from(s.align_y) * s.height_world;
+            assert!((multi[0].anchor_world[1] - baseline).abs() < 1e-9, "{case}: {} vs {baseline}", multi[0].anchor_world[1]);
+            assert!(multi[1].anchor_world[1] < baseline, "{case}: later lines go down");
+        }
     }
 }
 
 #[test]
 fn multiline_attrib_flag_without_payload_keeps_the_horizontal_justification() {
-    for (h, v) in [
-        (H::Left, V::Baseline),
-        (H::Center, V::Baseline),
-        (H::Right, V::Baseline),
-        (H::Middle, V::Baseline),
-        (H::Center, V::Top),
-        (H::Right, V::Middle),
-    ] {
-        let (single, mut multi) = flag_only("AB", h, v);
-        // The second line is the first one twice, so its offset from the first
-        // gives the first line's width without assuming a glyph metric.
-        multi.value = r"AB\PABAB".into();
+    for normal in normals() {
+        for (h, v) in [
+            (H::Left, V::Baseline),
+            (H::Center, V::Baseline),
+            (H::Right, V::Baseline),
+            (H::Middle, V::Baseline),
+            (H::Center, V::Top),
+            (H::Right, V::Middle),
+        ] {
+            let case = format!("{h:?}/{v:?} normal {normal:?}");
+            let (single, mut multi) = flag_only_with_normal("AB", h, v, normal);
+            // The second line is the first one twice, so its offset from the first
+            // gives the first line's width without assuming a glyph metric.
+            multi.value = r"AB\PABAB".into();
+            let single = labels(EntityType::AttributeEntity(single));
+            let multi = labels(EntityType::AttributeEntity(multi));
+            assert_eq!(run_texts(&multi), ["AB", "ABAB"], "{case}");
+            // `align_x` of the single-line label is already read along its readable
+            // baseline, so a mirroring OCS swaps Left and Right here as well.
+            let (x1, x2) = (multi[0].anchor_world[0], multi[1].anchor_world[0]);
+            let width = match single[0].align_x {
+                a if a == 0.0 => 0.0,
+                a if a == 1.0 => x1 - x2,
+                _ => 2. * (x1 - x2),
+            };
+            let reference = x1 + f64::from(single[0].align_x) * width;
+            assert!(
+                (reference - single[0].anchor_world[0]).abs() < 1e-9,
+                "{case}: {reference} vs {}",
+                single[0].anchor_world[0]
+            );
+            if single[0].align_x > 0.0 {
+                assert!(width > 0.0, "{case}: lines share the anchor, not the left edge");
+            } else {
+                assert_eq!(x1, x2, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn multiline_attrib_flag_without_payload_mirrors_left_justification_to_the_right() {
+    // Under normal (0, 0, -1) the true advance runs toward -X: a Left ATTRIB reads
+    // left to right but ends at its insertion point, so every line ends there too.
+    let (single, mut multi) = flag_only_with_normal("AB", H::Left, V::Baseline, normals()[1]);
+    multi.value = r"AB\PABAB".into();
+    let single = labels(EntityType::AttributeEntity(single));
+    let multi = labels(EntityType::AttributeEntity(multi));
+    assert_eq!(single[0].align_x, 1.0);
+    assert_eq!(single[0].anchor_world, [100. - 1., 207.]);
+    assert!(multi[1].anchor_world[0] < multi[0].anchor_world[0], "lines share the right edge");
+    assert!(multi[0].anchor_world[0] < single[0].anchor_world[0], "text stays left of the anchor");
+}
+
+#[test]
+fn multiline_attrib_flag_without_payload_keeps_its_own_width_factor() {
+    for (h, v) in [(H::Left, V::Baseline), (H::Center, V::Baseline), (H::Right, V::Top)] {
+        let (mut single, mut multi) = flag_only("AB", h, v);
+        single.width_factor = 0.7;
+        multi.width_factor = 0.7;
+        multi.value = r"AB\PCD".into();
         let single = labels(EntityType::AttributeEntity(single));
         let multi = labels(EntityType::AttributeEntity(multi));
-        assert_eq!(run_texts(&multi), ["AB", "ABAB"], "{h:?}/{v:?}");
-        let (x1, x2) = (multi[0].anchor_world[0], multi[1].anchor_world[0]);
-        let width = match single[0].align_x {
-            a if a == 0.0 => 0.0,
-            a if a == 1.0 => x1 - x2,
-            _ => 2. * (x1 - x2),
-        };
-        let reference = x1 + f64::from(single[0].align_x) * width;
-        assert!(
-            (reference - single[0].anchor_world[0]).abs() < 1e-9,
-            "{h:?}/{v:?}: {reference} vs {}",
-            single[0].anchor_world[0]
-        );
-        if single[0].align_x > 0.0 {
-            assert!(width > 0.0, "{h:?}/{v:?}: lines share the anchor, not the left edge");
-        } else {
-            assert_eq!(x1, x2);
+        assert_eq!(run_texts(&multi), ["AB", "CD"], "{h:?}/{v:?}");
+        assert_eq!(single[0].width_factor, 0.7, "{h:?}/{v:?}");
+        for run in &multi {
+            assert!((run.width_factor - 0.7).abs() < 1e-6, "{h:?}/{v:?}: {}", run.width_factor);
         }
+    }
+    // A relative `\W` in the value still scales the ATTRIB's own factor.
+    let (_, mut multi) = flag_only("AB", H::Left, V::Baseline);
+    multi.width_factor = 0.7;
+    multi.value = r"AB\P\W2x;CD".into();
+    let multi = labels(EntityType::AttributeEntity(multi));
+    assert_eq!(run_texts(&multi), ["AB", "CD"]);
+    assert!((multi[0].width_factor - 0.7).abs() < 1e-6);
+    assert!((multi[1].width_factor - 1.4).abs() < 1e-6);
+}
+
+#[test]
+fn multiline_attrib_flag_without_payload_keeps_the_aligned_and_fit_span() {
+    // AutoCAD has no Aligned/Fit multiline attribute: such a record keeps the
+    // single-line text stretched from the insertion point to the alignment point.
+    for h in [H::Aligned, H::Fit] {
+        let (single, multi) = flag_only("AB", h, V::Baseline);
+        let single = labels(EntityType::AttributeEntity(single));
+        let multi = labels(EntityType::AttributeEntity(multi));
+        assert_eq!(multi.len(), 1, "{h:?}");
+        let (s, m) = (&single[0], &multi[0]);
+        assert_eq!(m.text, s.text, "{h:?}");
+        assert_eq!(m.anchor_world, s.anchor_world, "{h:?}");
+        assert_eq!(m.width_factor, s.width_factor, "{h:?}");
+        assert_eq!(m.height_world, s.height_world, "{h:?}");
+        assert_eq!(m.rotation_rad, s.rotation_rad, "{h:?}");
+        assert_eq!((m.align_x, m.align_y), (s.align_x, s.align_y), "{h:?}");
     }
 }
