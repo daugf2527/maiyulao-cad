@@ -61,7 +61,6 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -731,26 +730,14 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
-/// The polyline without the frame of its spline fit (vertex flag 16), which AutoCAD hides
-/// (`SPLFRAME` 0). Kept as it is when the frame is all there is.
-fn without_spline_frame(p: &acadrust::entities::Polyline2D) -> Cow<'_, acadrust::entities::Polyline2D> {
-    let frame = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let fitted = p.vertices.iter().filter(|v| v.flags.bits() & frame == 0).count();
-    if fitted == p.vertices.len() || fitted < 2 {
-        return Cow::Borrowed(p);
-    }
-    let mut shown = p.clone();
-    shown.vertices.retain(|v| v.flags.bits() & frame == 0);
-    Cow::Owned(shown)
-}
-
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
 fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
-    for v in &p.vertices {
+    // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
+    for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
         let (start, end) = if v.start_width == 0.0 && v.end_width == 0.0 {
             (p.start_width, p.end_width)
         } else {
@@ -4059,7 +4046,6 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let p = &*without_spline_frame(p);
                 if let Some(lp) = polyline2d_wide_view(p) {
                     let wide = EntityType::LwPolyline(lp);
                     let sub = EmitCtx {

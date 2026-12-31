@@ -765,23 +765,10 @@ fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    let ctrl_bit = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let mut pts = Vec::with_capacity(p2.vertices.len());
-    let mut bulges = Vec::with_capacity(p2.vertices.len());
-    for v in &p2.vertices {
-        if v.flags.bits() & ctrl_bit != 0 {
-            continue;
-        }
-        pts.push([sign * v.location.x, v.location.y]);
-        bulges.push(sign * v.bulge);
-    }
-    if pts.is_empty() {
-        for v in &p2.vertices {
-            pts.push([sign * v.location.x, v.location.y]);
-            bulges.push(sign * v.bulge);
-        }
-    }
-    (pts, bulges)
+    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+        .iter()
+        .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
+        .unzip()
 }
 
 fn bulge_polyline_json(

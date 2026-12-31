@@ -2,9 +2,11 @@ use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment}
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
 use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
+use cad_kernel::entity_geom::polyline::polyline3d_curve;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
@@ -1206,10 +1208,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
                     .map(|[x, y]| (x, y)),
             )
         }
-        EntityType::Polyline3D(p) if !is_identity_world => point_bounds(
-            p.vertices
-                .iter()
-                .map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
+        // `bounding_box()` below counts a spline frame, so such a polyline is read here too.
+        EntityType::Polyline3D(p) if !is_identity_world || matches!(polyline3d_curve(p), Cow::Owned(_)) => point_bounds(
+            polyline3d_curve(p).iter().map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
         ),
         EntityType::Polyline(p) if !is_identity_world => point_bounds(
             p.vertices

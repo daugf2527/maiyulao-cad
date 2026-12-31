@@ -2324,7 +2324,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                             f64::NEG_INFINITY,
                             f64::NEG_INFINITY,
                         );
-                        for v in &p2.vertices {
+                        for v in cad_kernel::entity_geom::polyline::polyline2d_curve(p2).iter() {
                             let w = Mat4::IDENTITY.apply_ocs_xy(
                                 p2.normal,
                                 v.location.x,
