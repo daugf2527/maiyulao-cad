@@ -228,6 +228,8 @@ fn definition_graph_decides_direct_references_in_every_track() {
             assert_eq!(row.block_name, name);
             assert_eq!(row.canonical_block.as_deref(), canonical, "{raw}");
             assert_eq!(row.is_dynamic_block, dynamic, "{raw}");
+            // The definition export of the block the row names gives the same answer.
+            assert_eq!(exported_is_dynamic(doc, name), Some(dynamic), "{raw}");
         }
 
         let scope = QuantityScope {
@@ -566,6 +568,27 @@ fn unresolvable_inserts_resolve_to_nothing_in_every_entry_point() {
     assert!(cad_enablers::extract_all_dynamic_blocks(&doc).is_empty());
 }
 
+/// An evaluation graph reachable only through its owner, as a DWG record can
+/// arrive without its extension-dictionary handle.
+fn owner_only_graph(doc: &mut CadDocument, definition: Handle) {
+    let root = doc.allocate_handle();
+    let node = doc.allocate_handle();
+    let mut dict = Dictionary::new();
+    dict.handle = root;
+    dict.owner = definition;
+    dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+    doc.objects.insert(root, ObjectType::Dictionary(dict));
+    doc.objects.insert(
+        node,
+        ObjectType::DynamicBlock(DynamicBlockObject {
+            handle: node,
+            owner: root,
+            data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+            ..Default::default()
+        }),
+    );
+}
+
 #[test]
 fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
     fn add_record(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
@@ -575,27 +598,6 @@ fn resolved_insert_hands_on_the_graph_its_definition_was_decided_by() {
         let handle = record.handle;
         doc.block_records.add(record).unwrap();
         handle
-    }
-
-    /// An evaluation graph reachable only through its owner, as a DWG record can
-    /// arrive without its extension-dictionary handle.
-    fn owner_only_graph(doc: &mut CadDocument, definition: Handle) {
-        let root = doc.allocate_handle();
-        let node = doc.allocate_handle();
-        let mut dict = Dictionary::new();
-        dict.handle = root;
-        dict.owner = definition;
-        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
-        doc.objects.insert(root, ObjectType::Dictionary(dict));
-        doc.objects.insert(
-            node,
-            ObjectType::DynamicBlock(DynamicBlockObject {
-                handle: node,
-                owner: root,
-                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
-                ..Default::default()
-            }),
-        );
     }
 
     fn graph_ptr(graph: Option<&BlockEvaluationGraph>) -> Option<*const BlockEvaluationGraph> {
@@ -986,4 +988,72 @@ fn record_link_fallback_keeps_static_dxf_blocks_static_and_sibling_links() {
     let info = cad_enablers::extract_dynamic_block_instance(&doc, sibling);
     assert!(info.is_dynamic);
     assert_eq!(info.canonical_block_name, "Parent");
+}
+
+/// `is_dynamic_block` of the definition export (`block_defs`) for record `name`.
+fn exported_is_dynamic(doc: &CadDocument, name: &str) -> Option<bool> {
+    crate::block_defs::extract_referenced_block_definitions(doc, &[name.to_owned()])
+        .into_iter()
+        .find(|def| def.name == name)
+        .map(|def| def.is_dynamic_block)
+}
+
+#[test]
+fn block_definition_export_agrees_with_an_owner_only_graph() {
+    for dwg in [true, false] {
+        let mut doc = CadDocument::new();
+        if dwg {
+            doc.dwg_source_version = Some(DxfVersion::AC1032);
+        }
+        let mut handles = Vec::new();
+        for (name, anonymous) in [("Parent", false), ("*U7", true), ("Bench", false)] {
+            let mut record = BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            record.flags.anonymous = anonymous;
+            handles.push(record.handle);
+            doc.block_records.add(record).unwrap();
+        }
+        let (parent, bench) = (handles[0], handles[2]);
+        owner_only_graph(&mut doc, parent);
+        for (name, x) in [("Parent", 0.0), ("*U7", 10.0), ("Bench", 20.0)] {
+            let mut insert = Insert::new(name, Vector3::new(x, 0.0, 0.0));
+            if name == "*U7" {
+                let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+                tag.add_value(XDataValue::Handle(parent));
+                insert.common.extended_data.add_record(tag);
+            }
+            doc.add_entity(EntityType::Insert(insert)).unwrap();
+        }
+        // The defect: the native test misses a DWG record's owner-only dictionary.
+        if dwg {
+            assert!(!doc.is_dynamic_block(parent));
+        }
+        assert!(cad_kernel::dynamic_evaluation_graph(&doc, parent, None).is_some());
+        assert!(cad_kernel::dynamic_evaluation_graph(&doc, bench, None).is_none());
+
+        // Positive: both INSERTs resolve to Parent in the scene, and the export of
+        // Parent says it is dynamic, in DWG and DXF alike.
+        let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).unwrap();
+        for raw in ["Parent", "*U7"] {
+            let row = scene
+                .block_instances
+                .iter()
+                .find(|row| row.raw_block_name == raw)
+                .unwrap();
+            assert_eq!(row.canonical_block.as_deref(), Some("Parent"), "{raw} dwg={dwg}");
+            assert!(row.is_dynamic_block, "{raw} dwg={dwg}");
+        }
+        assert_eq!(exported_is_dynamic(&doc, "Parent"), Some(true), "dwg={dwg}");
+        // Negative: the static block and the evaluated *U record (no graph of its
+        // own) stay static in the export, and an unknown name exports nothing.
+        let row = scene
+            .block_instances
+            .iter()
+            .find(|row| row.raw_block_name == "Bench")
+            .unwrap();
+        assert!(!row.is_dynamic_block);
+        assert_eq!(exported_is_dynamic(&doc, "Bench"), Some(false), "dwg={dwg}");
+        assert_eq!(exported_is_dynamic(&doc, "*U7"), Some(false), "dwg={dwg}");
+        assert_eq!(exported_is_dynamic(&doc, "Missing"), None, "dwg={dwg}");
+    }
 }

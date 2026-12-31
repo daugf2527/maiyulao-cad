@@ -362,7 +362,10 @@ fn collect_block_def_postorder(
         handle_hex: format!("{:X}", br.handle.value()),
         base_point: [br.base_point.x, br.base_point.y],
         is_anonymous: br.is_anonymous(),
-        is_dynamic_block: doc.is_dynamic_block(br.handle),
+        // The graph test, not `CadDocument::is_dynamic_block`: a DWG record whose
+        // dictionary is found only by its owner is dynamic here as in scene, stats,
+        // inspect and the dynamic-block extraction.
+        is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, None).is_some(),
         entity_count: br.entity_handles.len(),
         attdefs,
         entities,
