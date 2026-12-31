@@ -83,3 +83,47 @@ fn audit_spec_flag_is_opt_in_and_reports_dxf_violations() {
         assert!(plain.get("spec_audit").is_none());
     }
 }
+
+/// A misused `spec` must reach every caller as the same INVALID_ARGS the CLI reports,
+/// while the project audit that never asked for it keeps working.
+#[test]
+fn audit_spec_misuse_is_invalid_args_on_cli_and_js() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let dxf = dir.path().join("one.dxf");
+    std::fs::write(
+        &dxf,
+        "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n0\nENDSEC\n0\nEOF\n",
+    )
+    .expect("write dxf");
+    let root = dir.path().to_str().expect("utf8 dir");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+        .args(["audit", root, "--spec", "--json"])
+        .output()
+        .expect("run maiyulao-cad audit");
+    assert!(!out.status.success(), "directory --spec must fail");
+    let err: Value = serde_json::from_slice(&out.stdout).expect("error json");
+    assert_eq!(err["error_code"], "INVALID_ARGS", "{err}");
+
+    let js = run_audit(&[
+        "eval", "--workspace", root, "--code",
+        r#"const msg = (f) => { try { f(); return null; } catch (e) { return String(e.message); } };
+           const project = cad.audit(".", {spec: false});
+           return [msg(() => cad.audit("one.dxf", {spec: "true"})),
+                   msg(() => cad.audit("one.dxf", {spec: 1})),
+                   msg(() => cad.open("one.dxf").audit({spec: "yes"})),
+                   msg(() => cad.audit(".", {spec: true})),
+                   "spec_audit" in project,
+                   "spec_audit" in cad.audit("one.dxf", {spec: null})];"#,
+    ]);
+    let got = js["result"].as_array().expect("JS results");
+    assert_eq!(got.len(), 6, "{js}");
+    for (i, case) in got[..4].iter().enumerate() {
+        let message = case.as_str().unwrap_or_else(|| panic!("case {i} was accepted: {js}"));
+        assert!(message.starts_with("InvalidArgs: audit: spec "), "case {i}: {message}");
+        let classified = _rust_core::error_classify::classify_error_message(message);
+        assert_eq!(classified.code, "INVALID_ARGS", "case {i}: {message}");
+    }
+    assert_eq!(got[4], Value::Bool(false), "{js}");
+    assert_eq!(got[5], Value::Bool(false), "{js}");
+}
