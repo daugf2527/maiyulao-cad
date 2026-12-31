@@ -586,73 +586,26 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
     false
 }
 
-/// Whether `s` is, in full, one DIMALT conversion: a bare number (DIMDSEP `.`
-/// or `,`), or a length the shared metric/imperial parsers consume whole
-/// (DIMAPOST unit suffix such as `2743 mm`). Anything left over (`2 PLACES`,
-/// `2026 REV`, `3 TYP`) makes it a note, not a conversion, so the label must
-/// not be split.
-fn is_alternate_unit_segment(s: &str) -> bool {
-    let s = s.trim();
-    if s.is_empty() {
-        // `[]`: DIMAPOST brackets with the conversion suppressed.
-        return true;
-    }
-    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    is_bare_alternate_number(s)
-        || parse_metric_length_to_mm(s).is_some()
-        || parse_imperial_feet_inches_to_inches(s).is_some()
-}
-
-/// A bare DIMALT number: a decimal with DIMDSEP `.` or `,`, or the same value
-/// written with digit grouping (`30,480.0`, `30.480,0`). Grouping is accepted
-/// only in strict three-digit groups so `1,2,3` or `30,48.0` stay notes.
-fn is_bare_alternate_number(s: &str) -> bool {
-    let finite = |t: &str| t.parse::<f64>().is_ok_and(f64::is_finite);
-    if finite(s) || finite(&s.replacen(',', ".", 1)) {
-        return true;
-    }
-    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-    [(',', '.'), ('.', ',')].into_iter().any(|(group, decimal)| {
-        let (int, frac) = match s.split_once(decimal) {
-            Some((int, frac)) => (int, Some(frac)),
-            None => (s, None),
-        };
-        let mut groups = int.split(group);
-        let lead_ok = groups.next().is_some_and(|g| digits(g) && g.len() <= 3);
-        let rest: Vec<&str> = groups.collect();
-        lead_ok
-            && !rest.is_empty()
-            && rest.iter().all(|&g| g.len() == 3 && digits(g))
-            && frac.is_none_or(digits)
+/// The feet-inches value a dimension label opens with, in inches.
+///
+/// The displayed text may carry more after the measured value: a DIMALT
+/// conversion (`9'-0" [2743]`, `1-1/4"\P[33]`), a DIMPOST suffix
+/// (`9'-0" TYP [2743]`) or a note (`9'-0" [2743]\PTYP`, `9'-0" [2 PLACES]`).
+/// None of it changes the measured value, so the label is read by its longest
+/// leading run that ends at a foot or inch mark and that the shared imperial
+/// parser accepts whole. The trailing text is never classified, so a note is
+/// not mistaken for a conversion and a conversion need not look like a number;
+/// text that does not open with a feet-inches value (`2743 [9'-0"]`) is not
+/// read as one. The shared parser itself stays strict for its other callers.
+fn leading_imperial_inches(text: &str) -> Option<f64> {
+    let text = text.trim();
+    parse_imperial_feet_inches_to_inches(text).or_else(|| {
+        text.char_indices()
+            .filter(|&(_, c)| matches!(c, '\'' | '"' | '′' | '″'))
+            .map(|(i, c)| i + c.len_utf8())
+            .rev()
+            .find_map(|end| parse_imperial_feet_inches_to_inches(&text[..end]))
     })
-}
-
-// DIMALT appends a conversion to the displayed measurement. Keep the
-// shared imperial parser strict for callers outside dimension auditing.
-fn primary_dimension_text(text: &str) -> &str {
-    let bracketed = text.strip_suffix(']').and_then(|s| s.rsplit_once('['));
-    let Some((primary, alternate)) = bracketed
-        .or_else(|| text.rsplit_once(r"\P"))
-        .or_else(|| text.rsplit_once(r"\X"))
-        .or_else(|| text.rsplit_once('\n'))
-    else {
-        return text;
-    };
-    if !is_alternate_unit_segment(alternate) {
-        return text;
-    }
-    // A bracketed alternate may itself be on a separate line.
-    let primary = primary.trim_end();
-    let primary = primary
-        .strip_suffix(r"\P")
-        .or_else(|| primary.strip_suffix(r"\X"))
-        .unwrap_or(primary)
-        .trim_end();
-    if primary.ends_with(['\'', '"', '′', '″']) {
-        primary
-    } else {
-        text
-    }
 }
 
 /// Parse an engineering dimension string into its physical numeric value in drawing units:
@@ -660,10 +613,12 @@ fn primary_dimension_text(text: &str) -> &str {
 ///    verifying `|N * P - L_total| / L_total <= 0.02` and returning `L_total`.
 /// 2. Parametric constraint equation: `varName = expr` (e.g. `bldDEPTH=50'-0"`, `bldWALL=6"`),
 ///    recursively evaluating the RHS.
-/// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`).
+/// 3. Imperial architectural feet-inches (`50'-0"` -> `600.0`, `12'-6 1/2"` -> `150.5`, `6"` -> `6.0`),
+///    read from the label's leading measurement so a DIMALT conversion, DIMPOST suffix or note
+///    after it (`9'-0" TYP [2743]` -> `108.0`) does not drop the label to its first digit.
 /// 4. Plain leading positive number (fallback).
 pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
-    let trimmed = primary_dimension_text(raw.trim());
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -673,7 +628,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
         let rhs_t = rhs.trim();
         // 1a. Equal-pitch product: `4x500=2000` / `4*500=2000` / `4×500=2000` / `4@500=2000`
         if let Some((n_val, p_val)) = parse_pitch_product(lhs_t) {
-            if let Some(total) = parse_imperial_feet_inches_to_inches(rhs_t)
+            if let Some(total) = leading_imperial_inches(rhs_t)
                 .or_else(|| parse_first_pos_number_simple(rhs_t))
             {
                 let expected = n_val * p_val;
@@ -688,7 +643,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
         {
-            if let Some(v) = parse_imperial_feet_inches_to_inches(rhs_t)
+            if let Some(v) = leading_imperial_inches(rhs_t)
                 .or_else(|| parse_first_pos_number_simple(rhs_t))
             {
                 return Some(v);
@@ -696,7 +651,7 @@ pub fn parse_dim_physical_value(raw: &str) -> Option<f64> {
         }
     }
     // 2. Imperial feet-inches expression directly (e.g. `12'-6"`, `50'-0"`, `6"`)
-    if let Some(v) = parse_imperial_feet_inches_to_inches(trimmed) {
+    if let Some(v) = leading_imperial_inches(trimmed) {
         if v > 0.0 {
             return Some(v);
         }
@@ -3703,12 +3658,12 @@ mod tests {
         ] {
             assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
         }
-        // Notes that merely start with a digit are not a DIMALT conversion:
-        // the whole segment must be consumed by number + unit.
+        // Whatever follows the leading feet-inches value is never classified, so
+        // a note, a DIMPOST suffix or a malformed conversion keeps the primary
+        // value instead of dropping the label to its first digit (9).
         for note in [
             r#"9'-0" [TYP]"#,
             r#"9'-0"\PSEE PLAN"#,
-            "2743 [108]",
             r#"9'-0" [2 PLACES]"#,
             r#"9'-0" [2026 REV]"#,
             r#"9'-0"\P3 TYP"#,
@@ -3718,15 +3673,42 @@ mod tests {
             r#"9'-0" [.]"#,
             r#"9'-0" [-]"#,
             r#"9'-0" [1/2]"#,
-            // Malformed grouping is not a conversion.
             r#"9'-0" [1,2,3]"#,
             r#"9'-0" [30,48.0]"#,
             r#"9'-0" [30,480,0.5.1]"#,
+            r#"9'-0" [1e5]"#,
+            // DIMPOST suffix before the conversion, remark after it.
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+            r#"9'-0" TYP"#,
+            r#"9' TYP"#,
+            r#"Depth=9'-0" TYP"#,
+            r#"3@3'-0"=9'-0" TYP [2743]"#,
+            // A DIMPOST suffix written without a space.
+            r#"9'-0"TYP"#,
         ] {
-            assert_eq!(primary_dimension_text(note), note);
+            assert_eq!(parse_dim_physical_value(note), Some(108.0), "{note}");
         }
-        for note in [r#"9'-0" [2 PLACES]"#, r#"9'-0" [2026 REV]"#, r#"9'-0"\P3 TYP"#] {
-            assert_ne!(parse_dim_physical_value(note), Some(108.0), "{note}");
+        // The longest leading measurement wins, not the first foot or inch mark.
+        for (shown, expected) in [
+            (r#"12'-6 1/2" TYP"#, 150.5),
+            (r#"9' 6" TYP [2896]"#, 114.0),
+            (r#"9'-6" TYP 2""#, 114.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        // Only a label that opens with a feet-inches value is read as one: an
+        // imperial conversion or a quoted note after a metric primary is not.
+        for (shown, expected) in [
+            ("2743 [108]", 2743.0),
+            (r#"2743 [9'-0" TYP]"#, 2743.0),
+            (r#"2743 [1e5]"#, 2743.0),
+            (r#""A" 2743"#, 2743.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        for not_imperial in ["2743 [108]", r#"2743 [9'-0"]"#, r#""A" 2743"#, "2743"] {
+            assert_eq!(leading_imperial_inches(not_imperial), None, "{not_imperial}");
         }
     }
 

@@ -6398,10 +6398,17 @@ mod tests {
         let metric = [dim("2000", 40.0), dim("1500", 30.0), dim("%%c20", 0.4)];
         let refs: Vec<&DimItem> = metric.iter().collect();
         assert_eq!(infer_subview_scale(&refs), Some(50.0));
-        // A digit-led note is not split, so it still reads its leading number.
-        let note = [dim(r#"9'-0" [2 PLACES]"#, 108.0)];
-        let refs: Vec<&DimItem> = note.iter().collect();
-        assert_ne!(infer_subview_scale(&refs), Some(1.0));
+        // A note or DIMPOST suffix around the conversion does not drop the
+        // label to its first digit (9 / 108 would snap to 0.08, not 1:1).
+        for shown in [
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+        ] {
+            let note = [dim(shown, 108.0)];
+            let refs: Vec<&DimItem> = note.iter().collect();
+            assert_eq!(infer_subview_scale(&refs), Some(1.0), "{shown}");
+        }
     }
 
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {
