@@ -23,9 +23,9 @@ use cad_enablers::{
     evaluate_annotative_visibility_and_transform, evaluate_diesel_expression,
     evaluate_document_fields, extract_dynamic_block_instance,
     extract_dynamic_blocks_from_entities, extract_underlays_and_gis, group_dynamic_bom_variants,
-    group_dynamic_bom_variants_from_entities, inspect_vertical_classes,
-    merge_legacy_multiline_attribs, run_db_integrity_audit, run_smart_block_count,
-    DynamicParamValue, EnablerFieldContext,
+    group_dynamic_bom_variants_from_entities, group_dynamic_bom_variants_from_instances,
+    inspect_vertical_classes, merge_legacy_multiline_attribs, run_db_integrity_audit,
+    run_smart_block_count, DynamicParamValue, EnablerFieldContext,
 };
 
 /// Build a dynamic block definition (`DOOR_DYN`) with:
@@ -364,6 +364,9 @@ fn bom_ignores_point_grips_but_retains_xy_dimensions() {
         let info = extract_dynamic_block_instance(&doc, insert);
         assert_eq!(info.parameters["Grip X"], DynamicParamValue::Real(x));
         assert_eq!(info.parameters["Grip Y"], DynamicParamValue::Real(-x));
+        // The instance itself records which keys are grips; Size X/Y are XY dimensions.
+        let grips: Vec<&str> = info.point_grip_parameters.iter().map(String::as_str).collect();
+        assert_eq!(grips, ["Grip X", "Grip Y"]);
     }
 
     let variants = group_dynamic_bom_variants(&doc);
@@ -375,6 +378,47 @@ fn bom_ignores_point_grips_but_retains_xy_dimensions() {
     assert_eq!(keys["Size Y"], DynamicParamValue::Real(70.0));
     assert!(!keys.contains_key("Grip X") && !keys.contains_key("Grip Y"));
     assert!(!pair.variant_signature.contains("Grip"));
+
+    // `inspect` groups the instances it already extracted, without the document:
+    // that path must split exactly as the document path does.
+    let instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    assert_eq!(group_dynamic_bom_variants_from_instances(&instances), variants);
+
+    // Instances that went through JSON keep their grip names and group the same way.
+    let json = serde_json::to_value(&instances).unwrap();
+    assert_eq!(json[0]["point_grip_parameters"], serde_json::json!(["Grip X", "Grip Y"]));
+    let decoded: Vec<cad_enablers::DynamicBlockInstanceInfo> =
+        serde_json::from_value(json).unwrap();
+    assert_eq!(group_dynamic_bom_variants_from_instances(&decoded), variants);
+}
+
+#[test]
+fn bom_from_instances_reads_grip_names_from_the_instances() {
+    let (doc, first, second, third) = build_dynamic_door_doc();
+    let mut instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    assert_eq!(instances.len(), 3);
+
+    // Without the grip record the grip coordinates are ordinary keys again, so the
+    // two 900 doors whose grips sit at X=10 and X=20 fall into separate variants.
+    for info in &mut instances {
+        info.point_grip_parameters.clear();
+    }
+    let variants = group_dynamic_bom_variants_from_instances(&instances);
+    assert_eq!(variants.len(), 3);
+    assert!(variants.iter().all(|v| v.count == 1));
+    let handle_of = |h: Handle| format!("{:X}", h.value());
+    for (handle, x) in [(first, 10.0), (second, 20.0), (third, 10.0)] {
+        let variant = variants.iter().find(|v| v.insert_handles == [handle_of(handle)]).unwrap();
+        assert_eq!(variant.key_dimensional_params["Grip X"], DynamicParamValue::Real(x));
+    }
+
+    // An empty grip record is left out of the JSON, so drawings without point
+    // parameters keep their previous `dynamic_blocks` output.
+    let json = serde_json::to_value(&instances[0]).unwrap();
+    assert!(json.get("point_grip_parameters").is_none());
+    let decoded: cad_enablers::DynamicBlockInstanceInfo = serde_json::from_value(json).unwrap();
+    assert!(decoded.point_grip_parameters.is_empty());
+    assert!(group_dynamic_bom_variants_from_instances(&[]).is_empty());
 }
 
 #[test]
@@ -389,7 +433,13 @@ fn bom_keeps_a_dimension_that_overwrites_a_same_named_grip() {
             size.x_label = "Grip X".into();
         }
     }
+    let instances = cad_enablers::extract_all_dynamic_blocks(&doc);
+    for info in &instances {
+        let grips: Vec<&str> = info.point_grip_parameters.iter().map(String::as_str).collect();
+        assert_eq!(grips, ["Grip Y"]);
+    }
     let variants = group_dynamic_bom_variants(&doc);
+    assert_eq!(group_dynamic_bom_variants_from_instances(&instances), variants);
     assert_eq!(variants.len(), 2);
     for variant in variants {
         assert_eq!(variant.key_dimensional_params["Grip X"], DynamicParamValue::Real(40.0));

@@ -7,8 +7,9 @@
 //! `BlockAlignmentParameter`, `BlockLookupParameter`, `BlockLookupAction`,
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use acadrust::document::DynamicBlockProperty;
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
     BlockEvalValue, BlockEvaluationGraph, BlockLookupAction, BlockLookupParameter,
@@ -155,13 +156,13 @@ pub fn extract_dynamic_block_instance(
     }
 
     // 2. Apply authoritative values from `CadDocument::dynamic_block_properties`
-    for prop in upstream_props {
+    for prop in &upstream_props {
         let is_flip = flip_handles.contains_key(&prop.parameter_handle);
         let typed = if is_flip {
             match prop.value {
                 BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
                 BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
-                other => param_value_from_eval(&other),
+                ref other => param_value_from_eval(other),
             }
         } else {
             param_value_from_eval(&prop.value)
@@ -188,7 +189,7 @@ pub fn extract_dynamic_block_instance(
         }
         handle_values.insert(prop.parameter_handle, typed.clone());
         if !prop.name.is_empty() {
-            parameters.insert(prop.name, typed);
+            parameters.insert(prop.name.clone(), typed);
         }
     }
 
@@ -262,10 +263,43 @@ pub fn extract_dynamic_block_instance(
         has_purge_preventer,
         visibility_state,
         available_visibility_states,
+        point_grip_parameters: point_grip_names(doc, &upstream_props, &parameters),
         parameters,
         lookup_matches,
         attributes,
     }
+}
+
+/// Names in `parameters` that hold a `BlockPointParameter` grip coordinate: where the
+/// grip sits on this instance, not a dimension of the block. The last property of a
+/// name wins in `parameters`, so that property's source decides; a lookup or
+/// properties table can then replace a grip with a same-named text value, so only a
+/// name that still holds the grip's coordinate is a grip.
+fn point_grip_names(
+    doc: &CadDocument,
+    properties: &[DynamicBlockProperty],
+    parameters: &BTreeMap<String, DynamicParamValue>,
+) -> BTreeSet<String> {
+    let mut grips: HashSet<&str> = HashSet::new();
+    for prop in properties.iter().filter(|p| !p.name.is_empty()) {
+        let is_point = matches!(
+            doc.objects.get(&prop.parameter_handle),
+            Some(ObjectType::DynamicBlock(DynamicBlockObject {
+                data: DynamicBlockData::PointParameter(_),
+                ..
+            }))
+        );
+        if is_point {
+            grips.insert(prop.name.as_str());
+        } else {
+            grips.remove(prop.name.as_str());
+        }
+    }
+    grips
+        .into_iter()
+        .filter(|name| matches!(parameters.get(*name), Some(DynamicParamValue::Real(_))))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Extract dynamic block info for genuinely dynamic `INSERT` entities in the provided
@@ -287,54 +321,28 @@ pub fn extract_all_dynamic_blocks(doc: &CadDocument) -> Vec<DynamicBlockInstance
     extract_dynamic_blocks_from_entities(doc, doc.model_space_entities())
 }
 
-// The definition fixes the property names and their source handles. INSERT caches
-// only supply values. Ask acadrust once per definition for this metadata rather
-// than guessing from localized labels or dropping real XY dimensions as well.
-fn point_property_names(doc: &CadDocument, definition: Handle) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let Ok(properties) = doc.dynamic_block_properties(definition, None) else {
-        // If the source cannot be established, keep every existing BOM key.
-        return names;
-    };
-    for prop in properties {
-        if matches!(
-            doc.objects.get(&prop.parameter_handle),
-            Some(ObjectType::DynamicBlock(DynamicBlockObject {
-                data: DynamicBlockData::PointParameter(_),
-                ..
-            }))
-        ) {
-            names.insert(prop.name);
-        } else {
-            // The last property wins in the instance parameter map.
-            names.remove(&prop.name);
-        }
-    }
-    names
-}
-
 /// Group `INSERT` entities from an arbitrary entity iterator (ModelSpace or PaperSpace layout)
 /// into distinct BOM variants keyed by `(canonical_block_name, visibility_state, key_dimensional_params)`.
 pub fn group_dynamic_bom_variants_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_instances(&extract_dynamic_blocks_from_entities(doc, entities))
+}
+
+/// Group instances already extracted by [`extract_dynamic_blocks_from_entities`] into
+/// BOM variants, so a caller that needs both the instances and their variants extracts
+/// the drawing once.
+pub fn group_dynamic_bom_variants_from_instances(
+    instances: &[DynamicBlockInstanceInfo],
+) -> Vec<DynamicBomVariant> {
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    let mut point_names = HashMap::new();
-    for info in extract_dynamic_blocks_from_entities(doc, entities) {
-        let grips = info
-            .definition_handle
-            .as_deref()
-            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-            .map(Handle::new)
-            .map(|h| point_names.entry(h).or_insert_with(|| point_property_names(doc, h)));
+    for info in instances {
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
-            // A lookup or properties table can replace a grip with a same-named text value.
-            if matches!(v, DynamicParamValue::Real(_))
-                && grips.as_ref().is_some_and(|names| names.contains(k))
-            {
+            // A grip coordinate places this instance's grip; it is not a dimension.
+            if info.point_grip_parameters.contains(k) {
                 continue;
             }
             // Skip visibility parameter itself (represented in visibility_state) and None.
@@ -379,7 +387,7 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
                 insert_handles: Vec::new(),
             });
         entry.count += 1;
-        entry.insert_handles.push(info.insert_handle);
+        entry.insert_handles.push(info.insert_handle.clone());
     }
 
     grouped.into_values().collect()
