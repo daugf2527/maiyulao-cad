@@ -16,7 +16,6 @@ use crate::rich_ir::{
 pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -100,49 +99,26 @@ impl SvgViewport {
     }
 }
 
-struct LabelClipper<'a> {
+/// Pixel-space view of [`crate::render::ClipChainCuller`]: `--labels-json`, SVG `<text>` and
+/// the web binary's text records keep or drop text by the same clip polygons (#1426).
+pub(crate) struct LabelClipper<'a> {
     vp: &'a SvgViewport,
-    regions: &'a [ClipRegion],
-    projected: Vec<OnceCell<Vec<(f64, f64)>>>,
+    chain: crate::render::ClipChainCuller<'a>,
 }
 
 impl<'a> LabelClipper<'a> {
-    fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
-        Self {
-            vp,
-            regions,
-            projected: (0..regions.len()).map(|_| OnceCell::new()).collect(),
-        }
+    pub(crate) fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
+        Self { vp, chain: crate::render::ClipChainCuller::new(regions) }
     }
 
-    /// Intersect the estimated text box with each positive clip polygon, not with
-    /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
-    /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
-    fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
-        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
-            let reg = &self.regions[id as usize];
-            if reg.inverted || reg.polygon_world.len() < 3 {
-                continue;
-            }
-            let polygon = self.projected[id as usize].get_or_init(|| {
-                reg.polygon_world
-                    .iter()
-                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                    .collect()
-            });
-            let intersection = crate::render::intersect_polygon_rect_f64(polygon, bbox);
-            if intersection.len() < 3 {
-                return None;
-            }
-            bbox = intersection.iter().fold(
-                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-            );
-            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
-                return None;
-            }
-        }
-        Some(bbox)
+    /// The estimated text box narrowed to its clip chain, or `None` when it lies outside.
+    fn clipped_bounds(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        self.chain.clipped_bounds(bbox, clip_id, |x, y| self.vp.to_px_f64(x, y))
+    }
+
+    /// Whether page-limited text run bounds reach the visible part of their clip chain.
+    pub(crate) fn keeps_run(&self, run: tiny_skia::Rect, clip_id: Option<u32>) -> bool {
+        self.chain.keeps_run(run, clip_id, |x, y| self.vp.to_px_f64(x, y))
     }
 }
 
@@ -1084,6 +1060,7 @@ struct SvgEmitter<'a> {
     open_stroke: Option<(String, String)>,
     elements_written: usize,
     text_elements: usize,
+    text_clip: LabelClipper<'a>,
 }
 
 impl<'a> SvgEmitter<'a> {
@@ -1158,6 +1135,7 @@ impl<'a> SvgEmitter<'a> {
             open_stroke: None,
             elements_written: 0,
             text_elements: 0,
+            text_clip: LabelClipper::new(vp, &ir.clips),
         }
     }
 
@@ -1659,10 +1637,11 @@ impl<'a> SvgEmitter<'a> {
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else {
             return;
         };
-        if crate::rich_ir::text_layout::run_bounds(
+        // A clip-path only hides text; viewers would still search and extract it (#1426).
+        if !crate::rich_ir::text_layout::run_bounds(
             (bx as f32, by as f32), advance as f32, px_h as f32, (align_x, align_y),
             if eff_rot_deg.abs() > 0.5 { eff_rot_deg as f32 } else { 0. }, 2. * px_h as f32,
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        ).and_then(|r| r.intersect(&page)).is_some_and(|r| self.text_clip.keeps_run(r, clip_id)) {
             return;
         }
         let length = if advance > 0.0 && advance.is_finite() {

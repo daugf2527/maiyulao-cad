@@ -1340,6 +1340,69 @@ pub(crate) fn intersect_polygon_rect_f64(
     clip_polygon_with_margin_f64(ring, rect, 0.0)
 }
 
+/// Positive polygons of each primitive's clip chain, projected once into one output space.
+/// Normalization culls paper viewports with a deliberately loose box, so model text beyond a
+/// viewport edge still arrives carrying that viewport's clip. `--labels-json`, SVG, PDF and the
+/// web binary all ask this one question, and text entirely outside its clip is never written,
+/// rather than kept hidden but searchable (#1426). It stays a conservative box test, not a glyph
+/// coverage test: partly visible text is kept and the clip itself trims it.
+pub(crate) struct ClipChainCuller<'a> {
+    regions: &'a [crate::rich_ir::ClipRegion],
+    projected: Vec<std::cell::OnceCell<Vec<(f64, f64)>>>,
+}
+
+impl<'a> ClipChainCuller<'a> {
+    pub(crate) fn new(regions: &'a [crate::rich_ir::ClipRegion]) -> Self {
+        Self {
+            regions,
+            projected: (0..regions.len()).map(|_| std::cell::OnceCell::new()).collect(),
+        }
+    }
+
+    /// Intersect `bbox` with each positive clip polygon, not with its outer bounds: concave
+    /// viewport cutouts would otherwise keep invisible text. `project` maps world points into
+    /// the space of `bbox`, and must be the same mapping for every call on one culler.
+    pub(crate) fn clipped_bounds(
+        &self,
+        mut bbox: [f64; 4],
+        clip_id: Option<u32>,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Option<[f64; 4]> {
+        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
+            let reg = &self.regions[id as usize];
+            if reg.inverted || reg.polygon_world.len() < 3 {
+                continue;
+            }
+            let polygon = self.projected[id as usize]
+                .get_or_init(|| reg.polygon_world.iter().map(|p| project(p[0], p[1])).collect());
+            let intersection = intersect_polygon_rect_f64(polygon, bbox);
+            if intersection.len() < 3 {
+                return None;
+            }
+            bbox = intersection.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            );
+            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
+                return None;
+            }
+        }
+        Some(bbox)
+    }
+
+    /// Whether conservative text run bounds, already limited to the page, reach the
+    /// visible part of their clip chain.
+    pub(crate) fn keeps_run(
+        &self,
+        run: tiny_skia::Rect,
+        clip_id: Option<u32>,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> bool {
+        let bbox = [run.left(), run.top(), run.right(), run.bottom()].map(f64::from);
+        self.clipped_bounds(bbox, clip_id, project).is_some()
+    }
+}
+
 fn clip_polygon_with_margin_f64(
     ring: &[(f64, f64)],
     rect: [f64; 4],
@@ -5576,5 +5639,59 @@ mod tests {
         assert_eq!(mem_out.width, file_out.width);
         assert_eq!(mem_out.height, file_out.height);
         assert_eq!(mem_out.bbox, file_out.bbox);
+    }
+
+    fn clip(points: &[[f64; 2]], inverted: bool, parent_clip: Option<u32>) -> crate::rich_ir::ClipRegion {
+        crate::rich_ir::ClipRegion { polygon_world: points.to_vec(), inverted, parent_clip }
+    }
+
+    fn run(l: f32, t: f32, r: f32, b: f32) -> tiny_skia::Rect {
+        tiny_skia::Rect::from_ltrb(l, t, r, b).expect("valid run")
+    }
+
+    #[test]
+    fn clip_chain_culler_drops_text_only_when_it_misses_the_visible_clip() {
+        let same = |x: f64, y: f64| (x, y);
+        // An L-shaped viewport: the top-right quarter of its bounding box is cut away.
+        let concave = [[0., 0.], [200., 0.], [200., 100.], [100., 100.], [100., 200.], [0., 200.]];
+        let regions = [clip(&concave, false, None)];
+        let culler = ClipChainCuller::new(&regions);
+        assert!(culler.keeps_run(run(20., 20., 60., 30.), Some(0), same));
+        // Partly visible text is kept for the clip to trim, on a straight edge and at the notch.
+        assert!(culler.keeps_run(run(190., 20., 230., 30.), Some(0), same));
+        assert!(culler.keeps_run(run(80., 150., 130., 160.), Some(0), same));
+        // Wholly outside, past an edge or inside the notch of the bounding box (#1426).
+        assert!(!culler.keeps_run(run(230., 20., 280., 30.), Some(0), same));
+        assert!(!culler.keeps_run(run(20., -60., 60., -40.), Some(0), same));
+        assert!(!culler.keeps_run(run(120., 120., 160., 135.), Some(0), same));
+        // Unclipped text and an unknown clip id keep the old page-only behavior.
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), None, same));
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), Some(9), same));
+        assert_eq!(
+            culler.clipped_bounds([190., 20., 230., 30.], Some(0), same),
+            Some([190., 20., 200., 30.]),
+        );
+    }
+
+    #[test]
+    fn clip_chain_culler_follows_the_parent_chain_and_ignores_inverted_holes() {
+        let same = |x: f64, y: f64| (x, y);
+        let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
+        let regions = [
+            clip(&square(0., 10.), false, None),
+            clip(&square(5., 20.), false, Some(0)),
+            clip(&square(0., 10.), true, None),
+        ];
+        let culler = ClipChainCuller::new(&regions);
+        assert!(culler.keeps_run(run(6., 6., 8., 8.), Some(1), same));
+        // Inside the nested clip but outside its parent viewport.
+        assert!(!culler.keeps_run(run(12., 12., 15., 15.), Some(1), same));
+        // An inverted XCLIP hole stays a conservative keep; the clip path still hides it.
+        assert!(culler.keeps_run(run(2., 2., 4., 4.), Some(2), same));
+        // A projection maps world clips into the run's own output space.
+        let doubled = |x: f64, y: f64| (2. * x, 2. * y);
+        let scaled = ClipChainCuller::new(&regions);
+        assert!(scaled.keeps_run(run(14., 14., 16., 16.), Some(0), doubled));
+        assert!(!scaled.keeps_run(run(24., 24., 30., 30.), Some(0), doubled));
     }
 }

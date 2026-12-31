@@ -11,7 +11,7 @@ use crate::render::{
     resolve_linetype_dash_vector, LinetypeScaleCtx, PixelProjector, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{RichFillRule, RichPrimitive, StyleEntry};
-use crate::svg_labels::{prepare_rich_ir_for_svg_opts, PreparedWebRichIr, SvgExportMemOpts};
+use crate::svg_labels::{prepare_rich_ir_for_svg_opts, LabelClipper, PreparedWebRichIr, SvgExportMemOpts};
 use crate::CadError;
 
 const MAGIC: &[u8; 4] = b"CDRW";
@@ -192,6 +192,7 @@ struct DrawEncoder<'a> {
     epoch: u32,
     elements_written: usize,
     text_elements: usize,
+    text_clip: LabelClipper<'a>,
 }
 
 impl<'a> DrawEncoder<'a> {
@@ -222,6 +223,7 @@ impl<'a> DrawEncoder<'a> {
             epoch: 0,
             elements_written: 0,
             text_elements: 0,
+            text_clip: LabelClipper::new(&prep.vp, &prep.ir.clips),
         };
         enc.init_ir_clips();
         enc
@@ -564,9 +566,9 @@ impl<'a> DrawEncoder<'a> {
             * px_h * f64::from(crate::rich_ir::text_layout::horizontal_scale(p.width_factor));
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else { return; };
         let rot_f = if eff_rot.abs() > 0.5 { eff_rot as f32 } else { 0.0 };
-        if crate::rich_ir::text_layout::run_bounds(
+        if !crate::rich_ir::text_layout::run_bounds(
             (bx as f32, by as f32), advance as f32, px_h as f32, (p.align_x, p.align_y), rot_f, 2.0 * px_h as f32,
-        ).and_then(|r| r.intersect(&page)).is_none() { return; }
+        ).and_then(|r| r.intersect(&page)).is_some_and(|r| self.text_clip.keeps_run(r, e.clip_id)) { return; }
         let align_code = if p.align_x >= 0.75 { 2u16 } else if p.align_x >= 0.25 { 1u16 } else { 0u16 };
         let flags = align_code | if p.underlined { 4u16 } else { 0u16 };
         let (rx, ry_anchor) = self.to_rtc(bx, by);
