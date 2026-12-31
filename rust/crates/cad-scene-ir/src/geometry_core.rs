@@ -3710,7 +3710,8 @@ mod leaf_bbox_tests {
                         .expect(&case);
                     assert_eq!(corners, mtext, "{case}");
                     assert_eq!(attribute_corners_2d(&att, source), Some(corners), "{case}");
-                    let expected = shown.then(|| box_of_4(corners).expect("finite label"));
+                    // Identity world: the leaf box is the AABB of the laid-out corners.
+                    let expected = shown.then(|| aabb_of_4(&corners).expect("finite label"));
                     assert_eq!(bounds.expect(&case), expected, "{case}");
                 }
             }
