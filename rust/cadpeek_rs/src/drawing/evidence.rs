@@ -131,7 +131,7 @@ fn facts(e: &EntityType) -> Value {
                 v["area"] = json!(area);
             }
         }
-        EntityType::LwPolyline(_) | EntityType::Polyline2D(_) | EntityType::Spline(_) => {
+        EntityType::LwPolyline(_) | EntityType::Polyline2D(_) => {
             super::derive::pedit::facts(e, &mut v)
         }
         _ => {}

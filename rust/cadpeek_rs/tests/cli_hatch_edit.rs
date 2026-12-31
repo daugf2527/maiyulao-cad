@@ -1,8 +1,7 @@
 //! `set` on an existing HATCH: pattern, scale, angle, gradient and boundary (#818).
 #![cfg(feature = "cli")]
 
-use acadrust::entities::{BoundaryEdge, Hatch, HatchPatternType, Spline};
-use acadrust::types::Vector3;
+use acadrust::entities::{BoundaryEdge, Hatch, HatchPatternType};
 use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 use acadrust::{CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Handle};
 use serde_json::{json, Value};
@@ -870,51 +869,6 @@ fn an_operation_that_needs_a_detach_does_not_detach_a_hatch_whose_outline_keeps_
             );
             assert!(!hatch_at(&doc, b).is_associative, "{ext} {name}");
         }
-    }
-}
-
-/// The tolerance of a fit is only stored until a fit point changes. DXF alone keeps the control
-/// points a hatch outline needs beside the fit points.
-#[test]
-fn an_operation_that_needs_a_detach_does_not_detach_a_hatch_on_a_spline_given_a_tolerance() {
-    {
-        let ext = "dxf";
-        let dir = tempfile::tempdir().unwrap();
-        let (src, found) = ringed(dir.path(), ext, 1);
-        let [[b, ..]] = found[..] else {
-            panic!("one hatch")
-        };
-        let mut doc = read(&src);
-        let through = [[300., 0.], [400., 0.], [400., 100.], [300., 100.], [300., 0.]];
-        let points: Vec<Vector3> = through.iter().map(|&[x, y]| Vector3::new(x, y, 0.)).collect();
-        let mut spline = Spline::from_control_points(3, points.clone());
-        spline.fit_points = points;
-        spline.flags.closed = true;
-        let outline = doc.add_entity(EntityType::Spline(spline)).unwrap();
-        write(&doc, &src);
-        let fill = json!([{"op": "add", "type": "hatch", "layer": "0", "associative": true,
-            "pattern": "ANSI31", "refs": [hex(outline)]}]);
-        let src = edit(&src, "with_spline", fill);
-        let a = read(&src)
-            .entities()
-            .find_map(|e| match e {
-                EntityType::Hatch(h) if h.paths[0].boundary_handles == [outline] => {
-                    Some(h.common.handle)
-                }
-                _ => None,
-            })
-            .expect("a hatch on the spline");
-        let op = json!({"op": "set", "handle_hex": hex(outline), "fit_tolerance": 0.5});
-        let alone = json!({"op": "move", "handle_hex": hex(b), "etype": "HATCH", "delta": [5, 0]});
-        let (out, result) = run(&src, "tolerance", json!([op, alone]));
-        let report = ok(result)["degraded_reasons"].to_string();
-        assert!(
-            report.contains("association_detached_fallback(1)"),
-            "{ext}: {report}"
-        );
-        let doc = read(&out);
-        assert!(hatch_at(&doc, a).is_associative, "{ext}: detached too");
-        assert!(!hatch_at(&doc, b).is_associative, "{ext}");
     }
 }
 

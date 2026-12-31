@@ -700,7 +700,7 @@ fn bad_requests_leave_the_drawing_alone() {
             )]),
             "expected_old",
         ),
-        (json!([set(p, json!({"fit_tolerance": 1}))]), "do not apply"),
+        (json!([set(p, json!({"fit_tolerance": 1}))]), "SPLINE"),
         (json!([set(line, json!({"closed": true}))]), "require"),
         (
             json!([set(smoothed, json!({"closed": true}))]),
@@ -1398,5 +1398,32 @@ fn places_within_round_off_are_one_on_a_small_polyline_far_from_the_origin() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_spline_is_refused_with_the_reason() {
+    let mut doc = CadDocument::new();
+    let points = [[0., 0.], [20., 60.], [60., 80.], [100., 20.]];
+    let controls = points.map(|[x, y]| Vector3::new(x, y, 0.)).to_vec();
+    let spline = acadrust::entities::Spline::from_control_points(3, controls);
+    let h = doc.add_entity(EntityType::Spline(spline)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = save(dir.path(), doc, ("dwg", DxfVersion::AC1032));
+    for (fields, why) in [
+        (json!({"closed": true}), "require an LWPOLYLINE"),
+        (json!({"reverse": true}), "require an LWPOLYLINE"),
+        (
+            json!({"control_point_edits": [{"index": 0, "move": [1, 1]}]}),
+            "editing a SPLINE",
+        ),
+        (
+            json!({"fit_point_edits": [{"index": 0, "move": [1, 1]}]}),
+            "editing a SPLINE",
+        ),
+        (json!({"fit_tolerance": 1}), "editing a SPLINE"),
+        (json!({"to_polyline": true}), "editing a SPLINE"),
+    ] {
+        refused(&src, json!([set(h, fields)]), why);
     }
 }

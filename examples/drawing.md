@@ -212,7 +212,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline or a spline also takes shape fields, see [Edit a polyline or a spline](#edit-a-polyline-or-a-spline). |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline also takes shape fields, see [Edit a polyline](#edit-a-polyline). |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
@@ -298,23 +298,20 @@ of that size between ends, but no bend.
 Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
 `on_association: "preserve"`, which already keeps the first LINE.
 
-### Edit a polyline or a spline
+### Edit a polyline
 
-`set` edits an existing LWPOLYLINE, 2D POLYLINE or SPLINE in place, like PEDIT
-and SPLINEDIT. Points are `[x, y]` in the coordinates the object stores (for a
-polyline with normal `(0,0,-1)` X is mirrored). Point numbers count from 0 in the
-order before the operation, so an earlier operation in the same request
+`set` edits an existing LWPOLYLINE or 2D POLYLINE in place, like PEDIT. Points
+are `[x, y]` in the coordinates the object stores (for a polyline with normal
+`(0,0,-1)` X is mirrored). Point numbers count from 0 in the order before the
+operation, so an earlier operation in the same request
 changes what they name.
 
 | Field | Meaning |
 | --- | --- |
-| `closed` | Close (`true`) or open (`false`). Both kinds. |
-| `reverse` | `true` reverses the direction. Both kinds. |
-| `constant_width`, `plinegen` | Polyline: one width for all segments; linetype generation on or off. |
-| `vertex_edits` | Polyline: a list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
-| `fit_point_edits` | Fit spline: `{"index":n}` with `move`, `insert` or `remove`. |
-| `control_point_edits` | Spline: `{"index":n}` with `move` and/or `weight`. |
-| `fit_tolerance` | Fit spline: the stored tolerance. The curve still passes through the fit points. |
+| `closed` | Close (`true`) or open (`false`). |
+| `reverse` | `true` reverses the direction. |
+| `constant_width`, `plinegen` | One width for all segments; linetype generation on or off. |
+| `vertex_edits` | A list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
 
 ```json
 {"op":"set","handle_hex":"32","closed":true,"vertex_edits":[
@@ -325,38 +322,25 @@ changes what they name.
 
 ```js
 const tx = cad.open("plan.dwg").beginEdit();
-tx.set("41", { fit_point_edits: [{ index: 1, move: [50, 100] }] });
+tx.set("41", { vertex_edits: [{ index: 1, move: [50, 100] }] });
 tx.commit("edited.dwg");
 ```
 
 One operation moves first, then removes and inserts, then sets bulges and widths,
-then closes or opens, then reverses. Moves, widths, bulges, `closed` and
-`fit_tolerance` are final values: sending them again changes nothing. `insert`,
+then closes or opens, then reverses. Moves, widths, bulges and `closed` are
+final values: sending them again changes nothing. `insert`,
 `remove` and `reverse` act each time they are sent.
 
 A removed vertex leaves a straight segment with the outer widths of the two it
 joins. An inserted vertex divides a straight segment and its taper; on an arc
 segment, give the `bulge` of both parts (the insert entry and the vertex before
 it). An end vertex of an open polyline that is removed and replaced by an
-inserted one keeps the widths of the end segment. Closing a polyline or an open
-fit spline whose last point repeats the first drops the repeat
-(`removed_closing_vertex`); a `bulge` or `width` for that vertex is refused.
-A closed fit spline repeats its first point; numbers do not count the repeat.
-Control point edits drop the fit data of a spline (`fit_data_dropped`).
+inserted one keeps the widths of the end segment. Closing a polyline whose last
+point repeats the first drops the repeat (`removed_closing_vertex`); a `bulge`
+or `width` for that vertex is refused.
 
 A 2D POLYLINE whose vertices have no width of their own is drawn with its default
 widths; after an edit each vertex states its width and the defaults are cleared.
-
-A DXF stores a periodic spline as a clamped one with three more control points,
-and point numbers count what is stored. A periodic spline with weights in the
-periodic form of a DWG cannot be edited through its control points.
-
-`reverse` turns the stored spline round exactly. A change of fit points or
-closure computes a fit spline again from its fit points; if the stored curve was
-a different one (other parameterization, tolerance or weights), this is reported
-as `spline_refit_replaced_stored_curve` in `degraded_reasons`, and a strict edit
-refuses. Closing or opening is refused when it would lose uneven knots, and
-opening is refused when the ends would still meet.
 
 Layer, handle, draw order, elevation, thickness, normal and extended data stay.
 Widths and `plinegen` keep every link. A change of shape or direction moves an
@@ -364,7 +348,7 @@ associative hatch along where possible; a link that cannot follow, such as a
 dimension on a polyline, is detached and reported in `degraded_reasons`, and
 `commit(out, { strict: true })` refuses instead. Objects in blocks or on locked
 layers are refused, as are 3D polylines, meshes, the vertices of curve-fit or
-spline-fit polylines, PEDIT smoothing and conversion of a spline to a polyline.
+spline-fit polylines, PEDIT smoothing and any edit of a SPLINE.
 
 ### Split or rejoin an associated straight support
 

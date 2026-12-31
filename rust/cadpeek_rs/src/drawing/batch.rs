@@ -107,8 +107,6 @@ pub(super) struct Batch {
     pub endpoint_edit: Option<Handle>,
     pub sequence_cuts: BTreeSet<Handle>,
     pub geometry_kept: HashSet<Handle>,
-    /// What an operation could not keep. Reported as degraded; a strict edit refuses.
-    pub losses: Vec<String>,
     /// Texts that lost the link to a deleted LEADER.
     pub unlinked: BTreeSet<Handle>,
     /// The graphics that change layer with each DIMENSION, chosen at its first layer change.
@@ -200,12 +198,6 @@ impl Batch {
     /// Undo `reserve` for objects that were not added.
     pub fn give_back(&mut self, count: usize, weight: usize) {
         self.budget = self.budget.saturating_add(count.saturating_mul(weight.max(1)));
-    }
-    pub(super) fn refuse_losses(&self) -> Result<(), crate::CadError> {
-        if self.losses.is_empty() {
-            return Ok(());
-        }
-        Err(crate::CadError::lossy_write_refused(self.losses.join(", ")))
     }
     pub fn new() -> Self {
         Self {

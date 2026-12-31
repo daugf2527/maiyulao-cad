@@ -6,7 +6,7 @@ All notable changes to **卖鱼佬看图王 (Maiyulao CAD, `maiyulao-cad`)** are
 
 ### 新增
 
-- **原地编辑已有多段线和样条 (`#818`,PEDIT / SPLINEDIT 部分)**: 编辑操作 `set` 可按句柄修改 LWPOLYLINE、2D POLYLINE 和 SPLINE:闭合/打开、反向;多段线的统一宽度、分段宽度、凸度、插入/移动/删除顶点与 PLINEGEN(`vertex_edits`,凸度和宽度随各自线段);样条的拟合点(`fit_point_edits`)、控制点与权重(`control_point_edits`)和拟合公差。顶点编号从 0 起,按该操作执行前的顺序计数。反向精确翻转已存储的曲线;拟合样条重新拟合若替换了不同的已存储曲线,记入 `degraded_reasons`(`strict` 拒绝);会丢失不均匀节点的闭合/打开,以及打开后两端仍相接的情况,直接拒绝。修改控制点会丢弃拟合数据(`fit_data_dropped`)。关联填充和标注按现有规则跟随,或解除并在 `degraded_reasons` 中报告(`strict` 则拒绝)。不含 PEDIT 拟合/样条曲线平滑、三维多段线和样条转多段线。
+- **原地编辑已有多段线 (`#818`,PEDIT 部分)**: 编辑操作 `set` 可按句柄修改 LWPOLYLINE 和 2D POLYLINE:闭合/打开、反向、统一宽度、分段宽度、凸度、插入/移动/删除顶点与 PLINEGEN(`vertex_edits`,凸度和宽度随各自线段)。顶点编号从 0 起,按该操作执行前的顺序计数。顶点未带宽度、按默认宽度绘制的 2D POLYLINE,编辑后宽度写到各顶点上,画法不变。关联填充和标注按现有规则跟随,或解除并在 `degraded_reasons` 中报告(`strict` 则拒绝)。不含 PEDIT 拟合/样条曲线平滑、三维多段线和样条(SPLINE)编辑,这些请求会被明确拒绝。
 
 ### 修复
 
