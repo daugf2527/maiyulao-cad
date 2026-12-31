@@ -4759,10 +4759,10 @@ mod tests {
             for c in 0..cols {
                 let (x, y) = (c as f64 * bay, r as f64 * bay);
                 rect(&mut doc, x + t / 2., y + t / 2., x + bay - t / 2., y + bay - t / 2.);
-                doc.add_entity(EntityType::Text(
+                doc.add_entity(EntityType::Text(Box::new(
                     Text::with_value(format!("ROOM{r}{c}"), Vector3::new(x + bay / 2., y + bay / 2., 0.0))
                         .with_height(300.0),
-                ))
+                )))
                 .unwrap();
             }
         }
@@ -4802,7 +4802,7 @@ mod tests {
             label.horizontal_alignment = TextHorizontalAlignment::Center;
             label.vertical_alignment = TextVerticalAlignment::Middle;
             label.alignment_point = Some(junction);
-            doc.add_entity(EntityType::Text(label)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(label))).unwrap();
             let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
             assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
             assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");

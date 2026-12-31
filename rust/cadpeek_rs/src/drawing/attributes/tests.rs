@@ -512,7 +512,7 @@ fn attach_reflects_a_styled_value_by_its_styled_advance() {
         def.common.owner_handle = block.handle;
         def.text_style = "REBAR".into();
         doc.block_records.add(block).unwrap();
-        doc.add_entity(EntityType::AttributeDefinition(def)).unwrap();
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def))).unwrap();
         let mut ins = Insert::new("BAR", Vector3::new(20., 30., 0.)).with_scale(sx, 1., 1.);
         let values = Values::from([("NO".to_owned(), "%%13012@150".to_owned())]);
         attach(&mut doc, &mut ins, values).unwrap();

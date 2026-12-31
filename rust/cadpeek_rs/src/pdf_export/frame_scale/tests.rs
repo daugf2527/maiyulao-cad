@@ -347,7 +347,7 @@ fn whole_sheet(units: i16, view_heights: &[f64]) -> CadDocument {
             .unwrap();
     }
     let text = Text::with_value("1:50".to_string(), Vector3::new(700., 20., 0.)).with_height(10.);
-    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+    doc.add_entity_to_layout(EntityType::Text(Box::new(text)), "Layout1")
         .unwrap();
     doc
 }
