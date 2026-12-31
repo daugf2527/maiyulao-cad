@@ -18,6 +18,8 @@ enum Support {
 
 struct Moved {
     span: Span,
+    /// The same, as a support of its own.
+    support: Support,
     /// The signed distance along the normal of the support.
     by: f64,
     /// Negative where a circle was moved past its own center.
@@ -114,15 +116,20 @@ impl Support {
                 sides
                     .map(|d| {
                         let p = foot + along.turn_90() * d;
-                        let chord = Line::new(p, p + along * (size + radius));
-                        Moved { span: Span { chord, arc: None }, by: d, sign: 1. }
+                        let length = size + radius;
+                        let chord = Line::new(p, p + along * length);
+                        let support = Self::Line { start: p, along, length };
+                        Moved { span: Span { chord, arc: None }, support, by: d, sign: 1. }
                     })
                     .collect()
             }
             Self::Circle { center, radius: own, .. } => sides
                 .map(|d| (d, own + d))
                 .filter(|(_, r)| r.abs() > resolution)
-                .map(|(d, r)| Moved { span: on_circle(center, r.abs()), by: d, sign: r.signum() })
+                .map(|(d, r)| {
+                    let support = Self::Circle { center, radius: r.abs(), start: 0., length: TAU * r.abs() };
+                    Moved { span: on_circle(center, r.abs()), support, by: d, sign: r.signum() }
+                })
                 .collect(),
         }
     }
@@ -304,20 +311,7 @@ impl Pair {
 
     /// The point where the supports touch without a fillet.
     fn contact(&self) -> Option<P> {
-        let near = |a: f64, b: f64| (a - b).abs() <= self.resolution;
-        match self.supports {
-            [Support::Circle { center: a, radius: r, .. }, Support::Circle { center: b, radius: s, .. }] => {
-                let d = a.distance(b);
-                let inside = near(d, (r - s).abs());
-                (inside || near(d, r + s)).then(|| self.supports[0].foot(b, if inside && r < s { -1. } else { 1. }))
-            }
-            [Support::Circle { center, radius, .. }, line @ Support::Line { .. }]
-            | [line @ Support::Line { .. }, Support::Circle { center, radius, .. }] => {
-                let foot = line.foot(center, 1.);
-                near(foot.distance(center), radius).then_some(foot)
-            }
-            _ => None,
-        }
+        touching(self.supports, self.resolution)
     }
 
     /// Sources that already continue each other have no corner to round. Both have to get to the
@@ -360,11 +354,18 @@ impl Pair {
                 if still_touch(&first, &second) {
                     continue;
                 }
-                let centers = first.span.support_intersections(second.span, true).map_err(CadError::invalid_args)?;
-                let centers: Vec<_> = centers.into_iter().filter(|c| c.is_finite()).collect();
                 // Moved supports that only touch have one center. Both tangent points are on one
                 // line through it, so the fillet is half a circle or nothing. The sweep of a
-                // rounded center leans to one side by chance, and so would the way round.
+                // rounded center leans to one side by chance, and so would the way round. Where
+                // they touch within the rounding, the two roots of their intersection part by
+                // about the square root of it, so the center is their foot, as with `contact`.
+                let centers: Vec<_> = match touching([first.support, second.support], self.resolution) {
+                    Some(center) => vec![center],
+                    None => {
+                        let found = first.span.support_intersections(second.span, true);
+                        found.map_err(CadError::invalid_args)?.into_iter().filter(|c| c.is_finite()).collect()
+                    }
+                };
                 let tangent = centers.len() == 1;
                 for center in centers {
                     let touch = [a.foot(center, first.sign), b.foot(center, second.sign)];
@@ -449,6 +450,25 @@ impl Pair {
             }
             [first, ..] => Ok(**first),
         }
+    }
+}
+
+/// The point where two supports touch, within `resolution`: the foot of one on the other, which
+/// is well conditioned where their intersection is not.
+fn touching(supports: [Support; 2], resolution: f64) -> Option<P> {
+    let near = |a: f64, b: f64| (a - b).abs() <= resolution;
+    match supports {
+        [first @ Support::Circle { center: a, radius: r, .. }, Support::Circle { center: b, radius: s, .. }] => {
+            let d = a.distance(b);
+            let inside = near(d, (r - s).abs());
+            (inside || near(d, r + s)).then(|| first.foot(b, if inside && r < s { -1. } else { 1. }))
+        }
+        [Support::Circle { center, radius, .. }, line @ Support::Line { .. }]
+        | [line @ Support::Line { .. }, Support::Circle { center, radius, .. }] => {
+            let foot = line.foot(center, 1.);
+            near(foot.distance(center), radius).then_some(foot)
+        }
+        _ => None,
     }
 }
 

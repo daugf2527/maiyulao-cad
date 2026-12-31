@@ -1,8 +1,9 @@
 #![cfg(feature = "cli")]
 //! Contracts of `fillet` between two objects (#488) that do not depend on one shape: the corner
 //! is the same wherever the objects are turned or moved to, a half circle fillet stays a choice
-//! of two, objects with the extrusion (0,0,-1) give the same corner as the same objects seen from
-//! above, and a sharp corner between two objects takes no `layer`.
+//! of two with a LINE or between two ARCs, objects with the extrusion (0,0,-1) give the same
+//! corner as the same objects seen from above, and a sharp corner between two objects takes no
+//! `layer`.
 
 use acadrust::{entities::Arc, CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType, Handle, Vector3};
 use serde_json::{json, Value};
@@ -190,6 +191,55 @@ fn a_half_circle_fillet_does_not_depend_on_turn_or_place() {
             let kept = [
                 (&ids[0], place([20. * side, 0.]), place([0., 0.])),
                 (&ids[1], place(polar([0., 9.], 5., 270. + 70. * side)), place([0., 4.])),
+            ];
+            for (h, far, touch) in kept {
+                let source = entity(&doc, h);
+                assert_has_end(source, far, &what);
+                assert_has_end(source, touch, &what);
+                assert_smooth(source, &new, &what);
+            }
+        }
+    }
+}
+
+/// The ARCs around (0,0) and (0,14) with radius 5 are 4 apart. Moved by the radius 2, both circles
+/// only touch in (0,7), so the fillet is the half circle around (0,7) from (0,5) to (0,9), and both
+/// ways round it are corners. As with a LINE, its center is where the circles touch and not one of
+/// two roots that part by the rounding, wherever the ARCs are turned or moved to.
+#[test]
+fn a_half_circle_fillet_between_two_arcs_does_not_depend_on_turn_or_place() {
+    let places: [(f64, P); 6] = [
+        (0., [0., 0.]),
+        (30., [0., 0.]),
+        (57.295_779_513_082_32, [0., 0.]),
+        (200., [0., 0.]),
+        (333.3, [0., 0.]),
+        (0., [1e5, -3e4]),
+    ];
+    for (degrees, shift) in places {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let place = |[x, y]: P| [cos * x - sin * y + shift[0], sin * x + cos * y + shift[1]];
+        let turn = |a: f64| (a + degrees).rem_euclid(360.);
+        let dir = hermetic_tempdir();
+        let items = [arc(place([0., 0.]), 5., turn(20.), turn(160.)), arc(place([0., 14.]), 5., turn(200.), turn(340.))];
+        let (src, ids) = create(dir.path(), "dwg", json!(items));
+        let what = format!("{degrees} {shift:?}");
+        assert_refused(&src, &json!({"op": "fillet", "radius": 2, "handles": ids}), "AMBIGUOUS_CORNER");
+        for side in [-1., 1.] {
+            let picks = [place(polar([0., 0.], 5., 90. + 45. * side)), place(polar([0., 14.], 5., 270. - 45. * side))];
+            let op = json!({"op": "fillet", "radius": 2, "handles": ids, "picks": picks});
+            let (out, result) = try_edit(&src, &op);
+            assert_eq!(result["ok"], true, "{what} {side}: {result}");
+            let doc = read(&out);
+            let new = entity(&doc, result["changes"][0]["new_handle_hex"].as_str().unwrap()).clone();
+            let EntityType::Arc(fillet) = &new else { panic!("{what}: {new:?}") };
+            assert!(distance([fillet.center.x, fillet.center.y], place([0., 7.])) < 1e-9, "{what}: {fillet:?}");
+            assert!((fillet.radius - 2.).abs() < 1e-12, "{what}: {fillet:?}");
+            let sweep = (fillet.end_angle - fillet.start_angle).rem_euclid(TAU);
+            assert!((sweep - PI).abs() < 1e-9, "{what}: {fillet:?}");
+            let kept = [
+                (&ids[0], place(polar([0., 0.], 5., 90. + 70. * side)), place([0., 5.])),
+                (&ids[1], place(polar([0., 14.], 5., 270. - 70. * side)), place([0., 9.])),
             ];
             for (h, far, touch) in kept {
                 let source = entity(&doc, h);
