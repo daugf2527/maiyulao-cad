@@ -1,0 +1,10 @@
+[package]
+name = "rstar"
+version = "0.12.2"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+description = "Local rstar 0.12 -> 0.14 bridge for geo-polygonize-core 1.3 (eliminates heapless 0.8.0 advisories)"
+
+[dependencies]
+rstar_014 = { package = "rstar", version = "=0.14.0", default-features = false }

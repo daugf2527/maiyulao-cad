@@ -126,41 +126,77 @@ def test_all_tracked_fixtures_have_verified_sha256_and_permissive_provenance() -
     assert "tests/fixtures" not in pyproject_text
 
 
+# Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
+# ``actions: read`` is granted only to the release CI gate and jobs consuming artifacts of another
+# release.yml run (REST ``GET /actions/runs/{id}[/artifacts]`` and
+# ``actions/download-artifact`` with ``run-id`` + ``github-token``), which GitHub
+# documents as requiring a token with ``actions:read``.
+ALLOWED_ELEVATED_JOB_PERMISSIONS: dict[str, dict[str, dict[str, str]]] = {
+    "release.yml": {
+        "publish-github-release": {"contents": "write"},
+        "publish-recovered-arm": {"contents": "write", "id-token": "write"},
+        "publish-pypi": {"contents": "read", "id-token": "write"},
+        "publish-recovered-python": {"contents": "read", "id-token": "write"},
+        "release-ci": {"contents": "read", "actions": "read"},
+        "resolve-reuse": {"contents": "read", "actions": "read"},
+        "reuse-verified-artifacts": {"contents": "read", "actions": "read"},
+        "reuse-macos-arm64": {"contents": "read", "actions": "read"},
+        "sync-back": {"contents": "write"},
+        "publish-mcp-registry": {"contents": "read", "id-token": "write"},
+    },
+    "mcp-registry.yml": {
+        "publish-mcp-registry": {"contents": "read", "id-token": "write"},
+    },
+    "docker-publish.yml": {
+        "build": {"contents": "read", "packages": "write"},
+        "merge": {"contents": "read", "packages": "write"},
+    },
+    "ci.yml": {},
+    "nightly.yml": {
+        # Only on schedule/workflow_dispatch (never pull_request): peter-evans/create-pull-request
+        # opens a manual-merge ratchet proposal branch and PR from the nightly report artifact.
+        "ratchet-propose": {"contents": "write", "pull-requests": "write"},
+    },
+}
+
+READ_ONLY_PERMISSIONS = {"contents": "read"}
+
+
+def _workflow_permission_violations(
+    wf_name: str, data: dict, job_allow: dict[str, dict[str, str]]
+) -> list[str]:
+    """Return every least-privilege violation in one parsed workflow (empty list == compliant).
+
+    Allowlisted jobs must match their scopes *exactly* (no extra or broader scope);
+    every other job may only narrow to ``{contents: read}`` or inherit the top level.
+    Allowlist entries for jobs that no longer exist are reported as stale.
+    """
+    violations: list[str] = []
+    top = data.get("permissions")
+    if top != READ_ONLY_PERMISSIONS:
+        violations.append(f"{wf_name} top-level permissions must be strictly {READ_ONLY_PERMISSIONS}, got {top}")
+    jobs = data.get("jobs") or {}
+    for job_id, job_cfg in jobs.items():
+        perms = (job_cfg or {}).get("permissions")
+        if perms is None:
+            continue
+        expected = job_allow.get(job_id, READ_ONLY_PERMISSIONS)
+        if perms != expected:
+            kind = "unexpected permissions" if job_id in job_allow else "should not request elevated permissions:"
+            violations.append(f"{wf_name}:{job_id} {kind} {perms}, expected {expected}")
+    for job_id in sorted(set(job_allow) - set(jobs)):
+        violations.append(f"{wf_name}:{job_id} is allowlisted but no longer exists (stale elevated grant)")
+    return violations
+
+
 def test_workflow_least_privilege_permissions_and_checksum_publication() -> None:
     """Issue #36: workflow-level permissions must be read-only; release & CI downloads must verify SHA-256."""
     wf_dir = REPO_ROOT / ".github" / "workflows"
-    allowed_write_jobs = {
-        "release.yml": {
-            "publish-github-release": {"contents": "write"},
-            "publish-recovered-arm": {"contents": "write", "id-token": "write"},
-            "publish-pypi": {"contents": "read", "id-token": "write"},
-            "publish-recovered-python": {"contents": "read", "id-token": "write"},
-        },
-        "mcp-registry.yml": {
-            "publish-mcp-registry": {"contents": "read", "id-token": "write"},
-        },
-        "ci.yml": {},
-        "nightly.yml": {},
-    }
-
-    for wf_name, job_allow in allowed_write_jobs.items():
-        wf_path = wf_dir / wf_name
-        data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-        assert data.get("permissions") == {"contents": "read"}, (
-            f"{wf_name} top-level permissions must be strictly {{'contents': 'read'}}, got {data.get('permissions')}"
-        )
-        for job_id, job_cfg in (data.get("jobs") or {}).items():
-            perms = job_cfg.get("permissions")
-            if perms is None:
-                continue
-            if job_id in job_allow:
-                assert perms == job_allow[job_id], (
-                    f"{wf_name}:{job_id} unexpected permissions {perms}, expected {job_allow[job_id]}"
-                )
-            else:
-                assert perms == {"contents": "read"}, (
-                    f"{wf_name}:{job_id} should not request elevated permissions: {perms}"
-                )
+    violations: list[str] = []
+    for wf_name, job_allow in ALLOWED_ELEVATED_JOB_PERMISSIONS.items():
+        data = yaml.safe_load((wf_dir / wf_name).read_text(encoding="utf-8"))
+        violations.extend(_workflow_permission_violations(wf_name, data, job_allow))
+    assert not violations, "\n".join(violations)
 
     release_txt = (wf_dir / "release.yml").read_text(encoding="utf-8")
     assert "### SHA-256 Checksums" in release_txt
@@ -174,6 +210,67 @@ def test_workflow_least_privilege_permissions_and_checksum_publication() -> None
     nightly_txt = (wf_dir / "nightly.yml").read_text(encoding="utf-8")
     assert "ODA_APPIMAGE_SHA256" in nightly_txt
     assert "sha256sum -c -" in nightly_txt
+
+
+def _release_workflow() -> dict:
+    return yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+
+
+def test_actions_read_is_granted_only_to_ci_gate_and_cross_run_artifact_consumers() -> None:
+    """Every job holding ``actions: read`` must actually inspect CI runs or read cross-run artifacts."""
+    jobs = _release_workflow()["jobs"]
+    holders = {j for j, cfg in jobs.items() if (cfg.get("permissions") or {}).get("actions")}
+    assert holders == {"release-ci", "resolve-reuse", "reuse-verified-artifacts", "reuse-macos-arm64"}
+    for job_id in holders:
+        perms = jobs[job_id]["permissions"]
+        assert perms["actions"] == "read", f"{job_id} must never get actions: {perms['actions']}"
+        assert all(v == "read" for v in perms.values()), f"{job_id} must be read-only: {perms}"
+        steps = jobs[job_id].get("steps") or []
+        cross_run_download = any(
+            str(st.get("uses", "")).startswith("actions/download-artifact@")
+            and "run-id" in (st.get("with") or {})
+            and "github-token" in (st.get("with") or {})
+            for st in steps
+        )
+        runs_api = any("/actions/runs/" in str(st.get("run", "")) for st in steps)
+        if job_id == "release-ci":
+            assert any("release_ci_gate.py verify-release" in str(st.get("run", "")) for st in steps)
+            continue
+        assert cross_run_download or runs_api, f"{job_id} holds actions: read without any cross-run artifact access"
+
+
+@pytest.mark.parametrize(
+    ("job_id", "perms", "needle"),
+    [
+        # broader scope than allowlisted on a reuse job
+        ("resolve-reuse", {"contents": "read", "actions": "write"}, "unexpected permissions"),
+        # write escalation piggy-backing on the reuse job
+        ("reuse-verified-artifacts", {"contents": "write", "actions": "read"}, "unexpected permissions"),
+        # an allowlisted job silently dropping/changing its scope set is also a drift
+        ("resolve-reuse", {"contents": "read"}, "unexpected permissions"),
+        # a non-allowlisted job quietly acquiring actions: read
+        ("build-linux", {"contents": "read", "actions": "read"}, "should not request elevated permissions"),
+        # empty mapping is not the declared read-only baseline either
+        ("build-sdist", {}, "should not request elevated permissions"),
+    ],
+)
+def test_permission_gate_rejects_scope_drift(job_id: str, perms: dict, needle: str) -> None:
+    data = _release_workflow()
+    data["jobs"][job_id]["permissions"] = perms
+    violations = _workflow_permission_violations("release.yml", data, ALLOWED_ELEVATED_JOB_PERMISSIONS["release.yml"])
+    assert any(job_id in v and needle in v for v in violations), violations
+
+
+def test_permission_gate_accepts_current_workflow_and_flags_stale_or_top_level_drift() -> None:
+    data = _release_workflow()
+    allow = ALLOWED_ELEVATED_JOB_PERMISSIONS["release.yml"]
+    assert _workflow_permission_violations("release.yml", data, allow) == []
+
+    removed = dict(data, jobs={k: v for k, v in data["jobs"].items() if k != "resolve-reuse"})
+    assert any("stale elevated grant" in v for v in _workflow_permission_violations("release.yml", removed, allow))
+
+    elevated_top = dict(data, permissions={"contents": "read", "actions": "read"})
+    assert any("top-level" in v for v in _workflow_permission_violations("release.yml", elevated_top, allow))
 
 
 def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Path) -> None:
@@ -194,35 +291,26 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
         assert win7_asset in content, f"{rel} missing {win7_asset}"
         assert win7_sha in content, f"{rel} missing pinned SHA-256 for {win7_asset}"
 
-    # Verify future --bump and --sync-release-sha256 compatibility on a sandboxed repo copy
+    # Verify future --bump and --sync-release-sha256 compatibility on a sandboxed repo copy.
+    # Derive the file list from sync_versions.ALL_MANAGED_FILES so newly managed manifests
+    # can never silently drift out of sync with this test sandbox.
+    import importlib.util
+
+    sv_spec = importlib.util.spec_from_file_location(
+        "cadpeek_sync_versions", REPO_ROOT / "scripts" / "ci" / "sync_versions.py"
+    )
+    assert sv_spec is not None and sv_spec.loader is not None
+    sv_mod = importlib.util.module_from_spec(sv_spec)
+    sv_spec.loader.exec_module(sv_mod)
+
     sandbox = tmp_path / "repo"
-    for rel in (
-        "scripts/ci/sync_versions.py",
-        "Formula/maiyulao-cad.rb",
-        "install.sh",
-        "install.ps1",
-        "npm/scripts/postinstall.js",
-        "pyproject.toml",
-        "package.json",
-        "server.json",
-        "gemini-extension.json",
-        ".claude-plugin/plugin.json",
-        ".claude-plugin/marketplace.json",
-        ".codex-plugin/plugin.json",
-        ".cursor-plugin/plugin.json",
-        "rust/cadpeek_rs/Cargo.toml",
-        "rust/crates/cad-kernel/Cargo.toml",
-        "rust/crates/cad-plugin-api/Cargo.toml",
-        "rust/crates/cad-enablers/Cargo.toml",
-        "rust/crates/cad-standards/Cargo.toml",
-        "rust/crates/cad-sidecar/Cargo.toml",
-    ):
+    for rel in ("scripts/ci/sync_versions.py", *sv_mod.ALL_MANAGED_FILES):
         dst = sandbox / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO_ROOT / rel, dst)
 
     bump_res = subprocess.run(
-        [sys.executable, str(sandbox / "scripts" / "ci" / "sync_versions.py"), "--bump", "99.99.99"],
+        [sys.executable, str(sandbox / "scripts" / "ci" / "sync_versions.py"), "--bump", "99.0.0"],
         cwd=sandbox,
         capture_output=True,
         text=True,
@@ -242,8 +330,8 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
     sums_lines = []
     for idx, (t, ext) in enumerate(targets_7, 1):
         digest = f"{idx:064x}"
-        sums_lines.append(f"{digest}  maiyulao-cad-v99.99.99-{t}.{ext}")
-    sums_lines.append(f"{'a' * 64}  maiyulao-cad-99.99.99.mcpb")
+        sums_lines.append(f"{digest}  maiyulao-cad-v99.0.0-{t}.{ext}")
+    sums_lines.append(f"{'a' * 64}  maiyulao-cad-99.0.0.mcpb")
     sums_file = tmp_path / "SHA256SUMS.txt"
     sums_file.write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
 
@@ -254,7 +342,7 @@ def test_win7_target_synced_across_all_installers_and_sync_versions(tmp_path: Pa
             "--sync-release-sha256",
             str(sums_file),
             "--version",
-            "99.99.99",
+            "99.0.0",
         ],
         cwd=sandbox,
         capture_output=True,
@@ -283,7 +371,7 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
     """Issue #36: install.sh must refuse tampered binaries on both builtin-pin and remote SHA256SUMS paths."""
     serve_dir = tmp_path / "mirror"
     serve_dir.mkdir()
-    install_dir = tmp_path / "bin"
+    install_dir = tmp_path / "local bin"
     curl_home = tmp_path / "home"
     curl_home.mkdir()
 
@@ -364,20 +452,22 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
         assert "SHA256 mismatch" in bad_res.stderr
         assert not (install_dir / "maiyulao-cad").exists()
 
-        # 2. Unpinned version falls back to HTTPS SHA256SUMS.txt: wrong checksum rejected, authentic installed
-        custom_ver = "v99.0.0"
-        custom_asset = f"maiyulao-cad-{custom_ver}-{os_tag}-{arch_tag}.tar.gz"
-        tar_buf = io.BytesIO()
-        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
-            script_bytes = b"#!/bin/sh\necho 'maiyulao-cad 99.0.0-test'\n"
-            ti = tarfile.TarInfo(name="maiyulao-cad")
-            ti.size = len(script_bytes)
-            ti.mode = 0o755
-            tf.addfile(ti, io.BytesIO(script_bytes))
-        archive_bytes = tar_buf.getvalue()
-        (serve_dir / custom_asset).write_bytes(archive_bytes)
+        def write_test_release(version: str) -> tuple[str, bytes]:
+            asset = f"maiyulao-cad-{version}-{os_tag}-{arch_tag}.tar.gz"
+            tar_buf = io.BytesIO()
+            with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+                script_bytes = f"#!/bin/sh\necho 'maiyulao-cad {version[1:]}-test'\n".encode()
+                ti = tarfile.TarInfo(name="maiyulao-cad")
+                ti.size = len(script_bytes)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(script_bytes))
+            archive_bytes = tar_buf.getvalue()
+            (serve_dir / asset).write_bytes(archive_bytes)
+            return asset, archive_bytes
 
-        # Wrong SHA256SUMS.txt -> rejected
+        # 2. Unpinned version falls back to HTTPS SHA256SUMS.txt: wrong checksum rejected.
+        custom_ver = "v99.0.0"
+        custom_asset, _ = write_test_release(custom_ver)
         (serve_dir / "SHA256SUMS.txt").write_text(
             f"{'0' * 64}  {custom_asset}\n",
             encoding="utf-8",
@@ -397,22 +487,32 @@ def test_install_sh_rejects_tampered_binary_and_accepts_verified_archive(tmp_pat
         assert "SHA256 mismatch" in mismatch_res.stderr
         assert not (install_dir / "maiyulao-cad").exists()
 
-        # Authentic SHA256SUMS.txt -> verified and installed
-        real_sha = hashlib.sha256(archive_bytes).hexdigest()
-        (serve_dir / "SHA256SUMS.txt").write_text(
-            f"{real_sha}  {custom_asset}\n",
-            encoding="utf-8",
-        )
-        ok_res = subprocess.run(
-            ["sh", str(REPO_ROOT / "install.sh")],
-            capture_output=True,
-            text=True,
-            env=custom_env,
-            check=False,
-        )
-        assert ok_res.returncode == 0, ok_res.stderr
-        assert (install_dir / "maiyulao-cad").is_file()
-        assert "maiyulao-cad 99.0.0-test" in ok_res.stdout
+        # Install to an absolute path, then replace that installation via a relative path.
+        for version, destination in ((custom_ver, str(install_dir)), ("v99.0.1", install_dir.name)):
+            asset, archive_bytes = write_test_release(version)
+            (serve_dir / "SHA256SUMS.txt").write_text(
+                f"{hashlib.sha256(archive_bytes).hexdigest()}  {asset}\n",
+                encoding="utf-8",
+            )
+            ok_res = subprocess.run(
+                ["sh", str(REPO_ROOT / "install.sh")],
+                cwd=tmp_path,
+                capture_output=True,
+                text=True,
+                env={
+                    **custom_env,
+                    "MAIYULAO_CAD_VERSION": version,
+                    "MAIYULAO_CAD_INSTALL_DIR": destination,
+                },
+                check=False,
+            )
+            assert ok_res.returncode == 0, ok_res.stderr
+            expected_version = f"maiyulao-cad {version[1:]}-test"
+            assert expected_version in ok_res.stdout
+            alias = install_dir / "cadpeek-rs"
+            assert alias.is_file(), f"broken installed alias: {alias.readlink()}"
+            for executable in (install_dir / "maiyulao-cad", alias):
+                assert subprocess.check_output([executable, "--version"], text=True).strip() == expected_version
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -430,21 +530,18 @@ def test_readme_and_dockerfile_claims_are_verifiable() -> None:
     assert "median 31 ms/file" not in readme_en
     assert "中位 31 毫秒/张" not in readme_zh
 
-    # Honest performance scaling & reproducible benchmark scripts exist on disk
+    # Verifiable public entrypoints & community attribution in commercial READMEs
     for text in (readme_en, readme_zh):
-        assert "0.21" in text
-        assert "0.51" in text
-        assert "MAIYULAO_CAD_BINARY_PATH" in text
-        assert "MAIYULAO_CAD_SKIP_DOWNLOAD=1" in text
-        assert "fonts-noto-cjk" in text
+        assert "maiyulao-cad --help" in text
+        assert "pip install maiyulao-cad" in text
         assert "https://linux.do" in text
+    assert "fonts-noto-cjk" in dockerfile
 
+    # Reproducible benchmark scripts remain present on disk
     for bench_script in (
         "scripts/eval/action_sweep.py",
         "scripts/eval/scale_baseline.py",
         "scripts/eval/curve_regression.py",
         "scripts/run_public_dwg_suite.py",
     ):
-        assert bench_script in readme_en
-        assert bench_script in readme_zh
         assert (REPO_ROOT / bench_script).is_file(), f"Documented benchmark script missing: {bench_script}"

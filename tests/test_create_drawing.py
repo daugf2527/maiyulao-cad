@@ -49,24 +49,19 @@ def test_editable_plan_round_trip(tmp_path):
     assert not audit.errors and not audit.fixes
 
 
-def test_mcp_create_inline_and_conflicts(tmp_path):
-    def request(args):
-        return run("mcp", "--workspace", str(tmp_path), stdin=json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "cad_annotate", "arguments": args},
-        }) + "\n")["result"]
-
-    schema = run("schema", "annotate")["drawing_schema"]
-    assert schema["required"] == ["units"]
-    assert schema["anyOf"] == [{"required": ["entities"]}, {"required": ["operations"]}]
+def test_cli_create_inline_and_conflicts(tmp_path):
     path = tmp_path / "new.dwg"
-    args = {"out": str(path), "create": {"units": "m", "entities": [
+    spec = json.dumps({"units": "m", "entities": [
         {"type": "circle", "center": [2, 2], "radius": 1.25},
-    ]}}
-    assert request(dict(args, file="old.dwg"))["isError"]
+    ]})
+    proc = subprocess.run(
+        [CLI, "annotate", "old.dwg", "--create", "-", "-o", str(path), "--json"],
+        input=spec, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode != 0
     assert not path.exists()
-    assert not request(args)["isError"]
-    assert cadpeek.extract_loops(path)["total_net_area"] == pytest.approx(4.90874, rel=1e-4)
+    run("annotate", "--create", "-", "-o", path, "--json", stdin=spec)
+    assert cadpeek.measure(path, loops=True)["total_net_area"] == pytest.approx(4.90874, rel=1e-4)
 
 
 @pytest.mark.parametrize("entity", [
@@ -80,7 +75,7 @@ def test_mcp_create_inline_and_conflicts(tmp_path):
 ])
 def test_bad_specs_leave_no_output(tmp_path, entity):
     with pytest.raises(ValueError, match="InvalidArgs"):
-        cadpeek.create_drawing({"units": "cm", "entities": [entity]}, tmp_path / "bad.dxf")
+        cadpeek.create({"units": "cm", "entities": [entity]}, tmp_path / "bad.dxf")
     assert not list(tmp_path.iterdir())
 
 
@@ -89,7 +84,7 @@ def test_concurrent_creators_cannot_overwrite(tmp_path):
 
     def create(n):
         try:
-            cadpeek.create_drawing({"units": "ft", "entities": [
+            cadpeek.create({"units": "ft", "entities": [
                 {"type": "line", "from": [0, 0], "to": [n, 1]},
             ]}, path)
             return n
@@ -115,10 +110,10 @@ def test_transform_and_dimension_without_explicit_height(tmp_path, ext, units):
         {"type": "arc", "start_deg": 350, "end_deg": 15, "radius": 2, "center": [2, 1]},
     ]}
     path = tmp_path / f"sample.{ext}"
-    assert cadpeek.create_drawing(spec, path)["readback_verified"]
+    assert cadpeek.create(spec, path)["readback_verified"]
     spec["entities"][0]["scale"] = 1e-20
     with pytest.raises(ValueError, match="scale"):
-        cadpeek.create_drawing(spec, tmp_path / f"invalid.{ext}")
+        cadpeek.create(spec, tmp_path / f"invalid.{ext}")
 
 
 def test_stdio_and_review_are_exclusive(tmp_path):

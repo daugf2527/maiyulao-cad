@@ -1,21 +1,22 @@
 //! Pure-Rust Pixel-Space Label Box Exporter (`--labels-json`) and
-//! Layer-Grouped Vector SVG Exporter (`export_svg_rs`).
+//! Layer-Grouped Vector SVG Exporter (`export_svg`).
 //!
 //! Powered directly by the single unified `RichSceneIR` frontend (`rich_ir::normalize`) —
 //! zero duplicated CAD entity walkers, automatically inheriting `SORTENTSTABLE` draw order,
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
 use crate::render::{
-    cached_shx_registry, load_cached_doc, load_font, resolve_linetype_dash_vector, PaletteLut,
-    ThemeMode,
+    clamp_wide_stroke_mul, load_cached_doc, load_font, resolve_linetype_dash_vector,
+    LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::render::{PixelProjector, Viewport as SvgViewport};
+pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -40,7 +41,7 @@ pub struct PixelLabelItem {
     pub height_px: f64,
 }
 
-/// Outcome returned by [`export_labels_json_rs`].
+/// Outcome returned by [`export_labels_json`].
 #[derive(Serialize, Clone, Debug)]
 pub struct LabelsExportOutcome {
     pub ok: bool,
@@ -52,7 +53,7 @@ pub struct LabelsExportOutcome {
     pub labels: Vec<PixelLabelItem>,
 }
 
-/// Outcome returned by [`export_svg_rs`].
+/// Outcome returned by [`export_svg`].
 #[derive(Serialize, Clone, Debug)]
 pub struct SvgExportOutcome {
     pub ok: bool,
@@ -97,35 +98,51 @@ impl SvgViewport {
         let (px, py) = self.to_px_f64(wx, wy);
         (px.clamp(-100_000.0, 100_000.0), py.clamp(-100_000.0, 100_000.0))
     }
+}
 
-    fn clip_rect_for(&self, clips: &[ClipRegion], clip_id: Option<u32>) -> Option<(f64, f64, f64, f64)> {
-        let mut acc: Option<(f64, f64, f64, f64)> = None;
-        for id in crate::rich_ir::clip_chain(clips, clip_id) {
-            let reg = &clips[id as usize];
-            if !reg.inverted && reg.polygon_world.len() >= 3 {
-                let (mut x0, mut y0, mut x1, mut y1) =
-                    (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-                for p in &reg.polygon_world {
-                    let (px, py) = self.to_svg_px(p[0], p[1]);
-                    if px.is_finite() && py.is_finite() {
-                        x0 = x0.min(px);
-                        y0 = y0.min(py);
-                        x1 = x1.max(px);
-                        y1 = y1.max(py);
-                    }
-                }
-                if x0 <= x1 && y0 <= y1 {
-                    let w = self.width as f64;
-                    let h = self.height as f64;
-                    let r = (x0.clamp(0.0, w), y0.clamp(0.0, h), x1.clamp(0.0, w), y1.clamp(0.0, h));
-                    acc = Some(match acc {
-                        Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
-                        None => r,
-                    });
-                }
+struct LabelClipper<'a> {
+    vp: &'a SvgViewport,
+    regions: &'a [ClipRegion],
+    projected: Vec<OnceCell<Vec<(f64, f64)>>>,
+}
+
+impl<'a> LabelClipper<'a> {
+    fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
+        Self {
+            vp,
+            regions,
+            projected: (0..regions.len()).map(|_| OnceCell::new()).collect(),
+        }
+    }
+
+    /// Intersect the estimated text box with each positive clip polygon, not with
+    /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
+    /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
+    fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
+            let reg = &self.regions[id as usize];
+            if reg.inverted || reg.polygon_world.len() < 3 {
+                continue;
+            }
+            let polygon = self.projected[id as usize].get_or_init(|| {
+                reg.polygon_world
+                    .iter()
+                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
+                    .collect()
+            });
+            let intersection = crate::render::intersect_polygon_rect_f64(polygon, bbox);
+            if intersection.len() < 3 {
+                return None;
+            }
+            bbox = intersection.iter().fold(
+                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            );
+            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
+                return None;
             }
         }
-        acc
+        Some(bbox)
     }
 }
 
@@ -247,6 +264,100 @@ fn ensure_parent_dir(path: &Path) -> Result<(), String> {
 // 1. Pixel-Space Label Box Exporter (consumes `RichSceneIR`)
 // ---------------------------------------------------------------------------
 
+/// Strongly-typed options for vector SVG export ([`export_svg`]).
+#[derive(Clone, Copy)]
+pub struct SvgExportOpts<'a> {
+    pub path: &'a str,
+    pub out_svg_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub ctb_path: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+/// Strongly-typed options for pure-memory vector SVG export ([`export_svg_to_vec`]).
+#[derive(Clone, Copy)]
+pub struct SvgExportMemOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub ctb_path: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+impl<'a> From<&SvgExportOpts<'a>> for SvgExportMemOpts<'a> {
+    fn from(opts: &SvgExportOpts<'a>) -> Self {
+        Self {
+            path: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            bbox_override: opts.bbox_override,
+            max_px: opts.max_px,
+            ctb_path: opts.ctb_path,
+            layers: opts.layers,
+            font_path: opts.font_path,
+            shx_dir: opts.shx_dir,
+        }
+    }
+}
+
+/// Strongly-typed options for pixel-space label JSON export ([`export_labels_json`]).
+#[derive(Clone, Copy)]
+pub struct SvgLabelOpts<'a> {
+    pub path: &'a str,
+    pub out_json_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub rendered_width: u32,
+    pub rendered_height: u32,
+    pub rendered_bbox: [f64; 4],
+    pub layers: Option<&'a [String]>,
+    pub font_path: Option<&'a str>,
+    pub shx_dir: Option<&'a str>,
+}
+
+/// Internal options for exporting labels directly from an already-built `RichSceneIR`.
+pub(crate) struct LabelSceneExportOpts<'a> {
+    pub(crate) out_json_path: &'a str,
+    pub(crate) ir: &'a RichSceneIR,
+    pub(crate) vp: SvgViewport,
+    pub(crate) rendered_dims: (u32, u32),
+    pub(crate) rendered_bbox: [f64; 4],
+    pub(crate) font: Option<Arc<Font>>,
+    pub(crate) shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+    pub(crate) allow_overwrite: bool,
+}
+
+struct LabelCandidate<'a> {
+    text: String,
+    etype: &'a str,
+    layer: String,
+    handle: Option<String>,
+    anchor_world: [f64; 2],
+    screen_box: (f64, f64, f64, f64),
+    height_world: f64,
+    clip_id: Option<u32>,
+}
+
+struct SvgFillStyle<'a> {
+    rgb: (u8, u8, u8),
+    alpha_u8: u8,
+    fill_rule: RichFillRule,
+    gradient: Option<&'a crate::rich_ir::GradientFillMeta>,
+}
+
 struct LabelMeasurer<'a> {
     vp: &'a SvgViewport,
     shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
@@ -255,20 +366,22 @@ struct LabelMeasurer<'a> {
 }
 
 impl<'a> LabelMeasurer<'a> {
-    #[allow(clippy::too_many_arguments)]
     fn measure_line_screen_bbox(
         &mut self,
-        primary_font: &str,
-        big_font: &str,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
+        placement: &TextPlacement<'_>,
     ) -> Option<(f64, f64, f64, f64)> {
+        let TextPlacement {
+            text,
+            anchor_world: [wx, wy],
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            primary_font,
+            big_font,
+            ..
+        } = *placement;
         if text.is_empty() {
             return None;
         }
@@ -431,18 +544,21 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_item(
         &self,
-        text: String,
-        etype: &str,
-        layer: String,
-        handle: Option<String>,
-        anchor_world: [f64; 2],
-        screen_box: (f64, f64, f64, f64),
-        height_world: f64,
-        clip_rect_px: Option<(f64, f64, f64, f64)>,
+        cand: LabelCandidate<'_>,
+        clipper: &LabelClipper<'_>,
     ) -> Option<PixelLabelItem> {
+        let LabelCandidate {
+            text,
+            etype,
+            layer,
+            handle,
+            anchor_world,
+            screen_box,
+            height_world,
+            clip_id,
+        } = cand;
         if text.is_empty() {
             return None;
         }
@@ -455,20 +571,15 @@ impl<'a> LabelMeasurer<'a> {
         if raw_x1 < 0.0 || raw_x0 > wf || raw_y1 < 0.0 || raw_y0 > hf {
             return None;
         }
-        let (mut px0, mut py0, mut px1, mut py1) = (raw_x0, raw_y0, raw_x1, raw_y1);
-        if let Some((cx0, cy0, cx1, cy1)) = clip_rect_px {
-            if px1 < cx0 || px0 > cx1 || py1 < cy0 || py0 > cy1 {
-                return None;
-            }
-            px0 = px0.max(cx0);
-            py0 = py0.max(cy0);
-            px1 = px1.min(cx1);
-            py1 = py1.min(cy1);
-        }
-        px0 = px0.clamp(0.0, wf);
-        py0 = py0.clamp(0.0, hf);
-        px1 = px1.clamp(0.0, wf);
-        py1 = py1.clamp(0.0, hf);
+        let [px0, py0, px1, py1] = clipper.clipped_bounds(
+            [
+                raw_x0.clamp(0.0, wf),
+                raw_y0.clamp(0.0, hf),
+                raw_x1.clamp(0.0, wf),
+                raw_y1.clamp(0.0, hf),
+            ],
+            clip_id,
+        )?;
         if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
             return None;
         }
@@ -615,49 +726,22 @@ pub(crate) fn check_labels_out_writable(
     Ok(())
 }
 
-/// Export pixel-space bounding boxes for every visible text/annotation intersecting a rendered image.
-#[allow(clippy::too_many_arguments)]
-pub fn export_labels_json_rs(
-    path_str: &str,
-    out_json_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    rendered_width: u32,
-    rendered_height: u32,
-    rendered_bbox: [f64; 4],
-) -> Result<LabelsExportOutcome, String> {
-    export_labels_json_with_opts_rs(
-        path_str,
+/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
+/// layer filter, TTF font, and SHX directory as `render::render_scene`.
+pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportOutcome, String> {
+    let SvgLabelOpts {
+        path: path_str,
         out_json_path,
-        layout_arg,
+        layout: layout_arg,
         auto_rotate,
         bbox_override,
         rendered_width,
         rendered_height,
         rendered_bbox,
-        None,
-        None,
-        None,
-    )
-}
-
-/// Export pixel-space bounding boxes using the exact same framing, viewport projection,
-/// layer filter, TTF font, and SHX directory as `render_file_with_labels` (Issues #6.25, #6.26).
-#[allow(clippy::too_many_arguments)]
-pub fn export_labels_json_with_opts_rs(
-    path_str: &str,
-    out_json_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    rendered_width: u32,
-    rendered_height: u32,
-    rendered_bbox: [f64; 4],
-    layers: Option<&[String]>,
-    font_path: Option<&str>,
-    shx_dir: Option<&str>,
-) -> Result<LabelsExportOutcome, String> {
+        layers,
+        font_path,
+        shx_dir,
+    } = *label_opts;
     if rendered_width == 0 || rendered_height == 0 {
         return Err("InvalidDimensions: rendered_width and rendered_height must be > 0".to_string());
     }
@@ -707,54 +791,43 @@ pub fn export_labels_json_with_opts_rs(
         decode_rasters: false,
         shx_dir: shx_dir.map(|s| s.to_string()),
         layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+        allow_raster_lod: false,
     };
     let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
 
-    export_labels_from_scene(
+    export_labels_from_scene_opts(LabelSceneExportOpts {
         out_json_path,
-        &ir,
+        ir: &ir,
         vp,
-        (vp.width, vp.height),
-        scene_bbox,
+        rendered_dims: (vp.width, vp.height),
+        rendered_bbox: scene_bbox,
         font,
-        cached_shx_registry(shx_dir.map(Path::new)),
-    )
+        shx_registry: crate::render::cached_shx_registry_for_drawing(
+            shx_dir.map(Path::new),
+            Some(Path::new(path_str)),
+        ),
+        allow_overwrite: false,
+    })
 }
 
-pub(crate) fn export_labels_from_scene(
-    out_json_path: &str,
-    ir: &RichSceneIR,
-    vp: SvgViewport,
-    rendered_dims: (u32, u32),
-    rendered_bbox: [f64; 4],
-    font: Option<Arc<Font>>,
-    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
+pub(crate) fn export_labels_from_scene_opts(
+    opts: LabelSceneExportOpts<'_>,
 ) -> Result<LabelsExportOutcome, String> {
-    export_labels_from_scene_with_overwrite(
+    let LabelSceneExportOpts {
         out_json_path,
         ir,
         vp,
-        rendered_dims,
+        rendered_dims: (rendered_width, rendered_height),
         rendered_bbox,
         font,
         shx_registry,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn export_labels_from_scene_with_overwrite(
-    out_json_path: &str,
-    ir: &RichSceneIR,
-    vp: SvgViewport,
-    (rendered_width, rendered_height): (u32, u32),
-    rendered_bbox: [f64; 4],
-    font: Option<Arc<Font>>,
-    shx_registry: Arc<crate::shx_font::ShxFontRegistry>,
-    allow_overwrite: bool,
-) -> Result<LabelsExportOutcome, String> {
+        allow_overwrite,
+    } = opts;
     let mut measurer = LabelMeasurer {
         vp: &vp,
         shx_registry,
@@ -773,25 +846,27 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
         box_acc: (f64, f64, f64, f64),
     }
 
+    let clipper = LabelClipper::new(&vp, &ir.clips);
     let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.visible_texts);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
     let flush_group = |pending: Option<(u32, PendingGroup)>,
                        measurer: &LabelMeasurer<'_>,
-                       clips: &[ClipRegion],
                        out: &mut Vec<PixelLabelItem>| {
         if let Some((_, g)) = pending {
             if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
-                let clip_rect = measurer.vp.clip_rect_for(clips, g.clip_id);
                 if let Some(item) = measurer.build_item(
-                    g.text,
-                    g.etype,
-                    g.layer,
-                    g.handle,
-                    g.anchor_world,
-                    g.box_acc,
-                    g.height_world,
-                    clip_rect,
+                    LabelCandidate {
+                        text: g.text,
+                        etype: g.etype,
+                        layer: g.layer,
+                        handle: g.handle,
+                        anchor_world: g.anchor_world,
+                        screen_box: g.box_acc,
+                        height_world: g.height_world,
+                        clip_id: g.clip_id,
+                    },
+                    &clipper,
                 ) {
                     out.push(item);
                 }
@@ -807,12 +882,6 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
             text,
             anchor_world,
             height_world,
-            width_factor,
-            rotation_rad,
-            align_x,
-            align_y,
-            primary_font,
-            big_font,
             etype,
             handle,
             is_label,
@@ -828,27 +897,16 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
         }
 
         if active_group.as_ref().map(|(gid, _)| *gid) != *label_group {
-            flush_group(active_group.take(), &measurer, &ir.clips, &mut raw_items);
+            flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
-        let Some(sb) = measurer.measure_line_screen_bbox(
-            primary_font,
-            big_font,
-            text,
-            anchor_world[0],
-            anchor_world[1],
-            *height_world,
-            *rotation_rad,
-            *width_factor,
-            *align_x,
-            *align_y,
-        ) else {
+        let resolved = ir.styles.get(*style);
+        let placement = TextPlacement::from_rich(pt_data.as_ref(), resolved.map_or(255, |s| s.alpha));
+        let Some(sb) = measurer.measure_line_screen_bbox(&placement) else {
             continue;
         };
 
-        let layer = ir
-            .styles
-            .get(*style)
+        let layer = resolved
             .map(|s| s.layer_name.clone())
             .unwrap_or_default();
 
@@ -874,23 +932,23 @@ pub(crate) fn export_labels_from_scene_with_overwrite(
                     },
                 ));
             }
-        } else {
-            let clip_rect = vp.clip_rect_for(&ir.clips, *clip_id);
-            if let Some(item) = measurer.build_item(
-                text.clone(),
+        } else if let Some(item) = measurer.build_item(
+            LabelCandidate {
+                text: text.clone(),
                 etype,
                 layer,
-                handle.clone(),
-                *anchor_world,
-                sb,
-                *height_world,
-                clip_rect,
-            ) {
-                raw_items.push(item);
-            }
+                handle: handle.clone(),
+                anchor_world: *anchor_world,
+                screen_box: sb,
+                height_world: *height_world,
+                clip_id: *clip_id,
+            },
+            &clipper,
+        ) {
+            raw_items.push(item);
         }
     }
-    flush_group(active_group.take(), &measurer, &ir.clips, &mut raw_items);
+    flush_group(active_group.take(), &measurer, &mut raw_items);
 
     // Deduplicate identical overlapping labels (within 0.5 px)
     let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());
@@ -1020,6 +1078,7 @@ struct SvgEmitter<'a> {
     mega_guard: bool,
     defs_buf: String,
     clip_seq: usize,
+    grad_seq: usize,
     clip_ids: Vec<Option<String>>,
     layers: Vec<(String, String)>,
     open_stroke: Option<(String, String)>,
@@ -1093,6 +1152,7 @@ impl<'a> SvgEmitter<'a> {
             mega_guard,
             defs_buf,
             clip_seq: 0,
+            grad_seq: 0,
             clip_ids,
             layers: Vec::new(),
             open_stroke: None,
@@ -1111,8 +1171,9 @@ impl<'a> SvgEmitter<'a> {
 
     fn flush_open_stroke(&mut self) {
         if let Some((attrs, d)) = self.open_stroke.take() {
-            let buf = &mut self.layers.last_mut().unwrap().1;
-            let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+            if let Some((_, buf)) = self.layers.last_mut() {
+                let _ = writeln!(buf, "  <path d=\"{d}\"{attrs}/>");
+            }
         }
     }
 
@@ -1132,7 +1193,12 @@ impl<'a> SvgEmitter<'a> {
     fn layer_buf_mut(&mut self, layer: &str) -> &mut String {
         self.begin_layer(layer);
         self.flush_open_stroke();
-        &mut self.layers.last_mut().unwrap().1
+        if self.layers.is_empty() {
+            let key = if layer.is_empty() { "0" } else { layer };
+            self.layers.push((key.to_owned(), String::new()));
+        }
+        let last_idx = self.layers.len() - 1;
+        &mut self.layers[last_idx].1
     }
 
     fn fmt_dash_attr(dash: Option<&[f32]>) -> String {
@@ -1159,17 +1225,17 @@ impl<'a> SvgEmitter<'a> {
         if force_solid {
             return None;
         }
-        resolve_linetype_dash_vector(
-            &self.ir.linetypes,
-            style.linetype_name.as_str(),
-            style.world_lt_scale(),
-            self.vp.scale,
-            1.0,
-            0.0,
-            self.ir.paper_space_linetype_scaling,
-            self.ir.measurement_metric,
-            1.0,
-        )
+        resolve_linetype_dash_vector(&LinetypeScaleCtx {
+            linetypes: &self.ir.linetypes,
+            lt_lower: style.linetype_name.as_str(),
+            world_lt_scale: style.world_lt_scale(),
+            pt_per_world_unit: self.vp.scale,
+            stroke_width_pt: 1.0,
+            path_len_pt: 0.0,
+            paper_space_linetype_scaling: self.ir.paper_space_linetype_scaling,
+            measurement_metric: self.ir.measurement_metric,
+            fallback_scale: 1.0,
+        })
     }
 
     fn clip_attr(&self, clip_id: Option<u32>, override_clip: Option<&str>) -> String {
@@ -1182,18 +1248,21 @@ impl<'a> SvgEmitter<'a> {
             .unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_polyline(
         &mut self,
         layer: &str,
         pts: &[[f64; 2]],
         closed: bool,
-        rgb: (u8, u8, u8),
-        lw_mul: f32,
-        dash: Option<&[f32]>,
-        alpha_u8: u8,
+        style: &StrokeStyle<'_>,
         clip_id: Option<u32>,
     ) {
+        let StrokeStyle {
+            rgb,
+            alpha: alpha_u8,
+            width: lw_mul,
+            dash,
+            force_butt_cap,
+        } = *style;
         if pts.len() < 2 {
             return;
         }
@@ -1254,8 +1323,13 @@ impl<'a> SvgEmitter<'a> {
                 String::new()
             };
             let clip_attr = self.clip_attr(clip_id, None);
+            let cap_attr = if force_butt_cap {
+                " stroke-linecap=\"butt\" stroke-linejoin=\"miter\""
+            } else {
+                ""
+            };
             let style_attrs = format!(
-                " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{clip_attr}",
+                " stroke=\"{hex}\" stroke-width=\"{}\"{dash_attr}{op_attr}{cap_attr}{clip_attr}",
                 fmt_coord(sw as f64)
             );
             self.push_stroked_subpath(layer, style_attrs, &run_d);
@@ -1263,18 +1337,21 @@ impl<'a> SvgEmitter<'a> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_segments(
         &mut self,
         layer: &str,
         segments: &[([f64; 2], [f64; 2])],
         hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        rgb: (u8, u8, u8),
-        lw_mul: f32,
-        dash: Option<&[f32]>,
-        alpha_u8: u8,
+        style: &StrokeStyle<'_>,
         clip_id: Option<u32>,
     ) {
+        let StrokeStyle {
+            rgb,
+            alpha: alpha_u8,
+            width: lw_mul,
+            dash,
+            force_butt_cap: _,
+        } = *style;
         if segments.is_empty() {
             return;
         }
@@ -1355,16 +1432,75 @@ impl<'a> SvgEmitter<'a> {
         self.elements_written += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn emit_svg_gradient_def(
+        &mut self,
+        g: &crate::rich_ir::GradientFillMeta,
+        bounds: [f64; 4],
+        alpha_u8: u8,
+    ) -> Option<String> {
+        let [gx0, gy0, gx1, gy1] = bounds;
+        if !(gx0 < gx1 && gy0 < gy1) {
+            return None;
+        }
+        let gid = format!("ir_grad_{}", self.grad_seq);
+        self.grad_seq += 1;
+        let cx = (gx0 + gx1) * 0.5;
+        let cy = (gy0 + gy1) * 0.5;
+        let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+        let tag = if g.kind.is_radial() {
+            let _ = writeln!(
+                self.defs_buf,
+                "  <radialGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\">",
+                fmt_coord(cx),
+                fmt_coord(cy),
+                fmt_coord(half),
+            );
+            "radialGradient"
+        } else {
+            let ang_px = -(g.angle_rad + self.vp.extra_rot_rad());
+            let dx = ang_px.cos() * half;
+            let dy = ang_px.sin() * half;
+            let _ = writeln!(
+                self.defs_buf,
+                "  <linearGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\">",
+                fmt_coord(cx - dx),
+                fmt_coord(cy - dy),
+                fmt_coord(cx + dx),
+                fmt_coord(cy + dy),
+            );
+            "linearGradient"
+        };
+        let stop_op = if alpha_u8 < 255 {
+            format!(" stop-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+        } else {
+            String::new()
+        };
+        for (pos, col) in g.effective_stops() {
+            let c = self.lut.resolve_fill_resolved(col);
+            let _ = writeln!(
+                self.defs_buf,
+                "    <stop offset=\"{:.1}%\" stop-color=\"{}\"{stop_op}/>",
+                pos * 100.0,
+                fmt_hex(c),
+            );
+        }
+        let _ = writeln!(self.defs_buf, "  </{tag}>");
+        Some(gid)
+    }
+
     fn emit_filled_contours(
         &mut self,
         layer: &str,
         contours: &[Vec<[f64; 2]>],
-        rgb: (u8, u8, u8),
-        alpha_u8: u8,
-        fill_rule: RichFillRule,
+        fill: SvgFillStyle<'_>,
         clip_id: Option<u32>,
     ) {
+        let SvgFillStyle {
+            rgb,
+            alpha_u8,
+            fill_rule,
+            gradient,
+        } = fill;
         let mut d = String::new();
         let mut any = false;
         let wf = self.vp.width as f64;
@@ -1412,42 +1548,52 @@ impl<'a> SvgEmitter<'a> {
         if g_max_x < -32.0 || g_min_x > wf + 32.0 || g_max_y < -32.0 || g_min_y > hf + 32.0 {
             return;
         }
-        let hex = fmt_hex(rgb);
         let rule = if fill_rule == RichFillRule::EvenOdd {
             " fill-rule=\"evenodd\""
         } else {
             ""
         };
-        let op_attr = if alpha_u8 < 255 {
-            format!(" fill-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+        let grad_id = gradient.and_then(|g| {
+            self.emit_svg_gradient_def(g, [g_min_x, g_min_y, g_max_x, g_max_y], alpha_u8)
+        });
+        let (fill_attr, op_attr) = if let Some(gid) = grad_id {
+            (format!("url(#{gid})"), String::new())
         } else {
-            String::new()
+            let op = if alpha_u8 < 255 {
+                format!(" fill-opacity=\"{:.2}\"", (alpha_u8 as f32) / 255.0)
+            } else {
+                String::new()
+            };
+            (fmt_hex(rgb), op)
         };
         let clip_attr = self.clip_attr(clip_id, None);
         let elem = format!(
-            "  <path d=\"{}\" fill=\"{hex}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
+            "  <path d=\"{}\" fill=\"{fill_attr}\" stroke=\"none\"{rule}{op_attr}{clip_attr}/>\n",
             d.trim_end()
         );
         self.layer_buf_mut(layer).push_str(&elem);
         self.elements_written += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_text(
         &mut self,
         layer: &str,
         etype: &str,
-        text: &str,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        width_factor: f64,
-        rot_rad: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_id: Option<u32>,
     ) {
+        let TextPlacement {
+            text,
+            anchor_world,
+            height_world,
+            width_factor,
+            rot_rad,
+            align_x,
+            align_y,
+            underlined,
+            ..
+        } = *placement;
         if text.is_empty() {
             return;
         }
@@ -1498,7 +1644,11 @@ impl<'a> SvgEmitter<'a> {
         if expanded_text.is_empty() {
             return;
         }
-        let space_attr = if expanded_text.contains("  ") {
+        // A viewer drops spaces at both ends and all but one in between; `textLength` counts them.
+        let space_attr = if expanded_text.starts_with(' ')
+            || expanded_text.ends_with(' ')
+            || expanded_text.contains("  ")
+        {
             " xml:space=\"preserve\""
         } else {
             ""
@@ -1520,8 +1670,13 @@ impl<'a> SvgEmitter<'a> {
         } else {
             String::new()
         };
+        let opacity = if placement.alpha == 255 {
+            String::new()
+        } else {
+            format!(" fill-opacity=\"{:.3}\"", f32::from(placement.alpha) / 255.0)
+        };
         let elem = format!(
-            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.6}\" fill=\"{hex}\" stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{length}{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
+            "  <text x=\"{}\" y=\"{}\" font-size=\"{:.6}\" fill=\"{hex}\"{opacity} stroke=\"none\" text-anchor=\"{anchor}\" font-family=\"Noto Sans CJK SC, sans-serif\"{length}{space_attr}{tf_attr}{dec_attr}{clip_attr}>{}</text>\n",
             fmt_coord(bx),
             fmt_coord(by + baseline_dy),
             px_h,
@@ -1557,9 +1712,13 @@ impl<'a> SvgEmitter<'a> {
                     ..
                 } => {
                     let rgb = self.lut.resolve_resolved(style.color);
-                    let eff_lw = if *constant_width_world > 1e-6 {
+                    let is_wide = *constant_width_world > 1e-6;
+                    let max_mul = (self.vp.width.max(self.vp.height) as f32
+                        / self.base_stroke_w.max(0.2))
+                    .max(6.0);
+                    let eff_lw = if is_wide {
                         let cw_px = (*constant_width_world * self.vp.scale) as f32;
-                        (cw_px / self.base_stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                        clamp_wide_stroke_mul(cw_px / self.base_stroke_w.max(0.2), base_lw * *width_mul, max_mul)
                     } else {
                         base_lw * *width_mul
                     };
@@ -1568,10 +1727,13 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         pts,
                         *closed,
-                        rgb,
-                        eff_lw,
-                        dash.as_deref(),
-                        style.alpha,
+                        &StrokeStyle {
+                            rgb,
+                            alpha: style.alpha,
+                            width: eff_lw,
+                            dash: dash.as_deref(),
+                            force_butt_cap: is_wide,
+                        },
                         *clip_id,
                     );
                 }
@@ -1661,10 +1823,13 @@ impl<'a> SvgEmitter<'a> {
                             layer,
                             &pts,
                             closed_ring,
-                            rgb,
-                            base_lw * *width_mul,
-                            dash.as_deref(),
-                            style.alpha,
+                            &StrokeStyle {
+                                rgb,
+                                alpha: style.alpha,
+                                width: base_lw * *width_mul,
+                                dash: dash.as_deref(),
+                                force_butt_cap: false,
+                            },
                             *clip_id,
                         );
                     }
@@ -1684,305 +1849,232 @@ impl<'a> SvgEmitter<'a> {
                         layer,
                         segments,
                         hatch_clip_loops.as_ref(),
-                        rgb,
-                        base_lw * *width_mul,
-                        dash.as_deref(),
-                        style.alpha,
+                        &StrokeStyle {
+                            rgb,
+                            alpha: style.alpha,
+                            width: base_lw * *width_mul,
+                            dash: dash.as_deref(),
+                            force_butt_cap: false,
+                        },
                         *clip_id,
                     );
                 }
                 RichPrimitive::FilledContours {
-                    contours,
-                    fill_rule,
-                    use_fill_palette,
-                    alpha_override,
-                    clip_id,
-                    ..
+                    contours, fill_rule, use_fill_palette, alpha_override, gradient, clip_id, ..
                 } => {
                     let rgb = if *use_fill_palette {
                         self.lut.resolve_fill_resolved(style.color)
                     } else {
                         self.lut.resolve_resolved(style.color)
                     };
-                    let alpha = alpha_override.unwrap_or(style.alpha);
-                    self.emit_filled_contours(layer, contours, rgb, alpha, *fill_rule, *clip_id);
+                    let fill = SvgFillStyle {
+                        rgb,
+                        alpha_u8: alpha_override.unwrap_or(style.alpha),
+                        fill_rule: *fill_rule,
+                        gradient: gradient.as_deref(),
+                    };
+                    self.emit_filled_contours(layer, contours, fill, *clip_id);
                 }
-                RichPrimitive::WipeoutMask {
-                    polygon, clip_id, ..
-                } => {
-                    self.emit_filled_contours(
-                        layer,
-                        std::slice::from_ref(polygon),
-                        bg_rgb,
-                        255,
-                        RichFillRule::EvenOdd,
-                        *clip_id,
-                    );
+                RichPrimitive::WipeoutMask { polygon, clip_id, .. } => {
+                    let fill = SvgFillStyle {
+                        rgb: bg_rgb, alpha_u8: 255, fill_rule: RichFillRule::EvenOdd, gradient: None,
+                    };
+                    self.emit_filled_contours(layer, std::slice::from_ref(polygon), fill, *clip_id);
                 }
                 RichPrimitive::PointMarker { pos, clip_id, .. } => {
                     let rgb = self.lut.resolve_resolved(style.color);
                     let d = 1.6 / self.vp.scale.max(1e-9);
+                    let pt_style = StrokeStyle {
+                        rgb,
+                        alpha: style.alpha,
+                        width: 0.75,
+                        dash: None,
+                        force_butt_cap: false,
+                    };
                     self.emit_polyline(
                         layer,
                         &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
                         false,
-                        rgb,
-                        0.75,
-                        None,
-                        style.alpha,
+                        &pt_style,
                         *clip_id,
                     );
                     self.emit_polyline(
                         layer,
                         &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
                         false,
-                        rgb,
-                        0.75,
-                        None,
-                        style.alpha,
+                        &pt_style,
                         *clip_id,
                     );
                 }
                 RichPrimitive::PositionedText(pt_data) => {
-                    let crate::rich_ir::PositionedTextData {
-                        text,
-                        anchor_world,
-                        height_world,
-                        rotation_rad,
-                        align_x,
-                        align_y,
-                        underlined,
-                        etype,
-                        clip_id,
-                        ..
-                    } = pt_data.as_ref();
                     let rgb = self.lut.resolve_resolved(style.color);
-                    self.emit_text(
-                        layer,
-                        etype,
-                        text,
-                        *anchor_world,
-                        *height_world,
-                        pt_data.width_factor,
-                        *rotation_rad,
-                        *align_x,
-                        *align_y,
-                        *underlined,
-                        rgb,
-                        *clip_id,
-                    );
+                    let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
+                    self.emit_text(layer, pt_data.etype, &placement, rgb, pt_data.clip_id);
                 }
-                RichPrimitive::RasterQuad(_) => {}
+                RichPrimitive::RasterQuad(rq) => {
+                    self.emit_raster_quad(layer, &rq.spec, &rq.decoded, rq.clip_id);
+                }
             }
         }
     }
-}
 
-/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_rs(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-) -> Result<SvgExportOutcome, String> {
-    export_svg_with_layers(
-        path_str,
-        out_svg_path,
-        layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        ctb_path,
-        None,
-    )
-}
-
-/// Export a CAD drawing (or cropped region) as a layer-grouped vector SVG with optional layer filter.
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_with_layers(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-    layers: Option<&[String]>,
-) -> Result<SvgExportOutcome, String> {
-    export_svg_with_font(
-        path_str, out_svg_path, layout_arg, auto_rotate, theme, bbox_override, max_px, ctb_path,
-        layers, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn export_svg_with_font(
-    path_str: &str,
-    out_svg_path: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    ctb_path: Option<&str>,
-    layers: Option<&[String]>,
-    font_path: Option<&str>,
-) -> Result<SvgExportOutcome, String> {
-    if let Some(b) = bbox_override {
-        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
+    fn emit_raster_quad(
+        &mut self,
+        layer: &str,
+        spec: &crate::rich_ir::raster_vpclip::RasterQuadSpec,
+        decoded: &crate::rich_ir::raster_vpclip::DecodedRasterImage,
+        clip_id: Option<u32>,
+    ) {
+        use base64::Engine;
+        let img_w = decoded.width.max(1) as f64;
+        let img_h = decoded.height.max(1) as f64;
+        let sx = spec.pixel_size[0].max(1) as f64 / img_w;
+        let sy = spec.pixel_size[1].max(1) as f64 / img_h;
+        let (u_wx, u_wy) = (spec.u_vec[0] * sx, spec.u_vec[1] * sx);
+        let (v_wx, v_wy) = (spec.v_vec[0] * sy, spec.v_vec[1] * sy);
+        let (tl_wx, tl_wy) = (spec.origin[0] + v_wx * img_h, spec.origin[1] + v_wy * img_h);
+        let (tl_px, tl_py) = self.vp.to_px_f64(tl_wx, tl_wy);
+        let (tr_px, tr_py) = self.vp.to_px_f64(tl_wx + u_wx * img_w, tl_wy + u_wy * img_w);
+        let (bl_px, bl_py) = self.vp.to_px_f64(spec.origin[0], spec.origin[1]);
+        let (a, ky) = ((tr_px - tl_px) / img_w, (tr_py - tl_py) / img_w);
+        let (kx, d) = ((bl_px - tl_px) / img_h, (bl_py - tl_py) / img_h);
+        if ![tl_px, tl_py, a, ky, kx, d].iter().all(|v| v.is_finite()) {
+            return;
         }
-    }
-    let path = Path::new(path_str);
-    let (doc, probe, _doc_hit) = load_cached_doc(path)?;
-    let mut degraded_reasons: Vec<String> = Vec::new();
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
-    let scene_bbox = if let Some(b) = bbox_override {
-        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
-    } else {
-        prepared.smart_bbox.ok_or_else(|| {
-            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
-        })?
-    };
-    let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
-    })?;
-
-    crate::error_classify::validate_theme(theme)?;
-    let theme_mode = ThemeMode::parse(theme);
-    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
-            Ok(m) => Some(m),
-            Err(err) => {
-                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
-                None
+        let (mime, encoded) = if let Some(ref raw) = decoded.raw_jpeg {
+            ("image/jpeg", base64::engine::general_purpose::STANDARD.encode(raw.as_slice()))
+        } else {
+            let mut straight = Vec::with_capacity(decoded.rgba_premul.len());
+            for px in decoded.rgba_premul.chunks_exact(4) {
+                let pa = px[3] as u32;
+                if pa == 0 {
+                    straight.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    straight.push(((px[0] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(((px[1] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(((px[2] as u32 * 255 + pa / 2) / pa).min(255) as u8);
+                    straight.push(pa as u8);
+                }
             }
-        },
-        None => None,
-    };
-    let vp = SvgViewport::new(target_bbox, max_px, prepared.ucs_deg);
-    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-
-    let layer_filter = layers.and_then(|ls| {
-        let s: std::collections::HashSet<String> = ls
-            .iter()
-            .map(|l| l.trim().to_ascii_lowercase())
-            .filter(|l| !l.is_empty())
-            .collect();
-        if s.is_empty() { None } else { Some(s) }
-    });
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
-        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
-        allow_mega_guard: true,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: false,
-        shx_dir: None,
-        layer_filter,
-    };
-    let (font_pair, font_warn) = crate::render::load_font_with_source_checked(font_path);
-    if let Some(w) = font_warn {
-        degraded_reasons.push(w);
+            let mut png = Vec::new();
+            let enc = image::codecs::png::PngEncoder::new(&mut png);
+            if image::ImageEncoder::write_image(
+                enc, &straight, decoded.width, decoded.height, image::ExtendedColorType::Rgba8,
+            )
+            .is_err()
+            {
+                return;
+            }
+            ("image/png", base64::engine::general_purpose::STANDARD.encode(&png))
+        };
+        let op_attr = if spec.alpha < 255 {
+            format!(" opacity=\"{:.2}\"", (spec.alpha as f32) / 255.0)
+        } else {
+            String::new()
+        };
+        let clip_attr = self.clip_attr(clip_id, None);
+        let elem = format!(
+            "  <image width=\"{}\" height=\"{}\" transform=\"matrix({a:.6} {ky:.6} {kx:.6} {d:.6} {tl_px:.2} {tl_py:.2})\" href=\"data:{mime};base64,{encoded}\"{op_attr}{clip_attr}/>\n",
+            decoded.width, decoded.height
+        );
+        self.layer_buf_mut(layer).push_str(&elem);
     }
-    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
-    let font = font_pair.map(|(f, _)| f);
-    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+}
 
-    let mut emitter = SvgEmitter::new(
-        &ir,
-        &vp,
-        &lut,
-        font.as_deref(),
-        prepared.visible_entities > 60_000,
-        prepared.visible_entities > 250_000,
+fn write_svg_chunk<W: std::io::Write>(
+    w: &mut W,
+    total_bytes: &mut usize,
+    s: &str,
+) -> std::io::Result<()> {
+    w.write_all(s.as_bytes())?;
+    *total_bytes += s.len();
+    Ok(())
+}
+
+fn stream_svg_document<W: std::io::Write>(
+    w: &mut W,
+    emitter: &SvgEmitter<'_>,
+    vp: SvgViewport,
+    bg_hex: &str,
+) -> std::io::Result<usize> {
+    let mut total_bytes = 0usize;
+    write_svg_chunk(w, &mut total_bytes, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
+    let header = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
+        vp.width, vp.height, vp.width, vp.height
     );
-    emitter.emit_all();
-    emitter.flush_open_stroke();
+    write_svg_chunk(w, &mut total_bytes, &header)?;
+    if !emitter.defs_buf.is_empty() {
+        write_svg_chunk(w, &mut total_bytes, "<defs>\n")?;
+        write_svg_chunk(w, &mut total_bytes, &emitter.defs_buf)?;
+        write_svg_chunk(w, &mut total_bytes, "</defs>\n")?;
+    }
+    let bg_rect = format!(
+        "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>\n",
+        vp.width, vp.height
+    );
+    write_svg_chunk(w, &mut total_bytes, &bg_rect)?;
+    for (layer_name, body) in &emitter.layers {
+        if body.is_empty() {
+            continue;
+        }
+        let open_g = format!(
+            "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
+            escape_xml(layer_name)
+        );
+        write_svg_chunk(w, &mut total_bytes, &open_g)?;
+        write_svg_chunk(w, &mut total_bytes, body)?;
+        write_svg_chunk(w, &mut total_bytes, "</g>\n")?;
+    }
+    write_svg_chunk(w, &mut total_bytes, "</svg>\n")?;
+    Ok(total_bytes)
+}
 
-    let bg_hex = if theme_mode == ThemeMode::Dark {
-        "#000000"
-    } else {
-        "#ffffff"
-    };
-    let out_path = Path::new(out_svg_path);
+fn write_svg_atomic_file(
+    out_path: &Path,
+    emitter: &SvgEmitter<'_>,
+    vp: SvgViewport,
+    bg_hex: &str,
+) -> Result<usize, crate::CadError> {
+    use std::io::{BufWriter, Write as IoWrite};
     ensure_parent_dir(out_path)?;
     // Stream layer buffers via a same-directory temp file + atomic rename so mid-write
     // ENOSPC/I/O failures never leave a truncated `.svg` at `out_path`.
-    let byte_len: usize = {
-        use std::io::{BufWriter, Write as IoWrite};
-        let parent_dir = out_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let tmp_file = tempfile::NamedTempFile::new_in(parent_dir)
-            .map_err(|e| format!("Failed to create temp SVG in {}: {e}", parent_dir.display()))?;
+    let parent_dir = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_file = tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| {
+        crate::CadError::runtime(format!(
+            "Failed to create temp SVG in {}: {e}",
+            parent_dir.display()
+        ))
+    })?;
+    let total_bytes = {
         let mut w = BufWriter::with_capacity(64 * 1024, tmp_file.as_file());
-        let mut total_bytes = 0usize;
-        let mut write_chunk = |s: &str| -> Result<(), String> {
-            w.write_all(s.as_bytes())
-                .map_err(|e| format!("Failed to write SVG {}: {e}", out_path.display()))?;
-            total_bytes += s.len();
-            Ok(())
-        };
-        write_chunk("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")?;
-        let header = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\">\n",
-            vp.width, vp.height, vp.width, vp.height
-        );
-        write_chunk(&header)?;
-        if !emitter.defs_buf.is_empty() {
-            write_chunk("<defs>\n")?;
-            write_chunk(&emitter.defs_buf)?;
-            write_chunk("</defs>\n")?;
-        }
-        let bg_rect = format!(
-            "<rect width=\"{}\" height=\"{}\" fill=\"{bg_hex}\"/>\n",
-            vp.width, vp.height
-        );
-        write_chunk(&bg_rect)?;
-        for (layer_name, body) in &emitter.layers {
-            if body.is_empty() {
-                continue;
-            }
-            let open_g = format!(
-                "<g data-layer=\"{}\" fill=\"none\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n",
-                escape_xml(layer_name)
-            );
-            write_chunk(&open_g)?;
-            write_chunk(body)?;
-            write_chunk("</g>\n")?;
-        }
-        write_chunk("</svg>\n")?;
-        w.flush()
-            .map_err(|e| format!("Failed to flush SVG {}: {e}", out_path.display()))?;
-        drop(w);
-        crate::cache_version::persist_named_temp_with_umask(tmp_file, out_path)
-            .map_err(|e| format!("Failed to finalize SVG {}: {}", out_path.display(), e.error))?;
-        total_bytes
+        let bytes = stream_svg_document(&mut w, emitter, vp, bg_hex).map_err(|e| {
+            crate::CadError::runtime(format!("Failed to write SVG {}: {e}", out_path.display()))
+        })?;
+        w.flush().map_err(|e| {
+            crate::CadError::runtime(format!("Failed to flush SVG {}: {e}", out_path.display()))
+        })?;
+        bytes
     };
+    crate::cache_version::persist_named_temp_with_umask(tmp_file, out_path).map_err(|e| {
+        crate::CadError::runtime(format!(
+            "Failed to finalize SVG {}: {}",
+            out_path.display(),
+            e.error
+        ))
+    })?;
+    Ok(total_bytes)
+}
 
-    crate::append_render_doc_degraded_reasons(
-        &mut degraded_reasons,
-        &doc,
-        &probe,
-        &xref_status,
-        None,
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
-    );
+fn resolve_svg_fallback_and_tags(
+    ir: &RichSceneIR,
+    probe: &crate::ProbeInfo,
+    degraded_reasons: &mut Vec<String>,
+) -> Option<String> {
     let mut fallback_reason: Option<String> = None;
     if probe.tianzheng_suspected {
         fallback_reason = Some("tianzheng_suspected".to_string());
@@ -2014,31 +2106,225 @@ pub fn export_svg_with_font(
             degraded_reasons.push(tag);
         }
     }
+    fallback_reason
+}
 
-    let degraded = !degraded_reasons.is_empty();
+fn validate_svg_bbox(bbox_override: Option<(f64, f64, f64, f64)>) -> Result<(), crate::CadError> {
+    if let Some(b) = bbox_override {
+        if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
+            return Err(crate::CadError::invalid_bbox(
+                "InvalidBBox: bbox coordinates must be finite numbers",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct PreparedWebRichIr {
+    pub doc: Arc<acadrust::CadDocument>,
+    pub probe: crate::ProbeInfo,
+    pub xref_status: Vec<crate::fidelity_ext::XrefStatusItem>,
+    pub ir: RichSceneIR,
+    pub vp: SvgViewport,
+    pub lut: PaletteLut,
+    pub font: Option<Arc<Font>>,
+    pub font_source: Option<String>,
+    pub scene_bbox: (f64, f64, f64, f64),
+    pub visible_entities: usize,
+    pub degraded_reasons: Vec<String>,
+}
+
+pub(crate) fn prepare_rich_ir_for_svg(
+    svg_opts: &SvgExportMemOpts<'_>,
+) -> Result<PreparedWebRichIr, crate::CadError> {
+    prepare_rich_ir_for_svg_opts(svg_opts, true)
+}
+
+pub(crate) fn prepare_rich_ir_for_svg_opts(
+    svg_opts: &SvgExportMemOpts<'_>,
+    decode_rasters: bool,
+) -> Result<PreparedWebRichIr, crate::CadError> {
+    validate_svg_bbox(svg_opts.bbox_override)?;
+    let path = Path::new(svg_opts.path);
+    let (doc, mut probe, _doc_hit) = load_cached_doc(path)?;
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    let prepared = PreparedLayout::prepare(
+        &doc,
+        path,
+        svg_opts.layout,
+        svg_opts.auto_rotate,
+        svg_opts.bbox_override.is_none(),
+    )?;
+    // Project onto the sheet actually drawn, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
+    let scene_bbox = if let Some(b) = svg_opts.bbox_override {
+        (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
+    } else {
+        prepared.smart_bbox.ok_or_else(|| {
+            crate::CadError::empty_drawing(
+                "EmptyFile: no drawable entities or non-empty bounding box in layout",
+            )
+        })?
+    };
+    let target_bbox = prepared.framed_bbox(svg_opts.bbox_override).ok_or_else(|| {
+        crate::CadError::empty_drawing(
+            "EmptyFile: no drawable entities or non-empty bounding box in layout",
+        )
+    })?;
+    crate::error_classify::validate_theme_typed(svg_opts.theme)?;
+    let theme_mode = ThemeMode::parse(svg_opts.theme);
+    let ctb_map = match svg_opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
+            Ok(m) => Some(m),
+            Err(err) => {
+                degraded_reasons.push(format!("ctb_unreadable({cp}: {err})"));
+                None
+            }
+        },
+        None => None,
+    };
+    let vp = SvgViewport::new(target_bbox, svg_opts.max_px, prepared.ucs_deg);
+    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+    let layer_filter = svg_opts.layers.and_then(|ls| {
+        let s: std::collections::HashSet<String> = ls
+            .iter()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        if s.is_empty() { None } else { Some(s) }
+    });
+    let opts = RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull: true,
+        allow_mega_guard: true,
+        text_only: false,
+        expand_complex_linetypes: true,
+        generate_hatch_patterns: true,
+        decode_rasters,
+        shx_dir: svg_opts.shx_dir.map(String::from),
+        layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+        allow_raster_lod: false,
+    };
+    let (font_pair, font_warn) = crate::render::load_font_with_source_checked(svg_opts.font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
+    let font = font_pair.map(|(f, _)| f);
+    let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
+    ir.check_text_layout()?;
+    let visible_entities = prepared.visible_entities;
+    Ok(PreparedWebRichIr {
+        doc,
+        probe,
+        xref_status,
+        ir,
+        vp,
+        lut,
+        font,
+        font_source,
+        scene_bbox,
+        visible_entities,
+        degraded_reasons,
+    })
+}
+
+fn export_svg_core<F>(
+    svg_opts: &SvgExportMemOpts<'_>,
+    out_path_label: &str,
+    write_svg: F,
+) -> Result<SvgExportOutcome, crate::CadError>
+where
+    F: FnOnce(&SvgEmitter<'_>, SvgViewport, &str) -> Result<usize, crate::CadError>,
+{
+    let mut prep = prepare_rich_ir_for_svg(svg_opts)?;
+    let path = Path::new(svg_opts.path);
+    let mut emitter = SvgEmitter::new(
+        &prep.ir,
+        &prep.vp,
+        &prep.lut,
+        prep.font.as_deref(),
+        prep.visible_entities > 60_000,
+        prep.visible_entities > 250_000,
+    );
+    emitter.emit_all();
+    emitter.flush_open_stroke();
+
+    let bg_hex = if prep.lut.theme == ThemeMode::Dark {
+        "#000000"
+    } else {
+        "#ffffff"
+    };
+    let byte_len = write_svg(&emitter, prep.vp, bg_hex)?;
+    prep.ir.hatch_limits.append_reason(&mut prep.degraded_reasons);
+    crate::append_render_doc_degraded_reasons(
+        &mut prep.degraded_reasons,
+        &prep.doc,
+        &prep.probe,
+        &prep.xref_status,
+        None,
+        Some(path),
+        prep.ir.cycle_refs_count,
+        prep.ir.depth_truncated_count,
+    );
+    prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
+    let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);
+    prep.ir.wide_dash_fallbacks.append_reasons(&mut prep.degraded_reasons);
+    let degraded = !prep.degraded_reasons.is_empty();
     Ok(SvgExportOutcome {
         ok: true,
-        out_path: out_svg_path.to_string(),
-        layout: ir.active_layout.clone(),
-        width: vp.width,
-        height: vp.height,
+        out_path: out_path_label.to_string(),
+        layout: prep.ir.active_layout.clone(),
+        width: prep.vp.width,
+        height: prep.vp.height,
         size_kb: ((byte_len as f64 / 1024.0) * 100.0).round() / 100.0,
         elements_written: emitter.elements_written,
         text_elements: emitter.text_elements,
         bbox: crate::round_bbox4_like_inspect([
-            scene_bbox.0,
-            scene_bbox.1,
-            scene_bbox.2,
-            scene_bbox.3,
+            prep.scene_bbox.0,
+            prep.scene_bbox.1,
+            prep.scene_bbox.2,
+            prep.scene_bbox.3,
         ]),
-        unsupported_count: ir.unsupported_count,
-        unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
+        unsupported_count: prep.ir.unsupported_count,
+        unsupported_kinds: prep.ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
         recommend_fallback: fallback_reason.is_some(),
         fallback_reason,
-        font_source,
+        font_source: prep.font_source,
         degraded,
-        degraded_reasons,
+        degraded_reasons: prep.degraded_reasons,
     })
+}
+
+/// Export a CAD drawing (or cropped region) directly to an in-memory UTF-8 SVG byte buffer.
+pub fn export_svg_to_vec(
+    opts: &SvgExportMemOpts<'_>,
+) -> Result<(SvgExportOutcome, Vec<u8>), crate::CadError> {
+    let mut bytes = Vec::new();
+    let outcome = export_svg_core(opts, "", |emitter, vp, bg_hex| {
+        stream_svg_document(&mut bytes, emitter, vp, bg_hex)
+            .map_err(|e| crate::CadError::runtime(format!("Failed to write SVG to memory: {e}")))
+    })?;
+    Ok((outcome, bytes))
+}
+
+/// Export a CAD drawing (or cropped region) as a self-contained, layer-grouped vector SVG.
+pub fn export_svg(svg_opts: &SvgExportOpts<'_>) -> Result<SvgExportOutcome, String> {
+    validate_svg_bbox(svg_opts.bbox_override).map_err(String::from)?;
+    let path = Path::new(svg_opts.path);
+    let out_path = Path::new(svg_opts.out_svg_path);
+    crate::writeback::refuse_source_overwrite(&[path], out_path).map_err(String::from)?;
+    let mem_opts = SvgExportMemOpts::from(svg_opts);
+    export_svg_core(&mem_opts, svg_opts.out_svg_path, |emitter, vp, bg_hex| {
+        write_svg_atomic_file(out_path, emitter, vp, bg_hex)
+    })
+    .map_err(String::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -2126,16 +2412,19 @@ mod tests {
         )
         .unwrap();
 
-        let labels_out = export_labels_json_rs(
-            dxf_path.to_str().unwrap(),
-            json_path.to_str().unwrap(),
-            "Model",
-            false,
-            Some(crop_box),
-            render_out.width,
-            render_out.height,
-            render_out.bbox,
-        )
+        let labels_out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some(crop_box),
+            rendered_width: render_out.width,
+            rendered_height: render_out.height,
+            rendered_bbox: render_out.bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
         .unwrap();
 
         assert!(labels_out.ok);
@@ -2214,16 +2503,19 @@ mod tests {
 
         DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
 
-        let outcome = export_svg_rs(
-            dxf_path.to_str().unwrap(),
-            svg_path.to_str().unwrap(),
-            "Model",
-            false,
-            "color",
-            None,
-            800,
-            None,
-        )
+        let outcome = export_svg(&SvgExportOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_svg_path: svg_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 800,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
         .unwrap();
 
         assert!(outcome.ok);
@@ -2243,6 +2535,25 @@ mod tests {
         assert!(svg.contains("A&amp;B &lt;101&gt;"));
         assert!(svg.contains("transform=\"rotate("));
         assert!(svg.trim_end().ends_with("</svg>"));
+
+        let (mem_outcome, mem_bytes) = export_svg_to_vec(&SvgExportMemOpts {
+            path: dxf_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            theme: "color",
+            bbox_override: None,
+            max_px: 800,
+            ctb_path: None,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(mem_bytes, svg.as_bytes());
+        assert_eq!(mem_outcome.width, outcome.width);
+        assert_eq!(mem_outcome.height, outcome.height);
+        assert_eq!(mem_outcome.bbox, outcome.bbox);
+        assert_eq!(mem_outcome.elements_written, outcome.elements_written);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2310,16 +2621,19 @@ mod tests {
         )
         .unwrap();
 
-        let labels_out = export_labels_json_rs(
-            dxf_path.to_str().unwrap(),
-            json_path.to_str().unwrap(),
-            "Model",
-            false,
-            Some(crop_box),
-            render_out.width,
-            render_out.height,
-            render_out.bbox,
-        )
+        let labels_out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some(crop_box),
+            rendered_width: render_out.width,
+            rendered_height: render_out.height,
+            rendered_bbox: render_out.bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
         .unwrap();
 
         let (font_bytes, font_idx) = crate::render::load_font_bytes(None).expect("system CJK font");

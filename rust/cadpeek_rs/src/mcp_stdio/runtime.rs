@@ -1,7 +1,7 @@
 //! One reader, a bounded worker queue and one writer. No transport I/O under the state lock.
 use super::*;
 #[cfg(unix)]
-use cad_sidecar::stroke_ocr::InterruptiblePipe;
+use cad_sidecar::InterruptiblePipe;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -85,7 +85,7 @@ struct InputLimit(usize);
 
 impl Default for InputLimit {
     fn default() -> Self {
-        Self(crate::parse_cache_budget_bytes("CADPEEK_MCP_INPUT_MB", 64))
+        Self(cad_runtime::runtime_config::RuntimeConfig::from_env().mcp_input_bytes())
     }
 }
 
@@ -117,12 +117,14 @@ struct State {
     replies: Queue,
     control: Queue,
     eof: bool,
-    error: Option<String>,
-    fatal_frame_error: Option<String>,
+    error: Option<CadError>,
+    /// Revision saved by the latest `initialize` request; the default until one arrives.
+    protocol: McpProtocol,
+    fatal_frame_error: Option<CadError>,
 }
 
 impl State {
-    fn stop(&mut self, reason: String) {
+    fn stop(&mut self, reason: CadError) {
         self.error.get_or_insert(reason);
         for (_, flag) in self.active.drain() {
             flag.store(true, Ordering::Release);
@@ -205,13 +207,27 @@ impl State {
         None
     }
 
-    fn control(&mut self, frame: Reply) {
+    /// Queues a reader-side reply. A single frame over [`MAX_CONTROL_BYTES`] could never be
+    /// queued, so it is replaced by a small -32603 error for the same id; only a queue that
+    /// is full stops the session.
+    fn control(&mut self, mut frame: Reply) {
+        if frame.body.len() > MAX_CONTROL_BYTES {
+            let id = match &frame.ticket {
+                Some(ticket) => ticket.id.clone(),
+                None => reply_id(&frame.body),
+            };
+            frame.body = jsonrpc_error(
+                id,
+                -32603,
+                "Internal error: response exceeds the 4 MiB reply limit",
+            );
+        }
         if self
             .control
             .push(frame, MAX_CONTROL, MAX_CONTROL_BYTES)
             .is_err()
         {
-            self.stop("MCP stdout control queue saturated".into());
+            self.stop(CadError::runtime("MCP stdout control queue saturated"));
         }
     }
 
@@ -241,6 +257,16 @@ impl State {
     }
 }
 
+/// The `id` of a serialized JSON-RPC response, null when it has none.
+fn reply_id(body: &str) -> Value {
+    #[derive(serde::Deserialize)]
+    struct Id {
+        #[serde(default)]
+        id: Value,
+    }
+    serde_json::from_str::<Id>(body).map_or(Value::Null, |reply| reply.id)
+}
+
 // Execution may have changed files. Only queue admission errors are safe to retry.
 pub(super) fn output_exceeded(id: &Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"error":{
@@ -250,7 +276,7 @@ pub(super) fn output_exceeded(id: &Value) -> String {
     .to_string()
 }
 
-fn busy(id: Value) -> String {
+pub(super) fn busy(id: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"Server busy",
         "data":{"retryable":true}}})
     .to_string()
@@ -276,7 +302,7 @@ impl Server {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn stop(&self, reason: String) {
+    fn stop(&self, reason: CadError) {
         self.state().stop(reason);
         self.ready.notify_all();
     }
@@ -285,7 +311,7 @@ impl Server {
         self.ready.wait(state).unwrap_or_else(|e| e.into_inner())
     }
 
-    fn route(&self, msg: String, framing: WireFraming, profile: &str) -> Option<String> {
+    fn route(&self, msg: String, framing: WireFraming) -> Option<String> {
         let cleaned = strip_optional_utf8_bom(msg.trim_start());
         let req: Value = match serde_json::from_str(cleaned) {
             Ok(v) => v,
@@ -323,15 +349,30 @@ impl Server {
                     .max(msg.len());
                 self.state().try_send(id.clone(), req, framing, bytes)
             }
-            _ => handle_request_with_config(&req, profile, &self.config),
+            Some("initialize") => {
+                let protocol = McpProtocol::negotiate(
+                    req.pointer("/params/protocolVersion")
+                        .and_then(Value::as_str),
+                );
+                // Only a request with a valid id gets the negotiated version back, so
+                // notifications and invalid ids leave the session revision unchanged.
+                if req.get("id").is_some_and(valid_id) {
+                    self.state().protocol = protocol;
+                }
+                handle_request_with_config(&req, &self.config, protocol)
+            }
+            _ => {
+                let protocol = self.state().protocol;
+                handle_request_with_config(&req, &self.config, protocol)
+            }
         }
     }
 
-    fn read(&self, reader: &mut impl BufRead, profile: &str) {
+    fn read(&self, reader: &mut impl BufRead) {
         while self.state().error.is_none() {
             let (body, framing, fatal_reason) = match read_next_mcp_message_ex(reader) {
                 Ok(None) => break,
-                Ok(Some((msg, framing))) => (self.route(msg, framing, profile), framing, None),
+                Ok(Some((msg, framing))) => (self.route(msg, framing), framing, None),
                 Err(e) => {
                     let fatal = (!e.recoverable).then(|| e.message.clone());
                     (
@@ -347,7 +388,9 @@ impl Server {
             }
             let fatal = fatal_reason.is_some();
             if let Some(reason) = fatal_reason {
-                state.fatal_frame_error.get_or_insert(reason);
+                state
+                    .fatal_frame_error
+                    .get_or_insert(CadError::runtime(reason));
                 for (_, flag) in state.active.drain() {
                     flag.store(true, Ordering::Release);
                 }
@@ -440,9 +483,8 @@ impl Server {
 pub(super) fn serve<R: BufRead, W: Write + Send>(
     reader: &mut R,
     writer: &mut W,
-    profile: &str,
     server: Arc<Server>,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     let mut workers = Vec::new();
     for index in 0..mcp_worker_count() {
         let service = server.clone();
@@ -452,17 +494,18 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 if catch_unwind(AssertUnwindSafe(|| inherited.run(|| service.work()))).is_err() {
-                    service.stop("MCP worker panicked".into());
+                    service.stop(CadError::runtime("MCP worker panicked"));
                 }
             });
         match worker {
             Ok(worker) => workers.push(worker),
             Err(e) => {
-                server.stop(format!("MCP worker initialization failed: {e}"));
+                let error = CadError::runtime(format!("MCP worker initialization failed: {e}"));
+                server.stop(error.clone());
                 for worker in workers {
                     let _ = worker.join();
                 }
-                return Err(format!("MCP worker initialization failed: {e}"));
+                return Err(error);
             }
         }
     }
@@ -470,14 +513,14 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
         let service = server.clone();
         let output = scope.spawn(move || {
             if catch_unwind(AssertUnwindSafe(|| service.write(writer))).is_err() {
-                service.stop("MCP writer panicked".into());
+                service.stop(CadError::runtime("MCP writer panicked"));
             }
         });
-        server.read(reader, profile);
+        server.read(reader);
         let start = Instant::now();
         while !output.is_finished() || workers.iter().any(|w| !w.is_finished()) {
             if server.state().error.is_some() || start.elapsed() >= DRAIN {
-                server.stop("MCP shutdown deadline exceeded".into());
+                server.stop(CadError::runtime("MCP shutdown deadline exceeded"));
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -503,31 +546,25 @@ pub(super) fn serve<R: BufRead, W: Write + Send>(
 }
 
 #[cfg(unix)]
-pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
-    let profile = config.profile.clone();
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), CadError> {
     let server = Arc::new(Server::with_config(config));
     let stopped = || {
         let signal = server.clone();
         move || signal.state().error.is_some()
     };
     let input = InterruptiblePipe::new(io::stdin(), stopped(), None)
-        .map_err(|e| format!("MCP stdin setup failed: {e}"))?;
+        .map_err(|e| CadError::runtime(format!("MCP stdin setup failed: {e}")))?;
     let mut output = InterruptiblePipe::new(io::stdout(), stopped(), Some(WRITE_TIMEOUT))
-        .map_err(|e| format!("MCP stdout setup failed: {e}"))?;
-    serve(&mut io::BufReader::new(input), &mut output, &profile, server)
+        .map_err(|e| CadError::runtime(format!("MCP stdout setup failed: {e}")))?;
+    serve(&mut io::BufReader::new(input), &mut output, server)
 }
 
 #[cfg(not(unix))]
-pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), String> {
-    let profile = config.profile.clone();
+pub(super) fn stdio_with_config(config: policy::McpServerConfig) -> Result<(), CadError> {
     let server = Arc::new(Server::with_config(config));
     let mut reader = io::BufReader::new(io::stdin());
     let mut writer = io::stdout();
-    serve(&mut reader, &mut writer, &profile, server)
-}
-
-pub(super) fn stdio(profile: &str) -> Result<(), String> {
-    stdio_with_config(policy::McpServerConfig::with_profile(profile))
+    serve(&mut reader, &mut writer, server)
 }
 
 #[cfg(test)]
@@ -536,9 +573,8 @@ mod tests {
     use WireFraming::{ContentLength, Newline};
 
     #[test]
-    fn rayon_context_masks_outer_rules_and_restores_on_panic() {
+    fn rayon_context_masks_outer_scope_and_restores_on_panic() {
         let empty = RequestContext::capture();
-        let _rules = v7_bridge::enter_active_rule_pack(&cad_plugin_api::RulePack::default());
         let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(true);
         let flag = Arc::new(AtomicBool::new(false));
         let active = with_request(Some(flag.clone()), RequestContext::capture);
@@ -550,12 +586,10 @@ mod tests {
         pool.install(|| {
             active.run(|| {
                 assert!(request_cancelled());
-                assert!(v7_bridge::snapshot_active_rule_pack().is_some());
                 assert!(crate::fidelity_ext::allow_external_xrefs_enabled());
                 let panic = catch_unwind(AssertUnwindSafe(|| {
                     empty.run(|| {
                         assert!(!request_cancelled());
-                        assert!(v7_bridge::snapshot_active_rule_pack().is_none());
                         assert!(!crate::fidelity_ext::allow_external_xrefs_enabled());
                         panic!("unwind nested task");
                     })
@@ -563,11 +597,9 @@ mod tests {
                 .unwrap_err();
                 assert_eq!(panic.downcast_ref::<&str>(), Some(&"unwind nested task"));
                 assert!(request_cancelled());
-                assert!(v7_bridge::snapshot_active_rule_pack().is_some());
                 assert!(crate::fidelity_ext::allow_external_xrefs_enabled());
             });
             assert!(current_request().is_none());
-            assert!(v7_bridge::snapshot_active_rule_pack().is_none());
             assert!(!crate::fidelity_ext::allow_external_xrefs_enabled());
         });
     }
@@ -612,7 +644,11 @@ mod tests {
             id: id.clone(),
             flag,
         };
-        let encode = || output::encode(&budget, &id, Ok((json!({"text":"hello"}), None)));
+        let call = output::Call {
+            tool: "cad_query",
+            ..output::Call::default()
+        };
+        let encode = || output::encode(&budget, &id, &call, Ok((json!({"text":"hello"}), None)));
         let (body, permit) = encode().unwrap();
         state.reply(ticket, Some((body, Some(permit))), Newline);
         assert!(encode().is_none());
@@ -627,22 +663,20 @@ mod tests {
         let service = Server::default();
         for i in 0..=MAX_JOBS {
             let msg =
-                json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"cad_query"},"id":i});
-            let response = service.route(msg.to_string(), Newline, "core");
+                json!({"jsonrpc":"2.0","method":"tools/call","params":{"name":"cad_eval"},"id":i});
+            let response = service.route(msg.to_string(), Newline);
             assert_eq!(response.is_some(), i == MAX_JOBS);
         }
         let ping = service
             .route(
                 r#"{"jsonrpc":"2.0","method":"ping","id":99}"#.into(),
                 ContentLength,
-                "core",
             )
             .unwrap();
         assert_eq!(serde_json::from_str::<Value>(&ping).unwrap()["id"], 99);
         service.route(
             r#"{"method":"notifications/cancelled","params":{"requestId":3}}"#.into(),
             Newline,
-            "core",
         );
         assert_eq!(service.state().jobs.len(), MAX_JOBS - 1);
     }
@@ -683,25 +717,65 @@ mod tests {
             (Value::Null, json!({}), -32600),
             (json!(1), json!([]), -32602),
         ] {
-            let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"cad_query","arguments":args}});
-            let result = service.route(msg.to_string(), Newline, "core").unwrap();
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"cad_eval","arguments":args}});
+            let result = service.route(msg.to_string(), Newline).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&result).unwrap()["error"]["code"],
                 code
             );
         }
         assert!(service.state().active.is_empty());
-        for (request, expected) in [
-            ("2025-11-25", "2025-11-25"),
-            ("2026-99-99", MCP_PROTOCOL_VERSION),
+        for (request, expected, protocol) in [
+            ("2025-11-25", "2025-11-25", McpProtocol::V2025_11_25),
+            ("2026-99-99", MCP_PROTOCOL_VERSION, McpProtocol::V2024_11_05),
+            ("2026-06-30", "2025-11-25", McpProtocol::V2025_11_25),
         ] {
             let msg = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":request}});
-            let result = service.route(msg.to_string(), Newline, "core").unwrap();
+            let result = service.route(msg.to_string(), Newline).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&result).unwrap()["result"]["protocolVersion"],
                 expected
             );
+            assert_eq!(service.state().protocol, protocol, "{request}");
         }
+    }
+
+    #[test]
+    fn initialize_notification_keeps_protocol() {
+        let service = Server::default();
+        let notification = json!({"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        assert!(service
+            .route(notification.to_string(), Newline)
+            .is_none());
+        assert_eq!(service.state().protocol, McpProtocol::default());
+
+        let invalid = json!({"jsonrpc":"2.0","id":null,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        let result = service.route(invalid.to_string(), Newline).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&result).unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(service.state().protocol, McpProtocol::default());
+    }
+
+    #[test]
+    fn tools_list_exposes_only_cad_eval_and_negotiates_protocol() {
+        let service = Server::default();
+        let tools_list = || {
+            service
+                .route(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.into(),
+                    Newline,
+                )
+                .unwrap()
+        };
+        assert!(!tools_list().contains("\"outputSchema\""));
+        assert!(tools_list().contains("\"cad_eval\""));
+
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        service.route(init.to_string(), Newline).unwrap();
+        assert_eq!(service.state().protocol, McpProtocol::V2025_06_18);
+        assert!(!tools_list().contains("\"outputSchema\""));
     }
 
     #[test]
@@ -721,6 +795,48 @@ mod tests {
             json!({"executed":true,"retryable":false})
         );
         assert_eq!(frame.framing, ContentLength);
+    }
+
+    #[test]
+    fn resources_read_is_answered_not_found_without_queueing() {
+        let service = Server::default();
+        let read = |id: Value, uri: Value| {
+            let msg = json!({"jsonrpc":"2.0","id":id,"method":"resources/read","params":{"uri":uri}});
+            service.route(msg.to_string(), Newline)
+        };
+        let uri = json!("maiyulao-cad://measure//tmp/a.dwg");
+        let frame: Value = serde_json::from_str(&read(json!(1), uri.clone()).unwrap()).unwrap();
+        assert_eq!(
+            frame,
+            json!({"jsonrpc":"2.0","id":1,"error":{
+                "code":-32002,"message":"Resource not found","data":{"uri":uri}
+            }})
+        );
+        assert!(service.state().jobs.is_empty());
+        assert!(service.state().active.is_empty());
+    }
+
+    #[test]
+    fn oversized_control_frame_is_answered_without_stopping() {
+        // One reader-side reply over the 4 MiB limit used to stop the session: every
+        // in-flight request was cancelled and later requests got no answer.
+        let service = Server::default();
+        let mut state = service.state();
+        state.try_send(json!(1), Value::Null, Newline, 1);
+        let flag = state.active[&json!(1)].clone();
+        let text = "x".repeat(MAX_CONTROL_BYTES);
+        let body = json!({"jsonrpc": "2.0", "id": 7, "result": {"text": text}}).to_string();
+        state.control(Reply {
+            body,
+            _permit: None,
+            framing: Newline,
+            ticket: None,
+        });
+        assert!(state.error.is_none());
+        assert!(!flag.load(Ordering::Acquire));
+        let reply: Value = serde_json::from_str(&state.control.frames[0].body).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(reply["error"]["code"], json!(-32603));
     }
 
     #[test]
@@ -746,7 +862,9 @@ mod tests {
         });
         drop(state);
         service.write(&mut Broken);
-        assert!(service.state().error.is_some());
+        let error = service.state().error.clone().unwrap();
+        assert_eq!(error.code(), CadErrorCode::RuntimeError);
+        assert!(error.to_string().starts_with("MCP stdout write failed: "));
         assert!(flag.load(Ordering::Acquire));
         assert!(service.state().jobs.is_empty());
     }

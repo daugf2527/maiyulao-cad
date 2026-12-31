@@ -1,0 +1,3 @@
+packaging/desktop/**/*.cmd text eol=crlf
+packaging/desktop/**/*.sh text eol=lf
+packaging/desktop/**/*.command text eol=lf

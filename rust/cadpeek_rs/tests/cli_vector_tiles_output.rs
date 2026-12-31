@@ -10,31 +10,11 @@ use regex::Regex;
 use serde_json::Value;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 fn run(args: &[&str]) -> Output {
     hermetic_cmd()
@@ -74,10 +54,6 @@ fn stage(tmp: &Path, rel: &str) -> PathBuf {
     let dst = tmp.join(rel);
     std::fs::copy(public_fixture(rel), &dst).unwrap_or_else(|e| panic!("stage {rel}: {e}"));
     dst
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 const JPEG_MAGIC: [u8; 3] = [0xFF, 0xD8, 0xFF];
@@ -290,6 +266,35 @@ fn tile_pngs(dest: &Path, v: &Value, tag: &str) -> Vec<String> {
         "{tag}: png file count vs JSON tile_count"
     );
     pngs
+}
+
+
+#[test]
+fn geo_viewer_grid_is_independent_of_encoded_tile_size() {
+    use acadrust::{entities::Line, CadDocument, DxfWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let src = tmp.path().join("site.dxf");
+    let mut doc = CadDocument::new();
+    let line = Line::from_coords(14.0, 35.0, 0.0, 16.0, 36.0, 0.0);
+    doc.add_entity(EntityType::Line(line)).expect("add LINE");
+    DxfWriter::new(&doc).write_to_file(&src).expect("write site");
+
+    for size in [128_u32, 512] {
+        let requested_size = size.to_string();
+        let dest = tmp.path().join(&requested_size);
+        let result = run_json(&[
+            "render", path_str(&src), "--layout", "Model", "--no-rotate", "--tiles",
+            "--epsg", "4326", "--min-zoom", "4", "--max-zoom", "4", "--tile-size",
+            &requested_size, "-o", path_str(&dest), "--json",
+        ]);
+        assert_eq!(result["mode"], "geo_xyz");
+        assert_eq!(png_dims(&dest.join("4/8/6.png")), (size, size));
+        let html = std::fs::read_to_string(dest.join("index.html")).expect("read viewer");
+        let (_, overlay) = html.split_once("const cadLayer = L.tileLayer(").expect("CAD overlay");
+        let (options, _) = overlay.split_once(".addTo(map)").expect("layer options");
+        assert!(options.contains("tileSize: 256"), "wrong Leaflet grid: {options}");
+    }
 }
 
 #[test]

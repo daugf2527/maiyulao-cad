@@ -109,7 +109,7 @@ def test_shared_render_window(tmp_path, layout):
             assert image.size == (size, size)
             pixels = np.asarray(image.convert("RGB"))
 
-        def project(x, y):
+        def project(x, y, *, meta=meta):
             delta = np.array([x, y]) - meta["scene_anchor"]
             return meta["pixel_anchor"] + np.array(meta["pixel_basis"]) @ delta
 

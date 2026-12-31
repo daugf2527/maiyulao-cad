@@ -4,36 +4,55 @@ members = [
     ".",
     "../crates/cad-kernel",
     "../crates/cad-plugin-api",
+    "../crates/cad-json-projection",
+    "../crates/cad-shx",
+    "../crates/cad-render-assets",
+    "../crates/cad-runtime",
     "../crates/cad-standards",
     "../crates/cad-enablers",
     "../crates/cad-sidecar",
+    "../crates/cad-scene-ir",
+    "../crates/cad-vm",
+    "../crates/cad-web",
 ]
 default-members = ["."]
 
-# geo-polygonize-core 1.3 requests geo 0.32, whose i_overlay range is
-# incompatible with Curvo's. The polygonizer uses this facade.
+# geo-polygonize-core 1.3 requests geo 0.32 (legacy i_overlay 4.x).
+# Bridge it to geo 0.34 (i_overlay 9.5); curvo 0.5.2 uses geo 0.34 natively.
 [patch.crates-io]
 geo = { path = "../crates/geo-compat" }
+rstar = { path = "../crates/rstar-compat" }
 
 [workspace.dependencies]
-acadrust = { git = "https://github.com/hakanaktt/acadrust.git", rev = "26fd980ae07da51ed6032bfbb777b04b4358e8e7" }
+acadrust = { git = "https://github.com/daugf2527/acadrust.git", rev = "d38da920d4fde007e8cdc45ee47b7ac2de888b6c", features = ["arch", "civil", "map"] }
 tempfile = "3"
-walkdir = "2.5"
+walkdir = "3.1"
 regex = { version = "1", default-features = false, features = ["std", "unicode-case", "unicode-perl"] }
+
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.lints.clippy]
+# Thresholds enforced via rust/cadpeek_rs/clippy.toml and P2 architecture ratchet gates;
+# broad clippy::all / unused_imports cleanup is closed (#281); silent Result swallows tracked in #285.
+dbg_macro = "warn"
+let_underscore_must_use = "warn"
+todo = "warn"
+unimplemented = "warn"
 
 [package]
 name = "maiyulao-cad"
-version = "11.4.0"
+version = "14.0.0"
 edition = "2021"
 rust-version = "1.92"
-license = "MIT"
+license = "AGPL-3.0-only"
 authors = ["Maiyulao CAD Contributors <https://github.com/daugf2527/maiyulao-cad>"]
-description = "卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) drawing editor, parser, rasterizer, vector PDF, topology audit/diff & CLI (zero Python/ODA)"
+description = "DWG/DXF viewer, editor & quantity takeoff (BOM) MCP server for Claude Code/Cursor — no AutoCAD or ODA (Maiyulao CAD, pure Rust)"
 homepage = "https://github.com/daugf2527/maiyulao-cad"
 repository = "https://github.com/daugf2527/maiyulao-cad"
 readme = "../../README.md"
-keywords = ["cad", "dwg", "dxf", "pdf", "engineering"]
-categories = ["command-line-utilities", "graphics", "parser-implementations"]
+keywords = ["cad", "dwg", "dxf", "mcp", "quantity-takeoff"]
+categories = ["command-line-utilities", "graphics", "parser-implementations", "encoding"]
 
 [lib]
 name = "_rust_core"
@@ -42,13 +61,7 @@ crate-type = ["cdylib", "rlib"]
 [[bin]]
 name = "maiyulao-cad"
 path = "src/bin/cadpeek_rs.rs"
-required-features = ["cli"]
-
-[[bin]]
-name = "tarch_probe"
-path = "src/bin/tarch_probe.rs"
-required-features = ["cli"]
-
+required-features = ["cli-core"]
 
 [[example]]
 name = "curve_compare"
@@ -61,69 +74,92 @@ required-features = ["engine-eval"]
 
 [features]
 source-audit = ["cli", "acadrust/serde"]
-default = ["python"]
-python = ["dep:pyo3"]
-cli = ["dep:clap", "dep:sha2"]
-engine-eval = []
-polygonize-eval = ["engine-eval"]
+default = ["python", "agent-compiler", "domain-packs"]
+python = ["dep:pyo3", "agent-compiler", "domain-packs"]
+cli = ["cli-core", "domain-packs"]
+cli-core = ["dep:clap", "dep:sha2", "agent-compiler", "web"]
+web = ["dep:cad-web"]
+domain-packs = ["domain-aec", "domain-tarch", "domain-mcad"]
+domain-aec = []
+domain-tarch = []
+domain-mcad = []
+agent-compiler = ["dep:miniz_oxide", "dep:cad-vm", "dep:ezpz", "dep:petgraph", "dep:sha2"]
+engine-eval = ["cad-scene-ir/engine-eval"]
+polygonize-eval = ["engine-eval", "cad-scene-ir/polygonize-eval"]
 # Opt-in feature to embed a user-supplied OFL subset CJK font (<= 5 MiB) via
 # MAIYULAO_EMBED_CJK_FONT=/path/to/subset.ttf without bloating default releases.
 embedded-cjk-font = []
+# Experimental multi-threaded vello_cpu raster backend (off in default release builds; opt-in for parity tests).
+vello-experimental = ["dep:vello_cpu"]
 
 [build-dependencies]
-sha2 = "0.10"
+miniz_oxide = "0.9"
+sha2 = "0.11.3"
 
 [dependencies]
-sha2 = { version = "0.10", optional = true }
-acadrust = { workspace = true, features = ["render", "export"] }
+getrandom = "0.4"
+miniz_oxide = { version = "0.9", optional = true }
+sha2 = { version = "0.11.3", optional = true }
+acadrust = { workspace = true, features = ["render-compile"] }
 cad-enablers = { path = "../crates/cad-enablers" }
+cad-json-projection = { path = "../crates/cad-json-projection" }
 cad-kernel = { path = "../crates/cad-kernel" }
 cad-plugin-api = { path = "../crates/cad-plugin-api" }
+cad-render-assets = { path = "../crates/cad-render-assets" }
+cad-runtime = { path = "../crates/cad-runtime" }
+cad-scene-ir = { path = "../crates/cad-scene-ir" }
+cad-shx = { path = "../crates/cad-shx" }
 cad-sidecar = { path = "../crates/cad-sidecar" }
 cad-standards = { path = "../crates/cad-standards" }
-base64 = "0.22"
-calamine = { version = "0.40", default-features = false }
+cad-vm = { path = "../crates/cad-vm", optional = true }
+cad-web = { path = "../crates/cad-web", optional = true }
+ezpz = { version = "0.2.29", optional = true }
+petgraph = { version = "0.8", optional = true }
+base64 = "0.23.1"
+calamine = { version = "0.41.0", default-features = false }
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"], optional = true }
 encoding_rs = "0.8"
 flate2 = "1"
-adler2 = "2"
-ttf-parser = "0.25"
-i_overlay = { version = "9.3", features = ["allow_multithreading"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "webp"] }
-krilla = "0.8.2"
-lopdf = { version = "0.38.0", default-features = false }
+krilla = { version = "0.8.2", features = ["rayon"] }
+hayro-interpret = "0.10.0"
+lopdf = { version = "0.48", default-features = false }
 memchr = "2"
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"], optional = true }
-quick-xml = { version = "0.42", features = ["encoding"] }
-rayon = "1.10"
+memmap2 = "0.9"
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py310"], optional = true }
+proj4rs = "0.3.1"
+proj4wkt = "0.2.0"
+quick-xml = { version = "0.43.0", features = ["encoding"] }
+rayon = "1.12"
 regex = { workspace = true }
 rstar = "0.14"
-robust = "1.2.0"
-geo = { version = "0.33.1", default-features = false }
-geo-polygonize-core = { version = "=1.3.0", default-features = false }
-petgraph = { version = "0.8.3", default-features = false }
+geo = { version = "0.34.0", default-features = false }
 rustc-hash = "2"
+skrifa = { version = "0.50.0", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-hex = { version = "0.4.3", default-features = false }
+serde_json = { version = "1", features = ["preserve_order", "raw_value", "float_roundtrip"] }
 tempfile = { workspace = true }
 tiny-skia = "0.12"
-curvo = { version = "=0.3.3", default-features = false }
-kurbo = "0.13.1"
-cavalier_contours = "0.9.0"
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline", "multithreading"], optional = true }
+kurbo = "0.13.2"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+cavalier_contours = "0.9.0"
 xxhash-rust = { version = "0.8", features = ["xxh3", "std"] }
-yoke = { version = "0.8", features = ["derive"] }
-zip = { version = "9.1", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+rust_xlsxwriter = { version = "0.107.0", default-features = false }
+
+[dev-dependencies]
+cad-scene-ir = { path = "../crates/cad-scene-ir", features = ["test-probes"] }
+curvo = { version = "=0.5.2", default-features = false }
 
 [target.'cfg(not(any(target_os = "android", target_vendor = "win7")))'.dependencies]
-mimalloc = { version = "0.1", default-features = false, features = ["extended"] }
+mimalloc = { version = "3.7.3", default-features = false, features = ["extended"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true
 
 [profile.dev]
 debug = 0
@@ -146,4 +182,12 @@ debug = 0
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
+strip = "symbols"
+
+[profile.ci]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = false
 strip = "symbols"

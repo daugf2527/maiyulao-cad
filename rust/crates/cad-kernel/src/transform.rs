@@ -7,10 +7,10 @@
 //! - Attribute entity parent-OCS transform: `M_att = M_parent * M_OCS(N_att)` (while constant `ATTDEF`
 //!   definitions live in block-local space and receive `M_child * M_OCS(N_attdef)`).
 
-use acadrust::entities::Insert;
+use acadrust::entities::{Insert, Viewport};
 use acadrust::types::Vector3;
 
-pub use crate::expander::{walk_entity_dag_with_mat4, DagWalkOpts};
+pub use crate::expander::WalkControl;
 
 /// Row-major 4x4 homogeneous affine matrix (`m[row * 4 + col]`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,6 +228,12 @@ impl Mat4 {
         (m[0] * x + m[1] * y + m[3], m[4] * x + m[5] * y + m[7])
     }
 
+    /// Whether local Z contributes to the projected XY plane (tilted OCS / 3D rotation).
+    #[inline]
+    pub fn projects_z(&self) -> bool {
+        self.0[2] != 0.0 || self.0[6] != 0.0
+    }
+
     /// Transform an entity-local OCS point `(x, y, elevation)` with extrusion `normal` through `self`.
     #[inline]
     pub fn apply_ocs_xy(&self, normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
@@ -367,8 +373,48 @@ pub struct PlacedConic {
 }
 
 impl PlacedConic {
+    #[inline]
+    pub fn full(&self) -> bool {
+        self.sweep.abs() >= std::f64::consts::TAU
+    }
+
+    #[inline]
+    pub fn radius_est(&self) -> f64 {
+        self.u.length().max(self.v.length())
+    }
+
+    #[inline]
+    pub fn steps(&self, policy: crate::curves::ArcStepPolicy) -> usize {
+        policy.steps(self.sweep.abs(), self.radius_est())
+    }
+
+    #[inline]
     pub fn point(&self, t: f64) -> Vector3 {
         self.center + self.u * t.cos() + self.v * t.sin()
+    }
+
+    /// Iterate 3D points along this conic over `steps.max(1)` angular subdivisions.
+    pub fn samples(&self, steps: usize, include_end: bool) -> impl Iterator<Item = Vector3> + '_ {
+        let n = steps.max(1);
+        (0..n + usize::from(include_end))
+            .map(move |i| self.point(self.start + self.sweep * (i as f64) / (n as f64)))
+    }
+
+    /// Sample this 3D conic using `policy` and project each 3D point via `project`.
+    pub fn sample_projected<T>(
+        &self,
+        policy: crate::curves::ArcStepPolicy,
+        include_end: bool,
+        mut project: impl FnMut(Vector3) -> Option<T>,
+    ) -> Vec<T> {
+        let steps = self.steps(policy);
+        let mut out = Vec::with_capacity(steps + usize::from(include_end));
+        for p in self.samples(steps, include_end) {
+            if let Some(projected) = project(p) {
+                out.push(projected);
+            }
+        }
+        out
     }
 
     pub fn xy(self) -> Option<ProjectedArc> {
@@ -444,10 +490,33 @@ impl ProjectedArc {
          self.center.1 + self.u.1 * c + self.v.1 * s)
     }
 
+    #[inline]
+    pub fn radius_est(&self) -> f64 {
+        self.u.0.hypot(self.u.1).max(self.v.0.hypot(self.v.1))
+    }
+
+    #[inline]
+    pub fn steps(&self, policy: crate::curves::ArcStepPolicy) -> usize {
+        policy.steps(self.sweep.abs(), self.radius_est())
+    }
+
     pub fn samples(&self, steps: usize, include_end: bool) -> impl Iterator<Item = (f64, f64)> + '_ {
         let n = steps.max(1);
         (0..n + usize::from(include_end))
             .map(move |i| self.point(self.start + self.sweep * i as f64 / n as f64))
+    }
+
+    /// Sample this 2D projected conic using `steps.max(1)` angular subdivisions, keeping finite points.
+    pub fn sample_with_steps(&self, steps: usize, include_end: bool) -> Vec<[f64; 2]> {
+        self.samples(steps, include_end)
+            .filter_map(|(x, y)| (x.is_finite() && y.is_finite()).then_some([x, y]))
+            .collect()
+    }
+
+    /// Sample this 2D projected conic according to `policy`, keeping finite points.
+    pub fn sample(&self, policy: crate::curves::ArcStepPolicy, include_end: bool) -> Vec<[f64; 2]> {
+        let steps = self.steps(policy);
+        self.sample_with_steps(steps, include_end)
     }
 
     pub fn bbox(&self) -> Option<(f64, f64, f64, f64)> {
@@ -495,8 +564,28 @@ pub fn positive_sweep(start: f64, end: f64) -> Option<f64> {
     Some(if delta == 0.0 { TAU } else { delta })
 }
 
+/// Whether an OCS extrusion `normal` names a direction the arbitrary-axis algorithm can use:
+/// every component finite.
+///
+/// Only the direction matters, so a finite magnitude is never range-checked:
+/// [`normalize_ocs_normal`] rescales huge components before normalizing, and a zero-length
+/// normal takes the kernel-wide `+Z` default (the DXF default extrusion). A NaN/Inf component
+/// names no direction at all: [`normalize_ocs_normal`] only falls back to `+Z` there so that a
+/// transform never carries `NaN`, which must not turn an undefined entity into a measured one.
+///
+/// Single defined-geometry rule for every OCS entity whose validity the loader probe
+/// (`entity_has_invalid_coords`) and the extractors share: `CIRCLE`/`ARC`/`ELLIPSE`
+/// ([`crate::entity_geom::conic`]) and `LWPOLYLINE`/`POLYLINE2D`
+/// ([`crate::entity_geom::polyline`]).
+#[inline]
+pub fn ocs_normal_is_defined(normal: &Vector3) -> bool {
+    normal.x.is_finite() && normal.y.is_finite() && normal.z.is_finite()
+}
+
 /// Normalize a non-zero finite extrusion/normal vector `(nx, ny, nz)` (`len > 1e-12`) to unit length.
 /// Degenerate zero-length (`len <= 1e-12`) or non-finite vectors safely fall back to `+Z`, never producing `NaN`.
+/// The non-finite fallback only keeps transforms NaN-free; whether such an entity is defined
+/// geometry is decided by [`ocs_normal_is_defined`], which rejects it.
 #[inline]
 pub fn normalize_ocs_normal(normal: Vector3) -> Vector3 {
     let (nx, ny, nz) = (normal.x, normal.y, normal.z);
@@ -541,6 +630,78 @@ pub fn is_ocs_normal_standard_z(normal: Vector3) -> bool {
 pub fn ocs_to_wcs_2d(normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
     let p = Mat4::from_ocs_arbitrary_axis(normal).transform_point(Vector3::new(x, y, elevation));
     (p.x, p.y)
+}
+
+/// 3D-to-2D orthographic projection camera for non-top-view 3D viewports.
+#[derive(Debug, Clone, Copy)]
+pub struct OrthoCamera3D {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub view_dir: [f64; 3],
+    pub is_top_down: bool,
+}
+
+impl OrthoCamera3D {
+    /// Linear rows of the composed block transform. Translation is added after projection.
+    pub fn from_linear_transform(world: &Mat4) -> Self {
+        let m = &world.0;
+        Self {
+            right: [m[0], m[1], m[2]],
+            up: [m[4], m[5], m[6]],
+            view_dir: [m[8], m[9], m[10]],
+            is_top_down: false,
+        }
+    }
+
+    /// Canonical XY top-down camera (`+Z` view direction).
+    pub fn top_down() -> Self {
+        Self {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            view_dir: [0.0, 0.0, 1.0],
+            is_top_down: true,
+        }
+    }
+
+    /// Build an orthographic camera from a PaperSpace `Viewport`'s `view_direction`
+    /// using the canonical [`Mat4::from_ocs_arbitrary_axis`] DCS basis.
+    ///
+    /// Note: `vp.twist_angle` is applied in the 2D paper-space transform matrix, so it is
+    /// intentionally not baked into `right`/`up` here to avoid double rotation.
+    pub fn from_viewport(vp: &Viewport) -> Self {
+        let dir = vp.view_direction;
+        if !dir.x.is_finite() || !dir.y.is_finite() || !dir.z.is_finite() {
+            return Self::top_down();
+        }
+        let len_sq = dir.length_squared();
+        if !len_sq.is_finite() || len_sq <= 1e-18 {
+            return Self::top_down();
+        }
+        let d = normalize_ocs_normal(dir);
+        if d.x.abs() < 1e-6 && d.y.abs() < 1e-6 && d.z > 0.999_999 {
+            return Self::top_down();
+        }
+
+        let basis = Mat4::from_ocs_arbitrary_axis(d);
+        Self {
+            right: [basis.0[0], basis.0[4], basis.0[8]],
+            up: [basis.0[1], basis.0[5], basis.0[9]],
+            view_dir: [d.x, d.y, d.z],
+            is_top_down: false,
+        }
+    }
+
+    /// Orthographically project a 3D world point `(x, y, z)` onto the 2D view plane.
+    #[inline]
+    pub fn project(&self, x: f64, y: f64, z: f64) -> (f64, f64) {
+        if self.is_top_down {
+            return (x, y);
+        }
+        (
+            x * self.right[0] + y * self.right[1] + z * self.right[2],
+            x * self.up[0] + y * self.up[1] + z * self.up[2],
+        )
+    }
 }
 
 #[cfg(test)]

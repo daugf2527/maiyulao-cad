@@ -1,26 +1,88 @@
 use super::{
     batch::Batch,
-    entities::{add_item, block_record, point, positive, valid_name},
+    entities::{block_record, point, valid_name},
     schema::{Drawing, Item, Shape},
+    settings,
 };
-use acadrust::{CadDocument, Color, DxfVersion, Layer, Vector2};
+use acadrust::types::DxfVersion;
+use acadrust::CadDocument;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
-    let mut doc = CadDocument::with_version(DxfVersion::AC1027);
-    doc.header.insertion_units = match d.units.as_str() {
+pub(crate) fn parse_target_dwg_version(raw: Option<&str>) -> Result<DxfVersion, crate::CadError> {
+    let Some(raw_str) = raw else {
+        return Ok(DxfVersion::AC1027);
+    };
+    let norm = raw_str.trim().to_ascii_uppercase();
+    if norm.is_empty() {
+        return Ok(DxfVersion::AC1027);
+    }
+    match norm.as_str() {
+        "AC1032" | "2018" | "R2018" => Ok(DxfVersion::AC1032),
+        "AC1027" | "2013" | "R2013" => Ok(DxfVersion::AC1027),
+        "AC1024" | "2010" | "R2010" => Ok(DxfVersion::AC1024),
+        "AC1021" | "2007" | "R2007" => Ok(DxfVersion::AC1021),
+        _ => Err(crate::CadError::invalid_args(format!(
+            "version must be AC1021 (2007), AC1024 (2010), AC1027 (2013), or AC1032 (2018) (got '{raw_str}')"
+        ))),
+    }
+}
+
+pub(crate) fn format_dwg_version(v: DxfVersion) -> &'static str {
+    match v {
+        DxfVersion::AC1032 => "AC1032",
+        DxfVersion::AC1027 => "AC1027",
+        DxfVersion::AC1024 => "AC1024",
+        DxfVersion::AC1021 => "AC1021",
+        DxfVersion::AC1018 => "AC1018",
+        DxfVersion::AC1015 => "AC1015",
+        DxfVersion::AC1014 => "AC1014",
+        DxfVersion::AC1012 => "AC1012",
+        _ => "UNKNOWN",
+    }
+}
+
+pub(crate) fn init_created_doc(
+    version: Option<&str>,
+    units: &str,
+) -> Result<CadDocument, crate::CadError> {
+    let target_version = parse_target_dwg_version(version)?;
+    let mut doc = CadDocument::with_version(target_version);
+    doc.header.insertion_units = match units {
         "mm" => 4,
         "cm" => 5,
         "m" => 6,
         "in" => 1,
         "ft" => 2,
-        _ => return Err("units must be mm, cm, m, in or ft".into()),
+        _ => return Err(crate::CadError::invalid_args("units must be mm, cm, m, in or ft")),
     };
+    doc.header.measurement = i16::from(!matches!(units, "in" | "ft"));
+    if doc.header.measurement == 0 && doc.header.template_description.is_empty() {
+        doc.header.template_description = "Imperial".to_owned();
+    }
+    Ok(doc)
+}
+
+pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
+    d.entities.iter_mut().for_each(super::field_aliases::normalize);
+    let mut doc = settings::new_document(
+        d.version.as_deref(),
+        &d.units,
+        d.point_display_mode,
+        d.point_display_size,
+    )
+    .map_err(|e| e.message().to_owned())?;
+    if let Some(frame_mode) = d.wipeout_frame {
+        if !matches!(frame_mode, 0..=2) {
+            return Err("wipeout_frame must be 0 (hidden), 1 (show & plot), or 2 (show only)".into());
+        }
+        doc.set_wipeout_frame(frame_mode);
+    }
     if d.dimension_styles.len() > 128
+        || d.text_styles.len() > 128
         || d.layouts.len() > 64
         || d.layouts.iter().map(|s| s.viewports.len()).sum::<usize>() > 256
     {
-        return Err("maximum 128 dimension styles, 64 layouts and 256 viewports".into());
+        return Err("maximum 128 dimension/text styles, 64 layouts and 256 viewports".into());
     }
     if (d.entities.is_empty() && d.operations.is_empty())
         || d.operations.len() > 1024
@@ -29,63 +91,36 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
         || d.entities.len()
             + d.operations.len()
             + d.blocks.iter().map(|b| b.entities.len()).sum::<usize>()
-            > 50000
+            > super::MAX_DRAWING_ENTITIES
     {
-        return Err(
-            "need at least one model entity, max 50000 entities, 1024 blocks and 1024 layers"
-                .into(),
-        );
+        return Err(format!(
+            "need at least one model entity, max {} entities, 1024 blocks and 1024 layers",
+            super::MAX_DRAWING_ENTITIES
+        ));
     }
-    {
-        let h = d.dimension_height.unwrap_or_else(|| {
-            // Choose a legible default relative to the shortest dimension in the requested units.
-            d.entities
-                .iter()
-                .filter_map(|item| {
-                    if item["type"] != "dimension" || item["axis"].is_null() {
-                        return None;
-                    }
-                    let i = usize::from(item["axis"] == "y");
-                    Some((item["from"][i].as_f64()? - item["to"][i].as_f64()?).abs() / 24.)
-                })
-                .reduce(f64::min)
-                .unwrap_or(2.5)
-        });
-        let style = doc
-            .dim_styles
-            .get_mut("Standard")
-            .ok_or("missing Standard dimension style")?;
-        style.dimtxt = positive(h, "dimension_height")?;
-        style.dimzin = 10;
-        style.dimdec = 3;
-        style.dimadec = style.dimdec;
-        style.dimasz = h * 0.7;
-        style.dimexe = h * 0.5;
-        style.dimexo = h * 0.25;
-        style.dimgap = 0.;
-    }
+    let height = d.dimension_height.unwrap_or_else(|| settings::infer_dimension_height(&d.entities));
+    settings::set_dimension_height(&mut doc, height).map_err(|e| e.message().to_owned())?;
+    settings::apply_text_styles(
+        &mut doc,
+        d.font_file.as_deref(),
+        d.bigfont_file.as_deref(),
+        d.text_styles,
+    )
+    .map_err(|e| e.message().to_owned())?;
     super::dimensions::styles(&mut doc, d.dimension_styles)?;
     let mut batch = Batch::new();
     super::properties::linetypes(&mut doc, d.linetypes)?;
     for layer in d.layers {
-        if !valid_name(&layer.name) || doc.layers.contains(&layer.name) || layer.color == 0 {
+        if !valid_name(&layer.name)
+            || doc.layers.contains(&layer.name)
+            || (layer.rgb.is_none() && layer.color == 0)
+        {
             return Err(format!(
-                "invalid or duplicate layer '{}' (color must be 1..255)",
+                "invalid or duplicate layer '{}' (color must be 1..255 or rgb [r, g, b])",
                 layer.name
             ));
         }
-        let mut l = Layer::with_color(layer.name, Color::from_index(layer.color.into()));
-        if let Some(w) = layer.lineweight {
-            l.line_weight = w.native()?;
-        }
-        if let Some(name) = layer.linetype {
-            l.line_type = super::properties::line_type(&doc, &name)?;
-        }
-        if let Some(plot) = layer.plot {
-            l.is_plottable = plot;
-        }
-        l.handle = doc.allocate_handle();
-        doc.layers.add(l).map_err(|e| e.to_string())?;
+        settings::add_layer(&mut doc, layer).map_err(|e| e.message().to_owned())?;
     }
     let mut depths = HashMap::<String, usize>::new();
     for block in d.blocks {
@@ -96,6 +131,15 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             return Err(format!("invalid, empty or duplicate block {}", block.name));
         }
         let owner = block_record(&mut doc, &block.name, false)?;
+        if let Some(bp) = block.base_point {
+            if !bp[0].is_finite() || !bp[1].is_finite() {
+                return Err(format!("block {} base_point must be finite", block.name));
+            }
+            doc.block_records
+                .get_mut(&block.name)
+                .ok_or("missing block")?
+                .base_point = point(bp);
+        }
         let mut tags = HashSet::new();
         let mut depth = 1;
         let mut cost = 0usize;
@@ -135,7 +179,7 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             } else {
                 0
             };
-            add_item(&mut doc, item, Some(owner), dim)
+            super::center_mark::add_items(&mut doc, item, Some(owner), dim)
                 .map_err(|e| format!("block {} entities[{i}]: {e}", block.name))?;
         }
         depths.insert(block.name.to_lowercase(), depth);
@@ -148,29 +192,40 @@ pub(super) fn build(d: Drawing) -> Result<(CadDocument, Batch), String> {
             .map_err(|e| format!("entities[{i}]: {e}"))?;
     }
     batch.run(&mut doc, d.operations, false)?;
-    if let Some(style) = doc.text_styles.get_mut("Standard") {
-        style.font_file = "msyh.ttc".into();
-    }
-    let [x0, y0, x1, y1] = model_extents(&doc)?;
-    if let Some(view) = doc.vports.get_mut("*Active") {
-        view.view_center = Vector2::new(x0 * 0.5 + x1 * 0.5, y0 * 0.5 + y1 * 0.5);
-        view.view_height = (x1 - x0).max(y1 - y0) * 1.12;
-    }
-    doc.header.model_space_extents_min = point([x0, y0]);
-    doc.header.model_space_extents_max = point([x1, y1]);
+    let extents = model_extents(&doc)?;
+    settings::apply_model_view(&mut doc, extents, d.wipeout_frame);
     super::layouts::create(&mut doc, d.layouts)?;
     Ok((doc, batch))
 }
 
 pub(super) fn weight(item: &Item) -> usize {
     match &item.shape {
-        Shape::Polyline { points, .. } | Shape::Leader { points, .. } => points.len(),
+        Shape::Polyline { points, .. }
+        | Shape::Leader { points, .. }
+        | Shape::Wipeout { points, .. } => points.len(),
         Shape::Multileader { points, value, .. } => points.len() * 3 + value.len(),
         Shape::Table { cells, .. } => cells.iter().flatten().map(|s| s.len() + 2).sum(),
         Shape::Dimension { .. } => 10,
-        Shape::Spline { control_points, .. } => control_points.len() * 8,
-        Shape::Hatch { points, holes, .. } => {
-            points.len() + holes.iter().map(Vec::len).sum::<usize>()
+        Shape::CenterMark { .. } => super::center_mark::MAX_LINES,
+        Shape::Spline {
+            control_points,
+            fit_points,
+            ..
+        } => {
+            control_points.as_ref().map_or(0, Vec::len).saturating_mul(8)
+                + fit_points.as_ref().map_or(0, Vec::len).saturating_mul(24)
+        }
+        Shape::Hatch {
+            points,
+            holes,
+            edges,
+            hole_edges,
+            ..
+        } => {
+            points.as_ref().map_or(0, Vec::len)
+                + holes.iter().map(Vec::len).sum::<usize>()
+                + edges.as_ref().map_or(0, Vec::len).saturating_mul(4)
+                + hole_edges.iter().map(Vec::len).sum::<usize>().saturating_mul(4)
         }
         Shape::Mtext { value, .. } => value.len(),
         _ => 1,
@@ -196,7 +251,8 @@ pub(super) fn model_extents(doc: &CadDocument) -> Result<[f64; 4], String> {
         })
         .ok_or("missing Model extents")?;
     let span = (x1 - x0).max(y1 - y0);
-    if !span.is_finite() || span <= 0. {
+    // A POINT-only drawing can have valid geometry with zero XY extent.
+    if !span.is_finite() || (span <= 0. && scene.entities.iter().any(|e| e.etype != "POINT")) {
         return Err("Model has no representable extent".into());
     }
     Ok([x0, y0, x1, y1])

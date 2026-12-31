@@ -12,31 +12,11 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output};
+use std::process::{ExitStatus, Output};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 fn run(args: &[&str]) -> Output {
     hermetic_cmd()
@@ -63,10 +43,6 @@ fn run_json(args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     parse_json(&format!("maiyulao-cad {args:?}"), &out.stdout)
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
@@ -105,7 +81,8 @@ const PAGE_LIMIT: usize = 5;
 
 /// 全序前 18 行的 (handle_hex, insert_handle_path) 期望：y=252 一行按 x 升序；(130,252) 处 tie 按 handle
 /// 1A0 < 3E0 < … < 3E5（文件中按 3E5..3E0 逆序写入，排除“按文件顺序”偶然正确）；(150,252) 处 tie 按 handle
-/// 1A0 < 1B0，再按 insert_handle_path 2D1 < 2D2（文件中 2D2 先写）
+/// 1A0 < 1B0，同一 handle 的完全平局保持场景（绘制）遍历次序 2D2、2D1（文件中 2D2 先写），与 inspect.texts
+/// 的次序一致
 const HEAD_KEYS: [(&str, &str); 18] = [
     ("1A0", "2C0[19,0]"),
     ("1A0", "2C0[19,1]"),
@@ -119,8 +96,8 @@ const HEAD_KEYS: [(&str, &str); 18] = [
     ("3E5", ""),
     ("1A0", "2C0[19,4]"),
     ("1A0", "2C0[19,5]"),
-    ("1B0", "2D1"),
     ("1B0", "2D2"),
+    ("1B0", "2D1"),
     ("1A0", "2C0[19,6]"),
     ("1A0", "2C0[19,7]"),
     ("1A0", "2C0[19,8]"),
@@ -196,7 +173,7 @@ fn query_cursor_pages_concat_equal_full_order_partial_sort() {
         .iter()
         .map(|(h, p)| (h.as_str(), p.as_str()))
         .collect();
-    assert_eq!(head, HEAD_KEYS, "full: head order (y desc, x asc, handle_hex, insert_handle_path)");
+    assert_eq!(head, HEAD_KEYS, "full: head order (y desc, x asc, handle_hex, scene order)");
     // TEXT 默认对齐时 bbox 左下角即插入点（排序锚点）；两侧同源序列化值，直接比较、无需容差
     for (i, pair) in rows.windows(2).enumerate() {
         let (x0, y0) = bbox_min_xy(&pair[0]);

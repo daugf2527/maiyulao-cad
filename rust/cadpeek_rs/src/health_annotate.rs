@@ -4,7 +4,8 @@
 //! DWG/DXF revision-cloud annotator powered by `acadrust`.
 
 use crate::fidelity_ext::resolve_external_image_path;
-use crate::render::{compute_robust_bbox_for_doc, load_cached_doc};
+use crate::doc_loader::load_cached_doc;
+use crate::render::compute_robust_bbox_for_doc;
 use crate::topology::{audit_doc, AuditOutcome};
 use crate::{
     build_layer_states, detect_ucs_deg, entity_is_visible, inspect_impl,
@@ -13,8 +14,7 @@ use crate::{
 use acadrust::entities::ExtendedEntityData;
 use acadrust::objects::ObjectType;
 use acadrust::{
-    CadDocument, Color, DwgWriter, DxfVersion, DxfWriter, EntityType, Layer, Line, LwPolyline,
-    Text, Vector2, Vector3,
+    CadDocument, Color, EntityType, Layer, Line, LwPolyline, Text, Vector2, Vector3,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
@@ -22,7 +22,14 @@ use std::f64::consts::TAU;
 use std::fs;
 use std::path::Path;
 
-use crate::writeback::{inspect_dwg_write_losses, same_target_path, publish_annotation, writeback_differences, enforce_writeback_publication_gate, same_review};
+pub use crate::writeback::sanitize_doc_for_dwg_write;
+use crate::writeback::{
+    enforce_writeback_publication_gate, prepare_document_for_write, publish_document_checked_typed,
+    same_review, same_target_path, verify_doc_settings, writeback_fidelity_report,
+    PreflightOptions, PublishMode, SourceGuard,
+};
+#[cfg(test)]
+use crate::writeback::{publish_annotation, writeback_differences};
 
 // ===========================================================================
 // 1. DRAWING ENGINEERING HYGIENE (`compute_health_rs`)
@@ -61,7 +68,19 @@ pub struct DrawingHealthReport {
     pub missing_shx_fonts: Vec<String>,
     #[serde(default)]
     pub advisories: Vec<String>,
+    /// On a `--bbox` / `--layers` filtered report: the fields and finding codes still counted
+    /// over the whole active layout instead of the filtered scope. Omitted when unfiltered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unfiltered_scope: Vec<&'static str>,
 }
+
+/// Report fields / finding codes a filtered health report still counts over the whole layout.
+const FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE: [&str; 4] = [
+    "table_count",
+    "MISSING_XREFS",
+    "MISSING_EXTERNAL_IMAGES",
+    "UNEXPLODED_PROXY_WITHOUT_GRAPHICS",
+];
 
 struct HealthInputs<'a> {
     file: &'a str,
@@ -309,6 +328,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         paper_title_block_layouts: inputs.paper_title_block_layouts.iter().map(|s| s.to_string()).collect(),
         missing_shx_fonts: inputs.missing_shx_fonts.clone(),
         advisories,
+        unfiltered_scope: Vec::new(),
     }
 }
 
@@ -348,28 +368,52 @@ fn resolve_external_asset_exists(raw_path: &str, host_path: &Path) -> bool {
 struct DocHygieneCounts {
     missing_image_count: usize,
     zero_length_count: usize,
+    filtered_zero_length_count: usize,
     unexploded_proxy_count: usize,
     missing_shx_fonts: Vec<String>,
 }
 
-fn collect_doc_hygiene_counts(
-    doc: &CadDocument,
-    host_path: &Path,
-    layout_arg: &str,
-) -> DocHygieneCounts {
-    let layer_states = build_layer_states(doc);
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout_arg, &layer_states) {
+struct DocHygieneOpts<'a> {
+    cached: &'a crate::CachedCadDoc,
+    host_path: &'a Path,
+    layout_arg: &'a str,
+    kept_handles: Option<&'a std::collections::HashSet<String>>,
+    precomputed_missing_shx: Option<&'a [String]>,
+}
+
+#[inline]
+fn is_zero_length_entity(e: &EntityType) -> bool {
+    match e {
+        EntityType::Line(ln) => {
+            (ln.end.x - ln.start.x)
+                .hypot(ln.end.y - ln.start.y)
+                .hypot(ln.end.z - ln.start.z)
+                < 1e-6
+        }
+        EntityType::Circle(c) => c.radius.abs() < 1e-6,
+        EntityType::Arc(a) => a.radius.abs() < 1e-6,
+        EntityType::LwPolyline(lp) => lp.vertices.len() < 2,
+        EntityType::Polyline2D(p2) => p2.vertices.len() < 2,
+        _ => false,
+    }
+}
+
+fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
+    let doc = &opts.cached.doc;
+    let layer_states = opts.cached.layer_states();
+    let ents: Vec<&EntityType> = match resolve_active_layout(doc, opts.layout_arg, layer_states) {
         Ok((_name, _h, list, _summaries)) => list,
         Err(_) => doc.entities().collect(),
     };
 
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(host_path));
+    let decode_ctx = &opts.cached.decode_ctx;
     let mut missing_image_count = 0usize;
     let mut zero_length_count = 0usize;
+    let mut filtered_zero_length_count = 0usize;
     let mut unexploded_proxy_count = 0usize;
 
     for e in ents {
-        if !entity_is_visible(e, &layer_states) {
+        if !entity_is_visible(e, layer_states) {
             continue;
         }
         match e {
@@ -382,7 +426,7 @@ fn collect_doc_hygiene_counts(
                         }
                     }
                 }
-                if !resolve_external_asset_exists(&raw, host_path) {
+                if !resolve_external_asset_exists(&raw, opts.host_path) {
                     missing_image_count += 1;
                 }
             }
@@ -391,45 +435,33 @@ fn collect_doc_hygiene_counts(
                     .objects
                     .get(&ul.definition_handle)
                     .and_then(|o| match o {
-                        ObjectType::UnderlayDefinition(def) => Some(def.file_path.trim().to_string()),
+                        ObjectType::UnderlayDefinition(def) => {
+                            Some(def.file_path.trim().to_string())
+                        }
                         _ => None,
                     })
                     .unwrap_or_default();
-                if !resolve_external_asset_exists(&raw, host_path) {
+                if !resolve_external_asset_exists(&raw, opts.host_path) {
                     missing_image_count += 1;
                 }
             }
-            EntityType::Line(ln) => {
-                if (ln.end.x - ln.start.x)
-                    .hypot(ln.end.y - ln.start.y)
-                    .hypot(ln.end.z - ln.start.z)
-                    < 1e-6
-                {
+            EntityType::Line(_)
+            | EntityType::Circle(_)
+            | EntityType::Arc(_)
+            | EntityType::LwPolyline(_)
+            | EntityType::Polyline2D(_) => {
+                if is_zero_length_entity(e) {
                     zero_length_count += 1;
-                }
-            }
-            EntityType::Circle(c) => {
-                if c.radius.abs() < 1e-6 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::Arc(a) => {
-                if a.radius.abs() < 1e-6 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::LwPolyline(lp) => {
-                if lp.vertices.len() < 2 {
-                    zero_length_count += 1;
-                }
-            }
-            EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 2 {
-                    zero_length_count += 1;
+                    if let Some(kept) = opts.kept_handles {
+                        let h_hex = format!("{:X}", e.common().handle.value());
+                        if kept.contains(&h_hex) {
+                            filtered_zero_length_count += 1;
+                        }
+                    }
                 }
             }
             EntityType::Unknown(_) => {
-                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
+                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
                     .map(|pf| {
                         !pf.is_placeholder && (!pf.polylines.is_empty() || !pf.texts.is_empty())
                     })
@@ -441,7 +473,7 @@ fn collect_doc_hygiene_counts(
             EntityType::Extended(ext) => {
                 if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
                     let has_gfx =
-                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &decode_ctx)
+                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
                             .map(|pf| {
                                 !pf.is_placeholder
                                     && (!pf.polylines.is_empty() || !pf.texts.is_empty())
@@ -456,14 +488,17 @@ fn collect_doc_hygiene_counts(
         }
     }
 
-    let shx_reg = crate::shx_font::ShxFontRegistry::for_doc_dir(
-        crate::decode_ctx::parent_dir_or_dot(host_path),
-    );
-    let missing_shx_fonts =
-        crate::shx_font::find_missing_shx_fonts_with_registry(doc, &shx_reg);
+    let missing_shx_fonts = match opts.precomputed_missing_shx {
+        Some(fonts) => fonts.to_vec(),
+        None => crate::shx_font::find_missing_shx_fonts_with_registry(
+            doc,
+            &decode_ctx.shx_registry,
+        ),
+    };
     DocHygieneCounts {
         missing_image_count,
         zero_length_count,
+        filtered_zero_length_count,
         unexploded_proxy_count,
         missing_shx_fonts,
     }
@@ -535,6 +570,18 @@ fn evaluate_health_from_inspect(
         if a.drawing_regime == "schematic_or_diagram" {
             report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
         }
+        if a.dim_anchor_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_anchor_anomalies:{}",
+                a.dim_anchor_anomalies_total
+            ));
+        }
+        if a.dim_chain_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_chain_anomalies:{}",
+                a.dim_chain_anomalies_total
+            ));
+        }
     }
     report
 }
@@ -558,6 +605,38 @@ pub fn compute_health_filtered_rs(
     health_for_scope(path_str, layout_arg, auto_rotate, bbox_filter, layers, None)
 }
 
+/// Options for [`health_for_scope_with_precomputed`], allowing callers to inject already
+/// computed [`InspectOutput`] and [`crate::scene_ir::NormalizedScene`] instances.
+pub(crate) struct HealthScopeOpts<'a> {
+    pub(crate) path_str: &'a str,
+    pub(crate) layout_arg: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) bbox_filter: Option<[f64; 4]>,
+    pub(crate) layers: &'a [String],
+    pub(crate) existing_audit: Option<&'a AuditOutcome>,
+    pub(crate) precomputed_inspect: Option<&'a InspectOutput>,
+    pub(crate) precomputed_scene: Option<&'a std::sync::Arc<crate::scene_ir::NormalizedScene>>,
+}
+
+/// Options for [`audit_with_health_and_context`].
+pub(crate) struct AuditWithHealthOpts<'a> {
+    pub(crate) path_str: &'a str,
+    pub(crate) layout_arg: &'a str,
+    pub(crate) auto_rotate: bool,
+    pub(crate) bbox_filter: Option<[f64; 4]>,
+    pub(crate) layers: &'a [String],
+    pub(crate) gap_tol: Option<f64>,
+}
+
+/// Result of [`audit_with_health_and_context`] carrying the shared `InspectOutput` and
+/// optional `NormalizedScene` alongside the audit outcome and health report.
+pub(crate) struct AuditWithHealthContext {
+    pub(crate) audit: AuditOutcome,
+    pub(crate) health: DrawingHealthReport,
+    pub(crate) inspect: Option<std::sync::Arc<InspectOutput>>,
+    pub(crate) scene: Option<std::sync::Arc<crate::scene_ir::NormalizedScene>>,
+}
+
 /// Both transports compute health from the same audit before truncating its output.
 pub fn audit_with_health(
     path_str: &str,
@@ -567,13 +646,93 @@ pub fn audit_with_health(
     layers: &[String],
     gap_tol: Option<f64>,
 ) -> Result<(AuditOutcome, DrawingHealthReport), String> {
+    let ctx = audit_with_health_and_context(&AuditWithHealthOpts {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        bbox_filter,
+        layers,
+        gap_tol,
+    })?;
+    Ok((ctx.audit, ctx.health))
+}
+
+/// Run core topological audit + engineering health while sharing a single `InspectOutput`
+/// (and any request-scoped `NormalizedScene`) with downstream audit domain enrichers.
+pub(crate) fn audit_with_health_and_context(
+    opts: &AuditWithHealthOpts<'_>,
+) -> Result<AuditWithHealthContext, String> {
     let audit = crate::topology::audit_impl_opts_with_gap_tol(
-        path_str, layout_arg, auto_rotate, bbox_filter, layers, gap_tol,
+        opts.path_str,
+        opts.layout_arg,
+        opts.auto_rotate,
+        opts.bbox_filter,
+        opts.layers,
+        opts.gap_tol,
     )?;
-    let health = health_for_scope(
-        path_str, &audit.active_layout, auto_rotate, bbox_filter, layers, Some(&audit),
-    )?;
-    Ok((audit, health))
+    let include_occluded = !(opts.bbox_filter.is_none() && opts.layers.is_empty());
+    let scene = crate::doc_loader::request_cached_scene(
+        opts.path_str,
+        &audit.active_layout,
+        opts.auto_rotate,
+    );
+    let inspect = if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
+        opts.path_str,
+        &audit.active_layout,
+        opts.auto_rotate,
+        include_occluded,
+    ) {
+        cached_ins
+    } else {
+        let ins = std::sync::Arc::new(if include_occluded {
+            crate::inspect_impl_with_opts(
+                opts.path_str,
+                &audit.active_layout,
+                opts.auto_rotate,
+                true,
+            )?
+        } else {
+            inspect_impl(opts.path_str, &audit.active_layout, opts.auto_rotate)?
+        });
+        crate::inspect_engine::record_request_inspect(
+            opts.path_str,
+            &audit.active_layout,
+            opts.auto_rotate,
+            include_occluded,
+            &ins,
+        );
+        ins
+    };
+    let health = health_for_scope_with_precomputed(&HealthScopeOpts {
+        path_str: opts.path_str,
+        layout_arg: &audit.active_layout,
+        auto_rotate: opts.auto_rotate,
+        bbox_filter: opts.bbox_filter,
+        layers: opts.layers,
+        existing_audit: Some(&audit),
+        precomputed_inspect: Some(inspect.as_ref()),
+        precomputed_scene: scene.as_ref(),
+    })?;
+    crate::cad_flow_step!(
+        "audit.run",
+        format!(
+            "{},layout={}",
+            crate::cad_trace::compact_path(opts.path_str),
+            audit.active_layout
+        ),
+        format!(
+            "status={},findings={},dim_anom={}",
+            health.status,
+            health.finding_count,
+            audit.dim_anomalies.len()
+        )
+    );
+    Ok(AuditWithHealthContext {
+        audit,
+        health,
+        inspect: Some(inspect),
+        scene,
+    })
 }
 
 fn health_for_scope(
@@ -584,18 +743,65 @@ fn health_for_scope(
     layers: &[String],
     existing: Option<&AuditOutcome>,
 ) -> Result<DrawingHealthReport, String> {
-    let inspect = if bbox_filter.is_none() && layers.is_empty() {
-        inspect_impl(path_str, layout_arg, auto_rotate)?
+    health_for_scope_with_precomputed(&HealthScopeOpts {
+        path_str,
+        layout_arg,
+        auto_rotate,
+        bbox_filter,
+        layers,
+        existing_audit: existing,
+        precomputed_inspect: None,
+        precomputed_scene: None,
+    })
+}
+
+pub(crate) fn health_for_scope_with_precomputed(
+    opts: &HealthScopeOpts<'_>,
+) -> Result<DrawingHealthReport, String> {
+    let path_str = opts.path_str;
+    let layout_arg = opts.layout_arg;
+    let auto_rotate = opts.auto_rotate;
+    let bbox_filter = opts.bbox_filter;
+    let layers = opts.layers;
+    let existing = opts.existing_audit;
+
+    let include_occluded = !(bbox_filter.is_none() && layers.is_empty());
+    let owned_inspect: std::sync::Arc<InspectOutput>;
+    let inspect: &InspectOutput = if let Some(ins) = opts.precomputed_inspect {
+        ins
+    } else if let Some(cached_ins) = crate::inspect_engine::request_cached_inspect(
+        path_str,
+        layout_arg,
+        auto_rotate,
+        include_occluded,
+    ) {
+        owned_inspect = cached_ins;
+        &owned_inspect
     } else {
-        crate::inspect_impl_with_opts(path_str, layout_arg, auto_rotate, true)?
+        let ins = std::sync::Arc::new(if include_occluded {
+            crate::inspect_impl_with_opts(path_str, layout_arg, auto_rotate, true)?
+        } else {
+            inspect_impl(path_str, layout_arg, auto_rotate)?
+        });
+        crate::inspect_engine::record_request_inspect(
+            path_str,
+            layout_arg,
+            auto_rotate,
+            include_occluded,
+            &ins,
+        );
+        owned_inspect = ins;
+        &owned_inspect
     };
+
     let p = Path::new(path_str);
-    let (doc, _probe, _) = load_cached_doc(p)?;
+    let cached = crate::load_cad_doc_cached(path_str)?;
+    let doc = &cached.doc;
     // Health only reads dimension anomalies and drawing regime, both determined
     // before gap repair. Preserve standalone health's best-effort fallback.
     let standalone = if existing.is_none() && inspect.visible_entities > 0 {
         crate::topology::audit_doc_filtered_with_source(
-            &doc,
+            doc,
             Some(p),
             layout_arg,
             auto_rotate,
@@ -608,7 +814,15 @@ fn health_for_scope(
         None
     };
     let audit = existing.or(standalone.as_ref()).filter(|_| inspect.visible_entities > 0);
-    let hygiene = collect_doc_hygiene_counts(&doc, p, layout_arg);
+
+    let request_scene = if opts.precomputed_scene.is_none() {
+        crate::doc_loader::request_cached_scene(path_str, layout_arg, auto_rotate)
+    } else {
+        None
+    };
+    let active_scene = opts.precomputed_scene.or(request_scene.as_ref());
+    let precomputed_missing_shx = active_scene.map(|s| s.missing_shx_fonts.as_slice());
+
     let nb = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
     // Identity bbox covering the full drawing extents with no layer filter MUST produce
     // the exact same health report as unfiltered health (#5.12).
@@ -623,9 +837,16 @@ fn health_for_scope(
                 })
         });
     if (bbox_filter.is_none() && layers.is_empty()) || is_identity_bbox {
+        let hygiene = collect_doc_hygiene_counts(&DocHygieneOpts {
+            cached: cached.as_ref(),
+            host_path: p,
+            layout_arg,
+            kept_handles: None,
+            precomputed_missing_shx,
+        });
         return Ok(evaluate_health_from_inspect(
             path_str,
-            &inspect,
+            inspect,
             audit,
             &hygiene,
             layers,
@@ -643,12 +864,13 @@ fn health_for_scope(
     let mut vis_filtered = 0usize;
     let mut layer_zero_filtered = 0usize;
     let mut kept_handles: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (h_hex, _etype, ly, _aci, x0, y0, x1, y1) in &inspect.entity_rows {
+    for row in &inspect.entity_rows {
+        let ly = &row.layer;
         if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
             continue;
         }
         if let Some(b) = nb {
-            if *x1 < b[0] || *x0 > b[2] || *y1 < b[1] || *y0 > b[3] {
+            if row.xmax < b[0] || row.xmin > b[2] || row.ymax < b[1] || row.ymin > b[3] {
                 continue;
             }
         }
@@ -656,7 +878,7 @@ fn health_for_scope(
         if ly == "0" {
             layer_zero_filtered += 1;
         }
-        kept_handles.insert(h_hex.clone());
+        kept_handles.insert(row.handle.clone());
     }
     let text_filtered = inspect
         .texts
@@ -677,36 +899,16 @@ fn health_for_scope(
             true
         })
         .count();
-    // Count zero-length entities strictly among surviving top-level layout entities
-    // (same predicate as `collect_doc_hygiene_counts`, never expanding block children).
-    let layer_states = build_layer_states(&doc);
-    let top_ents: Vec<&EntityType> = match resolve_active_layout(&doc, layout_arg, &layer_states) {
-        Ok((_name, _h, list, _summaries)) => list,
-        Err(_) => doc.entities().collect(),
-    };
-    let mut zero_len_filtered = 0usize;
-    for e in top_ents {
-        let h_hex = format!("{:X}", e.common().handle.value());
-        if !kept_handles.contains(&h_hex) {
-            continue;
-        }
-        match e {
-            EntityType::Line(ln) => {
-                if (ln.end.x - ln.start.x)
-                    .hypot(ln.end.y - ln.start.y)
-                    .hypot(ln.end.z - ln.start.z)
-                    < 1e-6
-                {
-                    zero_len_filtered += 1;
-                }
-            }
-            EntityType::Circle(c) if c.radius.abs() < 1e-6 => zero_len_filtered += 1,
-            EntityType::Arc(a) if a.radius.abs() < 1e-6 => zero_len_filtered += 1,
-            EntityType::LwPolyline(lp) if lp.vertices.len() < 2 => zero_len_filtered += 1,
-            EntityType::Polyline2D(p2) if p2.vertices.len() < 2 => zero_len_filtered += 1,
-            _ => {}
-        }
-    }
+    // Single-pass hygiene scan computing missing images, proxies, missing SHX fonts, and
+    // zero-length entities strictly among surviving top-level layout entities (#5.12).
+    let hygiene = collect_doc_hygiene_counts(&DocHygieneOpts {
+        cached: cached.as_ref(),
+        host_path: p,
+        layout_arg,
+        kept_handles: Some(&kept_handles),
+        precomputed_missing_shx,
+    });
+    let zero_len_filtered = hygiene.filtered_zero_length_count;
     let filtered_design_notes_empty = if inspect.design_notes.is_empty() {
         true
     } else if let Some(b) = nb {
@@ -741,12 +943,12 @@ fn health_for_scope(
         table_count,
         has_bbox: inspect.bbox.is_some() && vis_filtered > 0,
         has_title_block: inspect.title_block.is_some(),
-        paper_title_block_layouts: paper_titles(&inspect),
+        paper_title_block_layouts: paper_titles(inspect),
         design_notes_empty: if nb.is_some() {
             filtered_design_notes_empty
                 && inspect.paper_layouts_summary.iter().all(|p| p.design_notes_count == 0)
         } else {
-            design_notes_missing(&inspect)
+            design_notes_missing(inspect)
         },
         needs_oda_fallback: inspect.needs_oda_fallback,
         oda_fallback_reason: inspect.oda_fallback_reason.as_deref(),
@@ -759,9 +961,22 @@ fn health_for_scope(
         unexploded_proxy_count: hygiene.unexploded_proxy_count,
     };
     let mut report = evaluate_health_inputs(&inputs);
+    report.unfiltered_scope = FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE.to_vec();
     if let Some(a) = audit {
         if a.drawing_regime == "schematic_or_diagram" {
             report.advisories.push("drawing_regime:schematic_or_diagram".to_string());
+        }
+        if a.dim_anchor_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_anchor_anomalies:{}",
+                a.dim_anchor_anomalies_total
+            ));
+        }
+        if a.dim_chain_anomalies_total > 0 {
+            report.advisories.push(format!(
+                "dim_chain_anomalies:{}",
+                a.dim_chain_anomalies_total
+            ));
         }
     }
     Ok(report)
@@ -795,11 +1010,21 @@ pub struct AnnotateReviewOutcome {
     #[serde(default)]
     pub omitted_arch_records: usize,
     #[serde(default)]
+    pub lossy_entities_count: usize,
+    #[serde(default)]
     pub write_warnings: Vec<String>,
     #[serde(default)]
     pub degraded: bool,
     #[serde(default)]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_base_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xref_block_name: Option<String>,
 }
 
 
@@ -820,8 +1045,12 @@ fn sanitize_dxf_single_line(msg: &str) -> String {
 }
 
 fn pick_text_style(doc: &CadDocument) -> String {
-    if doc.text_styles.contains("Standard") {
-        "Standard".to_string()
+    if let Some(style) = doc.text_styles.get("Standard") {
+        // R12 omits the default text style and reads it back as the implicit default.
+        if doc.version == acadrust::DxfVersion::AC1009 {
+            return Text::new().style;
+        }
+        style.name.clone()
     } else {
         doc.text_styles
             .iter()
@@ -907,7 +1136,21 @@ fn add_revcloud_callout(
         let vy = note.cloud_y + r * theta.sin();
         cloud.add_point_with_bulge(Vector2::new(vx, vy), REVCLOUD_BULGE);
     }
-    let cloud_h = add_entity_in_target_layout(doc, EntityType::LwPolyline(cloud), raw_layout)?;
+    // A lightweight polyline forces a whole-document R12 down-save, which
+    // discards unrelated entity handles. R12 vertices carry the same bulges.
+    let entity = if doc.version == acadrust::DxfVersion::AC1009 {
+        use acadrust::entities::{Polyline2D, Vertex2D};
+        let mut native = Polyline2D::new();
+        native.common = cloud.common;
+        native.close();
+        for vertex in cloud.vertices {
+            native.add_vertex(Vertex2D::from_point(vertex.location).with_bulge(vertex.bulge));
+        }
+        EntityType::Polyline2D(native)
+    } else {
+        EntityType::LwPolyline(cloud)
+    };
+    let cloud_h = add_entity_in_target_layout(doc, entity, raw_layout)?;
 
     // Leader line from cloud perimeter facing staggered text endpoint (text_x, text_y)
     let dx = note.text_x - note.cloud_x;
@@ -1021,57 +1264,6 @@ fn stagger_overlapping_callouts(notes: &mut [CalloutPlacement], bbox: (f64, f64,
     }
 }
 
-/// Strip custom/architecture/unknown entities and objects that `acadrust::DwgWriter`
-/// cannot encode for `doc.version` (e.g., `DATATABLE`, plugin dictionaries, or raw records
-/// from an older DWG version after upgrading to `AC1027`), and purge their dangling handle
-/// references from parent `Dictionary` objects and `BlockRecord` entity lists.
-pub fn sanitize_doc_for_dwg_write(doc: &mut CadDocument) -> (usize, Vec<String>) {
-    use acadrust::objects::ObjectType;
-    use std::collections::HashSet;
-
-    let ver = doc.version;
-    let (bad_entities, bad_objects) = inspect_dwg_write_losses(doc, ver);
-
-    let mut warnings: Vec<String> = Vec::new();
-    let total_omitted = bad_entities.len() + bad_objects.len();
-
-    if !bad_entities.is_empty() {
-        let doomed: HashSet<acadrust::Handle> = bad_entities.iter().map(|(h, _)| *h).collect();
-        for (h, reason) in &bad_entities {
-            doc.remove_entity(*h);
-            if warnings.len() < 20 {
-                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
-            }
-        }
-        for br in doc.block_records.iter_mut() {
-            br.entity_handles.retain(|h| !doomed.contains(h));
-        }
-    }
-
-    if !bad_objects.is_empty() {
-        let doomed_objs: HashSet<acadrust::Handle> = bad_objects.iter().map(|(h, _)| *h).collect();
-        for (h, reason) in &bad_objects {
-            doc.objects.remove(h);
-            if warnings.len() < 20 {
-                warnings.push(format!("Omitted non-encodable {reason} for DWG {ver:?}"));
-            }
-        }
-        for obj in doc.objects.values_mut() {
-            if let ObjectType::Dictionary(dict) = obj {
-                dict.entries.retain(|(_, target_h)| !doomed_objs.contains(target_h));
-            }
-        }
-    }
-
-    if total_omitted > 20 {
-        warnings.push(format!(
-            "... and {} more omitted custom/unknown record(s) for DWG {ver:?}",
-            total_omitted - 20
-        ));
-    }
-    (total_omitted, warnings)
-}
-
 /// Verify all three generated entities and the layout where they were written.
 fn verify_review_entities(
     expected: &CadDocument,
@@ -1119,6 +1311,32 @@ pub fn annotate_review_dxf_rs(
     )
 }
 
+/// Structured options bundle for [`annotate_review_dxf_typed`].
+#[derive(Debug, Clone, Copy)]
+pub struct AnnotateReviewOpts<'a> {
+    pub include_audit_anomalies: bool,
+    pub layer_name: Option<&'a str>,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub allow_lossy_dwg: bool,
+    pub strict_lossless: bool,
+    pub overlay: bool,
+}
+
+impl Default for AnnotateReviewOpts<'_> {
+    fn default() -> Self {
+        Self {
+            include_audit_anomalies: false,
+            layer_name: None,
+            layout: "auto",
+            auto_rotate: true,
+            allow_lossy_dwg: false,
+            strict_lossless: false,
+            overlay: false,
+        }
+    }
+}
+
 /// Non-destructively clone `input_path`, draw AI revision-cloud callouts on a dedicated layer,
 /// and write an ASCII DXF to `out_dxf_path` (strictly refusing to overwrite `input_path`).
 ///
@@ -1134,40 +1352,21 @@ pub fn annotate_review_dxf_with_opts(
     layout: &str,
     auto_rotate: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
-    annotate_review_dxf_with_full_opts(
+    annotate_review_dxf_typed(
         input_path,
         out_dxf_path,
         notes,
-        include_audit_anomalies,
-        layer_name,
-        layout,
-        auto_rotate,
-        false,
+        &AnnotateReviewOpts {
+            include_audit_anomalies,
+            layer_name,
+            layout,
+            auto_rotate,
+            allow_lossy_dwg: false,
+            strict_lossless: false,
+            overlay: false,
+        },
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn annotate_review_dxf_with_full_opts(
-    input_path: &str,
-    out_dxf_path: &str,
-    notes: &[ReviewAnnotation],
-    include_audit_anomalies: bool,
-    layer_name: Option<&str>,
-    layout: &str,
-    auto_rotate: bool,
-    allow_lossy_dwg: bool,
-) -> Result<AnnotateReviewOutcome, String> {
-    annotate_review_dxf_with_strict_opts(
-        input_path,
-        out_dxf_path,
-        notes,
-        include_audit_anomalies,
-        layer_name,
-        layout,
-        auto_rotate,
-        allow_lossy_dwg,
-        false,
-    )
+    .map_err(String::from)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1182,80 +1381,72 @@ pub fn annotate_review_dxf_with_strict_opts(
     allow_lossy_dwg: bool,
     strict_lossless: bool,
 ) -> Result<AnnotateReviewOutcome, String> {
-    if strict_lossless && allow_lossy_dwg {
-        return Err(
-            "LOSSY_WRITE_REFUSED: strict_lossless cannot be combined with allow_lossy_dwg"
-                .to_string(),
-        );
-    }
-    if out_dxf_path.trim().is_empty() {
-        return Err("Output DXF path must not be empty".to_string());
-    }
-    let in_p = Path::new(input_path);
-    let out_p = Path::new(out_dxf_path);
-    if same_target_path(in_p, out_p) {
-        return Err(
-            "Refusing to overwrite original CAD file; specify a distinct output .dxf path"
-                .to_string(),
-        );
-    }
+    annotate_review_dxf_typed(
+        input_path,
+        out_dxf_path,
+        notes,
+        &AnnotateReviewOpts {
+            include_audit_anomalies,
+            layer_name,
+            layout,
+            auto_rotate,
+            allow_lossy_dwg,
+            strict_lossless,
+            overlay: false,
+        },
+    )
+    .map_err(String::from)
+}
 
-    let is_dwg_out = out_p
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("dwg"))
-        .unwrap_or(false);
+fn map_annotate_publish_error(
+    err: crate::CadError,
+    strict_lossless: bool,
+    is_dwg_out: bool,
+    allow_lossy_dwg: bool,
+) -> crate::CadError {
+    match err {
+        crate::CadError::LossyWriteRefused(_) => err,
+        other => {
+            let msg = other.to_string();
+            let is_readback_or_writer = msg.starts_with("DWG writer")
+                || msg.starts_with("DXF writer")
+                || msg.starts_with("Readback")
+                || msg.starts_with("Review ")
+                || msg.starts_with("Annotated layout")
+                || msg.starts_with("Annotation readback")
+                || msg.starts_with("XREF overlay ");
+            if strict_lossless && is_readback_or_writer {
+                crate::CadError::lossy_write_refused(msg)
+            } else if is_dwg_out && !allow_lossy_dwg && is_readback_or_writer && !msg.starts_with("DXF writer") {
+                crate::CadError::lossy_dwg_write_refused(msg)
+            } else {
+                other
+            }
+        }
+    }
+}
 
-    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
-    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
-    let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
-        .saturating_mul(2);
-    let _annotate_budget =
-        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
-    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
-    let mut doc = (*doc_arc).clone();
-    let orig_version = doc.version;
+struct PlacementContext<'a> {
+    source_doc: &'a CadDocument,
+    raw_layout: &'a str,
+    ucs_deg: f64,
+    robust_bbox: (f64, f64, f64, f64),
+    include_audit_anomalies: bool,
+}
 
-    let layout_arg = if layout.trim().is_empty() {
-        "auto"
-    } else {
-        layout.trim()
-    };
-    let (raw_layout, ucs_deg) = {
-        let layer_states = build_layer_states(&doc);
-        let (rl, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
-        let deg = if auto_rotate {
-            detect_ucs_deg(&doc, &rl, &ents, &layer_states)
-        } else {
-            0.0
-        };
-        (rl, deg)
-    };
-    let do_inv_rot = ucs_deg.abs() > 1.0;
-    let inv_rad = ucs_deg.to_radians();
+fn build_review_placements(
+    notes: &[ReviewAnnotation],
+    ctx: &PlacementContext<'_>,
+) -> (Vec<CalloutPlacement>, usize) {
+    let do_inv_rot = ctx.ucs_deg.abs() > 1.0;
+    let inv_rad = ctx.ucs_deg.to_radians();
     let (inv_cos, inv_sin) = (inv_rad.cos(), inv_rad.sin());
-
-    let target_layer = layer_name
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("AI_REVIEW_NOTES")
-        .to_string();
-
-    if !doc.layers.contains(&target_layer) {
-        let layer = Layer::with_color(target_layer.clone(), Color::RED);
-        doc.layers
-            .add(layer)
-            .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
-    }
-
-    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
-        .unwrap_or((0.0, 0.0, 100.0, 100.0));
-    let span = (robust_bbox.2 - robust_bbox.0)
+    let span = (ctx.robust_bbox.2 - ctx.robust_bbox.0)
         .abs()
-        .max((robust_bbox.3 - robust_bbox.1).abs())
+        .max((ctx.robust_bbox.3 - ctx.robust_bbox.1).abs())
         .max(1e-6);
-    let fallback_x = robust_bbox.0 + span * 0.04;
-    let fallback_y = robust_bbox.3 - span * 0.04;
+    let fallback_x = ctx.robust_bbox.0 + span * 0.04;
+    let fallback_y = ctx.robust_bbox.3 - span * 0.04;
 
     let mut placements: Vec<CalloutPlacement> = notes
         .iter()
@@ -1282,8 +1473,8 @@ pub fn annotate_review_dxf_with_strict_opts(
         .collect();
 
     let mut audit_anomalies_added = 0usize;
-    if include_audit_anomalies {
-        if let Ok(audit) = audit_doc(&doc, &raw_layout, false) {
+    if ctx.include_audit_anomalies {
+        if let Ok(audit) = audit_doc(ctx.source_doc, ctx.raw_layout, false) {
             const MAX_AUDIT_CALLOUTS: usize = 10;
             let total_anom = audit.dim_anomalies.len();
             let emit_count = if total_anom > MAX_AUDIT_CALLOUTS {
@@ -1297,7 +1488,7 @@ pub fn annotate_review_dxf_with_strict_opts(
                     "medium" => "warning",
                     _ => "info",
                 };
-                let exact = coord_near_bbox(anom.x, anom.y, robust_bbox, span);
+                let exact = coord_near_bbox(anom.x, anom.y, ctx.robust_bbox, span);
                 let (ax, ay) = if exact {
                     (anom.x, anom.y)
                 } else {
@@ -1337,7 +1528,351 @@ pub fn annotate_review_dxf_with_strict_opts(
         }
     }
 
-    stagger_overlapping_callouts(&mut placements, robust_bbox);
+    stagger_overlapping_callouts(&mut placements, ctx.robust_bbox);
+    (placements, audit_anomalies_added)
+}
+
+fn verify_overlay_xref_readback(
+    reread: &CadDocument,
+    block_name: &str,
+    expected_path: &str,
+    insert_handle: acadrust::Handle,
+) -> Result<(), String> {
+    let Some(br) = reread.block_records.get(block_name) else {
+        return Err(format!(
+            "XREF overlay block record '{block_name}' missing on readback"
+        ));
+    };
+    if !br.flags.is_xref || !br.flags.is_xref_overlay {
+        return Err(format!(
+            "XREF overlay block record '{block_name}' lost overlay flags on readback"
+        ));
+    }
+    if br.xref_path != expected_path {
+        return Err(format!(
+            "XREF overlay path mismatch on readback (expected '{expected_path}', got '{}')",
+            br.xref_path
+        ));
+    }
+    let Some(ins) = reread
+        .get_entity(insert_handle)
+        .and_then(cad_kernel::as_insert)
+    else {
+        return Err(format!(
+            "XREF overlay Insert entity missing on readback at handle {insert_handle}"
+        ));
+    };
+    if ins.block_name != block_name {
+        return Err(format!(
+            "XREF overlay Insert block mismatch on readback (expected '{block_name}', got '{}')",
+            ins.block_name
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_review_layer(doc: &mut CadDocument, layer_name: Option<&str>) -> Result<String, String> {
+    let target_layer = layer_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("AI_REVIEW_NOTES")
+        .to_string();
+    if !doc.layers.contains(&target_layer) {
+        let mut layer = Layer::with_color(target_layer.clone(), Color::RED);
+        if let Some(line_type) = doc.line_types.get(&layer.line_type) {
+            layer.line_type.clone_from(&line_type.name);
+        }
+        layer.handle = doc.allocate_handle();
+        doc.layers
+            .add(layer)
+            .map_err(|e| format!("Failed to create layer '{target_layer}': {e}"))?;
+    }
+    Ok(target_layer)
+}
+
+struct SourceOverlayAnalysis {
+    robust_bbox: (f64, f64, f64, f64),
+    placements: Vec<CalloutPlacement>,
+    audit_anomalies_added: usize,
+}
+
+fn analyze_source_for_overlay(
+    source_doc: &CadDocument,
+    in_p: &Path,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<SourceOverlayAnalysis, crate::CadError> {
+    let layout_arg = if opts.layout.trim().is_empty() {
+        "auto"
+    } else {
+        opts.layout.trim()
+    };
+    let layer_states = build_layer_states(source_doc);
+    let (analysis_layout, _br_h, ents, _) =
+        resolve_active_layout(source_doc, layout_arg, &layer_states)?;
+    // An XREF shows the model space of its file only: sheet coordinates would land somewhere in it.
+    if !analysis_layout.eq_ignore_ascii_case("Model") {
+        let name = crate::decode_ctx::DocDecodeCtx::from_doc(source_doc, Some(in_p))
+            .decode_text(&analysis_layout, "");
+        return Err(crate::CadError::invalid_args(format!(
+            "overlay references the model space of the drawing and cannot place notes on paper layout '{name}'; use layout Model with model coordinates, or annotate a copy without overlay"
+        )));
+    }
+    let ucs_deg = if opts.auto_rotate {
+        detect_ucs_deg(source_doc, &analysis_layout, &ents, &layer_states)
+    } else {
+        0.0
+    };
+    let robust_bbox = compute_robust_bbox_for_doc(source_doc, in_p, &analysis_layout, false)
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let (placements, audit_anomalies_added) = build_review_placements(
+        notes,
+        &PlacementContext {
+            source_doc,
+            raw_layout: &analysis_layout,
+            ucs_deg,
+            robust_bbox,
+            include_audit_anomalies: opts.include_audit_anomalies,
+        },
+    );
+    Ok(SourceOverlayAnalysis {
+        robust_bbox,
+        placements,
+        audit_anomalies_added,
+    })
+}
+
+fn annotate_xref_overlay_typed(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
+    let in_p = Path::new(input_path);
+    let out_p = Path::new(out_dxf_path);
+    let is_dwg_out = out_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("dwg"));
+
+    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
+    let (doc_arc, _probe, _) = load_cached_doc(in_p)?;
+    let source_doc = doc_arc.as_ref();
+    let analysis = analyze_source_for_overlay(source_doc, in_p, notes, opts)?;
+    let robust_bbox = analysis.robust_bbox;
+    let placements = analysis.placements;
+    let audit_anomalies_added = analysis.audit_anomalies_added;
+
+    let bundle = crate::drawing::xref_overlay::build_xref_overlay_bundle(
+        source_doc, in_p, out_p, None,
+    )?;
+    let mut overlay_doc = bundle.doc;
+    let target_layer = ensure_review_layer(&mut overlay_doc, opts.layer_name)?;
+
+    let overlay_layout = "Model";
+    let text_style = pick_text_style(&overlay_doc);
+    let mut review_handles = Vec::new();
+    for p in &placements {
+        crate::cache_version::check_cancelled()?;
+        review_handles.extend(add_revcloud_callout(
+            &mut overlay_doc,
+            overlay_layout,
+            &target_layer,
+            &text_style,
+            robust_bbox,
+            p,
+        )?);
+    }
+
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let has_non_ascii_note = !target_layer.is_ascii()
+        || !bundle.xref_block_name.is_ascii()
+        || !bundle.xref_base_path.is_ascii()
+        || placements.iter().any(|p| !p.message.is_ascii());
+    let preflight = prepare_document_for_write(
+        &mut overlay_doc,
+        out_p,
+        PreflightOptions {
+            is_dwg_out,
+            has_non_ascii_additions: has_non_ascii_note,
+            allow_lossy_dwg: opts.allow_lossy_dwg,
+            strict_lossless: opts.strict_lossless,
+        },
+        &mut degraded_reasons,
+    )?;
+    let omitted_arch_records = preflight.omitted_arch_records;
+    let mut write_warnings = preflight.write_warnings;
+    let mut lossy_entities_count = preflight.omitted_entities_count;
+
+    publish_document_checked_typed(
+        out_p,
+        is_dwg_out,
+        PublishMode::Replace,
+        Some(SourceGuard {
+            path: in_p,
+            version: Some(source_version),
+        }),
+        &overlay_doc,
+        |reread| {
+            verify_review_entities(
+                &overlay_doc,
+                reread,
+                &review_handles,
+                &target_layer,
+                overlay_layout,
+            )?;
+            verify_overlay_xref_readback(
+                reread,
+                &bundle.xref_block_name,
+                &bundle.xref_base_path,
+                bundle.insert_handle,
+            )?;
+            let fidelity = writeback_fidelity_report(&overlay_doc, reread);
+            let mut issues = fidelity.issues;
+            lossy_entities_count = preflight
+                .omitted_entities_count
+                .saturating_add(fidelity.lossy_entities_count);
+            if let Err(setting_err) = verify_doc_settings(&overlay_doc, reread) {
+                issues.push(format!("doc_settings({setting_err})"));
+            }
+            if !issues.is_empty() {
+                degraded_reasons.push("writeback_metadata_changed".into());
+                write_warnings.extend(issues.iter().cloned());
+            }
+            enforce_writeback_publication_gate(
+                out_p,
+                opts.strict_lossless,
+                is_dwg_out,
+                opts.allow_lossy_dwg,
+                &degraded_reasons,
+                &issues,
+            )
+        },
+    )
+    .map_err(|e| {
+        map_annotate_publish_error(e, opts.strict_lossless, is_dwg_out, opts.allow_lossy_dwg)
+    })?;
+
+    Ok(AnnotateReviewOutcome {
+        ok: true,
+        input_path: input_path.to_string(),
+        out_dxf_path: out_dxf_path.to_string(),
+        layer: target_layer,
+        annotations_added: placements.len(),
+        audit_anomalies_added,
+        target_layout: overlay_layout.to_string(),
+        omitted_arch_records,
+        lossy_entities_count,
+        write_warnings,
+        degraded: !degraded_reasons.is_empty(),
+        degraded_reasons,
+        overlay_mode: true,
+        xref_base_path: Some(bundle.xref_base_path),
+        xref_type: Some("overlay".to_string()),
+        xref_block_name: Some(bundle.xref_block_name),
+    })
+}
+
+/// Whether the review goes to a DWG. The output replaces an existing file, so a name that is not a
+/// drawing, such as the notes file itself, is refused instead of receiving DXF content.
+fn output_is_dwg(out_p: &Path) -> Result<bool, crate::CadError> {
+    match out_p.extension().and_then(|s| s.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dwg") => Ok(true),
+        Some(ext) if ext.eq_ignore_ascii_case("dxf") => Ok(false),
+        _ => Err(crate::CadError::invalid_args(format!(
+            "annotate writes a drawing; specify a .dxf or .dwg output instead of '{}'",
+            out_p.display()
+        ))),
+    }
+}
+
+/// Strongly-typed core implementation of AI revision-cloud annotation writeback.
+pub fn annotate_review_dxf_typed(
+    input_path: &str,
+    out_dxf_path: &str,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<AnnotateReviewOutcome, crate::CadError> {
+    let AnnotateReviewOpts {
+        include_audit_anomalies,
+        layer_name,
+        layout,
+        auto_rotate,
+        allow_lossy_dwg,
+        strict_lossless,
+        overlay,
+    } = *opts;
+    if strict_lossless && allow_lossy_dwg {
+        return Err(crate::CadError::lossy_write_refused(
+            "strict_lossless cannot be combined with allow_lossy_dwg",
+        ));
+    }
+    if out_dxf_path.trim().is_empty() {
+        return Err(crate::CadError::runtime(
+            "Output DXF path must not be empty",
+        ));
+    }
+    let in_p = Path::new(input_path);
+    if in_p
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
+        return Err(crate::CadError::unsupported_format(
+            "PDF input is read-only; annotate requires .dwg or .dxf",
+        ));
+    }
+    let out_p = Path::new(out_dxf_path);
+    if same_target_path(in_p, out_p) {
+        return Err(crate::CadError::runtime(
+            "Refusing to overwrite original CAD file; specify a distinct output .dxf path",
+        ));
+    }
+    let is_dwg_out = output_is_dwg(out_p)?;
+    if overlay {
+        return annotate_xref_overlay_typed(input_path, out_dxf_path, notes, opts);
+    }
+
+    let source_version = crate::cache_version::FileVersion::read(in_p, None)?;
+    let (doc_arc, probe, _) = load_cached_doc(in_p)?;
+    if is_dwg_out && !allow_lossy_dwg {
+        crate::writeback::inventory::source(in_p, &doc_arc)?;
+    }
+    let clone_est = crate::doc_loader::estimate_doc_bytes_for_doc(probe.file_size_bytes, &doc_arc)
+        .saturating_mul(2);
+    let _annotate_budget =
+        crate::memory_budget::reserve("annotate clone & encode", clone_est)?;
+    let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc_arc, in_p);
+    let mut doc = (*doc_arc).clone();
+
+    let layout_arg = if layout.trim().is_empty() {
+        "auto"
+    } else {
+        layout.trim()
+    };
+    let (raw_layout, ucs_deg) = {
+        let layer_states = build_layer_states(&doc);
+        let (rl, _br_h, ents, _) = resolve_active_layout(&doc, layout_arg, &layer_states)?;
+        let deg = if auto_rotate {
+            detect_ucs_deg(&doc, &rl, &ents, &layer_states)
+        } else {
+            0.0
+        };
+        (rl, deg)
+    };
+    let target_layer = ensure_review_layer(&mut doc, layer_name)?;
+    let robust_bbox = compute_robust_bbox_for_doc(&doc, in_p, &raw_layout, false)
+        .unwrap_or((0.0, 0.0, 100.0, 100.0));
+    let (placements, audit_anomalies_added) = build_review_placements(
+        notes,
+        &PlacementContext {
+            source_doc: &doc,
+            raw_layout: &raw_layout,
+            ucs_deg,
+            robust_bbox,
+            include_audit_anomalies,
+        },
+    );
     let text_style = pick_text_style(&doc);
     let mut review_handles = Vec::new();
     for p in &placements {
@@ -1352,190 +1887,77 @@ pub fn annotate_review_dxf_with_strict_opts(
 
     let has_non_ascii_note = !target_layer.is_ascii()
         || placements.iter().any(|p| !p.message.is_ascii());
-    let needs_version_upgrade = doc.version == DxfVersion::Unknown
-        || (doc.version < DxfVersion::AC1021 && has_non_ascii_note);
+    let preflight = prepare_document_for_write(
+        &mut doc,
+        out_p,
+        PreflightOptions {
+            is_dwg_out,
+            has_non_ascii_additions: has_non_ascii_note,
+            allow_lossy_dwg,
+            strict_lossless,
+        },
+        &mut degraded_reasons,
+    )?;
+    let omitted_arch_records = preflight.omitted_arch_records;
+    let mut write_warnings = preflight.write_warnings;
+    let mut lossy_entities_count = preflight.omitted_entities_count;
 
-    let (omitted_arch_records, mut write_warnings) = if is_dwg_out {
-        let target_ver = if needs_version_upgrade {
-            DxfVersion::AC1027
-        } else {
-            doc.version
-        };
-        let (bad_ents, bad_objs) = inspect_dwg_write_losses(&doc, target_ver);
-        let would_omit = bad_ents.len() + bad_objs.len();
-        let mut loss_reasons: Vec<String> = Vec::new();
-        if needs_version_upgrade {
-            loss_reasons.push(format!(
-                "dwg_version_upgrade({orig_version:?}->{target_ver:?})"
-            ));
-        }
-        if would_omit > 0 {
-            loss_reasons.push(format!(
-                "dwg_omitted_custom_records({would_omit})"
-            ));
-        }
-        if !loss_reasons.is_empty() && (!allow_lossy_dwg || strict_lossless) {
-            let code = if strict_lossless {
-                "LOSSY_WRITE_REFUSED"
-            } else {
-                "LOSSY_DWG_WRITE_REFUSED"
-            };
-            return Err(format!(
-                "{code}: writing '{}' as .dwg would be lossy ({}). Write to a .dxf output path instead (recommended) or pass --allow-lossy-dwg to explicitly opt into degraded DWG output.",
-                out_p.display(),
-                loss_reasons.join(", ")
-            ));
-        }
-        if needs_version_upgrade {
-            doc.version = target_ver;
-        }
-        let (omitted_cnt, warnings) = if would_omit > 0 {
-            sanitize_doc_for_dwg_write(&mut doc)
-        } else {
-            (0, Vec::new())
-        };
-        if !loss_reasons.is_empty() {
-            degraded_reasons.extend(loss_reasons);
-        }
-        (omitted_cnt, warnings)
-    } else {
-        if needs_version_upgrade {
-            if strict_lossless {
-                return Err(format!(
-                    "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would require version upgrade ({orig_version:?}->AC1027) for non-ASCII annotations.",
-                    out_p.display()
-                ));
-            }
-            doc.version = DxfVersion::AC1027;
-        }
-        let writer = DxfWriter::new(&doc);
-        let omissions = writer.omitted_architecture_records();
-        let proxy_subs = writer.proxy_format_substitutions();
-        let omitted_count = omissions.len();
-        if strict_lossless && (omitted_count > 0 || !proxy_subs.is_empty()) {
-            let mut loss_reasons = Vec::new();
-            if omitted_count > 0 {
-                loss_reasons.push(format!("dxf_omitted_custom_records({omitted_count})"));
-            }
-            if !proxy_subs.is_empty() {
-                loss_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
-            }
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: writing '{}' as .dxf would be lossy ({}).",
-                out_p.display(),
-                loss_reasons.join(", ")
-            ));
-        }
-        let mut warnings: Vec<String> = omissions
-            .iter()
-            .take(20)
-            .map(|om| format!("Omitted {} (handle {}): {}", om.name, om.handle, om.reason))
-            .collect();
-        if omitted_count > 20 {
-            warnings.push(format!(
-                "... and {} more omitted architecture/custom record(s)",
-                omitted_count - 20
-            ));
-        }
-        if !proxy_subs.is_empty() {
-            degraded_reasons.push(format!("dxf_proxy_format_substitutions({})", proxy_subs.len()));
-            warnings.extend(
-                proxy_subs
-                    .iter()
-                    .take(20)
-                    .map(|om| format!("Substituted {} (handle {}): {}", om.name, om.handle, om.reason)),
-            );
-        }
-        (omitted_count, warnings)
-    };
-
-    if !is_dwg_out && doc.version != orig_version {
-        let reason = format!("dxf_version_upgrade({orig_version:?}->{:?})", doc.version);
-        degraded_reasons.push(reason.clone());
-        write_warnings.push(reason);
-    }
-    if !is_dwg_out && omitted_arch_records > 0 {
-        degraded_reasons.push(format!("dxf_omitted_custom_records({omitted_arch_records})"));
-    }
-    if is_dwg_out {
-        let diagnostics = DwgWriter::write_diagnostics(&doc);
-        if !diagnostics.is_empty() {
-            degraded_reasons.push(format!("dwg_write_diagnostics({})", diagnostics.len()));
-            write_warnings.extend(
-                diagnostics
-                    .iter()
-                    .take(20)
-                    .map(|d| format!("{} ({}, {})", d.code, d.table, d.handle)),
-            );
-        }
-    }
-    // Pre-write fast gate: avoid staging/writing when strict_lossless already detected pre-write loss
-    if strict_lossless && !degraded_reasons.is_empty() {
-        return Err(format!(
-            "LOSSY_WRITE_REFUSED: refusing to publish '{}' under --strict-lossless ({}).",
-            out_p.display(),
-            degraded_reasons.join("; ")
-        ));
-    }
     let target_layout = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(in_p))
         .decode_text(&raw_layout, "");
-    publish_annotation(in_p, source_version, out_p, is_dwg_out, |file| {
-        if is_dwg_out {
-            DwgWriter::write_to_writer(file, &doc).map_err(|e| format!("DWG writer: {e}"))
-        } else {
-            DxfWriter::new(&doc).write_to_writer(file).map_err(|e| format!("DXF writer: {e}"))
-        }
-    }, |reread| {
-        verify_review_entities(&doc, reread, &review_handles, &target_layer, &raw_layout)?;
-        if !xref_status.is_empty() {
-            let saved_refs = crate::fidelity_ext::collect_xref_status_rs(reread, out_p);
-            let changed_refs = xref_status.iter().filter(|a| {
-                !saved_refs.iter().any(|b| {
-                    a.block_name == b.block_name && a.resolved_path == b.resolved_path
-                        && a.blocked_by_sandbox == b.blocked_by_sandbox
-                })
-            }).count();
-            if changed_refs > 0 {
-                degraded_reasons.push(format!("writeback_xref_resolution_changed({changed_refs})"));
+    publish_document_checked_typed(
+        out_p,
+        is_dwg_out,
+        PublishMode::Replace,
+        Some(SourceGuard {
+            path: in_p,
+            version: Some(source_version),
+        }),
+        &doc,
+        |reread| {
+            verify_review_entities(&doc, reread, &review_handles, &target_layer, &raw_layout)?;
+            if !xref_status.is_empty() {
+                let saved_refs = crate::fidelity_ext::collect_xref_status_rs(reread, out_p);
+                let changed_refs = xref_status
+                    .iter()
+                    .filter(|a| {
+                        !saved_refs.iter().any(|b| {
+                            a.block_name == b.block_name
+                                && a.resolved_path == b.resolved_path
+                                && a.blocked_by_sandbox == b.blocked_by_sandbox
+                        })
+                    })
+                    .count();
+                if changed_refs > 0 {
+                    degraded_reasons
+                        .push(format!("writeback_xref_resolution_changed({changed_refs})"));
+                }
             }
-        }
-        let issues = writeback_differences(&doc, reread);
-        if !issues.is_empty() {
-            degraded_reasons.push("writeback_metadata_changed".into());
-            write_warnings.extend(issues.iter().cloned());
-        }
-        // Single centralized publication decision BEFORE `persist(out_p)`:
-        // any fidelity degradation (XREF resolution change, metadata diff, omissions, proxy
-        // substitutions, version upgrade, or DWG diagnostics) blocks strict_lossless uniformly.
-        enforce_writeback_publication_gate(
-            out_p,
-            strict_lossless,
-            is_dwg_out,
-            allow_lossy_dwg,
-            &degraded_reasons,
-            &issues,
-        )
-    }).map_err(|e| {
-        if e.starts_with("LOSSY_WRITE_REFUSED:") {
-            e
-        } else if strict_lossless
-            && (e.starts_with("DWG writer")
-                || e.starts_with("DXF writer")
-                || e.starts_with("Readback")
-                || e.starts_with("Review ")
-                || e.starts_with("Annotated layout")
-                || e.starts_with("Annotation readback"))
-        {
-            format!("LOSSY_WRITE_REFUSED: {e}")
-        } else if is_dwg_out && !allow_lossy_dwg && (e.starts_with("DWG writer")
-            || e.starts_with("Readback") || e.starts_with("Review ")
-            || e.starts_with("Annotated layout") || e.starts_with("Annotation readback"))
-        {
-            format!("LOSSY_DWG_WRITE_REFUSED: {e}")
-        } else {
-            e
-        }
-    })?;
+            let fidelity = writeback_fidelity_report(&doc, reread);
+            let mut issues = fidelity.issues;
+            lossy_entities_count = preflight
+                .omitted_entities_count
+                .saturating_add(fidelity.lossy_entities_count);
+            if let Err(setting_err) = verify_doc_settings(&doc, reread) {
+                issues.push(format!("doc_settings({setting_err})"));
+            }
+            if !issues.is_empty() {
+                degraded_reasons.push("writeback_metadata_changed".into());
+                write_warnings.extend(issues.iter().cloned());
+            }
+            // Single centralized publication decision BEFORE `persist(out_p)`:
+            // any fidelity degradation (XREF resolution change, metadata/settings diff, omissions,
+            // proxy substitutions, version upgrade, or DWG diagnostics) blocks strict_lossless.
+            enforce_writeback_publication_gate(
+                out_p,
+                strict_lossless,
+                is_dwg_out,
+                allow_lossy_dwg,
+                &degraded_reasons,
+                &issues,
+            )
+        },
+    )
+    .map_err(|e| map_annotate_publish_error(e, strict_lossless, is_dwg_out, allow_lossy_dwg))?;
     Ok(AnnotateReviewOutcome {
         ok: true,
         input_path: input_path.to_string(),
@@ -1545,10 +1967,46 @@ pub fn annotate_review_dxf_with_strict_opts(
         audit_anomalies_added,
         target_layout,
         omitted_arch_records,
+        lossy_entities_count,
         write_warnings,
         degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
+        overlay_mode: false,
+        xref_base_path: None,
+        xref_type: None,
+        xref_block_name: None,
     })
+}
+
+/// Non-destructively annotate `input_path` and return the readback-verified `.dwg` or `.dxf`
+/// bytes in memory. Routes through [`annotate_review_dxf_typed`] and `writeback/` using an
+/// auto-cleaned temporary file of the matching suffix so `[P2-SINGLE-WRITEBACK-GATE]` and full
+/// readback fidelity checks stay intact.
+pub fn annotate_review_bytes_typed(
+    input_path: &str,
+    out_is_dwg: bool,
+    notes: &[ReviewAnnotation],
+    opts: &AnnotateReviewOpts<'_>,
+) -> Result<(AnnotateReviewOutcome, Vec<u8>), crate::CadError> {
+    let suffix = if out_is_dwg { ".dwg" } else { ".dxf" };
+    let tmp = tempfile::Builder::new()
+        .prefix(".cad-annotate-mem-")
+        .suffix(suffix)
+        .tempfile_in(std::env::temp_dir())
+        .map_err(|e| {
+            crate::CadError::runtime(format!("Failed creating temporary annotate file: {e}"))
+        })?;
+    let tmp_path = tmp.into_temp_path();
+    let out_str = tmp_path
+        .to_str()
+        .ok_or_else(|| crate::CadError::runtime("Temporary annotate path is not valid UTF-8"))?;
+    let mut outcome = annotate_review_dxf_typed(input_path, out_str, notes, opts)?;
+    let bytes = std::fs::read(&tmp_path).map_err(|e| {
+        crate::CadError::io(format!("Failed reading verified annotate bytes: {e}"), &e)
+    })?;
+    outcome.out_dxf_path.clear();
+    drop(tmp_path);
+    Ok((outcome, bytes))
 }
 
 // ===========================================================================
@@ -1558,7 +2016,7 @@ pub fn annotate_review_dxf_with_strict_opts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::DxfReader;
+    use acadrust::{DwgWriter, DxfReader, DxfVersion, DxfWriter};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1678,6 +2136,29 @@ mod tests {
     }
 
     #[test]
+    fn filtered_health_marks_whole_layout_fields() {
+        // counts that a filter does not narrow are labeled, not silently mixed.
+        let path = temp_dxf_path("health_unfiltered_scope");
+        let _guard = TempGuard(vec![path.clone()]);
+        let file = path.to_str().unwrap();
+        let mut doc = CadDocument::new();
+        doc.add_entity(EntityType::Line(Line::from_coords(
+            0., 0., 0., 10., 0., 0.,
+        ))).unwrap();
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let unfiltered = compute_health_filtered_rs(file, "auto", true, None, &[]).unwrap();
+        assert!(unfiltered.unfiltered_scope.is_empty());
+        assert!(serde_json::to_value(&unfiltered).unwrap().get("unfiltered_scope").is_none());
+        let filtered =
+            compute_health_filtered_rs(file, "auto", true, Some([20., 20., 30., 30.]), &[]).unwrap();
+        assert_eq!(filtered.unfiltered_scope, FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE);
+        assert_eq!(
+            serde_json::to_value(&filtered).unwrap()["unfiltered_scope"][0],
+            "table_count"
+        );
+    }
+
+    #[test]
     fn test_health_empty_clean_and_heavy_layer_zero_dxf() {
         let empty_p = temp_dxf_path("empty");
         let clean_p = temp_dxf_path("clean");
@@ -1763,7 +2244,7 @@ mod tests {
 
         for mode in ["partial", "invalid", "mismatch", "cancelled", "revised"] {
             let cancel = Arc::new(AtomicBool::new(false));
-            let result = crate::mcp_stdio::with_request(Some(cancel.clone()), || {
+            let result = cad_kernel::request_ctx::with_request(Some(cancel.clone()), || {
                 publish_annotation(&input, version, &output, false, |writer| {
                     if mode == "partial" || mode == "invalid" {
                         writer.write_all(b"broken").unwrap();
@@ -1843,10 +2324,18 @@ mod tests {
             x: 1., y: 2., message: "复核".into(), radius: None, severity: None,
         }];
         let save = |source: &Path, target: &Path, lossy| {
-            annotate_review_dxf_with_full_opts(
-                source.to_str().unwrap(), target.to_str().unwrap(), &notes, false,
-                None, "Model", false, lossy,
+            annotate_review_dxf_typed(
+                source.to_str().unwrap(),
+                target.to_str().unwrap(),
+                &notes,
+                &AnnotateReviewOpts {
+                    layout: "Model",
+                    auto_rotate: false,
+                    allow_lossy_dwg: lossy,
+                    ..Default::default()
+                },
             )
+            .map_err(String::from)
         };
         assert!(save(&input, &output, false).unwrap_err().contains("LOSSY_DWG_WRITE_REFUSED"));
         assert_eq!(fs::read(&output).unwrap(), b"previous result");
@@ -2686,7 +3175,7 @@ mod tests {
                 } else if idx < 6 {
                     // Pre-cancelled concurrent workers must fail cleanly without corrupting target
                     let cancel = Arc::new(AtomicBool::new(true));
-                    let res = crate::mcp_stdio::with_request(Some(cancel), || {
+                    let res = cad_kernel::request_ctx::with_request(Some(cancel), || {
                         annotate_review_dxf_with_strict_opts(
                             src.to_str().unwrap(),
                             out.to_str().unwrap(),
@@ -2805,7 +3294,7 @@ mod tests {
             severity: None,
         }];
         let cancel = Arc::new(AtomicBool::new(true));
-        let err = crate::mcp_stdio::with_request(Some(cancel), || {
+        let err = cad_kernel::request_ctx::with_request(Some(cancel), || {
             annotate_review_dxf_rs(
                 src.to_str().unwrap(),
                 dst.to_str().unwrap(),
@@ -2827,5 +3316,67 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".cad-review-"))
             .collect();
         assert!(stray.is_empty(), "leftover temp files: {stray:?}");
+    }
+
+    #[test]
+    fn annotate_review_bytes_typed_verifies_roundtrip_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dxf = dir.path().join("mem_src.dxf");
+        let src_dwg = dir.path().join("mem_legacy.dwg");
+        let mut doc = CadDocument::with_version(DxfVersion::AC1018);
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 50., 50., 0.)))
+            .unwrap();
+        DxfWriter::new(&doc).write_to_file(&src_dxf).unwrap();
+        DwgWriter::write_to_file(&src_dwg, &doc).unwrap();
+
+        let notes = [ReviewAnnotation {
+            x: 10.0,
+            y: 20.0,
+            message: "MEM_CALLOUT_中文".into(),
+            radius: None,
+            severity: Some("warning".into()),
+        }];
+        let opts = AnnotateReviewOpts {
+            layout: "Model",
+            auto_rotate: false,
+            ..Default::default()
+        };
+        let (dxf_out, dxf_bytes) = annotate_review_bytes_typed(
+            src_dxf.to_str().unwrap(),
+            false,
+            &notes,
+            &opts,
+        )
+        .unwrap();
+        assert!(dxf_out.ok && dxf_out.out_dxf_path.is_empty());
+        let reread = DxfReader::from_reader(std::io::Cursor::new(dxf_bytes))
+            .unwrap()
+            .read()
+            .unwrap();
+        assert!(reread
+            .entities()
+            .any(|e| matches!(e, EntityType::Text(t) if t.value == "MEM_CALLOUT_中文")));
+
+        let lossy_err = annotate_review_bytes_typed(
+            src_dwg.to_str().unwrap(),
+            true,
+            &notes,
+            &opts,
+        )
+        .unwrap_err();
+        assert!(matches!(lossy_err, crate::CadError::LossyDwgWriteRefused(_)));
+
+        let (dwg_out, dwg_bytes) = annotate_review_bytes_typed(
+            src_dwg.to_str().unwrap(),
+            true,
+            &notes,
+            &AnnotateReviewOpts {
+                allow_lossy_dwg: true,
+                ..opts
+            },
+        )
+        .unwrap();
+        assert!(dwg_out.ok && dwg_out.out_dxf_path.is_empty());
+        assert!(dwg_bytes.starts_with(b"AC10"));
     }
 }

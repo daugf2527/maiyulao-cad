@@ -1,9 +1,12 @@
 //! A perfectly faithful serialization of an already dangling link is still
 //! a bad edit. Check incoming links on the original, not just the readback.
-use acadrust::objects::{AssociativeData, AssociativeObject, ObjectType};
+use acadrust::objects::{AssociativeData, AssociativeObject, ObjectType, SortEntitiesTable};
 use acadrust::xdata::{ExtendedData, XDataValue};
 use acadrust::{CadDocument, EntityType, Handle};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+
+/// The outline that clips a viewport on a sheet. Without it the viewport shows the wrong area.
+const VIEWPORT_CLIP: &str = "VIEWPORT clip boundary";
 
 pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::AssocDependency> {
     match &a.data {
@@ -16,15 +19,15 @@ pub(crate) fn dependency(a: &AssociativeObject) -> Option<&acadrust::objects::As
 
 /// Traverse stored references, not proximity. A reactor is a notification
 /// target; its semantic dependency, if any, points in the other direction.
-pub(crate) fn visit(
+pub(crate) fn visit_typed(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     targets: &HashSet<Handle>,
-    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
-) -> Result<(), String> {
+    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), crate::CadError>,
+) -> Result<(), crate::CadError> {
     let xdata = |owner,
                  data: &ExtendedData,
-                 emit: &mut dyn FnMut(Handle, Handle, &str) -> Result<(), String>| {
+                 emit: &mut dyn FnMut(Handle, Handle, &str) -> Result<(), crate::CadError>| {
         for r in data.records() {
             for value in &r.values {
                 if let XDataValue::Handle(h) = value {
@@ -40,7 +43,7 @@ pub(crate) fn visit(
                 }
             }
         }
-        Ok::<_, String>(())
+        Ok::<_, crate::CadError>(())
     };
     for e in doc.entities() {
         let c = e.common();
@@ -54,6 +57,9 @@ pub(crate) fn visit(
                     edge(id, to, "HATCH boundary")?;
                 }
             }
+        }
+        if let EntityType::Viewport(v) = e {
+            edge(id, v.clip_boundary_handle, VIEWPORT_CLIP)?;
         }
         if let EntityType::Leader(l) = e {
             edge(id, l.annotation_handle, "LEADER annotation")?;
@@ -93,7 +99,9 @@ pub(crate) fn visit(
             }
             ObjectType::XRecord(r) => {
                 if !r.entries_complete && !deleted.is_empty() {
-                    return Err(format!("LOSSY_WRITE_REFUSED: incomplete XRECORD {id}"));
+                    return Err(crate::CadError::lossy_write_refused(format!(
+                        "incomplete XRECORD {id}"
+                    )));
                 }
                 for h in r
                     .entries
@@ -131,30 +139,115 @@ pub(crate) fn visit(
     Ok(())
 }
 
-pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
-    kind == "HATCH boundary" || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::dependencies`).
+pub(crate) fn visit(
+    doc: &CadDocument,
+    deleted: &HashSet<Handle>,
+    targets: &HashSet<Handle>,
+    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    visit_typed(doc, deleted, targets, |from, to, kind| {
+        edge(from, to, kind).map_err(crate::CadError::from)
+    })
+    .map_err(String::from)
 }
 
+/// Take the entries of `deleted` off one draw order table.
+fn remove_entries(table: &mut SortEntitiesTable, deleted: &BTreeSet<Handle>) {
+    let mut changed = false;
+    for &h in deleted {
+        changed |= table.remove_entry(h).is_some();
+    }
+    if !changed {
+        return;
+    }
+    // Drop the same entries (331 entity, 5 key) from the groups the table was read with. Once
+    // those no longer match, the DXF writer gives every entity of the block a new key.
+    if let Some(codes) = &mut table.raw_dxf_codes {
+        let mut drop_key = false;
+        codes.retain(|(code, value)| match code {
+            331 => {
+                drop_key = u64::from_str_radix(value.trim(), 16)
+                    .is_ok_and(|h| deleted.contains(&Handle::new(h)));
+                !drop_key
+            }
+            5 => !std::mem::take(&mut drop_key),
+            _ => true,
+        });
+    }
+}
+
+/// Deleting an entity also deletes its place in the draw order. The other entries keep their
+/// keys, so the order of the remaining entities does not change.
+pub(crate) fn remove_draw_order_entries(doc: &mut CadDocument, deleted: &HashSet<Handle>) {
+    if deleted.is_empty() {
+        return;
+    }
+    // `remove_entry` moves the last entry into the gap: sort for a reproducible result.
+    let deleted: BTreeSet<Handle> = deleted.iter().copied().collect();
+    for obj in doc.objects.values_mut() {
+        if let ObjectType::SortEntitiesTable(table) = obj {
+            remove_entries(table, &deleted);
+        }
+    }
+}
+
+pub(crate) fn blocks_modification(doc: &CadDocument, owner: Handle, kind: &str) -> bool {
+    kind == "HATCH boundary"
+        || kind == VIEWPORT_CLIP
+        || matches!(doc.objects.get(&owner), Some(ObjectType::Associative(_)))
+}
+
+/// Source links explicitly accounted for by a verified association edit.
+/// A retired edge has an exact owner, target AND kind. A coincident XDATA
+/// or other reference to the same pair must continue to block deletion.
+pub(crate) struct VerifiedLinks<'a> {
+    pub dimensions: &'a HashSet<(Handle, Handle)>,
+    pub retired: &'a std::collections::HashMap<(Handle, Handle), &'static str>,
+}
+
+pub(crate) fn check_references_typed(
+    doc: &CadDocument,
+    deleted: &HashSet<Handle>,
+    modified: &HashSet<Handle>,
+    propagated_hatches: &HashSet<Handle>,
+    links: VerifiedLinks<'_>,
+) -> Result<(), crate::CadError> {
+    if modified.is_empty() && deleted.is_empty() {
+        return Ok(());
+    }
+    visit_typed(doc, deleted, modified, |owner, target, kind| {
+        // `remove_draw_order_entries` takes deleted entities off these tables.
+        if kind == "draw order" {
+            return Ok(());
+        }
+        if links.retired.get(&(owner, target)).is_some_and(|&k| k == kind) {
+            return Ok(());
+        }
+        let blocked_mod = modified.contains(&target)
+            && blocks_modification(doc, owner, kind)
+            && !links.dimensions.contains(&(owner, target))
+            && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
+        if deleted.contains(&target) || blocked_mod {
+            return Err(crate::CadError::lossy_write_refused(format!(
+                "{kind} reference from {owner} to {target} would be invalidated"
+            )));
+        }
+        Ok(())
+    })
+}
+
+/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::suggestions`).
 pub(crate) fn check_references(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     modified: &HashSet<Handle>,
     propagated_hatches: &HashSet<Handle>,
 ) -> Result<(), String> {
-    if modified.is_empty() && deleted.is_empty() {
-        return Ok(());
-    }
-    visit(doc, deleted, modified, |owner, target, kind| {
-        let blocked_mod = modified.contains(&target)
-            && blocks_modification(doc, owner, kind)
-            && !(kind == "HATCH boundary" && propagated_hatches.contains(&owner));
-        if deleted.contains(&target) || blocked_mod {
-            return Err(format!(
-                "LOSSY_WRITE_REFUSED: {kind} reference from {owner} to {target} would be invalidated"
-            ));
-        }
-        Ok(())
-    })
+    check_references_typed(doc, deleted, modified, propagated_hatches, VerifiedLinks {
+        dimensions: &HashSet::new(),
+        retired: &Default::default(),
+    }).map_err(String::from)
 }
 
 pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {
@@ -211,4 +304,60 @@ pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {
         crate::cad_trace!("writeback.object_change","fields"=>fields);
     }
     same
+}
+
+pub(super) fn same_recompose_record(
+    expected: &CadDocument,
+    actual: &CadDocument,
+    handle: Handle,
+    obj: &ObjectType,
+    saved: &ObjectType,
+) -> bool {
+    use acadrust::objects::{XRecord, XRecordValue};
+    let Some(expected_rec) = expected
+        .named_objects_dictionary()
+        .and_then(|d| d.get("ACDB_RECOMPOSE_DATA"))
+    else {
+        return false;
+    };
+    if handle != expected_rec || actual.dwg_source_version.is_some() {
+        return false;
+    }
+    let (ObjectType::XRecord(x), ObjectType::XRecord(y)) = (obj, saved) else {
+        return false;
+    };
+    if x.owner != y.owner
+        || x.reactors != y.reactors
+        || x.xdictionary_handle != y.xdictionary_handle
+        || x.cloning_flags != y.cloning_flags
+        || !x.entries_complete
+        || !y.entries_complete
+    {
+        return false;
+    }
+    let parse_handles = |rec: &XRecord| -> Option<Vec<Handle>> {
+        let (first, rest) = rec.entries.split_first()?;
+        if first.code != 90 || !matches!(first.value, XRecordValue::Int32(1)) {
+            return None;
+        }
+        rest.iter()
+            .map(|e| match (e.code, &e.value) {
+                (330, XRecordValue::Handle(h)) => Some(*h),
+                _ => None,
+            })
+            .collect()
+    };
+    let (Some(exp_handles), Some(act_handles)) = (parse_handles(x), parse_handles(y)) else {
+        return false;
+    };
+    let kept_ok = exp_handles.iter().all(|h| {
+        let still_alive = expected.objects.contains_key(h) || expected.get_entity(*h).is_some();
+        !still_alive || act_handles.contains(h)
+    });
+    let added_ok = act_handles.iter().all(|h| {
+        exp_handles.contains(h)
+            || matches!(actual.get_entity(*h), Some(EntityType::Table(_)))
+            || matches!(actual.objects.get(h), Some(ObjectType::TableStyle(_)))
+    });
+    kept_ok && added_ok
 }

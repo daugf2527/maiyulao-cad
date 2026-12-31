@@ -8,7 +8,7 @@
 
 use crate::ctb::CtbMap;
 use crate::render::{
-    cached_shx_registry, load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
+    load_cached_doc, PaletteLut, PixelProjector, RasterCanvas, ThemeMode,
 };
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
@@ -18,7 +18,6 @@ use acadrust::objects::ObjectType;
 use acadrust::CadDocument;
 use crate::lazy_font::LazyFont as Font;
 use rayon::prelude::*;
-use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
@@ -30,6 +29,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 use tiny_skia::{Color as SkColor, Pixmap};
+
+mod wkt_lex;
 
 const EARTH_RADIUS_M: f64 = 6_378_137.0;
 const EARTH_HALF_CIRC_M: f64 = PI * EARTH_RADIUS_M;
@@ -97,6 +98,10 @@ fn lookup_csmap_crs_key(raw_key: &str) -> (Option<u32>, bool) {
         "ESTONIA97" | "EST97" | "EST97 / ESTONIAN NATIONAL GRID" | "EPSG:3301" => {
             return (Some(3301), false)
         }
+        "RGF93.LAMBERT-93" | "LAMBERT93" | "RGF93 / LAMBERT-93" | "EPSG:2154" => {
+            return (Some(2154), false)
+        }
+        "ETRS89.LAEA" | "ETRS89 / LAEA EUROPE" | "EPSG:3035" => return (Some(3035), false),
         _ => {}
     }
     // CS-Map UTM84-<zone>N/S or WGS84.UTM-<zone>N/S
@@ -183,7 +188,9 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
         let mut in_crs_element = false;
         let mut crs_epsg_fallback: Option<u32> = None;
         loop {
-            match reader.read_event() {
+            let event = reader.read_event();
+            let is_empty = matches!(&event, Ok(Event::Empty(_)));
+            match event {
                 Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
                     let local_name = e.local_name();
                     let local: &str = local_name.as_ref();
@@ -250,6 +257,22 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
                     } else if local.eq_ignore_ascii_case("AuthorityCode") {
                         in_authority_code = true;
                     }
+                    // Empty XML elements have no matching End event. Reset the
+                    // parser state immediately so later siblings cannot be
+                    // mistaken for text inside the empty element.
+                    if is_empty {
+                        if local.eq_ignore_ascii_case("Name") {
+                            in_name = false;
+                        } else if local.eq_ignore_ascii_case("AuthorityCode") {
+                            in_authority_code = false;
+                        } else if local.eq_ignore_ascii_case("ProjectedCoordinateSystem")
+                            || local.eq_ignore_ascii_case("ProjectedCRS")
+                            || local.eq_ignore_ascii_case("GeographicCoordinateSystem")
+                            || local.eq_ignore_ascii_case("GeographicCRS")
+                        {
+                            in_crs_element = false;
+                        }
+                    }
                 }
                 Ok(Event::Text(ref e)) => {
                     let txt = e.xml10_content();
@@ -313,44 +336,19 @@ pub fn parse_crs_from_definition(raw_def: &str) -> (Option<u32>, Option<String>,
 
     // 2. WKT1 (`PROJCS`/`GEOGCS`) and WKT2 (`PROJCRS`/`GEOGCRS`) CRS Name fallback
     if crs_name.is_none() {
-        static WKT_NAME_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) = WKT_NAME_RE
-            .get_or_init(|| Regex::new(r#"(?i)(?:PROJCRS|PROJCS|GEOGCRS|GEOGCS)\s*\[\s*"([^"]+)""#).ok())
-        {
-            crs_name = re
-                .captures(trimmed)
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().trim().to_string())
-                .filter(|s| !s.is_empty());
-        }
+        crs_name = wkt_lex::crs_name(trimmed)
+            .map(|name| name.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     // WKT1 outer AUTHORITY["EPSG","xxxx"] and WKT2 ID["EPSG",xxxx] (last match is top-level CRS authority)
     if epsg.is_none() {
-        static WKT_AUTH_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) = WKT_AUTH_RE.get_or_init(|| {
-            Regex::new(r#"(?i)(?:AUTHORITY|ID)\s*\[\s*"EPSG"\s*,\s*"?([0-9]{4,5})"?\s*\]"#).ok()
-        }) {
-            for cap in re.captures_iter(trimmed) {
-                if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    epsg = Some(code);
-                }
-            }
-        }
+        epsg = wkt_lex::last_epsg_authority(trimmed);
     }
 
     // Generic EPSG[^0-9]*([0-9]{4,5}) (bounded <=16 non-digit chars so MapGuide <Namespace>EPSG Code</Namespace> never bleeds into Datum/Ellipsoid)
     if epsg.is_none() {
-        static GENERIC_EPSG_RE: std::sync::OnceLock<Option<Regex>> = std::sync::OnceLock::new();
-        if let Some(re) =
-            GENERIC_EPSG_RE.get_or_init(|| Regex::new(r"(?i)EPSG[^0-9A-Za-z<]{0,16}([0-9]{4,5})").ok())
-        {
-            if let Some(cap) = re.captures(trimmed) {
-                if let Some(code) = cap.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                    epsg = Some(code);
-                }
-            }
-        }
+        epsg = wkt_lex::generic_epsg(trimmed);
     }
 
     // 3. Bare CS-Map / short CRS identifier (common in R2007/R2009 GEODATA v1 group code 301)
@@ -432,6 +430,18 @@ fn resolve_geodata_crs(
     (epsg, crs_name, is_geo_deg, canonical_def)
 }
 
+/// Extract a candidate raw WKT1/WKT2 CRS string from `AcDbGeoData` fields (`301`/`304`/`303`).
+fn extract_wkt_candidate(def_301: &str, wkt_304: &str, datum_303: &str) -> Option<String> {
+    for raw in [def_301, wkt_304, datum_303] {
+        let cleaned = raw.replace("^J", "\n");
+        let trimmed = cleaned.trim();
+        if !trimmed.is_empty() && !trimmed.contains('<') && trimmed.contains('[') {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
 fn parse_georss_point(tag: &str) -> Option<(f64, f64)> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(tag);
@@ -497,7 +507,13 @@ fn normalize_geographic_ref_point(
     ref_pt
 }
 
-fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
+struct ParsedGeoData {
+    info: GeoDataInfo,
+    georss_pt: Option<(f64, f64)>,
+    canonical_def: String,
+}
+
+fn parse_geodata(raw: &RawGeoFields, source: &'static str) -> ParsedGeoData {
     let (epsg, crs_name, mut is_geographic_deg, canonical_def) =
         resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
     if raw.coordinate_type == 3 {
@@ -526,7 +542,7 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
     let georss_pt = parse_georss_point(&raw.geo_rss_tag);
     let reference_point =
         normalize_geographic_ref_point(raw.reference_point, is_geographic_deg, georss_pt);
-    GeoDataInfo {
+    let info = GeoDataInfo {
         epsg,
         crs_name,
         crs_xml_snippet: clean_snippet,
@@ -536,7 +552,8 @@ fn build_geodata_info(raw: RawGeoFields, source: &'static str) -> GeoDataInfo {
         scale_factor: scale,
         is_geographic_deg,
         source,
-    }
+    };
+    ParsedGeoData { info, georss_pt, canonical_def }
 }
 
 fn scan_dxf_geodata_reader<R: BufRead>(mut reader: R) -> Option<RawGeoFields> {
@@ -798,10 +815,16 @@ fn raw_fields_from_geodata_obj(
     }
 }
 
+struct ExtractedGeoData {
+    info: GeoDataInfo,
+    georss_pt: Option<(f64, f64)>,
+    wkt_definition: Option<String>,
+}
+
 fn extract_geodata_with_georss(
     doc: &CadDocument,
     raw_path: Option<&Path>,
-) -> (Option<GeoDataInfo>, Option<(f64, f64)>) {
+) -> Option<ExtractedGeoData> {
     let mut best_obj: Option<(&acadrust::objects::GeoData, usize)> = None;
     for obj in crate::iter_objects_deterministic(doc) {
         if let ObjectType::GeoData(g) = obj {
@@ -816,6 +839,14 @@ fn extract_geodata_with_georss(
         }
     }
 
+    let extract = |raw: RawGeoFields, source| {
+        let ParsedGeoData { info, georss_pt, .. } = parse_geodata(&raw, source);
+        ExtractedGeoData {
+            info,
+            georss_pt,
+            wkt_definition: extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303),
+        }
+    };
     if let Some((g, score)) = best_obj {
         let has_any_def = !g.coordinate_system_definition.is_empty()
             || !g.coordinate_system_wkt.is_empty()
@@ -827,29 +858,19 @@ fn extract_geodata_with_georss(
                 None
             };
             let raw = raw_fields_from_geodata_obj(g, v1_dxf.as_ref());
-            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
-            let info = build_geodata_info(raw, "acadrust_geodata");
-            return (Some(info), georss_pt);
+            return Some(extract(raw, "acadrust_geodata"));
         }
     }
-
-    if let Some(p) = raw_path {
-        if let Some(raw) = scan_dxf_geodata_file(p) {
-            let georss_pt = parse_georss_point(&raw.geo_rss_tag);
-            return (Some(build_geodata_info(raw, "dxf_raw_scan")), georss_pt);
-        }
-    }
-
-    (None, None)
+    raw_path.and_then(scan_dxf_geodata_file).map(|raw| extract(raw, "dxf_raw_scan"))
 }
 
-/// Normalize `underlays_and_gis.geodata` JSON summaries across `AcDbGeoData` v1/v2/v3
+/// Normalize `underlays_and_gis.geodata` summaries across `AcDbGeoData` v1/v2/v3
 /// (bridging `301`/`303`/`304`, WKT1/WKT2/CS-Map EPSG lookup, v1 mesh-safe unit `north_direction`,
 /// and `40`/`46`/`91` unit scale fallbacks) so `inspect` agrees 100% with `tiles`.
-pub(crate) fn normalize_underlays_geodata_json(
+pub(crate) fn normalize_underlays_geodata(
     doc: &CadDocument,
     raw_path: Option<&Path>,
-    val: &mut serde_json::Value,
+    report: &mut cad_enablers::UnderlaysAndGisReport,
 ) -> bool {
     let mut geo_objs: Vec<(acadrust::Handle, &acadrust::objects::GeoData)> = doc
         .objects
@@ -868,21 +889,9 @@ pub(crate) fn normalize_underlays_geodata_json(
         None
     };
 
-    let Some(root) = val.as_object_mut() else {
-        return false;
-    };
-    let arr = root
-        .entry("geodata".to_string())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    let Some(items) = arr.as_array_mut() else {
-        return false;
-    };
-
-    if items.is_empty() {
+    if report.geodata.is_empty() {
         if let Some(raw) = raw_dxf_scan {
-            let info = build_geodata_info(raw.clone(), "dxf_raw_scan");
-            let (_, _, _, canonical_def) =
-                resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+            let ParsedGeoData { info, canonical_def, .. } = parse_geodata(&raw, "dxf_raw_scan");
             let coord_type_name = match raw.coordinate_type {
                 1 => "local_grid",
                 2 => "projected_grid",
@@ -893,90 +902,123 @@ pub(crate) fn normalize_underlays_geodata_json(
                 .atan2(info.north_direction[1])
                 .to_degrees()
                 .rem_euclid(360.0);
-            items.push(serde_json::json!({
-                "handle": if raw.handle_hex.is_empty() { "0".to_string() } else { raw.handle_hex },
-                "version": raw.version,
-                "coordinate_type": raw.coordinate_type,
-                "coordinate_type_name": coord_type_name,
-                "design_point": info.design_point,
-                "reference_point": info.reference_point,
-                "north_direction": info.north_direction,
-                "north_angle_deg": north_angle_deg,
-                "horizontal_unit_scale": info.scale_factor,
-                "vertical_unit_scale": raw.vertical_scale_factor,
-                "coordinate_system_definition": canonical_def,
-                "epsg_code": info.epsg,
-                "crs_id": info.crs_name,
-                "crs_name": info.crs_name,
-                "datum_id": if raw.datum_303.trim().is_empty() { serde_json::Value::Null } else { serde_json::json!(raw.datum_303.trim()) },
-                "projection": serde_json::Value::Null,
-                "crs_units": serde_json::Value::Null,
-            }));
+            let datum_id = (!raw.datum_303.trim().is_empty())
+                .then(|| raw.datum_303.trim().to_string());
+            report.geodata.push(cad_enablers::GeoDataSummary {
+                handle: if raw.handle_hex.is_empty() {
+                    "0".to_string()
+                } else {
+                    raw.handle_hex
+                },
+                version: raw.version,
+                coordinate_type: raw.coordinate_type,
+                coordinate_type_name: coord_type_name.to_string(),
+                design_point: info.design_point,
+                reference_point: info.reference_point,
+                north_direction: info.north_direction,
+                north_angle_deg,
+                horizontal_unit_scale: info.scale_factor,
+                vertical_unit_scale: raw.vertical_scale_factor,
+                coordinate_system_definition: canonical_def,
+                epsg_code: info.epsg,
+                crs_id: info.crs_name.clone(),
+                crs_name: info.crs_name,
+                datum_id,
+                projection: None,
+                crs_units: None,
+            });
         }
-        return !items.is_empty();
+        return !report.geodata.is_empty();
     }
 
-    for (idx, item) in items.iter_mut().enumerate() {
+    for (idx, item) in report.geodata.iter_mut().enumerate() {
         let Some((_, g)) = geo_objs.get(idx).copied() else {
             continue;
         };
         let raw = raw_fields_from_geodata_obj(g, raw_dxf_scan.as_ref());
-        let info = build_geodata_info(raw.clone(), "acadrust_geodata");
-        let (_, _, _, canonical_def) =
-            resolve_geodata_crs(&raw.definition, &raw.wkt_304, &raw.datum_303);
+        let ParsedGeoData { info, canonical_def, .. } = parse_geodata(&raw, "acadrust_geodata");
         let north_angle_deg = info.north_direction[0]
             .atan2(info.north_direction[1])
             .to_degrees()
             .rem_euclid(360.0);
-        if let Some(obj) = item.as_object_mut() {
-            obj.insert("reference_point".into(), serde_json::json!(info.reference_point));
-            obj.insert("north_direction".into(), serde_json::json!(info.north_direction));
-            obj.insert("north_angle_deg".into(), serde_json::json!(north_angle_deg));
-            obj.insert("horizontal_unit_scale".into(), serde_json::json!(info.scale_factor));
-            if !canonical_def.trim().is_empty() {
-                obj.insert(
-                    "coordinate_system_definition".into(),
-                    serde_json::json!(canonical_def),
-                );
-            }
-            if let Some(ep) = info.epsg {
-                obj.insert("epsg_code".into(), serde_json::json!(ep));
-            }
-            if obj.get("crs_name").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
-                if let Some(ref name) = info.crs_name {
-                    obj.insert("crs_name".into(), serde_json::json!(name));
-                }
-            }
-            if obj.get("crs_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty()) {
-                let cid = if !g.coordinate_system_definition.trim().is_empty()
-                    && !g.coordinate_system_definition.contains('<')
-                    && !g.coordinate_system_definition.contains('[')
-                {
-                    Some(g.coordinate_system_definition.trim().to_string())
-                } else {
-                    info.crs_name.clone()
-                };
-                if let Some(cid) = cid {
-                    obj.insert("crs_id".into(), serde_json::json!(cid));
-                }
-            }
-            if obj.get("datum_id").and_then(|v| v.as_str()).map_or(true, |s| s.trim().is_empty())
-                && !g.coordinate_system_datum.trim().is_empty()
-            {
-                obj.insert(
-                    "datum_id".into(),
-                    serde_json::json!(g.coordinate_system_datum.trim()),
-                );
+        item.reference_point = info.reference_point;
+        item.north_direction = info.north_direction;
+        item.north_angle_deg = north_angle_deg;
+        item.horizontal_unit_scale = info.scale_factor;
+        if !canonical_def.trim().is_empty() {
+            item.coordinate_system_definition = canonical_def;
+        }
+        if let Some(ep) = info.epsg {
+            item.epsg_code = Some(ep);
+        }
+        if item
+            .crs_name
+            .as_deref()
+            .map_or(true, |s| s.trim().is_empty())
+        {
+            if let Some(ref name) = info.crs_name {
+                item.crs_name = Some(name.clone());
             }
         }
+        if item.crs_id.as_deref().map_or(true, |s| s.trim().is_empty()) {
+            let cid = if !g.coordinate_system_definition.trim().is_empty()
+                && !g.coordinate_system_definition.contains('<')
+                && !g.coordinate_system_definition.contains('[')
+            {
+                Some(g.coordinate_system_definition.trim().to_string())
+            } else {
+                info.crs_name.clone()
+            };
+            if let Some(cid) = cid {
+                item.crs_id = Some(cid);
+            }
+        }
+        if item
+            .datum_id
+            .as_deref()
+            .map_or(true, |s| s.trim().is_empty())
+            && !g.coordinate_system_datum.trim().is_empty()
+        {
+            item.datum_id = Some(g.coordinate_system_datum.trim().to_string());
+        }
     }
-    !items.is_empty()
+    !report.geodata.is_empty()
+}
+
+/// Extract explicit `AcDbGeoData` projection metadata for ISO 32000-2 PDF `/Measure /Subtype /GEO`.
+/// Returns `None` when the drawing has no explicit `AcDbGeoData` (never guesses from degree bbox).
+pub(crate) fn resolve_explicit_pdf_geodata(
+    doc: &CadDocument,
+    raw_path: Option<&Path>,
+    world_corners: [[f64; 2]; 4],
+) -> Option<(Option<u32>, String, [[f64; 2]; 4])> {
+    const WGS84_WKT: &str = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]]";
+    let ext = extract_geodata_with_georss(doc, raw_path)?;
+    let tf = CadGeoMapper::from_inputs(&GeoMapperInputs {
+        raw_cad_bbox: (0.0, 0.0, 1.0, 1.0),
+        geodata: Some(&ext.info),
+        wkt_definition: ext.wkt_definition.as_deref(),
+        georss_fallback: ext.georss_pt,
+        epsg_override: None,
+        gcps: &[],
+        insunits: doc.header.insertion_units,
+    })
+    .ok()??;
+    let mut gpts = [[0.0_f64; 2]; 4];
+    for (i, &[wx, wy]) in world_corners.iter().enumerate() {
+        let (lon, lat) = tf.cad_to_wgs84(wx, wy);
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        gpts[i] = [lat, lon];
+    }
+    Some((ext.info.epsg, WGS84_WKT.to_owned(), gpts))
 }
 
 /// Extract `AcDbGeoData` metadata natively from `CadDocument` (`ObjectType::GeoData`),
 /// falling back to a direct ASCII DXF group-code scan on `raw_path` when needed.
 pub fn extract_geodata_rs(doc: &CadDocument, raw_path: Option<&Path>) -> Option<GeoDataInfo> {
-    extract_geodata_with_georss(doc, raw_path).0
+    extract_geodata_with_georss(doc, raw_path).map(|g| g.info)
 }
 
 // ---------------------------------------------------------------------------
@@ -1047,493 +1089,256 @@ pub fn detect_geographic_deg_bbox(bbox: (f64, f64, f64, f64)) -> bool {
         && (xmin.abs() > 2.0 || ymin.abs() > 2.0)
 }
 
-#[derive(Clone, Copy, Debug)]
-struct TmParams {
-    a: f64,
-    f: f64,
-    lon0_deg: f64,
-    lat0_deg: f64,
-    k0: f64,
-    fe: f64,
-    fn_: f64,
+fn wgs84_proj() -> Option<&'static proj4rs::Proj> {
+    static WGS84: std::sync::OnceLock<Option<proj4rs::Proj>> = std::sync::OnceLock::new();
+    WGS84
+        .get_or_init(|| {
+            proj4rs::Proj::from_proj_string("+proj=longlat +datum=WGS84 +no_defs").ok()
+        })
+        .as_ref()
 }
 
-impl TmParams {
-    #[inline]
-    fn meridional_arc(&self, phi: f64) -> f64 {
-        let e2 = 2.0 * self.f - self.f * self.f;
-        let e4 = e2 * e2;
-        let e6 = e4 * e2;
-        let c0 = 1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0;
-        let c2 = 3.0 * e2 / 8.0 + 3.0 * e4 / 32.0 + 45.0 * e6 / 1024.0;
-        let c4 = 15.0 * e4 / 256.0 + 45.0 * e6 / 1024.0;
-        let c6 = 35.0 * e6 / 3072.0;
-        self.a * (c0 * phi - c2 * (2.0 * phi).sin() + c4 * (4.0 * phi).sin() - c6 * (6.0 * phi).sin())
-    }
-
-    fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
-        let e2 = 2.0 * self.f - self.f * self.f;
-        let ep2 = e2 / (1.0 - e2);
-        let sqrt_1_e2 = (1.0 - e2).sqrt();
-        let e1 = (1.0 - sqrt_1_e2) / (1.0 + sqrt_1_e2);
-        let e4 = e2 * e2;
-        let e6 = e4 * e2;
-        let c0 = 1.0 - e2 / 4.0 - 3.0 * e4 / 64.0 - 5.0 * e6 / 256.0;
-
-        let m0 = self.meridional_arc(self.lat0_deg.to_radians());
-        let m = m0 + (northing - self.fn_) / self.k0;
-        let mu = m / (self.a * c0);
-
-        let e1_2 = e1 * e1;
-        let e1_3 = e1_2 * e1;
-        let e1_4 = e1_2 * e1_2;
-        let j1 = 1.5 * e1 - 27.0 * e1_3 / 32.0;
-        let j2 = 21.0 * e1_2 / 16.0 - 55.0 * e1_4 / 32.0;
-        let j3 = 151.0 * e1_3 / 96.0;
-        let j4 = 1097.0 * e1_4 / 512.0;
-        let phi1 = mu
-            + j1 * (2.0 * mu).sin()
-            + j2 * (4.0 * mu).sin()
-            + j3 * (6.0 * mu).sin()
-            + j4 * (8.0 * mu).sin();
-
-        let sin_p = phi1.sin();
-        let cos_p = phi1.cos().max(1e-12);
-        let tan_p = sin_p / cos_p;
-        let c1 = ep2 * cos_p * cos_p;
-        let c1_2 = c1 * c1;
-        let t1 = tan_p * tan_p;
-        let t1_2 = t1 * t1;
-        let denom = 1.0 - e2 * sin_p * sin_p;
-        let n1 = self.a / denom.sqrt();
-        let r1 = self.a * (1.0 - e2) / denom.powf(1.5);
-        let d = (easting - self.fe) / (n1 * self.k0);
-        let d2 = d * d;
-        let d4 = d2 * d2;
-        let d6 = d4 * d2;
-
-        let lat_rad = phi1
-            - (n1 * tan_p / r1)
-                * (d2 * 0.5
-                    - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1_2 - 9.0 * ep2) * d4 / 24.0
-                    + (61.0 + 90.0 * t1 + 298.0 * c1 + 45.0 * t1_2 - 252.0 * ep2 - 3.0 * c1_2)
-                        * d6
-                        / 720.0);
-        let lon_rad = self.lon0_deg.to_radians()
-            + (d - (1.0 + 2.0 * t1 + c1) * d * d2 / 6.0
-                + (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1_2 + 8.0 * ep2 + 24.0 * t1_2) * d * d4
-                    / 120.0)
-                / cos_p;
-
-        (lon_rad.to_degrees(), lat_rad.to_degrees())
-    }
-
-    fn forward(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-        let e2 = 2.0 * self.f - self.f * self.f;
-        let ep2 = e2 / (1.0 - e2);
-        let phi = lat_deg.to_radians();
-        let lam = lon_deg.to_radians();
-        let lam0 = self.lon0_deg.to_radians();
-
-        let sin_p = phi.sin();
-        let cos_p = phi.cos();
-        let tan_p = phi.tan();
-        let n_val = self.a / (1.0 - e2 * sin_p * sin_p).sqrt();
-        let t = tan_p * tan_p;
-        let c = ep2 * cos_p * cos_p;
-        let a_p = cos_p * (lam - lam0);
-        let a2 = a_p * a_p;
-        let a4 = a2 * a2;
-        let m = self.meridional_arc(phi);
-        let m0 = self.meridional_arc(self.lat0_deg.to_radians());
-
-        let easting = self.fe
-            + self.k0
-                * n_val
-                * (a_p
-                    + (1.0 - t + c) * a_p * a2 / 6.0
-                    + (5.0 - 18.0 * t + t * t + 72.0 * c - 58.0 * ep2) * a_p * a4 / 120.0);
-        let northing = self.fn_
-            + self.k0
-                * (m - m0
-                    + n_val
-                        * tan_p
-                        * (a2 * 0.5
-                            + (5.0 - t + 9.0 * c + 4.0 * c * c) * a4 / 24.0
-                            + (61.0 - 58.0 * t + t * t + 600.0 * c - 330.0 * ep2) * a4 * a2
-                                / 720.0));
-        (easting, northing)
+#[inline]
+fn gk_fe_with_zone(zone: u32, sample_easting: Option<f64>) -> f64 {
+    match sample_easting {
+        Some(x) if x < 1_000_000.0 => 500_000.0,
+        _ => f64::from(zone) * 1_000_000.0 + 500_000.0,
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Lcc2SpParams {
-    a: f64,
-    f: f64,
-    lon0_deg: f64,
-    lat0_deg: f64,
-    lat1_deg: f64,
-    lat2_deg: f64,
-    fe: f64,
-    fn_: f64,
-}
-
-impl Lcc2SpParams {
-    fn constants(&self) -> (f64, f64, f64, f64) {
-        let e2 = 2.0 * self.f - self.f * self.f;
-        let e = e2.sqrt();
-        let m_fn = |phi: f64| phi.cos() / (1.0 - e2 * phi.sin().powi(2)).sqrt();
-        let t_fn = |phi: f64| {
-            let es = e * phi.sin();
-            (FRAC_PI_4 - phi * 0.5).tan() / ((1.0 - es) / (1.0 + es)).powf(e * 0.5)
-        };
-        let p0 = self.lat0_deg.to_radians();
-        let p1 = self.lat1_deg.to_radians();
-        let p2 = self.lat2_deg.to_radians();
-        let m1 = m_fn(p1);
-        let m2 = m_fn(p2);
-        let t0 = t_fn(p0);
-        let t1 = t_fn(p1);
-        let t2 = t_fn(p2);
-        let n = (m1.ln() - m2.ln()) / (t1.ln() - t2.ln());
-        let big_f = m1 / (n * t1.powf(n));
-        let rho0 = self.a * big_f * t0.powf(n);
-        (e, n, big_f, rho0)
-    }
-
-    fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
-        let (e, n, big_f, rho0) = self.constants();
-        let dx = easting - self.fe;
-        let dy = rho0 - (northing - self.fn_);
-        let rho = n.signum() * dx.hypot(dy);
-        let t_val = (rho / (self.a * big_f)).powf(1.0 / n);
-        let theta = if n >= 0.0 {
-            dx.atan2(dy)
-        } else {
-            (-dx).atan2(-dy)
-        };
-        let lon_rad = self.lon0_deg.to_radians() + theta / n;
-        let mut phi = FRAC_PI_2 - 2.0 * t_val.atan();
-        for _ in 0..8 {
-            let es = e * phi.sin();
-            phi = FRAC_PI_2 - 2.0 * (t_val * ((1.0 - es) / (1.0 + es)).powf(e * 0.5)).atan();
-        }
-        (lon_rad.to_degrees(), phi.to_degrees())
-    }
-
-    fn forward(&self, lon_deg: f64, lat_deg: f64) -> (f64, f64) {
-        let (e, n, big_f, rho0) = self.constants();
-        let phi = lat_deg.to_radians();
-        let es = e * phi.sin();
-        let t_val = (FRAC_PI_4 - phi * 0.5).tan() / ((1.0 - es) / (1.0 + es)).powf(e * 0.5);
-        let rho = self.a * big_f * t_val.powf(n);
-        let theta = n * (lon_deg.to_radians() - self.lon0_deg.to_radians());
-        let easting = self.fe + rho * theta.sin();
-        let northing = self.fn_ + rho0 - rho * theta.cos();
-        (easting, northing)
+#[inline]
+fn gk_fe_no_zone(sample_easting: Option<f64>) -> f64 {
+    match sample_easting {
+        Some(x) if x >= 10_000_000.0 => (x / 1_000_000.0).floor() * 1_000_000.0 + 500_000.0,
+        _ => 500_000.0,
     }
 }
 
-/// 7-parameter Helmert datum transform between Airy 1830 (OSGB36) and WGS84.
-fn helmert_geodetic(
-    lon_deg: f64,
-    lat_deg: f64,
-    src_a: f64,
-    src_f: f64,
-    dst_a: f64,
-    dst_f: f64,
-    forward_to_wgs84: bool,
-) -> (f64, f64) {
-    let sign = if forward_to_wgs84 { 1.0 } else { -1.0 };
-    let dx = 446.448 * sign;
-    let dy = -125.157 * sign;
-    let dz = 542.060 * sign;
-    let s = -20.4894e-6 * sign;
-    let arcsec_to_rad = PI / (180.0 * 3600.0);
-    let rx = 0.1502 * arcsec_to_rad * sign;
-    let ry = 0.2470 * arcsec_to_rad * sign;
-    let rz = 0.8421 * arcsec_to_rad * sign;
-
-    let phi = lat_deg.to_radians();
-    let lam = lon_deg.to_radians();
-    let e2 = 2.0 * src_f - src_f * src_f;
-    let nu = src_a / (1.0 - e2 * phi.sin().powi(2)).sqrt();
-    let x1 = nu * phi.cos() * lam.cos();
-    let y1 = nu * phi.cos() * lam.sin();
-    let z1 = (1.0 - e2) * nu * phi.sin();
-
-    let x2 = dx + (1.0 + s) * x1 - rz * y1 + ry * z1;
-    let y2 = dy + rz * x1 + (1.0 + s) * y1 - rx * z1;
-    let z2 = dz - ry * x1 + rx * y1 + (1.0 + s) * z1;
-
-    let dst_e2 = 2.0 * dst_f - dst_f * dst_f;
-    let p = x2.hypot(y2);
-    let lam2 = y2.atan2(x2);
-    let mut phi2 = z2.atan2(p * (1.0 - dst_e2));
-    for _ in 0..6 {
-        let nu2 = dst_a / (1.0 - dst_e2 * phi2.sin().powi(2)).sqrt();
-        phi2 = (z2 + dst_e2 * nu2 * phi2.sin()).atan2(p);
-    }
-    (lam2.to_degrees(), phi2.to_degrees())
+#[inline]
+fn format_gk_proj4(ellps: &str, lon0: f64, fe: f64) -> String {
+    format!(
+        "+proj=tmerc +lat_0=0 +lon_0={lon0} +k=1 +x_0={fe} +y_0=0 +ellps={ellps} +units=m +no_defs"
+    )
 }
 
-const GRS80_A: f64 = 6_378_137.0;
-const GRS80_F: f64 = 1.0 / 298.257222101;
-const WGS84_F: f64 = 1.0 / 298.257223563;
-const AIRY30_A: f64 = 6_377_563.396;
-const AIRY30_B: f64 = 6_356_256.909;
-const AIRY30_F: f64 = (AIRY30_A - AIRY30_B) / AIRY30_A;
-const KRASSOVSKY_A: f64 = 6_378_245.0;
-const KRASSOVSKY_F: f64 = 1.0 / 298.3;
-const XIAN80_A: f64 = 6_378_140.0;
-const XIAN80_F: f64 = 1.0 / 298.257;
-
-#[derive(Clone, Copy, Debug)]
-enum CrsKind {
-    GeographicDeg,
-    WebMercator,
-    Tm { params: TmParams, osgb36_helmert: bool },
-    Lcc2Sp(Lcc2SpParams),
-}
-
-fn resolve_crs_kind(epsg: u32, sample_easting: Option<f64>) -> Option<CrsKind> {
+/// Generate a standard PROJ4 definition string for supported EPSG codes.
+///
+/// Uses `sample_easting` to tolerate drawings that declare a zone-prefixed Gauss-Kruger EPSG
+/// while storing local eastings without the 2-digit zone prefix (or vice versa).
+pub fn epsg_to_proj4(epsg: u32, sample_easting: Option<f64>) -> Option<String> {
     match epsg {
-        4326 | 4490 | 4269 | 4258 | 4610 | 4214 => Some(CrsKind::GeographicDeg),
-        3857 | 900913 => Some(CrsKind::WebMercator),
-        // British National Grid (OSGB36)
-        27700 => Some(CrsKind::Tm {
-            params: TmParams {
-                a: AIRY30_A,
-                f: AIRY30_F,
-                lon0_deg: -2.0,
-                lat0_deg: 49.0,
-                k0: 0.9996012717,
-                fe: 400_000.0,
-                fn_: -100_000.0,
-            },
-            osgb36_helmert: true,
-        }),
-        // Estonia L-EST97
-        3301 => Some(CrsKind::Lcc2Sp(Lcc2SpParams {
-            a: GRS80_A,
-            f: GRS80_F,
-            lon0_deg: 24.0,
-            lat0_deg: 57.51755393055556,
-            lat1_deg: 58.0,
-            lat2_deg: 59.333333333333336,
-            fe: 500_000.0,
-            fn_: 6_375_000.0,
-        })),
-        // CGCS2000 3-degree Gauss-Kruger WITH zone prefix (zone 25..45 -> 75E..135E)
+        // Geographic CRS (degrees)
+        4326 => Some("+proj=longlat +datum=WGS84 +no_defs".to_string()),
+        4490 | 4258 => Some("+proj=longlat +ellps=GRS80 +no_defs".to_string()),
+        4269 => Some("+proj=longlat +datum=NAD83 +no_defs".to_string()),
+        4610 => Some("+proj=longlat +ellps=IAU76 +no_defs".to_string()),
+        4214 => Some("+proj=longlat +ellps=krass +no_defs".to_string()),
+        // Web Mercator
+        3857 | 900913 => Some("+proj=webmerc +datum=WGS84 +units=m +no_defs".to_string()),
+        // CGCS2000 3-degree Gauss-Kruger: 4513..=4533 (zone 25..45) & 4534..=4554 (CM 75E..135E)
         4513..=4533 => {
             let zone = epsg - 4513 + 25;
-            let lon0_deg = (zone as f64) * 3.0;
-            let fe = match sample_easting {
-                Some(x) if x < 1_000_000.0 => 500_000.0,
-                _ => (zone as f64) * 1_000_000.0 + 500_000.0,
-            };
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: GRS80_A,
-                    f: GRS80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            Some(format_gk_proj4("GRS80", f64::from(zone) * 3.0, gk_fe_with_zone(zone, sample_easting)))
         }
-        // CGCS2000 3-degree Gauss-Kruger CM (no zone prefix: 4534=75E .. 4554=135E)
         4534..=4554 => {
-            let lon0_deg = 75.0 + ((epsg - 4534) as f64) * 3.0;
-            let fe = match sample_easting {
-                Some(x) if x >= 10_000_000.0 => ((x / 1_000_000.0).floor()) * 1_000_000.0 + 500_000.0,
-                _ => 500_000.0,
-            };
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: GRS80_A,
-                    f: GRS80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            let lon0 = 75.0 + f64::from(epsg - 4534) * 3.0;
+            Some(format_gk_proj4("GRS80", lon0, gk_fe_no_zone(sample_easting)))
         }
-        // CGCS2000 6-degree Gauss-Kruger (4491..4501 zone 13..23, 4502..4512 CM 75E..135E)
+        // CGCS2000 6-degree Gauss-Kruger: 4491..=4501 (zone 13..23) & 4502..=4512 (CM 75E..135E)
         4491..=4501 => {
             let zone = epsg - 4491 + 13;
-            let lon0_deg = (zone as f64) * 6.0 - 3.0;
-            let fe = match sample_easting {
-                Some(x) if x < 1_000_000.0 => 500_000.0,
-                _ => (zone as f64) * 1_000_000.0 + 500_000.0,
-            };
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: GRS80_A,
-                    f: GRS80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            Some(format_gk_proj4("GRS80", f64::from(zone) * 6.0 - 3.0, gk_fe_with_zone(zone, sample_easting)))
         }
         4502..=4512 => {
-            let lon0_deg = 75.0 + ((epsg - 4502) as f64) * 6.0;
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: GRS80_A,
-                    f: GRS80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe: 500_000.0,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            let lon0 = 75.0 + f64::from(epsg - 4502) * 6.0;
+            Some(format_gk_proj4("GRS80", lon0, gk_fe_no_zone(sample_easting)))
         }
-        // Xian 1980 3-degree Gauss-Kruger (2349..2369 zone 25..45, 2370..2390 CM 75E..135E)
+        // Beijing 1954 3-degree GK: 2401..=2421 (zone 25..45) & 2422..=2442 (CM 75E..135E)
+        2401..=2421 => {
+            let zone = epsg - 2401 + 25;
+            Some(format_gk_proj4("krass", f64::from(zone) * 3.0, gk_fe_with_zone(zone, sample_easting)))
+        }
+        2422..=2442 => {
+            let lon0 = 75.0 + f64::from(epsg - 2422) * 3.0;
+            Some(format_gk_proj4("krass", lon0, gk_fe_no_zone(sample_easting)))
+        }
+        // Beijing 1954 6-degree GK: 21413..=21423 (zone 13..23) & 21473..=21483 (CM 75E..135E)
+        21413..=21423 => {
+            let zone = epsg - 21413 + 13;
+            Some(format_gk_proj4("krass", f64::from(zone) * 6.0 - 3.0, gk_fe_with_zone(zone, sample_easting)))
+        }
+        21473..=21483 => {
+            let lon0 = 75.0 + f64::from(epsg - 21473) * 6.0;
+            Some(format_gk_proj4("krass", lon0, gk_fe_no_zone(sample_easting)))
+        }
+        // Xi'an 1980 3-degree GK: 2349..=2369 (zone 25..45) & 2370..=2390 (CM 75E..135E)
         2349..=2369 => {
             let zone = epsg - 2349 + 25;
-            let lon0_deg = (zone as f64) * 3.0;
-            let fe = match sample_easting {
-                Some(x) if x < 1_000_000.0 => 500_000.0,
-                _ => (zone as f64) * 1_000_000.0 + 500_000.0,
-            };
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: XIAN80_A,
-                    f: XIAN80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            Some(format_gk_proj4("IAU76", f64::from(zone) * 3.0, gk_fe_with_zone(zone, sample_easting)))
         }
         2370..=2390 => {
-            let lon0_deg = 75.0 + ((epsg - 2370) as f64) * 3.0;
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: XIAN80_A,
-                    f: XIAN80_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe: 500_000.0,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+            let lon0 = 75.0 + f64::from(epsg - 2370) * 3.0;
+            Some(format_gk_proj4("IAU76", lon0, gk_fe_no_zone(sample_easting)))
         }
-        // Beijing 1954 3-degree Gauss-Kruger CM 75E..135E (2422..2442)
-        2422..=2442 => {
-            let lon0_deg = 75.0 + ((epsg - 2422) as f64) * 3.0;
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: KRASSOVSKY_A,
-                    f: KRASSOVSKY_F,
-                    lon0_deg,
-                    lat0_deg: 0.0,
-                    k0: 1.0,
-                    fe: 500_000.0,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+        // Xi'an 1980 6-degree GK: 2327..=2337 (zone 13..23) & 2338..=2348 (CM 75E..135E)
+        2327..=2337 => {
+            let zone = epsg - 2327 + 13;
+            Some(format_gk_proj4("IAU76", f64::from(zone) * 6.0 - 3.0, gk_fe_with_zone(zone, sample_easting)))
         }
-        // WGS84 UTM North (32601..32660) & South (32701..32760)
-        32601..=32660 => {
-            let zone = epsg - 32600;
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: EARTH_RADIUS_M,
-                    f: WGS84_F,
-                    lon0_deg: (zone as f64) * 6.0 - 183.0,
-                    lat0_deg: 0.0,
-                    k0: 0.9996,
-                    fe: 500_000.0,
-                    fn_: 0.0,
-                },
-                osgb36_helmert: false,
-            })
+        2338..=2348 => {
+            let lon0 = 75.0 + f64::from(epsg - 2338) * 6.0;
+            Some(format_gk_proj4("IAU76", lon0, gk_fe_no_zone(sample_easting)))
         }
-        32701..=32760 => {
-            let zone = epsg - 32700;
-            Some(CrsKind::Tm {
-                params: TmParams {
-                    a: EARTH_RADIUS_M,
-                    f: WGS84_F,
-                    lon0_deg: (zone as f64) * 6.0 - 183.0,
-                    lat0_deg: 0.0,
-                    k0: 0.9996,
-                    fe: 500_000.0,
-                    fn_: 10_000_000.0,
-                },
-                osgb36_helmert: false,
-            })
-        }
+        // WGS84 UTM North (32601..=32660) & South (32701..=32760)
+        32601..=32660 => Some(format!(
+            "+proj=utm +zone={} +datum=WGS84 +units=m +no_defs",
+            epsg - 32600
+        )),
+        32701..=32760 => Some(format!(
+            "+proj=utm +zone={} +south +datum=WGS84 +units=m +no_defs",
+            epsg - 32700
+        )),
+        // ETRS89 UTM (25828..=25838) & NAD83 UTM (26901..=26923)
+        25828..=25838 => Some(format!(
+            "+proj=utm +zone={} +ellps=GRS80 +units=m +no_defs",
+            epsg - 25800
+        )),
+        26901..=26923 => Some(format!(
+            "+proj=utm +zone={} +datum=NAD83 +units=m +no_defs",
+            epsg - 26900
+        )),
+        // UK OSGB36 / British National Grid (exact 7-parameter Helmert to WGS84)
+        27700 => Some(
+            "+proj=tmerc +lat_0=49 +lon_0=-2 +k=0.9996012717 +x_0=400000 +y_0=-100000 \
+             +ellps=airy +towgs84=446.448,-125.157,542.06,0.15,0.247,0.842,-20.489 +units=m +no_defs"
+                .to_string(),
+        ),
+        // Estonia L-EST97
+        3301 => Some(
+            "+proj=lcc +lat_1=59.33333333333334 +lat_2=58 +lat_0=57.51755393055556 +lon_0=24 \
+             +x_0=500000 +y_0=6375000 +ellps=GRS80 +units=m +no_defs"
+                .to_string(),
+        ),
+        // France RGF93 / Lambert-93
+        2154 => Some(
+            "+proj=lcc +lat_1=49 +lat_2=44 +lat_0=46.5 +lon_0=3 +x_0=700000 +y_0=6600000 \
+             +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"
+                .to_string(),
+        ),
+        // ETRS89-extended / LAEA Europe
+        3035 => Some(
+            "+proj=laea +lat_0=52 +lon_0=10 +x_0=4321000 +y_0=3210000 \
+             +ellps=GRS80 +towgs84=0,0,0,0,0,0,0 +units=m +no_defs"
+                .to_string(),
+        ),
         _ => None,
+    }
+}
+
+/// Convert a WKT1/WKT2 CRS string into a PROJ4 definition string via `proj4wkt`.
+pub fn wkt_to_proj4(raw_wkt: &str) -> Option<String> {
+    let cleaned = raw_wkt.replace("^J", "\n");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.contains('<') || !trimmed.contains('[') {
+        return None;
+    }
+    proj4wkt::wkt_to_projstring(trimmed).ok()
+}
+
+/// Cached `proj4rs::Proj` wrapper constructed once per CRS and shared across parallel tile workers.
+#[derive(Clone, Debug)]
+struct CrsProjector {
+    proj: proj4rs::Proj,
+    epsg: Option<u32>,
+    is_latlong: bool,
+}
+
+impl CrsProjector {
+    fn from_epsg(epsg: u32, sample_easting: Option<f64>) -> Option<Self> {
+        let proj4 = epsg_to_proj4(epsg, sample_easting)?;
+        let proj = proj4rs::Proj::from_proj_string(&proj4).ok()?;
+        let is_latlong = proj.is_latlong();
+        Some(Self {
+            proj,
+            epsg: Some(epsg),
+            is_latlong,
+        })
+    }
+
+    fn from_wkt(raw_wkt: &str, epsg: Option<u32>) -> Option<Self> {
+        let proj4 = wkt_to_proj4(raw_wkt)?;
+        let proj = proj4rs::Proj::from_proj_string(&proj4).ok()?;
+        let is_latlong = proj.is_latlong();
+        Some(Self {
+            proj,
+            epsg,
+            is_latlong,
+        })
+    }
+
+    #[inline]
+    fn to_wgs84(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let wgs84 = wgs84_proj()?;
+        let (in_x, in_y) = if self.is_latlong {
+            (x.to_radians(), y.to_radians())
+        } else if self.epsg == Some(3301) && x > 6_000_000.0 && y < 1_000_000.0 {
+            // Handle Estonia L-EST97 swapped (N, E) axis order if encountered
+            (y, x)
+        } else {
+            (x, y)
+        };
+        let mut pt = (in_x, in_y, 0.0);
+        proj4rs::transform::transform(&self.proj, wgs84, &mut pt).ok()?;
+        let lon = pt.0.to_degrees();
+        let lat = pt.1.to_degrees();
+        if lon.is_finite() && lat.is_finite() {
+            Some((lon, lat))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn from_wgs84(&self, lon: f64, lat: f64) -> Option<(f64, f64)> {
+        if !lon.is_finite() || !lat.is_finite() {
+            return None;
+        }
+        let wgs84 = wgs84_proj()?;
+        let mut pt = (lon.to_radians(), lat.to_radians(), 0.0);
+        proj4rs::transform::transform(wgs84, &self.proj, &mut pt).ok()?;
+        let (out_x, out_y) = if self.is_latlong {
+            (pt.0.to_degrees(), pt.1.to_degrees())
+        } else {
+            (pt.0, pt.1)
+        };
+        if out_x.is_finite() && out_y.is_finite() {
+            Some((out_x, out_y))
+        } else {
+            None
+        }
     }
 }
 
 /// Project CRS `(x, y)` coordinates in `epsg` to WGS84 `(lon, lat)` degrees.
 pub fn crs_to_wgs84(x: f64, y: f64, epsg: u32) -> Option<(f64, f64)> {
-    let kind = resolve_crs_kind(epsg, Some(x))?;
-    Some(match kind {
-        CrsKind::GeographicDeg => (x, y),
-        CrsKind::WebMercator => mercator_to_lonlat(x, y),
-        CrsKind::Tm { params, osgb36_helmert } => {
-            let (lon, lat) = params.inverse(x, y);
-            if osgb36_helmert {
-                helmert_geodetic(lon, lat, AIRY30_A, AIRY30_F, EARTH_RADIUS_M, WGS84_F, true)
-            } else {
-                (lon, lat)
-            }
-        }
-        CrsKind::Lcc2Sp(params) => {
-            // Handle Estonia L-EST97 swapped (N, E) axis order if encountered
-            let (e, n) = if x > 6_000_000.0 && y < 1_000_000.0 {
-                (y, x)
-            } else {
-                (x, y)
-            };
-            params.inverse(e, n)
-        }
-    })
+    CrsProjector::from_epsg(epsg, Some(x))?.to_wgs84(x, y)
 }
 
-/// Project WGS84 `(lon, lat)` degrees to CRS `(x, y)` coordinates in `epsg` (using `ref_easting` for zone prefix detection).
+/// Project WGS84 `(lon, lat)` degrees to CRS `(x, y)` coordinates in `epsg`.
 pub fn wgs84_to_crs(lon: f64, lat: f64, epsg: u32) -> Option<(f64, f64)> {
     wgs84_to_crs_with_ref(lon, lat, epsg, None)
 }
 
-fn wgs84_to_crs_with_ref(lon: f64, lat: f64, epsg: u32, ref_easting: Option<f64>) -> Option<(f64, f64)> {
-    let kind = resolve_crs_kind(epsg, ref_easting)?;
-    Some(match kind {
-        CrsKind::GeographicDeg => (lon, lat),
-        CrsKind::WebMercator => lonlat_to_mercator(lon, lat),
-        CrsKind::Tm { params, osgb36_helmert } => {
-            let (slon, slat) = if osgb36_helmert {
-                helmert_geodetic(lon, lat, EARTH_RADIUS_M, WGS84_F, AIRY30_A, AIRY30_F, false)
-            } else {
-                (lon, lat)
-            };
-            params.forward(slon, slat)
-        }
-        CrsKind::Lcc2Sp(params) => params.forward(lon, lat),
-    })
+fn wgs84_to_crs_with_ref(
+    lon: f64,
+    lat: f64,
+    epsg: u32,
+    ref_easting: Option<f64>,
+) -> Option<(f64, f64)> {
+    CrsProjector::from_epsg(epsg, ref_easting)?.from_wgs84(lon, lat)
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -1660,11 +1465,11 @@ fn fit_gcp_mercator(gcps: &[GcpPoint]) -> Result<(GeoMappingMode, GcpFitInfo), S
 
 #[derive(Clone, Debug)]
 enum GeoMappingMode {
-    /// CAD coords are directly in `epsg` (e.g. --epsg override or auto-detected CGCS2000/WGS84 degrees)
-    DirectCrs { epsg: u32 },
-    /// CAD coords transform through `AcDbGeoData` `(design_point, reference_point, north_direction, scale_factor)` into `epsg`
+    /// CAD coords are directly in a `proj4rs`-backed CRS (e.g. --epsg override or inferred deg bbox)
+    DirectCrs { projector: CrsProjector },
+    /// CAD coords transform through `AcDbGeoData` `(design_point, reference_point, north_direction, scale_factor)`
     GeoDataCrs {
-        epsg: u32,
+        projector: CrsProjector,
         design: [f64; 2],
         reference: [f64; 2],
         ux: f64,
@@ -1672,7 +1477,7 @@ enum GeoMappingMode {
         scale: f64,
         is_geo_deg: bool,
     },
-    /// Fallback local tangent plane centered at `<georss:point>` when XML has custom CRS without EPSG
+    /// Fallback local tangent plane centered at `<georss:point>` when XML has custom CRS without EPSG/WKT
     GeoRssEnu {
         design: [f64; 2],
         lon0: f64,
@@ -1700,26 +1505,62 @@ struct CadGeoMapper {
 }
 
 fn datum_transform_degraded_reason(epsg: u32) -> Option<String> {
-    if matches!(epsg, 2349..=2390 | 4610) {
-        Some(format!("datum_transform_unavailable_xian80_epsg_{epsg}_used_without_helmert"))
-    } else if matches!(epsg, 2422..=2442 | 4214) {
-        Some(format!("datum_transform_unavailable_beijing54_epsg_{epsg}_used_without_helmert"))
+    if matches!(epsg, 2327..=2390 | 4610) {
+        Some(format!(
+            "datum_transform_unavailable_xian80_epsg_{epsg}_used_without_helmert"
+        ))
+    } else if matches!(epsg, 2401..=2442 | 21413..=21423 | 21473..=21483 | 4214) {
+        Some(format!(
+            "datum_transform_unavailable_beijing54_epsg_{epsg}_used_without_helmert"
+        ))
     } else {
         None
     }
 }
 
+struct GeoMapperInputs<'a> {
+    geodata: Option<&'a GeoDataInfo>,
+    georss_fallback: Option<(f64, f64)>,
+    wkt_definition: Option<&'a str>,
+    epsg_override: Option<u32>,
+    raw_cad_bbox: (f64, f64, f64, f64),
+    gcps: &'a [GcpPoint],
+    insunits: i16,
+}
+
 impl CadGeoMapper {
-    fn from_inputs(
-        geodata: Option<&GeoDataInfo>,
-        georss_fallback: Option<(f64, f64)>,
-        epsg_override: Option<u32>,
-        raw_cad_bbox: (f64, f64, f64, f64),
-        gcps: &[GcpPoint],
-        insunits: i16,
-    ) -> Result<Option<Self>, String> {
-        if !gcps.is_empty() {
-            let (mode, fit) = fit_gcp_mercator(gcps)?;
+    fn build_geodata_crs(
+        gd: &GeoDataInfo,
+        projector: CrsProjector,
+        epsg: Option<u32>,
+        epsg_source: &'static str,
+        is_geo_deg: bool,
+    ) -> Self {
+        let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
+        let degraded_reasons: Vec<String> = epsg
+            .and_then(datum_transform_degraded_reason)
+            .into_iter()
+            .collect();
+        Self {
+            mode: GeoMappingMode::GeoDataCrs {
+                projector,
+                design: [gd.design_point[0], gd.design_point[1]],
+                reference: [gd.reference_point[0], gd.reference_point[1]],
+                ux: gd.north_direction[0] / len,
+                uy: gd.north_direction[1] / len,
+                scale: gd.scale_factor,
+                is_geo_deg,
+            },
+            epsg,
+            epsg_source,
+            gcp_fit: None,
+            degraded_reasons,
+        }
+    }
+
+    fn from_inputs(inp: &GeoMapperInputs<'_>) -> Result<Option<Self>, String> {
+        if !inp.gcps.is_empty() {
+            let (mode, fit) = fit_gcp_mercator(inp.gcps)?;
             return Ok(Some(Self {
                 mode,
                 epsg: Some(3857),
@@ -1728,36 +1569,32 @@ impl CadGeoMapper {
                 degraded_reasons: Vec::new(),
             }));
         }
-        if let Some(ep) = epsg_override {
-            if resolve_crs_kind(ep, Some(raw_cad_bbox.0)).is_none() {
-                return Err(format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table"));
-            }
-            let degraded_reasons: Vec<String> = datum_transform_degraded_reason(ep).into_iter().collect();
-            if let Some(gd) = geodata {
+        if let Some(ep) = inp.epsg_override {
+            if let Some(gd) = inp.geodata {
                 if gd.reference_point[0] != 0.0 || gd.reference_point[1] != 0.0 {
-                    let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
-                    return Ok(Some(Self {
-                        mode: GeoMappingMode::GeoDataCrs {
-                            epsg: ep,
-                            design: [gd.design_point[0], gd.design_point[1]],
-                            reference: [gd.reference_point[0], gd.reference_point[1]],
-                            ux: gd.north_direction[0] / len,
-                            uy: gd.north_direction[1] / len,
-                            scale: gd.scale_factor,
-                            is_geo_deg: matches!(
-                                resolve_crs_kind(ep, Some(gd.reference_point[0])),
-                                Some(CrsKind::GeographicDeg)
-                            ),
-                        },
-                        epsg: Some(ep),
-                        epsg_source: "override",
-                        gcp_fit: None,
-                        degraded_reasons,
-                    }));
+                    let projector = CrsProjector::from_epsg(ep, Some(gd.reference_point[0]))
+                        .ok_or_else(|| {
+                            format!(
+                                "UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table"
+                            )
+                        })?;
+                    let is_geo_deg = projector.is_latlong;
+                    return Ok(Some(Self::build_geodata_crs(
+                        gd,
+                        projector,
+                        Some(ep),
+                        "override",
+                        is_geo_deg,
+                    )));
                 }
             }
+            let projector = CrsProjector::from_epsg(ep, Some(inp.raw_cad_bbox.0)).ok_or_else(|| {
+                format!("UnsupportedEPSG: EPSG:{ep} is not supported in pure-Rust projection table")
+            })?;
+            let degraded_reasons: Vec<String> =
+                datum_transform_degraded_reason(ep).into_iter().collect();
             return Ok(Some(Self {
-                mode: GeoMappingMode::DirectCrs { epsg: ep },
+                mode: GeoMappingMode::DirectCrs { projector },
                 epsg: Some(ep),
                 epsg_source: "override",
                 gcp_fit: None,
@@ -1765,30 +1602,32 @@ impl CadGeoMapper {
             }));
         }
 
-        if let Some(gd) = geodata {
+        if let Some(gd) = inp.geodata {
+            // Prefer canonical EPSG table when known; fall back to direct WKT1/WKT2 parsing via proj4wkt.
             if let Some(ep) = gd.epsg {
-                if resolve_crs_kind(ep, Some(gd.reference_point[0])).is_some() {
-                    let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
-                    let degraded_reasons: Vec<String> =
-                        datum_transform_degraded_reason(ep).into_iter().collect();
-                    return Ok(Some(Self {
-                        mode: GeoMappingMode::GeoDataCrs {
-                            epsg: ep,
-                            design: [gd.design_point[0], gd.design_point[1]],
-                            reference: [gd.reference_point[0], gd.reference_point[1]],
-                            ux: gd.north_direction[0] / len,
-                            uy: gd.north_direction[1] / len,
-                            scale: gd.scale_factor,
-                            is_geo_deg: gd.is_geographic_deg,
-                        },
-                        epsg: Some(ep),
-                        epsg_source: "geodata",
-                        gcp_fit: None,
-                        degraded_reasons,
-                    }));
+                if let Some(projector) = CrsProjector::from_epsg(ep, Some(gd.reference_point[0])) {
+                    return Ok(Some(Self::build_geodata_crs(
+                        gd,
+                        projector,
+                        Some(ep),
+                        "geodata",
+                        gd.is_geographic_deg,
+                    )));
                 }
             }
-            if let Some((lon0, lat0)) = georss_fallback {
+            if let Some(wkt) = inp.wkt_definition {
+                if let Some(projector) = CrsProjector::from_wkt(wkt, gd.epsg) {
+                    let is_geo_deg = projector.is_latlong || gd.is_geographic_deg;
+                    return Ok(Some(Self::build_geodata_crs(
+                        gd,
+                        projector,
+                        gd.epsg,
+                        "geodata_wkt",
+                        is_geo_deg,
+                    )));
+                }
+            }
+            if let Some((lon0, lat0)) = inp.georss_fallback {
                 let len = gd.north_direction[0].hypot(gd.north_direction[1]).max(1e-9);
                 return Ok(Some(Self {
                     mode: GeoMappingMode::GeoRssEnu {
@@ -1808,15 +1647,18 @@ impl CadGeoMapper {
         }
 
         // Physical lengths, including survey units, cannot be geographic degrees.
-        let has_explicit_length_units = cad_plugin_api::rule_pack::insertion_unit(insunits).is_some();
-        if !has_explicit_length_units && detect_geographic_deg_bbox(raw_cad_bbox) {
-            return Ok(Some(Self {
-                mode: GeoMappingMode::DirectCrs { epsg: 4490 },
-                epsg: Some(4490),
-                epsg_source: "heuristic_deg_bbox",
-                gcp_fit: None,
-                degraded_reasons: vec!["epsg_inferred_from_deg_bbox_heuristic".to_string()],
-            }));
+        let has_explicit_length_units =
+            cad_plugin_api::rule_pack::insertion_unit(inp.insunits).is_some();
+        if !has_explicit_length_units && detect_geographic_deg_bbox(inp.raw_cad_bbox) {
+            if let Some(projector) = CrsProjector::from_epsg(4490, None) {
+                return Ok(Some(Self {
+                    mode: GeoMappingMode::DirectCrs { projector },
+                    epsg: Some(4490),
+                    epsg_source: "heuristic_deg_bbox",
+                    gcp_fit: None,
+                    degraded_reasons: vec!["epsg_inferred_from_deg_bbox_heuristic".to_string()],
+                }));
+            }
         }
 
         Ok(None)
@@ -1824,10 +1666,12 @@ impl CadGeoMapper {
 
     #[inline]
     fn cad_to_wgs84(&self, wx: f64, wy: f64) -> (f64, f64) {
-        match self.mode {
-            GeoMappingMode::DirectCrs { epsg } => crs_to_wgs84(wx, wy, epsg).unwrap_or((wx, wy)),
+        match &self.mode {
+            GeoMappingMode::DirectCrs { projector } => {
+                projector.to_wgs84(wx, wy).unwrap_or((wx, wy))
+            }
             GeoMappingMode::GeoDataCrs {
-                epsg,
+                projector,
                 design,
                 reference,
                 ux,
@@ -1839,16 +1683,17 @@ impl CadGeoMapper {
                 let dy = wy - design[1];
                 let d_east = (dx * uy - dy * ux) * scale;
                 let d_north = (dx * ux + dy * uy) * scale;
-                if is_geo_deg {
+                if *is_geo_deg {
                     let lat0 = reference[1];
                     let lon0 = reference[0];
                     let lat = lat0 + d_north / 111_319.49;
-                    let lon = lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
+                    let lon =
+                        lon0 + d_east / (111_319.49 * lat0.to_radians().cos().abs().max(0.01));
                     (lon, lat)
                 } else {
                     let cx = reference[0] + d_east;
                     let cy = reference[1] + d_north;
-                    crs_to_wgs84(cx, cy, epsg).unwrap_or((cx, cy))
+                    projector.to_wgs84(cx, cy).unwrap_or((cx, cy))
                 }
             }
             GeoMappingMode::GeoRssEnu {
@@ -1876,6 +1721,64 @@ impl CadGeoMapper {
     }
 
     #[inline]
+    fn mercator_to_cad(&self, mx: f64, my: f64) -> (f64, f64) {
+        match &self.mode {
+            GeoMappingMode::GcpMercator { a, b, tx, ty } => {
+                let det = (a * a + b * b).max(1e-18);
+                let dx = mx - tx;
+                let dy = my - ty;
+                ((a * dx + b * dy) / det, (-b * dx + a * dy) / det)
+            }
+            GeoMappingMode::DirectCrs { projector } => {
+                let (clon, clat) = mercator_to_lonlat(mx, my);
+                projector.from_wgs84(clon, clat).unwrap_or((clon, clat))
+            }
+            GeoMappingMode::GeoDataCrs {
+                projector,
+                design,
+                reference,
+                ux,
+                uy,
+                scale,
+                is_geo_deg,
+            } => {
+                let (clon, clat) = mercator_to_lonlat(mx, my);
+                let (de, dn) = if *is_geo_deg {
+                    (
+                        (clon - reference[0])
+                            * 111_319.49
+                            * reference[1].to_radians().cos().abs().max(0.01),
+                        (clat - reference[1]) * 111_319.49,
+                    )
+                } else {
+                    let (cx, cy) = projector.from_wgs84(clon, clat).unwrap_or((clon, clat));
+                    (cx - reference[0], cy - reference[1])
+                };
+                (
+                    design[0] + (de * uy + dn * ux) / scale,
+                    design[1] + (-de * ux + dn * uy) / scale,
+                )
+            }
+            GeoMappingMode::GeoRssEnu {
+                design,
+                lon0,
+                lat0,
+                ux,
+                uy,
+                scale,
+            } => {
+                let (clon, clat) = mercator_to_lonlat(mx, my);
+                let dn = (clat - lat0) * 111_319.49;
+                let de = (clon - lon0) * 111_319.49 * lat0.to_radians().cos().abs().max(0.01);
+                (
+                    design[0] + (de * uy + dn * ux) / scale,
+                    design[1] + (-de * ux + dn * uy) / scale,
+                )
+            }
+        }
+    }
+
+    #[inline]
     fn cad_to_mercator(&self, wx: f64, wy: f64) -> (f64, f64) {
         if let GeoMappingMode::GcpMercator { a, b, tx, ty } = self.mode {
             return (a * wx - b * wy + tx, b * wx + a * wy + ty);
@@ -1885,6 +1788,17 @@ impl CadGeoMapper {
     }
 
     fn bbox_cad_to_mercator(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        Self::project_bbox(b, |x, y| self.cad_to_mercator(x, y))
+    }
+
+    fn bbox_cad_to_wgs84(&self, b: (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+        Self::project_bbox(b, |x, y| self.cad_to_wgs84(x, y))
+    }
+
+    fn project_bbox(
+        b: (f64, f64, f64, f64),
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> (f64, f64, f64, f64) {
         let xm = 0.5 * (b.0 + b.2);
         let ym = 0.5 * (b.1 + b.3);
         let pts = [
@@ -1902,7 +1816,7 @@ impl CadGeoMapper {
         let mut mx1 = f64::NEG_INFINITY;
         let mut my1 = f64::NEG_INFINITY;
         for (px, py) in pts {
-            let (mx, my) = self.cad_to_mercator(px, py);
+            let (mx, my) = project(px, py);
             if mx.is_finite() && my.is_finite() {
                 mx0 = mx0.min(mx);
                 my0 = my0.min(my);
@@ -2104,6 +2018,10 @@ pub struct TilePyramidOutcome {
     pub truncated: bool,
     pub bounds: [f64; 4],
     pub cad_bbox: [f64; 4],
+    /// Padded/square CAD coordinate grid mapped onto the tile pyramid (for HUD inverse projection),
+    /// kept separate so `cad_bbox` conserves the exact unpadded drawing `smart_bbox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_grid_bbox: Option<[f64; 4]>,
     pub wgs84_bbox: Option<[f64; 4]>,
     pub mercator_bbox: Option<[f64; 4]>,
     pub epsg: Option<u32>,
@@ -2295,8 +2213,9 @@ const TILE_META = {meta_json};
       }});
       osm.addTo(map);
 
+      // EPSG:3857 XYZ addresses use 256 CSS pixels per tile, regardless of PNG/JPEG resolution.
       const cadLayer = L.tileLayer('./{{z}}/{{x}}/{{y}}.' + ext, {{
-        tileSize: ts, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
+        tileSize: 256, minZoom: TILE_META.min_zoom, maxZoom: 22, maxNativeZoom: TILE_META.max_zoom,
         bounds: bounds, noWrap: true, opacity: 0.92, zIndex: 500
       }}).addTo(map);
 
@@ -2312,7 +2231,7 @@ const TILE_META = {meta_json};
 
       const epsgLabel = TILE_META.gcp_fit
         ? ('GCP 4-param (n=' + TILE_META.gcp_fit.count + ', RMS ' + TILE_META.gcp_fit.rms_m.toFixed(2) + 'm)')
-        : (TILE_META.epsg ? ('EPSG:' + TILE_META.epsg) : 'GeoRSS ENU');
+        : (TILE_META.epsg ? ('EPSG:' + TILE_META.epsg) : (TILE_META.epsg_source === 'geodata_wkt' ? 'Custom WKT CRS' : 'GeoRSS ENU'));
       const updateHUD = (ll) => {{
         zoomBadge.textContent = 'Z ' + map.getZoom();
         const coord = ll ? ('Lon ' + ll.lng.toFixed(6) + ', Lat ' + ll.lat.toFixed(6)) : 'Hover map';
@@ -2322,7 +2241,7 @@ const TILE_META = {meta_json};
       map.on('zoomend', () => updateHUD(null));
       updateHUD(null);
     }} else {{
-      const b = TILE_META.cad_bbox;
+      const b = TILE_META.tile_grid_bbox || TILE_META.bounds;
       const maxZ = TILE_META.max_zoom;
       const worldSize = ts * Math.pow(2, maxZ);
       const map = L.map('map', {{ crs: L.CRS.Simple, minZoom: TILE_META.min_zoom, maxZoom: maxZ + 2 }});
@@ -2506,6 +2425,53 @@ struct GeoJsonExportStats {
     truncated_segment_features: usize,
 }
 
+/// Contours of one filled shape as GeoJSON polygons, each `[outer, holes…]`.
+///
+/// A contour inside an odd number of larger ones is a hole of the smallest of them. Every other
+/// contour is an area of its own: separate regions, islands in holes, segments of a wide polyline.
+fn filled_polygons(
+    contours: &[Vec<[f64; 2]>],
+    to_xy: impl Fn(f64, f64) -> Option<[f64; 2]>,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let (world, rings): (Vec<Vec<_>>, Vec<Vec<_>>) = contours.iter()
+        .filter_map(|contour| {
+            let (world, mut ring): (Vec<_>, Vec<_>) = contour
+                .iter()
+                .filter_map(|&p| to_xy(p[0], p[1]).map(|out| (p, out)))
+                .unzip();
+            if ring.len() < 3 {
+                return None;
+            }
+            if ring.first() != ring.last() {
+                ring.push(ring[0]);
+            }
+            Some((world, ring))
+        })
+        .unzip();
+    let nesting = cad_kernel::entity_geom::hatch::loop_nesting(&world);
+    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    let mut slot = vec![None; rings.len()];
+    let mut holes = Vec::new();
+    for (i, ring) in rings.into_iter().enumerate() {
+        let Some(info) = nesting[i] else { continue };
+        match info.parent.filter(|&outer| !info.is_external()
+            && nesting[outer].is_some_and(|m| m.is_external()))
+        {
+            Some(outer) => holes.push((outer, ring)),
+            None => {
+                slot[i] = Some(polygons.len());
+                polygons.push(vec![ring]);
+            }
+        }
+    }
+    for (outer, ring) in holes {
+        if let Some(at) = slot[outer] {
+            polygons[at].push(ring);
+        }
+    }
+    polygons
+}
+
 fn export_ir_to_geojson(
     ir: &RichSceneIR,
     mapper: Option<&CadGeoMapper>,
@@ -2550,6 +2516,7 @@ fn export_ir_to_geojson(
     #[serde(tag = "type")]
     enum GeoGeom<'a> {
         Polygon { coordinates: &'a [Vec<[f64; 2]>] },
+        MultiPolygon { coordinates: &'a [Vec<Vec<[f64; 2]>>] },
         LineString { coordinates: &'a [[f64; 2]] },
         MultiLineString { coordinates: &'a [[ [f64; 2]; 2 ]] },
         Point { coordinates: [f64; 2] },
@@ -2739,32 +2706,23 @@ fn export_ir_to_geojson(
                 contours, style, ..
             } => {
                 let layer = layer_of(*style);
-                let mut rings: Vec<Vec<[f64; 2]>> = Vec::new();
-                for c in contours {
-                    let mut ring: Vec<[f64; 2]> =
-                        c.iter().filter_map(|p| to_xy(p[0], p[1])).collect();
-                    if ring.len() >= 3 {
-                        if let Some(&first) = ring.first() {
-                            if ring.last() != Some(&first) {
-                                ring.push(first);
-                            }
-                        }
-                        rings.push(ring);
-                    }
-                }
-                if !rings.is_empty() {
-                    write_feat(&mut count, &GeoFeature {
-                        kind: "Feature",
-                        geometry: GeoGeom::Polygon { coordinates: &rings },
-                        properties: GeoProps {
-                            layer,
-                            etype: "HATCH",
-                            closed: None,
-                            radius: None,
-                            text: None,
-                        },
-                    })?;
-                }
+                let areas = filled_polygons(contours, &to_xy);
+                let geometry = match areas.as_slice() {
+                    [] => continue,
+                    [area] => GeoGeom::Polygon { coordinates: area },
+                    _ => GeoGeom::MultiPolygon { coordinates: &areas },
+                };
+                write_feat(&mut count, &GeoFeature {
+                    kind: "Feature",
+                    geometry,
+                    properties: GeoProps {
+                        layer,
+                        etype: "HATCH",
+                        closed: None,
+                        radius: None,
+                        text: None,
+                    },
+                })?;
             }
             RichPrimitive::PositionedText(pt_data) => {
                 let crate::rich_ir::PositionedTextData {
@@ -2950,8 +2908,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let path = Path::new(path_str);
     let (doc, probe, _hit) = load_cached_doc(path)?;
 
-    let (geodata, georss_pt) =
+    let extracted_geo =
         extract_geodata_with_georss(&doc, probe.dxf_has_geodata_marker.then_some(path));
+    let (geodata, georss_pt, wkt_definition) = match extracted_geo {
+        Some(g) => (Some(g.info), g.georss_pt, g.wkt_definition),
+        None => (None, None, None),
+    };
 
     // Unrotated prepared layout first so geographic-degree detection works cleanly
     let raw_prepared = PreparedLayout::prepare(&doc, path, layout_arg, false, true)?;
@@ -2959,14 +2921,15 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
     })?;
 
-    let mapper = CadGeoMapper::from_inputs(
-        geodata.as_ref(),
-        georss_pt,
+    let mapper = CadGeoMapper::from_inputs(&GeoMapperInputs {
+        geodata: geodata.as_ref(),
+        georss_fallback: georss_pt,
+        wkt_definition: wkt_definition.as_deref(),
         epsg_override,
         raw_cad_bbox,
         gcps,
-        doc.header.insertion_units,
-    )?;
+        insunits: doc.header.insertion_units,
+    })?;
     let is_geo = mapper.is_some();
 
     let prepared = if !is_geo && auto_rotate {
@@ -2978,6 +2941,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let rad = -prepared.ucs_deg.to_radians();
     let (cos_a, sin_a) = (rad.cos(), rad.sin());
 
+    let unpadded_cad_bbox = prepared.smart_bbox.unwrap_or(raw_cad_bbox);
     let cad_box = if let Some((xmin, ymin, xmax, ymax)) = prepared.smart_bbox {
         let bw = (xmax - xmin).abs();
         let bh = (ymax - ymin).abs();
@@ -3016,36 +2980,41 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         decode_rasters: fmt != "geojson",
         shx_dir: shx_dir.map(String::from),
         layer_filter,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+        allow_raster_lod: false,
     };
     let font = load_tile_font(font_path);
+    let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
     ir.check_text_layout()?;
+    let mut tile_degraded_reasons: Vec<String> = mapper
+        .as_ref()
+        .map(|m| m.degraded_reasons.clone())
+        .unwrap_or_default();
+    ir.wide_dash_fallbacks.append_reasons(&mut tile_degraded_reasons);
+    ir.hatch_limits.append_reason(&mut tile_degraded_reasons);
 
     if fmt == "geojson" {
         let out_root = Path::new(out_dir);
-        fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+        crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+            .map_err(String::from)?;
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
             export_ir_to_geojson(&ir, mapper.as_ref(), do_rot, cos_a, sin_a, &gj_path)?;
         let (bounds_out, wgs84_out, mercator_out) = if let Some(ref m) = mapper {
+            // GeoJSON uses WGS84 coordinates directly, including latitudes
+            // beyond the Web Mercator tile grid's approximately ±85° limit.
+            let (lon_min, lat_min, lon_max, lat_max) = m.bbox_cad_to_wgs84(cad_box);
+            let wgs84 = [lon_min, lat_min, lon_max, lat_max];
             let mbox = m.bbox_cad_to_mercator(cad_box);
-            let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
-            let (lon_max, lat_max) = mercator_to_lonlat(mbox.2, mbox.3);
-            (
-                [lon_min, lat_min, lon_max, lat_max],
-                Some([lon_min, lat_min, lon_max, lat_max]),
-                Some([mbox.0, mbox.1, mbox.2, mbox.3]),
-            )
+            (wgs84, Some(wgs84), Some([mbox.0, mbox.1, mbox.2, mbox.3]))
         } else {
             ([cad_box.0, cad_box.1, cad_box.2, cad_box.3], None, None)
         };
         let tilemap_path = out_root.join("tilemap.json");
-        let mut degradation = cad_kernel::DegradationMeta::from_reasons(
-            mapper
-                .as_ref()
-                .map(|m| m.degraded_reasons.clone())
-                .unwrap_or_default(),
-        );
+        let mut degradation = cad_kernel::DegradationMeta::from_reasons(tile_degraded_reasons);
         let gj_truncated =
             gj_stats.dropped_features > 0 || gj_stats.truncated_segment_features > 0;
         if gj_stats.dropped_features > 0 {
@@ -3079,6 +3048,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             truncated: gj_truncated,
             bounds: bounds_out,
             cad_bbox: [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+            tile_grid_bbox: None,
             wgs84_bbox: wgs84_out,
             mercator_bbox: mercator_out,
             epsg: mapper.as_ref().and_then(|m| m.epsg),
@@ -3107,10 +3077,6 @@ pub fn generate_tiles_with_opts_and_layers_rs(
 
     crate::error_classify::validate_theme(theme)?;
     let theme_mode = ThemeMode::parse(theme);
-    let mut tile_degraded_reasons: Vec<String> = mapper
-        .as_ref()
-        .map(|m| m.degraded_reasons.clone())
-        .unwrap_or_default();
     let ctb_map: Option<CtbMap> = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
             Ok(m) => Some(m),
@@ -3121,6 +3087,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         },
         None => None,
     };
+    ir.linetype_rep_limits.append_reason(&mut tile_degraded_reasons);
     let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
 
     // Collect visible text labels from RichSceneIR and build spatial RTree
@@ -3219,7 +3186,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     // Enumerate intersecting tile candidates across min_z..=max_z
     let mut zoom_grid_capped = false;
     let mut max_candidate_zoom: Option<u32> = None;
-    let (mode_str, bounds_out, cad_out_box, wgs84_out, mercator_out, candidates) =
+    let (mode_str, bounds_out, tile_grid_bbox, wgs84_out, mercator_out, candidates) =
         if let Some(ref m) = mapper {
             let mbox = m.bbox_cad_to_mercator(cad_box);
             let (lon_min, lat_min) = mercator_to_lonlat(mbox.0, mbox.1);
@@ -3244,7 +3211,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "geo_xyz".to_string(),
                 [lon_min, lat_min, lon_max, lat_max],
-                [cad_box.0, cad_box.1, cad_box.2, cad_box.3],
+                Some([cad_box.0, cad_box.1, cad_box.2, cad_box.3]),
                 Some([lon_min, lat_min, lon_max, lat_max]),
                 Some([mbox.0, mbox.1, mbox.2, mbox.3]),
                 cands,
@@ -3279,7 +3246,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             (
                 "local_deepzoom".to_string(),
                 [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
-                [sq_xmin, sq_ymin, sq_xmax, sq_ymax],
+                Some([sq_xmin, sq_ymin, sq_xmax, sq_ymax]),
                 None,
                 None,
                 cands,
@@ -3296,7 +3263,8 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         cull_tiles_with_rtree(&rtree, candidates, 0.06, MAX_TILES_HARD_CAP);
 
     let out_root = Path::new(out_dir);
-    fs::create_dir_all(out_root).map_err(|e| format!("mkdir {out_dir} failed: {e}"))?;
+    crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
+        .map_err(String::from)?;
 
     let mut dirs = HashSet::new();
     for job in &jobs {
@@ -3307,13 +3275,18 @@ pub fn generate_tiles_with_opts_and_layers_rs(
             .map_err(|e| format!("mkdir tile dir failed: {e}"))?;
     }
 
-    let shx_registry = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
+    let shx_registry = crate::render::cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
+    );
     let transparent_bg = is_geo && fmt == "png";
 
-    let request = crate::mcp_stdio::RequestContext::capture();
+    let request = cad_kernel::request_ctx::RequestContext::capture();
     let tile_bytes = (tile_size as usize).pow(2) * (12 + MAX_TILE_CLIP_MASKS + 2)
         + MAX_TILE_GLYPH_CACHE_BYTES;
-    let results: Result<Vec<_>, String> = jobs
+    let results: Result<Vec<_>, String> =
+        cad_runtime::compute_pool::run_in_compute_pool(|| {
+            jobs
         .par_iter()
         .map_init(
             || (HashMap::new(), None, None),
@@ -3352,63 +3325,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                     let (mx0, my0, mx1, my1) = job.bounds;
                     let m_span = (mx1 - mx0).abs().max(1e-6);
                     let m_scale = (tile_size as f64) / m_span;
-                    let (clon, clat) = mercator_to_lonlat(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
-                    let (cwx, cwy) = match m.mode {
-                        GeoMappingMode::DirectCrs { epsg } => {
-                            wgs84_to_crs_with_ref(clon, clat, epsg, Some(raw_cad_bbox.0))
-                                .unwrap_or((clon, clat))
-                        }
-                        GeoMappingMode::GeoDataCrs {
-                            epsg,
-                            design,
-                            reference,
-                            ux,
-                            uy,
-                            scale,
-                            is_geo_deg,
-                        } => {
-                            let (de, dn) = if is_geo_deg {
-                                (
-                                    (clon - reference[0])
-                                        * 111_319.49
-                                        * reference[1].to_radians().cos().abs().max(0.01),
-                                    (clat - reference[1]) * 111_319.49,
-                                )
-                            } else {
-                                let (cx, cy) =
-                                    wgs84_to_crs_with_ref(clon, clat, epsg, Some(reference[0]))
-                                        .unwrap_or((clon, clat));
-                                (cx - reference[0], cy - reference[1])
-                            };
-                            (
-                                design[0] + (de * uy + dn * ux) / scale,
-                                design[1] + (-de * ux + dn * uy) / scale,
-                            )
-                        }
-                        GeoMappingMode::GeoRssEnu {
-                            design,
-                            lon0,
-                            lat0,
-                            ux,
-                            uy,
-                            scale,
-                        } => {
-                            let dn = (clat - lat0) * 111_319.49;
-                            let de = (clon - lon0)
-                                * 111_319.49
-                                * lat0.to_radians().cos().abs().max(0.01);
-                            (
-                                design[0] + (de * uy + dn * ux) / scale,
-                                design[1] + (-de * ux + dn * uy) / scale,
-                            )
-                        }
-                        GeoMappingMode::GcpMercator { a, b, tx, ty } => {
-                            let det = (a * a + b * b).max(1e-18);
-                            let dx = 0.5 * (mx0 + mx1) - tx;
-                            let dy = 0.5 * (my0 + my1) - ty;
-                            ((a * dx + b * dy) / det, (-b * dx + a * dy) / det)
-                        }
-                    };
+                    let (cwx, cwy) = m.mercator_to_cad(0.5 * (mx0 + mx1), 0.5 * (my0 + my1));
                     let eps = (m_span / 100.0).min(10.0).max(1e-6);
                     let (mxc, myc) = m.cad_to_mercator(cwx, cwy);
                     let (mxx, myx) = m.cad_to_mercator(cwx + eps, cwy);
@@ -3451,6 +3368,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             shx_registry: &shx_registry,
                             pixmap,
                             font: font.as_ref(),
+                            fallback_fonts: fallback_fonts.clone(),
                             glyph_cache,
                             stroke_w: 1.0,
                             min_stroke_w: 0.65,
@@ -3464,11 +3382,12 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                             scratch_mask: None,
                             drawn: 0,
                             text_drawn: 0,
+                            text_greeked: 0,
                         },
                         MAX_TILE_CLIP_MASKS,
                     );
                     for (i, &idx) in job.indices.iter().enumerate() {
-                        if i % 256 == 0 && crate::mcp_stdio::request_cancelled() {
+                        if i % 256 == 0 && cad_kernel::request_ctx::request_cancelled() {
                             return (Err("Cancelled: request cancelled".to_owned()), emitter.canvas.pixmap);
                         }
                         if let Some(prim) = ir.primitives.get(idx) {
@@ -3511,10 +3430,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
                 }
             }),
         )
-        .collect();
+        .collect()
+        });
     let results = results?;
     crate::cache_version::check_cancelled()?;
-    rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
+    cad_runtime::compute_pool::run_in_compute_pool(|| {
+        rayon::broadcast(|_| crate::maybe_trim_heap(60_000));
+    });
 
     let mut generated_tiles = Vec::new();
     let mut skipped_after_render = 0usize;
@@ -3565,7 +3487,13 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         capped_by_max_tiles,
         truncated: tile_truncated,
         bounds: bounds_out,
-        cad_bbox: cad_out_box,
+        cad_bbox: [
+            unpadded_cad_bbox.0,
+            unpadded_cad_bbox.1,
+            unpadded_cad_bbox.2,
+            unpadded_cad_bbox.3,
+        ],
+        tile_grid_bbox,
         wgs84_bbox: wgs84_out,
         mercator_bbox: mercator_out,
         epsg: mapper.as_ref().and_then(|m| m.epsg),
@@ -3582,17 +3510,19 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         truncated_segment_features: None,
     };
 
-    let portable = portable_tile_outcome(&outcome);
-    let mut tilemap_val = serde_json::to_value(&portable)
-        .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
-    if let Some(obj) = tilemap_val.as_object_mut() {
-        obj.insert(
-            "tiles_index".to_string(),
-            serde_json::to_value(&tiles_index)
-                .map_err(|e| format!("serialize tiles_index failed: {e}"))?,
-        );
+    #[derive(Serialize)]
+    struct TilemapFile<'a> {
+        #[serde(flatten)]
+        portable: &'a TilePyramidOutcome,
+        tiles_index: &'a [TileLabelEntry],
     }
-    let json_text = serde_json::to_string_pretty(&tilemap_val)
+
+    let portable = portable_tile_outcome(&outcome);
+    let tilemap = TilemapFile {
+        portable: &portable,
+        tiles_index: &tiles_index,
+    };
+    let json_text = serde_json::to_string_pretty(&tilemap)
         .map_err(|e| format!("serialize tilemap.json failed: {e}"))?;
     crate::cache_version::check_cancelled()?;
     fs::write(&tilemap_path, json_text).map_err(|e| format!("write tilemap.json failed: {e}"))?;
@@ -3614,9 +3544,18 @@ mod tests {
 
     #[test]
     fn physical_units_never_trigger_inferred_geographic_degrees() {
-        let mapper = |unit, epsg| CadGeoMapper::from_inputs(
-            None, None, epsg, (116.2, 39.7, 116.3, 39.8), &[], unit,
-        ).unwrap();
+        let mapper = |unit, epsg| {
+            CadGeoMapper::from_inputs(&GeoMapperInputs {
+                geodata: None,
+                georss_fallback: None,
+                wkt_definition: None,
+                epsg_override: epsg,
+                raw_cad_bbox: (116.2, 39.7, 116.3, 39.8),
+                gcps: &[],
+                insunits: unit,
+            })
+            .unwrap()
+        };
         for code in 1..=24 {
             assert!(mapper(code, None).is_none(), "unit {code}");
         }
@@ -3729,6 +3668,10 @@ mod tests {
         let auth_xml = "<ProjectedCRS id=\"CGCS2000_GK_CM114E\"><AuthorityCode>4547</AuthorityCode></ProjectedCRS>";
         assert_eq!(parse_crs_from_definition(auth_xml).0, Some(4547));
 
+        // Self-closing Name must not capture text from a later sibling.
+        let empty_name = r#"<ProjectedCRS><Name/><Unrelated>NOT_A_CRS_NAME</Unrelated></ProjectedCRS>"#;
+        assert_eq!(parse_crs_from_definition(empty_name).1, None);
+
         let wkt = r#"PROJCS["CGCS2000 / 3-degree Gauss-Kruger CM 120E",GEOGCS["China Geodetic Coordinate System 2000",DATUM["China_2000",SPHEROID["CGCS2000",6378137,298.257222101]],AUTHORITY["EPSG","4490"]],PROJECTION["Transverse_Mercator"],AUTHORITY["EPSG","4549"]]"#;
         assert_eq!(parse_crs_from_definition(wkt).0, Some(4549));
 
@@ -3739,7 +3682,9 @@ mod tests {
         // Raw DXF GEODATA group code scan
         let dxf = "  0\nSECTION\n  2\nOBJECTS\n  0\nGEODATA\n 70\n1\n 10\n100.5\n 20\n200.5\n 30\n0.0\n 11\n500000.0\n 21\n2500000.0\n 31\n0.0\n 40\n1.0\n 12\n0.0\n 22\n1.0\n301\n<ProjectedCRS id=\"CGCS2000\">EPSG:4547</ProjectedCRS>\n302\n<georss:point>22.6 114.0</georss:point>\n  0\nENDSEC\n";
         let raw = scan_dxf_geodata_reader(Cursor::new(dxf)).unwrap();
-        let info = build_geodata_info(raw, "dxf_raw_scan");
+        let parsed = parse_geodata(&raw, "dxf_raw_scan");
+        assert_eq!(parsed.georss_pt, Some((114.0, 22.6)));
+        let info = parsed.info;
         assert_eq!(info.epsg, Some(4547));
         assert_eq!(info.design_point, [100.5, 200.5, 0.0]);
         assert_eq!(info.reference_point, [500_000.0, 2_500_000.0, 0.0]);
@@ -3765,7 +3710,7 @@ mod tests {
             "  0\nENDSEC\n"
         );
         let raw_v1 = scan_dxf_geodata_reader(Cursor::new(dxf_v1)).unwrap();
-        let info_v1 = build_geodata_info(raw_v1, "dxf_raw_scan");
+        let info_v1 = parse_geodata(&raw_v1, "dxf_raw_scan").info;
         assert_eq!(info_v1.epsg, Some(32650));
         assert_eq!(info_v1.crs_name.as_deref(), Some("WGS 84 / UTM zone 50N"));
         assert!((info_v1.scale_factor - 0.001).abs() < 1e-12);
@@ -3872,9 +3817,17 @@ mod tests {
             gcps.push(parsed);
         }
 
-        let mapper = CadGeoMapper::from_inputs(None, None, None, (0.0, 0.0, 100.0, 60.0), &gcps, 0)
-            .unwrap()
-            .unwrap();
+        let mapper = CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata: None,
+            georss_fallback: None,
+            wkt_definition: None,
+            epsg_override: None,
+            raw_cad_bbox: (0.0, 0.0, 100.0, 60.0),
+            gcps: &gcps,
+            insunits: 0,
+        })
+        .unwrap()
+        .unwrap();
         let fit = mapper.gcp_fit.as_ref().unwrap();
         assert_eq!(fit.count, 4);
         assert!(fit.rms_m < 0.02, "rms_m={}", fit.rms_m);
@@ -3936,5 +3889,216 @@ mod tests {
 
         let _ = fs::remove_file(&tmp_dxf);
         let _ = fs::remove_dir_all(&tmp_out);
+    }
+
+    #[test]
+    fn test_proj4rs_china_utm_and_international_grids_roundtrip() {
+        // Geographic CRS roundtrip
+        for epsg in [4326u32, 4490, 4269, 4258, 4610, 4214] {
+            let (x, y) = wgs84_to_crs(116.397, 39.916, epsg).unwrap();
+            let (lon, lat) = crs_to_wgs84(x, y, epsg).unwrap();
+            assert!((lon - 116.397).abs() < 1e-9 && (lat - 39.916).abs() < 1e-9, "EPSG:{epsg}");
+        }
+
+        // Web Mercator 3857 & 900913
+        for epsg in [3857u32, 900913] {
+            let (mx, my) = wgs84_to_crs(114.057868, 22.543099, epsg).unwrap();
+            let (emx, emy) = lonlat_to_mercator(114.057868, 22.543099);
+            assert!((mx - emx).abs() < 1e-3 && (my - emy).abs() < 1e-3, "EPSG:{epsg}");
+            let (lon, lat) = crs_to_wgs84(mx, my, epsg).unwrap();
+            assert!((lon - 114.057868).abs() < 1e-9 && (lat - 22.543099).abs() < 1e-9);
+        }
+
+        // China 3-deg & 6-deg Gauss-Kruger: CGCS2000, Beijing 1954, Xi'an 1980
+        let gk_cases: &[(u32, f64, f64, bool)] = &[
+            (4526, 114.5, 22.6, true),   // CGCS2000 3-deg zone 38 (CM 114E)
+            (4547, 114.5, 22.6, false),  // CGCS2000 3-deg CM 114E
+            (4498, 117.5, 39.9, true),   // CGCS2000 6-deg zone 20 (CM 117E)
+            (4509, 117.5, 39.9, false),  // CGCS2000 6-deg CM 117E
+            (2415, 117.5, 39.9, true),   // Beijing 1954 3-deg zone 39 (CM 117E)
+            (2436, 117.5, 39.9, false),  // Beijing 1954 3-deg CM 117E
+            (21420, 117.5, 39.9, true),  // Beijing 1954 6-deg zone 20 (CM 117E)
+            (21480, 117.5, 39.9, false), // Beijing 1954 6-deg CM 117E
+            (2363, 117.5, 39.9, true),   // Xi'an 1980 3-deg zone 39 (CM 117E)
+            (2384, 117.5, 39.9, false),  // Xi'an 1980 3-deg CM 117E
+            (2334, 117.5, 39.9, true),   // Xi'an 1980 6-deg zone 20 (CM 117E)
+            (2345, 117.5, 39.9, false),  // Xi'an 1980 6-deg CM 117E
+        ];
+        for &(epsg, lon, lat, has_zone) in gk_cases {
+            let (e, n) = wgs84_to_crs(lon, lat, epsg).unwrap();
+            assert_eq!(e >= 10_000_000.0, has_zone, "EPSG:{epsg} easting={e}");
+            let (rlon, rlat) = crs_to_wgs84(e, n, epsg).unwrap();
+            assert!((rlon - lon).abs() < 1e-8 && (rlat - lat).abs() < 1e-8, "EPSG:{epsg}");
+            // Verify unprefixed / prefixed zone-prefix tolerance
+            if has_zone {
+                let local_e = e - (e / 1_000_000.0).floor() * 1_000_000.0;
+                let (ulon, ulat) = crs_to_wgs84(local_e, n, epsg).unwrap();
+                assert!((ulon - lon).abs() < 1e-8 && (ulat - lat).abs() < 1e-8, "EPSG:{epsg} unprefixed");
+            }
+        }
+
+        // UTM families: WGS84 N/S, ETRS89, NAD83
+        for &(epsg, lon, lat) in &[
+            (32650u32, 116.4, 39.9),  // WGS84 UTM 50N
+            (32756, 151.2, -33.86),   // WGS84 UTM 56S (Sydney)
+            (25832, 9.99, 53.55),     // ETRS89 UTM 32N (Hamburg)
+            (26918, -73.985, 40.748), // NAD83 UTM 18N (New York)
+        ] {
+            let (e, n) = wgs84_to_crs(lon, lat, epsg).unwrap();
+            let (rlon, rlat) = crs_to_wgs84(e, n, epsg).unwrap();
+            assert!((rlon - lon).abs() < 1e-8 && (rlat - lat).abs() < 1e-8, "EPSG:{epsg}");
+        }
+
+        // UK OSGB36 (EPSG:27700) exact 7-param Helmert roundtrip (Houses of Parliament)
+        let (uk_lon, uk_lat) = crs_to_wgs84(530_207.5677, 179_366.7896, 27700).unwrap();
+        assert!((uk_lon - (-0.1256)).abs() < 0.002, "uk_lon={uk_lon}");
+        assert!((uk_lat - 51.4983).abs() < 0.002, "uk_lat={uk_lat}");
+        let (uk_e, uk_n) = wgs84_to_crs(uk_lon, uk_lat, 27700).unwrap();
+        assert!((uk_e - 530_207.5677).abs() < 0.02, "uk_e={uk_e}");
+        assert!((uk_n - 179_366.7896).abs() < 0.02, "uk_n={uk_n}");
+
+        // Estonia L-EST97 (EPSG:3301) including swapped (N, E) axis tolerance
+        let (ee_lon, ee_lat) = crs_to_wgs84(542_000.0, 6_589_000.0, 3301).unwrap();
+        let (ee_lon_sw, ee_lat_sw) = crs_to_wgs84(6_589_000.0, 542_000.0, 3301).unwrap();
+        assert!((ee_lon - ee_lon_sw).abs() < 1e-10 && (ee_lat - ee_lat_sw).abs() < 1e-10);
+
+        // France RGF93 / Lambert-93 (EPSG:2154) — Eiffel Tower (2.2945E, 48.8584N)
+        let (fr_e, fr_n) = wgs84_to_crs(2.2945, 48.8584, 2154).unwrap();
+        assert!((fr_e - 648_237.0).abs() < 50.0, "fr_e={fr_e}");
+        assert!((fr_n - 6_862_271.0).abs() < 50.0, "fr_n={fr_n}");
+        let (fr_lon, fr_lat) = crs_to_wgs84(fr_e, fr_n, 2154).unwrap();
+        assert!((fr_lon - 2.2945).abs() < 1e-8 && (fr_lat - 48.8584).abs() < 1e-8);
+
+        // ETRS89 / LAEA Europe (EPSG:3035) — natural origin (10E, 52N) == (4321000, 3210000) & Brussels
+        let (eu0_e, eu0_n) = wgs84_to_crs(10.0, 52.0, 3035).unwrap();
+        assert!((eu0_e - 4_321_000.0).abs() < 1e-3, "eu0_e={eu0_e}");
+        assert!((eu0_n - 3_210_000.0).abs() < 1e-3, "eu0_n={eu0_n}");
+        let (eu_e, eu_n) = wgs84_to_crs(4.3517, 50.8503, 3035).unwrap();
+        assert!((eu_e - 3_924_170.0).abs() < 2_000.0, "eu_e={eu_e}");
+        assert!((eu_n - 3_097_435.0).abs() < 2_000.0, "eu_n={eu_n}");
+        let (eu_lon, eu_lat) = crs_to_wgs84(eu_e, eu_n, 3035).unwrap();
+        assert!((eu_lon - 4.3517).abs() < 1e-8 && (eu_lat - 50.8503).abs() < 1e-8);
+
+        // Non-finite inputs & unsupported EPSG safety
+        assert!(crs_to_wgs84(f64::NAN, 0.0, 4547).is_none());
+        assert!(wgs84_to_crs(f64::INFINITY, 30.0, 4547).is_none());
+        assert!(epsg_to_proj4(99999, None).is_none());
+        let err = CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata: None,
+            georss_fallback: None,
+            wkt_definition: None,
+            epsg_override: Some(99999),
+            raw_cad_bbox: (0.0, 0.0, 100.0, 100.0),
+            gcps: &[],
+            insunits: 0,
+        })
+        .unwrap_err();
+        assert!(err.starts_with("UnsupportedEPSG:"), "err={err}");
+    }
+
+    #[test]
+    fn test_wkt1_and_wkt2_direct_projection_and_geodata_fallback() {
+        // 1. Custom city WKT1 Transverse Mercator with NO EPSG code at all
+        let custom_wkt1 = concat!(
+            r#"PROJCS["Custom_City_TM_121E","#,
+            r#"GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984","#,
+            r#"SPHEROID["WGS_1984",6378137.0,298.257223563]],"#,
+            r#"PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],"#,
+            r#"PROJECTION["Transverse_Mercator"],"#,
+            r#"PARAMETER["False_Easting",300000.0],"#,
+            r#"PARAMETER["False_Northing",0.0],"#,
+            r#"PARAMETER["Central_Meridian",121.25],"#,
+            r#"PARAMETER["Scale_Factor",1.0],"#,
+            r#"PARAMETER["Latitude_Of_Origin",0.0],"#,
+            r#"UNIT["Meter",1.0]]"#,
+        );
+        let proj1 = CrsProjector::from_wkt(custom_wkt1, None).expect("parse custom WKT1");
+        let (x1, y1) = proj1.from_wgs84(121.4737, 31.2304).unwrap();
+        let (lon1, lat1) = proj1.to_wgs84(x1, y1).unwrap();
+        assert!((lon1 - 121.4737).abs() < 1e-8 && (lat1 - 31.2304).abs() < 1e-8);
+        // Central meridian at (300000, 0) must map to (121.25, 0)
+        let (cm_lon, cm_lat) = proj1.to_wgs84(300_000.0, 0.0).unwrap();
+        assert!((cm_lon - 121.25).abs() < 1e-9 && cm_lat.abs() < 1e-9);
+
+        // 2. WKT2 (2019) custom LCC projection without EPSG code (or rare EPSG not in table)
+        let custom_wkt2 = concat!(
+            r#"PROJCRS["NAD83 / Massachusetts Mainland","#,
+            r#"BASEGEOGCRS["NAD83","#,
+            r#"DATUM["North American Datum 1983","#,
+            r#"ELLIPSOID["GRS 1980",6378137,298.257222101,LENGTHUNIT["metre",1]]],"#,
+            r#"PRIMEM["Greenwich",0,ANGLEUNIT["degree",0.0174532925199433]]],"#,
+            r#"CONVERSION["SPCS83 Massachusetts Mainland zone","#,
+            r#"METHOD["Lambert Conic Conformal (2SP)",ID["EPSG",9802]],"#,
+            r#"PARAMETER["Latitude of false origin",41,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Longitude of false origin",-71.5,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Latitude of 1st standard parallel",42.68333333333333,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Latitude of 2nd standard parallel",41.71666666666667,ANGLEUNIT["degree",0.0174532925199433]],"#,
+            r#"PARAMETER["Easting at false origin",200000,LENGTHUNIT["metre",1]],"#,
+            r#"PARAMETER["Northing at false origin",750000,LENGTHUNIT["metre",1]]],"#,
+            r#"CS[Cartesian,2],"#,
+            r#"AXIS["easting (X)",east,ORDER[1],LENGTHUNIT["metre",1]],"#,
+            r#"AXIS["northing (Y)",north,ORDER[2],LENGTHUNIT["metre",1]],"#,
+            r#"ID["EPSG",26986]]"#,
+        );
+        let proj2 = CrsProjector::from_wkt(custom_wkt2, Some(26986)).expect("parse WKT2");
+        // Boston (-71.0589, 42.3601)
+        let (x2, y2) = proj2.from_wgs84(-71.0589, 42.3601).unwrap();
+        let (lon2, lat2) = proj2.to_wgs84(x2, y2).unwrap();
+        assert!((lon2 - (-71.0589)).abs() < 1e-8 && (lat2 - 42.3601).abs() < 1e-8);
+
+        // 3. End-to-end CadGeoMapper with GEODATA carrying custom WKT1 (no EPSG) -> geodata_wkt
+        let dxf = format!(
+            "  0\nSECTION\n  2\nOBJECTS\n  0\nGEODATA\n 90\n3\n 70\n2\n 10\n0.0\n 20\n0.0\n 30\n0.0\n 11\n{x1:.6}\n 21\n{y1:.6}\n 31\n0.0\n 40\n1.0\n 12\n0.0\n 22\n1.0\n301\n{custom_wkt1}\n  0\nENDSEC\n"
+        );
+        let raw = scan_dxf_geodata_reader(Cursor::new(dxf)).unwrap();
+        let wkt_cand = extract_wkt_candidate(&raw.definition, &raw.wkt_304, &raw.datum_303);
+        let info = parse_geodata(&raw, "dxf_raw_scan").info;
+        assert_eq!(info.epsg, None);
+        let mapper = CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata: Some(&info),
+            georss_fallback: None,
+            wkt_definition: wkt_cand.as_deref(),
+            epsg_override: None,
+            raw_cad_bbox: (-50.0, -50.0, 50.0, 50.0),
+            gcps: &[],
+            insunits: 6,
+        })
+        .unwrap()
+        .expect("custom WKT1 must produce a CadGeoMapper");
+        assert_eq!(mapper.epsg_source, "geodata_wkt");
+        let (got_lon, got_lat) = mapper.cad_to_wgs84(0.0, 0.0);
+        assert!((got_lon - 121.4737).abs() < 1e-6, "got_lon={got_lon}");
+        assert!((got_lat - 31.2304).abs() < 1e-6, "got_lat={got_lat}");
+        let (mx, my) = mapper.cad_to_mercator(25.0, -15.0);
+        let (back_x, back_y) = mapper.mercator_to_cad(mx, my);
+        assert!((back_x - 25.0).abs() < 1e-3 && (back_y - (-15.0)).abs() < 1e-3);
+
+        // 4. Rare EPSG (26986 not in epsg_to_proj4) in WKT2 falls back to geodata_wkt while preserving epsg=Some(26986)
+        let raw2 = RawGeoFields {
+            definition: custom_wkt2.to_string(),
+            reference_point: [x2, y2, 0.0],
+            north_direction: [0.0, 1.0],
+            scale_factor: 1.0,
+            ..Default::default()
+        };
+        let wkt_cand2 = extract_wkt_candidate(&raw2.definition, &raw2.wkt_304, &raw2.datum_303);
+        let info2 = parse_geodata(&raw2, "dxf_raw_scan").info;
+        assert_eq!(info2.epsg, Some(26986));
+        assert!(epsg_to_proj4(26986, None).is_none());
+        let mapper2 = CadGeoMapper::from_inputs(&GeoMapperInputs {
+            geodata: Some(&info2),
+            georss_fallback: None,
+            wkt_definition: wkt_cand2.as_deref(),
+            epsg_override: None,
+            raw_cad_bbox: (-10.0, -10.0, 10.0, 10.0),
+            gcps: &[],
+            insunits: 6,
+        })
+        .unwrap()
+        .expect("WKT2 rare EPSG fallback must succeed");
+        assert_eq!(mapper2.epsg, Some(26986));
+        assert_eq!(mapper2.epsg_source, "geodata_wkt");
+        let (got_lon2, got_lat2) = mapper2.cad_to_wgs84(0.0, 0.0);
+        assert!((got_lon2 - (-71.0589)).abs() < 1e-6 && (got_lat2 - 42.3601).abs() < 1e-6);
     }
 }

@@ -5,30 +5,10 @@ use regex::bytes::Regex;
 use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 fn run(args: &[&str]) -> Output {
     hermetic_cmd()
@@ -70,10 +50,6 @@ fn out_path(tmp: &Path, src: &Path, suffix: &str) -> PathBuf {
         .and_then(|s| s.to_str())
         .expect("utf-8 file stem");
     tmp.join(format!("{stem}{suffix}"))
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 fn read_out(p: &Path) -> Vec<u8> {
@@ -151,7 +127,9 @@ fn pdf_jpg_bytes_identical_across_runs() {
     }
 }
 
-const OCG_SAMPLES: [&str; 3] = [
+const OCG_SAMPLES: [&str; 5] = [
+    "architectural_example-imperial.dwg",
+    "mechanical_example-imperial.dwg",
     "canteen.dwg",
     "map-of-uae.dwg",
     "blocks_and_tables_-_metric.dwg",
@@ -294,24 +272,68 @@ fn page_content_streams(rel: &str, pdf: &[u8], entries: &[(u32, usize)]) -> Vec<
         .collect()
 }
 
-/// 按 ASCII 空白分词统计成对操作符：(开数, 闭数, 运行深度从不为负且终值为 0)
-fn balanced(data: &[u8], open: &[u8], close: &[u8]) -> (usize, usize, bool) {
-    let (mut opens, mut closes, mut depth, mut min_depth) = (0usize, 0usize, 0i64, 0i64);
-    for tok in data.split(|b| b.is_ascii_whitespace()) {
-        if tok == open {
-            opens += 1;
-            depth += 1;
-        } else if tok == close {
-            closes += 1;
-            depth -= 1;
-            min_depth = min_depth.min(depth);
+/// Parse instructions, not text substrings. BMC and BDC both end with EMC.
+fn check_page_operators(data: &[u8], rel: &str, page: u32) {
+    use hayro_interpret::hayro_syntax::{content::UntypedIter, object::Object};
+
+    let mut bytes = data.to_vec();
+    bytes.extend_from_slice(b"\nQ");
+    let mut iter = UntypedIter::new(&bytes);
+    let mut graphics = 0usize;
+    let mut marks = Vec::new();
+    let mut layers = 0usize;
+    let mut dimensions = 0usize;
+    let mut origins = 0usize;
+    while let Some(op) = iter.next() {
+        let token: &[u8] = op.operator;
+        match token {
+            b"q" => graphics += 1,
+            b"Q" if std::ptr::eq(token, &bytes[data.len() + 1..]) => {
+                assert_eq!(graphics, 0, "{rel}: page {page}: unclosed q");
+                assert!(marks.is_empty(), "{rel}: page {page}: unclosed marked content");
+                assert!(origins > 0 && origins <= layers, "{rel}: page {page}: invalid origin count");
+                assert!(layers > 0, "{rel}: page {page}: no OCG runs");
+                if matches!(rel, "canteen.dwg" | "architectural_example-imperial.dwg" | "mechanical_example-imperial.dwg") {
+                    assert!(dimensions > 0, "missing native dimension paint");
+                }
+                return;
+            }
+            b"Q" => graphics = graphics.checked_sub(1).expect("unmatched Q"),
+            b"BDC" | b"BMC" => {
+                let mut operands = op.operands();
+                let Some(Object::Name(tag)) = operands.next() else {
+                    panic!("{rel}: page {page}: expected a content tag");
+                };
+                let layer = tag.as_ref() == b"OC";
+                if layer {
+                    assert_eq!(token, b"BDC");
+                    assert!(matches!(operands.next(), Some(Object::Name(key)) if key.starts_with(b"OC")));
+                    layers += 1;
+                } else if tag.as_ref() == b"MaiyulaoDimensionV1" {
+                    assert_eq!(token, b"BMC");
+                    assert_eq!(marks.last(), Some(&true), "dimension outside OCG");
+                    dimensions += 1;
+                } else if tag.as_ref() == b"MaiyulaoOriginV1" {
+                    use hayro_interpret::hayro_syntax::object::Name;
+                    assert_eq!(token, b"BDC");
+                    let Some(Object::Dict(props)) = operands.next() else { panic!("missing origin"); };
+                    let kind = props.get::<Name<'_>>(b"K").unwrap();
+                    let id = props.get::<Name<'_>>(b"I").unwrap();
+                    let part = props.get::<Name<'_>>(b"P").unwrap();
+                    assert!(cad_kernel::origin::PaintOrigin::parse(kind.as_ref(), id.as_ref(), part.as_ref()).is_some());
+                    assert_eq!(marks.last(), Some(&(kind.as_ref() != b"DIMENSION")));
+                    origins += 1;
+                }
+                marks.push(layer);
+            }
+            b"EMC" => { marks.pop().expect("unmatched EMC"); }
+            _ => {}
         }
     }
-    (opens, closes, min_depth >= 0 && depth == 0)
+    panic!("{rel}: page {page}: could not parse the entire stream");
 }
 
-/// OCG 改写后的 PDF 结构完整——xref 在用条目都指向 '<id> 0 obj'；页面内容流 q/Q 与 BDC/EMC
-/// 计数相等、嵌套深度从不为负且终值 0；BDC >= 1 证明改写生效；解压后无 -912345 哨兵笔画残留
+/// Validate xref offsets, optional content, nesting and removal of sentinel strokes.
 #[test]
 fn pdf_ocg_content_stream_integrity() {
     let tmp = hermetic_tempdir();
@@ -344,22 +366,7 @@ fn pdf_ocg_content_stream_integrity() {
         let pages = page_content_streams(rel, &pdf, &entries);
         assert!(!pages.is_empty(), "{rel}: no /Type/Page object found via xref");
         for (page, data) in &pages {
-            let (q, big_q, q_nesting_ok) = balanced(data, b"q", b"Q");
-            assert_eq!(q, big_q, "{rel}: page {page}: q/Q count mismatch");
-            assert!(
-                q_nesting_ok,
-                "{rel}: page {page}: q/Q depth went negative or did not end at 0"
-            );
-            let (bdc, emc, oc_nesting_ok) = balanced(data, b"BDC", b"EMC");
-            assert_eq!(bdc, emc, "{rel}: page {page}: BDC/EMC count mismatch");
-            assert!(
-                oc_nesting_ok,
-                "{rel}: page {page}: BDC/EMC depth went negative or did not end at 0"
-            );
-            assert!(
-                bdc >= 1,
-                "{rel}: page {page}: no '/OC /OCn BDC' marker, content stream was not rewritten"
-            );
+            check_page_operators(data, rel, *page);
             let sentinels = count(data, b"-912345");
             assert_eq!(
                 sentinels, 0,

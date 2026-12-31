@@ -1,9 +1,9 @@
 use super::{
-    dimensions::dimension,
     schema::{Item, Point, Shape},
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -19,7 +19,265 @@ pub(super) fn positive(v: f64, field: &str) -> Result<f64, String> {
     }
 }
 
-pub(super) fn valid_name(name: &str) -> bool {
+pub(super) fn non_negative(v: f64, field: &str) -> Result<f64, String> {
+    if v >= 0. && v.is_finite() {
+        Ok(v)
+    } else {
+        Err(format!("{field} must be finite and non-negative"))
+    }
+}
+
+/// The space between the lines of a leader and its text, in text heights.
+const TEXT_GAP: f64 = 0.4;
+
+/// Put the text of a leader whose lines end at its base point beside that point. It continues the
+/// lines, so it is on their left when every tip is on the right.
+fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
+    let (corner, align, side) = if on_left {
+        (TextAttachmentPointType::TopRight, TextAlignmentType::Right, -1.)
+    } else {
+        (TextAttachmentPointType::TopLeft, TextAlignmentType::Left, 1.)
+    };
+    // AutoCAD draws the text from this corner. The builder leaves it at the center.
+    (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    let c = &mut ml.context;
+    (c.text_attachment_point, c.text_alignment) = (corner, align);
+    c.landing_gap = c.text_height * TEXT_GAP;
+    // Attached at its middle, so the top of the text is half its height above the lines.
+    let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
+    c.text_location = c.content_base_point + by;
+    for root in &mut c.leader_roots {
+        root.direction = Vector3::new(side, 0., 0.);
+    }
+}
+
+fn canonical_text_style_name(doc: &CadDocument, name: &str) -> String {
+    doc.text_styles
+        .get(name)
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+fn resolve_text_style_name(doc: &CadDocument, requested: Option<&str>) -> Result<String, String> {
+    if let Some(name) = requested {
+        let style = doc
+            .text_styles
+            .get(name)
+            .ok_or_else(|| format!("unknown text style {name}"))?;
+        Ok(style.name.clone())
+    } else {
+        Ok(canonical_text_style_name(doc, "Standard"))
+    }
+}
+
+fn resolve_named_style_handle(doc: &CadDocument, dict_name: &str, primary: &str) -> Option<Handle> {
+    let acadrust::objects::ObjectType::Dictionary(root) =
+        doc.objects.get(&doc.header.named_objects_dict_handle)?
+    else {
+        return None;
+    };
+    let styles_handle = root.get(dict_name)?;
+    let acadrust::objects::ObjectType::Dictionary(styles) = doc.objects.get(&styles_handle)? else {
+        return None;
+    };
+    styles
+        .get(primary)
+        .or_else(|| styles.get("Standard"))
+        .filter(|h| !h.is_null())
+}
+
+fn resolve_default_mleader_style_handle(doc: &CadDocument) -> Option<Handle> {
+    resolve_named_style_handle(
+        doc,
+        "ACAD_MLEADERSTYLE",
+        &doc.header.current_mleader_style_name,
+    )
+}
+
+fn resolve_default_text_style_handle(doc: &CadDocument) -> Option<Handle> {
+    doc.text_styles
+        .get("Standard")
+        .map(|s| s.handle)
+        .filter(|h| !h.is_null())
+        .or_else(|| {
+            (!doc.header.current_text_style_handle.is_null())
+                .then_some(doc.header.current_text_style_handle)
+        })
+}
+
+struct TableBuildSpec {
+    at: Point,
+    cells: Vec<Vec<String>>,
+    row_height: Option<f64>,
+    row_heights: Option<Vec<f64>>,
+    column_width: Option<f64>,
+    column_widths: Option<Vec<f64>>,
+    text_height: Option<f64>,
+    style: Option<String>,
+}
+
+impl TableBuildSpec {
+    fn from_shape(shape: Shape) -> Option<Self> {
+        let Shape::Table {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        } = shape
+        else {
+            return None;
+        };
+        Some(Self {
+            at,
+            cells,
+            row_height,
+            row_heights,
+            column_width,
+            column_widths,
+            text_height,
+            style,
+        })
+    }
+}
+
+fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
+    use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
+
+    let cols = spec.cells.first().map_or(0, Vec::len);
+    if cols == 0
+        || spec.cells.len().saturating_mul(cols) > 4096
+        || spec.cells.iter().any(|r| r.len() != cols)
+    {
+        return Err("expected rectangular table up to 4096 cells".into());
+    }
+    let rows = spec.cells.len();
+    let heights = match (spec.row_height, spec.row_heights) {
+        (Some(h), None) => vec![positive(h, "row_height")?; rows],
+        (None, Some(hs)) => {
+            if hs.len() != rows {
+                return Err("row_heights length must match table row count".into());
+            }
+            hs.into_iter()
+                .map(|h| positive(h, "row_heights"))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => return Err("table requires row_height or row_heights".into()),
+        (Some(_), Some(_)) => {
+            return Err("use either row_height or row_heights on table, not both".into());
+        }
+    };
+    // Defaults for text and margins fit the lowest row, which is every row when they are equal.
+    let row_height = heights.iter().copied().fold(f64::INFINITY, f64::min);
+    let widths = match (spec.column_width, spec.column_widths) {
+        (Some(w), None) => vec![positive(w, "column_width")?; cols],
+        (None, Some(ws)) => {
+            if ws.len() != cols {
+                return Err("column_widths length must match table column count".into());
+            }
+            ws.into_iter()
+                .map(|w| positive(w, "column_widths"))
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        (None, None) => return Err("table requires column_width or column_widths".into()),
+        (Some(_), Some(_)) => {
+            return Err("use either column_width or column_widths on table, not both".into());
+        }
+    };
+    let min_col_w = widths.iter().copied().fold(f64::INFINITY, f64::min);
+    let resolved_text_height = match spec.text_height {
+        Some(h) => positive(h, "text_height")?,
+        None => (row_height * 0.36).min(min_col_w * 0.16).max(row_height * 0.05),
+    };
+    let text_style_name = resolve_text_style_name(doc, spec.style.as_deref())?;
+    let text_style_handle = doc
+        .text_styles
+        .get(&text_style_name)
+        .map(|s| s.handle)
+        .filter(|h| !h.is_null());
+
+    let mut table = acadrust::entities::TableBuilder::new(rows, cols)
+        .at(point(spec.at))
+        .column_width(widths[0])
+        .row_height(row_height);
+    for (i, row) in spec.cells.iter().enumerate() {
+        for (j, s) in row.iter().enumerate() {
+            super::properties::check_optional_text(s).map_err(|e| e.message().to_owned())?;
+            table = table.cell_text(i, j, s);
+        }
+    }
+    let mut built = table.build();
+    built.table_style_handle = resolve_named_style_handle(
+        doc,
+        "ACAD_TABLESTYLE",
+        &doc.header.current_table_style_name,
+    );
+    for (col, w) in built.columns.iter_mut().zip(widths) {
+        col.width = w;
+    }
+    for (row, h) in heights.into_iter().enumerate() {
+        built.set_row_height(row, h);
+    }
+    let style_flags =
+        P::ALIGNMENT | P::MARGIN_LEFT | P::MARGIN_TOP | P::MARGIN_RIGHT | P::MARGIN_BOTTOM;
+    let cell_margin = (resolved_text_height * 0.35)
+        .min(row_height * 0.15)
+        .min(min_col_w * 0.1);
+    let mut row_style = CellStyle::new();
+    row_style.style_type = CellStyleType::Row;
+    row_style.property_flags = style_flags;
+    row_style.override_flags = style_flags.bits() as i32;
+    row_style.content_format_override_flags = P::ALIGNMENT.bits() as i32;
+    row_style.margin_override_flags = 1;
+    row_style.alignment = 5;
+    row_style.margin_left = cell_margin;
+    row_style.margin_top = cell_margin;
+    row_style.margin_right = cell_margin;
+    row_style.margin_bottom = cell_margin;
+    let override_flags = (P::TEXT_HEIGHT | P::TEXT_STYLE).bits() as i32;
+    for row in &mut built.rows {
+        row.style = Some(row_style.clone());
+        for cell in &mut row.cells {
+            for content in &mut cell.contents {
+                content.format_override_flags |= override_flags;
+                content.text_height = resolved_text_height;
+                content.text_style_name.clone_from(&text_style_name);
+                content.text_style_handle = text_style_handle;
+            }
+        }
+    }
+    Ok(EntityType::Table(Box::new(built)))
+}
+
+fn finalize_added_table(doc: &mut CadDocument, handle: Handle) -> Result<(), crate::CadError> {
+    if matches!(doc.get_entity(handle), Some(EntityType::Table(_)))
+        && !doc.refresh_table_block(handle)
+    {
+        return Err(crate::CadError::invalid_args(
+            "failed to build table block geometry",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
+    if value.trim().is_empty()
+        || value.encode_utf16().count() > 16384
+        || value.chars().any(|c| c.is_control() && c != '\n')
+    {
+        return Err("invalid multiline text".into());
+    }
+    Ok(value
+        .replace('\\', "\\\\")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
+        .replace('\n', "\\P"))
+}
+
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && name.encode_utf16().count() <= 255
@@ -42,8 +300,54 @@ pub(super) fn block_record(
     Ok(handle)
 }
 
-fn polyline(points: Vec<Point>, closed: bool) -> Result<EntityType, String> {
-    if points.len() < if closed { 3 } else { 2 }
+/// Segment widths of a `polyline`: one constant `width` or a `[start, end]`
+/// pair per vertex, never both.
+#[derive(Default)]
+struct Widths {
+    width: Option<f64>,
+    widths: Option<Vec<[f64; 2]>>,
+}
+
+impl Widths {
+    fn apply(self, poly: &mut LwPolyline) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        match (self.width, self.widths) {
+            (Some(_), Some(_)) => Err(CadError::invalid_args("polyline takes width or widths, not both")),
+            (Some(w), None) => {
+                poly.constant_width = non_negative(w, "width").map_err(CadError::invalid_args)?;
+                Ok(())
+            }
+            (None, Some(ws)) => {
+                if ws.len() != poly.vertices.len() {
+                    return Err(CadError::invalid_args("widths must have one [start, end] pair per vertex"));
+                }
+                for (v, [s, e]) in poly.vertices.iter_mut().zip(ws) {
+                    v.start_width = non_negative(s, "widths").map_err(CadError::invalid_args)?;
+                    v.end_width = non_negative(e, "widths").map_err(CadError::invalid_args)?;
+                }
+                Ok(())
+            }
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+fn polyline(
+    points: Vec<Point>,
+    closed: bool,
+    bulges: Option<Vec<f64>>,
+    widths: Widths,
+) -> Result<EntityType, String> {
+    if let Some(bs) = &bulges {
+        if bs.len() != points.len() || (!closed && bs.last() != Some(&0.)) {
+            return Err("bulges must match vertices; open last bulge must be zero".into());
+        }
+    }
+    // A two-vertex closed polyline can enclose an arc and chord or two
+    // distinct arcs. Opposite bulges retrace the same path (including 0, 0).
+    let two_vertex_loop = matches!(bulges.as_deref(), Some([a, b]) if *a != -*b);
+    if points.len() < 2
+        || (closed && points.len() == 2 && !two_vertex_loop)
         || points.windows(2).any(|p| p[0] == p[1])
         || (closed && points.first() == points.last())
     {
@@ -57,6 +361,12 @@ fn polyline(points: Vec<Point>, closed: bool) -> Result<EntityType, String> {
             .map(|[x, y]| Vector2::new(x, y))
             .collect(),
     );
+    if let Some(bs) = bulges {
+        for (v, b) in poly.vertices.iter_mut().zip(bs) {
+            v.bulge = b;
+        }
+    }
+    widths.apply(&mut poly).map_err(|e| e.message().to_owned())?;
     if closed {
         poly.close();
     }
@@ -70,14 +380,58 @@ pub(super) fn add_item(
     index: usize,
 ) -> Result<Handle, String> {
     let layer = item.layer.unwrap_or_else(|| "0".into());
-    let layer = doc
+    let layer_ref = doc
         .layers
         .get(&layer)
-        .ok_or_else(|| format!("unknown layer {layer}"))?
-        .name
-        .clone();
+        .ok_or_else(|| format!("unknown layer {layer}"))?;
+    if layer_ref.is_locked() {
+        return Err(format!("locked layer {}", layer_ref.name));
+    }
+    let layer = layer_ref.name.clone();
     use Shape::*;
     let mut e = match item.shape {
+        Point { at } => EntityType::Point(acadrust::entities::Point::at(point(at))),
+        Wipeout {
+            mut points,
+            show_frame,
+        } => {
+            if points.len() >= 2 && points.first() == points.last() {
+                points.pop();
+            }
+            let mut seen = std::collections::HashSet::with_capacity(points.len().min(4096));
+            // Match coordinate equality for signed zero as well as ordinary finite values.
+            let bits = |v: f64| if v == 0. { 0 } else { v.to_bits() };
+            if !(3..=4096).contains(&points.len())
+                || points
+                    .iter()
+                    .any(|&[x, y]| !x.is_finite() || !y.is_finite() || !seen.insert([bits(x), bits(y)]))
+            {
+                return Err("wipeout requires 3..4096 distinct finite boundary vertices".into());
+            }
+            let [min_x, min_y, max_x, max_y] = cad_kernel::entity_geom::hatch::loop_bbox(&points)
+                .ok_or("wipeout boundary must enclose non-zero area")?;
+            let twice_area = 2.0 * cad_kernel::contour_signed_area(&points);
+            let width = max_x - min_x;
+            let height = max_y - min_y;
+            if !width.is_finite()
+                || !height.is_finite()
+                || !twice_area.is_finite()
+                || width <= 1e-9
+                || height <= 1e-9
+                || twice_area.abs() <= 1e-9
+            {
+                return Err("wipeout boundary must enclose non-zero area".into());
+            }
+            let mut ring: Vec<Vector2> = points
+                .into_iter()
+                .map(|[x, y]| Vector2::new(x, y))
+                .collect();
+            ring.push(ring[0]);
+            if let Some(show) = show_frame {
+                doc.set_wipeout_frame(if show { 1 } else { 0 });
+            }
+            EntityType::Wipeout(acadrust::entities::Wipeout::polygonal(&ring, 0.0))
+        }
         Line { from, to } => {
             if from == to {
                 return Err("zero-length line".into());
@@ -87,23 +441,14 @@ pub(super) fn add_item(
         Rect {
             from: [x, y],
             to: [u, v],
-        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true)?,
+        } => polyline(vec![[x, y], [u, y], [u, v], [x, v]], true, None, Widths::default())?,
         Polyline {
             points,
             closed,
             bulges,
-        } => {
-            let mut e = polyline(points, closed)?;
-            if let (EntityType::LwPolyline(p), Some(bs)) = (&mut e, bulges) {
-                if bs.len() != p.vertices.len() || (!closed && bs.last() != Some(&0.)) {
-                    return Err("bulges must match vertices; open last bulge must be zero".into());
-                }
-                for (v, b) in p.vertices.iter_mut().zip(bs) {
-                    v.bulge = b;
-                }
-            }
-            e
-        }
+            width,
+            widths,
+        } => polyline(points, closed, bulges, Widths { width, widths })?,
         Circle { center, radius } => {
             EntityType::Circle(acadrust::entities::Circle::from_center_radius(
                 point(center),
@@ -136,6 +481,11 @@ pub(super) fn add_item(
             height,
             rotation_deg,
             justify,
+            style,
+            width_factor,
+            oblique_deg,
+            backward,
+            upside_down,
         } => {
             if value.trim().is_empty()
                 || value.contains(char::is_control)
@@ -146,9 +496,11 @@ pub(super) fn add_item(
             let mut t = acadrust::Text::with_value(value, point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
+            t.style = resolve_text_style_name(doc, style.as_deref())?;
             if let Some(j) = justify {
                 super::properties::justify(&mut t, &j)?;
             }
+            TextFormat { width_factor, oblique_deg, backward, upside_down }.apply(&mut t).map_err(|e| e.message().to_owned())?;
             EntityType::Text(t)
         }
         Attdef {
@@ -159,19 +511,20 @@ pub(super) fn add_item(
             prompt,
             rotation_deg,
             invisible,
+            style,
         } => {
-            if owner.is_none() || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+            let in_block = owner.is_some_and(|h| !super::layout_space::is_layout(doc, h));
+            if !in_block || !valid_name(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());
             super::properties::check_text(&prompt)?;
-            if !default.is_empty() {
-                super::properties::check_text(&default)?;
-            }
+            super::properties::check_optional_text(&default).map_err(|e| e.message().to_owned())?;
             let mut def = acadrust::entities::AttributeDefinition::new(tag, prompt, default)
                 .with_position(point(at))
                 .with_height(positive(height, "height")?)
                 .with_rotation_degrees(rotation_deg.rem_euclid(360.));
+            def.text_style = resolve_text_style_name(doc, style.as_deref())?;
             def.set_invisible(invisible);
             // A left/baseline ATTDEF has only an insertion point (DXF 72=74=0).
             def.alignment_point = Vector3::ZERO;
@@ -183,50 +536,77 @@ pub(super) fn add_item(
             at,
             rotation_deg,
             scale,
+            scale_x,
+            scale_y,
         } => {
             if !valid_name(&block) {
                 return Err(format!("invalid block {block}"));
             }
+            if scale.is_some() && (scale_x.is_some() || scale_y.is_some()) {
+                return Err("use either scale or scale_x/scale_y on insert, not both".into());
+            }
             let name = &resolve_block_record(doc, &block)
                 .ok_or("unknown block")?
                 .name;
-            let scale = positive(scale.unwrap_or(1.), "scale")?;
+            const WRITER_SCALE_EPSILON: f64 = 1e-12;
+            let below_minimum = |v: f64| v.abs() < WRITER_SCALE_EPSILON;
+            let (sx, sy) = if scale_x.is_some() || scale_y.is_some() {
+                let sx = scale_x.unwrap_or(1.);
+                let sy = scale_y.unwrap_or(1.);
+                if !sx.is_finite() || !sy.is_finite() || below_minimum(sx) || below_minimum(sy) {
+                    return Err(
+                        "scale_x and scale_y must be finite and above the writer minimum".into(),
+                    );
+                }
+                (sx, sy)
+            } else {
+                let s = positive(scale.unwrap_or(1.), "scale")?;
+                if below_minimum(s) {
+                    return Err("scale is below the CAD writer minimum".into());
+                }
+                (s, s)
+            };
             let mut reference = acadrust::entities::Insert::new(name, point(at))
-                .with_uniform_scale(scale)
+                .with_scale(sx, sy, 1.)
                 .with_rotation(rotation_deg.rem_euclid(360.).to_radians());
-            if reference.x_scale() != scale {
+            if reference.x_scale() != sx || reference.y_scale() != sy {
                 return Err("scale is below the CAD writer minimum".into());
             }
             super::attributes::attach(doc, &mut reference, attributes)?;
             insert_entity(reference)
         }
         Ellipse {
-            center,
-            major_axis,
-            ratio,
-        } => super::curves::ellipse(center, major_axis, ratio)?,
+            center, major_axis: axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter,
+        } => super::curves::ellipse(super::curves::EllipseSpec {
+            center, axis, ratio, start_angle_deg, end_angle_deg, start_parameter, end_parameter,
+        })?,
         Spline {
-            degree,
-            control_points,
-        } => super::curves::spline(degree, control_points)?,
+            degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic,
+        } => super::curves::spline(super::curves::SplineSpec {
+            degree, control_points, knots, weights, fit_points, start_tangent, end_tangent, parameterization, closed, periodic,
+        })?,
         Hatch {
-            points,
-            holes,
-            pattern,
-            pattern_scale,
-            pattern_angle,
-            origin,
+            points, bulges, holes, hole_bulges, edges, hole_edges,
+            pattern, pattern_scale, pattern_angle, origin, style, double, pattern_lines, gradient,
         } => {
-            let mut hatch = super::curves::hatch(points, holes)?;
+            let mut hatch = super::curves::hatch(super::curves::HatchSpec {
+                points, bulges, holes, hole_bulges, edges, hole_edges,
+            })?;
             if let EntityType::Hatch(h) = &mut hatch {
-                super::properties::pattern(
+                super::properties::pattern_in(
+                    doc,
                     h,
-                    doc.header.insertion_units,
-                    pattern.as_deref(),
-                    pattern_scale,
-                    pattern_angle,
-                    origin,
-                )?;
+                    super::properties::HatchStyleOpts {
+                        name: pattern.as_deref(),
+                        scale: pattern_scale,
+                        angle: pattern_angle,
+                        origin,
+                        style: style.as_deref(),
+                        double,
+                        custom_lines: pattern_lines.as_deref(),
+                        gradient: gradient.as_ref(),
+                    },
+                ).map_err(|e| e.message().to_owned())?;
             }
             hatch
         }
@@ -235,23 +615,16 @@ pub(super) fn add_item(
             value,
             height,
             width,
-            rotation_deg,
+            rotation_deg, style, attach, line_spacing,
         } => {
-            if value.trim().is_empty()
-                || value.encode_utf16().count() > 16384
-                || value.chars().any(|c| c.is_control() && c != '\n')
-            {
-                return Err("invalid multiline text".into());
-            }
-            let content = value
-                .replace('\\', "\\\\")
-                .replace('{', "\\{")
-                .replace('}', "\\}")
-                .replace('\n', "\\P");
+            let content = encode_mtext_content(&value)?;
+            // AutoCAD allows rectangle_width == 0.0 to denote unbounded (no-wrap) MText.
             let mut m = acadrust::entities::MText::with_value(content, point(at))
                 .with_height(positive(height, "height")?)
-                .with_width(positive(width, "width")?);
+                .with_width(non_negative(width, "width")?);
+            m.style = resolve_text_style_name(doc, style.as_deref())?;
             m.rotation = rotation_deg.rem_euclid(360.).to_radians();
+            MtextLayout { attach, line_spacing }.apply(&mut m).map_err(|e| e.message().to_owned())?;
             EntityType::MText(Box::new(m))
         }
         Leader {
@@ -289,8 +662,10 @@ pub(super) fn add_item(
             {
                 return Err("expected 1..32 tips and plain multileader text".into());
             }
+            // A line that ends inside the gap on the right does not reach a text on the right.
+            let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point([at[0] + height * 0.4, at[1]]))
+                .text(&value, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
@@ -299,63 +674,120 @@ pub(super) fn add_item(
                 builder = builder.leader_line(vec![point(tip), point(at)])
             }
             let mut ml = builder.build();
-            ml.context.content_base_point = point(at);
+            let text_style_handle = resolve_default_text_style_handle(doc);
+            ml.style_handle = resolve_default_mleader_style_handle(doc);
+            ml.text_style_handle = text_style_handle;
+            ml.context.text_style_handle = text_style_handle;
             ml.context.leader_roots[0].connection_point = point(at);
             ml.context.leader_roots[0].landing_distance = 0.;
+            text_beside_lines(&mut ml, on_left);
             EntityType::MultiLeader(Box::new(ml))
         }
-        Table {
-            at,
-            cells,
-            row_height,
-            column_width,
-        } => {
-            let cols = cells.first().map_or(0, Vec::len);
-            if cols == 0
-                || cells.len().saturating_mul(cols) > 4096
-                || cells.iter().any(|r| r.len() != cols)
-            {
-                return Err("expected rectangular table up to 4096 cells".into());
-            }
-            let mut table = acadrust::entities::TableBuilder::new(cells.len(), cols)
-                .at(point(at))
-                .column_width(positive(column_width, "column_width")?)
-                .row_height(positive(row_height, "row_height")?);
-            for (i, row) in cells.iter().enumerate() {
-                for (j, s) in row.iter().enumerate() {
-                    super::properties::check_text(s)?;
-                    table = table.cell_text(i, j, s);
-                }
-            }
-            EntityType::Table(Box::new(table.build()))
+        table @ Table { .. } => {
+            let spec = TableBuildSpec::from_shape(table).ok_or("expected a table")?;
+            build_table_entity(doc, spec)?
         }
-        Dimension {
-            vertex,
-            text_override,
-            mode,
-            style,
-            from,
-            to,
-            axis,
-            offset,
-        } => dimension(
-            doc,
-            mode,
-            vertex,
-            from,
-            to,
-            axis,
-            offset,
-            index,
-            &layer,
-            style.as_deref().unwrap_or("Standard"),
-            text_override,
-        )?,
+        shape @ Dimension { .. } => super::dim_modes::entity(doc, shape, &layer, index)
+            .map_err(|e| e.message().to_owned())?,
+        CenterMark { .. } => return Err("center_mark is added as lines".into()),
     };
-    super::properties::apply(doc, &mut e, item.lineweight, item.color, item.linetype)?;
+    super::properties::apply(
+        doc,
+        &mut e,
+        super::properties::EntityProps {
+            lineweight: item.lineweight,
+            color: item.color,
+            linetype: item.linetype,
+            transparency: item.transparency,
+            linetype_scale: item.linetype_scale,
+        },
+    )?;
     e.common_mut().layer = layer;
     if let Some(h) = owner {
         e.common_mut().owner_handle = h;
     }
-    doc.add_entity(e).map_err(|e| e.to_string())
+    if crate::text_decode::entity_has_invalid_coords(&e) {
+        return Err("entity coordinates exceed safe bounds (MAX_SAFE_COORD)".into());
+    }
+    let handle = doc.add_entity(e).map_err(|e| e.to_string())?;
+    finalize_added_table(doc, handle).map_err(|e| e.message().to_owned())?;
+    Ok(handle)
+}
+
+/// A TEXT's own width factor, oblique angle and mirroring (DXF 41 / 51 / 71).
+struct TextFormat {
+    width_factor: Option<f64>,
+    oblique_deg: Option<f64>,
+    backward: bool,
+    upside_down: bool,
+}
+
+impl TextFormat {
+    /// Bits of DXF 71 for a text mirrored in X and in Y.
+    const BACKWARD: i16 = 2;
+    const UPSIDE_DOWN: i16 = 4;
+
+    fn apply(self, t: &mut acadrust::Text) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        if let Some(w) = self.width_factor {
+            if !w.is_finite() || w <= 0. || w > 100. {
+                return Err(CadError::invalid_args("text width_factor must be a finite number in (0, 100]"));
+            }
+            t.width_factor = w;
+        }
+        if let Some(deg) = self.oblique_deg {
+            if !deg.is_finite() || deg.abs() > 85. {
+                return Err(CadError::invalid_args("text oblique_deg must be a finite number in [-85, 85]"));
+            }
+            t.oblique_angle = deg.to_radians();
+        }
+        let mut flags = t.generation_flags & !(Self::BACKWARD | Self::UPSIDE_DOWN);
+        if self.backward {
+            flags |= Self::BACKWARD;
+        }
+        if self.upside_down {
+            flags |= Self::UPSIDE_DOWN;
+        }
+        t.generation_flags = flags;
+        Ok(())
+    }
+}
+
+/// The nine MTEXT attachment points as `d.mtext` names them, in DXF 71 order.
+pub(crate) const MTEXT_ATTACH: [&str; 9] = [
+    "top_left",
+    "top_center",
+    "top_right",
+    "middle_left",
+    "middle_center",
+    "middle_right",
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+];
+
+/// An MTEXT's attachment point and line spacing factor (DXF 71 / 44).
+struct MtextLayout {
+    attach: Option<String>,
+    line_spacing: Option<f64>,
+}
+
+impl MtextLayout {
+    fn apply(self, m: &mut acadrust::entities::MText) -> Result<(), crate::CadError> {
+        use crate::CadError;
+        if let Some(name) = self.attach {
+            let code = MTEXT_ATTACH
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case(name.trim()))
+                .ok_or_else(|| CadError::invalid_args(format!("mtext attach must be one of {}", MTEXT_ATTACH.join(", "))))?;
+            m.attachment_point = acadrust::entities::AttachmentPoint::from(code as i16 + 1);
+        }
+        if let Some(f) = self.line_spacing {
+            if !f.is_finite() || !(0.25..=4.0).contains(&f) {
+                return Err(CadError::invalid_args("mtext line_spacing must be a finite number in [0.25, 4]"));
+            }
+            m.line_spacing_factor = f;
+        }
+        Ok(())
+    }
 }

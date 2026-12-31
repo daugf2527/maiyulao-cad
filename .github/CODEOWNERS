@@ -1,0 +1,38 @@
+# Code owners — see GOVERNANCE.md for roles, promotion criteria and the roster.
+# GitHub applies the LAST matching pattern. Every owner listed here must also be
+# registered in the GOVERNANCE.md roster (enforced by
+# `scripts/ci/verify_architecture_gates.py --phase p2`). To add a reviewer, append
+# their handle to the relevant section AND add a roster row in the same PR.
+
+# Default: anything not matched below.
+* @daugf2527
+
+# Rust kernel, crates and domain plugins
+/rust/ @daugf2527
+
+# Python bindings / thin PyO3 layer
+/src/ @daugf2527
+
+# Web viewer
+/web/ @daugf2527
+
+# Tests and fixtures
+/tests/ @daugf2527
+
+# Documentation, examples and agent skills
+/docs/ @daugf2527
+/examples/ @daugf2527
+/skills/ @daugf2527
+
+# CI, release, packaging and installers — releaser or owner only
+/.github/ @daugf2527
+/scripts/ @daugf2527
+/packaging/ @daugf2527
+/npm/ @daugf2527
+/Formula/ @daugf2527
+/install.sh @daugf2527
+/install.ps1 @daugf2527
+/server.json @daugf2527
+
+# Governance itself — owner only
+/GOVERNANCE.md @daugf2527

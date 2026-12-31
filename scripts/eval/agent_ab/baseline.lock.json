@@ -1,0 +1,17 @@
+{
+  "comment": "Pinned old-program baseline for exp/agent-compiler comparisons. Fetch with fetch_baseline.sh; never compare against an unpinned local install.",
+  "version": "11.6.0",
+  "version_string": "11.6.0-pure-rust-acadrust-0.6.9",
+  "src_hash": "d68df442454a69ace1ad9f8a84286b974d307afe5d1df7d516301064682b8919",
+  "release_tag": "v11.6.0",
+  "repo": "daugf2527/maiyulao-cad",
+  "targets": {
+    "linux-x86_64": {
+      "asset": "maiyulao-cad-v11.6.0-linux-x86_64.tar.gz",
+      "asset_sha256": "f735458bb5c5b9f8b88a8459936a29c6e70169a58fc261aad55842a547e4f4e3",
+      "binary_path_in_archive": "./maiyulao-cad",
+      "binary_sha256": "80d3eae69431f4a213e22706ae17ab5519f6d75d93a0a3eab22c64b9120888da",
+      "binary_bytes": 24806360
+    }
+  }
+}

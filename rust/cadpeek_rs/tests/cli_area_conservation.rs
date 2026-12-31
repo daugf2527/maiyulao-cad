@@ -3,30 +3,9 @@
 //! --bbox 闭环过滤采用包含关系 —— CLI 黑盒测试
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
-
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_NODING_BUDGET_MS / CADPEEK_XREF_ROOT）
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
-
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
 /// 断言成功退出并返回原始 stdout（--bbox 顺序无关性按字节比较）
 fn run_ok_stdout(args: &[&str]) -> Vec<u8> {
@@ -71,10 +50,6 @@ fn stage(tmp: &Path, rel: &str) -> PathBuf {
         .expect("create staging dir");
     std::fs::copy(public_fixture(rel), &dst).unwrap_or_else(|e| panic!("stage {rel}: {e}"));
     dst
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
 }
 
 const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
@@ -277,7 +252,7 @@ fn model_space_area_conserved_across_audit_measure_loops() {
 /// (样本, 以 inspect.bbox 为基准的比例过滤框 [fx0, fy0, fx1, fy1])
 const BBOX_CASES: [(&str, [f64; 4]); 4] = [
     ("mechanical_example-imperial.dwg", [0.0, 0.0, 0.6, 0.6]),
-    ("mechanical_example-imperial.dwg", [0.4, 0.3, 1.0, 1.0]),
+    ("mechanical_example-imperial.dwg", [0.0, 0.07, 1.0, 1.0]),
     ("map-of-uae.dwg", [0.1, 0.1, 0.7, 0.8]),
     ("sample_AC1018.dwg", [0.0, 0.0, 0.5, 1.0]),
 ];
@@ -472,4 +447,114 @@ fn bbox_loop_filter_uses_containment() {
         area_tol,
     );
     assert_outer_absent("A+B window", &ab, area_tol);
+}
+
+#[test]
+fn bbox_clips_both_legs_of_closed_two_vertex_polylines() {
+    let tmp = hermetic_tempdir();
+    let classic = |flags: u8, vertex_flags: u8| {
+        format!(
+            "0\nPOLYLINE\n8\n0\n66\n1\n70\n{flags}\n\
+             0\nVERTEX\n8\n0\n10\n0\n20\n0\n30\n0\n70\n{vertex_flags}\n\
+             0\nVERTEX\n8\n0\n10\n100\n20\n0\n30\n0\n70\n{vertex_flags}\n0\nSEQEND\n"
+        )
+    };
+    for (closed, legs) in [(0, 1.0), (1, 2.0)] {
+        let lw = format!(
+            "0\nLWPOLYLINE\n8\n0\n90\n2\n70\n{closed}\n10\n0\n20\n0\n10\n100\n20\n0\n"
+        );
+        for (kind, entity) in [
+            ("lw", lw),
+            ("2d", classic(closed, 0)),
+            ("3d", classic(closed | 8, 32)),
+        ] {
+            let name = format!("{kind}-{closed}.dxf");
+            let path = write_dxf(tmp.path(), &name, &entity);
+            let args = ["measure", path_str(&path), "--layout", "Model"];
+            let whole = run_json(&[&args[..], &["--json"]].concat());
+            assert_eq!(whole["total_linear_length"], 100.0 * legs, "{name}");
+            let bbox = "10,-10,90,10";
+            let clipped = parse_json(&args, &run_with_bbox(&args, bbox));
+            assert_eq!(clipped["total_net_area"], 0.0, "{name}");
+            let fast_args = [&args[..], &["--only", "lengths"]].concat();
+            let fast = parse_json(&fast_args, &run_with_bbox(&fast_args, bbox));
+            for result in [&clipped, &fast] {
+                assert_eq!(result["total_linear_length"], 80.0 * legs, "{name}");
+                assert_eq!(
+                    result["length_basis"]["by_reason"]["linear"]["length"],
+                    80.0 * legs,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn flat_world_bbox_measures_collinear_overlap_only() {
+    let tmp = hermetic_tempdir();
+    // Horizontal and vertical lines each cross one flat bbox; their intersection
+    // with the other bbox is a point, not a length. Include a closed retraced
+    // two-vertex polyline to count both clipped traversals.
+    let path = write_dxf(
+        tmp.path(),
+        "flat-bbox.dxf",
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n100\n21\n0\n\
+         0\nLINE\n8\n0\n10\n50\n20\n-50\n11\n50\n21\n50\n\
+         0\nLWPOLYLINE\n8\n0\n90\n2\n70\n1\n10\n100\n20\n0\n10\n0\n20\n0\n",
+    );
+    let args = ["measure", path_str(&path), "--layout", "Model", "--no-rotate"];
+    let fast_args = [&args[..], &["--only", "lengths"]].concat();
+    for (bbox, expected) in [
+        ("25,0,75,0", 150.0),
+        ("75,0,25,0", 150.0),
+        ("50,-25,50,25", 50.0),
+        ("50,0,50,0", 0.0),
+        ("-5,0,105,0", 300.0),
+        ("25,-10,75,10", 170.0),
+    ] {
+        for request in [&args[..], &fast_args[..]] {
+            let result = parse_json(request, &run_with_bbox(request, bbox));
+            assert_eq!(result["total_linear_length"], expected, "{bbox}");
+            assert_eq!(
+                result["length_basis"]["by_reason"]["linear"]["length"],
+                expected,
+                "{bbox}"
+            );
+        }
+    }
+}
+
+/// One region boundary reports one number in query, measure, measure --loops and audit (#280).
+#[test]
+fn region_net_area_agrees_across_verbs() {
+    let tmp = hermetic_tempdir();
+    let src = stage(tmp.path(), "sample_AC1018.dwg");
+    let f = path_str(&src);
+    let query = run_json(&["query", f, "--type", "REGION", "--json"]);
+    let [row] = arr(&query, "entities", "query") else {
+        panic!("one planar face is one row: {query}");
+    };
+    assert_eq!((row["handle_hex"].as_str(), row["sub_id"].as_str()), (Some("D69"), Some("face/0")));
+    assert_eq!(row["closed"].as_bool(), Some(true));
+    let area = num(row, "area", "query");
+    assert_close("query area", area, 22.66628968179059, 1e-9 * area);
+
+    let audit = run_json(&["audit", f, "--json"]);
+    let measure = run_json(&["measure", f, "--json"]);
+    let loops = run_json(&["measure", f, "--loops", "--limit", "0", "--json"]);
+    assert_area_conserved("REGION", &audit, &measure, &loops);
+    let net = num(&measure, "total_net_area", "measure");
+    assert_close("measure net", net, 468115.984879, 1e-9 * net);
+    for v in [&audit, &measure, &loops] {
+        assert_eq!(v["area_certainty"], "exact");
+    }
+    let of_region = |v: &Value, key| {
+        let rows = arr(v, key, key).iter().filter(|l| l["source"] == "region").cloned();
+        rows.collect::<Vec<_>>()
+    };
+    let (listed, top) = (of_region(&loops, "loops"), of_region(&audit, "top_loops"));
+    assert_eq!((listed.len(), top.len()), (1, 1));
+    assert_area_r2_vs_sig12("measure --loops", num(&top[0], "area_cad", "audit"), num(&listed[0], "area", "loops"));
+    assert_close("loop area", num(&listed[0], "area", "loops"), area, 1e-9 * area);
 }

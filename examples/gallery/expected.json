@@ -1,0 +1,263 @@
+[
+  {
+    "name": "a3-title-sheet",
+    "files": [
+      "a3-title-sheet-model.dxf",
+      "a3-title-sheet.dxf"
+    ],
+    "facts": {
+      "sheet_size": "420x297",
+      "frame_size": "390x277",
+      "zones": "8x6",
+      "viewport_scale": "1:100",
+      "attribute_tags": "PROJECT,TITLE,DWG_NO,SCALE,DATE,REV,DRAWN,CHECKED",
+      "revisions": 2,
+      "columns": 12,
+      "grid_tags": 7
+    }
+  },
+  {
+    "name": "bolted-plate",
+    "files": [
+      "bolted-plate.dxf"
+    ],
+    "facts": {
+      "hole_count": 15,
+      "hole_types": "4xA 6xB 1xC 4xD",
+      "plate_area_mm2": 38345.06,
+      "plate_area_minus_holes_mm2": 36276.04,
+      "min_ligament_mm": 13.75,
+      "mass_kg_steel": 3.42
+    }
+  },
+  {
+    "name": "door-window-schedule",
+    "files": [
+      "door-window-schedule.dxf"
+    ],
+    "facts": {
+      "door_types": 3,
+      "window_types": 3,
+      "doors_total": 7,
+      "windows_total": 8,
+      "door_area_m2": 14.52,
+      "window_area_m2": 15.57,
+      "clear_glazing_m2": 13.13,
+      "elevations_inserted": 6
+    }
+  },
+  {
+    "name": "floor-plan-two-bedroom",
+    "files": [
+      "floor-plan-two-bedroom.dxf"
+    ],
+    "facts": {
+      "rooms": 5,
+      "master_bedroom_m2": 16.29,
+      "bedroom2_m2": 13.48,
+      "living_dining_m2": 33.29,
+      "kitchen_m2": 11.61,
+      "bathroom_m2": 8.8,
+      "net_area_m2": 83.47,
+      "gross_area_m2": 95.39,
+      "doors": 5,
+      "windows": 5
+    }
+  },
+  {
+    "name": "parking-lot",
+    "files": [
+      "parking-lot.dxf"
+    ],
+    "facts": {
+      "rows": 4,
+      "bays_per_row": "18/19/19/19",
+      "standard_bays": 69,
+      "accessible_bays": 6,
+      "accessible_required": 3,
+      "total_bays": 75,
+      "landscape_islands": 1,
+      "paved_area_m2": 1977,
+      "planted_area_m2": 607,
+      "paved_m2_per_bay": 26.4
+    }
+  },
+  {
+    "name": "pipe-layout",
+    "files": [
+      "pipe-layout.dxf"
+    ],
+    "facts": {
+      "cw_length_m": 25.1,
+      "hw_length_m": 17.4,
+      "dr_length_m": 22.4,
+      "runs": 10,
+      "elbows": 7,
+      "tees": 7,
+      "valves": 4
+    }
+  },
+  {
+    "name": "quantity-takeoff",
+    "files": [
+      "quantity-takeoff.dxf"
+    ],
+    "facts": {
+      "room_count": 8,
+      "slab_gross_m2": 100.8,
+      "slab_net_m2": 100.08,
+      "slab_perimeter_m": 40.8,
+      "rooms_total_m2": 89.66,
+      "walls_and_edge_m2": 11.14,
+      "tile_m2": 27,
+      "timber_m2": 52.56,
+      "vinyl_m2": 9.38,
+      "skirting_total_m": 105.6,
+      "living_m2": 25.65,
+      "bath_m2": 12.42,
+      "schedule_mismatches": 0
+    }
+  },
+  {
+    "name": "revise-drawing",
+    "files": [
+      "revise-drawing-source.dxf",
+      "revise-drawing.dxf"
+    ],
+    "facts": {
+      "handles_changed": 9,
+      "handles_added": 2,
+      "changes_count": 11,
+      "door_x_before": 900,
+      "door_x_after": 1500,
+      "offset_dim_before": 700,
+      "offset_dim_after": 1300,
+      "opening_width": 900,
+      "south_wall_length": 3300
+    }
+  },
+  {
+    "name": "road-cross-section",
+    "files": [
+      "road-cross-section.dxf"
+    ],
+    "facts": {
+      "total_width_mm": 11300,
+      "carriageway_width_mm": 7000,
+      "edge_drop_mm": 87.5,
+      "wearing_course_mm": 40,
+      "binder_course_mm": 60,
+      "base_mm": 200,
+      "subbase_mm": 250,
+      "pavement_total_mm": 550,
+      "asphalt_m3_per_m": 0.7,
+      "edge_rl": "99.912",
+      "footpath_back_rl": "100.103"
+    }
+  },
+  {
+    "name": "sheet-metal-bracket",
+    "files": [
+      "sheet-metal-bracket.dxf"
+    ],
+    "facts": {
+      "thickness": 2,
+      "inside_radius": 2,
+      "k_factor": 0.44,
+      "bend_allowance": 4.524,
+      "bend_deduction": 3.476,
+      "flat_length": 96.524,
+      "flat_area_mm2": 4712.317,
+      "flat_hole_count": 4
+    }
+  },
+  {
+    "name": "single-line-diagram",
+    "files": [
+      "single-line-diagram.dxf"
+    ],
+    "facts": {
+      "circuit_count": 11,
+      "total_rated_current_a": 212,
+      "main_breaker_a": 63,
+      "connected_load_kw": 28.5,
+      "l1_current_a": 42,
+      "l2_current_a": 40.3,
+      "l3_current_a": 41.6
+    }
+  },
+  {
+    "name": "spur-gear",
+    "files": [
+      "spur-gear.dxf"
+    ],
+    "facts": {
+      "module": 3,
+      "teeth": 24,
+      "pressure_angle_deg": 20,
+      "pitch_diameter": 72,
+      "tip_diameter": 78,
+      "root_diameter": 64.5,
+      "base_diameter": 67.658,
+      "outline_area_mm2": 3994
+    }
+  },
+  {
+    "name": "stair-plan",
+    "files": [
+      "stair-plan.dxf"
+    ],
+    "facts": {
+      "floor_height": 3000,
+      "risers": 18,
+      "riser_height": 166.67,
+      "tread_count": 16,
+      "going": 290,
+      "flight_length": 2320,
+      "landing_depth": 1300,
+      "comfort_2r_plus_g": 623.3
+    }
+  },
+  {
+    "name": "stepped-shaft",
+    "files": [
+      "stepped-shaft.dxf"
+    ],
+    "facts": {
+      "total_length": 220,
+      "step_count": 6,
+      "shoulder_count": 5,
+      "max_diameter": 50,
+      "section_area_mm2": 1200.29,
+      "volume_cm3": 210
+    }
+  },
+  {
+    "name": "survey-grid",
+    "files": [
+      "survey-grid.dxf"
+    ],
+    "facts": {
+      "points": 19,
+      "boundary_area_m2": 1968.797,
+      "boundary_perimeter_m": 169.665,
+      "computed_area_m2": 1968.798,
+      "lowest_rl": 100.5,
+      "highest_rl": 102.615
+    }
+  },
+  {
+    "name": "symbol-library",
+    "files": [
+      "symbol-library.dxf"
+    ],
+    "facts": {
+      "block_names": "NORTH_ARROW,SECTION_MARK,LEVEL_MARK,GRID_BUBBLE,REV_TAG,DETAIL_CALLOUT",
+      "block_count": 6,
+      "sample_inserts": 6,
+      "attribute_tags": 9,
+      "legend_rows": 9,
+      "grid": "3x2"
+    }
+  }
+]

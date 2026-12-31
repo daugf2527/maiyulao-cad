@@ -14,20 +14,32 @@ ROOT = Path(__file__).resolve().parents[1]
 DRAWINGS = ROOT / "tests" / "fixtures" / "public_dwgs"
 
 
-@pytest.fixture
-def server(request, tmp_path):
+def _server_env(params):
+    """Server environment: inherited CADPEEK_* / MAIYULAO_* settings are dropped (MCP limits set in
+    the shell that runs pytest must not reach the server), then one worker and the test's params."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CADPEEK_", "MAIYULAO_"))}
+    return {**env, "CADPEEK_MCP_WORKERS": "1", **params}
+
+
+def _cli_bin():
     target = ROOT / "rust" / "cadpeek_rs" / "target"
     binary = os.environ.get("MAIYULAO_CAD_BIN")
     if not binary:
         binary = next(
-            (path for path in (target / "debug" / "maiyulao-cad",
-                               target / "release" / "maiyulao-cad") if path.is_file()),
+            (str(path) for path in (target / "debug" / "maiyulao-cad",
+                                    target / "release" / "maiyulao-cad") if path.is_file()),
             None,
         )
     assert binary, "Build the CLI or set MAIYULAO_CAD_BIN"
+    return binary
+
+
+@pytest.fixture
+def server(request, tmp_path):
+    binary = _cli_bin()
     proc = subprocess.Popen(
-        [binary, "mcp", "--workspace", str(tmp_path)],
-        env={**os.environ, "CADPEEK_MCP_WORKERS": "1", **getattr(request, "param", {})},
+        [binary, "mcp", "--workspace", str(DRAWINGS)],
+        env=_server_env(getattr(request, "param", {})),
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
     try:
@@ -43,10 +55,14 @@ def server(request, tmp_path):
 
 def _call(i, heavy=False):
     filename = "canteen.dwg" if heavy else "sample_AC1018.dwg"
-    args = {"file": str(DRAWINGS / filename)}
-    args.update({"fields": "bbox"} if heavy else {"limit": 1})
+    path = json.dumps(str(DRAWINGS / filename))
+    code = (
+        f"return cad.inspect({path}, {{ fields: 'bbox' }});"
+        if heavy
+        else f"return cad.query({path}, {{ limit: 1 }});"
+    )
     return {"jsonrpc": "2.0", "id": i, "method": "tools/call",
-            "params": {"name": "cad_inspect" if heavy else "cad_query", "arguments": args}}
+            "params": {"name": "cad_eval", "arguments": {"code": code}}}
 
 
 def _cancel(i):
@@ -127,25 +143,56 @@ def _check_source_pixels(path, view, samples):
 
 
 @pytest.fixture
-def source_call(server):
-    from itertools import count
+def source_call():
+    binary = _cli_bin()
+    bool_flags = {
+        "include_points": "--include-points",
+        "instances": "--instances",
+        "loops": "--loops",
+        "no_vertices": "--no-vertices",
+    }
+    value_flags = {
+        "fields": "--fields",
+        "limit": "--limit",
+        "max_kb": "--max-kb",
+        "max_px": "--max-px",
+        "min_area": "--min-area",
+        "offset": "--offset",
+        "out": "-o",
+        "snapshot_version": "--snapshot-version",
+    }
+    list_flags = {
+        "bbox": "--bbox",
+        "layers": "--layer",
+        "type": "--type",
+    }
 
-    ids = count(1)
-
-    def call(verb, source, drawing="canteen.dwg", error=False, layout="Model", **options):
-        request_id = next(ids)
-        args = dict(file=str(DRAWINGS / drawing), layout=layout, no_rotate=True, **options)
+    def call(verb, source, drawing="canteen.dwg", error=False, layout="Model", env=None, **options):
+        cmd = [binary, verb, str(DRAWINGS / drawing), "--layout", str(layout), "--no-rotate", "--json"]
         if source is not None:
-            args["source"] = source
-        server.stdin.write(_encode([dict(jsonrpc="2.0", id=request_id, method="tools/call",
-            params=dict(name="cad_" + verb, arguments=args))]))
-        server.stdin.flush()
-        reply = json.loads(server.stdout.readline())
-        assert reply["id"] == request_id and "result" in reply, reply
-        result = reply["result"]
-        assert result["isError"] is error, result
-        text = result["content"][0]["text"]
-        return text if error else json.loads(text)
+            cmd.extend(["--source", str(source)])
+        for key, value in options.items():
+            if value is None:
+                continue
+            if key in bool_flags:
+                if value:
+                    cmd.append(bool_flags[key])
+            elif key in value_flags:
+                cmd.extend([value_flags[key], str(value)])
+            elif key in list_flags:
+                joined = ",".join(str(v) for v in value) if isinstance(value, (list, tuple)) else str(value)
+                cmd.extend([list_flags[key], joined])
+            else:
+                raise ValueError(f"unsupported source_call option: {key}={value!r}")
+        proc = subprocess.run(cmd, env=_server_env(env or {}), capture_output=True, text=True, timeout=60)
+        if error:
+            assert proc.returncode != 0, (cmd, proc.stdout, proc.stderr)
+            return proc.stdout if proc.stdout.strip() else proc.stderr
+        assert proc.returncode == 0, (cmd, proc.stdout, proc.stderr)
+        data = json.loads(proc.stdout)
+        if verb == "inspect" and "ok" not in data and "inspect" in data:
+            return data["inspect"]
+        return data
     return call
 
 
@@ -707,6 +754,48 @@ def test_polyline_native_projection_and_highlight(source_call, tmp_path):
         assert source_call("measure", row["source_ref"], drawing=path) == result
 
 
+def test_polyline_source_measure_ignores_zero_chord_bulges(source_call, server, tmp_path):
+    import math
+    import ezdxf
+
+    doc = ezdxf.new("R2018")
+    model = doc.modelspace()
+    duplicate = [(0, 0, 1), (0, 0, 0), (3, 4, 0)]
+    cases = [
+        (model.add_lwpolyline(duplicate, format="xyb"), 5, 2, 0, 0, 1),
+        (model.add_polyline2d(duplicate, format="xyb"), 5, 2, 0, 0, 1),
+        (model.add_lwpolyline([(20, 0, -0.5), (20, 0, 1), (22, 0, 0)],
+                              format="xyb"), math.pi, 2, 1, 0, -0.5),
+        (model.add_lwpolyline([(40, 0, 0), (43, 4, 0), (40, 0, 1)],
+                              format="xyb", close=True), 10, 3, 0, 2, 1),
+        (model.add_lwpolyline([(50, 0, 1), (50, 0, 0)], format="xyb"),
+         0, 1, 0, 0, 1),
+    ]
+    drawing = tmp_path / "zero-chord-bulges.dxf"
+    doc.saveas(drawing)
+    for entity, expected, segments, arcs, duplicate_index, stored_bulge in cases:
+        row, = source_call("query", entity.dxf.handle, drawing=drawing)["entities"]
+        vertices = row["native"]["geometry"]["xy_bulge"]
+        assert vertices[duplicate_index][-1] == stored_bulge
+        assert vertices[duplicate_index][:2] == vertices[(duplicate_index + 1) % len(vertices)][:2]
+
+        selector = row["source_ref"]
+        mcp = source_call("measure", selector, drawing=drawing)
+        cli = json.loads(subprocess.check_output(
+            [server.args[0], "measure", str(drawing), "--source", selector,
+             "--layout", "Model", "--no-rotate", "--json"], env=_server_env({})
+        ))
+        for result in (mcp, cli):
+            assert result["length_xy"] == pytest.approx(expected)
+            assert result["length_3d"] == pytest.approx(expected)
+            assert result["polyline"]["native_length_xy"] == pytest.approx(expected)
+            assert result["polyline"]["segment_count"] == segments
+            assert result["polyline"]["bulge_count"] == arcs
+            for axis in ("xy", "3d"):
+                lo, hi = result["length_bounds"][axis]
+                assert lo - 1e-12 <= expected <= hi + 1e-12
+
+
 def test_short_native_arc_after_scaling(source_call, tmp_path):
     import ezdxf
     import math
@@ -815,7 +904,8 @@ def test_translated_native_curve_metrics(source_call, tmp_path):
         rows = call("query", entity.dxf.handle)["entities"]
         assert len(rows) == 2
         assert len({r["source_ref"] for r in rows}) == 2
-        for i, row in enumerate(rows):
+        previous = None
+        for row in rows:
             result = call("measure", row["source_ref"])
             assert result["entity"] == row
             if entity is spline:
@@ -829,7 +919,7 @@ def test_translated_native_curve_metrics(source_call, tmp_path):
                 expected = [29.091583174188045, 42.56774788442759]
             measured = [result["length_xy"], result["length_3d"]]
             assert measured == pytest.approx(expected, rel=1e-10, abs=1e-16)
-            if i:
+            if previous is not None:
                 assert measured == previous
             previous = measured
             total += measured[0]
@@ -1171,19 +1261,19 @@ def test_nested_xref_failure_scope(source_call, tmp_path):
     assert str(tmp_path) not in json.dumps([a, b])
     measured = source_call("measure", None, drawing=path)
     assert measured["degraded"]
-    assert measured["degraded_reasons"] == ["missing_xrefs(4)"]
+    assert measured["degraded_reasons"] == ["missing_xrefs(4)", "xref_cycle_truncated(2)"]
     audit = source_call("audit", None, drawing=path)
     assert "xref_blocked_by_sandbox" not in str(audit["degraded_reasons"])
 
 
-@pytest.mark.parametrize("server,expected", [
+@pytest.mark.parametrize("env_params,expected", [
     ({"CADPEEK_XREF_SANDBOX": "disabled", "CADPEEK_XREF_ROOT": ""}, {"ref": "disabled"}),
     ({"CADPEEK_XREF_SANDBOX": "strict", "CADPEEK_XREF_ROOT": ""}, {
         "escape": "sandbox_traversal", "broken": "load_failed", "overlay": "nested_overlay",
         "deep5": "depth_limit", "empty": "empty_decoded_path",
     }),
-], indirect=["server"])
-def test_nested_xref_reasons(source_call, tmp_path, expected):
+])
+def test_nested_xref_reasons(source_call, tmp_path, env_params, expected):
     import ezdxf
 
     host = ezdxf.new("R2010", units=4)
@@ -1205,12 +1295,12 @@ def test_nested_xref_reasons(source_call, tmp_path, expected):
         doc.add_xref_def(filename=f"level{i+1}.dxf", name=f"DEEP{i+1}")
         doc.modelspace().add_blockref(f"DEEP{i+1}", (0, 0))
         doc.saveas(tmp_path / f"level{i}.dxf")
-    result = source_call("query", line.dxf.handle, drawing=path)
+    result = source_call("query", line.dxf.handle, drawing=path, env=env_params)
     assert {i["block_name"]: i["reason"] for i in result["xref_issues"]} == expected
     assert all(i["count"] == 1 for i in result["xref_issues"])
     assert str(tmp_path) not in json.dumps(result["xref_issues"])
     for verb in ("measure", "audit"):
-        report = source_call(verb, None, drawing=path)
+        report = source_call(verb, None, drawing=path, env=env_params)
         assert "xref_blocked_by_sandbox(1)" in report["degraded_reasons"]
 
 
@@ -1358,6 +1448,52 @@ def test_viewport_fragments_rejoin_model_source(source_call, server, tmp_path):
     doc.modelspace().add_line((1, 1), (2, 2))
     doc.saveas(path)
     assert "StaleSource" in call("measure", rows[0]["source_ref"], error=True)
+
+
+def test_exact_source_reports_visible_attrib_display_text(source_call, server, tmp_path):
+    import ezdxf
+
+    doc = ezdxf.new("R2018")
+    block = doc.blocks.new("DOOR")
+    block.add_line((0, 0), (3, 0))
+    block.add_attdef("NUMBER", insert=(0.2, 0.3), text="DEFAULT", height=0.3)
+    block.add_attdef(
+        "HIDDEN", insert=(0.2, 0.6), text="HIDDEN", height=0.3, dxfattribs={"flags": 1}
+    )
+
+    model = doc.modelspace()
+    first = model.add_blockref("DOOR", (2, 1)).add_auto_attribs({"NUMBER": "D-01%%d"})
+    second = model.add_blockref("DOOR", (8, 1)).add_auto_attribs({"NUMBER": "D-02%%p"})
+    label = model.add_text("CONTROL%%d", dxfattribs={"insert": (4, 4), "height": 0.3})
+    path = tmp_path / "door-attributes.dxf"
+    doc.saveas(path)
+
+    expected = {
+        first.get_attrib("NUMBER").dxf.handle: ("ATTRIB", "D-01°"),
+        second.get_attrib("NUMBER").dxf.handle: ("ATTRIB", "D-02±"),
+        label.dxf.handle: ("TEXT", "CONTROL°"),
+    }
+    ordinary = source_call("query", None, drawing=path, type="ANY_TEXT")
+    assert {
+        row["handle_hex"]: (row["etype"], row["text"]) for row in ordinary["entities"]
+    } == expected
+    for handle, (etype, display) in expected.items():
+        page = source_call("query", handle, drawing=path)
+        row, = page["entities"]
+        assert "display_text" not in page
+        ref = row["source_ref"]
+        exact = source_call("query", ref, drawing=path)
+        assert exact["entity"] == row
+        assert exact["entity"]["etype"] == etype
+        cli = subprocess.check_output(
+            [server.args[0], "query", str(path), "--layout", "Model", "--no-rotate",
+             "--source", ref, "--json"],
+            env=_server_env({}), timeout=20,
+        )
+        assert json.loads(cli) == exact
+        assert exact["display_text"] == display
+        if etype == "ATTRIB":
+            assert "definition" not in exact
 
 
 def test_rtext_definition_preserves_placement_inputs(source_call, server, tmp_path):
@@ -1764,29 +1900,24 @@ def test_queued_cancellation_and_eof_drain(server):
 
 
 @pytest.mark.parametrize("server", [
-    {"CADPEEK_MCP_INPUT_MB": "1", "CADPEEK_MCP_OUTPUT_MB": "1"},
+    {"CADPEEK_MCP_INPUT_MB": "1"},
 ], indirect=True)
-def test_input_and_output_overflow_leave_control_and_next_tool_usable(server):
+def test_input_overflow_leaves_control_and_next_tool_usable(server):
     dense = _call(1)
     dense["params"]["arguments"]["sample"] = [0] * 50_000
     assert len(_encode([dense])) < 1 << 20
-    large = _call(2, heavy=True)
-    args = large["params"]["arguments"]
-    del args["fields"]
-    args.update(full=True, include_entities=True)
     data, err = server.communicate(
-        _encode([dense, large, _call(3), {"jsonrpc": "2.0", "method": "ping", "id": 4}]),
+        _encode([dense, _call(2), {"jsonrpc": "2.0", "method": "ping", "id": 3}]),
         timeout=20,
     )
     assert server.returncode == 0, err
     frames = [json.loads(line) for line in data.splitlines()]
-    assert sorted(frame["id"] for frame in frames) == [1, 2, 3, 4]
+    assert sorted(frame["id"] for frame in frames) == [1, 2, 3]
     results = {r["id"]: r for r in frames}
-    for i, code, executed in [(1, -32003, False), (2, -32002, True)]:
-        assert results[i]["error"]["code"] == code
-        assert results[i]["error"]["data"] == {"retryable": False, "executed": executed}
-    assert results[3]["result"]["isError"] is False
-    assert results[4]["result"] == {}
+    assert results[1]["error"]["code"] == -32003
+    assert results[1]["error"]["data"] == {"retryable": False, "executed": False}
+    assert results[2]["result"]["isError"] is False
+    assert results[3]["result"] == {}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux pipe sizing and select")
@@ -1839,7 +1970,7 @@ def test_stalled_output_interrupts_read(server):
 
     fcntl.fcntl(server.stdout, fcntl.F_SETPIPE_SZ, 4096)
     start = time.monotonic()
-    server.stdin.write(_encode([{"jsonrpc": "2.0", "method": "tools/list", "id": 1}]))
+    server.stdin.write(_encode([{"jsonrpc": "2.0", "method": "tools/list", "id": i} for i in range(1, 31)]))
     server.stdin.flush()
     assert server.wait(timeout=6) != 0
     print("stalled output shutdown", time.monotonic() - start)

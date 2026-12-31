@@ -4,12 +4,9 @@
 //! 3. Embedded `OLE2FRAME` Excel (`.xlsx` ZIP OOXML + OLE2 CFB `Package` / BIFF8 `.xls`) extractor
 
 use crate::rich_ir::raster_vpclip::{decode_raster_image_from_bytes, DecodedRasterImage};
-use crate::{
-    build_layer_states, resolve_active_layout, rot_xy, GridTableItem, LayerState, NativeTableItem,
-    TextItem,
-};
+use crate::{rot_xy, GridTableItem, LayerState, NativeTableItem, TextItem};
 use acadrust::entities::{OleObjectType, OlePresentation};
-use acadrust::{CadDocument, Entity, EntityType};
+use acadrust::{CadDocument, EntityType, Handle};
 use calamine::{Data, DataRef, Dimensions, Reader, SheetVisible, Xls, XlsOptions, Xlsb, Xlsx};
 use quick_xml::events::Event as XmlEvent;
 use quick_xml::Reader as XmlReader;
@@ -45,37 +42,192 @@ pub struct DiagonalHeaderInfo {
     pub formatted: String,
 }
 
-/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell.
+#[inline]
+fn table_eligible_for_diagonal_header(table: &GridTableItem) -> bool {
+    if table.row_count < 2 || table.col_count < 2 {
+        return false;
+    }
+    let [tx0, ty0, tx1, ty1] = table.bbox;
+    let tw = (tx1 - tx0).abs();
+    let th = (ty1 - ty0).abs();
+    tw >= 1e-12 && th >= 1e-12
+}
+
+fn infer_layout_name_from_ents(doc: &CadDocument, ents: &[&EntityType]) -> String {
+    let layouts = crate::collect_layouts(doc);
+    for ent in ents.iter().take(16) {
+        let owner = ent.common().owner_handle;
+        if let Some((name, _)) = layouts.iter().find(|(_, br_h)| *br_h == owner) {
+            return name.clone();
+        }
+        let h = ent.common().handle;
+        for (name, br_h) in &layouts {
+            if let Some(br) = doc.block_records.iter().find(|b| b.handle == *br_h) {
+                if br.entity_handles.contains(&h) {
+                    return name.clone();
+                }
+            }
+        }
+    }
+    "auto".to_string()
+}
+
+/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell
+/// directly from a [`crate::scene_ir::NormalizedScene`] via `scene.entity_rtree` in `O(log N)`.
 ///
-/// Scans non-orthogonal `LINE` / `LWPOLYLINE` / `POLYLINE2D` segments (including nested `INSERT`
-/// blocks) inside the table's top-left cell, classifies texts inside `(0, 0)` by signed cross
-/// product against 1 or 2 diagonal lines, and returns `Some(DiagonalHeaderInfo)` when split.
-pub fn detect_diagonal_headers_rs(
-    doc: &CadDocument,
-    ents: &[&EntityType],
+/// `(do_rot, cos_a, sin_a)` describes the rotation applied to `table.bbox` and `texts`
+/// relative to WCS; when `scene.ucs_deg` differs from the caller's rotation, the query box
+/// is inverse-rotated into `scene` space and matched segments are rotated back into the
+/// caller's table coordinate frame with zero coordinate drift.
+pub fn detect_diagonal_headers_from_scene(
+    scene: &crate::scene_ir::NormalizedScene,
     table: &GridTableItem,
     texts: &[TextItem],
     do_rot: bool,
     cos_a: f64,
     sin_a: f64,
 ) -> Option<DiagonalHeaderInfo> {
-    let layer_states = build_layer_states(doc);
-    detect_diagonal_headers_with_layers(
-        doc,
-        ents,
-        &layer_states,
-        table,
-        texts,
-        do_rot,
-        cos_a,
-        sin_a,
-    )
+    if !table_eligible_for_diagonal_header(table) {
+        return None;
+    }
+    let [tx0, ty0, tx1, ty1] = table.bbox;
+    let tw = (tx1 - tx0).abs();
+    let th = (ty1 - ty0).abs();
+    let pad = tw.min(th) * 0.03;
+    let clip = (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad);
+
+    let (s_cos, s_sin) = if scene.ucs_deg.abs() > 1.0 {
+        let rad = -scene.ucs_deg.to_radians();
+        (rad.cos(), rad.sin())
+    } else {
+        (1.0, 0.0)
+    };
+    let (t_cos, t_sin) = if do_rot { (cos_a, sin_a) } else { (1.0, 0.0) };
+    // Relative rotation mapping scene coordinates -> caller table frame: p_target = R(delta) * p_scene.
+    let d_cos = t_cos * s_cos + t_sin * s_sin;
+    let d_sin = t_sin * s_cos - t_cos * s_sin;
+    let need_rel_rot = (d_cos - 1.0).abs() > 1e-6 || d_sin.abs() > 1e-6;
+
+    let (qmin_x, qmin_y, qmax_x, qmax_y) = if need_rel_rot {
+        let corners = [
+            rot_xy(clip.0, clip.1, d_cos, -d_sin),
+            rot_xy(clip.2, clip.1, d_cos, -d_sin),
+            rot_xy(clip.2, clip.3, d_cos, -d_sin),
+            rot_xy(clip.0, clip.3, d_cos, -d_sin),
+        ];
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for (cx, cy) in corners {
+            x0 = x0.min(cx);
+            y0 = y0.min(cy);
+            x1 = x1.max(cx);
+            y1 = y1.max(cy);
+        }
+        (x0, y0, x1, y1)
+    } else {
+        clip
+    };
+
+    if !qmin_x.is_finite() || !qmin_y.is_finite() || !qmax_x.is_finite() || !qmax_y.is_finite() {
+        return None;
+    }
+
+    let query_env = rstar::AABB::from_corners([qmin_x, qmin_y], [qmax_x, qmax_y]);
+    let mut hit_indices: Vec<usize> = scene
+        .entity_rtree
+        .locate_in_envelope_intersecting(query_env)
+        .map(|h| h.data)
+        .collect();
+    if hit_indices.is_empty() {
+        return None;
+    }
+    hit_indices.sort_unstable();
+
+    let xf = |pt: [f64; 2]| -> (f64, f64) {
+        if need_rel_rot {
+            rot_xy(pt[0], pt[1], d_cos, d_sin)
+        } else {
+            (pt[0], pt[1])
+        }
+    };
+
+    let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    let push_if_inside = |segs: &mut Vec<((f64, f64), (f64, f64))>, p0: (f64, f64), p1: (f64, f64)| {
+        if segs.len() >= 16_384 {
+            return;
+        }
+        let smin_x = p0.0.min(p1.0);
+        let smin_y = p0.1.min(p1.1);
+        let smax_x = p0.0.max(p1.0);
+        let smax_y = p0.1.max(p1.1);
+        if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
+            return;
+        }
+        segs.push((p0, p1));
+    };
+
+    for idx in hit_indices {
+        if segs.len() >= 16_384 {
+            break;
+        }
+        let Some(ent) = scene.entities.get(idx) else {
+            continue;
+        };
+        if ent.occluded_by_wipeout {
+            continue;
+        }
+        match ent.etype.as_str() {
+            "LINE" => {
+                if ent.points.len() >= 2 {
+                    push_if_inside(&mut segs, xf(ent.points[0]), xf(ent.points[1]));
+                }
+            }
+            "LWPOLYLINE" | "POLYLINE2D" => {
+                if let Some(curve_segs) = ent.curve_segments.as_deref() {
+                    for seg in curve_segs {
+                        match seg {
+                            crate::scene_ir::PolyCurveSeg::Line(p0, p1) => {
+                                push_if_inside(&mut segs, xf(*p0), xf(*p1));
+                            }
+                            crate::scene_ir::PolyCurveSeg::Shallow(arc, [p0, p1])
+                                if arc.sweep.abs() <= 0.2 =>
+                            {
+                                push_if_inside(&mut segs, xf(*p0), xf(*p1));
+                            }
+                            crate::scene_ir::PolyCurveSeg::Arc(_)
+                            | crate::scene_ir::PolyCurveSeg::Shallow(_, _) => {}
+                        }
+                    }
+                } else if ent.points.len() >= 2 {
+                    for win in ent.points.windows(2) {
+                        push_if_inside(&mut segs, xf(win[0]), xf(win[1]));
+                    }
+                    if ent.closed && ent.points.len() >= 3 {
+                        if let (Some(&first), Some(&last)) = (ent.points.first(), ent.points.last())
+                        {
+                            push_if_inside(&mut segs, xf(last), xf(first));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if segs.is_empty() {
+        return None;
+    }
+
+    let cell_bbox = infer_corner_cell_bbox(table, &segs);
+    detect_diagonal_header_from_segments(table, cell_bbox, &segs, texts)
 }
 
-/// Batch variant of [`detect_diagonal_headers_rs`] scanning all `GridTableItem`s on a sheet.
-pub fn detect_all_diagonal_headers_rs(
-    doc: &CadDocument,
-    ents: &[&EntityType],
+/// Batch variant of [`detect_diagonal_headers_from_scene`] scanning all `GridTableItem`s
+/// against `scene.entity_rtree` in `O(T log N)`.
+pub fn detect_all_diagonal_headers_from_scene(
+    scene: &crate::scene_ir::NormalizedScene,
     tables: &[GridTableItem],
     texts: &[TextItem],
     do_rot: bool,
@@ -85,23 +237,60 @@ pub fn detect_all_diagonal_headers_rs(
     if tables.is_empty() {
         return Vec::new();
     }
-    let layer_states = build_layer_states(doc);
     let mut out = Vec::new();
     for (idx, tbl) in tables.iter().enumerate() {
-        if let Some(info) = detect_diagonal_headers_with_layers(
-            doc,
-            ents,
-            &layer_states,
-            tbl,
-            texts,
-            do_rot,
-            cos_a,
-            sin_a,
-        ) {
+        if let Some(info) =
+            detect_diagonal_headers_from_scene(scene, tbl, texts, do_rot, cos_a, sin_a)
+        {
             out.push((idx, info));
         }
     }
     out
+}
+
+/// Detect diagonal split headers (`斜线表头`) inside a `GridTableItem`'s `(0, 0)` corner cell.
+///
+/// Builds a single [`crate::scene_ir::NormalizedScene`] and queries `scene.entity_rtree` in
+/// `O(log N)` (honoring `XCLIP`, `WIPEOUT`, unbounded `MINSERT`, and full 3D `Mat4` projection).
+pub fn detect_diagonal_headers_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    table: &GridTableItem,
+    texts: &[TextItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Option<DiagonalHeaderInfo> {
+    if ents.is_empty() || !table_eligible_for_diagonal_header(table) {
+        return None;
+    }
+    let layout_name = infer_layout_name_from_ents(doc, ents);
+    let scene = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name).ok()?;
+    detect_diagonal_headers_from_scene(&scene, table, texts, do_rot, cos_a, sin_a)
+}
+
+/// Batch variant of [`detect_diagonal_headers_rs`] scanning all `GridTableItem`s on a sheet.
+///
+/// Builds the [`crate::scene_ir::NormalizedScene`] once for all tables instead of re-walking
+/// the full entity DAG per table (`O(N + T log N)` instead of `O(T * N)`).
+pub fn detect_all_diagonal_headers_rs(
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    tables: &[GridTableItem],
+    texts: &[TextItem],
+    do_rot: bool,
+    cos_a: f64,
+    sin_a: f64,
+) -> Vec<(usize, DiagonalHeaderInfo)> {
+    if tables.is_empty() || ents.is_empty() || !tables.iter().any(table_eligible_for_diagonal_header)
+    {
+        return Vec::new();
+    }
+    let layout_name = infer_layout_name_from_ents(doc, ents);
+    let Ok(scene) = crate::doc_loader::request_or_build_unrotated_scene(doc, &layout_name) else {
+        return Vec::new();
+    };
+    detect_all_diagonal_headers_from_scene(&scene, tables, texts, do_rot, cos_a, sin_a)
 }
 
 /// Core segment-based diagonal header detector (testable without a full `CadDocument`).
@@ -266,55 +455,6 @@ pub fn detect_diagonal_header_from_segments(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn detect_diagonal_headers_with_layers(
-    doc: &CadDocument,
-    ents: &[&EntityType],
-    layer_states: &HashMap<String, LayerState>,
-    table: &GridTableItem,
-    texts: &[TextItem],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-) -> Option<DiagonalHeaderInfo> {
-    if table.row_count < 2 || table.col_count < 2 {
-        return None;
-    }
-    let [tx0, ty0, tx1, ty1] = table.bbox;
-    let tw = (tx1 - tx0).abs();
-    let th = (ty1 - ty0).abs();
-    if tw < 1e-12 || th < 1e-12 {
-        return None;
-    }
-
-    let pad = tw.min(th) * 0.03;
-    let mut segs = Vec::new();
-    let mut stack = Vec::new();
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for &e in ents {
-        collect_segments_in_bbox(
-            doc,
-            e,
-            layer_states,
-            "",
-            id_mat,
-            do_rot,
-            cos_a,
-            sin_a,
-            0,
-            &mut stack,
-            (tx0 - pad, ty0 - pad, tx1 + pad, ty1 + pad),
-            &mut segs,
-        );
-    }
-    if segs.is_empty() {
-        return None;
-    }
-
-    let cell_bbox = infer_corner_cell_bbox(table, &segs);
-    detect_diagonal_header_from_segments(table, cell_bbox, &segs, texts)
-}
-
 fn infer_corner_cell_bbox(
     table: &GridTableItem,
     segs: &[((f64, f64), (f64, f64))],
@@ -331,11 +471,12 @@ fn infer_corner_cell_bbox(
     // Nearest horizontal grid line below ty1 touching the left column
     let mut cy0_cand: Option<f64> = None;
 
+    let seg_eps = cad_kernel::ScaleContext::relative_span_eps(tw.max(th), 1e-12);
     for &(p0, p1) in segs {
         let dx = (p1.0 - p0.0).abs();
         let dy = (p1.1 - p0.1).abs();
         let len = dx.hypot(dy);
-        if len < 1e-12 {
+        if len < seg_eps {
             continue;
         }
         if dx <= len * 0.02 {
@@ -375,153 +516,7 @@ fn infer_corner_cell_bbox(
     (tx0, cy0.max(ty0), cx1.min(tx1), ty1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_segments_in_bbox(
-    doc: &CadDocument,
-    e: &EntityType,
-    layer_states: &HashMap<String, LayerState>,
-    parent_layer: &str,
-    mat: [f64; 6],
-    do_rot: bool,
-    cos_a: f64,
-    sin_a: f64,
-    depth: usize,
-    stack: &mut Vec<String>,
-    clip: (f64, f64, f64, f64),
-    out: &mut Vec<((f64, f64), (f64, f64))>,
-) {
-    if depth > crate::MAX_BLOCK_DEPTH || out.len() >= 16_384 {
-        return;
-    }
-    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-    if e.common().invisible
-        || !layer_states
-            .get(&eff_ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    {
-        return;
-    }
-    let xf = |lx: f64, ly: f64| -> (f64, f64) {
-        let wx = mat[0] * lx + mat[1] * ly + mat[4];
-        let wy = mat[2] * lx + mat[3] * ly + mat[5];
-        if do_rot {
-            rot_xy(wx, wy, cos_a, sin_a)
-        } else {
-            (wx, wy)
-        }
-    };
-    let mut push_if_inside = |p0: (f64, f64), p1: (f64, f64)| {
-        let smin_x = p0.0.min(p1.0);
-        let smin_y = p0.1.min(p1.1);
-        let smax_x = p0.0.max(p1.0);
-        let smax_y = p0.1.max(p1.1);
-        if smax_x < clip.0 || smin_x > clip.2 || smax_y < clip.1 || smin_y > clip.3 {
-            return;
-        }
-        out.push((p0, p1));
-    };
 
-    match e {
-        EntityType::Line(ln) => {
-            push_if_inside(xf(ln.start.x, ln.start.y), xf(ln.end.x, ln.end.y));
-        }
-        EntityType::LwPolyline(lp) => {
-            let n = lp.vertices.len();
-            if n >= 2 {
-                let count = if lp.is_closed { n } else { n - 1 };
-                for i in 0..count {
-                    let v0 = &lp.vertices[i];
-                    let v1 = &lp.vertices[(i + 1) % n];
-                    if v0.bulge.abs() > 0.05 {
-                        continue;
-                    }
-                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                        lp.normal,
-                        v0.location.x,
-                        v0.location.y,
-                        lp.elevation,
-                    );
-                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                        lp.normal,
-                        v1.location.x,
-                        v1.location.y,
-                        lp.elevation,
-                    );
-                    push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                }
-            }
-        }
-        EntityType::Polyline2D(p2) => {
-            let n = p2.vertices.len();
-            if n >= 2 {
-                let count = if p2.flags.is_closed() { n } else { n - 1 };
-                for i in 0..count {
-                    let v0 = &p2.vertices[i];
-                    let v1 = &p2.vertices[(i + 1) % n];
-                    if v0.bulge.abs() > 0.05 {
-                        continue;
-                    }
-                    let (ox0, oy0) = cad_kernel::ocs_to_wcs_2d(
-                        p2.normal,
-                        v0.location.x,
-                        v0.location.y,
-                        p2.elevation,
-                    );
-                    let (ox1, oy1) = cad_kernel::ocs_to_wcs_2d(
-                        p2.normal,
-                        v1.location.x,
-                        v1.location.y,
-                        p2.elevation,
-                    );
-                    push_if_inside(xf(ox0, oy0), xf(ox1, oy1));
-                }
-            }
-        }
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                != cad_kernel::BlockExpandGuard::Allow
-            {
-                return;
-            }
-            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                if br.entity_handles.len() <= 4000 {
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        cad_kernel::block_base_point(doc, &ins.block_name),
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
-                    stack.push(ins.block_name.clone());
-                    for cell in cells.into_iter().take(256) {
-                        let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                collect_segments_in_bbox(
-                                    doc,
-                                    be,
-                                    layer_states,
-                                    eff_ly,
-                                    cur,
-                                    do_rot,
-                                    cos_a,
-                                    sin_a,
-                                    depth + 1,
-                                    stack,
-                                    clip,
-                                    out,
-                                );
-                            }
-                        }
-                    }
-                    stack.pop();
-                }
-            }
-        }
-        _ => {}
-    }
-}
 
 // ---------------------------------------------------------------------------
 // 2. Multi-Column Wrapped Long-Table Stitcher (跨栏长表)
@@ -725,16 +720,22 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     let Some(hdr_b) = b.grid.get(idx_b) else {
         return false;
     };
-    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 {
+    if header_jaccard_similarity(hdr_a, hdr_b) < 0.75 || header_label_changes_column(hdr_a, hdr_b) {
         return false;
     }
 
     let [ax0, ay0, ax1, ay1] = a.bbox;
     let [bx0, by0, bx1, by1] = b.bbox;
-    let aw = (ax1 - ax0).abs().max(1e-9);
-    let ah = (ay1 - ay0).abs().max(1e-9);
-    let bw = (bx1 - bx0).abs().max(1e-9);
-    let bh = (by1 - by0).abs().max(1e-9);
+    let raw_aw = (ax1 - ax0).abs();
+    let raw_ah = (ay1 - ay0).abs();
+    let raw_bw = (bx1 - bx0).abs();
+    let raw_bh = (by1 - by0).abs();
+    let pair_span = raw_aw.max(raw_ah).max(raw_bw).max(raw_bh);
+    let dim_eps = cad_kernel::ScaleContext::relative_span_eps(pair_span, 1e-9);
+    let aw = raw_aw.max(dim_eps);
+    let ah = raw_ah.max(dim_eps);
+    let bw = raw_bw.max(dim_eps);
+    let bh = raw_bh.max(dim_eps);
     let max_w = aw.max(bw);
     let max_h = ah.max(bh);
 
@@ -755,24 +756,57 @@ fn are_sibling_table_chunks(a: &TableChunk<'_>, b: &TableChunk<'_>) -> bool {
     v_aligned && y_disjoint && y_gap <= max_h * 1.5
 }
 
+fn normalize_header_cell(cell: &str) -> String {
+    cell.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Words of a normalized header label, without punctuation.
+fn header_words(label: &str) -> impl Iterator<Item = &str> {
+    label
+        .split(|c: char| !c.is_alphanumeric() && !is_cjk(c))
+        .filter(|word| !word.is_empty())
+}
+
+/// Whether a label shared by both header rows sits in different columns, as in
+/// `ID | Qty | Length` next to `ID | Length | Qty`. Stitching keeps one header and appends
+/// rows by position, so such tables must stay separate.
+fn header_label_changes_column(r1: &[String], r2: &[String]) -> bool {
+    // Opposite a blank or missing cell, a label has moved only if `to` has it in a column where
+    // `from` does not; a merged header may leave its second cell empty.
+    let moved = |from: &[String], to: &[String]| {
+        from.iter().enumerate().any(|(i, label)| {
+            let other = to.get(i).map_or("", String::as_str);
+            !label.is_empty()
+                && label != other
+                && to.iter().enumerate().any(|(j, candidate)| {
+                    candidate == label && (!other.is_empty() || from.get(j) != Some(label))
+                })
+        })
+    };
+    let differ = |label: fn(&str) -> String| {
+        let [c1, c2] = [r1, r2].map(|row| row.iter().map(|c| label(c)).collect::<Vec<_>>());
+        moved(&c1, &c2) || moved(&c2, &c1)
+    };
+    // Whole labels tell `L+` from `L-`; words match `Qty.` with `Qty`.
+    differ(normalize_header_cell)
+        || differ(|cell: &str| {
+            header_words(&normalize_header_cell(cell)).collect::<Vec<_>>().join(" ")
+        })
+}
+
 fn header_jaccard_similarity(r1: &[String], r2: &[String]) -> f64 {
     let tokenize = |row: &[String]| -> HashSet<String> {
         let mut set = HashSet::new();
         for cell in row {
-            let norm: String = cell
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .to_ascii_lowercase();
+            let norm = normalize_header_cell(cell);
             if norm.is_empty() {
                 continue;
             }
             set.insert(norm.clone());
-            for tok in norm.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
-                if !tok.is_empty() {
-                    set.insert(tok.to_string());
-                }
-            }
+            set.extend(header_words(&norm).map(str::to_string));
         }
         set
     };
@@ -853,209 +887,158 @@ struct ExtractedSheet {
 /// Extract embedded Excel (`.xlsx` OOXML or OLE2 CFB `Package` / BIFF8 `.xls`) tables from every
 /// `EntityType::Ole2Frame` in the `"auto"` active layout.
 pub fn extract_ole_tables_rs(doc: &CadDocument) -> Vec<OleTableItem> {
-    let layer_states = build_layer_states(doc);
-    extract_ole_tables_for_layout_rs(doc, "auto", &layer_states)
+    if !doc.entities().any(|e| matches!(e, EntityType::Ole2Frame(_))) {
+        return Vec::new();
+    }
+    let Ok(scene) =
+        crate::scene_ir::build_normalized_scene_with_opts(doc, None, "auto", false, &[])
+    else {
+        return Vec::new();
+    };
+    extract_ole_tables_from_scene(doc, &scene)
 }
 
-/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` in `layout`
-/// (recursing into `INSERT` block references with cycle protection).
-pub fn extract_ole_tables_for_layout_rs(
+/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` indexed on
+/// [`crate::scene_ir::NormalizedScene::ole_frames`] (honoring layer visibility, viewport clipping,
+/// `XCLIP`, unbounded `MINSERT`, and full 3D `Mat4` placement with zero legacy DAG walking).
+pub fn extract_ole_tables_from_scene(
     doc: &CadDocument,
-    layout: &str,
-    layer_states: &HashMap<String, LayerState>,
+    scene: &crate::scene_ir::NormalizedScene,
 ) -> Vec<OleTableItem> {
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, layout, layer_states) {
-        Ok((_name, _h, list, _summaries)) => list,
-        Err(_) => doc.entities().collect(),
-    };
-
+    if scene.ole_frames.is_empty() {
+        return Vec::new();
+    }
+    crate::ensure_domain_hooks_registered();
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let mut out = Vec::new();
-    let mut stack = Vec::new();
-    let id_mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    for e in ents {
-        collect_ole_tables_rec(
-            doc,
-            &decode_ctx,
-            e,
-            layer_states,
-            "",
-            id_mat,
-            0,
-            &mut stack,
-            &mut out,
-        );
+
+    for ole_ref in &scene.ole_frames {
+        let bbox = [
+            r2(ole_ref.bbox[0]),
+            r2(ole_ref.bbox[1]),
+            r2(ole_ref.bbox[2]),
+            r2(ole_ref.bbox[3]),
+        ];
+        let layer = ole_ref.layer.clone();
+
+        let ole_opt = (ole_ref.source_document_id == 0)
+            .then(|| doc.get_entity(Handle::new(ole_ref.handle)))
+            .flatten()
+            .and_then(|e| match e {
+                EntityType::Ole2Frame(ole) => Some(ole.as_ref()),
+                _ => None,
+            });
+        let Some(ole) = ole_opt else {
+            let src_app = fix_mojibake_cjk_latin1_with_ctx(
+                ole_ref.source_application.as_deref().unwrap_or(""),
+                &decode_ctx,
+            );
+            out.push(unreadable_ole_item(layer, src_app, bbox));
+            continue;
+        };
+
+        let raw_payload = ole.encoded_payload();
+        let app_raw = if ole.source_application.trim().is_empty() {
+            acadrust::entities::ole_user_type(&raw_payload).unwrap_or_default()
+        } else {
+            ole.source_application.clone()
+        };
+        let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, &decode_ctx);
+
+        if ole.ole_object_type == OleObjectType::Link {
+            out.push(unreadable_ole_item(layer, src_app, bbox));
+            continue;
+        }
+
+        let payload = unwrap_ole_frame_payload(&raw_payload);
+        let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, &decode_ctx);
+        if sheets.is_empty() {
+            match extract_ole_visual_fallback(ole) {
+                Some(OleVisualPayload::Raster(_)) => {
+                    out.push(OleTableItem {
+                        source: "ole2frame",
+                        layer,
+                        source_application: src_app,
+                        bbox,
+                        extracted: true,
+                        kind: "ole_bitmap".to_string(),
+                        sheet_name: None,
+                        row_count: 0,
+                        col_count: 0,
+                        grid: Vec::new(),
+                        merges: Vec::new(),
+                        rows: Vec::new(),
+                        truncated: false,
+                    });
+                }
+                Some(OleVisualPayload::Vector(v)) => {
+                    let rows: Vec<String> = v.texts.iter().map(|t| t.0.clone()).take(200).collect();
+                    out.push(OleTableItem {
+                        source: "ole2frame",
+                        layer,
+                        source_application: src_app,
+                        bbox,
+                        extracted: true,
+                        kind: "ole_metafile".to_string(),
+                        sheet_name: None,
+                        row_count: 0,
+                        col_count: 0,
+                        grid: Vec::new(),
+                        merges: Vec::new(),
+                        rows,
+                        truncated: v.texts.len() > 200,
+                    });
+                }
+                None => out.push(unreadable_ole_item(layer, src_app, bbox)),
+            }
+        } else {
+            for sh in sheets {
+                let col_count = sh.grid.iter().map(|r| r.len()).max().unwrap_or(0);
+                let row_count = sh.grid.len();
+                let rows = grid_to_row_strings(&sh.grid);
+                out.push(OleTableItem {
+                    source: "ole2frame",
+                    layer: layer.clone(),
+                    source_application: src_app.clone(),
+                    bbox,
+                    extracted: true,
+                    kind: sh.kind,
+                    sheet_name: sh.sheet_name,
+                    row_count,
+                    col_count,
+                    grid: sh.grid,
+                    merges: sh.merges,
+                    rows,
+                    truncated: sh.truncated,
+                });
+            }
+        }
     }
     out
 }
 
-fn transform_bbox_mat(bb_min: (f64, f64), bb_max: (f64, f64), mat: [f64; 6]) -> [f64; 4] {
-    let corners = [
-        (bb_min.0, bb_min.1),
-        (bb_max.0, bb_min.1),
-        (bb_max.0, bb_max.1),
-        (bb_min.0, bb_max.1),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (lx, ly) in corners {
-        let wx = mat[0] * lx + mat[1] * ly + mat[4];
-        let wy = mat[2] * lx + mat[3] * ly + mat[5];
-        xmin = xmin.min(wx);
-        ymin = ymin.min(wy);
-        xmax = xmax.max(wx);
-        ymax = ymax.max(wy);
-    }
-    let r2 = |v: f64| (v * 100.0).round() / 100.0;
-    [r2(xmin), r2(ymin), r2(xmax), r2(ymax)]
-}
-
-#[allow(clippy::too_many_arguments)]
-fn collect_ole_tables_rec(
+/// Extract embedded Excel tables from every visible `EntityType::Ole2Frame` in `layout`
+/// via [`crate::scene_ir::NormalizedScene::ole_frames`].
+pub fn extract_ole_tables_for_layout_rs(
     doc: &CadDocument,
-    decode_ctx: &crate::decode_ctx::DocDecodeCtx,
-    e: &EntityType,
-    layer_states: &HashMap<String, LayerState>,
-    parent_layer: &str,
-    mat: [f64; 6],
-    depth: usize,
-    stack: &mut Vec<String>,
-    out: &mut Vec<OleTableItem>,
-) {
-    if depth > crate::MAX_BLOCK_DEPTH {
-        return;
+    layout: &str,
+    _layer_states: &HashMap<String, LayerState>,
+) -> Vec<OleTableItem> {
+    if !doc.entities().any(|e| matches!(e, EntityType::Ole2Frame(_))) {
+        return Vec::new();
     }
-    let eff_ly = cad_kernel::effective_child_layer(e.common().layer.as_str(), parent_layer, depth);
-    if e.common().invisible
-        || !layer_states
-            .get(&eff_ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-    {
-        return;
-    }
-    match e {
-        EntityType::Ole2Frame(ole) => {
-            let bb = ole.bounding_box();
-            let bbox = transform_bbox_mat((bb.min.x, bb.min.y), (bb.max.x, bb.max.y), mat);
-            let layer = eff_ly.to_string();
-            let raw_payload_for_type = ole.encoded_payload();
-    let app_raw = if ole.source_application.trim().is_empty() {
-        acadrust::entities::ole_user_type(&raw_payload_for_type).unwrap_or_default()
-    } else {
-        ole.source_application.clone()
-    };
-    let src_app = fix_mojibake_cjk_latin1_with_ctx(&app_raw, decode_ctx);
-
-            if ole.ole_object_type == OleObjectType::Link {
-                out.push(unreadable_ole_item(layer, src_app, bbox));
-                return;
-            }
-
-            let raw_payload = ole.encoded_payload();
-            let payload = unwrap_ole_frame_payload(&raw_payload);
-            let sheets = extract_spreadsheets_with_merges_from_bytes_with_ctx(payload, decode_ctx);
-            if sheets.is_empty() {
-                match extract_ole_visual_fallback(ole) {
-                    Some(OleVisualPayload::Raster(_)) => {
-                        out.push(OleTableItem {
-                            source: "ole2frame",
-                            layer,
-                            source_application: src_app,
-                            bbox,
-                            extracted: true,
-                            kind: "ole_bitmap".to_string(),
-                            sheet_name: None,
-                            row_count: 0,
-                            col_count: 0,
-                            grid: Vec::new(),
-                            merges: Vec::new(),
-                            rows: Vec::new(),
-                            truncated: false,
-                        });
-                    }
-                    Some(OleVisualPayload::Vector(v)) => {
-                        let rows: Vec<String> = v.texts.iter().map(|t| t.0.clone()).take(200).collect();
-                        out.push(OleTableItem {
-                            source: "ole2frame",
-                            layer,
-                            source_application: src_app,
-                            bbox,
-                            extracted: true,
-                            kind: "ole_metafile".to_string(),
-                            sheet_name: None,
-                            row_count: 0,
-                            col_count: 0,
-                            grid: Vec::new(),
-                            merges: Vec::new(),
-                            rows,
-                            truncated: v.texts.len() > 200,
-                        });
-                    }
-                    None => out.push(unreadable_ole_item(layer, src_app, bbox)),
-                }
+    let scene = crate::scene_ir::build_normalized_scene_with_opts(doc, None, layout, false, &[])
+        .or_else(|_| {
+            if layout.eq_ignore_ascii_case("auto") {
+                Err(String::new())
             } else {
-                for sh in sheets {
-                    let col_count = sh.grid.iter().map(|r| r.len()).max().unwrap_or(0);
-                    let row_count = sh.grid.len();
-                    let rows = grid_to_row_strings(&sh.grid);
-                    out.push(OleTableItem {
-                        source: "ole2frame",
-                        layer: layer.clone(),
-                        source_application: src_app.clone(),
-                        bbox,
-                        extracted: true,
-                        kind: sh.kind,
-                        sheet_name: sh.sheet_name,
-                        row_count,
-                        col_count,
-                        grid: sh.grid,
-                        merges: sh.merges,
-                        rows,
-                        truncated: sh.truncated,
-                    });
-                }
+                crate::scene_ir::build_normalized_scene_with_opts(doc, None, "auto", false, &[])
             }
-        }
-        other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            if cad_kernel::check_block_expand(depth, &ins.block_name, stack)
-                != cad_kernel::BlockExpandGuard::Allow
-            {
-                return;
-            }
-            if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                    ins,
-                    cad_kernel::block_base_point(doc, &ins.block_name),
-                    None,
-                    cad_kernel::MAX_MINSERT_DIM,
-                );
-                stack.push(ins.block_name.clone());
-                for cell in cells.into_iter().take(256) {
-                    let cur = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                    for &bh in &br.entity_handles {
-                        if let Some(be) = doc.get_entity(bh) {
-                            collect_ole_tables_rec(
-                                doc,
-                                decode_ctx,
-                                be,
-                                layer_states,
-                                eff_ly,
-                                cur,
-                                depth + 1,
-                                stack,
-                                out,
-                            );
-                        }
-                    }
-                }
-                stack.pop();
-            }
-        }
-        _ => {}
+        });
+    match scene {
+        Ok(scene) => extract_ole_tables_from_scene(doc, &scene),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -1171,16 +1154,7 @@ fn extract_spreadsheets_with_merges_from_bytes_with_ctx(
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
 ) -> Vec<ExtractedSheet> {
     if data.starts_with(&ZIP_LOCAL_SIG) {
-        let mut sheets: Vec<ExtractedSheet> = parse_xlsx_sheets_with_merges(data)
-            .into_iter()
-            .map(|(sheet_name, grid, merges, truncated)| ExtractedSheet {
-                kind: "xlsx".to_string(),
-                sheet_name,
-                grid,
-                merges,
-                truncated,
-            })
-            .collect();
+        let mut sheets = parse_xlsx_sheets_with_merges(data);
         if sheets.is_empty() {
             for (name, grid) in parse_docx_zip(data) {
                 sheets.push(ExtractedSheet {
@@ -1217,17 +1191,10 @@ pub fn extract_spreadsheets_from_bytes(
 
 /// Parse the first non-empty worksheet in an in-memory `.xlsx` ZIP payload into `(sheet_name, grid)`.
 pub fn parse_xlsx_bytes(zip_bytes: &[u8]) -> Option<(Option<String>, Vec<Vec<String>>)> {
-    parse_xlsx_sheets(zip_bytes)
-        .into_iter()
-        .next()
-        .map(|(name, grid, _)| (name, grid))
-}
-
-fn parse_xlsx_sheets(zip_bytes: &[u8]) -> Vec<(Option<String>, Vec<Vec<String>>, bool)> {
     parse_xlsx_sheets_with_merges(zip_bytes)
         .into_iter()
-        .map(|(n, g, _, t)| (n, g, t))
-        .collect()
+        .next()
+        .map(|s| (s.sheet_name, s.grid))
 }
 
 fn format_excel_datetime(dt: &calamine::ExcelDateTime) -> String {
@@ -1472,143 +1439,101 @@ fn normalize_minimal_ooxml_zip(zip_bytes: &[u8], pf: &ZipPreflight) -> Option<Ve
     Some(out_buf.into_inner())
 }
 
+#[derive(Default)]
+struct WorksheetCells {
+    values: Vec<(usize, usize, String)>,
+    truncated: bool,
+}
+
+fn scan_worksheet<'a, E>(
+    mut next: impl FnMut() -> Result<Option<calamine::Cell<DataRef<'a>>>, E>,
+) -> WorksheetCells {
+    let mut cells = WorksheetCells::default();
+    let mut scanned = 0;
+    while let Ok(Some(cell)) = next() {
+        scanned += 1;
+        let (row, col) = cell.get_position();
+        let (row, col) = (row as usize, col as usize);
+        if scanned > MAX_CALAMINE_CELLS_SCANNED || row >= MAX_XLSX_ROWS {
+            cells.truncated = true;
+            break;
+        }
+        if col >= MAX_XLSX_COLS {
+            cells.truncated = true;
+            continue;
+        }
+        let text = format_calamine_dataref(cell.get_value());
+        if !text.is_empty() {
+            cells.values.push((row, col, text));
+        }
+    }
+    cells
+}
+
+fn read_ooxml_sheets(
+    sheets: Vec<calamine::Sheet>,
+    active_tab: Option<usize>,
+    mut read: impl FnMut(&str) -> Option<WorksheetCellsAndMerges>,
+) -> Vec<ExtractedSheet> {
+    let mut parsed = Vec::new();
+    for (idx, sheet) in sheets.into_iter().enumerate() {
+        let Some((cells, raw_merges)) = read(&sheet.name) else {
+            continue;
+        };
+        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells.values, &raw_merges);
+        if grid.is_empty() {
+            continue;
+        }
+        let hidden = sheet.visible != SheetVisible::Visible;
+        let active = active_tab == Some(idx) && !hidden;
+        let result = ExtractedSheet {
+            kind: "xlsx".to_string(),
+            sheet_name: Some(sheet.name),
+            grid,
+            merges,
+            truncated: cells.truncated || grid_trunc,
+        };
+        parsed.push(((!active, hidden, idx), result));
+    }
+    parsed.sort_by_key(|(order, _)| *order);
+    parsed.into_iter().map(|(_, sheet)| sheet).collect()
+}
+
+type WorksheetCellsAndMerges = (WorksheetCells, Vec<[usize; 4]>);
+
 fn parse_xlsx_workbook_with_calamine(
     zip_bytes: &[u8],
     active_tab: usize,
-) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+) -> Option<Vec<ExtractedSheet>> {
     let mut wb: Xlsx<_> = Xlsx::new(Cursor::new(zip_bytes)).ok()?;
-    let sheets_meta: Vec<(String, bool)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
-        .collect();
-
-    let mut parsed: Vec<(usize, bool, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-
-    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
-        let mut cells: Vec<(usize, usize, String)> = Vec::new();
-        let mut truncated = false;
-        {
-            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
-                continue;
-            };
-            let mut scanned = 0usize;
-            while let Ok(Some(cell)) = reader.next_cell() {
-                scanned += 1;
-                if scanned > MAX_CALAMINE_CELLS_SCANNED {
-                    truncated = true;
-                    break;
-                }
-                let (r, c) = cell.get_position();
-                let ru = r as usize;
-                let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS {
-                    truncated = true;
-                    break;
-                }
-                if cu >= MAX_XLSX_COLS {
-                    truncated = true;
-                    continue;
-                }
-                let txt = format_calamine_dataref(cell.get_value());
-                if !txt.is_empty() {
-                    cells.push((ru, cu, txt));
-                }
-            }
+    let sheets = wb.sheets_metadata().to_vec();
+    Some(read_ooxml_sheets(sheets, Some(active_tab), |name| {
+        let cells = {
+            let mut reader = wb.worksheet_cells_reader(name).ok()?;
+            scan_worksheet(|| reader.next_cell())
+        };
+        if cells.values.is_empty() {
+            return None;
         }
-        if cells.is_empty() {
-            continue;
-        }
-        let raw_merges = wb
-            .merge_cells_by_sheet_name(&sheet_name)
-            .map(|d| dims_to_merges(&d))
-            .unwrap_or_default();
-        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
-        if !grid.is_empty() {
-            let is_active = idx == active_tab && !is_hidden;
-            parsed.push((
-                idx,
-                is_active,
-                is_hidden,
-                Some(sheet_name),
-                grid,
-                merges,
-                truncated || grid_trunc,
-            ));
-        }
-    }
-
-    parsed.sort_by_key(|(idx, is_active, is_hidden, _, _, _, _)| (!*is_active, *is_hidden, *idx));
-    Some(
-        parsed
-            .into_iter()
-            .map(|(_, _, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
-            .collect(),
-    )
+        let merges = wb.merge_cells_by_sheet_name(name).map(|d| dims_to_merges(&d));
+        Some((cells, merges.unwrap_or_default()))
+    }))
 }
 
-fn parse_xlsb_workbook_with_calamine(
-    zip_bytes: &[u8],
-) -> Option<Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)>> {
+fn parse_xlsb_workbook_with_calamine(zip_bytes: &[u8]) -> Option<Vec<ExtractedSheet>> {
     let mut wb: Xlsb<_> = Xlsb::new(Cursor::new(zip_bytes)).ok()?;
-    let sheets_meta: Vec<(String, bool)> = wb
-        .sheets_metadata()
-        .iter()
-        .map(|s| (s.name.clone(), !matches!(s.visible, SheetVisible::Visible)))
-        .collect();
-    let mut parsed: Vec<(usize, bool, Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> =
-        Vec::new();
-    for (idx, (sheet_name, is_hidden)) in sheets_meta.into_iter().enumerate() {
-        let mut cells: Vec<(usize, usize, String)> = Vec::new();
-        let mut truncated = false;
-        {
-            let Ok(mut reader) = wb.worksheet_cells_reader(&sheet_name) else {
-                continue;
-            };
-            let mut scanned = 0usize;
-            while let Ok(Some(cell)) = reader.next_cell() {
-                scanned += 1;
-                if scanned > MAX_CALAMINE_CELLS_SCANNED {
-                    truncated = true;
-                    break;
-                }
-                let (r, c) = cell.get_position();
-                let ru = r as usize;
-                let cu = c as usize;
-                if ru >= MAX_XLSX_ROWS {
-                    truncated = true;
-                    break;
-                }
-                if cu >= MAX_XLSX_COLS {
-                    truncated = true;
-                    continue;
-                }
-                let txt = format_calamine_dataref(cell.get_value());
-                if !txt.is_empty() {
-                    cells.push((ru, cu, txt));
-                }
-            }
+    let sheets = wb.sheets_metadata().to_vec();
+    Some(read_ooxml_sheets(sheets, None, |name| {
+        let cells = {
+            let mut reader = wb.worksheet_cells_reader(name).ok()?;
+            scan_worksheet(|| reader.next_cell())
+        };
+        if cells.values.is_empty() {
+            return None;
         }
-        if cells.is_empty() {
-            continue;
-        }
-        let raw_merges = wb
-            .merge_cells_by_sheet_name(&sheet_name)
-            .map(|d| dims_to_merges(&d))
-            .unwrap_or_default();
-        let (grid, merges, grid_trunc) = build_bounded_grid_with_merges(cells, &raw_merges);
-        if !grid.is_empty() {
-            parsed.push((idx, is_hidden, Some(sheet_name), grid, merges, truncated || grid_trunc));
-        }
-    }
-    parsed.sort_by_key(|(idx, is_hidden, _, _, _, _)| (*is_hidden, *idx));
-    Some(
-        parsed
-            .into_iter()
-            .map(|(_, _, name, grid, merges, trunc)| (name, grid, merges, trunc))
-            .collect(),
-    )
+        let merges = wb.merge_cells_by_sheet_name(name).map(|d| dims_to_merges(&d));
+        Some((cells, merges.unwrap_or_default()))
+    }))
 }
 
 /// Workaround for `calamine #862/#865`: strip XML namespace prefixes (e.g. `<ns0:Relationship>`)
@@ -1685,9 +1610,7 @@ fn strip_xlsb_rels_namespace_prefix(zip_bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out_buf.into_inner())
 }
 
-fn parse_xlsx_sheets_with_merges(
-    zip_bytes: &[u8],
-) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<[usize; 4]>, bool)> {
+fn parse_xlsx_sheets_with_merges(zip_bytes: &[u8]) -> Vec<ExtractedSheet> {
     let Some(pf) = preflight_ooxml_zip(zip_bytes) else {
         return Vec::new();
     };
@@ -1947,16 +1870,7 @@ fn parse_cfb_excel_sheets_with_merges_with_ctx(
         if pkg.starts_with(&ZIP_LOCAL_SIG) {
             let sheets = parse_xlsx_sheets_with_merges(pkg);
             if !sheets.is_empty() {
-                return sheets
-                    .into_iter()
-                    .map(|(sheet, grid, merges, trunc)| ExtractedSheet {
-                        kind: "xlsx".to_string(),
-                        sheet_name: sheet,
-                        grid,
-                        merges,
-                        truncated: trunc,
-                    })
-                    .collect();
+                return sheets;
             }
             let docx_tables = parse_docx_zip(pkg);
             if !docx_tables.is_empty() {
@@ -2169,6 +2083,16 @@ fn wrap_dib_as_bmp(dib: &[u8]) -> Option<Vec<u8>> {
     Some(bmp)
 }
 
+#[path = "ole_dib.rs"]
+mod ole_dib;
+
+fn decode_ole_dib(dib: &[u8]) -> Option<OleVisualPayload> {
+    let bmp = wrap_dib_as_bmp(dib)?;
+    decode_raster_image_from_bytes(&bmp, PathBuf::from("olepres.bmp"), None)
+        .ok()
+        .map(OleVisualPayload::Raster)
+}
+
 pub(crate) fn extract_ole_visual_fallback(
     ole: &acadrust::entities::Ole2Frame,
 ) -> Option<OleVisualPayload> {
@@ -2178,26 +2102,31 @@ pub(crate) fn extract_ole_visual_fallback(
     // Delegate CFB / frame-header / Ole10Native / OlePres000..2 / WMFC reassembly to upstream
     // `acadrust::entities::Ole2Frame::presentation()`, while keeping our full GDI EMF/WMF text+color
     // interpreter (`parse_emf_bytes` / `parse_wmf_bytes`).
-    match ole.presentation()? {
+    decode_ole_presentation(ole.presentation()?)
+}
+
+// Prefer the existing vector interpretation. A bitmap-only presentation has
+// no vector commands, but can still paint the entire OLE frame.
+fn decode_ole_presentation(presentation: OlePresentation) -> Option<OleVisualPayload> {
+    match presentation {
         OlePresentation::Raster(bytes) => {
             decode_raster_image_from_bytes(&bytes, PathBuf::from("ole_raster.bin"), None)
                 .ok()
                 .map(OleVisualPayload::Raster)
         }
-        OlePresentation::Dib(dib) => {
-            let bmp = wrap_dib_as_bmp(&dib)?;
-            decode_raster_image_from_bytes(&bmp, PathBuf::from("olepres.bmp"), None)
-                .ok()
-                .map(OleVisualPayload::Raster)
-        }
-        OlePresentation::Emf(emf) => parse_emf_bytes(&emf).map(OleVisualPayload::Vector),
+        OlePresentation::Dib(dib) => decode_ole_dib(&dib),
+        OlePresentation::Emf(emf) => parse_emf_bytes(&emf)
+            .map(OleVisualPayload::Vector)
+            .or_else(|| decode_ole_dib(ole_dib::emf(&emf)?)),
         OlePresentation::Wmf(wmf) => {
             let slice = if wmf.len() > 22 && wmf[0..4] == [0xD7, 0xCD, 0xC6, 0x9A] {
                 &wmf[22..]
             } else {
                 &wmf[..]
             };
-            parse_wmf_bytes(slice).map(OleVisualPayload::Vector)
+            parse_wmf_bytes(slice)
+                .map(OleVisualPayload::Vector)
+                .or_else(|| decode_ole_dib(ole_dib::wmf(slice)?))
         }
     }
 }
@@ -2849,7 +2778,7 @@ fn format_excel_num(v: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GridCellItem;
+    use crate::{build_layer_states, resolve_active_layout, GridCellItem};
     use acadrust::compound_file::BinaryRecord;
     use acadrust::entities::Ole2Frame;
     use acadrust::Vector3;
@@ -2971,6 +2900,138 @@ mod tests {
     }
 
     #[test]
+    fn test_diagonal_headers_from_scene_rtree_minsert_wipeout_and_rotation() {
+        use acadrust::entities::{Insert, Line, Wipeout};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector2;
+
+        let mut doc = CadDocument::new();
+
+        // 1. Block containing a 2x2 table [0..20]x[0..20] with top-left corner diagonal (0,20)-(10,10).
+        let mut br = BlockRecord::new("DIAG_TBL_BLK");
+        let br_h = doc.allocate_handle();
+        br.handle = br_h;
+        doc.block_records.add(br).unwrap();
+        for (x0, y0, x1, y1) in [
+            (0.0, 0.0, 20.0, 0.0),
+            (20.0, 0.0, 20.0, 20.0),
+            (20.0, 20.0, 0.0, 20.0),
+            (0.0, 20.0, 0.0, 0.0),
+            (10.0, 0.0, 10.0, 20.0),
+            (0.0, 10.0, 20.0, 10.0),
+            (0.0, 20.0, 10.0, 10.0),
+        ] {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.owner_handle = br_h;
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+
+        // 15 x 20 = 300 MINSERT cells (> old 256 truncation ceiling).
+        let mut ins = Insert::new("DIAG_TBL_BLK", Vector3::new(0.0, 0.0, 0.0));
+        ins.row_count = 15;
+        ins.column_count = 20;
+        ins.row_spacing = 30.0;
+        ins.column_spacing = 30.0;
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        // 2. Standalone table [1000..1040]x[0..40] whose diagonal is hidden behind a WIPEOUT.
+        for (x0, y0, x1, y1) in [
+            (1000.0, 0.0, 1040.0, 0.0),
+            (1040.0, 0.0, 1040.0, 40.0),
+            (1040.0, 40.0, 1000.0, 40.0),
+            (1000.0, 40.0, 1000.0, 0.0),
+            (1020.0, 0.0, 1020.0, 40.0),
+            (1000.0, 20.0, 1040.0, 20.0),
+            (1000.0, 40.0, 1020.0, 20.0),
+        ] {
+            doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0)))
+                .unwrap();
+        }
+        let wipe_ring = [
+            Vector2::new(995.0, -5.0),
+            Vector2::new(1045.0, -5.0),
+            Vector2::new(1045.0, 45.0),
+            Vector2::new(995.0, 45.0),
+            Vector2::new(995.0, -5.0),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&wipe_ring, 0.0)))
+            .unwrap();
+
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        assert_eq!(scene.block_instances.len(), 300);
+
+        let tbl_first = make_grid_table([0.0, 0.0, 20.0, 20.0], vec![vec!["", "A"], vec!["1", "2"]], None);
+        // Cell (row=14, col=19) sits at [19*30 .. 19*30+20] x [14*30 .. 14*30+20] = [570..590]x[420..440].
+        let tbl_300th = make_grid_table(
+            [570.0, 420.0, 590.0, 440.0],
+            vec![vec!["", "A"], vec!["1", "2"]],
+            None,
+        );
+        let tbl_masked = make_grid_table(
+            [1000.0, 0.0, 1040.0, 40.0],
+            vec![vec!["", "A"], vec!["1", "2"]],
+            None,
+        );
+        let tables = [tbl_first, tbl_300th, tbl_masked];
+        let texts = vec![
+            make_text_item(8.0, 18.0, "Spec"),
+            make_text_item(2.0, 12.0, "Item"),
+            make_text_item(578.0, 438.0, "Col300"),
+            make_text_item(572.0, 432.0, "Row300"),
+            make_text_item(1015.0, 35.0, "HiddenCol"),
+            make_text_item(1005.0, 24.0, "HiddenRow"),
+        ];
+
+        let hits = detect_all_diagonal_headers_from_scene(&scene, &tables, &texts, false, 1.0, 0.0);
+        assert_eq!(hits.len(), 2, "expected first + 300th cell, excluding wipeout-masked table");
+        assert_eq!(hits[0].0, 0);
+        assert_eq!(hits[0].1.formatted, "Item/Spec");
+        assert_eq!(hits[1].0, 1);
+        assert_eq!(hits[1].1.formatted, "Row300/Col300");
+
+        // Backward-compatible wrapper must share the exact same single-build fastpath result.
+        let ls = build_layer_states(&doc);
+        let (_, _, ents, _) = resolve_active_layout(&doc, "Model", &ls).unwrap();
+        let compat_hits =
+            detect_all_diagonal_headers_rs(&doc, &ents, &tables, &texts, false, 1.0, 0.0);
+        assert_eq!(compat_hits, hits);
+
+        // 3. Coordinate alignment when caller table frame is rotated +90 deg relative to scene WCS.
+        // Inverse of (x, y) -> (-y, x) maps upright [0..20]x[0..20] to WCS [0..20]x[-20..0].
+        let mut rot_doc = CadDocument::new();
+        for (u0, v0, u1, v1) in [
+            (0.0, 0.0, 20.0, 0.0),
+            (20.0, 0.0, 20.0, 20.0),
+            (20.0, 20.0, 0.0, 20.0),
+            (0.0, 20.0, 0.0, 0.0),
+            (10.0, 0.0, 10.0, 20.0),
+            (0.0, 10.0, 20.0, 10.0),
+            (0.0, 20.0, 10.0, 10.0),
+        ] {
+            rot_doc
+                .add_entity(EntityType::Line(Line::from_coords(
+                    v0, -u0, 0.0, v1, -u1, 0.0,
+                )))
+                .unwrap();
+        }
+        let rot_scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&rot_doc, None, "Model", false, &[])
+                .unwrap();
+        let rot_info = detect_diagonal_headers_from_scene(
+            &rot_scene,
+            &tables[0],
+            &texts[..2],
+            true,
+            0.0,
+            1.0,
+        )
+        .expect("rotated table frame must align cleanly with unrotated scene.entity_rtree");
+        assert_eq!(rot_info.formatted, "Item/Spec");
+    }
+
+    #[test]
     fn test_stitch_two_column_wrapped_tables() {
         let left = make_grid_table(
             [0.0, 0.0, 100.0, 200.0],
@@ -3005,6 +3066,45 @@ mod tests {
         assert_eq!(stitched[0].row_count, 4);
         assert_eq!(stitched[0].grid[0], vec!["ID", "Member", "Qty"]);
         assert_eq!(stitched[0].grid[3], vec!["3", "ShearWall", "8"]);
+    }
+
+    #[test]
+    fn worksheet_limits_skip_columns_but_stop_at_row_boundary() {
+        let mut input = [(0, MAX_XLSX_COLS), (1, 0), (MAX_XLSX_ROWS, 0), (2, 0)]
+            .into_iter()
+            .map(|(r, c)| calamine::Cell::new((r as u32, c as u32), DataRef::Int(7)));
+        let cells = scan_worksheet(|| Ok::<_, ()>(input.next()));
+        assert!(cells.truncated);
+        assert_eq!(cells.values, vec![(1, 0, "7".to_string())]);
+        assert_eq!(input.count(), 1);
+    }
+
+    #[test]
+    fn only_a_visible_active_sheet_moves_ahead_of_visible_siblings() {
+        let order = |active| {
+            let sheets = [SheetVisible::Hidden, SheetVisible::Visible, SheetVisible::Visible]
+                .into_iter()
+                .enumerate()
+                .map(|(i, visible)| calamine::Sheet {
+                    name: i.to_string(),
+                    typ: calamine::SheetType::WorkSheet,
+                    visible,
+                })
+                .collect();
+            read_ooxml_sheets(sheets, active, |name| {
+                let cells = WorksheetCells {
+                    values: vec![(0, 0, name.to_owned())],
+                    truncated: false,
+                };
+                Some((cells, Vec::new()))
+            })
+            .into_iter()
+            .map(|sheet| sheet.sheet_name.unwrap())
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(order(None), ["1", "2", "0"]);
+        assert_eq!(order(Some(0)), ["1", "2", "0"]);
+        assert_eq!(order(Some(2)), ["2", "1", "0"]);
     }
 
     #[test]
@@ -3262,6 +3362,61 @@ mod tests {
     }
 
     #[test]
+    fn test_stitch_keeps_tables_with_reordered_columns_apart() {
+        let chunk = |x0: f64, rows: Vec<Vec<&str>>| {
+            make_grid_table([x0, 0.0, x0 + 100.0, 200.0], rows, Some("Bar Schedule"))
+        };
+        let left = || chunk(0.0, vec![vec!["ID", "Qty", "Length"], vec!["A", "1", "2500"]]);
+
+        // Same labels, other order: B would read as quantity 3000 and length 2.
+        let swapped = chunk(120.0, vec![vec!["ID", "Length", "Qty"], vec!["B", "3000", "2"]]);
+        assert!(stitch_split_tables_rs(&[left(), swapped], &[]).is_empty());
+
+        // An extra leading column shifts every shared label by one.
+        let shifted = chunk(
+            120.0,
+            vec![vec!["No", "ID", "Qty", "Length"], vec!["7", "B", "2", "3000"]],
+        );
+        assert!(stitch_split_tables_rs(&[left(), shifted], &[]).is_empty());
+
+        // Case, spacing and an extra trailing column keep the shared labels in place.
+        let trailing = chunk(
+            120.0,
+            vec![vec!["id", "QTY", " Length ", "Note"], vec!["B", "2", "3000", "cut"]],
+        );
+        let stitched = stitch_split_tables_rs(&[left(), trailing], &[]);
+        assert_eq!(stitched.len(), 1);
+        assert_eq!(stitched[0].grid[2], vec!["B", "2", "3000", "cut"]);
+    }
+
+    #[test]
+    fn test_stitch_compares_header_columns_without_punctuation() {
+        let stitched = |left: &[&str], right: &[&str]| {
+            let chunk = |x0: f64, header: &[&str]| {
+                let row = vec!["1"; header.len()];
+                make_grid_table([x0, 0.0, x0 + 100.0, 200.0], vec![header.to_vec(), row], None)
+            };
+            stitch_split_tables_rs(&[chunk(0.0, left), chunk(120.0, right)], &[]).len() == 1
+        };
+        let plain = ["ID", "Length", "Qty", "Unit", "Mass", "Note"];
+
+        // `Qty.` is the label `Qty`, whether it stays in its column or not.
+        assert!(stitched(&["ID", "Length", "Qty.", "Unit", "Mass", "Note"], &plain));
+        assert!(!stitched(&["ID", "Qty.", "Length.", "Unit", "Mass", "Note"], &plain));
+
+        // Labels that only differ in punctuation are still different labels.
+        assert!(stitched(&["ID", "L+", "L-"], &["ID", "L+", "L-"]));
+        assert!(!stitched(&["ID", "L+", "L-"], &["ID", "L-", "L+"]));
+
+        // A repeated label is compared column by column.
+        assert!(stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Size", "Qty"]));
+        assert!(!stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Qty", "Size"]));
+        assert!(!stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "Qty", "Qty"]));
+        // Only the left cell of a merged header may carry the label.
+        assert!(stitched(&["ID", "Size", "Size", "Qty"], &["ID", "Size", "", "Qty"]));
+    }
+
+    #[test]
     fn test_malformed_zip_and_cfb_no_panic() {
         assert!(parse_xlsx_sheets_with_merges(b"").is_empty());
         assert!(parse_xlsx_sheets_with_merges(b"PK\x03\x04short").is_empty());
@@ -3302,13 +3457,36 @@ mod tests {
         let xlsx = build_zip(&[("xl/worksheets/sheet1.xml", ws_xml.as_bytes())]);
         let parsed = parse_xlsx_sheets_with_merges(&xlsx);
         assert_eq!(parsed.len(), 1);
-        let (_, grid, merges, trunc) = &parsed[0];
-        assert!(!trunc);
+        let ExtractedSheet { grid, merges, truncated, .. } = &parsed[0];
+        assert!(!truncated);
         assert_eq!(grid.len(), 4);
         assert_eq!(grid[0], vec!["Header", "", "Val"]);
         assert_eq!(grid[3], vec!["", "", "99"]);
         assert_eq!(merges, &vec![[0, 0, 1, 1]]);
     }
+
+    #[test]
+    fn ole_dib_metafiles_use_raster_fallback() {
+        use super::ole_dib::tests::{make_emf, make_wmf};
+
+        let mut placeable = vec![0; 22];
+        placeable[..4].copy_from_slice(&0x9AC6_CDD7u32.to_le_bytes());
+        placeable.extend(make_wmf(1));
+        for preview in [
+            OlePresentation::Emf(make_emf()),
+            OlePresentation::Wmf(make_wmf(1)),
+            OlePresentation::Wmf(placeable),
+        ] {
+            let Some(OleVisualPayload::Raster(image)) = decode_ole_presentation(preview) else {
+                panic!("expected a decoded full-frame raster");
+            };
+            assert_eq!((image.width, image.height), (1, 1));
+            assert_eq!(image.rgba_premul[3], 255);
+            assert!(image.rgba_premul[2] > 0);
+        }
+        assert!(decode_ole_presentation(OlePresentation::Wmf(make_wmf(2))).is_none());
+    }
+
     #[test]
     fn test_dib_headerless_wrapping_and_emf_vector_fallback() {
         let mut dib = vec![0u8; 40 + 16];
@@ -3467,5 +3645,79 @@ mod tests {
         assert!(pf.has_root_rels);
         assert!(!pf.has_workbook_xml);
         assert!(pf.has_workbook_bin);
+    }
+
+    #[test]
+    fn test_ole_tables_extracted_via_normalized_scene_and_hidden_layer_filtered() {
+        use acadrust::entities::Insert;
+        use acadrust::tables::{BlockRecord, Layer};
+
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1"><c r="A1" t="inlineStr"><is><t>Beam</t></is></c><c r="B1" t="inlineStr"><is><t>Span</t></is></c></row>
+    <row r="2"><c r="A2" t="inlineStr"><is><t>B1</t></is></c><c r="B2"><v>6000</v></c></row>
+  </sheetData>
+</worksheet>"#;
+        let xlsx = build_zip(&[("xl/worksheets/sheet1.xml", sheet_xml.as_bytes())]);
+
+        let mut doc = CadDocument::new();
+        let mut hidden_ly = Layer::new("OLE_FROZEN");
+        hidden_ly.flags.frozen = true;
+        doc.layers.add(hidden_ly).unwrap();
+
+        // 1. Visible OLE inside a translated block INSERT (should be indexed in `scene.ole_frames`).
+        let mut blk = BlockRecord::new("OLE_SCENE_BLK");
+        let blk_h = doc.allocate_handle();
+        blk.handle = blk_h;
+        doc.block_records.add(blk).unwrap();
+
+        let mut ole_vis = Ole2Frame::new();
+        ole_vis.common.owner_handle = blk_h;
+        ole_vis.common.layer = "0".to_string();
+        ole_vis.source_application = "Excel.Sheet.12".to_string();
+        ole_vis.upper_left_corner = Vector3::new(0.0, 25.0, 0.0);
+        ole_vis.lower_right_corner = Vector3::new(50.0, 0.0, 0.0);
+        ole_vis.storage.leading_records = vec![BinaryRecord {
+            sequence: 0,
+            data: xlsx.clone(),
+        }];
+        doc.add_entity(EntityType::Ole2Frame(Box::new(ole_vis)))
+            .unwrap();
+
+        let mut ins = Insert::new("OLE_SCENE_BLK", Vector3::new(200.0, 100.0, 0.0));
+        ins.common.layer = "A-SCHED".to_string();
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+
+        // 2. OLE on a frozen layer (must be excluded by NormalizedScene).
+        let mut ole_hidden = Ole2Frame::new();
+        ole_hidden.common.layer = "OLE_FROZEN".to_string();
+        ole_hidden.source_application = "Excel.Sheet.12".to_string();
+        ole_hidden.upper_left_corner = Vector3::new(0.0, 10.0, 0.0);
+        ole_hidden.lower_right_corner = Vector3::new(10.0, 0.0, 0.0);
+        ole_hidden.storage.leading_records = vec![BinaryRecord {
+            sequence: 0,
+            data: xlsx,
+        }];
+        doc.add_entity(EntityType::Ole2Frame(Box::new(ole_hidden)))
+            .unwrap();
+
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        assert_eq!(
+            scene.ole_frames.len(),
+            1,
+            "NormalizedScene.ole_frames must keep visible block OLE and exclude frozen-layer OLE"
+        );
+        let items = extract_ole_tables_from_scene(&doc, &scene);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].extracted);
+        assert_eq!(items[0].layer, "A-SCHED");
+        assert_eq!(items[0].bbox, [200.0, 100.0, 250.0, 125.0]);
+        assert_eq!(
+            items[0].grid,
+            vec![vec!["Beam", "Span"], vec!["B1", "6000"]]
+        );
     }
 }

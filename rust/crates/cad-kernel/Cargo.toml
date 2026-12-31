@@ -1,18 +1,19 @@
 [package]
 name = "cad-kernel"
-version = "11.4.0"
+version = "14.0.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 workspace = "../../cadpeek_rs"
 description = "Pure domain-agnostic CAD geometry, SE(3) transforms, analytic curves, unit dimensional analysis, canonical scene IR, and single authoritative INSERT/MINSERT block expander"
 
 [dependencies]
 acadrust = { workspace = true }
-kurbo = "0.13.1"
+kurbo = "0.13.2"
+pathfinding = "4.17"
+bnum = { version = "0.13", features = ["numtraits"] }
 polycool = "0.4"
-regex = { workspace = true }
 rstar = "0.14"
 serde = { version = "1", features = ["derive", "rc"] }
 
-[lints.rust]
-warnings = "deny"
+[lints]
+workspace = true

@@ -79,7 +79,7 @@ impl SplineSpan {
         let det = x.cross(y);
         let eps = noise(a).max(noise(b.raise()));
         let error = eps * x.hypot().max(y.hypot()) / det.abs();
-        if !(error < 1e-7) || self.cubic_loop().is_some() {
+        if error.is_nan() || error >= 1e-7 || self.cubic_loop().is_some() {
             return None;
         }
         let [v, w, z] = coefficients(a);

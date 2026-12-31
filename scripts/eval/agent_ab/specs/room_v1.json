@@ -1,0 +1,57 @@
+{
+ "units": "mm",
+ "layers": [
+  {
+   "name": "A-WALL",
+   "color": 7
+  }
+ ],
+ "entities": [
+  {
+   "type": "polyline",
+   "points": [
+    [
+     0,
+     0
+    ],
+    [
+     3600,
+     0
+    ],
+    [
+     3600,
+     4200
+    ],
+    [
+     0,
+     4200
+    ]
+   ],
+   "closed": true,
+   "layer": "A-WALL"
+  },
+  {
+   "type": "polyline",
+   "points": [
+    [
+     -240,
+     -240
+    ],
+    [
+     3840,
+     -240
+    ],
+    [
+     3840,
+     4440
+    ],
+    [
+     -240,
+     4440
+    ]
+   ],
+   "closed": true,
+   "layer": "A-WALL"
+  }
+ ]
+}

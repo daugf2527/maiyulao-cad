@@ -10,131 +10,27 @@
 //!    + SORTENTSTABLE + MINSERT + HATCH + TABLE + DIMENSION) into a unified `RichSceneIR`
 //!    consumed by all downstream rendering/export backends (`svg_labels`, `pdf_export`, `render`, `tiles`).
 
-pub mod builtin_shx;
+pub use cad_shx::builtin_shx;
 pub mod explode_bridge;
+mod hatch_limits;
+pub(crate) use hatch_limits::HatchLimits;
 pub mod linetype;
 pub mod normalize;
+mod origins;
 pub mod raster_vpclip;
 pub(crate) mod text_layout;
+mod underlay;
 
-use acadrust::objects::{ObjectType, SortEntitiesTable};
-use acadrust::{CadDocument, EntityType, Handle};
-use std::collections::HashMap;
+use origins::Origins;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+pub use cad_kernel::sort_order::SortOrderIndex;
+
+/// A polyline width no larger than this is no width: the segment is drawn as a line.
+pub(crate) const THIN_WIDTH: f64 = 1e-6;
 pub use normalize::{build_rich_scene_ir, build_rich_scene_ir_prepared, PreparedLayout};
 pub(crate) use normalize::build_rich_scene_ir_prepared_with_font;
-
-// ============================================================================
-// 1. SORTENTSTABLE (DRAWORDER) Index
-// ============================================================================
-
-/// O(N) lookup table mapping `BlockRecord` handles (e.g. `*Model_Space`, `*Paper_Space`,
-/// or named blocks) to their `SORTENTSTABLE` draw-order table.
-#[derive(Default)]
-pub struct SortOrderIndex<'a> {
-    by_block_handle: HashMap<u64, &'a SortEntitiesTable>,
-}
-
-impl<'a> SortOrderIndex<'a> {
-    /// Build a `SortOrderIndex` in a single O(N) pass over `doc.objects`.
-    /// Checks both `st.block_owner_handle` (DXF 330) and extension dictionary `"ACAD_SORTENTS"`.
-    pub fn build(doc: &'a CadDocument) -> Self {
-        let mut by_block_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
-        let mut tables_by_handle: HashMap<u64, &'a SortEntitiesTable> = HashMap::new();
-
-        // Collect and sort deterministically by handle so duplicate SORTENTSTABLE objects
-        // always resolve identically across runs (zero HashMap iteration-order jitter).
-        let mut sort_tables: Vec<&'a SortEntitiesTable> = doc
-            .objects
-            .values()
-            .filter_map(|obj| match obj {
-                ObjectType::SortEntitiesTable(st) => Some(st),
-                _ => None,
-            })
-            .collect();
-        sort_tables.sort_by_key(|st| (st.block_owner_handle.value(), st.handle.value()));
-
-        for st in sort_tables {
-            if !st.handle.is_null() {
-                tables_by_handle.insert(st.handle.value(), st);
-            }
-            if !st.block_owner_handle.is_null() {
-                // Later handles override earlier ones per AutoCAD DRAWORDER protocol.
-                by_block_handle.insert(st.block_owner_handle.value(), st);
-            }
-        }
-
-        // Secondary resolution via Dictionary("ACAD_SORTENTS") -> SortEntitiesTable
-        if !tables_by_handle.is_empty() {
-            let mut sort_dics: Vec<(u64, u64, u64)> = doc
-                .objects
-                .values()
-                .filter_map(|obj| match obj {
-                    ObjectType::Dictionary(dic) if !dic.owner.is_null() => dic
-                        .entries
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_SORTENTS"))
-                        .map(|(_, h)| (dic.owner.value(), dic.handle.value(), h.value())),
-                    _ => None,
-                })
-                .collect();
-            sort_dics.sort_unstable();
-            for (owner_h, _dic_h, st_h) in sort_dics {
-                if let Some(&st) = tables_by_handle.get(&st_h) {
-                    by_block_handle.entry(owner_h).or_insert(st);
-                }
-            }
-        }
-
-        Self { by_block_handle }
-    }
-
-    #[inline]
-    pub fn get(&self, block_record_handle: Handle) -> Option<&'a SortEntitiesTable> {
-        self.by_block_handle.get(&block_record_handle.value()).copied()
-    }
-
-    // Preserve creation order for ties. Borrow unsorted input, and reuse an
-    // owned layout's allocation when the caller no longer needs creation order.
-    fn ordered<'b, T: Clone>(
-        &self,
-        block: Handle,
-        mut rows: std::borrow::Cow<'b, [T]>,
-        handle: impl Fn(&T) -> Handle,
-    ) -> std::borrow::Cow<'b, [T]> {
-        if let Some(table) = self.get(block).filter(|t| !t.is_empty() && rows.len() > 1) {
-            rows.to_mut().sort_by_cached_key(|row| table.effective_sort_handle(handle(row)).value());
-        }
-        rows
-    }
-
-    pub(crate) fn handle_view<'b>(
-        &self,
-        block: Handle,
-        handles: &'b [Handle],
-    ) -> std::borrow::Cow<'b, [Handle]> {
-        self.ordered(block, handles.into(), |h| *h)
-    }
-
-    pub(crate) fn entity_view<'b, 'doc>(
-        &self,
-        block: Handle,
-        entities: std::borrow::Cow<'b, [&'doc EntityType]>,
-    ) -> std::borrow::Cow<'b, [&'doc EntityType]> {
-        self.ordered(block, entities, |e| e.common().handle)
-    }
-
-    /// Owned draw-order handles for callers that retain or modify the list.
-    pub fn ordered_handles(&self, block: Handle, handles: &[Handle]) -> Vec<Handle> {
-        self.handle_view(block, handles).into_owned()
-    }
-
-    /// Owned entity references in draw order.
-    pub fn ordered_entities<'b>(&self, block: Handle, ents: &[&'b EntityType]) -> Vec<&'b EntityType> {
-        self.entity_view(block, ents.into()).into_owned()
-    }
-}
 
 // ============================================================================
 // 2. Compact Deduplicated StyleTable & RichPrimitive Stream
@@ -172,16 +68,30 @@ pub struct StyleEntry {
     pub lineweight_mm_x100: Option<u16>,
     /// Resolved lowercase linetype name (`"continuous"`, `"dashed"`, etc.).
     pub linetype_name: String,
-    /// Quantized world linetype scale (`ent_scale * $LTSCALE * vp_lt_scale * 1000`,
-    /// where `vp_lt_scale` applies only when `$PSLTSCALE == 0`; excludes INSERT matrix
-    /// scale to match AutoCAD). Backends multiply by `vp.scale` to get pixel/point dash lengths.
-    pub linetype_scale_x1000: u32,
+    /// Canonical IEEE-754 `f64::to_bits()` representation of the positive finite world linetype
+    /// scale (`ent_scale * $LTSCALE * vp_lt_scale`, where `vp_lt_scale` applies only when
+    /// `$PSLTSCALE == 0`; excludes INSERT matrix scale to match AutoCAD). Storing exact `f64`
+    /// bits preserves `Eq + Hash` without `0.001` quantization truncation or `u32` overflow on
+    /// micron-scale mechanical or large-coordinate geodetic drawings (`#276`).
+    pub linetype_scale_bits: u64,
 }
 
 impl StyleEntry {
+    /// Canonicalize a world linetype scale into a positive finite `f64::to_bits()` hash key.
+    #[inline]
+    pub fn encode_lt_scale(scale: f64) -> u64 {
+        let s = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        s.to_bits()
+    }
+
     #[inline]
     pub fn world_lt_scale(&self) -> f64 {
-        ((self.linetype_scale_x1000 as f64) / 1000.0).max(1e-4)
+        let s = f64::from_bits(self.linetype_scale_bits);
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
     }
 
     #[inline]
@@ -213,7 +123,7 @@ impl StyleTable {
         alpha: u8,
         lineweight_mm_x100: Option<u16>,
         linetype_name: &str,
-        linetype_scale_x1000: u32,
+        linetype_scale_bits: u64,
     ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -222,7 +132,7 @@ impl StyleTable {
         alpha.hash(&mut h);
         lineweight_mm_x100.hash(&mut h);
         linetype_name.hash(&mut h);
-        linetype_scale_x1000.hash(&mut h);
+        linetype_scale_bits.hash(&mut h);
         h.finish()
     }
 
@@ -234,7 +144,7 @@ impl StyleTable {
         alpha: u8,
         lineweight_mm_x100: Option<u16>,
         linetype_name: &str,
-        linetype_scale_x1000: u32,
+        linetype_scale_bits: u64,
     ) -> StyleId {
         let h = Self::hash_parts(
             layer_name,
@@ -242,7 +152,7 @@ impl StyleTable {
             alpha,
             lineweight_mm_x100,
             linetype_name,
-            linetype_scale_x1000,
+            linetype_scale_bits,
         );
         if let Some(bucket) = self.buckets.get(&h) {
             for &id in bucket {
@@ -250,7 +160,7 @@ impl StyleTable {
                     if existing.color == color
                         && existing.alpha == alpha
                         && existing.lineweight_mm_x100 == lineweight_mm_x100
-                        && existing.linetype_scale_x1000 == linetype_scale_x1000
+                        && existing.linetype_scale_bits == linetype_scale_bits
                         && existing.layer_name == layer_name
                         && existing.linetype_name == linetype_name
                     {
@@ -266,7 +176,7 @@ impl StyleTable {
             alpha,
             lineweight_mm_x100,
             linetype_name: linetype_name.to_string(),
-            linetype_scale_x1000,
+            linetype_scale_bits,
         });
         self.buckets.entry(h).or_default().push(id);
         id
@@ -279,7 +189,7 @@ impl StyleTable {
             entry.alpha,
             entry.lineweight_mm_x100,
             &entry.linetype_name,
-            entry.linetype_scale_x1000,
+            entry.linetype_scale_bits,
         );
         if let Some(bucket) = self.buckets.get(&h) {
             for &id in bucket {
@@ -374,13 +284,92 @@ pub struct HatchTilingLine {
     pub origin_world: [f64; 2],
 }
 
-/// Analytical 2-stop linear gradient metadata for CAD Gradient HATCH entities (consumed by
-/// `krilla::paint::LinearGradient` in `pdf_export.rs` to emit native PDF `/ShadingType 2`).
-#[derive(Debug, Clone, Copy)]
+/// CAD HATCH gradient geometry family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GradientKind {
+    Linear,
+    Cylinder,
+    Spherical,
+    Hemispherical,
+    Curved,
+}
+
+impl GradientKind {
+    pub fn from_cad_name(name: &str) -> (Self, bool) {
+        let upper = name.trim().to_ascii_uppercase();
+        let (inverted, base) = match upper.strip_prefix("INV") {
+            Some(rest) => (true, rest),
+            None => (false, upper.as_str()),
+        };
+        let kind = match base {
+            "CYLINDER" => Self::Cylinder,
+            "SPHERICAL" => Self::Spherical,
+            "HEMISPHERICAL" => Self::Hemispherical,
+            "CURVED" => Self::Curved,
+            _ => Self::Linear,
+        };
+        (kind, inverted)
+    }
+
+    pub fn is_radial(self) -> bool {
+        matches!(self, Self::Spherical | Self::Hemispherical)
+    }
+}
+
+/// Analytical gradient metadata for CAD Gradient HATCH entities (consumed by
+/// `tiny-skia`, `vello`, `krilla`, and SVG export). Carries full stop lists so
+/// legacy 3+/4-stop files still preview accurately while creation enforces 2 stops.
+#[derive(Debug, Clone)]
 pub struct GradientFillMeta {
+    pub kind: GradientKind,
+    pub inverted: bool,
     pub color0: ResolvedColor,
     pub color1: ResolvedColor,
     pub angle_rad: f64,
+    pub shift: f64,
+    pub stops: Vec<(f32, ResolvedColor)>,
+}
+
+impl GradientFillMeta {
+    /// Returns sorted, clamped `[0.0, 1.0]` gradient stops with `>= 2` entries,
+    /// applying `inverted` reversal and symmetric expansion for `Cylinder`/`Curved`.
+    pub fn effective_stops(&self) -> Vec<(f32, ResolvedColor)> {
+        let mut out: Vec<(f32, ResolvedColor)> = if self.stops.len() >= 2 {
+            self.stops
+                .iter()
+                .map(|&(p, c)| {
+                    let pos = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+                    (pos, c)
+                })
+                .collect()
+        } else {
+            vec![(0.0, self.color0), (1.0, self.color1)]
+        };
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Per Autodesk AcDbHatch: SPHERICAL/HEMISPHERICAL evaluate t = 1 - r,
+        // placing stop 1.0 (color1) at the center (r = 0) and stop 0.0 (color0) at the edge (r = 1).
+        // INV* flips direction back via XOR so INVSPHERICAL/INVHEMISPHERICAL place color0 at center.
+        // Before the mirroring below: reversing its c0, c1, c0 would leave INVCYLINDER like CYLINDER.
+        if self.kind.is_radial() ^ self.inverted {
+            out = out
+                .into_iter()
+                .rev()
+                .map(|(p, c)| ((1.0 - p).clamp(0.0, 1.0), c))
+                .collect();
+        }
+        if matches!(self.kind, GradientKind::Cylinder | GradientKind::Curved) && out.len() == 2 {
+            // AutoCAD GFSHIFT (group code 461): 0.0 = centered (0.5), 1.0 = shifted left (~0.25).
+            let mid = if self.shift.is_finite() && (0.0..=1.0).contains(&self.shift) {
+                0.5 - 0.25 * (self.shift as f32)
+            } else {
+                0.5
+            };
+            let c0 = out[0].1;
+            let c1 = out[1].1;
+            out = vec![(0.0, c0), (mid, c1), (1.0, c0)];
+        }
+        out
+    }
 }
 
 /// Boxed payload for [`RichPrimitive::StrokeSegments`] to keep the enum inline size compact.
@@ -453,6 +442,8 @@ pub enum RichPrimitive {
         force_solid: bool,
         /// Optional fixed screen-space dash `[on_px, off_px]` (e.g. placeholder dashed box).
         explicit_dash_px: Option<[f32; 2]>,
+        /// Optional analytical world-space cubic Béziers (`kurbo` / spline fit) for smooth PDF `"c"` curves.
+        bezier_cubics: Option<Box<Vec<[[f64; 2]; 4]>>>,
         clip_id: Option<u32>,
     },
     /// Batched line segments (3D mesh wireframes & clipped vector HATCH pattern lines).
@@ -520,6 +511,48 @@ impl RichPrimitive {
             Self::StrokeSegments(d) => d.clip_id,
             Self::RasterQuad(d) => d.clip_id,
             Self::PositionedText(d) => d.clip_id,
+        }
+    }
+
+    /// Project the primitive into the shared canonical geometry contract. This keeps every
+    /// closed ring, hole, and disconnected component available to non-paint consumers.
+    pub fn canonical_geometry(&self) -> Option<cad_kernel::CanonicalGeometry> {
+        match self {
+            Self::StrokePolyline { pts, closed, .. } if *closed && pts.len() >= 3 => {
+                Some(cad_kernel::CanonicalGeometry::Polygons {
+                    polygons: vec![cad_kernel::CanonicalPolygon {
+                        exterior: pts.clone(),
+                        holes: Vec::new(),
+                    }],
+                })
+            }
+            Self::StrokePolyline { pts, closed, .. } if pts.len() >= 2 => {
+                Some(cad_kernel::CanonicalGeometry::Polyline {
+                    points: pts.clone(),
+                    closed: *closed,
+                })
+            }
+            Self::StrokeSegments(data) => Some(cad_kernel::CanonicalGeometry::Segments {
+                segments: data.segments.clone(),
+            }),
+            Self::FilledContours { contours, .. } if !contours.is_empty() => {
+                let polygons = cad_kernel::canonical_polygons_from_rings(contours);
+                (!polygons.is_empty()).then_some(cad_kernel::CanonicalGeometry::Polygons { polygons })
+            }
+            Self::WipeoutMask { polygon, .. } if polygon.len() >= 3 => {
+                Some(cad_kernel::CanonicalGeometry::Polygons {
+                    polygons: vec![cad_kernel::CanonicalPolygon {
+                        exterior: polygon.clone(),
+                        holes: Vec::new(),
+                    }],
+                })
+            }
+            Self::Circle { center, radius, .. } => Some(cad_kernel::CanonicalGeometry::Circle {
+                center: *center,
+                radius: *radius,
+            }),
+            Self::RasterQuad(_) | Self::PointMarker { .. } | Self::PositionedText(_) => None,
+            _ => None,
         }
     }
 
@@ -620,6 +653,8 @@ pub struct RichBuildOptions {
     pub allow_subpixel_cull: bool,
     /// Enable mega-drawing simplification guard (>250,000 entities, e.g. SVG).
     pub allow_mega_guard: bool,
+    /// Enable screen-space pixel error decimation & tiny sub-block HLOD proxies for raster outputs.
+    pub allow_raster_lod: bool,
     /// Fast path for `labels-json`: skip non-text primitives completely.
     pub text_only: bool,
     /// Expand complex linetypes (`---GAS---` / shapes) into inline strokes & texts.
@@ -632,6 +667,14 @@ pub struct RichBuildOptions {
     pub shx_dir: Option<String>,
     /// Optional case-insensitive layer allowlist restricting emitted non-Insert primitives.
     pub layer_filter: Option<std::collections::HashSet<String>>,
+    /// Include entities on non-plotting layers (`Defpoints` or `Layer.is_plottable == false`).
+    /// Defaults to `false`, matching AutoCAD / BricsCAD Plot and PDF output semantics.
+    pub include_nonplot: bool,
+    /// Skip emitting 2D wireframe strokes for `3DSOLID`/`SURFACE`/`BODY` when already rendered
+    /// by the shaded Z-buffer pass (`render_3d_zbuf`).
+    pub skip_acis_wireframe: bool,
+    /// Host document handles actually shaded by `render_3d_zbuf` (never XREF child solids).
+    pub shaded_3d_handles: Option<std::collections::HashSet<acadrust::Handle>>,
 }
 
 impl Default for RichBuildOptions {
@@ -642,41 +685,36 @@ impl Default for RichBuildOptions {
             view_span_world: 1000.0,
             allow_subpixel_cull: false,
             allow_mega_guard: false,
+            allow_raster_lod: false,
             text_only: false,
             expand_complex_linetypes: true,
             generate_hatch_patterns: true,
             decode_rasters: true,
             shx_dir: None,
             layer_filter: None,
+            include_nonplot: false,
+            skip_acis_wireframe: false,
+            shaded_3d_handles: None,
         }
     }
 }
 
-// Append-only ranges. A complex linetype can emit many strokes and labels.
-#[derive(Debug, Clone, Default)]
-struct Origins {
-    paths: Vec<(usize, String, String)>,
-    ranges: Vec<(std::ops::Range<usize>, u64, usize)>,
-}
+#[derive(Clone, Default)]
+struct CachedCanonicalCell(std::sync::Arc<std::sync::OnceLock<cad_kernel::CanonicalScene>>);
 
-impl Origins {
-    fn path(&self, mut id: usize) -> (Arc<[String]>, Arc<[String]>) {
-        let (mut blocks, mut inserts) = (Vec::new(), Vec::new());
-        while id != 0 {
-            let (parent, name, key) = &self.paths[id - 1];
-            blocks.push(name.clone());
-            inserts.push(key.clone());
-            id = *parent;
-        }
-        blocks.reverse();
-        inserts.reverse();
-        (blocks.into(), inserts.into())
+impl std::fmt::Debug for CachedCanonicalCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCanonicalCell")
+            .field("initialized", &self.0.get().is_some())
+            .finish()
     }
 }
 
 /// Unified style-aware Rich Scene IR produced by the single frontend normalizer.
 #[derive(Debug, Clone)]
 pub struct RichSceneIR {
+    /// Canonical source path used to bind render/PDF evidence to the input snapshot.
+    pub path: String,
     pub raw_layout: String,
     pub active_layout: String,
     pub ucs_deg: f64,
@@ -693,17 +731,22 @@ pub struct RichSceneIR {
     pub visible_entities: usize,
     pub visible_texts: usize,
     pub has_image: bool,
-    pub has_underlay: bool,
     pub viewport_rendered: bool,
+    pub(crate) wide_dash_fallbacks: normalize::WideDashFallbacks,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<&'static str>,
     pub used_draworder: bool,
     pub complex_linetype_texts: usize,
+    pub(crate) linetype_rep_limits: linetype::RepLimitHits,
     pub exploded_fallbacks: usize,
     pub raster_quads: usize,
     pub nonrect_vpclips: usize,
+    pub(crate) hatch_limits: HatchLimits,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub hidden_layer_entity_count: usize,
+    pub hidden_by_layer: BTreeMap<String, usize>,
+    cached_canonical: CachedCanonicalCell,
 }
 
 impl RichSceneIR {
@@ -713,6 +756,65 @@ impl RichSceneIR {
             return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
         }
         crate::cache_version::check_cancelled()
+    }
+
+    /// Borrow the lazily materialized [`cad_kernel::CanonicalScene`] view (cached on demand).
+    pub fn canonical_scene(&self) -> &cad_kernel::CanonicalScene {
+        self.cached_canonical.0.get_or_init(|| self.to_canonical_scene())
+    }
+
+    fn canonical_entity(
+        &self,
+        prim: &RichPrimitive,
+        source: Option<(u64, usize, usize)>,
+        paths: &mut rustc_hash::FxHashMap<usize, (Arc<[String]>, Arc<[String]>)>,
+        clips_len: usize,
+    ) -> (Option<cad_kernel::CanonicalEntity>, bool) {
+        let Some(bbox) = prim.world_bbox() else {
+            return (None, false);
+        };
+        let style_id = prim.style_id().0;
+        let layer = self
+            .styles
+            .get(prim.style_id())
+            .map(|s| s.layer_name.clone())
+            .unwrap_or_default();
+        let (clip_id, invalid_clip) = match prim.clip_id() {
+            None => (0, false),
+            Some(c) if (c as usize) < clips_len && c < u16::MAX as u32 => (c as u16 + 1, false),
+            Some(_) => (0, true),
+        };
+        let (etype, text, handle_hex, flags) = canonical_primitive_meta(prim);
+        let (handle, path_id, source_document_id) = source.map_or_else(
+            || (u64::from_str_radix(&handle_hex, 16).unwrap_or(0), 0, 0),
+            |(handle, path, source_document_id)| (handle, path, source_document_id),
+        );
+        let (block_path, insert_handle_path) =
+            paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
+        let geometry = prim.canonical_geometry();
+        let (length, area) = geometry
+            .as_ref()
+            .map(cad_kernel::canonical_geometry_metrics)
+            .unwrap_or((0.0, 0.0));
+        (
+            Some(cad_kernel::CanonicalEntity {
+                source_document_id,
+                handle,
+                etype: etype.to_string(),
+                layer,
+                bbox,
+                length,
+                area,
+                geometry,
+                text,
+                block_path,
+                insert_handle_path,
+                style_id,
+                clip_id,
+                flags,
+            }),
+            invalid_clip,
+        )
     }
 
     /// Project this [`RichSceneIR`] into the shared [`cad_kernel::CanonicalScene`] contract
@@ -752,114 +854,89 @@ impl RichSceneIR {
             })
             .collect();
         let mut invalid_clips = 0usize;
-        let mut entities: Vec<cad_kernel::CanonicalEntity> =
-            Vec::with_capacity(self.primitives.len());
-        let mut ranges = self.origins.ranges.iter().peekable();
+        let mut entities = Vec::with_capacity(self.primitives.len());
+        let mut ranges = self.origins.runs.0.iter().peekable();
         let mut paths = rustc_hash::FxHashMap::default();
         for (index, prim) in self.primitives.iter().enumerate() {
-            let Some(bbox) = prim.world_bbox() else {
-                continue;
-            };
-            let style_id = prim.style_id().0;
-            let layer = self
-                .styles
-                .get(prim.style_id())
-                .map(|s| s.layer_name.clone())
-                .unwrap_or_default();
-            let clip_id = match prim.clip_id() {
-                None => 0,
-                Some(c) if (c as usize) < clips.len() && c < u16::MAX as u32 => c as u16 + 1,
-                Some(_) => {
-                    invalid_clips += 1;
-                    0
-                }
-            };
-            let (etype, text, handle_hex, flags) = match prim {
-                RichPrimitive::StrokePolyline { closed, .. } => (
-                    "POLYLINE",
-                    None,
-                    String::new(),
-                    if *closed {
-                        cad_kernel::canonical_scene::FLAG_CLOSED
-                    } else {
-                        0
-                    },
-                ),
-                RichPrimitive::StrokeSegments(_) => ("SEGMENTS", None, String::new(), 0),
-                RichPrimitive::FilledContours { .. } => (
-                    "HATCH",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::WipeoutMask { .. } => (
-                    "WIPEOUT",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::RasterQuad(_) => ("IMAGE", None, String::new(), 0),
-                RichPrimitive::Circle { .. } => (
-                    "CIRCLE",
-                    None,
-                    String::new(),
-                    cad_kernel::canonical_scene::FLAG_CLOSED,
-                ),
-                RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
-                RichPrimitive::PositionedText(d) => (
-                    d.etype,
-                    Some(d.text.clone()),
-                    d.handle.clone().unwrap_or_default(),
-                    cad_kernel::canonical_scene::FLAG_IS_TEXT,
-                ),
-            };
             while ranges.peek().is_some_and(|r| r.0.end <= index) {
                 ranges.next();
             }
-            let source = ranges.peek().filter(|r| r.0.contains(&index));
-            let handle = source.map(|r| r.1)
-                .or_else(|| u64::from_str_radix(&handle_hex, 16).ok()).unwrap_or(0);
-            let path_id = source.map_or(0, |r| r.2);
-            let (block_path, insert_handle_path) =
-                paths.entry(path_id).or_insert_with(|| self.origins.path(path_id)).clone();
-            entities.push(cad_kernel::CanonicalEntity {
-                handle,
-                etype: etype.to_string(),
-                layer,
-                bbox,
-                length: 0.0,
-                area: 0.0,
-                text,
-                block_path,
-                insert_handle_path,
-                style_id,
-                clip_id,
-                flags,
-            });
+            let source = ranges.peek().filter(|r| r.0.contains(&index)).map(|(_, source)| *source);
+            let (entity, invalid) = self.canonical_entity(prim, source, &mut paths, clips.len());
+            invalid_clips += usize::from(invalid);
+            if let Some(entity) = entity {
+                entities.push(entity);
+            }
         }
         let mut degraded_reasons = Vec::new();
+        self.hatch_limits.append_reason(&mut degraded_reasons);
         if invalid_parents != 0 {
             degraded_reasons.push(format!("canonical_invalid_clip_parent({invalid_parents})"));
         }
+        self.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
         if invalid_clips != 0 {
             degraded_reasons.push(format!("canonical_unresolved_clip({invalid_clips})"));
         }
-        cad_kernel::CanonicalScene::from_entities(
-            String::new(),
-            self.active_layout.clone(),
-            self.ucs_deg,
-            styles,
-            clips,
-            entities,
-            cad_kernel::CanonicalDiagnostics {
-                depth_truncated_count: self.depth_truncated_count,
-                cycle_refs_count: self.cycle_refs_count,
-                invalid_entities_skipped: 0,
-                occluded_entities_count: 0,
-                bbox_outliers_excluded: 0,
-                degraded_reasons,
+        self.linetype_rep_limits.append_reason(&mut degraded_reasons);
+        crate::scene_ir::build_canonical_scene_shared(
+            crate::scene_ir::CanonicalProjectionSpec {
+                path: self.path.clone(),
+                active_layout: self.active_layout.clone(),
+                ucs_deg: self.ucs_deg,
+                styles,
+                clips,
+                entities,
+                diagnostics: cad_kernel::CanonicalDiagnostics {
+                    depth_truncated_count: self.depth_truncated_count,
+                    cycle_refs_count: self.cycle_refs_count,
+                    invalid_entities_skipped: 0,
+                    occluded_entities_count: 0,
+                    bbox_outliers_excluded: 0,
+                    degraded_reasons,
+                },
+                shared_rtree: None,
             },
         )
+    }
+}
+
+fn canonical_primitive_meta(
+    prim: &RichPrimitive,
+) -> (&'static str, Option<String>, String, u16) {
+    match prim {
+        RichPrimitive::StrokePolyline { closed, .. } => (
+            "POLYLINE",
+            None,
+            String::new(),
+            u16::from(*closed) * cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::StrokeSegments(_) => ("SEGMENTS", None, String::new(), 0),
+        RichPrimitive::FilledContours { .. } => (
+            "HATCH",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::WipeoutMask { .. } => (
+            "WIPEOUT",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::RasterQuad(_) => ("IMAGE", None, String::new(), 0),
+        RichPrimitive::Circle { .. } => (
+            "CIRCLE",
+            None,
+            String::new(),
+            cad_kernel::canonical_scene::FLAG_CLOSED,
+        ),
+        RichPrimitive::PointMarker { .. } => ("POINT", None, String::new(), 0),
+        RichPrimitive::PositionedText(d) => (
+            d.etype,
+            Some(d.text.clone()),
+            d.handle.clone().unwrap_or_default(),
+            cad_kernel::canonical_scene::FLAG_IS_TEXT,
+        ),
     }
 }
 
@@ -867,10 +944,63 @@ impl RichSceneIR {
 mod tests {
     use super::*;
     use acadrust::entities::{Hatch, Line, Text};
-    use acadrust::objects::{Dictionary, SortEntitiesTable};
+    use acadrust::objects::{Dictionary, ObjectType, SortEntitiesTable};
     use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeComplexData, LineTypeElement};
     use acadrust::types::Vector3;
+    use acadrust::{CadDocument, EntityType, Handle};
     use std::path::Path;
+
+    #[test]
+    fn canonical_projection_preserves_holes_and_disconnected_regions() {
+        let outer = vec![[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let hole = vec![[2., 2.], [8., 2.], [8., 8.], [2., 8.]];
+        let disjoint = vec![[20., 0.], [23., 0.], [23., 3.], [20., 3.]];
+        let primitive = RichPrimitive::FilledContours {
+            contours: vec![outer, hole, disjoint],
+            fill_rule: RichFillRule::EvenOdd,
+            use_fill_palette: true,
+            alpha_override: None,
+            gradient: None,
+            style: StyleId(0),
+            clip_id: None,
+        };
+        let geometry = primitive.canonical_geometry().expect("canonical polygons");
+        let cad_kernel::CanonicalGeometry::Polygons { polygons } = &geometry else {
+            panic!("expected polygon geometry");
+        };
+        assert_eq!(polygons.len(), 2);
+        assert_eq!(polygons[0].holes.len(), 1);
+        let (length, area) = cad_kernel::canonical_geometry_metrics(&geometry);
+        assert!((length - 76.).abs() < 1e-9, "length={length}");
+        assert!((area - 73.).abs() < 1e-9, "area={area}");
+        assert_eq!(
+            cad_kernel::canonical_fill_rings(&geometry).len(),
+            3,
+            "canonical fill consumers must receive shell, hole and disconnected rings"
+        );
+    }
+
+    #[test]
+    fn canonical_projection_keeps_source_document_identity_for_xref_runs() {
+        let doc = acadrust::CadDocument::new();
+        let mut rich = build_rich_scene_ir(&doc, Path::new(""), "Model", false, None).unwrap();
+        rich.primitives = vec![RichPrimitive::StrokePolyline {
+            pts: vec![[0., 0.], [10., 0.]],
+            closed: false,
+            width_mul: 1.0,
+            constant_width_world: 0.0,
+            force_solid: false,
+            explicit_dash_px: None,
+            bezier_cubics: None,
+            style: StyleId(0),
+            clip_id: None,
+        }];
+        rich.origins.runs.record(0..1, Some((42, 0, 7)));
+        let view = rich.to_canonical_scene();
+        assert_eq!(view.entities.len(), 1);
+        assert_eq!(view.entities[0].handle, 42);
+        assert_eq!(view.entities[0].source_document_id, 7);
+    }
 
     #[test]
     fn canonical_keeps_clip_chain_without_aliasing_invalid_indices() {
@@ -911,7 +1041,7 @@ mod tests {
         let mut table = SortEntitiesTable::for_block(block);
         table.add_entry(handles[0], Handle::new(3));
         table.add_entry(handles[2], Handle::new(1));
-        let index = SortOrderIndex { by_block_handle: HashMap::from([(block.value(), &table)]) };
+        let index = SortOrderIndex::from_tables(HashMap::from([(block.value(), &table)]));
         let expected = [6, 2, 8, 3].map(Handle::new);
         assert_eq!(index.handle_view(block, &handles).as_ref(), &expected);
         assert_eq!(index.ordered_handles(block, &handles), expected);
@@ -992,6 +1122,41 @@ mod tests {
             sz <= 80,
             "RichPrimitive grew to {sz} bytes (> 80 B); box heavy variants to avoid scene RAM bloat"
         );
+    }
+
+    #[test]
+    fn test_style_entry_lt_scale_preserves_micron_and_geodetic_range() {
+        let mut table = StyleTable::new();
+        let micron = 1.25e-5_f64;
+        let geodetic = 5.5e8_f64;
+        let id_micron = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(micron),
+        );
+        let id_geo = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(geodetic),
+        );
+        let id_nan = table.intern_ref(
+            "0",
+            ResolvedColor::Aci(7),
+            255,
+            None,
+            "dashed",
+            StyleEntry::encode_lt_scale(f64::NAN),
+        );
+        assert_ne!(id_micron, id_geo);
+        assert_eq!(table.get(id_micron).unwrap().world_lt_scale(), micron);
+        assert_eq!(table.get(id_geo).unwrap().world_lt_scale(), geodetic);
+        assert_eq!(table.get(id_nan).unwrap().world_lt_scale(), 1.0);
     }
 
     #[test]

@@ -265,36 +265,11 @@ def test_5_13_inspect_elicitation_surfaces_missing_xrefs(tmp_path: Path) -> None
     insp = out.get("inspect", out)
     missing_xrefs = [x["block_name"] for x in insp.get("xref_status", []) if not x.get("found")]
     assert "MISSING_GRID_XR" in missing_xrefs, f"Expected MISSING_GRID_XR in {insp.get('xref_status')}"
-    questions = out.get("elicitation", {}).get("questions", [])
+    questions = insp.get("elicitation", {}).get("questions", [])
     asset_q = next((q for q in questions if q.get("id") == "missing_assets_or_encoding"), None)
     assert asset_q is not None, f"Expected missing_assets_or_encoding in {questions}"
     ev = asset_q.get("evidence_summary", "")
     assert "XREF" in ev or "MISSING_GRID_XR" in ev, f"Expected XREF in evidence: {ev}"
-
-
-def test_5_14_autolisp_quoted_lambda_repeat_function_div_minmax(tmp_path: Path) -> None:
-    """#5.14: AutoLISP supports '(lambda ...), REPEAT, FUNCTION, unary (/ 5)==5, integer MIN/MAX."""
-    dxf = tmp_path / "tiny.dxf"
-    doc = ezdxf.new("R12")
-    doc.modelspace().add_line((0, 0), (10, 0))
-    doc.saveas(dxf)
-
-    cases = [
-        ("(mapcar '(lambda (x) (* x 2)) '(1 2 3))", [2, 4, 6]),
-        ("(apply '(lambda (a b) (+ a b)) '(1 2))", 3),
-        ("(progn (setq s 0) (repeat 4 (setq s (+ s 3))) s)", 12),
-        ("(apply (function +) '(10 20 30))", 60),
-        ("(/ 5)", 5),
-        ("(min 3 1 2)", 1),
-        ("(max 3 7 2)", 7),
-    ]
-    for expr, expected in cases:
-        out = _run_json("audit", str(dxf), "--json", "--lisp", expr)
-        lp = out["lisp_probe"]
-        assert lp["ok"] is True, f"Expr {expr} failed: {lp}"
-        assert lp["value"] == expected, f"Expr {expr}: got {lp['value']!r}, expected {expected!r}"
-        if isinstance(expected, int):
-            assert isinstance(lp["value"], int), f"Expr {expr} returned float {lp['value']!r}"
 
 
 def test_5_15_standards_where_prop_matches_dxf_entity_type_name(tmp_path: Path) -> None:
@@ -409,7 +384,7 @@ def test_5_28_catalog_search_unicode_casefold_snippet_contains_hit(tmp_path: Pat
     }
     (cat_dir / "catalog_search.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    out = _run_json("catalog-search", str(cat_dir), "抗渗混凝土", "--json")
+    out = _run_json("query", str(cat_dir), "--text", "抗渗混凝土", "--json")
     hits = out.get("results", [])
     assert len(hits) == 1
     assert "抗渗混凝土" in hits[0]["matched_snippet"]

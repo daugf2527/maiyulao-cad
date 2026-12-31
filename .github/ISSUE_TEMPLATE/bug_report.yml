@@ -1,0 +1,56 @@
+name: Bug Report
+description: Report a bug in maiyulao-cad (CLI, MCP, Python SDK, or rendering/parsing)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what happened vs. what you expected.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact CLI command, MCP call, or minimal Python snippet.
+      placeholder: |
+        maiyulao-cad inspect sample.dwg
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: maiyulao-cad version
+      description: Output of `maiyulao-cad --version` or package version.
+      placeholder: "e.g. 10.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x86_64)
+    validations:
+      required: true
+
+  - type: input
+    id: cad-format
+    attributes:
+      label: Drawing format / version (if applicable)
+      description: e.g. DWG R2018 (AC1032), DXF R2010, etc. Please do NOT attach proprietary/confidential drawings.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      render: shell

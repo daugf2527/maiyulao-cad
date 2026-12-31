@@ -39,8 +39,8 @@ def move(item, delta=(300, 0)):
 
 def prepare(tmp_path, ext="dxf"):
     source = tmp_path / f"source.{ext}"
-    cadpeek.create_drawing(json.loads(SAMPLE.read_text(encoding="utf-8")), source)
-    query = cadpeek.block_instances(source, layout="Model")
+    cadpeek.create(json.loads(SAMPLE.read_text(encoding="utf-8")), source)
+    query = cadpeek.query(source, layout="Model", instances=True)
     doors = [i for i in query["instances"] if i["raw_block_name"] == "Door900"]
     assert len(doors) == 3 and not any(i["is_dynamic_block"] for i in doors)
     selected, = [d for d in doors if (d["x"], d["y"]) == (3900, 180)]
@@ -71,26 +71,29 @@ def test_move_one_of_three_same_name_inserts(tmp_path, ext):
     source, before, spec = prepare(tmp_path, ext)
     original = sha256(source.read_bytes()).digest()
     handle = spec["operations"][0]["handle_hex"]
-    assert run("query", source, "--instances", "--layout", "Model", "--json") == before
-    assert mcp("cad_query", file=str(source), instances=True, layout="Model") == before
-    assert "operations" in run("schema", "annotate")["edit_schema"]["required"]
+    # CLI and the Python API return the same query result, with doc_id right after ok.
+    for listed in (run("query", source, "--instances", "--layout", "Model", "--json"), before):
+        keys = list(listed)
+        assert "doc_id" in listed and keys.index("doc_id") == keys.index("ok") + 1
+        assert listed["doc_id"] == before["snapshot_version"]
+        assert listed == before
+    # The Python diff runs the CLI diff command, so both return the same object.
+    assert cadpeek.diff(source, source) == run("diff", source, source, "--json")
     info = run("inspect", source, "--json")["inspect"]
     assert len(info["dims"]) == 6
     instances = {i["handle_hex"]: i for i in before["instances"]}
     assert len(instances) == 13
-    for channel in ("cli", "mcp", "python"):
+    for channel in ("cli", "python"):
         target = tmp_path / f"{channel}.{ext}"
         if channel == "cli":
             result = run("annotate", source, "--edit", "-", "-o", target, "--json", stdin=json.dumps(spec))
-        elif channel == "mcp":
-            result = mcp("cad_annotate", file=str(source), edit=spec, out=str(target))
         else:
-            result = cadpeek.edit_drawing(source, spec, target)
+            result = cadpeek.edit(source, spec, target)
         assert result["readback_verified"] and result["input_snapshot_version"] == before["snapshot_version"]
         assert result["scope"] == "model_insert_only" and not result["associations_updated"]
         assert result["changes"] == [{"op": "move_insert", "handle_hex": handle, "block": "Door900",
                                       "from": [3900, 180], "to": [4200, 180]}]
-        after = cadpeek.block_instances(target)
+        after = cadpeek.query(target, instances=True)
         assert after["snapshot_version"] != before["snapshot_version"]
         assert after["units"] == before["units"]
         changed = {i["handle_hex"]: i for i in after["instances"]}
@@ -116,7 +119,7 @@ def test_batch_extents_and_stale_version(tmp_path):
     second = before["instances"][0]
     spec["operations"].append(move(second, (20000, -15000)))
     target = tmp_path / "two.dxf"
-    result = cadpeek.edit_drawing(source, spec, target)
+    result = cadpeek.edit(source, spec, target)
     assert len(result["changes"]) == 2
     doc = ezdxf.readfile(target)
     pos = doc.entitydb[second["handle_hex"]].dxf.insert
@@ -124,7 +127,7 @@ def test_batch_extents_and_stale_version(tmp_path):
     assert doc.header["$EXTMAX"][0] >= pos.x + 1800
     assert doc.header["$EXTMIN"][1] <= pos.y + 30
     with pytest.raises((ValueError, RuntimeError), match="InputChanged"):
-        cadpeek.edit_drawing(target, spec, tmp_path / "stale.dxf")
+        cadpeek.edit(target, spec, tmp_path / "stale.dxf")
     assert set(tmp_path.iterdir()) == {source, target}
 
 
@@ -136,34 +139,36 @@ def test_preserve_native_xdata(tmp_path):
     tags = [(1000, "door-id"), (1070, 12)]
     doc.entitydb[handle].set_xdata("EDITTEST", tags)
     doc.saveas(source)
-    spec["snapshot_version"] = cadpeek.block_instances(source)["snapshot_version"]
+    spec["snapshot_version"] = cadpeek.query(source, instances=True)["snapshot_version"]
     out = tmp_path / "metadata.dxf"
-    cadpeek.edit_drawing(source, spec, out)
+    cadpeek.edit(source, spec, out)
     saved = ezdxf.readfile(out).entitydb[handle]
     assert [(t.code, t.value) for t in saved.get_xdata("EDITTEST")] == tags
 
 
 @pytest.mark.parametrize("sample,block,refusal", [
     ("blocks_and_tables_-_metric.dwg", "Lighting fixture", None),
-    ("sample_AC1018.dwg", "my_block_v2", "LOSSY_WRITE_REFUSED.*entity_attributes"),
+    ("sample_AC1018.dwg", "my_block_v2", None),
     ("xref_office/new-office-layout-with-xref.dwg", "PLANT", "external references"),
 ])
 def test_public_dwg_publication_gate(tmp_path, sample, block, refusal):
     source = ROOT / "tests" / "fixtures" / "public_dwgs" / sample
     target = tmp_path / "copy.dwg"
     digest = sha256(source.read_bytes()).digest()
-    query = cadpeek.block_instances(source, layout="Model", limit=10000)
+    query = cadpeek.query(source, layout="Model", limit=10000, instances=True)
     selected = next(i for i in query["instances"] if i["raw_block_name"] == block
                     and len(i["insert_handle_path"]) == 1 and not i["is_dynamic_block"]
                     and not i["attribs"] and not i["source_document_id"])
     spec = {"snapshot_version": query["snapshot_version"], "operations": [move(selected, (1, 0))]}
     if refusal:
         with pytest.raises((ValueError, RuntimeError), match=refusal):
-            cadpeek.edit_drawing(source, spec, target)
+            cadpeek.edit(source, dict(spec, strict=True), target)
         assert not list(tmp_path.iterdir())
+        res = cadpeek.edit(source, spec, target)
+        assert res["readback_verified"] is True and res["degraded"] is True
     else:
-        assert cadpeek.edit_drawing(source, spec, target)["readback_verified"]
-        after = cadpeek.block_instances(target, layout="Model", limit=10000)
+        assert cadpeek.edit(source, spec, target)["readback_verified"]
+        after = cadpeek.query(target, layout="Model", limit=10000, instances=True)
         assert after["total"] == query["total"]
         edited, = [i for i in after["instances"] if i["handle_hex"] == selected["handle_hex"]]
         assert edited["x"] == pytest.approx(selected["x"] + 1, rel=0, abs=1e-8)
@@ -186,11 +191,11 @@ def test_failed_batch_never_publishes(tmp_path):
                     dict(second, op="delete"), dict(second, extra=True)):
         batch = dict(spec, operations=spec["operations"] + [invalid])
         with pytest.raises(ValueError, match="InvalidArgs"):
-            cadpeek.edit_drawing(source, batch, bad_output)
+            cadpeek.edit(source, batch, bad_output)
         assert not bad_output.exists()
     for target in (source, existing, tmp_path / "wrong.dwg"):
         with pytest.raises(ValueError, match="InvalidArgs"):
-            cadpeek.edit_drawing(source, spec, target)
+            cadpeek.edit(source, spec, target)
     assert source.read_bytes() == original and existing.read_bytes() == b"keep"
     assert set(tmp_path.iterdir()) == {source, existing}
 
@@ -202,7 +207,7 @@ def test_concurrent_edits_only_publish_once(tmp_path):
     def write(dx):
         op = dict(spec["operations"][0], delta=[dx, 0])
         try:
-            cadpeek.edit_drawing(source, dict(spec, operations=[op]), target)
+            cadpeek.edit(source, dict(spec, operations=[op]), target)
             return dx
         except (ValueError, RuntimeError) as exc:
             assert "exists" in str(exc).lower()
@@ -231,7 +236,7 @@ def test_unsupported_targets(tmp_path, restriction):
         nested = doc.blocks["Chair"].add_blockref("Door900", (1, 1))
         spec["operations"][0]["handle_hex"] = nested.dxf.handle
     doc.saveas(source)
-    spec["snapshot_version"] = cadpeek.block_instances(source)["snapshot_version"]
+    spec["snapshot_version"] = cadpeek.query(source, instances=True)["snapshot_version"]
     with pytest.raises(ValueError, match=r"operations\[0\]"):
-        cadpeek.edit_drawing(source, spec, tmp_path / "invalid.dxf")
+        cadpeek.edit(source, spec, tmp_path / "invalid.dxf")
     assert list(tmp_path.iterdir()) == [source]

@@ -52,7 +52,7 @@ provenance.split、reversed、arc_spans 分别统计被切分、反向、带圆�
 
 每个连续的 SPLINE 场景行附带 spline。spans 中的 index 为源节点数组中区间左端下标，domain 为原参数范围，first_chord 为该段第一条采样弦的序号。每条弦在 ends 中保留一个段内终点参数。每段从 0 开始，以 1 结束。重复节点中的零宽区间跳过，断开的曲线分别编号。相邻节点间可能无法用一个双精度数表示内部位置，复算时应同时保留段号和段内参数。
 
-basis 为 knots 或 periodic_knots 时，验收脚本逐段对照原图节点。拟合点样条使用求值器生成的 fit_chord、fit_centripetal、fit_uniform 或两点直线 fit_line 参数域。此时 index 按去掉连续重复点后的拟合段编号。视口裁剪重建点列后清空原映射，隐式封口不增加样条区间。
+basis 为 knots 或 periodic_knots 时，验收脚本逐段对照原图节点。拟合点样条使用求值器生成的 fit_chord、fit_centripetal、fit_uniform 或两点直线 fit_line（两端都没有切线）参数域。此时 index 按去掉连续重复点后的拟合段编号。视口裁剪重建点列后清空原映射，隐式封口不增加样条区间。
 
 origins.splines 的每项为 [来源下标, 区间记录]。下标对应同一闭环的 edges 数组。span 为段号，local 与 parameters 分别为沿遍历方向的段内比例和曲线参数。projected 表示采样弦至少有一个端点经 kurbo 在对应极值区间内反求，interpolated 表示切分位置经过弦内插值。两个标记可同时成立。需要精确交点时仍应在原曲线上复算。直接闭合样条保留场景行上的映射，布尔运算后的边没有新增逐边对应。
 

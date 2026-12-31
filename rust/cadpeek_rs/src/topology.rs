@@ -7,20 +7,21 @@
 //! - `krilla 0.8` + `tiny-skia 0.12` for batch frame exports and redline diff PDFs/JPEGs
 
 use crate::pdf_export::{export_diff_redline_pdf, export_pdf_frames};
-use crate::render::{load_cached_doc, render_file_ex, render_file_with_revclouds};
+use crate::doc_loader::load_cached_doc;
+use crate::render::{render_file_ex, render_file_with_revclouds};
+use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
     entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
-use regex::Regex;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::hash::Hash;
 use std::path::Path;
-use std::sync::OnceLock;
 
 // ===========================================================================
 // 1. MULTI-FRAME SHEET DETECTION (`frames`)
@@ -52,6 +53,8 @@ pub struct FramesOutcome {
     pub frames_truncated: bool,
     #[serde(default)]
     pub total_frames_detected: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_review_candidates: Vec<crate::batch_frames::FrameReviewCandidate>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
 }
@@ -146,6 +149,7 @@ pub fn frames_impl(
         pdf_path: pdf_out,
         frames_truncated: detected.frames_truncated,
         total_frames_detected: detected.total_frames_detected,
+        frame_review_candidates: detected.frame_review_candidates,
         degradation,
     })
 }
@@ -153,6 +157,8 @@ pub fn frames_impl(
 // ===========================================================================
 // 2. PURE-RUST AUDIT ENGINE (`audit`: dims + rstar leader binding + i_overlay topology)
 // ===========================================================================
+pub use crate::dim_audit::{DimAnchorAnomaly, DimChainAnomaly, DimChainInterval};
+
 #[derive(Serialize, Clone)]
 pub struct DimAnomaly {
     pub handle: String,
@@ -229,6 +235,18 @@ pub struct AuditOutcome {
     pub inferred_scale_unavailable_reason: Option<String>,
     pub scale_clusters: Vec<ScaleCluster>,
     pub dim_anomalies: Vec<DimAnomaly>,
+    #[serde(default)]
+    pub dim_anchor_anomalies: Vec<DimAnchorAnomaly>,
+    #[serde(default)]
+    pub dim_anchor_anomalies_total: usize,
+    #[serde(default)]
+    pub dim_anchor_anomalies_truncated: bool,
+    #[serde(default)]
+    pub dim_chain_anomalies: Vec<DimChainAnomaly>,
+    #[serde(default)]
+    pub dim_chain_anomalies_total: usize,
+    #[serde(default)]
+    pub dim_chain_anomalies_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schematic_dim_notes: Vec<DimAnomaly>,
     #[serde(default)]
@@ -294,64 +312,94 @@ pub struct AuditOutcome {
     pub paper_space_breakdown: Option<crate::scene_ir::PaperSpaceMeasureBreakdown>,
 }
 
-fn parse_first_number(s: &str) -> Option<f64> {
-    static NUM_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = NUM_RE
-        .get_or_init(|| Regex::new(r"[-+]?\d+(?:\.\d+)?").ok())
-        .as_ref()?;
-    re.find(s)?.as_str().parse::<f64>().ok()
+/// Decimal digit for dimension text: ASCII `0-9` and full-width `０-９`.
+fn is_dim_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('０'..='９').contains(&c)
+}
+
+/// End offset of the run of [`is_dim_digit`] characters starting at `i` (`i` when none).
+fn dim_digits_end(s: &str, i: usize) -> usize {
+    s.get(i..).map_or(i, |rest| {
+        i + rest.chars().take_while(|&c| is_dim_digit(c)).map(char::len_utf8).sum::<usize>()
+    })
+}
+
+/// Leftmost `[-+]?digits(.digits)?` token in `s` (zero-regex lexer, #279).
+fn first_number_token(s: &str) -> Option<&str> {
+    s.char_indices().find_map(|(i, c)| {
+        let digits_at = if matches!(c, '-' | '+') { i + 1 } else { i };
+        let int_end = dim_digits_end(s, digits_at);
+        if int_end == digits_at {
+            return None;
+        }
+        let frac_end = match s.get(int_end..).and_then(|r| r.strip_prefix('.')) {
+            Some(_) if dim_digits_end(s, int_end + 1) > int_end + 1 => dim_digits_end(s, int_end + 1),
+            _ => int_end,
+        };
+        s.get(i..frac_end)
+    })
+}
+
+/// First signed decimal number in a dimension text (`"R12.5"` -> 12.5); `None` when the
+/// first number token does not parse (full-width digits).
+pub(crate) fn parse_first_number(s: &str) -> Option<f64> {
+    first_number_token(s)?.parse::<f64>().ok()
+}
+
+/// `digits ~ digits` range such as `10～15` (zero-regex lexer, #279).
+fn has_numeric_range(s: &str) -> bool {
+    s.char_indices().any(|(i, c)| {
+        matches!(c, '~' | '～')
+            && s[..i].trim_end().chars().next_back().is_some_and(is_dim_digit)
+            && s[i + c.len_utf8()..].trim_start().chars().next().is_some_and(is_dim_digit)
+    })
 }
 
 fn parse_claimed_area_m2(s: &str) -> Option<f64> {
-    static AREA_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = AREA_RE
-        .get_or_init(|| {
-            Regex::new(
-                r"(?i)(?:面积|S|A)\s*[=：:]?\s*(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)|(\d+(?:[.,]\d+)*)\s*(?:m2|m²|㎡)",
-            )
-            .ok()
-        })
-        .as_ref()?;
-    let caps = re.captures(s)?;
-    let raw = caps.get(1).or_else(|| caps.get(2))?.as_str();
-    let normalized = match (raw.rfind(','), raw.rfind('.')) {
-        (Some(c_pos), Some(d_pos)) => {
-            if c_pos > d_pos {
-                raw.replace('.', "").replace(',', ".")
-            } else {
-                raw.replace(',', "")
-            }
-        }
-        (Some(_), None) => {
-            let parts: Vec<&str> = raw.split(',').collect();
-            let is_thousands = parts.len() >= 2
-                && (1..=3).contains(&parts[0].len())
-                && !parts[0].starts_with('0')
-                && parts[0].bytes().all(|b| b.is_ascii_digit())
-                && parts[1..]
-                    .iter()
-                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()));
-            if is_thousands {
-                raw.replace(',', "")
-            } else {
-                raw.replace(',', ".")
-            }
-        }
-        _ => raw.to_string(),
+    crate::format_units::parse_claimed_area_m2(s)
+}
+
+/// Deterministic zero-regex lexer for parametric ratio/product dimension formulas
+/// such as `DN/2`, `L/3`, `H/4`, `2*D`, or `D*2`. Intentionally excludes `-` and `+`
+/// so ordinary axis/component codes (`A-1`, `M-20`, `P+1`, `B-12`) are never skipped.
+fn is_symbolic_formula_dim(s: &str) -> bool {
+    let is_var = |t: &str| {
+        !t.is_empty() && t.len() <= 4 && t.bytes().all(|b| b.is_ascii_alphabetic())
     };
-    normalized.parse::<f64>().ok()
+    let is_num = |t: &str| {
+        !t.is_empty()
+            && t.bytes().any(|b| b.is_ascii_digit())
+            && t.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+    };
+    let mut has_formula = false;
+    for part in s.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let part_is_formula = ['/', '*'].into_iter().any(|op| {
+            p.split_once(op).is_some_and(|(lhs, rhs)| {
+                let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                (is_var(lhs) && is_num(rhs)) || (is_num(lhs) && is_var(rhs))
+            })
+        });
+        if part_is_formula {
+            has_formula = true;
+        } else if is_num(p) {
+            // Standalone numeric value alongside a parenthesized detail/grid callout such as
+            // "3600 (B/2)" or "2400 (A/3)" is a real measurable dimension, not a formula.
+            return false;
+        }
+    }
+    has_formula
 }
 
 fn is_descriptive_or_range_dim(s: &str) -> bool {
-    static RANGE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let range_re = RANGE_RE
-        .get_or_init(|| Regex::new(r"\d+(?:\.\d+)?\s*[~～]\s*\d+(?:\.\d+)?").ok())
-        .as_ref();
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if range_re.is_some_and(|r| r.is_match(trimmed)) {
+    if has_numeric_range(trimmed) || is_symbolic_formula_dim(trimmed) {
         return true;
     }
     // Structural prose detector: remove digits, common engineering unit/symbol tokens and punctuation;
@@ -407,37 +455,9 @@ fn is_standard_dim_annotation(s: &str) -> bool {
     if tokens.is_empty() {
         return true;
     }
-    tokens.iter().all(|&tok| {
-        matches!(
-            tok,
-            "EQ"
-                | "EQUAL"
-                | "TYP"
-                | "TYPICAL"
-                | "REF"
-                | "MIN"
-                | "MAX"
-                | "NTS"
-                | "N.T.S"
-                | "VARIES"
-                | "VAR"
-                | "SIM"
-                | "MATCH"
-                | "VIF"
-                | "VERIFY"
-                | "HOLD"
-                | "TBD"
-                | "UNO"
-                | "CLR"
-                | "CL"
-                | "均分"
-                | "等分"
-                | "对称"
-                | "参考"
-                | "见详图"
-                | "待定"
-        )
-    })
+    tokens
+        .iter()
+        .all(|&tok| crate::format_units::is_standard_dim_annotation_token(tok))
 }
 
 // Single-source-of-truth point-in-polygon lives in `crate::scene_ir::point_in_polygon`.
@@ -572,6 +592,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     bbox_filter: Option<[f64; 4]>,
     layers: &[String],
 ) -> Result<AuditOutcome, String> {
+    crate::ensure_domain_hooks_registered();
     let gap_tol_opt = crate::error_classify::validate_gap_tol(gap_tol_opt)?;
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, source_path);
     let layer_states = build_layer_states(doc);
@@ -597,9 +618,6 @@ pub(crate) fn audit_doc_filtered_with_source(
         .filter(|s| !s.is_empty())
         .collect();
     let ucs_deg = scene.ucs_deg;
-    let do_rot = ucs_deg.abs() > 1.0;
-    let rad = -ucs_deg.to_radians();
-    let (cos_a, sin_a) = (rad.cos(), rad.sin());
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
     let insunits = scene.units.insunits_code;
@@ -607,16 +625,36 @@ pub(crate) fn audit_doc_filtered_with_source(
     let unit_to_m2 = scene.units.to_meters.map(|m| m * m);
     let norm_bbox = bbox_filter.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
 
-    // Build spatial index, text labels, and leader list directly from shared NormalizedScene
+    // Build spatial index, text labels, leader list, and dimension audit inputs directly from
+    // shared NormalizedScene (single source of truth: preserves XCLIP, Annotative, XREF,
+    // WIPEOUT occlusion, and full MINSERT conservation with `query --type DIMENSION`).
     struct EntMeta {
         handle: String,
         etype: String,
         layer: String,
     }
+    struct PendingDim {
+        handle: String,
+        layer: String,
+        x: f64,
+        y: f64,
+        shown: String,
+        override_text: String,
+        measured_cad: f64,
+        parsed_shown: Option<f64>,
+        ratio: Option<f64>,
+        is_explicit_override: bool,
+    }
     let mut geom_metas: Vec<EntMeta> = Vec::new();
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
     let mut text_items: Vec<(f64, f64, &str, bool)> = Vec::new();
+    // The text of a multileader belongs to its own lines, so it is no label for another leader.
+    let mut leader_texts: HashSet<usize> = HashSet::new();
     let mut raw_leaders: Vec<(&'static str, [f64; 2], [f64; 2], String)> = Vec::new();
+    let mut total_dims = 0usize;
+    let mut dim_ratios: Vec<f64> = Vec::new();
+    let mut pending_dims: Vec<PendingDim> = Vec::new();
+    let mut dim_geom_records: Vec<crate::dim_audit::DimGeomRecord> = Vec::new();
 
     for ent in &scene.entities {
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
@@ -643,196 +681,144 @@ pub(crate) fn audit_doc_filtered_with_source(
             ));
         }
         if let Some(txt) = ent.text.as_deref() {
-            if !txt.trim().is_empty() {
+            if !ent.occluded_by_wipeout && !txt.trim().is_empty() {
                 let cx = 0.5 * (ent.bbox[0] + ent.bbox[2]);
                 let cy = 0.5 * (ent.bbox[1] + ent.bbox[3]);
+                if ent.multileader.is_some() {
+                    leader_texts.insert(text_items.len());
+                }
                 text_items.push((cx, cy, txt.trim(), ent.space.eq_ignore_ascii_case(&raw_layout)));
             }
         }
         match ent.etype.as_str() {
+            "DIMENSION" if !ent.occluded_by_wipeout => {
+                total_dims += 1;
+                if let Some(dim) = ent.dimension.as_deref() {
+                    let [rx, ry] = dim.text_middle_point.unwrap_or([
+                        0.5 * (ent.bbox[0] + ent.bbox[2]),
+                        0.5 * (ent.bbox[1] + ent.bbox[3]),
+                    ]);
+                    let is_angular = matches!(dim.dimension_type, "angular_2ln" | "angular_3pt");
+                    let ov = dim.override_text.clone().unwrap_or_default();
+                    let ov_clean = if ov.is_empty() {
+                        String::new()
+                    } else {
+                        decode_ctx.strip_mtext(&ov, "").trim().to_string()
+                    };
+                    let has_assoc = ov.contains("<>") || ov_clean.contains("<>");
+                    let is_explicit = !ov_clean.is_empty() && !has_assoc;
+                    let shown = ent.text.clone().unwrap_or_default();
+                    if let Some(base_meas) = dim.measured_cad {
+                        // Recover exact directional measurement span from projected scene defpoints
+                        // when inside a block (handles non-uniform block scale e.g. sx=2, sy=1).
+                        let geom_meas = if !is_angular && !ent.block_path.is_empty() {
+                            match dim.dimension_type {
+                                "linear" => dim
+                                    .defpoint1
+                                    .zip(dim.defpoint2)
+                                    .zip(dim.direction)
+                                    .map(|((p1, p2), u)| {
+                                        ((p2[0] - p1[0]) * u[0] + (p2[1] - p1[1]) * u[1]).abs()
+                                    })
+                                    .filter(|&v| v.is_finite() && v > scale_ctx.geom_eps())
+                                    .unwrap_or(base_meas),
+                                "aligned" | "radius" | "diameter" => dim
+                                    .defpoint1
+                                    .zip(dim.defpoint2)
+                                    .map(|(p1, p2)| (p2[0] - p1[0]).hypot(p2[1] - p1[1]))
+                                    .filter(|&v| v.is_finite() && v > scale_ctx.geom_eps())
+                                    .unwrap_or(base_meas),
+                                _ => base_meas,
+                            }
+                        } else {
+                            base_meas
+                        };
+                        let dimlfac_eff = if is_angular {
+                            1.0
+                        } else {
+                            dim.dimlfac.unwrap_or(1.0)
+                        };
+                        let meas = geom_meas * dimlfac_eff;
+                        if meas.is_finite() && meas.abs() > scale_ctx.geom_eps() && !shown.is_empty() {
+                            let parsed = crate::cad_protocol::parse_dim_physical_value(&shown)
+                                .or_else(|| parse_first_number(&shown));
+                            let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
+                            let is_dyn_constraint =
+                                ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint");
+                            if (!is_explicit || is_dyn_constraint) && !is_angular {
+                                if let Some(r) = ratio {
+                                    if r > 1e-4 && r < 1e5 {
+                                        dim_ratios.push(r);
+                                    }
+                                }
+                            }
+                            if !is_dyn_constraint
+                                && !is_angular
+                                && !is_standard_dim_annotation(&shown)
+                                && !is_descriptive_or_range_dim(&shown)
+                                && matches!(dim.dimension_type, "linear" | "aligned")
+                            {
+                                if let (Some(p1), Some(p2), Some(lp), Some(axis_u)) = (
+                                    dim.defpoint1,
+                                    dim.defpoint2,
+                                    dim.dim_line_point,
+                                    dim.direction,
+                                ) {
+                                    dim_geom_records.push(crate::dim_audit::DimGeomRecord {
+                                        handle: ent.handle_hex.clone(),
+                                        layer: ent.layer.clone(),
+                                        text_xy: [rx, ry],
+                                        defpoint1: p1,
+                                        defpoint2: p2,
+                                        dim_line_point: lp,
+                                        axis_u,
+                                        shown: shown.clone(),
+                                        measured_cad: meas.abs(),
+                                        parsed_shown: parsed,
+                                    });
+                                }
+                            }
+                            pending_dims.push(PendingDim {
+                                handle: ent.handle_hex.clone(),
+                                layer: ent.layer.clone(),
+                                x: r2(rx),
+                                y: r2(ry),
+                                shown,
+                                override_text: ov,
+                                measured_cad: r2(meas),
+                                parsed_shown: parsed,
+                                ratio: ratio.map(r2),
+                                is_explicit_override: is_explicit,
+                            });
+                        }
+                    }
+                }
+            }
             "LEADER" if ent.points.len() >= 2 => {
                 let tip = ent.points[0];
                 let tail = ent.points[ent.points.len() - 1];
                 raw_leaders.push(("LEADER", tip, tail, String::new()));
             }
-            "MULTILEADER" if ent.points.len() >= 2 => {
-                let tail = ent.points[0];
-                let tip = ent.points[1];
+            "MULTILEADER" => {
                 let txt = ent.text.clone().unwrap_or_default();
-                raw_leaders.push(("MULTILEADER", tip, tail, txt));
-            }
-            _ => {}
-        }
-    }
-
-    // Collect Dimension anomalies recursively across blocks up to MAX_BLOCK_DEPTH
-    let mut total_dims = 0usize;
-    let mut dim_ratios: Vec<f64> = Vec::new();
-    struct PendingDim {
-        handle: String,
-        layer: String,
-        x: f64,
-        y: f64,
-        shown: String,
-        override_text: String,
-        measured_cad: f64,
-        parsed_shown: Option<f64>,
-        ratio: Option<f64>,
-        is_explicit_override: bool,
-    }
-    let mut pending_dims: Vec<PendingDim> = Vec::new();
-    let id_mat = [1.0_f64, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack_mats: Vec<(&EntityType, [f64; 6], f64, usize, Option<String>, Vec<String>)> =
-        ents.iter().map(|&e| (e, id_mat, 1.0, 0, None, Vec::new())).collect();
-    while let Some((e, mat, sc_avg, depth, parent_ly, ancestors)) = stack_mats.pop() {
-        if e.common().invisible {
-            continue;
-        }
-        let raw_ly = cad_kernel::effective_child_layer(
-            &e.common().layer,
-            parent_ly.as_deref().unwrap_or(""),
-            depth,
-        );
-        let ly = if raw_ly.is_empty() {
-            "0".to_string()
-        } else {
-            raw_ly.to_string()
-        };
-        if !layer_states
-            .get(&ly.to_ascii_lowercase())
-            .map(|ls| ls.visible)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        match e {
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                if crate::check_block_expand(depth, &ins.block_name, &ancestors)
-                    != crate::BlockExpandGuard::Allow
-                {
-                    continue;
-                }
-                if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-                    let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-                    let (cells, _) = cad_kernel::expand_insert_cells_se3(
-                        ins,
-                        base_pt,
-                        None,
-                        cad_kernel::MAX_MINSERT_DIM,
-                    );
-                    let nsc = sc_avg * (0.5 * (ins.x_scale().abs() + ins.y_scale().abs()));
-                    let mut next_ancestors = ancestors;
-                    next_ancestors.push(ins.block_name.clone());
-                    for cell in cells.into_iter().take(256) {
-                        let nmat = cad_kernel::compose_mat2d(mat, cell.mat2d());
-                        for &bh in &br.entity_handles {
-                            if let Some(be) = doc.get_entity(bh) {
-                                stack_mats.push((
-                                    be,
-                                    nmat,
-                                    nsc,
-                                    depth + 1,
-                                    Some(ly.clone()),
-                                    next_ancestors.clone(),
-                                ));
+                if let Some(ml) = ent.multileader.as_deref() {
+                    if !ml.leaders.is_empty() {
+                        for leader in &ml.leaders {
+                            if leader.len() >= 2 {
+                                let tip = leader[0];
+                                let tail = ml.content_at.unwrap_or(leader[leader.len() - 1]);
+                                raw_leaders.push(("MULTILEADER", tip, tail, txt.clone()));
                             }
                         }
+                    } else if ent.points.len() >= 2 {
+                        let tip = ent.points[0];
+                        let tail = ml.content_at.unwrap_or(ent.points[ent.points.len() - 1]);
+                        raw_leaders.push(("MULTILEADER", tip, tail, txt));
                     }
-                }
-            }
-            EntityType::Dimension(d) => {
-                if !layer_set.is_empty() && !layer_set.contains(&ly.to_ascii_lowercase()) {
-                    continue;
-                }
-                let base = d.base();
-                let Some((mw_x, mw_y)) = crate::dimension_text_middle_wcs(base) else {
-                    continue;
-                };
-                let wx = mat[0] * mw_x + mat[1] * mw_y + mat[4];
-                let wy = mat[2] * mw_x + mat[3] * mw_y + mat[5];
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                if let Some(nb) = norm_bbox {
-                    if rx < nb[0] || rx > nb[2] || ry < nb[1] || ry > nb[3] {
-                        continue;
-                    }
-                }
-                total_dims += 1;
-                let h_hex = format!("{:X}", e.common().handle.value());
-                // Compute true directional scale factor `||M * d||_2` along the dimension's measurement
-                // axis so non-uniformly scaled blocks (e.g., sx=2.0, sy=1.0) scale horizontal and vertical
-                // dimensions accurately instead of averaging `0.5*(|sx|+|sy|)`.
-                let dir_vec: Option<(f64, f64)> = match d.as_ref() {
-                    acadrust::entities::Dimension::Linear(dl) => {
-                        Some((dl.rotation.cos(), dl.rotation.sin()))
-                    }
-                    acadrust::entities::Dimension::Aligned(da) => {
-                        let dx = da.second_point.x - da.first_point.x;
-                        let dy = da.second_point.y - da.first_point.y;
-                        let len = dx.hypot(dy);
-                        (len > 1e-9).then_some((dx / len, dy / len))
-                    }
-                    acadrust::entities::Dimension::Radius(dr) => {
-                        let dx = dr.definition_point.x - dr.angle_vertex.x;
-                        let dy = dr.definition_point.y - dr.angle_vertex.y;
-                        let len = dx.hypot(dy);
-                        (len > 1e-9).then_some((dx / len, dy / len))
-                    }
-                    acadrust::entities::Dimension::Diameter(dd) => {
-                        let dx = dd.definition_point.x - dd.angle_vertex.x;
-                        let dy = dd.definition_point.y - dd.angle_vertex.y;
-                        let len = dx.hypot(dy);
-                        (len > 1e-9).then_some((dx / len, dy / len))
-                    }
-                    _ => None,
-                };
-                let eff_scale = if let Some((ux, uy)) = dir_vec {
-                    let vx = mat[0] * ux + mat[1] * uy;
-                    let vy = mat[2] * ux + mat[3] * uy;
-                    let norm = vx.hypot(vy);
-                    if norm.is_finite() && norm > 1e-9 {
-                        norm
-                    } else {
-                        sc_avg
-                    }
-                } else {
-                    let det = (mat[0] * mat[3] - mat[1] * mat[2]).abs();
-                    if det.is_finite() && det > 1e-12 {
-                        det.sqrt()
-                    } else {
-                        sc_avg
-                    }
-                };
-                let eff = crate::effective_dim(doc, d, eff_scale);
-                let ov = eff.override_raw.clone();
-                let meas = eff.shown_numeric;
-                let is_explicit = eff.is_explicit_override;
-                let shown = eff.shown_text;
-                if meas.is_finite() && meas.abs() > 1e-6 && !shown.is_empty() {
-                    let parsed = crate::cad_protocol::parse_dim_physical_value(&shown)
-                        .or_else(|| parse_first_number(&shown));
-                    let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
-                    let is_dyn_constraint =
-                        ly.eq_ignore_ascii_case("*LayerNameForDynamicConstraint");
-                    if (!is_explicit || is_dyn_constraint) && !eff.angular {
-                        if let Some(r) = ratio {
-                            if r > 1e-4 && r < 1e5 {
-                                dim_ratios.push(r);
-                            }
-                        }
-                    }
-                    pending_dims.push(PendingDim {
-                        handle: h_hex,
-                        layer: ly,
-                        x: r2(rx),
-                        y: r2(ry),
-                        shown,
-                        override_text: ov,
-                        measured_cad: r2(meas),
-                        parsed_shown: parsed,
-                        ratio: ratio.map(r2),
-                        is_explicit_override: is_explicit,
-                    });
+                } else if ent.points.len() >= 2 {
+                    let tip = ent.points[0];
+                    let tail = ent.points[ent.points.len() - 1];
+                    raw_leaders.push(("MULTILEADER", tip, tail, txt));
                 }
             }
             _ => {}
@@ -995,6 +981,17 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
     let schematic_dim_notes_count = schematic_dim_notes.len();
+    let dim_geom_audit = if is_schematic_regime {
+        crate::dim_audit::DimGeomAuditResult::default()
+    } else {
+        crate::dim_audit::run_dim_geom_audit(
+            &dim_geom_records,
+            &scene,
+            &raw_layout,
+            norm_bbox,
+            &scale_ctx,
+        )
+    };
 
     // Build R*-tree and bind every leader to nearest geometry + text
     const MAX_LEADERS: usize = 1000;
@@ -1003,9 +1000,11 @@ pub(crate) fn audit_doc_filtered_with_source(
     let max_leader_text_d = scale_ctx.leader_text_max_dist();
     let max_leader_geom_d2 = scale_ctx.leader_geom_max_dist().powi(2);
     let max_leader_text_d2 = max_leader_text_d * max_leader_text_d;
+    let leader_tie_tol_sq = scale_ctx.coincident_tol().powi(2);
     let text_rtree_items: Vec<GeomWithData<[f64; 2], usize>> = text_items
         .iter()
         .enumerate()
+        .filter(|(idx, _)| !leader_texts.contains(idx))
         .map(|(idx, &(tx, ty, _, _))| GeomWithData::new([tx, ty], idx))
         .collect();
     let text_rtree = RTree::bulk_load(text_rtree_items);
@@ -1038,7 +1037,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     }
                 }
                 Some((_, best_d2, best_area)) => {
-                    if d2 > best_d2 + 1e-12 {
+                    if d2 > best_d2 + leader_tie_tol_sq {
                         break;
                     }
                     if area < best_area {
@@ -1072,7 +1071,7 @@ pub(crate) fn audit_doc_filtered_with_source(
     // Reuse unified scene_ir loop + NonZero i_overlay engine (guarantees C: measure == loops == audit).
     // On explicit PaperSpace layouts, isolate native paper geometry from viewport model geometry via
     // `compute_paperspace_measure_breakdown` so paper units and model units are NEVER summed together.
-    let is_paper_layout = !raw_layout.eq_ignore_ascii_case("Model");
+    let is_paper_layout = !scene.is_model_space;
     let (paper_space_breakdown, loop_summary) = if is_paper_layout {
         let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
             doc, &raw_layout, &scene, layers, bbox_filter, false, false, None, None, gap_tol_opt,
@@ -1135,15 +1134,19 @@ pub(crate) fn audit_doc_filtered_with_source(
         loop_summary.total_gross_area_lower_bound.map(crate::round_sig12)
     };
 
-    let raw_unit_mismatch = crate::detect_unit_mismatch_for_doc(doc, &ents);
+    let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
+        doc.header.insertion_units,
+        scene.unit_note_texts(false),
+    );
     let declared_unit_vote = crate::detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
+        scene.unit_note_texts(false),
         bbox_filter.is_some(),
     );
     let header_to_m = unit_to_m2.map(|u| u.sqrt());
     let local_dim_samples = scene.dim_samples_view(bbox_filter);
+    let scene_evidence = scene.host_scale_evidence(bbox_filter, false);
     let (resolved_to_m, _cal_scale, _scale_source, m2_reason, emit_unit_warn) =
-        crate::resolve_m_per_cad_with_vote(
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             None,
             None,
             insunits,
@@ -1151,7 +1154,8 @@ pub(crate) fn audit_doc_filtered_with_source(
             raw_unit_mismatch.as_ref(),
             &declared_unit_vote,
             &local_dim_samples,
-            None,
+            scene.pdf_scale_provenance.as_ref(),
+            &scene_evidence,
         );
     let effective_unit_to_m2 = resolved_to_m.map(|m| m * m);
     // A single explicit global declaration can check an annotation without
@@ -1196,6 +1200,7 @@ pub(crate) fn audit_doc_filtered_with_source(
             "circle" => "circle",
             "ellipse" => "ellipse",
             "spline" => "spline",
+            "region" => "region",
             _ => "stitched_segments",
         };
         top_loops.push(TopologyLoop {
@@ -1238,9 +1243,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         check_rows.iter()
             .enumerate()
             .map(|(ri, f)| {
-                let w = (f.bbox[2] - f.bbox[0]).abs();
-                let h = (f.bbox[3] - f.bbox[1]).abs();
-                let tol = (w.max(h) * 0.25).max(1e-6);
+                let tol = cad_kernel::ScaleContext::bbox_pad_rel(f.bbox, 0.25);
                 GeomWithData::new(
                     Rectangle::from_corners(
                         [f.bbox[0] - tol, f.bbox[1] - tol],
@@ -1253,6 +1256,32 @@ pub(crate) fn audit_doc_filtered_with_source(
     );
     let mut area_checks: Vec<AreaCheckItem> = Vec::new();
     let mut area_checks_truncated = false;
+    let mut skipped_table_cells = 0usize;
+    let table_bboxes: Vec<[f64; 4]> = if !check_texts.is_empty()
+        && check_texts.iter().any(|(_, _, txt, _)| parse_claimed_area_m2(txt).is_some())
+    {
+        let t_items: Vec<crate::geometry_core::TextItem> = check_texts
+            .iter()
+            .map(|&(tx, ty, txt, _)| crate::geometry_core::TextItem {
+                x: tx,
+                y: ty,
+                cx: tx,
+                cy: ty,
+                text: txt.to_owned(),
+                height: scale_ctx.median_text_h,
+                ..Default::default()
+            })
+            .collect();
+        let (gt, _, _, _) = crate::titleblock_tables::extract_grid_tables_rs(
+            doc, &ents, &layer_states, &t_items, &[], None, false, 1.0, 0.0,
+        );
+        gt.into_iter()
+            .filter(|t| t.row_count >= 2 && t.col_count >= 2)
+            .map(|t| t.bbox)
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (tx, ty, txt, _) in check_texts {
         if let Some(claimed) = parse_claimed_area_m2(txt) {
             if claimed <= 0.0 {
@@ -1286,16 +1315,32 @@ pub(crate) fn audit_doc_filtered_with_source(
                     .iter()
                     .map(|&ri| &check_rows[ri])
                     .filter(|f| {
-                        let w = (f.bbox[2] - f.bbox[0]).abs();
-                        let h = (f.bbox[3] - f.bbox[1]).abs();
-                        let tol = (w.max(h) * 0.25).max(1e-6);
+                        let tol = cad_kernel::ScaleContext::bbox_pad_rel(f.bbox, 0.25);
                         point_to_bbox_dist(*tx, *ty, f.bbox) <= tol
                     })
                     .collect()
             };
 
-            let best = candidate_faces.into_iter()
-                .min_by(|a,b| a.area.total_cmp(&b.area))
+            let best_row = candidate_faces
+                .into_iter()
+                .min_by(|a, b| a.area.total_cmp(&b.area));
+            if let Some(row) = best_row {
+                let is_table_cell = table_bboxes.iter().any(|&tb| {
+                    let pad = cad_kernel::ScaleContext::bbox_pad_rel(tb, 0.02);
+                    let tb_area = (tb[2] - tb[0]).max(0.0) * (tb[3] - tb[1]).max(0.0);
+                    let row_area = (row.bbox[2] - row.bbox[0]).max(0.0) * (row.bbox[3] - row.bbox[1]).max(0.0);
+                    row.bbox[0] >= tb[0] - pad
+                        && row.bbox[1] >= tb[1] - pad
+                        && row.bbox[2] <= tb[2] + pad
+                        && row.bbox[3] <= tb[3] + pad
+                        && row_area < tb_area * 0.9
+                });
+                if is_table_cell {
+                    skipped_table_cells += 1;
+                    continue;
+                }
+            }
+            let best = best_row
                 .and_then(|f| check_unit_to_m2.map(|factor| f.area * factor));
 
             let (matched, diff_pct, status) = if check_unit_to_m2.is_none() {
@@ -1335,6 +1380,12 @@ pub(crate) fn audit_doc_filtered_with_source(
         inferred_scale_unavailable_reason,
         scale_clusters,
         dim_anomalies,
+        dim_anchor_anomalies: dim_geom_audit.anchor_anomalies,
+        dim_anchor_anomalies_total: dim_geom_audit.anchor_total,
+        dim_anchor_anomalies_truncated: dim_geom_audit.anchor_truncated,
+        dim_chain_anomalies: dim_geom_audit.chain_anomalies,
+        dim_chain_anomalies_total: dim_geom_audit.chain_total,
+        dim_chain_anomalies_truncated: dim_geom_audit.chain_truncated,
         schematic_dim_notes,
         schematic_dim_notes_count,
         drawing_regime,
@@ -1364,24 +1415,21 @@ pub(crate) fn audit_doc_filtered_with_source(
         },
         excluded_nonplot_layers,
         top_loops,
+        area_checks_unavailable_reason: if is_paper_layout {
+            Some("paperspace_sheet_units_not_building_m2")
+        } else if area_checks.is_empty() && skipped_table_cells > 0 {
+            Some("claimed_areas_inside_table_use_measure_rooms")
+        } else {
+            None
+        },
         area_checks,
         area_m2_unavailable_reason: if is_paper_layout {
             Some("paperspace_sheet_units_not_building_m2".into())
         } else if net_raw.is_none() {
-            let mut derived =
-                crate::derive_area_m2_unavailable_reason(&loop_summary.degraded_reasons, m2_reason);
-            if !crate::has_doc_completeness_degradation(&loop_summary.degraded_reasons)
-                && loop_summary
-                    .degraded_reasons
-                    .iter()
-                    .any(|r| r.starts_with("loop_budget_exceeded"))
-            {
-                derived = "loop_budget_exceeded".to_string();
-            }
-            Some(derived)
+            Some(crate::scene_ir::loop_area_unavailable_reason(
+                &loop_summary.degraded_reasons, m2_reason,
+            ))
         } else { m2_reason },
-        area_checks_unavailable_reason: is_paper_layout
-            .then_some("paperspace_sheet_units_not_building_m2"),
         leaders_total,
         leaders_truncated,
         loops_total,
@@ -1398,6 +1446,40 @@ pub(crate) fn audit_doc_filtered_with_source(
 // ===========================================================================
 // 3. PURE-RUST 3-TIER REVISION DIFF (`diff` + Redline PDF/JPG)
 // ===========================================================================
+/// Maximum items listed in DiffOutcome::changes and representation_only_changes; counts stay exact.
+pub const DIFF_CHANGES_LIMIT: usize = 500;
+
+/// Tier 3 pairs straight segments per layer. A skipped layer falls back to
+/// added/removed entities, so distinguish it from a capped list of proven matches.
+#[derive(Default)]
+struct DiffSegmentBudget {
+    skipped_layers: usize,
+    max_segments: usize,
+}
+
+impl DiffSegmentBudget {
+    const LIMIT: usize = 20_000;
+
+    fn allows_layer(&mut self, a: usize, b: usize) -> bool {
+        let segments = a.max(b);
+        if segments <= Self::LIMIT {
+            return true;
+        }
+        self.skipped_layers += 1;
+        self.max_segments = self.max_segments.max(segments);
+        false
+    }
+
+    fn report(&self, degradation: &mut cad_kernel::DegradationMeta) {
+        if self.skipped_layers > 0 {
+            degradation.push(format!(
+                "resource_limit_exceeded(diff_representation_segment_limit={},layers={},max_segments={})",
+                Self::LIMIT, self.skipped_layers, self.max_segments
+            ));
+        }
+    }
+}
+
 #[derive(Serialize, Clone)]
 pub struct DiffItem {
     pub status: &'static str, // "added" | "removed" | "modified"
@@ -1406,6 +1488,9 @@ pub struct DiffItem {
     pub handle: String,
     pub bbox: [f64; 4],
     pub detail: String,
+    /// file_a handle of a matched or removed entity; in-memory only, never serialized.
+    #[serde(skip)]
+    pub source_handle: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -1462,6 +1547,13 @@ pub struct DiffOutcome {
     /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
+    /// Distinct B-side entities proved equivalent before applying the listing cap.
+    pub representation_only_total: usize,
+    /// Some proven matches are omitted from the list. Independent of changes_truncated.
+    pub representation_only_truncated: bool,
+    /// Document-wide derivations, independent of layout and geometric tolerance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lineage: Option<crate::drawing::lineage::LineageDiff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alignment: Option<DiffAlignmentInfo>,
     #[serde(flatten)]
@@ -1479,6 +1571,12 @@ enum DiffGeom {
         bulges: Vec<f64>,
         widths: Vec<[f64; 2]>,
         closed: bool,
+    },
+    Polygon(Vec<[f64; 2]>),
+    MultiLeader {
+        content_type: &'static str,
+        content_at: Option<[f64; 2]>,
+        leaders: Vec<Vec<[f64; 2]>>,
     },
     Spline {
         controls: crate::curves::SplineControls,
@@ -1553,20 +1651,44 @@ fn spline_within_tol(a: &crate::curves::SplineControls, b: &crate::curves::Splin
     })
 }
 
+/// Whether a turn and a change of scale move no point of a block reference by more than `tol`.
+/// The angle or the ratio alone cannot tell: 0.2° move the far end of a 50 m block by 175 mm.
+fn block_turn_and_scale_within_tol(
+    ea: &DiffEnt, eb: &DiffEnt, turn_deg: f64, scales: [(f64, f64); 2], tol: f64,
+) -> bool {
+    let reach = [ea, eb].into_iter().fold(0.0_f64, |reach, e| {
+        let ((x, y), (x0, y0, x1, y1)) = (e.anchor_xy, e.bbox);
+        reach.max((x0 - x).abs().max((x1 - x).abs()).hypot((y0 - y).abs().max((y1 - y).abs())))
+    });
+    let moved = |(a, b): (f64, f64)| {
+        let largest = a.abs().max(b.abs());
+        if largest > 0.0 { (a - b).abs() / largest * reach } else { 0.0 }
+    };
+    turn_deg.to_radians() * reach <= tol && scales.into_iter().all(|s| moved(s) <= tol)
+}
+
+/// Scale-adaptive straightness / bulge-equivalence test for one polyline edge `p0 -> p1`.
+///
+/// Bulge is dimensionless (`tan(theta / 4)`); the arc's sagitta is exactly
+/// `0.5 * chord * |bulge|`, so a bulge (or bulge delta) is negligible only when that sagitta is
+/// within `tol` (floored by the edge's own float-noise `segment_zero_eps`). A fixed absolute
+/// bulge cutoff instead hides 5 mm arcs on 100 m chords (#1143). Non-finite input is never within
+/// tolerance (NaN comparisons are `false`).
+fn bulge_sagitta_within_tol(p0: [f64; 2], p1: [f64; 2], bulge_delta: f64, tol: f64) -> bool {
+    let chord = (p0[0] - p1[0]).hypot(p0[1] - p1[1]);
+    0.5 * chord * bulge_delta.abs() <= tol.max(cad_kernel::ScaleContext::segment_zero_eps(p0, p1))
+}
+
 /// Continuous geometric equivalence within tolerance `tol`.
-fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
+fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: bool) -> bool {
     if ea.etype != eb.etype || ea.layer != eb.layer || ea.text_val != eb.text_val
-        || ea.attribute_change(eb, tol).is_some()
+        || (check_attributes && ea.attribute_change(eb, tol).is_some())
     {
         return false;
     }
     let pt_d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
     match (&ea.geom, &eb.geom) {
-        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => {
-            let fwd = pt_d(*a0, *b0).max(pt_d(*a1, *b1));
-            let rev = pt_d(*a0, *b1).max(pt_d(*a1, *b0));
-            fwd.min(rev) <= tol
-        }
+        (DiffGeom::Line(a0, a1), DiffGeom::Line(b0, b1)) => same_segment(*a0, *a1, *b0, *b1, tol),
         (DiffGeom::Conic(a), DiffGeom::Conic(b)) => conic_within_tol(a, b, tol),
         (
             DiffGeom::Polyline {
@@ -1589,9 +1711,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             // Scale-adaptive sagitta tolerance: `delta_sagitta = 0.5 * chord_len * |b1 - b2| <= tol`
             // (replaces hardcoded `1e-2` which ignored 500 mm arc bulge errors on 100 m chords).
             let bulge_within_tol = |p0: [f64; 2], p1: [f64; 2], b1: f64, b2: f64| -> bool {
-                let db = (b1 - b2).abs();
-                let chord = pt_d(p0, p1);
-                0.5 * chord * db <= tol.max(1e-6)
+                bulge_sagitta_within_tol(p0, p1, b1 - b2, tol)
             };
             let widths_match = |i: usize, j: usize, rev: bool| {
                 let [a, b] = wa[i];
@@ -1659,6 +1779,49 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
             }
             false
         }
+        (DiffGeom::Polygon(pa), DiffGeom::Polygon(pb)) => {
+            if pa.len() != pb.len() || pa.is_empty() {
+                return false;
+            }
+            let n = pa.len();
+            for shift in 0..n {
+                if pt_d(pa[0], pb[shift]) > tol {
+                    continue;
+                }
+                if (0..n).all(|i| pt_d(pa[i], pb[(shift + i) % n]) <= tol)
+                    || (0..n).all(|i| pt_d(pa[i], pb[(shift + n - i) % n]) <= tol)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        (
+            DiffGeom::MultiLeader {
+                content_type: cta,
+                content_at: ca,
+                leaders: la,
+            },
+            DiffGeom::MultiLeader {
+                content_type: ctb,
+                content_at: cb,
+                leaders: lb,
+            },
+        ) => {
+            if cta != ctb || la.len() != lb.len() {
+                return false;
+            }
+            let content_ok = match (ca, cb) {
+                (None, None) => true,
+                (Some(a), Some(b)) => pt_d(*a, *b) <= tol,
+                _ => false,
+            };
+            content_ok
+                && la.iter().zip(lb.iter()).all(|(pa, pb)| {
+                    pa.len() == pb.len()
+                        && pa.iter().zip(pb.iter()).all(|(&a, &b)| pt_d(a, b) <= tol)
+                })
+        }
         (
             DiffGeom::Spline { controls: a, closed: ca, degree: da },
             DiffGeom::Spline { controls: b, closed: cb, degree: db },
@@ -1715,6 +1878,7 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64) -> bool {
                 && (sxa - sxb).abs() <= 1e-3 * sxa.abs().max(1.0)
                 && (sya - syb).abs() <= 1e-3 * sya.abs().max(1.0)
                 && rd <= 0.25
+                && block_turn_and_scale_within_tol(ea, eb, rd, [(*sxa, *sxb), (*sya, *syb)], tol)
                 && (ea.anchor_xy.0 - eb.anchor_xy.0).hypot(ea.anchor_xy.1 - eb.anchor_xy.1) <= tol
         }
         (DiffGeom::Other, DiffGeom::Other) => {
@@ -1742,6 +1906,9 @@ struct DiffEnt {
     exact_sig: String,
     text_val: String,
     color: acadrust::Color,
+    /// In lower case, because two drawings can spell the same name differently.
+    linetype: String,
+    lineweight: OwnLineweight,
     thickness: f64,
     elevation: f64,
     geom: DiffGeom,
@@ -1751,6 +1918,12 @@ impl DiffEnt {
     fn attribute_change(&self, other: &Self, tol: f64) -> Option<&'static str> {
         if self.color != other.color {
             return Some("color");
+        }
+        if self.linetype != other.linetype {
+            return Some("linetype");
+        }
+        if self.lineweight != other.lineweight {
+            return Some("lineweight");
         }
         if self.presentation != other.presentation {
             return Some("presentation");
@@ -1777,6 +1950,51 @@ impl DiffEnt {
         }
         None
     }
+}
+
+/// Reserve coincident pairs before admitting neighbors. Distance within a
+/// tolerance is not transitive: even a self-diff can otherwise consume the
+/// middle member of a chain and leave its two extremes as a false edit.
+/// An unrounded box only narrows the search. Verify geometry and attributes
+/// inside each bucket, consuming one occurrence at a time.
+fn match_diff_signatures(
+    a: &[DiffEnt],
+    b: &[DiffEnt],
+    matched_a: &mut [bool],
+    matched_b: &mut [bool],
+    tolerance: Option<f64>,
+) -> usize {
+    let key = |e: &DiffEnt| {
+        tolerance.is_none().then(|| {
+            let (x0, y0, x1, y1) = e.bbox;
+            [x0, y0, x1, y1].map(|v| if v == 0.0 { 0 } else { v.to_bits() })
+        })
+    };
+    let tol = tolerance.unwrap_or_default();
+    let mut buckets = HashMap::new();
+    for (i, e) in a.iter().enumerate() {
+        if !matched_a[i] {
+            buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
+        }
+    }
+    let mut count = 0;
+    for (bi, eb) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+            continue;
+        };
+        if let Some(pos) = list.iter().rposition(|&ai| {
+            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                || diff_geom_within_tol(&a[ai], eb, tol, true)
+        }) {
+            matched_a[list.swap_remove(pos)] = true;
+            matched_b[bi] = true;
+            count += 1;
+        }
+    }
+    count
 }
 
 /// 2D orientation-preserving similarity transform:
@@ -1858,12 +2076,14 @@ impl Similarity2D {
         let dpx = p2.0 - p1.0;
         let dpy = p2.1 - p1.1;
         let den = dpx * dpx + dpy * dpy;
-        if den <= 1e-12 {
+        let p_eps = cad_kernel::ScaleContext::segment_zero_eps([p1.0, p1.1], [p2.0, p2.1]);
+        if den <= p_eps * p_eps {
             return None;
         }
         let dqx = q2.0 - q1.0;
         let dqy = q2.1 - q1.1;
-        if dqx * dqx + dqy * dqy <= 1e-12 {
+        let q_eps = cad_kernel::ScaleContext::segment_zero_eps([q1.0, q1.1], [q2.0, q2.1]);
+        if dqx * dqx + dqy * dqy <= q_eps * q_eps {
             return None;
         }
         let a = (dpx * dqx + dpy * dqy) / den;
@@ -1880,11 +2100,13 @@ impl Similarity2D {
         }
         let n = pairs.len() as f64;
         let (mut pmx, mut pmy, mut qmx, mut qmy) = (0.0, 0.0, 0.0, 0.0);
+        let mut max_p_mag = 0.0_f64;
         for &(p, q) in pairs {
             pmx += p.0;
             pmy += p.1;
             qmx += q.0;
             qmy += q.1;
+            max_p_mag = max_p_mag.max(p.0.abs()).max(p.1.abs());
         }
         pmx /= n;
         pmy /= n;
@@ -1903,7 +2125,8 @@ impl Similarity2D {
             num_a += dpx * dqx + dpy * dqy;
             num_b += dpx * dqy - dpy * dqx;
         }
-        if den <= 1e-12 {
+        let den_eps = (max_p_mag * 1e-12).powi(2).max(f64::MIN_POSITIVE);
+        if den <= den_eps {
             return None;
         }
         let a = num_a / den;
@@ -1989,6 +2212,184 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
     }
 }
 
+/// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
+/// Coincident pairs are reserved before tolerance neighbors (`match_diff_signatures`), so the
+/// auto-align evidence count and the final diff share one non-transitive-safe pairing.
+/// Returns `(matched_a, matched_b, coincident, nearby)`.
+fn match_exact_diff_entities(
+    ents_a: &[DiffEnt],
+    ents_b: &[DiffEnt],
+    eff_unchanged_tol: f64,
+) -> (Vec<bool>, Vec<bool>, usize, usize) {
+    let mut matched_a = vec![false; ents_a.len()];
+    let mut matched_b = vec![false; ents_b.len()];
+    let coincident = match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, None);
+    let nearby = if coincident < ents_a.len().min(ents_b.len()) {
+        match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
+    } else {
+        0
+    };
+    (matched_a, matched_b, coincident, nearby)
+}
+
+fn unmatched_diff_index(
+    ents_a: &[DiffEnt],
+    matched_a: &[bool],
+) -> RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> {
+    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
+    for (ai, ea) in ents_a.iter().enumerate() {
+        if !matched_a[ai] {
+            rem_a_items.push(GeomWithData::new(
+                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
+                ai,
+            ));
+        }
+    }
+    RTree::bulk_load(rem_a_items)
+}
+
+/// Each complete straight polyline contributes at most one independent
+/// correspondence. Reserve its lines only if every drawn edge has a distinct mate.
+///
+/// The edges are exactly the ones `diff` itself draws: a closed polyline's closing edge
+/// included, an open polyline's trailing bulge (which belongs to no edge) ignored. An edge is
+/// straight by the sagitta criterion of `bulge_sagitta_within_tol`, and a zero-length edge (a
+/// repeated vertex, e.g. a closed outline whose last vertex repeats its first) draws nothing,
+/// so it is skipped as in Tier 3 rather than voiding the whole outline.
+fn exploded_support(
+    polys: &[DiffEnt], used_poly: &[bool], lines: &[DiffEnt], used_line: &mut [bool], tol: f64,
+) -> usize {
+    let mut candidates = polys.iter().zip(used_poly).filter_map(|(poly, &used)| {
+        let DiffGeom::Polyline { pts, bulges, widths, closed } = &poly.geom else { return None };
+        if used || pts.len() < 2 || pts.len() > DiffSegmentBudget::LIMIT
+            || widths.iter().flatten().any(|w| w.abs() > tol)
+        {
+            return None;
+        }
+        let n = pts.len();
+        let drawn = if *closed { n } else { n - 1 };
+        let mut edges = Vec::with_capacity(drawn);
+        for i in 0..drawn {
+            let (p, q) = (pts[i], pts[(i + 1) % n]);
+            if !bulge_sagitta_within_tol(p, q, bulges.get(i).copied().unwrap_or(0.), tol) {
+                return None;
+            }
+            // A closed two-vertex polyline's straight closing edge retraces its only edge.
+            let retrace = *closed && n < 3 && i + 1 == drawn;
+            if !retrace
+                && (p[0] - q[0]).hypot(p[1] - q[1])
+                    > cad_kernel::ScaleContext::segment_zero_eps(p, q)
+            {
+                edges.push((p, q));
+            }
+        }
+        (!edges.is_empty()).then_some((&poly.layer, edges))
+    }).peekable();
+    if candidates.peek().is_none() || !lines.iter().zip(&*used_line)
+        .any(|(e, &used)| !used && matches!(e.geom, DiffGeom::Line(..)))
+    {
+        return 0;
+    }
+    let tree = unmatched_diff_index(lines, used_line);
+    let mut count = 0;
+    let mut reserved = Vec::new();
+    for (layer, edges) in candidates {
+        reserved.clear();
+        for &(p, q) in &edges {
+            let bounds = AABB::from_corners(
+                [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
+                [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
+            );
+            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+                let j = item.data;
+                let DiffGeom::Line(a, b) = lines[j].geom else { return None };
+                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                    .then_some(j)
+            });
+            let Some(j) = found else { break };
+            used_line[j] = true;
+            reserved.push(j);
+        }
+        if reserved.len() == edges.len() {
+            count += 1;
+        } else {
+            for &j in &reserved {
+                used_line[j] = false;
+            }
+        }
+    }
+    count
+}
+
+fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) -> bool {
+    let dist = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
+    dist(a, c).max(dist(b, d)).min(dist(a, d).max(dist(b, c))) <= tol
+}
+
+/// Compare geometry across bins. A color or linetype change can be
+/// reported after alignment without invalidating its spatial evidence.
+/// Stream hits instead of allocating a second pair list.
+fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+    let (mut used, mut matched_b, coincident, nearby) = match_exact_diff_entities(a, b, tol);
+    let mut count = coincident + nearby;
+    if count == a.len().min(b.len()) {
+        return count;
+    }
+    let tree = unmatched_diff_index(a, &used);
+    for (bi, e) in b.iter().enumerate() {
+        if matched_b[bi] {
+            continue;
+        }
+        let bounds = AABB::from_corners(
+            [e.bbox.0 - tol, e.bbox.1 - tol],
+            [e.bbox.2 + tol, e.bbox.3 + tol],
+        );
+        for item in tree.locate_in_envelope_intersecting(bounds) {
+            let ai = item.data;
+            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
+                used[ai] = true;
+                matched_b[bi] = true;
+                count += 1;
+                break;
+            }
+        }
+    }
+    drop(tree);
+    if count < a.len().min(b.len()) {
+        count += exploded_support(a, &used, b, &mut matched_b, tol);
+        count += exploded_support(b, &matched_b, a, &mut used, tol);
+    }
+    count
+}
+
+fn improves_alignment(
+    original: &[DiffEnt],
+    aligned: &[DiffEnt],
+    target: &[DiffEnt],
+    tol: f64,
+    info: &mut DiffAlignmentInfo,
+) -> bool {
+    let baseline = alignment_support(original, target, tol);
+    let support = alignment_support(aligned, target, tol);
+    // A two-point similarity interpolates its defining pair exactly. Those
+    // two correspondences alone cannot confirm a drawing-wide transformation.
+    if support > baseline && (info.inliers != 2 || support > 2) {
+        return true;
+    }
+    *info = DiffAlignmentInfo {
+        requested: true,
+        applied: false,
+        method: if baseline > 0 { "already_aligned" } else { "insufficient_landmarks" }.to_string(),
+        scale: 1.0,
+        rotation_deg: 0.0,
+        translation: [0.0, 0.0],
+        inliers: 0,
+        total_landmarks: info.total_landmarks,
+        rms_error: 0.0,
+    };
+    false
+}
+
 fn estimate_diff_alignment_ransac(
     ents_a: &[DiffEnt],
     ents_b: &[DiffEnt],
@@ -2009,8 +2410,10 @@ fn estimate_diff_alignment_ransac(
     let span_b = entities_overall_bbox(ents_b)
         .or_else(|| entities_overall_bbox(ents_a))
         .map(|(x0, y0, x1, y1)| (x1 - x0).max(y1 - y0))
-        .unwrap_or_else(|| (tol * 100.0).max(1e-6));
-    let inlier_tol = (span_b * 0.002).max(tol * 2.0).max(1e-9);
+        .unwrap_or_else(|| (tol * 100.0).max(f64::MIN_POSITIVE * 1e16));
+    let inlier_tol = (span_b * 0.002)
+        .max(tol * 2.0)
+        .max(cad_kernel::ScaleContext::relative_span_eps(span_b, 1e-9));
     let inlier_tol_sq = inlier_tol * inlier_tol;
 
     let total_landmarks = pairs.len();
@@ -2111,8 +2514,10 @@ fn estimate_diff_alignment_ransac(
         let ha = ba.3 - ba.1;
         let wb = bb.2 - bb.0;
         let hb = bb.3 - bb.1;
-        let ratio_x = wb / wa.max(1e-9);
-        let ratio_y = hb / ha.max(1e-9);
+        let span_ab = wa.max(ha).max(wb).max(hb);
+        let dim_eps = cad_kernel::ScaleContext::relative_span_eps(span_ab, 1e-9);
+        let ratio_x = wb / wa.max(dim_eps);
+        let ratio_y = hb / ha.max(dim_eps);
         if (ratio_x / ratio_y - 1.0).abs() < 0.05 {
             let s = 0.5 * (ratio_x + ratio_y);
             let ca = (0.5 * (ba.0 + ba.2), 0.5 * (ba.1 + ba.3));
@@ -2293,63 +2698,8 @@ fn hash_insert_attributes(
     (parts.join(","), h.digest())
 }
 
-/// Booth's O(n) lexicographically minimal cyclic rotation index for a sequence.
-fn booth_min_rotation<T: Ord>(n: usize, at: &impl Fn(usize) -> T, f: &mut [isize]) -> usize {
-    if n <= 1 {
-        return 0;
-    }
-    f[0] = -1;
-    let mut k = 0usize;
-    for j in 1..(2 * n) {
-        let sj = at(j % n);
-        let mut i = f[j - k - 1];
-        while i != -1 && sj != at((k + (i as usize) + 1) % n) {
-            if sj < at((k + (i as usize) + 1) % n) {
-                k = j - (i as usize) - 1;
-            }
-            i = f[i as usize];
-        }
-        if sj != at((k + ((i + 1) as usize)) % n) {
-            if sj < at(k % n) {
-                k = j;
-            }
-            f[j - k] = -1;
-        } else {
-            f[j - k] = i + 1;
-        }
-    }
-    k % n
-}
-
-/// Read the canonical traversal without materializing either direction.
-/// The caller maps directed edge data (e.g. bulges) when reversing.
-pub(crate) fn canonical_traversal<T: Ord>(
-    n: usize,
-    closed: bool,
-    forward: impl Fn(usize) -> T,
-    reverse: impl Fn(usize) -> T,
-) -> impl Iterator<Item = T> {
-    let (start, back) = if closed && n > 1 {
-        let mut scratch = vec![-1; 2 * n];
-        (
-            booth_min_rotation(n, &forward, &mut scratch),
-            booth_min_rotation(n, &reverse, &mut scratch),
-        )
-    } else {
-        (0, 0)
-    };
-    let use_rev = (0..n)
-        .map(|i| reverse((back + i) % n))
-        .cmp((0..n).map(|i| forward((start + i) % n)))
-        .is_lt();
-    (0..n).map(move |i| {
-        if use_rev {
-            reverse((back + i) % n)
-        } else {
-            forward((start + i) % n)
-        }
-    })
-}
+/// Read the canonical traversal without materializing either direction (re-exported from `cad_kernel`).
+pub(crate) use cad_kernel::sort_order::canonical_traversal;
 
 /// Dihedral group `D_n` canonical orbit hash for directed polylines with bulges `[(qx, qy, qb)]`.
 /// For closed loops, computes the lexicographically minimal representative over all `2n` elements
@@ -2439,7 +2789,27 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
         cum.push(cum.last().copied().unwrap_or(0.0) + if d.is_finite() { d } else { 0.0 });
     }
     let total = *cum.last().unwrap_or(&0.0);
-    if total <= 1e-12 {
+    let (mut px0, mut py0, mut px1, mut py1) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &(x, y) in pts {
+        if x.is_finite() && y.is_finite() {
+            px0 = px0.min(x);
+            py0 = py0.min(y);
+            px1 = px1.max(x);
+            py1 = py1.max(y);
+        }
+    }
+    let poly_span = if px0 <= px1 && py0 <= py1 {
+        (px1 - px0).max(py1 - py0)
+    } else {
+        0.0
+    };
+    let len_eps = cad_kernel::ScaleContext::relative_span_eps(poly_span, 1e-12);
+    if total <= len_eps {
         return vec![pts[0]; m];
     }
     let mut out = Vec::with_capacity(m);
@@ -2451,7 +2821,7 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
         }
         let s0 = cum[seg];
         let s1 = cum[seg + 1];
-        let t = if s1 > s0 + 1e-12 {
+        let t = if s1 > s0 + len_eps {
             ((target - s0) / (s1 - s0)).clamp(0.0, 1.0)
         } else {
             0.0
@@ -2463,15 +2833,165 @@ fn resample_curve_arclen(pts: &[(f64, f64)], m: usize) -> Vec<(f64, f64)> {
     out
 }
 
-/// Evaluate an `Ellipse` entity at uniform parameter samples along `[start_parameter, end_parameter]`
-/// in 2D WCS.
-fn sample_ellipse_wcs_2d(el: &acadrust::entities::Ellipse, n_samples: usize) -> (Vec<(f64, f64)>, bool) {
-    let Some(arc) = crate::transform::Mat4::IDENTITY.project_ellipse(el) else {
-        return (Vec::new(), false);
+fn dedup_closed_polygon(pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let close_eps = cad_kernel::ScaleContext::ring_close_eps(pts);
+    let mut out: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if out
+            .last()
+            .is_none_or(|&prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > close_eps)
+        {
+            out.push(p);
+        }
+    }
+    while out.len() >= 2 {
+        let first = out[0];
+        let last = out[out.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) <= close_eps {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usize, u64) {
+    let qpts: Vec<(i64, i64, i64)> = pts.iter().map(|&[x, y]| (q(x), q(y), 0)).collect();
+    hash_polyline_canonical_dn(&qpts, true)
+}
+
+fn extract_diff_planar_polyline(
+    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: Vec<[f64; 2]>,
+    q: &impl Fn(f64) -> i64,
+    tag: &'static str,
+) -> (DiffGeom, String) {
+    let [a, b, c, d, _, _] = spec.plane.to_affine2d();
+    let mirrored = (a * d - b * c) < 0.0;
+    let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
+    let mut cbulges = Vec::with_capacity(spec.raw_vertices.len());
+    let mut qpts = Vec::with_capacity(spec.raw_vertices.len());
+    for ((vx, vy), bulge) in spec.raw_vertices {
+        let (rx, ry) = spec.plane.apply_xy(vx, vy);
+        let eff_b = cad_kernel::mat2d::effective_bulge(bulge, mirrored);
+        cpts.push([rx, ry]);
+        cbulges.push(eff_b);
+        qpts.push((q(rx), q(ry), (eff_b * 100.0).round() as i64));
+    }
+    let (cn, h) = hash_polyline_canonical_dn(&qpts, spec.closed);
+    let fp = format!("{tag}:{}:{cn}:{h:016x}", spec.closed as u8);
+    let geom = DiffGeom::Polyline {
+        pts: cpts,
+        bulges: cbulges,
+        widths,
+        closed: spec.closed,
     };
-    let m = n_samples.max(8);
-    let open = !arc.full();
-    (arc.samples(m - usize::from(open), open).collect(), !open)
+    (geom, fp)
+}
+
+fn hash_planar_polyline_spec(
+    spec: &cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    q: &impl Fn(f64) -> i64,
+) -> Vec<(i64, i64, i64)> {
+    let [a, b, c, d, _, _] = spec.plane.to_affine2d();
+    let mirrored = (a * d - b * c) < 0.0;
+    spec.raw_vertices
+        .iter()
+        .map(|&((vx, vy), bulge)| {
+            let (ox, oy) = spec.plane.apply_xy(vx, vy);
+            let eff_b = cad_kernel::mat2d::effective_bulge(bulge, mirrored);
+            (q(ox), q(oy), (eff_b * 100.0).round() as i64)
+        })
+        .collect()
+}
+
+fn hash_multileader_geometry(
+    ex: &crate::entity_geom::leader::ExtractedMultiLeader,
+    q: &impl Fn(f64) -> i64,
+) -> u64 {
+    let mut mh = xxhash_rust::xxh3::Xxh3::new();
+    hash_str(&mut mh, ex.geom.content_type);
+    hash_str(&mut mh, &ex.text);
+    if let Some(c) = ex.geom.content_at {
+        hash_i64(&mut mh, 1);
+        hash_i64(&mut mh, q(c[0]));
+        hash_i64(&mut mh, q(c[1]));
+    } else {
+        hash_i64(&mut mh, 0);
+    }
+    hash_i64(&mut mh, ex.geom.leaders.len() as i64);
+    for leader in &ex.geom.leaders {
+        hash_i64(&mut mh, leader.len() as i64);
+        for &[x, y] in leader {
+            hash_i64(&mut mh, q(x));
+            hash_i64(&mut mh, q(y));
+        }
+    }
+    mh.digest()
+}
+
+fn hash_hatch_geometry(
+    hat: &acadrust::entities::Hatch,
+    world: &cad_kernel::transform::Mat4,
+    q: &impl Fn(f64) -> i64,
+) -> u64 {
+    let mut hh = xxhash_rust::xxh3::Xxh3::new();
+    hash_i64(&mut hh, hat.paths.len() as i64);
+    let Some(plane) =
+        cad_kernel::entity_geom::polyline::ocs_plane_matrix(world, hat.normal, hat.elevation)
+    else {
+        return hh.digest();
+    };
+    let mut path_indices = Vec::with_capacity(hat.paths.len());
+    let rings = crate::project_hatch_loops(
+        &hat.paths,
+        &plane,
+        usize::MAX,
+        |_angle, n| n,
+        |i| path_indices.push(i),
+    );
+    let geom = cad_kernel::entity_geom::hatch::extract_hatch_geometry(
+        hat,
+        &plane,
+        &rings,
+        &path_indices,
+    );
+    hash_i64(&mut hh, geom.boundary_loops.len() as i64);
+    let mut loop_hashes: Vec<u64> = Vec::with_capacity(geom.boundary_loops.len());
+    for lp in &geom.boundary_loops {
+        let mut lh = xxhash_rust::xxh3::Xxh3::new();
+        hash_str(&mut lh, lp.role);
+        hash_i64(&mut lh, lp.closed as i64);
+        for et in &lp.edge_types {
+            hash_str(&mut lh, et);
+        }
+        let is_straight_poly = lp.bulges.is_none()
+            && lp
+                .edge_types
+                .iter()
+                .all(|&t| t == "polyline" || t == "line");
+        let geom_h = if is_straight_poly {
+            let mut qpts: Vec<(i64, i64, i64)> = Vec::with_capacity(lp.points.len());
+            for &[x, y] in &lp.points {
+                let pt = (q(x), q(y), 0);
+                if qpts.last() != Some(&pt) {
+                    qpts.push(pt);
+                }
+            }
+            hash_polyline_canonical_dn(&qpts, lp.closed).1
+        } else {
+            let pts: Vec<(f64, f64)> = lp.points.iter().map(|&[x, y]| (x, y)).collect();
+            hash_curve_samples_canonical(&pts, lp.closed, q)
+        };
+        hash_bytes(&mut lh, &geom_h.to_le_bytes());
+        loop_hashes.push(lh.digest());
+    }
+    loop_hashes.sort_unstable();
+    for lh in loop_hashes {
+        hash_bytes(&mut hh, &lh.to_le_bytes());
+    }
+    hh.digest()
 }
 
 fn hash_curve_samples_canonical(
@@ -2569,6 +3089,9 @@ fn hash_entity_local_content(
     let code = color.index().map(i64::from)
         .unwrap_or_else(|| 0x1000000 + i64::from(color.to_true_color_value().unwrap_or_default()));
     hash_i64(&mut h, code);
+    let own = OwnProperties::of(doc, e.common());
+    hash_str(&mut h, &own.linetype.to_ascii_lowercase());
+    own.lineweight.hash(&mut h);
     hash_i64(&mut h, q(crate::geometry_core::extrusion_thickness(e)));
     hash_i64(&mut h, q(diff_elevation(e)));
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
@@ -2580,28 +3103,34 @@ fn hash_entity_local_content(
     };
     match e {
         EntityType::Line(ln) => {
-            let a = (q(ln.start.x), q(ln.start.y));
-            let b = (q(ln.end.x), q(ln.end.y));
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            hash_i64(&mut h, lo.0);
-            hash_i64(&mut h, lo.1);
-            hash_i64(&mut h, hi.0);
-            hash_i64(&mut h, hi.1);
-        }
-        EntityType::Circle(c) => {
-            if let Some(arc) = crate::transform::Mat4::IDENTITY
-                .project_circle(c.center, c.radius, c.normal, 0.0, TAU)
+            if let Some(ex) =
+                cad_kernel::entity_geom::polyline::extract_line(ln, &cad_kernel::transform::Mat4::IDENTITY)
             {
+                let a = (q(ex.start[0]), q(ex.start[1]));
+                let b = (q(ex.end[0]), q(ex.end[1]));
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                hash_i64(&mut h, lo.0);
+                hash_i64(&mut h, lo.1);
+                hash_i64(&mut h, hi.0);
+                hash_i64(&mut h, hi.1);
+            }
+        }
+        EntityType::Circle(_) => {
+            if let Some(conic) =
+                cad_kernel::entity_geom::conic::extract_conic(e, &cad_kernel::transform::Mat4::IDENTITY)
+            {
+                let arc = conic.arc;
                 for v in [arc.center, arc.u, arc.v] {
                     hash_i64(&mut h, q(v.0));
                     hash_i64(&mut h, q(v.1));
                 }
             }
         }
-        EntityType::Arc(a) => {
-            if let Some(arc) = cad_kernel::transform::Mat4::IDENTITY
-                .project_circle(a.center, a.radius, a.normal, a.start_angle, a.end_angle)
+        EntityType::Arc(_) => {
+            if let Some(conic) =
+                cad_kernel::entity_geom::conic::extract_conic(e, &cad_kernel::transform::Mat4::IDENTITY)
             {
+                let arc = conic.arc;
                 hash_i64(&mut h, i64::from(arc.full()));
                 for v in [
                     arc.center,
@@ -2616,41 +3145,23 @@ fn hash_entity_local_content(
                 }
             }
         }
-        EntityType::LwPolyline(lp) => {
-            let mir_sign = ocs_is_mirrored_2d(lp.normal);
-            let qpts: Vec<(i64, i64, i64)> = lp
-                .vertices
-                .iter()
-                .map(|v| {
-                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                        lp.normal,
-                        v.location.x,
-                        v.location.y,
-                        lp.elevation,
-                    );
-                    (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
-                })
-                .collect();
-            let ph = poly_hash(&qpts, lp.is_closed);
-            hash_bytes(&mut h, &ph.to_le_bytes());
-        }
-        EntityType::Polyline2D(p2) => {
-            let mir_sign = ocs_is_mirrored_2d(p2.normal);
-            let qpts: Vec<(i64, i64, i64)> = p2
-                .vertices
-                .iter()
-                .map(|v| {
-                    let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                        p2.normal,
-                        v.location.x,
-                        v.location.y,
-                        p2.elevation,
-                    );
-                    (q(ox), q(oy), (v.bulge * mir_sign * 100.0).round() as i64)
-                })
-                .collect();
-            let ph = poly_hash(&qpts, p2.flags.is_closed());
-            hash_bytes(&mut h, &ph.to_le_bytes());
+        EntityType::LwPolyline(_) | EntityType::Polyline2D(_) => {
+            let spec = match e {
+                EntityType::LwPolyline(lp) => cad_kernel::entity_geom::polyline::extract_lwpolyline_plane(
+                    lp,
+                    &cad_kernel::transform::Mat4::IDENTITY,
+                ),
+                EntityType::Polyline2D(p2) => cad_kernel::entity_geom::polyline::extract_polyline2d_plane(
+                    p2,
+                    &cad_kernel::transform::Mat4::IDENTITY,
+                ),
+                _ => None,
+            };
+            if let Some(spec) = spec {
+                let qpts = hash_planar_polyline_spec(&spec, &q);
+                let ph = poly_hash(&qpts, spec.closed);
+                hash_bytes(&mut h, &ph.to_le_bytes());
+            }
         }
         EntityType::Spline(sp) => {
             if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
@@ -2661,10 +3172,34 @@ fn hash_entity_local_content(
                 cache.unresolved_curves += 1;
             }
         }
-        EntityType::Ellipse(el) => {
-            let (pts, closed) = sample_ellipse_wcs_2d(el, 16);
-            let eh = hash_curve_samples_canonical(&pts, closed, &q);
-            hash_bytes(&mut h, &eh.to_le_bytes());
+        EntityType::Ellipse(_) => {
+            if let Some(conic) =
+                cad_kernel::entity_geom::conic::extract_conic(e, &cad_kernel::transform::Mat4::IDENTITY)
+            {
+                let arc = conic.arc;
+                let open = !arc.full();
+                let pts: Vec<(f64, f64)> = arc.samples(16 - usize::from(open), open).collect();
+                let eh = hash_curve_samples_canonical(&pts, !open, &q);
+                hash_bytes(&mut h, &eh.to_le_bytes());
+            }
+        }
+        EntityType::Solid(_) | EntityType::Wipeout(_) => {
+            let poly = match e {
+                EntityType::Solid(so) => cad_kernel::entity_geom::solid_mask::extract_solid(
+                    so,
+                    &cad_kernel::transform::Mat4::IDENTITY,
+                ),
+                EntityType::Wipeout(w) => cad_kernel::entity_geom::solid_mask::extract_wipeout(
+                    w,
+                    &cad_kernel::transform::Mat4::IDENTITY,
+                ),
+                _ => None,
+            };
+            if let Some(poly) = poly {
+                let pts = dedup_closed_polygon(&poly.points);
+                let (_, ph) = hash_polygon_canonical_dn(&pts, &q);
+                hash_bytes(&mut h, &ph.to_le_bytes());
+            }
         }
         EntityType::Text(t) => {
             let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
@@ -2679,8 +3214,9 @@ fn hash_entity_local_content(
             hash_i64(&mut h, q(m.insertion_point.x));
             hash_i64(&mut h, q(m.insertion_point.y));
             hash_i64(&mut h, q(m.height));
-            hash_i64(&mut h, (m.rotation.sin() * 1e9).round() as i64);
-            hash_i64(&mut h, (m.rotation.cos() * 1e9).round() as i64);
+            let rotation = cad_scene_ir::mtext_layout::mtext_rotation(m);
+            hash_i64(&mut h, (rotation.sin() * 1e9).round() as i64);
+            hash_i64(&mut h, (rotation.cos() * 1e9).round() as i64);
             hash_str(&mut h, &decode_ctx.strip_mtext(&m.value, ""));
         }
         EntityType::Dimension(d) => {
@@ -2695,54 +3231,53 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &th.to_le_bytes());
         }
         other if cad_kernel::is_insert(other) => {
-            let ins = cad_kernel::as_insert(other).unwrap();
-            let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
-                doc,
-                decode_ctx,
-                &ins.block_name,
-                eff_layer,
-                layer_states,
-                cache,
-                stack,
-                q_step,
-            );
-            *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
-            *incomplete |= sub_inc;
-            let (_att_sum, att_h) =
-                hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
-            let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-            let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
-            hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
-            hash_bytes(&mut h, &sub_h.to_le_bytes());
-            hash_bytes(&mut h, &att_h.to_le_bytes());
-            hash_i64(&mut h, q(ox));
-            hash_i64(&mut h, q(oy));
-            hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
-            hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
-            hash_i64(
-                &mut h,
-                (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
-            );
-            hash_i64(&mut h, ins.row_count.max(1) as i64);
-            hash_i64(&mut h, ins.column_count.max(1) as i64);
-            hash_i64(&mut h, (ins.row_spacing * 100.0).round() as i64);
-            hash_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
+            if let Some(ins) = cad_kernel::as_insert(other) {
+                let (sub_h, sub_depth, sub_inc) = compute_block_hash_rec(
+                    doc,
+                    decode_ctx,
+                    &ins.block_name,
+                    eff_layer,
+                    layer_states,
+                    cache,
+                    stack,
+                    q_step,
+                );
+                *max_sub_inserts = (*max_sub_inserts).max(1 + sub_depth);
+                *incomplete |= sub_inc;
+                let (_att_sum, att_h) =
+                    hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q);
+                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
+                hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
+                hash_bytes(&mut h, &sub_h.to_le_bytes());
+                hash_bytes(&mut h, &att_h.to_le_bytes());
+                hash_i64(&mut h, q(ox));
+                hash_i64(&mut h, q(oy));
+                hash_i64(&mut h, (mir * ins.x_scale() * 100.0).round() as i64);
+                hash_i64(&mut h, (ins.y_scale() * 100.0).round() as i64);
+                hash_i64(
+                    &mut h,
+                    (eff_rot.to_degrees().rem_euclid(360.0) * 10.0).round() as i64,
+                );
+                hash_i64(&mut h, ins.row_count.max(1) as i64);
+                hash_i64(&mut h, ins.column_count.max(1) as i64);
+                hash_i64(&mut h, (ins.row_spacing * 100.0).round() as i64);
+                hash_i64(&mut h, (ins.column_spacing * 100.0).round() as i64);
+            }
         }
         EntityType::MultiLeader(ml) => {
-            hash_str(&mut h, &decode_ctx.strip_mtext(&ml.context.text_string, ""));
-            hash_i64(&mut h, q(ml.context.text_location.x));
-            hash_i64(&mut h, q(ml.context.text_location.y));
-            for root in &ml.context.leader_roots {
-                for line in &root.lines {
-                    for p in &line.points {
-                        hash_i64(&mut h, q(p.x));
-                        hash_i64(&mut h, q(p.y));
-                    }
-                }
+            if let Some(ex) = crate::entity_geom::leader::extract_multileader(
+                ml,
+                decode_ctx,
+                1.0,
+                |x, y| (x, y),
+            ) {
+                let mh = hash_multileader_geometry(&ex, &q);
+                hash_bytes(&mut h, &mh.to_le_bytes());
             }
         }
         EntityType::Tolerance(tol) => {
-            hash_str(&mut h, &decode_ctx.strip_mtext(&tol.text, ""));
+            hash_str(&mut h, &decode_ctx.strip_tolerance(&tol.text));
             hash_i64(&mut h, q(tol.insertion_point.x));
             hash_i64(&mut h, q(tol.insertion_point.y));
             hash_i64(&mut h, (tol.direction.x * 1000.0).round() as i64);
@@ -2754,90 +3289,8 @@ fn hash_entity_local_content(
             hash_bytes(&mut h, &oh.to_le_bytes());
         }
         EntityType::Hatch(hat) => {
-            let mir_sign = ocs_is_mirrored_2d(hat.normal);
-            let hat_pt = |x: f64, y: f64| {
-                cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
-            };
-            hash_i64(&mut h, hat.paths.len() as i64);
-            for path in &hat.paths {
-                hash_i64(&mut h, path.edges.len() as i64);
-                for edge in &path.edges {
-                    match edge {
-                        acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                            let qpts: Vec<(i64, i64, i64)> = hp
-                                .vertices
-                                .iter()
-                                .map(|v| {
-                                    let (ox, oy) = hat_pt(v.x, v.y);
-                                    (q(ox), q(oy), (v.z * mir_sign * 100.0).round() as i64)
-                                })
-                                .collect();
-                            let (_n, ph) = hash_polyline_canonical_dn(&qpts, hp.is_closed);
-                            hash_bytes(&mut h, &ph.to_le_bytes());
-                        }
-                        acadrust::entities::BoundaryEdge::Line(l) => {
-                            let (ax, ay) = hat_pt(l.start.x, l.start.y);
-                            let (bx, by) = hat_pt(l.end.x, l.end.y);
-                            let p0 = (q(ax), q(ay));
-                            let p1 = (q(bx), q(by));
-                            let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
-                            hash_i64(&mut h, lo.0);
-                            hash_i64(&mut h, lo.1);
-                            hash_i64(&mut h, hi.0);
-                            hash_i64(&mut h, hi.1);
-                        }
-                        acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                            let Some(sweep) =
-                                cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
-                            else {
-                                continue;
-                            };
-                            let closed = sweep >= TAU;
-                            let pts: Vec<(f64, f64)> = (0..9)
-                                .map(|i| {
-                                    let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                    hat_pt(
-                                        a.center.x + a.radius.abs() * ang.cos(),
-                                        a.center.y + a.radius.abs() * ang.sin(),
-                                    )
-                                })
-                                .collect();
-                            let ah = hash_curve_samples_canonical(&pts, closed, &q);
-                            hash_bytes(&mut h, &ah.to_le_bytes());
-                        }
-                        acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                            let Some(sweep) =
-                                cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
-                            else {
-                                continue;
-                            };
-                            let closed = sweep >= TAU;
-                            let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
-                            let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
-                            let pts: Vec<(f64, f64)> = (0..9)
-                                .map(|i| {
-                                    let t = el.start_angle + sweep * (i as f64) / 8.0;
-                                    let (st, ct) = t.sin_cos();
-                                    hat_pt(
-                                        el.center.x + ax * ct + bx * st,
-                                        el.center.y + ay * ct + by * st,
-                                    )
-                                })
-                                .collect();
-                            let eh = hash_curve_samples_canonical(&pts, closed, &q);
-                            hash_bytes(&mut h, &eh.to_le_bytes());
-                        }
-                        acadrust::entities::BoundaryEdge::Spline(sp) => {
-                            let pts: Vec<(f64, f64)> = crate::curves::eval_hatch_spline_edge_2d(sp)
-                                .into_iter()
-                                .map(|(x, y)| hat_pt(x, y))
-                                .collect();
-                            let sh = hash_curve_samples_canonical(&pts, false, &q);
-                            hash_bytes(&mut h, &sh.to_le_bytes());
-                        }
-                    }
-                }
-            }
+            let hh = hash_hatch_geometry(hat, &cad_kernel::transform::Mat4::IDENTITY, &q);
+            hash_bytes(&mut h, &hh.to_le_bytes());
         }
         _ => {
             if let Some((x0, y0, x1, y1)) =
@@ -3013,6 +3466,28 @@ fn extract_diff_entities_aligned(
     let mut unresolved = blk_hashes.unresolved_curves;
     let align_scale = align.map(|s| s.scale).unwrap_or(1.0);
     let align_rot = align.map(|s| s.rot_rad).unwrap_or(0.0);
+    let world_rot = if do_rot { rad } else { 0.0 } + align_rot;
+    let (ws, wc) = world_rot.sin_cos();
+    let (wtx, wty) = align.map(|s| (s.tx, s.ty)).unwrap_or((0.0, 0.0));
+    let world_mat = cad_kernel::transform::Mat4::from_affine2d([
+        align_scale * wc,
+        -align_scale * ws,
+        align_scale * ws,
+        align_scale * wc,
+        wtx,
+        wty,
+    ]);
+    let apply_r = |x: f64, y: f64| -> (f64, f64) {
+        let (rx, ry) = if do_rot {
+            rot_xy(x, y, cos_a, sin_a)
+        } else {
+            (x, y)
+        };
+        match align {
+            Some(sim) => sim.apply_pt(rx, ry),
+            None => (rx, ry),
+        }
+    };
 
     let q = |v: f64| (v * q_step).round() as i64;
     for &e in &ents {
@@ -3038,23 +3513,38 @@ fn extract_diff_entities_aligned(
         };
         let h_hex = format!("{:X}", e.common().handle.value());
         let mut table_hash_opt: Option<u64> = None;
+        let mut mleader_opt: Option<crate::entity_geom::leader::ExtractedMultiLeader> = None;
         let txt = match e {
             EntityType::Text(t) => decode_ctx.decode_text(&t.value, "").trim().to_string(),
             EntityType::MText(m) => decode_ctx.strip_mtext(&m.value, ""),
             EntityType::Dimension(d) => format_diff_dim_text(doc, d),
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let bname = decode_ctx.decode_text(&ins.block_name, "");
-                let (att_s, _) =
-                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
-                if att_s.is_empty() {
-                    bname
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    let bname = decode_ctx.decode_text(&ins.block_name, "");
+                    let (att_s, _) =
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, &q);
+                    if att_s.is_empty() {
+                        bname
+                    } else {
+                        format!("{bname} [{att_s}]")
+                    }
                 } else {
-                    format!("{bname} [{att_s}]")
+                    String::new()
                 }
             }
-            EntityType::MultiLeader(ml) => decode_ctx.strip_mtext(&ml.context.text_string, ""),
-            EntityType::Tolerance(tol) => decode_ctx.strip_mtext(&tol.text, ""),
+            EntityType::MultiLeader(ml) => {
+                mleader_opt = crate::entity_geom::leader::extract_multileader(
+                    ml,
+                    &decode_ctx,
+                    align_scale,
+                    &apply_r,
+                );
+                mleader_opt
+                    .as_ref()
+                    .map(|ex| ex.text.clone())
+                    .unwrap_or_else(|| decode_ctx.strip_mtext(&ml.context.text_string, ""))
+            }
+            EntityType::Tolerance(tol) => decode_ctx.strip_tolerance(&tol.text),
             EntityType::Ole2Frame(ole) => {
                 let (summary, oh) =
                     crate::advanced_tables::ole_content_summary_and_hash_with_ctx(ole, &decode_ctx);
@@ -3068,17 +3558,6 @@ fn extract_diff_entities_aligned(
             }
             _ => String::new(),
         };
-        let apply_r = |x: f64, y: f64| -> (f64, f64) {
-            let (rx, ry) = if do_rot {
-                rot_xy(x, y, cos_a, sin_a)
-            } else {
-                (x, y)
-            };
-            match align {
-                Some(sim) => sim.apply_pt(rx, ry),
-                None => (rx, ry),
-            }
-        };
         let anchor_xy = match e {
             EntityType::Text(t) => {
                 let [ox, oy] = crate::wcs_view::text_visual_anchor_wcs(t);
@@ -3086,119 +3565,87 @@ fn extract_diff_entities_aligned(
             }
             EntityType::MText(m) => apply_r(m.insertion_point.x, m.insertion_point.y),
             EntityType::Circle(c) => {
-                let (ox, oy) =
-                    cad_kernel::transform::ocs_to_wcs_2d(c.normal, c.center.x, c.center.y, c.center.z);
-                apply_r(ox, oy)
+                world_mat.apply_ocs_xy(c.normal, c.center.x, c.center.y, c.center.z)
             }
             EntityType::Arc(a) => {
-                let (ox, oy) =
-                    cad_kernel::transform::ocs_to_wcs_2d(a.normal, a.center.x, a.center.y, a.center.z);
-                apply_r(ox, oy)
+                world_mat.apply_ocs_xy(a.normal, a.center.x, a.center.y, a.center.z)
             }
-            other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    ins.normal,
-                    ins.insert_point.x,
-                    ins.insert_point.y,
-                    ins.insert_point.z,
-                );
-                apply_r(ox, oy)
+            other => {
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    world_mat.apply_ocs_xy(
+                        ins.normal,
+                        ins.insert_point.x,
+                        ins.insert_point.y,
+                        ins.insert_point.z,
+                    )
+                } else {
+                    (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3))
+                }
             }
-            _ => (0.5 * (bb.0 + bb.2), 0.5 * (bb.1 + bb.3)),
         };
         let mut cont_geom = DiffGeom::Other;
         let presentation = crate::presentation::digest(doc, e, align_scale, q_step);
         let geom_fp = match e {
             EntityType::Line(ln) => {
-                let p0 = apply_r(ln.start.x, ln.start.y);
-                let p1 = apply_r(ln.end.x, ln.end.y);
-                cont_geom = DiffGeom::Line([p0.0, p0.1], [p1.0, p1.1]);
-                let a = (q(p0.0), q(p0.1));
-                let b = (q(p1.0), q(p1.1));
+                let Some(ex) = cad_kernel::entity_geom::polyline::extract_line(ln, &world_mat)
+                else {
+                    continue;
+                };
+                cont_geom = DiffGeom::Line(ex.start, ex.end);
+                let a = (q(ex.start[0]), q(ex.start[1]));
+                let b = (q(ex.end[0]), q(ex.end[1]));
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 format!("L:{},{}_{},{}", lo.0, lo.1, hi.0, hi.1)
             }
             EntityType::Circle(_) | EntityType::Arc(_) | EntityType::Ellipse(_) => {
-                let rotation = if do_rot { rad } else { 0.0 } + align_rot;
-                let (s, c) = rotation.sin_cos();
-                let (tx, ty) = apply_r(0.0, 0.0);
-                let m = crate::transform::Mat4::from_affine2d([
-                    align_scale * c, -align_scale * s, align_scale * s, align_scale * c, tx, ty,
-                ]);
-                let arc = match e {
-                    EntityType::Circle(c) => m.project_circle(c.center, c.radius, c.normal, 0.0, TAU),
-                    EntityType::Arc(a) => m.project_circle(
-                        a.center, a.radius, a.normal, a.start_angle, a.end_angle,
-                    ),
-                    EntityType::Ellipse(el) => m.project_ellipse(el),
-                    _ => unreachable!(),
-                };
-                let Some(arc) = arc else {
+                let Some(conic) = cad_kernel::entity_geom::conic::extract_conic(e, &world_mat)
+                else {
                     unresolved += 1;
                     continue;
                 };
-                cont_geom = DiffGeom::Conic(arc);
+                cont_geom = DiffGeom::Conic(conic.arc);
                 format!("CO:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
             }
-            EntityType::LwPolyline(lp) => {
-                let mir_sign = ocs_is_mirrored_2d(lp.normal);
-                let mut cpts = Vec::with_capacity(lp.vertices.len());
-                let mut cbulges = Vec::with_capacity(lp.vertices.len());
-                let qpts: Vec<(i64, i64, i64)> = lp
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                            lp.normal,
-                            v.location.x,
-                            v.location.y,
-                            lp.elevation,
-                        );
-                        let (rx, ry) = apply_r(ox, oy);
-                        cpts.push([rx, ry]);
-                        cbulges.push(v.bulge * mir_sign);
-                        (q(rx), q(ry), (v.bulge * mir_sign * 100.0).round() as i64)
-                    })
-                    .collect();
-                cont_geom = DiffGeom::Polyline {
-                    pts: cpts,
-                    bulges: cbulges,
-                    widths: diff_widths(e, align_scale),
-                    closed: lp.is_closed,
+            EntityType::LwPolyline(_) | EntityType::Polyline2D(_) => {
+                let (tag, spec) = match e {
+                    EntityType::LwPolyline(lp) => (
+                        "P",
+                        cad_kernel::entity_geom::polyline::extract_lwpolyline_plane(lp, &world_mat),
+                    ),
+                    EntityType::Polyline2D(p2) => (
+                        "P2",
+                        cad_kernel::entity_geom::polyline::extract_polyline2d_plane(p2, &world_mat),
+                    ),
+                    _ => continue,
                 };
-                let (cn, h) = hash_polyline_canonical_dn(&qpts, lp.is_closed);
-                format!("P:{}:{}:{:016x}", lp.is_closed as u8, cn, h)
+                let Some(spec) = spec else {
+                    continue;
+                };
+                let (geom, fp) =
+                    extract_diff_planar_polyline(spec, diff_widths(e, align_scale), &q, tag);
+                cont_geom = geom;
+                fp
             }
-            EntityType::Polyline2D(p2) => {
-                let mir_sign = ocs_is_mirrored_2d(p2.normal);
-                let mut cpts = Vec::with_capacity(p2.vertices.len());
-                let mut cbulges = Vec::with_capacity(p2.vertices.len());
-                let qpts: Vec<(i64, i64, i64)> = p2
-                    .vertices
-                    .iter()
-                    .map(|v| {
-                        let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(
-                            p2.normal,
-                            v.location.x,
-                            v.location.y,
-                            p2.elevation,
-                        );
-                        let (rx, ry) = apply_r(ox, oy);
-                        cpts.push([rx, ry]);
-                        cbulges.push(v.bulge * mir_sign);
-                        (q(rx), q(ry), (v.bulge * mir_sign * 100.0).round() as i64)
-                    })
-                    .collect();
-                let closed = p2.flags.is_closed();
-                cont_geom = DiffGeom::Polyline {
-                    pts: cpts,
-                    bulges: cbulges,
-                    widths: diff_widths(e, align_scale),
-                    closed,
+            EntityType::Solid(_) | EntityType::Wipeout(_) => {
+                let (tag, poly) = match e {
+                    EntityType::Solid(so) => (
+                        "SO",
+                        cad_kernel::entity_geom::solid_mask::extract_solid(so, &world_mat),
+                    ),
+                    EntityType::Wipeout(w) => (
+                        "WO",
+                        cad_kernel::entity_geom::solid_mask::extract_wipeout(w, &world_mat),
+                    ),
+                    _ => ("B", None),
                 };
-                let (cn, h) = hash_polyline_canonical_dn(&qpts, closed);
-                format!("P2:{}:{}:{:016x}", closed as u8, cn, h)
+                if let Some(poly) = poly {
+                    let pts = dedup_closed_polygon(&poly.points);
+                    let (cn, h) = hash_polygon_canonical_dn(&pts, &q);
+                    cont_geom = DiffGeom::Polygon(pts);
+                    format!("{tag}:{cn}:{h:016x}")
+                } else {
+                    format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
+                }
             }
             EntityType::Spline(sp) => {
                 let controls = crate::curves::spline_controls(sp, |p| {
@@ -3228,11 +3675,7 @@ fn extract_diff_entities_aligned(
                 format!("TX:{},{}", q(anchor_xy.0), q(anchor_xy.1))
             }
             EntityType::MText(t) => {
-                let rotation = crate::scene_ir::effective_text_rotation_wcs_rad(
-                    &crate::scene_ir::SceneMat2D::identity(),
-                    t.normal,
-                    t.rotation,
-                );
+                let rotation = cad_scene_ir::mtext_layout::mtext_rotation(t);
                 cont_geom = DiffGeom::Text {
                     height: t.height * align_scale, rotation, aligned_rotation: rotation + align_rot,
                 };
@@ -3254,74 +3697,73 @@ fn extract_diff_entities_aligned(
                 format!("T:{},{},{},{}:{:016x}", q(bb.0), q(bb.1), q(bb.2), q(bb.3), th)
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
-                let (rx, ry) = apply_r(ox, oy);
-                let blk_h = blk_hashes
-                    .hashes
-                    .get(&BlockDigests::key(&ins.block_name, &ly))
-                    .map(|c| c.digest)
-                    .unwrap_or(0);
-                let (_att_s, att_h) =
-                    hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
-                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
-                let eff_name = decode_ctx.decode_text(&eff_block, "");
-                let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
-                cont_geom = DiffGeom::Block {
-                    eff_name: eff_name.clone(),
-                    rows: ins.row_count.max(1),
-                    cols: ins.column_count.max(1),
-                    row_sp: ins.row_spacing * align_scale,
-                    col_sp: ins.column_spacing * align_scale,
-                    sx: mir * ins.x_scale() * align_scale,
-                    sy: ins.y_scale() * align_scale,
-                    rot_deg,
-                    blk_hash: blk_h,
-                    att_hash: att_h,
-                };
-                format!(
-                    "I:{}:{}x{}@{},{}:{},{},{},{},{}:{:016x}:{:016x}",
-                    eff_name,
-                    ins.row_count.max(1),
-                    ins.column_count.max(1),
-                    (ins.row_spacing * align_scale * 100.0).round() as i64,
-                    (ins.column_spacing * align_scale * 100.0).round() as i64,
-                    q(rx),
-                    q(ry),
-                    (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
-                    (ins.y_scale() * align_scale * 100.0).round() as i64,
-                    (rot_deg * 10.0).round() as i64,
-                    blk_h,
-                    att_h
-                )
-            }
-            EntityType::MultiLeader(ml) => {
-                let mut mh = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut mh, &decode_ctx.strip_mtext(&ml.context.text_string, ""));
-                let tp = apply_r(ml.context.text_location.x, ml.context.text_location.y);
-                hash_i64(&mut mh, q(tp.0));
-                hash_i64(&mut mh, q(tp.1));
-                for root in &ml.context.leader_roots {
-                    for line in &root.lines {
-                        for p in &line.points {
-                            let wp = apply_r(p.x, p.y);
-                            hash_i64(&mut mh, q(wp.0));
-                            hash_i64(&mut mh, q(wp.1));
-                        }
-                    }
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
+                    let (rx, ry) = apply_r(ox, oy);
+                    let blk_h = blk_hashes
+                        .hashes
+                        .get(&BlockDigests::key(&ins.block_name, &ly))
+                        .map(|c| c.digest)
+                        .unwrap_or(0);
+                    let (_att_s, att_h) =
+                        hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q);
+                    let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                    let eff_name = decode_ctx.decode_text(&eff_block, "");
+                    let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
+                    cont_geom = DiffGeom::Block {
+                        eff_name: eff_name.clone(),
+                        rows: ins.row_count.max(1),
+                        cols: ins.column_count.max(1),
+                        row_sp: ins.row_spacing * align_scale,
+                        col_sp: ins.column_spacing * align_scale,
+                        sx: mir * ins.x_scale() * align_scale,
+                        sy: ins.y_scale() * align_scale,
+                        rot_deg,
+                        blk_hash: blk_h,
+                        att_hash: att_h,
+                    };
+                    format!(
+                        "I:{}:{}x{}@{},{}:{},{},{},{},{}:{:016x}:{:016x}",
+                        eff_name,
+                        ins.row_count.max(1),
+                        ins.column_count.max(1),
+                        (ins.row_spacing * align_scale * 100.0).round() as i64,
+                        (ins.column_spacing * align_scale * 100.0).round() as i64,
+                        q(rx),
+                        q(ry),
+                        (mir * ins.x_scale() * align_scale * 100.0).round() as i64,
+                        (ins.y_scale() * align_scale * 100.0).round() as i64,
+                        (rot_deg * 10.0).round() as i64,
+                        blk_h,
+                        att_h
+                    )
+                } else {
+                    format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
                 }
-                format!(
-                    "ML:{},{},{},{}:{:016x}",
-                    q(bb.0),
-                    q(bb.1),
-                    q(bb.2),
-                    q(bb.3),
-                    mh.digest()
-                )
+            }
+            EntityType::MultiLeader(_) => {
+                if let Some(ex) = mleader_opt {
+                    let mh = hash_multileader_geometry(&ex, &q);
+                    cont_geom = DiffGeom::MultiLeader {
+                        content_type: ex.geom.content_type,
+                        content_at: ex.geom.content_at,
+                        leaders: ex.geom.leaders,
+                    };
+                    format!(
+                        "ML:{},{},{},{}:{:016x}",
+                        q(bb.0),
+                        q(bb.1),
+                        q(bb.2),
+                        q(bb.3),
+                        mh
+                    )
+                } else {
+                    format!("ML:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
+                }
             }
             EntityType::Tolerance(tol) => {
                 let mut th = xxhash_rust::xxh3::Xxh3::new();
-                hash_str(&mut th, &decode_ctx.strip_mtext(&tol.text, ""));
+                hash_str(&mut th, &decode_ctx.strip_tolerance(&tol.text));
                 let ip = apply_r(tol.insertion_point.x, tol.insertion_point.y);
                 hash_i64(&mut th, q(ip.0));
                 hash_i64(&mut th, q(ip.1));
@@ -3330,107 +3772,14 @@ fn extract_diff_entities_aligned(
                 format!("TOL:{},{}:{:016x}", q(ip.0), q(ip.1), th.digest())
             }
             EntityType::Hatch(hat) => {
-                let mir_sign = ocs_is_mirrored_2d(hat.normal);
-                let hat_pt = |x: f64, y: f64| {
-                    cad_kernel::transform::ocs_to_wcs_2d(hat.normal, x, y, hat.elevation)
-                };
-                let mut hh = xxhash_rust::xxh3::Xxh3::new();
-                hash_i64(&mut hh, hat.paths.len() as i64);
-                for path in &hat.paths {
-                    hash_i64(&mut hh, path.edges.len() as i64);
-                    for edge in &path.edges {
-                        match edge {
-                            acadrust::entities::BoundaryEdge::Polyline(hp) => {
-                                let qpts: Vec<(i64, i64, i64)> = hp
-                                    .vertices
-                                    .iter()
-                                    .map(|v| {
-                                        let (ox, oy) = hat_pt(v.x, v.y);
-                                        let (rx, ry) = apply_r(ox, oy);
-                                        (q(rx), q(ry), (v.z * mir_sign * 100.0).round() as i64)
-                                    })
-                                    .collect();
-                                let (_n, ph) = hash_polyline_canonical_dn(&qpts, hp.is_closed);
-                                hash_bytes(&mut hh, &ph.to_le_bytes());
-                            }
-                            acadrust::entities::BoundaryEdge::Line(l) => {
-                                let (ax, ay) = hat_pt(l.start.x, l.start.y);
-                                let (bx, by) = hat_pt(l.end.x, l.end.y);
-                                let ra = apply_r(ax, ay);
-                                let rb = apply_r(bx, by);
-                                let p0 = (q(ra.0), q(ra.1));
-                                let p1 = (q(rb.0), q(rb.1));
-                                let (lo, hi) = if p0 <= p1 { (p0, p1) } else { (p1, p0) };
-                                hash_i64(&mut hh, lo.0);
-                                hash_i64(&mut hh, lo.1);
-                                hash_i64(&mut hh, hi.0);
-                                hash_i64(&mut hh, hi.1);
-                            }
-                            acadrust::entities::BoundaryEdge::CircularArc(a) => {
-                                let Some(sweep) =
-                                    cad_kernel::transform::positive_sweep(a.start_angle, a.end_angle)
-                                else {
-                                    continue;
-                                };
-                                let closed = sweep >= TAU;
-                                let pts: Vec<(f64, f64)> = (0..9)
-                                    .map(|i| {
-                                        let ang = a.start_angle + sweep * (i as f64) / 8.0;
-                                        let (ox, oy) = hat_pt(
-                                            a.center.x + a.radius.abs() * ang.cos(),
-                                            a.center.y + a.radius.abs() * ang.sin(),
-                                        );
-                                        apply_r(ox, oy)
-                                    })
-                                    .collect();
-                                let ah = hash_curve_samples_canonical(&pts, closed, &q);
-                                hash_bytes(&mut hh, &ah.to_le_bytes());
-                            }
-                            acadrust::entities::BoundaryEdge::EllipticArc(el) => {
-                                let Some(sweep) =
-                                    cad_kernel::transform::positive_sweep(el.start_angle, el.end_angle)
-                                else {
-                                    continue;
-                                };
-                                let closed = sweep >= TAU;
-                                let (ax, ay) = (el.major_axis_endpoint.x, el.major_axis_endpoint.y);
-                                let (bx, by) = (-ay * el.minor_axis_ratio, ax * el.minor_axis_ratio);
-                                let pts: Vec<(f64, f64)> = (0..9)
-                                    .map(|i| {
-                                        let t = el.start_angle + sweep * (i as f64) / 8.0;
-                                        let (st, ct) = t.sin_cos();
-                                        let (ox, oy) = hat_pt(
-                                            el.center.x + ax * ct + bx * st,
-                                            el.center.y + ay * ct + by * st,
-                                        );
-                                        apply_r(ox, oy)
-                                    })
-                                    .collect();
-                                let eh = hash_curve_samples_canonical(&pts, closed, &q);
-                                hash_bytes(&mut hh, &eh.to_le_bytes());
-                            }
-                            acadrust::entities::BoundaryEdge::Spline(sp) => {
-                                let pts: Vec<(f64, f64)> =
-                                    crate::curves::eval_hatch_spline_edge_2d(sp)
-                                        .into_iter()
-                                        .map(|(x, y)| {
-                                            let (ox, oy) = hat_pt(x, y);
-                                            apply_r(ox, oy)
-                                        })
-                                        .collect();
-                                let sh = hash_curve_samples_canonical(&pts, false, &q);
-                                hash_bytes(&mut hh, &sh.to_le_bytes());
-                            }
-                        }
-                    }
-                }
+                let hh = hash_hatch_geometry(hat, &world_mat, &q);
                 format!(
                     "H:{},{},{},{}:{:016x}",
                     q(bb.0),
                     q(bb.1),
                     q(bb.2),
                     q(bb.3),
-                    hh.digest()
+                    hh
                 )
             }
             EntityType::Ole2Frame(_) => {
@@ -3441,6 +3790,7 @@ fn extract_diff_entities_aligned(
             _ => format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3)),
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
+        let own = OwnProperties::of(doc, e.common());
         out.push(DiffEnt {
             presentation,
             handle: h_hex,
@@ -3451,6 +3801,8 @@ fn extract_diff_entities_aligned(
             exact_sig: sig,
             text_val: txt,
             color: e.common().color,
+            linetype: own.linetype.to_ascii_lowercase(),
+            lineweight: own.lineweight,
             thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
             elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,
@@ -3550,6 +3902,49 @@ pub fn diff_impl_opts(
     )
 }
 
+/// The redline is drawn on drawing B, so its writers only know B. A is an input too.
+fn check_redline_outputs(
+    inputs: &[&Path],
+    outputs: [Option<&str>; 2],
+) -> Result<(), crate::CadError> {
+    for out in outputs.into_iter().flatten() {
+        crate::writeback::refuse_source_overwrite(inputs, Path::new(out))?;
+    }
+    Ok(())
+}
+
+/// Unjournaled files use the host snapshot as the root of their first edit.
+/// Only the target of a request resolves XREFs and publishes a document ID.
+fn load_diff_input(
+    path: &Path,
+    target: bool,
+) -> Result<(CadDocument, crate::ProbeInfo, crate::cache_version::FileVersion), crate::CadError> {
+    if !path.exists() {
+        return Err(crate::CadError::file_not_found(path.display().to_string()));
+    }
+    let version = crate::cache_version::FileVersion::read(path, None)?;
+    let (doc, probe) = crate::doc_loader::load_cad_doc_typed(path)?;
+    let key = path.to_string_lossy();
+    if target && crate::doc_loader::request_identity_pending(&key) {
+        if !version.unchanged(path) {
+            return Err(crate::CadError::input_changed("drawing changed during request"));
+        }
+        let host = crate::scene_ir::scene_host_path(path);
+        let policy = crate::fidelity_ext::current_xref_sandbox_policy(&host);
+        let mut deps = crate::fidelity_ext::XrefDependencies::default();
+        drop(crate::fidelity_ext::resolve_xrefs_tracked(
+            &doc,
+            &host,
+            crate::fidelity_ext::DEFAULT_XREF_MAX_DEPTH,
+            &policy,
+            Some(&mut deps),
+            None,
+        ));
+        crate::doc_loader::derive_request_identity(&key, version, &deps, &policy, &host)?;
+    }
+    Ok((doc, probe, version))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn diff_impl_opts_with_theme(
     path_a: &str,
@@ -3564,12 +3959,12 @@ pub fn diff_impl_opts_with_theme(
 ) -> Result<DiffOutcome, String> {
     let tol_opt = crate::error_classify::validate_finite_nonneg("--tol", tol_opt)?;
     crate::error_classify::validate_theme(theme)?;
-    let pa_path = Path::new(path_a);
-    let pb_path = Path::new(path_b);
-    let (doc_a, probe_a) = crate::load_cad_doc(pa_path)?;
+    let (pa_path, pb_path) = (Path::new(path_a), Path::new(path_b));
+    check_redline_outputs(&[pa_path, pb_path], [redline_pdf, redline_jpg])?;
+    let (doc_a, probe_a, version_a) = load_diff_input(pa_path, false)?;
     let doc_a_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_a.file_size_bytes, &doc_a);
     let _diff_doc_a_guard = crate::memory_budget::reserve("diff primary drawing", doc_a_bytes)?;
-    let (doc_b, probe_b) = crate::load_cad_doc(pb_path)?;
+    let (doc_b, probe_b, source_b) = load_diff_input(pb_path, true)?;
     let doc_b_bytes = crate::doc_loader::estimate_doc_bytes_for_doc(probe_b.file_size_bytes, &doc_b);
     let _diff_workspace_guard = crate::memory_budget::reserve(
         "diff dual-doc workspace",
@@ -3582,13 +3977,24 @@ pub fn diff_impl_opts_with_theme(
         ),
     )?;
     let mut diff_degraded_reasons: Vec<String> = Vec::new();
+    let lineage = crate::drawing::lineage::compare(
+        (&doc_a, pa_path, version_a), (&doc_b, pb_path, source_b),
+    )?;
     let xref_a = crate::fidelity_ext::collect_xref_status_rs(&doc_a, pa_path);
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
     let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
-    let q_step = (1.0 / (scale_b_probe.sheet_diag * 1e-5).max(1e-6)).clamp(10.0, 100_000.0);
+    let q_bin = (scale_b_probe.sheet_diag * 1e-6).max(scale_b_probe.coincident_tol());
+    let q_step = {
+        let inv = 1.0 / q_bin;
+        if inv.is_finite() && inv > 0.0 {
+            inv
+        } else {
+            1.0
+        }
+    };
     let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
         extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b, unresolved_b) =
@@ -3599,9 +4005,13 @@ pub fn diff_impl_opts_with_theme(
 
     let base_unchanged_tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
+        .unwrap_or_else(|| (1.0 / q_step).max(scale_b.geom_eps()));
+    let explicit_tol = tol_opt
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t * (1.0 - 1e-9));
+    let mut eff_unchanged_tol = explicit_tol.unwrap_or(base_unchanged_tol);
     let alignment = if auto_align {
-        let (sim_opt, info) =
+        let (sim_opt, mut info) =
             estimate_diff_alignment_ransac(&ents_a, &ents_b, tol, base_unchanged_tol);
         if let Some(sim) = sim_opt {
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
@@ -3612,60 +4022,35 @@ pub fn diff_impl_opts_with_theme(
                 Some(sim),
                 q_step,
             )?;
-            ents_a = aligned_a;
-            unresolved_a = unresolved;
+            let residual_tol = info.rms_error * 2.5;
+            let candidate_tol = explicit_tol.unwrap_or_else(|| {
+                residual_tol.max(tol * 0.15).min(tol.max(scale_b.collinear_tol()))
+            });
+            // Compare at equal precision, allowing measured fit noise up to the
+            // final match tolerance. The post-fit tolerance floor alone can
+            // conceal a real small translation when scoring the identity.
+            let evidence_tol = explicit_tol.unwrap_or_else(|| {
+                base_unchanged_tol.max(residual_tol.min(candidate_tol))
+            });
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+                eff_unchanged_tol = candidate_tol;
+                ents_a = aligned_a;
+                unresolved_a = unresolved;
+            }
         }
         Some(info)
     } else {
         None
     };
-    let align_match_eps = alignment
-        .as_ref()
-        .filter(|a| a.applied)
-        .map(|a| (a.rms_error * 2.5).max(tol * 0.15).min(tol.max(1e-4)));
-
     let total_a = ents_a.len();
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let eff_unchanged_tol = tol_opt.filter(|v| v.is_finite() && *v > 0.0)
-        .map(|t| t * (1.0 - 1e-9))
-        .or(align_match_eps)
-        .unwrap_or_else(|| (1.0 / q_step).max(1e-6));
-    let mut sig_map_a: HashMap<&str, Vec<usize>> = HashMap::with_capacity(total_a);
-    for (i, e) in ents_a.iter().enumerate() {
-        sig_map_a.entry(e.exact_sig.as_str()).or_default().push(i);
-    }
-    let mut matched_a = vec![false; total_a];
-    let mut matched_b = vec![false; total_b];
-    let mut unchanged = 0usize;
-
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if let Some(list) = sig_map_a.get_mut(eb.exact_sig.as_str()) {
-            if let Some(pos) = list.iter().rposition(|&ai| {
-                (matches!(eb.geom, DiffGeom::Other)
-                    && ents_a[ai].attribute_change(eb, eff_unchanged_tol).is_none())
-                    || diff_geom_within_tol(&ents_a[ai], eb, eff_unchanged_tol)
-            }) {
-                let ai = list.swap_remove(pos);
-                matched_a[ai] = true;
-                matched_b[bi] = true;
-                unchanged += 1;
-            }
-        }
-    }
-
-    // Build R*-tree over remaining unmatched A entities for Tier 2 global min-cost pair matching
-    let mut rem_a_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
-    for (ai, ea) in ents_a.iter().enumerate() {
-        if !matched_a[ai] {
-            rem_a_items.push(GeomWithData::new(
-                Rectangle::from_corners([ea.bbox.0, ea.bbox.1], [ea.bbox.2, ea.bbox.3]),
-                ai,
-            ));
-        }
-    }
-    let tree_a = RTree::bulk_load(rem_a_items);
+    let (mut matched_a, mut matched_b, coincident, nearby) =
+        match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
+    let mut unchanged = coincident + nearby;
+    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -3673,8 +4058,8 @@ pub fn diff_impl_opts_with_theme(
     let mut modified = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
-    let search_tol = tol.max(1e-4);
-    let tight_text_dist = (scale_b.median_text_h * 2.5).max(1e-3);
+    let search_tol = tol.max(scale_b.collinear_tol());
+    let tight_text_dist = (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol());
 
     let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
         let acx = 0.5 * (a.0 + a.2);
@@ -3730,8 +4115,8 @@ pub fn diff_impl_opts_with_theme(
         // Continuous translation-invariant R*-tree metric check (`V6-13`):
         // entities within effective Euclidean / D_n vertex tolerance are identical
         // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to `align_match_eps`, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol) {
+        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
             unchanged += 1;
             continue;
         }
@@ -3746,7 +4131,7 @@ pub fn diff_impl_opts_with_theme(
             "geometry shifted/resized".to_string()
         };
         revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [210, 30, 180]));
-        if changes.len() < 500 {
+        if changes.len() < DIFF_CHANGES_LIMIT {
             changes.push(DiffItem {
                 status: "modified",
                 entity_type: eb.etype.to_string(),
@@ -3754,6 +4139,7 @@ pub fn diff_impl_opts_with_theme(
                 handle: eb.handle.clone(),
                 bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
                 detail,
+                source_handle: Some(ea.handle.clone()),
             });
         }
     }
@@ -3763,11 +4149,15 @@ pub fn diff_impl_opts_with_theme(
     // side within `eff_unchanged_tol` are classified as `representation_only_changes` (zero real
     // geometric edits reported in `changes`).
     let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut representation_only_total = 0;
+    let mut segment_budget = DiffSegmentBudget::default();
     {
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
             match g {
                 DiffGeom::Line(a, b) => {
-                    if (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-9 {
+                    if (a[0] - b[0]).hypot(a[1] - b[1])
+                        > cad_kernel::ScaleContext::segment_zero_eps(*a, *b)
+                    {
                         Some(vec![(*a, *b)])
                     } else {
                         None
@@ -3779,18 +4169,36 @@ pub fn diff_impl_opts_with_theme(
                     widths,
                     closed,
                 } => {
-                    if pts.len() < 2 || !bulges.iter().all(|b| b.abs() <= 1e-4)
+                    if pts.len() < 2
                         || widths.iter().flatten().any(|w| w.abs() > eff_unchanged_tol)
                     {
                         return None;
                     }
-                    let mut segs = Vec::with_capacity(pts.len());
                     let n = pts.len();
+                    // An edge is straight only when its arc sagitta `0.5 * chord * |bulge|`
+                    // is within `eff_unchanged_tol` (the same scale-adaptive criterion as
+                    // Tier 2), never by a fixed dimensionless bulge cutoff (#1143). Every drawn
+                    // edge is checked, a closed polyline's closing edge included; the trailing
+                    // bulge of an open polyline belongs to no edge.
+                    let drawn_edges = if *closed { n } else { n - 1 };
+                    if !(0..drawn_edges).all(|i| {
+                        bulge_sagitta_within_tol(
+                            pts[i],
+                            pts[(i + 1) % n],
+                            bulges.get(i).copied().unwrap_or(0.0),
+                            eff_unchanged_tol,
+                        )
+                    }) {
+                        return None;
+                    }
+                    let mut segs = Vec::with_capacity(pts.len());
                     let edge_cnt = if *closed && n >= 3 { n } else { n - 1 };
                     for i in 0..edge_cnt {
                         let p0 = pts[i];
                         let p1 = pts[(i + 1) % n];
-                        if (p0[0] - p1[0]).hypot(p0[1] - p1[1]) > 1e-9 {
+                        if (p0[0] - p1[0]).hypot(p0[1] - p1[1])
+                            > cad_kernel::ScaleContext::segment_zero_eps(p0, p1)
+                        {
                             segs.push((p0, p1));
                         }
                     }
@@ -3815,13 +4223,6 @@ pub fn diff_impl_opts_with_theme(
                 }
             }
         }
-        let seg_match = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2], t: f64| -> bool {
-            let d = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).hypot(p[1] - q[1]);
-            let fwd = d(a0, b0).max(d(a1, b1));
-            let rev = d(a0, b1).max(d(a1, b0));
-            fwd.min(rev) <= t
-        };
-
         let mut sorted_layers: Vec<&str> = a_by_layer.keys().copied().collect();
         sorted_layers.sort_unstable();
         for ly in sorted_layers {
@@ -3854,7 +4255,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                 }
             }
-            if b_segs.is_empty() || a_segs.len() > 20_000 || b_segs.len() > 20_000 {
+            if b_segs.is_empty() || !segment_budget.allows_layer(a_segs.len(), b_segs.len()) {
                 continue;
             }
 
@@ -3875,7 +4276,7 @@ pub fn diff_impl_opts_with_theme(
             let b_tree = RTree::bulk_load(b_items);
             let mut used_b_seg = vec![false; b_segs.len()];
             let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
-            let tol_seg = eff_unchanged_tol.max(1e-6);
+            let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
             for &(ai, p0, p1) in &a_segs {
                 let env = AABB::from_corners(
@@ -3890,7 +4291,7 @@ pub fn diff_impl_opts_with_theme(
                     }
                     let (bi, q0, q1) = b_segs[sbi];
                     if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && seg_match(p0, p1, q0, q1, tol_seg)
+                        && same_segment(p0, p1, q0, q1, tol_seg)
                     {
                         chosen = Some(sbi);
                         break;
@@ -3931,12 +4332,13 @@ pub fn diff_impl_opts_with_theme(
                 for ai in &rep_a {
                     matched_a[*ai] = true;
                 }
+                representation_only_total += rep_b.len();
                 let mut sorted_rep_b: Vec<usize> = rep_b.iter().copied().collect();
                 sorted_rep_b.sort_unstable();
                 for bi in sorted_rep_b {
                     matched_b[bi] = true;
                     let eb = &ents_b[bi];
-                    if representation_only_changes.len() < 500 {
+                    if representation_only_changes.len() < DIFF_CHANGES_LIMIT {
                         representation_only_changes.push(DiffItem {
                             status: "representation_only",
                             entity_type: eb.etype.to_string(),
@@ -3944,6 +4346,7 @@ pub fn diff_impl_opts_with_theme(
                             handle: eb.handle.clone(),
                             bbox: [r2(eb.bbox.0), r2(eb.bbox.1), r2(eb.bbox.2), r2(eb.bbox.3)],
                             detail: "topologically equivalent segment multiset (explode/join)".to_string(),
+                            source_handle: None,
                         });
                     }
                 }
@@ -3958,7 +4361,7 @@ pub fn diff_impl_opts_with_theme(
         }
         added += 1;
         revclouds.push((eb.bbox.0, eb.bbox.1, eb.bbox.2, eb.bbox.3, [20, 165, 65]));
-        if changes.len() < 500 {
+        if changes.len() < DIFF_CHANGES_LIMIT {
             changes.push(DiffItem {
                 status: "added",
                 entity_type: eb.etype.to_string(),
@@ -3970,6 +4373,7 @@ pub fn diff_impl_opts_with_theme(
                 } else {
                     format!("added text '{}'", eb.text_val)
                 },
+                source_handle: None,
             });
         }
     }
@@ -3978,7 +4382,7 @@ pub fn diff_impl_opts_with_theme(
         if !matched_a[ai] {
             removed += 1;
             revclouds.push((ea.bbox.0, ea.bbox.1, ea.bbox.2, ea.bbox.3, [215, 35, 35]));
-            if changes.len() < 500 {
+            if changes.len() < DIFF_CHANGES_LIMIT {
                 changes.push(DiffItem {
                     status: "removed",
                     entity_type: ea.etype.to_string(),
@@ -3990,6 +4394,7 @@ pub fn diff_impl_opts_with_theme(
                     } else {
                         format!("removed text '{}'", ea.text_val)
                     },
+                    source_handle: Some(ea.handle.clone()),
                 });
             }
         }
@@ -4035,9 +4440,19 @@ pub fn diff_impl_opts_with_theme(
     }
 
     let mut degradation = cad_kernel::DegradationMeta::from_reasons(diff_degraded_reasons);
+    segment_budget.report(&mut degradation);
     if unresolved_a + unresolved_b > 0 {
         degradation.push("curve_geometry_unresolved");
     }
+    crate::cad_flow_step!(
+        "diff.run",
+        format!(
+            "{}vs{}",
+            crate::cad_trace::compact_path(path_a),
+            crate::cad_trace::compact_path(path_b)
+        ),
+        format!("changes={total_changes},add={added},rem={removed},mod={modified}")
+    );
     Ok(DiffOutcome {
         document_changes: (doc_a.header.insertion_units != doc_b.header.insertion_units)
             .then_some(DocumentChanges {
@@ -4064,7 +4479,10 @@ pub fn diff_impl_opts_with_theme(
         changes_truncated,
         revclouds_truncated,
         total_changes,
+        representation_only_total,
+        representation_only_truncated: representation_only_total > representation_only_changes.len(),
         representation_only_changes,
+        lineage,
         alignment,
         degradation,
     })
@@ -4817,6 +5235,29 @@ mod tests {
     }
 
     #[test]
+    fn diff_reads_a_stored_caret_j_as_the_row_break_of_a_tolerance() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |name: &str, text: &str| {
+            let mut doc = CadDocument::new();
+            let mut tol = acadrust::entities::Tolerance::default();
+            tol.text = text.to_string();
+            doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+            let path = dir.path().join(name);
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            path
+        };
+        let stored = save("stored.dxf", "%%v0.02%%vA^J%%v0.01%%vB");
+        let control = save("control.dxf", "%%v0.02%%vA\n%%v0.01%%vB");
+        let one_row = save("one_row.dxf", "%%v0.02%%vA %%v0.01%%vB");
+        let diff = |b: &std::path::Path| {
+            diff_impl_opts(stored.to_str().unwrap(), b.to_str().unwrap(), "Model", false, None, None, None, false)
+                .unwrap()
+        };
+        assert_eq!((diff(&control).unchanged, diff(&control).changes.len()), (1, 0));
+        assert_eq!(diff(&one_row).unchanged, 0);
+    }
+
+    #[test]
     fn test_diff_detects_hatch_edit_and_audit_anomaly_class() {
         let dir = std::env::temp_dir().join(format!("cadpeek_hatch_cls_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
@@ -5178,5 +5619,189 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_resolves_file_b_closure_only_in_request_scope() {
+        // CADPEEK_XREF_SANDBOX and CADPEEK_XREF_ROOT are the only environment variables
+        // current_xref_sandbox_policy reads; with either set, the child below may not resolve
+        // in the request scope. The test only reads them.
+        assert!(
+            std::env::var_os("CADPEEK_XREF_SANDBOX").is_none() && std::env::var_os("CADPEEK_XREF_ROOT").is_none(),
+            "this test needs the default XREF sandbox policy (child next to host); unset CADPEEK_XREF_SANDBOX and CADPEEK_XREF_ROOT"
+        );
+        use crate::cad_trace::{enter_identity_stats, IdentityCounter, IdentityStats};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = fs::canonicalize(tmp.path()).unwrap();
+        // host.dxf attaches the empty child.dxf by a relative path; a.dxf has no XREF.
+        DxfWriter::new(&CadDocument::new()).write_to_file(dir.join("child.dxf")).unwrap();
+        let mut host = CadDocument::new();
+        host.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0)))
+            .unwrap();
+        let mut child = BlockRecord::new("Child");
+        child.flags.is_xref = true;
+        child.xref_path = "child.dxf".to_string();
+        host.block_records.add(child).unwrap();
+        let host_path = dir.join("host.dxf");
+        DxfWriter::new(&host).write_to_file(&host_path).unwrap();
+        let mut plain = CadDocument::new();
+        plain
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 0.0, 10.0, 0.0)))
+            .unwrap();
+        let a_path = dir.join("a.dxf");
+        DxfWriter::new(&plain).write_to_file(&a_path).unwrap();
+        let a_str = a_path.to_str().unwrap();
+        let host_str = host_path.to_str().unwrap();
+        let diff = || diff_impl_opts(a_str, host_str, "Model", false, None, None, None, false).unwrap();
+
+        // Outside a request nothing reads file_b's identity: no version, closure or identity.
+        let stats = std::sync::Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        diff();
+        drop(scope);
+        for counter in [
+            IdentityCounter::ChildParses,
+            IdentityCounter::ChildHashes,
+            IdentityCounter::IdentityComputes,
+        ] {
+            assert_eq!(stats.get(counter), 0, "{counter:?} outside a request");
+        }
+
+        // In file_b's request scope the closure is resolved once and the identity derived once.
+        let stats = std::sync::Arc::new(IdentityStats::default());
+        let scope = enter_identity_stats(Some(stats.clone()));
+        let doc_id = crate::doc_loader::with_request_snapshot(host_str, || {
+            diff();
+            crate::doc_loader::request_doc_id(host_str)
+        });
+        drop(scope);
+        assert_eq!(stats.get(IdentityCounter::IdentityComputes), 1);
+        assert_eq!(stats.get(IdentityCounter::ChildParses), 1);
+        let doc_id = doc_id.expect("the request recorded file_b's identity");
+        assert!(doc_id.starts_with("v2:"), "{doc_id}");
+    }
+
+    #[test]
+    fn scale_adaptive_topology_preserves_linear_homogeneity_and_small_local_rings() {
+        // 1. Linear homogeneity across micro (1e-4), meter (1e0), mm (1e3), and GIS (1e7).
+        for &k in &[1e-4_f64, 1.0, 1e3, 1e7] {
+            let poly = vec![
+                [0.0, 0.0],
+                [10.0 * k, 0.0],
+                [10.0 * k, 10.0 * k],
+                [0.0, 10.0 * k],
+                [0.0, 0.0],
+            ];
+            let dedup = dedup_closed_polygon(&poly);
+            assert_eq!(dedup.len(), 4, "closed ring dedup failed at k={k}");
+
+            let resampled = resample_curve_arclen(
+                &[(0.0, 0.0), (10.0 * k, 0.0), (10.0 * k, 10.0 * k)],
+                5,
+            );
+            assert_eq!(resampled.len(), 5, "resample failed at k={k}");
+            assert!(
+                ((resampled[2].0 - 10.0 * k).abs() / (10.0 * k)) < 1e-9,
+                "resample midpoint x drift at k={k}"
+            );
+
+            let sim = Similarity2D::fit_two_pairs(
+                (0.0, 0.0),
+                (2.0 * k, 3.0 * k),
+                (10.0 * k, 0.0),
+                (12.0 * k, 3.0 * k),
+            )
+            .unwrap_or_else(|| panic!("Similarity2D::fit_two_pairs failed at k={k}"));
+            assert!((sim.scale - 1.0).abs() < 1e-9, "scale drift at k={k}");
+            let (ls, rms) = Similarity2D::fit_least_squares(&[
+                ((0.0, 0.0), (2.0 * k, 3.0 * k)),
+                ((10.0 * k, 0.0), (12.0 * k, 3.0 * k)),
+                ((0.0, 10.0 * k), (2.0 * k, 13.0 * k)),
+            ])
+            .unwrap_or_else(|| panic!("Similarity2D::fit_least_squares failed at k={k}"));
+            assert!((ls.scale - 1.0).abs() < 1e-9, "ls scale drift at k={k}");
+            assert!(rms <= 1e-9 * k, "rms={rms} at k={k}");
+        }
+
+        // 2. Dual-tier anti-false-kill: small 5.96e-4 local ring situated at 1e7 GIS coordinates
+        // must keep all 4 vertices intact (never collapsed by a sheet-level geom_eps).
+        let base = 10_000_000.0_f64;
+        let edge = 5.96e-4_f64;
+        let tiny_gis_ring = vec![
+            [base, base],
+            [base + edge, base],
+            [base + edge, base + edge],
+            [base, base + edge],
+            [base, base],
+        ];
+        let dedup_tiny = dedup_closed_polygon(&tiny_gis_ring);
+        assert_eq!(
+            dedup_tiny.len(),
+            4,
+            "5.96e-4 local ring at 1e7 coordinates must not be collapsed"
+        );
+
+        // 3. Micro-scale (1e-4) drawing diff detects a 5e-5 vertex shift as modified instead of
+        // swallowing it under legacy clamped quantization (`q_step <= 100_000`).
+        let tmp = tempfile::tempdir().unwrap();
+        let mut doc_a = CadDocument::new();
+        doc_a
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 1e-4, 0.0, 0.0,
+            )))
+            .unwrap();
+        let mut doc_b = CadDocument::new();
+        doc_b
+            .add_entity(EntityType::Line(Line::from_coords(
+                0.0, 0.0, 0.0, 1.5e-4, 0.0, 0.0,
+            )))
+            .unwrap();
+        let pa = tmp.path().join("micro_a.dxf");
+        let pb = tmp.path().join("micro_b.dxf");
+        DxfWriter::new(&doc_a).write_to_file(&pa).unwrap();
+        DxfWriter::new(&doc_b).write_to_file(&pb).unwrap();
+        let out = diff_impl_opts(
+            pa.to_str().unwrap(),
+            pb.to_str().unwrap(),
+            "Model",
+            false,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("micro-scale diff succeeded");
+        assert!(
+            out.modified >= 1 || (out.added >= 1 && out.removed >= 1),
+            "micro-scale 5e-5 shift must not collapse into unchanged: modified={}, added={}, removed={}, unchanged={}",
+            out.modified,
+            out.added,
+            out.removed,
+            out.unchanged
+        );
+        assert_eq!(out.unchanged, 0);
+    }
+
+    #[test]
+    fn test_symbolic_formula_dim_lexer() {
+        // Positive formula cases
+        assert!(is_descriptive_or_range_dim("DN/2"));
+        assert!(is_descriptive_or_range_dim("L/3"));
+        assert!(is_descriptive_or_range_dim("H/4"));
+        assert!(is_descriptive_or_range_dim("2*D"));
+        assert!(is_descriptive_or_range_dim("D*2"));
+        // Negative cases: part/axis codes and normal dimensions must NOT be treated as formulas
+        assert!(!is_descriptive_or_range_dim("A-1"));
+        assert!(!is_descriptive_or_range_dim("M-20"));
+        assert!(!is_descriptive_or_range_dim("M-12"));
+        assert!(!is_descriptive_or_range_dim("B-2"));
+        assert!(!is_descriptive_or_range_dim("B-12"));
+        assert!(!is_descriptive_or_range_dim("P+1"));
+        assert!(!is_descriptive_or_range_dim("1500"));
+        assert!(!is_descriptive_or_range_dim("1200mm"));
+        assert!(!is_descriptive_or_range_dim("DN100"));
+        // Real measurable dimensions alongside parenthesized detail/grid callouts
+        assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
+        assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
     }
 }

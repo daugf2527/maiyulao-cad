@@ -8,7 +8,6 @@ never a snapshot copied from current tool output. Missing local fixtures FAIL ex
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import math
@@ -150,14 +149,19 @@ def _make_room_doc(units: int, side: float, dims: dict, set_text: str | None = N
 def test_g01_annotate_lossless_or_explicit_refusal_code(tmp_path: Path) -> None:
     in_dwg = tmp_path / "g01_in.dwg"
     out_dwg = tmp_path / "g01_out.dwg"
+    strict_dwg = tmp_path / "g01_strict.dwg"
     shutil.copy2(PUB_DWGS / "sample_AC1015.dwg", in_dwg)
+    rc_s, _, _, s_js = _run_cli(
+        "annotate", in_dwg, "-o", strict_dwg, "--note", "10,10,GATE_NOTE", "--strict-lossless", "--json"
+    )
+    if rc_s != 0:
+        err_code = (s_js or {}).get("error_code") or (s_js or {}).get("code")
+        assert err_code == "LOSSY_WRITE_REFUSED", f"unexpected strict refusal payload: {s_js}"
     rc, _, _, a_js = _run_cli(
         "annotate", in_dwg, "-o", out_dwg, "--note", "10,10,GATE_NOTE", "--json"
     )
-    if rc != 0:
-        err_code = (a_js or {}).get("error_code") or (a_js or {}).get("code")
-        assert err_code == "LOSSY_DWG_WRITE_REFUSED", f"unexpected refusal payload: {a_js}"
-    else:
+    assert rc == 0 and out_dwg.is_file(), f"default non-strict annotate failed: {a_js}"
+    if (a_js or {}).get("degraded") is False:
         omitted = (a_js or {}).get("omitted_arch_records", -1)
         _, _, _, aft = _run_cli("inspect", out_dwg, "--json")
         ver_after = ((aft or {}).get("inspect", {}).get("probe") or {}).get("version_code")
@@ -180,12 +184,13 @@ def test_g02_mcp_cache_invalidates_on_in_place_edit_and_mtime_change(tmp_path: P
     raw = p.read_bytes()
 
     proc = subprocess.Popen(
-        [str(bin_path), "mcp", "--profile", "core"],
+        [str(bin_path), "mcp", "--workspace", str(tmp_path)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
+    code = f'const d = cad.open({json.dumps(p.name)}, {{layout: "Model", auto_rotate: false}}); return d.texts().map(t => t.text);'
     try:
         _rpc(
             proc,
@@ -197,18 +202,15 @@ def test_g02_mcp_cache_invalidates_on_in_place_edit_and_mtime_change(tmp_path: P
                 "clientInfo": {"name": "gate", "version": "1"},
             },
         )
-        _rpc(proc, 2, "tools/call", {"name": "cad_query", "arguments": {"file": str(p), "type": "TEXT"}})
+        _rpc(proc, 2, "tools/call", {"name": "cad_eval", "arguments": {"code": code}})
         p.write_bytes(raw.replace(b"TOKEN_OLD_1111", b"TOKEN_NEW_9999"))
         os.utime(p, (time.time() + 20.0, time.time() + 20.0))
-        resp = _rpc(
-            proc, 3, "tools/call", {"name": "cad_query", "arguments": {"file": str(p), "type": "TEXT"}}
-        )
+        resp = _rpc(proc, 3, "tools/call", {"name": "cad_eval", "arguments": {"code": code}})
     finally:
         proc.terminate()
         proc.wait(timeout=5)
     payload = json.loads(resp["result"]["content"][0]["text"])
-    texts = [e.get("text") for e in (payload.get("entities") or []) if e.get("text")]
-    assert texts == ["TOKEN_NEW_9999"]
+    assert payload["result"] == ["TOKEN_NEW_9999"]
 
 
 def test_g03_ole_xlsx_maps_sheet_names_via_workbook_rels(tmp_path: Path) -> None:
@@ -310,7 +312,7 @@ def test_g08_non_geolocated_meter_part_not_guessed_epsg4490(tmp_path: Path) -> N
     )
     p = tmp_path / "g08_part.dxf"
     doc.saveas(str(p))
-    _, _, _, js = _run_cli("tile", p, "-o", tmp_path / "tiles08", "--max-zoom", "1", "--json")
+    _, _, _, js = _run_cli("render", p, "--tiles", "-o", tmp_path / "tiles08", "--max-zoom", "1", "--json")
     assert (js or {}).get("epsg") is None
     assert (js or {}).get("mode") != "geo_xyz"
 
@@ -445,7 +447,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
     bin_path = _resolve_cli_bin()
     _, _, _, m_cli = _run_cli("measure", PUB_DWGS / "lineweights.dwg", "--json")
     assert (m_cli or {}).get("ok") is True
-    assert cadpeek.inspect_cad(PUB_DWGS / "lineweights.dwg").get("ok") is True
+    assert cadpeek.inspect(PUB_DWGS / "lineweights.dwg").get("ok") is True
 
     dm = ezdxf.new("R2007")
     dm.modelspace().add_lwpolyline(
@@ -462,7 +464,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
     )
 
     proc = subprocess.Popen(
-        [str(bin_path), "mcp", "--profile", "full"],
+        [str(bin_path), "mcp"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -484,15 +486,7 @@ def test_g15_tri_surface_contract_parity(tmp_path: Path) -> None:
         proc.terminate()
         proc.wait(timeout=5)
     names = {t["name"] for t in resp["result"]["tools"]}
-    assert {
-        "cad_inspect",
-        "cad_query",
-        "cad_measure",
-        "cad_render",
-        "cad_audit",
-        "cad_diff",
-        "cad_annotate",
-    }.issubset(names)
+    assert names == {"cad_eval"}
 
 
 def test_g16_query_text_and_block_predicate_intersection(tmp_path: Path) -> None:
@@ -799,7 +793,8 @@ def test_g24_release_versions_synchronized_and_scripts_help_clean() -> None:
         r'^version\s*=\s*"([^"]+)"', (REPO_ROOT / "rust/cadpeek_rs/pyproject.toml").read_text(), re.M
     ).group(1)
     v_pkg = json.loads((REPO_ROOT / "package.json").read_text())["version"]
-    v_chg = re.search(r"## \[([^\]]+)\]", (REPO_ROOT / "CHANGELOG.md").read_text()).group(1)
+    # The newest released section; an `[Unreleased]` section above it is skipped.
+    v_chg = re.search(r"## \[(\d[^\]]*)\]", (REPO_ROOT / "CHANGELOG.md").read_text()).group(1)
     assert v_cargo == v_py1 == v_py2 == v_pkg == v_chg
 
     for script in ("scripts/benchmark_golden.py", "scripts/run_public_dwg_suite.py"):

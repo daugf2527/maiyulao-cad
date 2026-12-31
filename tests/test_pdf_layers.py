@@ -1,6 +1,5 @@
 """B14 rendering contract. Supply MAIYULAO_CAD_BIN to select a built CLI."""
 
-import base64
 import io
 import json
 import os
@@ -79,7 +78,7 @@ def test_mtext_runs_keep_color_size_and_one_label_across_backends(tmp_path):
         assert green_box[3] - green_box[1] > 1.75 * (red_box[3] - red_box[1])
 
 
-def test_mcp_png_preserves_filtered_label_sidecar_and_mime(tmp_path):
+def test_cli_png_preserves_filtered_label_sidecar(tmp_path):
     drawing, out, labels = (tmp_path / f"cad.{ext}" for ext in ("dxf", "png", "json"))
     cad = ezdxf.new("R2007")
     for name, y in [("KEEP", 25), ("OMIT", 45)]:
@@ -87,17 +86,8 @@ def test_mcp_png_preserves_filtered_label_sidecar_and_mime(tmp_path):
         cad.modelspace().add_text(name, height=4, dxfattribs={"insert": (5, y), "layer": name})
     cad.modelspace().add_line((0, 0), (100, 60))
     cad.saveas(drawing)
-    args = dict(file=str(drawing), out=str(out), labels_json=str(labels), layers=["KEEP"],
-                return_base64=True, max_px=400)
-    call = dict(jsonrpc="2.0", method="tools/call", id=1,
-                params=dict(name="cad_render", arguments=args))
-    proc = subprocess.run([_cli(), "mcp"], input=json.dumps(call) + "\n", text=True,
-                          capture_output=True, timeout=20, check=True)
-    response = json.loads(proc.stdout)["result"]
-    assert not response["isError"], response
-    image = response["content"][1]
-    assert image["mimeType"] == "image/png"
-    assert base64.b64decode(image["data"]) == out.read_bytes()
+    _render(drawing, out, None, "--labels-json", labels, "--layer", "KEEP", "--max-px", "400")
+    assert out.is_file()
     assert [l["text"] for l in json.loads(labels.read_bytes())["labels"]] == ["KEEP"]
 
 

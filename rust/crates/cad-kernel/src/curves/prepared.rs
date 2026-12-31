@@ -54,20 +54,19 @@ impl SplinePlans {
 
     /// Same world-space vertices as trace(), without computing unused arclength
     /// or reverse-projecting every display vertex onto its source curve.
+    /// `spans` keeps what [`SplinePart::cubics`] needs.
     pub fn display_parts(
         &mut self,
         sp: &Spline,
+        spans: bool,
         map: impl Fn(Vector3) -> Vector3,
-    ) -> CurveResult<impl ExactSizeIterator<Item = Vec<Vector3>>> {
-        let trace = self.evaluate(
-            sp,
-            &map,
-            SplineTrace {
-                display_only: true,
-                ..Default::default()
-            },
-        )?;
-        Ok(trace.parts.into_iter().map(|part| part.points))
+    ) -> CurveResult<Vec<SplinePart>> {
+        let sink = SplineTrace {
+            display_only: true,
+            display_spans: spans,
+            ..Default::default()
+        };
+        Ok(self.evaluate(sp, &map, sink)?.parts)
     }
 
     fn evaluate(
@@ -162,8 +161,7 @@ impl SplinePlans {
             self.hits += 1;
             plan
         } else {
-            let start = nonzero_tangent(sp.begin_tangent);
-            let end = nonzero_tangent(sp.end_tangent);
+            let [start, end] = fit_end_tangents(sp);
             let (pts, periodic) = fit_points(&sp.fit_points, closed, start, end)?;
             let charge =
                 256 + key.capacity() * 8 + (pts.len() - 1) * size_of::<([Vector3; 4], [f64; 2])>();
@@ -241,10 +239,12 @@ fn repeated_placements_preserve_world_samples_controls_and_parameters() {
             let expected = trace_spline(sp, |p| world.transform_point(p)).unwrap();
             let actual = plans.trace(sp, |p| world.transform_point(p)).unwrap();
             assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
-            let vertices = plans
-                .display_parts(sp, |p| world.transform_point(p))
-                .unwrap();
-            assert!(vertices.eq(expected.parts.into_iter().map(|p| p.points)));
+            for spans in [false, true] {
+                let shown = plans
+                    .display_parts(sp, spans, |p| world.transform_point(p))
+                    .unwrap();
+                assert!(shown.iter().map(|p| &p.points).eq(expected.parts.iter().map(|p| &p.points)));
+            }
         }
     }
     assert_eq!(plans.entries(), 2);
@@ -264,4 +264,36 @@ fn repeated_placements_preserve_world_samples_controls_and_parameters() {
     let mut tiny = SplinePlans::new(1);
     assert_eq!(tiny.placed(&fit, Mat4::IDENTITY).unwrap().1, cached.1);
     assert_eq!(tiny.entries(), 0);
+}
+
+#[test]
+fn display_parts_give_the_spans_of_a_polynomial_spline() {
+    let points = vec![
+        Vector3::ZERO,
+        Vector3::new(2., 1., 0.),
+        Vector3::new(4., -1., 0.),
+        Vector3::new(6., 3., 0.),
+        Vector3::new(9., 0., 0.),
+    ];
+    let mut plans = SplinePlans::new(1 << 20);
+    let mut cubics = |sp: &Spline, spans| plans.display_parts(sp, spans, |p| p).unwrap()[0].cubics();
+
+    let fit = Spline::from_fit_points(points.clone());
+    let curve = cubics(&fit, true).unwrap();
+    assert_eq!(curve.len(), 4);
+    for (part, ends) in curve.iter().zip(points.windows(2)) {
+        assert_eq!([part.p0, part.p3], [xy(ends[0]), xy(ends[1])]);
+    }
+    assert_eq!(cubics(&fit, false).unwrap().len(), 0);
+
+    // A parabola as a cubic is the same curve.
+    let knot = Spline::from_control_points(2, points.clone());
+    let trace = trace_spline(&knot, |p| p).unwrap();
+    let length: f64 = cubics(&knot, true).unwrap().iter().map(|c| c.arclen(1e-9)).sum();
+    assert!((length - trace.parts[0].length_xy).abs() < 1e-7);
+
+    let mut rational = knot.clone();
+    rational.weights = vec![1., 0.75, 1., 1., 1.];
+    assert!(cubics(&rational, true).is_none());
+    assert!(cubics(&Spline::from_control_points(1, points), true).is_none());
 }

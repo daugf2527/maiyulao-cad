@@ -1,0 +1,4 @@
+# Maiyulao CAD Clippy thresholds (aligned with docs/RUST_ENGINEERING_STANDARDS.md)
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 25

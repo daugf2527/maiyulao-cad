@@ -6,7 +6,6 @@
 //! - `GeoData` CRS/EPSG/north-direction/design-point & Map 3D `ObjectData` extraction
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use acadrust::audit::{AuditIssue, AuditLocation, AuditReport, AuditSeverity};
 use acadrust::count::{self, BlockInstance};
@@ -18,8 +17,9 @@ use acadrust::objects::{
 use acadrust::sheet_set::SheetSetDatabase;
 use acadrust::types::Handle;
 use acadrust::CadDocument;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+mod crs_lex;
 
 /// Configurable host context for `acadrust::fields` (`DIESEL`, `AcVar`, `AcSm`).
 #[derive(Debug, Clone)]
@@ -160,11 +160,7 @@ pub fn evaluate_document_fields_with_context(
         std::collections::HashMap::new();
     for (&obj_h, obj) in &doc.objects {
         if let ObjectType::Dictionary(d) = obj {
-            if !d.owner.is_null()
-                && d.entries
-                    .iter()
-                    .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-            {
+            if !d.owner.is_null() && d.contains_key("ACAD_FIELD") {
                 xdict_by_owner.entry(d.owner).or_insert(obj_h);
             }
         }
@@ -355,8 +351,7 @@ fn field_owner_of(doc: &CadDocument, h: Handle) -> Option<Handle> {
         ObjectType::Dictionary(d) => Some(d.owner),
         ObjectType::Field(f) => Some(f.owner),
         ObjectType::Unknown { owner, .. } => Some(*owner),
-        ObjectType::Arch(object) => Some(object.owner),
-        _ => None,
+        other => other.toolset_record().map(|(_, object)| object.owner),
     }
 }
 
@@ -444,13 +439,20 @@ fn evaluate_single_field_handle_rec(
         if f.evaluator_id == "_text" && !f.child_fields.is_empty() {
             let mut out = f.code.clone();
             for (idx, child_h) in f.child_fields.iter().enumerate() {
-                if let Some(child_val) =
+                let placeholder = format!("%<\\_FldIdx {idx}>%");
+                let Some(child_val) =
                     evaluate_single_field_handle_rec(doc, *child_h, host, ctx, depth + 1, visited)
-                {
-                    out = out.replace(&format!("%<\\_FldIdx {idx}>%"), &child_val);
-                }
+                else {
+                    // Never surface an unresolved `%<\_FldIdx N>%` placeholder as an evaluated value.
+                    return None;
+                };
+                out = out.replace(&placeholder, &child_val);
             }
-            Some(out)
+            if out.contains("%<\\_FldIdx ") {
+                None
+            } else {
+                Some(out)
+            }
         } else {
             fields::evaluate_code(doc, &f.code, &f.referenced_objects, Some(host), ctx)
         }
@@ -465,18 +467,9 @@ fn find_acad_field_handle_from_xdict(doc: &CadDocument, xdict_h: Handle) -> Opti
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_h)? else {
         return None;
     };
-    let field_dict_h = xdict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_FIELD"))
-        .map(|(_, h)| *h)?;
+    let field_dict_h = xdict.get("ACAD_FIELD")?;
     match doc.objects.get(&field_dict_h)? {
-        ObjectType::Dictionary(fd) => fd
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("TEXT"))
-            .or_else(|| fd.entries.first())
-            .map(|(_, h)| *h),
+        ObjectType::Dictionary(fd) => fd.get("TEXT").or_else(|| fd.values().next()),
         ObjectType::Field(_) => Some(field_dict_h),
         _ => None,
     }
@@ -1289,31 +1282,14 @@ fn extract_epsg_code(definition: &str) -> Option<u32> {
     if definition.trim().is_empty() {
         return None;
     }
-    static RE_EPSG_KV: OnceLock<Regex> = OnceLock::new();
-    static RE_EPSG_XML: OnceLock<Regex> = OnceLock::new();
-    static RE_EPSG_WKT: OnceLock<Regex> = OnceLock::new();
-
-    let regexes = [
-        RE_EPSG_KV.get_or_init(|| {
-            Regex::new(r#"(?i)EPSG["']?\s*[:,\s]\s*["']?(\d{4,6})"#).expect("valid EPSG KV regex")
-        }),
-        RE_EPSG_XML.get_or_init(|| {
-            Regex::new(r#"(?i)<EPSGCode>\s*(\d{4,6})\s*</EPSGCode>"#)
-                .expect("valid EPSG XML regex")
-        }),
-        RE_EPSG_WKT.get_or_init(|| {
-            Regex::new(r#"(?i)AUTHORITY\s*\[\s*"EPSG"\s*,\s*"(\d{4,6})"\s*\]"#)
-                .expect("valid EPSG WKT regex")
-        }),
+    let lexers: [fn(&str) -> Option<&str>; 3] = [
+        crs_lex::epsg_key_value,
+        crs_lex::epsg_xml,
+        crs_lex::epsg_wkt_authority,
     ];
-    for re in regexes {
-        if let Some(caps) = re.captures(definition) {
-            if let Some(code) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok()) {
-                return Some(code);
-            }
-        }
-    }
-    None
+    lexers
+        .into_iter()
+        .find_map(|lex| lex(definition).and_then(|code| code.parse::<u32>().ok()))
 }
 
 #[derive(Default)]
@@ -1329,42 +1305,19 @@ fn parse_crs_metadata(def: &str) -> ParsedCrsMeta {
     if def.trim().is_empty() {
         return ParsedCrsMeta::default();
     }
-    static RE_CS_ID: OnceLock<Regex> = OnceLock::new();
-    static RE_NAME: OnceLock<Regex> = OnceLock::new();
-    static RE_DATUM: OnceLock<Regex> = OnceLock::new();
-    static RE_PROJ: OnceLock<Regex> = OnceLock::new();
-    static RE_UNIT: OnceLock<Regex> = OnceLock::new();
-    static RE_WKT_NAME: OnceLock<Regex> = OnceLock::new();
-
-    let cap1 = |re: &Regex| -> Option<String> {
-        re.captures(def)
-            .and_then(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .filter(|s| !s.is_empty())
+    let clean = |raw: Option<&str>| -> Option<String> {
+        raw.map(|m| m.trim().to_string()).filter(|s| !s.is_empty())
     };
-    let crs_id = cap1(RE_CS_ID.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Projected|Geographic)CoordinateSystem\s+[^>]*id="([^"]+)""#)
-            .expect("valid CRS id regex")
-    }));
-    let crs_name = cap1(RE_NAME.get_or_init(|| {
-        Regex::new(r#"(?i)<Name>\s*([^<]+?)\s*</Name>"#).expect("valid XML Name regex")
-    }))
-    .or_else(|| {
-        cap1(RE_WKT_NAME.get_or_init(|| {
-            Regex::new(r#"(?i)(?:PROJCS|GEOGCS)\s*\[\s*"([^"]+)""#).expect("valid WKT CS regex")
-        }))
-    });
-    let datum_id = cap1(RE_DATUM.get_or_init(|| {
-        Regex::new(r#"(?i)<DatumId>\s*([^<]+?)\s*</DatumId>"#).expect("valid DatumId regex")
-    }));
-    let projection = cap1(RE_PROJ.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Projection|OperationMethodId)>\s*([^<]+?)\s*</(?:Projection|OperationMethodId)>"#)
-            .expect("valid Projection regex")
-    }));
-    let crs_units = cap1(RE_UNIT.get_or_init(|| {
-        Regex::new(r#"(?i)<(?:Unit|LinearUnit)>\s*([^<]+?)\s*</(?:Unit|LinearUnit)>"#)
-            .expect("valid Unit regex")
-    }));
+    let crs_id = clean(crs_lex::coordinate_system_id(def));
+    let crs_name = clean(crs_lex::tag_text(def, &["Name"], &["Name"]))
+        .or_else(|| clean(crs_lex::wkt_cs_name(def)));
+    let datum_id = clean(crs_lex::tag_text(def, &["DatumId"], &["DatumId"]));
+    let projection = clean(crs_lex::tag_text(
+        def,
+        &["Projection", "OperationMethodId"],
+        &["Projection", "OperationMethodId"],
+    ));
+    let crs_units = clean(crs_lex::tag_text(def, &["Unit", "LinearUnit"], &["Unit", "LinearUnit"]));
 
     ParsedCrsMeta {
         crs_id,

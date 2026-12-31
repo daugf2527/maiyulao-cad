@@ -6,22 +6,78 @@
 //! pass a single example `--like-bbox xmin,ymin,xmax,ymax` and locate every matching instance
 //! across the entire drawing with exact center, bbox, rotation, scale, mirror flag, and score.
 
-use crate::render::load_cached_doc;
+use crate::doc_loader::load_cached_doc;
+use crate::error_classify::CadError;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared, PreparedLayout, RichBuildOptions, RichPrimitive, RichSceneIR,
 };
+use crate::scene_ir::NormalizedScene;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::f64::consts::TAU;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MAX_TEMPLATE_SEGMENTS: usize = 512;
 const MAX_TEMPLATE_CIRCLES: usize = 128;
 const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
+const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
+
+/// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
+/// matching calls, replacing ad-hoc per-density magic thresholds.
+#[derive(Debug)]
+pub(crate) struct MatchWorkBudget {
+    remaining: AtomicUsize,
+    exhausted: AtomicBool,
+}
+
+impl Default for MatchWorkBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_MATCH_WORK_BUDGET)
+    }
+}
+
+impl MatchWorkBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(limit),
+            exhausted: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn try_consume(&self, units: usize) -> bool {
+        if self.exhausted.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut cur = self.remaining.load(Ordering::Relaxed);
+        loop {
+            if cur < units {
+                self.remaining.store(0, Ordering::Relaxed);
+                self.exhausted.store(true, Ordering::Relaxed);
+                return false;
+            }
+            match self.remaining.compare_exchange_weak(
+                cur,
+                cur - units,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SymbolTemplateStats {
@@ -45,6 +101,12 @@ pub struct SymbolMatchItem {
     pub forward_recall: f64,
     pub local_precision: f64,
     pub is_sample: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_legend: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_handles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_layers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,18 +125,86 @@ pub struct SymbolMatchOutcome {
     pub matches: Vec<SymbolMatchItem>,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Seg2 {
-    a: [f64; 2],
-    b: [f64; 2],
-    len: f64,
-    mid: [f64; 2],
+/// Query cursors are separate from the legacy match-symbol and Python output.
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolMatchPage {
+    #[serde(flatten)]
+    pub outcome: SymbolMatchOutcome,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
+}
+
+impl SymbolMatchOutcome {
+    /// Page only after suppression and deterministic ranking. A capped search
+    /// can still be partial on its last page without a usable next cursor.
+    fn into_page(mut self, offset: usize, limit: usize) -> SymbolMatchPage {
+        debug_assert_eq!(self.matches.len(), self.total_matches);
+        let offset = offset.min(self.total_matches);
+        let cap = if limit == 0 {
+            MAX_RETURNED_MATCHES
+        } else {
+            limit.min(MAX_RETURNED_MATCHES)
+        };
+        self.matches.drain(..offset);
+        self.matches.truncate(cap);
+        for (idx, item) in self.matches.iter_mut().enumerate() {
+            item.index = offset + idx + 1;
+        }
+        self.returned = self.matches.len();
+        let end = offset + self.returned;
+        let next_offset = (end < self.total_matches).then_some(end);
+        self.truncated |= next_offset.is_some();
+        SymbolMatchPage {
+            outcome: self,
+            offset,
+            next_offset,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Circ2 {
-    c: [f64; 2],
-    r: f64,
+pub(crate) struct Seg2 {
+    pub a: [f64; 2],
+    pub b: [f64; 2],
+    pub len: f64,
+    pub mid: [f64; 2],
+    pub entity_idx: Option<usize>,
+    pub in_block: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Circ2 {
+    pub c: [f64; 2],
+    pub r: f64,
+    pub entity_idx: Option<usize>,
+    pub in_block: bool,
+}
+
+/// Pre-indexed vector primitive stream + R*-Trees shared across all symbol template
+/// queries against a drawing (zero redundant scene extraction across N legend symbols).
+pub(crate) struct SceneGeomIndex {
+    pub active_layout: String,
+    pub segs: Vec<Seg2>,
+    pub circs: Vec<Circ2>,
+    pub handles: Vec<String>,
+    pub layers: Vec<String>,
+    pub seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    pub circ_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+}
+
+/// Matching options for [`match_template_from_geoms`] and [`match_symbol_in_scene`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MatchOptions<'a> {
+    pub min_score: f64,
+    pub allow_scale: bool,
+    pub scale_band: (f64, f64),
+    pub allow_mirror: bool,
+    /// When `true`, enforce a symmetric local-precision floor (`>= min_score * 0.78`)
+    /// so look-alike symbols with extra interior strokes cannot match via recall alone.
+    pub strict_local_precision: bool,
+    /// Optional legend/schedule table bounding boxes; matches whose center falls inside
+    /// any box are tagged `in_legend = true`.
+    pub legend_bboxes: &'a [[f64; 4]],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,7 +302,13 @@ fn point_near_circle(p: [f64; 2], c: &Circ2, tol: f64) -> bool {
     d2 >= r_lo * r_lo
 }
 
-fn push_seg(out: &mut Vec<Seg2>, a: [f64; 2], b: [f64; 2]) {
+fn push_seg(
+    out: &mut Vec<Seg2>,
+    a: [f64; 2],
+    b: [f64; 2],
+    entity_idx: Option<usize>,
+    in_block: bool,
+) {
     if !(a[0].is_finite() && a[1].is_finite() && b[0].is_finite() && b[1].is_finite()) {
         return;
     }
@@ -183,7 +319,176 @@ fn push_seg(out: &mut Vec<Seg2>, a: [f64; 2], b: [f64; 2]) {
             b,
             len,
             mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+            entity_idx,
+            in_block,
         });
+    }
+}
+
+impl SceneGeomIndex {
+    fn build_trees(
+        active_layout: String,
+        segs: Vec<Seg2>,
+        circs: Vec<Circ2>,
+        handles: Vec<String>,
+        layers: Vec<String>,
+    ) -> Self {
+        let seg_tree = RTree::bulk_load(
+            segs.iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                            [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                        ),
+                        i,
+                    )
+                })
+                .collect(),
+        );
+        let circ_tree = RTree::bulk_load(
+            circs
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [c.c[0] - c.r, c.c[1] - c.r],
+                            [c.c[0] + c.r, c.c[1] + c.r],
+                        ),
+                        i,
+                    )
+                })
+                .collect(),
+        );
+        Self {
+            active_layout,
+            segs,
+            circs,
+            handles,
+            layers,
+            seg_tree,
+            circ_tree,
+        }
+    }
+
+    /// Build a reusable spatial geometry index directly from L2 [`NormalizedScene`]
+    /// (preserving exact entity handle/layer provenance, XREF/XCLIP, WIPEOUT, and nonplot rules).
+    pub(crate) fn from_scene(
+        scene: &NormalizedScene,
+        layer_filter: Option<&HashSet<String>>,
+    ) -> Self {
+        let mut segs = Vec::with_capacity(scene.entities.len().min(32_768) * 2);
+        let mut circs = Vec::new();
+        let mut handles: Vec<String> = Vec::with_capacity(scene.entities.len());
+        let mut layers: Vec<String> = Vec::with_capacity(scene.entities.len());
+
+        for e in &scene.entities {
+            handles.push(e.handle_hex.clone());
+            layers.push(e.layer.clone());
+        }
+
+        for (ei, e) in scene.entities.iter().enumerate() {
+            if e.occluded_by_wipeout || e.nonplot_in_source {
+                continue;
+            }
+            if let Some(lf) = layer_filter {
+                if !lf.contains(&e.layer.to_ascii_lowercase()) {
+                    continue;
+                }
+            }
+            let in_block = !e.block_path.is_empty();
+            match e.etype.as_str() {
+                "TEXT" | "MTEXT" | "ATTRIB" | "ACAD_PROXY_TEXT" | "DIMENSION" | "HATCH"
+                | "WIPEOUT" | "IMAGE" | "OLE2FRAME" | "POINT" | "LEADER" | "MULTILEADER" => {
+                    continue;
+                }
+                "CIRCLE" => {
+                    if let Some(pa) = e.projected_arc.as_deref() {
+                        let ru = pa.u.0.hypot(pa.u.1);
+                        let rv = pa.v.0.hypot(pa.v.1);
+                        let r = 0.5 * (ru + rv);
+                        if r.is_finite()
+                            && r > 1e-6
+                            && (ru - rv).abs() <= r * 0.05
+                            && pa.center.0.is_finite()
+                            && pa.center.1.is_finite()
+                        {
+                            circs.push(Circ2 {
+                                c: [pa.center.0, pa.center.1],
+                                r,
+                                entity_idx: Some(ei),
+                                in_block,
+                            });
+                            continue;
+                        }
+                    }
+                    // Fallback for non-uniformly scaled CIRCLE (ellipse)
+                    for w in e.points.windows(2) {
+                        push_seg(&mut segs, w[0], w[1], Some(ei), in_block);
+                    }
+                    if e.closed && e.points.len() >= 3 {
+                        if let (Some(&last), Some(&first)) = (e.points.last(), e.points.first()) {
+                            push_seg(&mut segs, last, first, Some(ei), in_block);
+                        }
+                    }
+                }
+                "ARC" | "ELLIPSE" => {
+                    if let Some(pa) = e.projected_arc.as_deref() {
+                        let ru = pa.u.0.hypot(pa.u.1);
+                        let rv = pa.v.0.hypot(pa.v.1);
+                        let r = 0.5 * (ru + rv);
+                        if pa.sweep.abs() >= TAU - 1e-3
+                            && r.is_finite()
+                            && r > 1e-6
+                            && (ru - rv).abs() <= r * 0.05
+                            && pa.center.0.is_finite()
+                            && pa.center.1.is_finite()
+                        {
+                            circs.push(Circ2 {
+                                c: [pa.center.0, pa.center.1],
+                                r,
+                                entity_idx: Some(ei),
+                                in_block,
+                            });
+                            continue;
+                        }
+                    }
+                    for w in e.points.windows(2) {
+                        push_seg(&mut segs, w[0], w[1], Some(ei), in_block);
+                    }
+                    if e.closed && e.points.len() >= 3 {
+                        if let (Some(&last), Some(&first)) = (e.points.last(), e.points.first()) {
+                            push_seg(&mut segs, last, first, Some(ei), in_block);
+                        }
+                    }
+                }
+                "LINE" => {
+                    if e.points.len() >= 2 {
+                        push_seg(&mut segs, e.points[0], e.points[1], Some(ei), in_block);
+                    }
+                }
+                "LWPOLYLINE" | "POLYLINE" | "POLYLINE2D" | "POLYLINE3D" | "SOLID" | "SPLINE" => {
+                    for w in e.points.windows(2) {
+                        push_seg(&mut segs, w[0], w[1], Some(ei), in_block);
+                    }
+                    if e.closed && e.points.len() >= 3 {
+                        if let (Some(&last), Some(&first)) = (e.points.last(), e.points.first()) {
+                            push_seg(&mut segs, last, first, Some(ei), in_block);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Self::build_trees(scene.active_layout.clone(), segs, circs, handles, layers)
+    }
+
+    pub(crate) fn from_rich_ir(ir: &RichSceneIR, layer_filter: Option<&HashSet<String>>) -> Self {
+        let (segs, circs) = extract_scene_geometry(ir, layer_filter);
+        Self::build_trees(ir.active_layout.clone(), segs, circs, Vec::new(), Vec::new())
     }
 }
 
@@ -207,11 +512,11 @@ fn extract_scene_geometry(
         match prim {
             RichPrimitive::StrokePolyline { pts, closed, .. } => {
                 for w in pts.windows(2) {
-                    push_seg(&mut segs, w[0], w[1]);
+                    push_seg(&mut segs, w[0], w[1], None, false);
                 }
                 if *closed && pts.len() >= 3 {
                     if let (Some(&last), Some(&first)) = (pts.last(), pts.first()) {
-                        push_seg(&mut segs, last, first);
+                        push_seg(&mut segs, last, first, None, false);
                     }
                 }
             }
@@ -224,24 +529,29 @@ fn extract_scene_geometry(
                 // Skip dense hatch pattern interiors; keep structural wireframes
                 if hatch_clip_loops.is_none() {
                     for &(a, b) in segments {
-                        push_seg(&mut segs, a, b);
+                        push_seg(&mut segs, a, b, None, false);
                     }
                 }
             }
             RichPrimitive::Circle { center, radius, .. } => {
                 let r = radius.abs();
                 if r.is_finite() && r > 1e-6 && center[0].is_finite() && center[1].is_finite() {
-                    circs.push(Circ2 { c: *center, r });
+                    circs.push(Circ2 {
+                        c: *center,
+                        r,
+                        entity_idx: None,
+                        in_block: false,
+                    });
                 }
             }
             RichPrimitive::FilledContours { contours, .. } => {
                 for ring in contours {
                     if ring.len() >= 3 && ring.len() <= 64 {
                         for w in ring.windows(2) {
-                            push_seg(&mut segs, w[0], w[1]);
+                            push_seg(&mut segs, w[0], w[1], None, false);
                         }
                         if let (Some(&last), Some(&first)) = (ring.last(), ring.first()) {
-                            push_seg(&mut segs, last, first);
+                            push_seg(&mut segs, last, first, None, false);
                         }
                     }
                 }
@@ -310,7 +620,7 @@ fn sample_geometry_points(segs: &[Seg2], circs: &[Circ2], max_pts: usize) -> Vec
     pts
 }
 
-fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
+pub(crate) fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
     let (mut x0, mut y0, mut x1, mut y1) =
         (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for s in segs {
@@ -332,18 +642,10 @@ fn compute_geom_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
     }
 }
 
-fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
-    let ix0 = a[0].max(b[0]);
-    let iy0 = a[1].max(b[1]);
-    let ix1 = a[2].min(b[2]);
-    let iy1 = a[3].min(b[3]);
-    if ix1 <= ix0 || iy1 <= iy0 {
-        return 0.0;
-    }
-    let inter = (ix1 - ix0) * (iy1 - iy0);
-    let area_a = ((a[2] - a[0]) * (a[3] - a[1])).max(1e-9);
-    let area_b = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-9);
-    inter / (area_a + area_b - inter).max(1e-9)
+pub(crate) fn bbox_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    const SYMBOL_AREA_FLOOR: f64 = 1e-9;
+    let (inter, union) = crate::bbox_overlap::intersection_union(a, b, SYMBOL_AREA_FLOOR);
+    inter / union.max(SYMBOL_AREA_FLOOR)
 }
 
 fn normalize_deg(rad: f64) -> f64 {
@@ -367,9 +669,47 @@ pub fn match_symbol_in_ir(
     allow_mirror: bool,
     layers: &[String],
     limit: usize,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
+    let matches = ranked_matches(ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;
+    Ok(matches.into_page(0, limit).outcome)
+}
+
+fn ranked_matches(
+    ir: &RichSceneIR,
+    sample_bbox: [f64; 4],
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
+) -> Result<SymbolMatchOutcome, CadError> {
+    let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
+        None
+    } else {
+        Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
+    };
+    let index = SceneGeomIndex::from_rich_ir(ir, layer_filter.as_ref());
+    match_bbox_in_index(
+        &index,
+        sample_bbox,
+        MatchOptions {
+            min_score,
+            allow_scale,
+            scale_band: (0.25, 4.0),
+            allow_mirror,
+            strict_local_precision: false,
+            legend_bboxes: &[],
+        },
+    )
+}
+
+/// Match a template specified by `sample_bbox` directly against a pre-indexed [`SceneGeomIndex`].
+pub(crate) fn match_bbox_in_index(
+    index: &SceneGeomIndex,
+    sample_bbox: [f64; 4],
+    opts: MatchOptions<'_>,
+) -> Result<SymbolMatchOutcome, CadError> {
     if !sample_bbox.iter().all(|v| v.is_finite()) {
-        return Err("InvalidBBox: sample_bbox must contain finite coordinates".to_string());
+        return Err(CadError::invalid_bbox("sample_bbox must contain finite coordinates"));
     }
     let sb = [
         sample_bbox[0].min(sample_bbox[2]),
@@ -380,34 +720,50 @@ pub fn match_symbol_in_ir(
     let sb_w = sb[2] - sb[0];
     let sb_h = sb[3] - sb[1];
     if sb_w < 1e-6 && sb_h < 1e-6 {
-        return Err("InvalidBBox: sample_bbox has zero area".to_string());
+        return Err(CadError::invalid_bbox("sample_bbox has zero area"));
     }
-    let min_score = crate::error_classify::validate_min_score(min_score)?;
-    let layer_filter: Option<HashSet<String>> = if layers.is_empty() {
-        None
-    } else {
-        Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
-    };
-
-    let (all_segs, all_circs) = extract_scene_geometry(ir, layer_filter.as_ref());
     let pad = sb_w.max(sb_h) * 0.02;
-
-    let mut tpl_segs: Vec<Seg2> = all_segs
+    let tpl_segs: Vec<Seg2> = index
+        .segs
         .iter()
         .copied()
         .filter(|s| seg_inside_bbox(s, sb, pad))
         .collect();
-    let mut tpl_circs: Vec<Circ2> = all_circs
+    let tpl_circs: Vec<Circ2> = index
+        .circs
         .iter()
         .copied()
         .filter(|c| circ_inside_bbox(c, sb, pad))
         .collect();
+    let budget = MatchWorkBudget::default();
+    match_template_from_geoms_with_budget(index, sb, tpl_segs, tpl_circs, opts, &budget)
+}
+
+/// Core geometric template matcher operating on explicit template geometry `(tpl_segs, tpl_circs)`
+/// against a pre-indexed [`SceneGeomIndex`] with an explicit shared lock-free [`MatchWorkBudget`].
+pub(crate) fn match_template_from_geoms_with_budget(
+    index: &SceneGeomIndex,
+    sample_bbox: [f64; 4],
+    mut tpl_segs: Vec<Seg2>,
+    mut tpl_circs: Vec<Circ2>,
+    opts: MatchOptions<'_>,
+    budget: &MatchWorkBudget,
+) -> Result<SymbolMatchOutcome, CadError> {
+    let sb = [
+        sample_bbox[0].min(sample_bbox[2]),
+        sample_bbox[1].min(sample_bbox[3]),
+        sample_bbox[0].max(sample_bbox[2]),
+        sample_bbox[1].max(sample_bbox[3]),
+    ];
+    let min_score = crate::error_classify::validate_min_score_typed(opts.min_score)?;
+    let allow_scale = opts.allow_scale;
+    let allow_mirror = opts.allow_mirror;
 
     if tpl_segs.is_empty() && tpl_circs.is_empty() {
-        return Err(format!(
+        return Err(CadError::invalid_args(format!(
             "EmptyTemplate: no vector segments or circles found inside sample_bbox {:?}",
             sb
-        ));
+        )));
     }
 
     // Keep longest segments / largest circles if template is overly dense
@@ -433,6 +789,8 @@ pub fn match_symbol_in_ir(
             b: [s.b[0] - tpl_center[0], s.b[1] - tpl_center[1]],
             len: s.len,
             mid: [s.mid[0] - tpl_center[0], s.mid[1] - tpl_center[1]],
+            entity_idx: s.entity_idx,
+            in_block: s.in_block,
         })
         .collect();
     let local_circs: Vec<Circ2> = tpl_circs
@@ -440,41 +798,19 @@ pub fn match_symbol_in_ir(
         .map(|c| Circ2 {
             c: [c.c[0] - tpl_center[0], c.c[1] - tpl_center[1]],
             r: c.r,
+            entity_idx: c.entity_idx,
+            in_block: c.in_block,
         })
         .collect();
     let local_samples = sample_geometry_points(&local_segs, &local_circs, MAX_TEMPLATE_SAMPLES);
     if local_samples.is_empty() {
-        return Err("EmptyTemplate: failed to sample template geometry".to_string());
+        return Err(CadError::invalid_args("EmptyTemplate: failed to sample template geometry"));
     }
 
-    // Build spatial R*-Trees over drawing segments & circles
-    let seg_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::bulk_load(
-        all_segs
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                GeomWithData::new(
-                    Rectangle::from_corners(
-                        [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
-                        [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
-                    ),
-                    i,
-                )
-            })
-            .collect(),
-    );
-    let circ_tree: RTree<GeomWithData<Rectangle<[f64; 2]>, usize>> = RTree::bulk_load(
-        all_circs
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                GeomWithData::new(
-                    Rectangle::from_corners([c.c[0] - c.r, c.c[1] - c.r], [c.c[0] + c.r, c.c[1] + c.r]),
-                    i,
-                )
-            })
-            .collect(),
-    );
+    let all_segs = &index.segs;
+    let all_circs = &index.circs;
+    let seg_tree = &index.seg_tree;
+    let circ_tree = &index.circ_tree;
 
     // Pick 3 spread landmark points on the local template for fast hypothesis pre-filtering
     let mut landmarks: Vec<[f64; 2]> = Vec::with_capacity(4);
@@ -485,7 +821,9 @@ pub fn match_symbol_in_ir(
     }
 
     let (scale_min, scale_max) = if allow_scale {
-        (0.25_f64, 4.0_f64)
+        let lo = opts.scale_band.0.clamp(0.10, 0.99);
+        let hi = opts.scale_band.1.clamp(1.01, 10.0);
+        (lo, hi)
     } else {
         (0.94_f64, 1.06_f64)
     };
@@ -531,11 +869,11 @@ pub fn match_symbol_in_ir(
         rot_rad: 0.0,
     });
 
-    let capped = 'propose: {
+    let mut capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
         // Circle-anchored proposal (fastest & highest discriminability for valves/sprinklers/lights!)
         let anchor_seg_opt = local_segs.first().copied();
-        for dc in &all_circs {
+        for dc in all_circs {
             let s = dc.r / anchor_c.r;
             if s < scale_min || s > scale_max {
                 continue;
@@ -549,6 +887,9 @@ pub fn match_symbol_in_ir(
                 );
                 let expected_len = aseg.len * s;
                 for node in seg_tree.locate_in_envelope_intersecting(env) {
+                    if !budget.try_consume(1) {
+                        break 'propose true;
+                    }
                     let ds = all_segs[node.data];
                     if (ds.len - expected_len).abs() > expected_len * 0.12 {
                         continue;
@@ -624,13 +965,16 @@ pub fn match_symbol_in_ir(
         }
     } else if let Some(&anchor_s) = local_segs.first() {
         // Segment-anchored proposal (longest feature segment)
-        for ds in &all_segs {
+        for ds in all_segs {
             let s = ds.len / anchor_s.len;
             if s < scale_min || s > scale_max {
                 continue;
             }
             for &mir in mirror_modes {
                 for &(qa, qb) in &[(ds.a, ds.b), (ds.b, ds.a)] {
+                    if !budget.try_consume(1) {
+                        break 'propose true;
+                    }
                     let Some(sim) = Sim2D::from_segment_pair(anchor_s.a, anchor_s.b, qa, qb, mir)
                     else {
                         continue;
@@ -664,6 +1008,10 @@ pub fn match_symbol_in_ir(
     // Score every hypothesis via symmetric nearest-neighbor verification
     let mut raw_matches: Vec<SymbolMatchItem> = Vec::new();
     for sim in hypotheses {
+        if !budget.try_consume(8) {
+            capped = true;
+            break;
+        }
         let tol = (tpl_diag * sim.scale * 0.055).max(1e-3);
         let tol_sq = tol * tol;
 
@@ -684,34 +1032,25 @@ pub fn match_symbol_in_ir(
         if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite()) {
             continue;
         }
-        let query_env =
-            AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
-        let local_seg_idxs: Vec<usize> = seg_tree
-            .locate_in_envelope_intersecting(query_env)
-            .map(|n| n.data)
-            .collect();
-        let local_circ_idxs: Vec<usize> = circ_tree
-            .locate_in_envelope_intersecting(query_env)
-            .map(|n| n.data)
-            .collect();
-        if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
-            continue;
-        }
 
-        // 1. Forward recall: template -> drawing (branch-and-bound early stop)
+        // 1. Forward recall: template -> drawing via R*-Tree point envelopes (branch-and-bound
+        // early stop, avoiding O(|local_segs|) linear scans and Vec allocations on rejected
+        // hypotheses in dense SHX-stroked / hatched blueprints).
         let n_fwd = mapped_samples.len();
         let min_fwd_hits = ((min_score * 0.85) * (n_fwd as f64)).ceil() as usize;
         let max_fwd_misses = n_fwd.saturating_sub(min_fwd_hits);
         let mut hit_fwd = 0usize;
         let mut miss_fwd = 0usize;
         for &wp in &mapped_samples {
-            let hit_s = local_seg_idxs
-                .iter()
-                .any(|&i| point_to_segment_dist_sq(wp, &all_segs[i]) <= tol_sq);
+            let pt_env =
+                AABB::from_corners([wp[0] - tol, wp[1] - tol], [wp[0] + tol, wp[1] + tol]);
+            let hit_s = seg_tree
+                .locate_in_envelope_intersecting(pt_env)
+                .any(|n| point_to_segment_dist_sq(wp, &all_segs[n.data]) <= tol_sq);
             let hit_c = !hit_s
-                && local_circ_idxs
-                    .iter()
-                    .any(|&i| point_near_circle(wp, &all_circs[i], tol));
+                && circ_tree
+                    .locate_in_envelope_intersecting(pt_env)
+                    .any(|n| point_near_circle(wp, &all_circs[n.data], tol));
             if hit_s || hit_c {
                 hit_fwd += 1;
             } else {
@@ -726,6 +1065,20 @@ pub fn match_symbol_in_ir(
             continue;
         }
 
+        let query_env =
+            AABB::from_corners([bx0 - tol, by0 - tol], [bx1 + tol, by1 + tol]);
+        let local_seg_idxs: Vec<usize> = seg_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        let local_circ_idxs: Vec<usize> = circ_tree
+            .locate_in_envelope_intersecting(query_env)
+            .map(|n| n.data)
+            .collect();
+        if local_seg_idxs.is_empty() && local_circ_idxs.is_empty() {
+            continue;
+        }
+
         // 2. Local precision: drawing geometry inside tight bbox -> transformed template
         let mapped_segs: Vec<Seg2> = local_segs
             .iter()
@@ -737,6 +1090,8 @@ pub fn match_symbol_in_ir(
                     b,
                     len: s.len * sim.scale,
                     mid: [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])],
+                    entity_idx: None,
+                    in_block: false,
                 }
             })
             .collect();
@@ -745,6 +1100,8 @@ pub fn match_symbol_in_ir(
             .map(|c| Circ2 {
                 c: sim.apply(c.c),
                 r: c.r * sim.scale,
+                entity_idx: None,
+                in_block: false,
             })
             .collect();
 
@@ -806,11 +1163,68 @@ pub fn match_symbol_in_ir(
         if score < min_score {
             continue;
         }
+        if opts.strict_local_precision && local_precision < min_score * 0.78 {
+            continue;
+        }
 
         let center = sim.apply([0.0, 0.0]);
         let is_sample = (center[0] - tpl_center[0]).hypot(center[1] - tpl_center[1])
             <= tpl_diag * 0.25
             && (sim.scale - 1.0).abs() <= 0.08;
+        let in_legend = opts.legend_bboxes.iter().any(|tb| {
+            let pad = (tb[2] - tb[0]).abs().max((tb[3] - tb[1]).abs()) * 0.02;
+            center[0] >= tb[0] - pad
+                && center[0] <= tb[2] + pad
+                && center[1] >= tb[1] - pad
+                && center[1] <= tb[3] + pad
+        });
+
+        // Deterministic sorted handle & layer provenance from matched scene primitives
+        let mut handle_set: BTreeSet<String> = BTreeSet::new();
+        let mut layer_set: BTreeSet<String> = BTreeSet::new();
+        if !index.handles.is_empty() {
+            for s in &tight_d_segs {
+                let Some(ei) = s.entity_idx else {
+                    continue;
+                };
+                let hits_tpl = mapped_segs
+                    .iter()
+                    .any(|ms| {
+                        point_to_segment_dist_sq(s.mid, ms) <= tol_sq
+                            && (point_to_segment_dist_sq(s.a, ms) <= tol_sq * 2.0
+                                || point_to_segment_dist_sq(s.b, ms) <= tol_sq * 2.0)
+                    })
+                    || mapped_circs
+                        .iter()
+                        .any(|mc| point_near_circle(s.mid, mc, tol));
+                if hits_tpl {
+                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                        handle_set.insert(h.clone());
+                    }
+                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                        layer_set.insert(l.clone());
+                    }
+                }
+            }
+            for c in &tight_d_circs {
+                let Some(ei) = c.entity_idx else {
+                    continue;
+                };
+                let hits_tpl = mapped_circs.iter().any(|mc| {
+                    (c.c[0] - mc.c[0]).hypot(c.c[1] - mc.c[1]) <= tol * 1.5
+                        && (c.r - mc.r).abs() <= tol * 1.5
+                });
+                if hits_tpl {
+                    if let Some(h) = index.handles.get(ei).filter(|h| !h.is_empty()) {
+                        handle_set.insert(h.clone());
+                    }
+                    if let Some(l) = index.layers.get(ei).filter(|l| !l.is_empty()) {
+                        layer_set.insert(l.clone());
+                    }
+                }
+            }
+        }
+
         let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
         raw_matches.push(SymbolMatchItem {
             index: 0,
@@ -823,6 +1237,9 @@ pub fn match_symbol_in_ir(
             forward_recall: (forward_recall * 10_000.0).round() / 10_000.0,
             local_precision: (local_precision * 10_000.0).round() / 10_000.0,
             is_sample,
+            in_legend,
+            source_handles: handle_set.into_iter().collect(),
+            source_layers: layer_set.into_iter().collect(),
         });
     }
 
@@ -856,21 +1273,10 @@ pub fn match_symbol_in_ir(
     });
 
     let total_matches = kept.len();
-    let eff_limit = if limit == 0 {
-        MAX_RETURNED_MATCHES
-    } else {
-        limit.min(MAX_RETURNED_MATCHES)
-    };
-    let truncated = capped || total_matches > eff_limit;
-    kept.truncate(eff_limit);
-    for (idx, item) in kept.iter_mut().enumerate() {
-        item.index = idx + 1;
-    }
-
     let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
     Ok(SymbolMatchOutcome {
         ok: true,
-        layout: ir.active_layout.clone(),
+        layout: index.active_layout.clone(),
         template: SymbolTemplateStats {
             sample_bbox: [r3(sb[0]), r3(sb[1]), r3(sb[2]), r3(sb[3])],
             width: r3(tpl_w),
@@ -883,8 +1289,8 @@ pub fn match_symbol_in_ir(
         allow_scale,
         allow_mirror,
         total_matches,
-        returned: kept.len(),
-        truncated,
+        returned: total_matches,
+        truncated: capped,
         degraded_reasons: if capped { vec!["hypothesis_cap_reached"] } else { Vec::new() },
         matches: kept,
     })
@@ -902,7 +1308,28 @@ pub fn match_symbol_file_rs(
     allow_mirror: bool,
     layers: &[String],
     limit: usize,
-) -> Result<SymbolMatchOutcome, String> {
+) -> Result<SymbolMatchOutcome, CadError> {
+    let page = match_symbol_file_paged_rs(
+        path_str, sample_bbox, layout_arg, auto_rotate, min_score, allow_scale, allow_mirror,
+        layers, 0, limit,
+    )?;
+    Ok(page.outcome)
+}
+
+/// Match a file and return a page of globally ranked symbols.
+#[allow(clippy::too_many_arguments)]
+pub fn match_symbol_file_paged_rs(
+    path_str: &str,
+    sample_bbox: [f64; 4],
+    layout_arg: &str,
+    auto_rotate: bool,
+    min_score: f64,
+    allow_scale: bool,
+    allow_mirror: bool,
+    layers: &[String],
+    offset: usize,
+    limit: usize,
+) -> Result<SymbolMatchPage, CadError> {
     let path = Path::new(path_str);
     let (doc, _probe, _hit) = load_cached_doc(path)?;
     let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, true)?;
@@ -931,7 +1358,8 @@ pub fn match_symbol_file_rs(
             truncated: false,
             degraded_reasons: vec!["empty_drawing"],
             matches: Vec::new(),
-        });
+        }
+        .into_page(offset, limit));
     };
     let span = (sb.2 - sb.0).abs().max((sb.3 - sb.1).abs()).max(1.0);
     let opts = RichBuildOptions {
@@ -946,17 +1374,14 @@ pub fn match_symbol_file_rs(
         decode_rasters: false,
         shx_dir: None,
         layer_filter: None,
+        include_nonplot: false,
+        skip_acis_wireframe: false,
+        shaded_3d_handles: None,
+        allow_raster_lod: false,
     };
     let ir = build_rich_scene_ir_prepared(&doc, path, &prepared, &opts);
-    match_symbol_in_ir(
-        &ir,
-        sample_bbox,
-        min_score,
-        allow_scale,
-        allow_mirror,
-        layers,
-        limit,
-    )
+    let matches = ranked_matches(&ir, sample_bbox, min_score, allow_scale, allow_mirror, layers)?;
+    Ok(matches.into_page(offset, limit))
 }
 
 #[cfg(test)]
@@ -975,7 +1400,14 @@ mod tests {
             ([1e16, 0.], [1., 0.], [-2., 0.], 3.),
             ([1., 0.], [1e16, 0.], [-2., 0.], 3.),
         ] {
-            let line = Seg2 { a, b, len: (b[0] - a[0]).hypot(b[1] - a[1]), mid: [0.; 2] };
+            let line = Seg2 {
+                a,
+                b,
+                len: (b[0] - a[0]).hypot(b[1] - a[1]),
+                mid: [0.; 2],
+                entity_idx: None,
+                in_block: false,
+            };
             let d = crate::point_to_segment_dist(p[0], p[1], a, b);
             let squared = point_to_segment_dist_sq(p, &line);
             assert_eq!((d, squared.sqrt()), (distance, distance), "{a:?} {b:?} {p:?}");
@@ -1073,6 +1505,29 @@ mod tests {
     }
 
     #[test]
+    fn symbol_page_cap_and_search_cap_are_independent() {
+        let mut doc = CadDocument::new();
+        for i in 0..=MAX_CANDIDATE_HYPOTHESES {
+            let mut circle = Circle::default();
+            circle.center = Vector3::new((i % 100) as f64 * 60., (i / 100) as f64 * 60., 0.);
+            circle.radius = 3.;
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let ranked = ranked_matches(&ir, [-5., -5., 5., 5.], 0.85, false, false, &[]).unwrap();
+        assert_eq!(ranked.total_matches, MAX_CANDIDATE_HYPOTHESES);
+        let first = ranked.clone().into_page(0, 0);
+        assert_eq!(first.outcome.returned, MAX_RETURNED_MATCHES);
+        assert_eq!(first.next_offset, Some(MAX_RETURNED_MATCHES));
+        let last = ranked.into_page(MAX_RETURNED_MATCHES, usize::MAX);
+        assert_eq!(last.outcome.matches[0].index, MAX_RETURNED_MATCHES + 1);
+        assert_eq!(last.next_offset, None);
+        assert!(last.outcome.truncated);
+        assert_eq!(last.outcome.degraded_reasons, ["hypothesis_cap_reached"]);
+    }
+
+    #[test]
     fn test_match_symbol_segment_only_parking_stalls() {
         let mut doc = CadDocument::new();
         // 3 U-shaped parking stalls (no circles!) at 0°, 90°, 270°
@@ -1101,5 +1556,86 @@ mod tests {
         let res = match_symbol_in_ir(&ir, [36.0, 48.0, 64.0, 77.0], 0.88, false, false, &[], 0)
             .unwrap();
         assert_eq!(res.total_matches, 3, "stalls={:?}", res.matches);
+    }
+
+    fn assert_match_err(res: Result<SymbolMatchOutcome, CadError>, code: &str, msg: &str) {
+        let err = res.unwrap_err();
+        assert_eq!((err.code().as_str(), err.to_string().as_str()), (code, msg));
+    }
+
+    #[test]
+    fn unusable_sample_box_reports_typed_errors() {
+        let mut doc = CadDocument::new();
+        add_exploded_valve(&mut doc, 50.0, 50.0, 0.0, 1.0, false);
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let run = |bbox, min_score, layers: &[String]| {
+            match_symbol_in_ir(&ir, bbox, min_score, false, false, layers, 0)
+        };
+        let valve = [38.0, 42.0, 64.0, 64.0];
+        assert_match_err(
+            run([0.0, 0.0, f64::NAN, 1.0], 0.85, &[]),
+            "INVALID_BBOX",
+            "InvalidBBox: sample_bbox must contain finite coordinates",
+        );
+        assert_match_err(
+            run([5.0, 5.0, 5.0, 5.0], 0.85, &[]),
+            "INVALID_BBOX",
+            "InvalidBBox: sample_bbox has zero area",
+        );
+        assert_match_err(
+            run(valve, 1.5, &[]),
+            "INVALID_ARGS",
+            "InvalidArgs: --min-score must be finite and in [0.0..1.0] (got 1.5)",
+        );
+        assert_match_err(
+            run([900.0, 900.0, 901.0, 901.0], 0.85, &[]),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: no vector segments or circles found inside sample_bbox [900.0, 900.0, 901.0, 901.0]",
+        );
+        // The same box is fine without the layer filter, so the box itself is not at fault.
+        assert_eq!(run(valve, 0.85, &[]).unwrap().total_matches, 1);
+        assert_match_err(
+            run(valve, 0.85, &["NO-SUCH-LAYER".to_string()]),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: no vector segments or circles found inside sample_bbox [38.0, 42.0, 64.0, 64.0]",
+        );
+    }
+
+    #[test]
+    fn zero_length_template_reports_invalid_args() {
+        let mut doc = CadDocument::new();
+        add_exploded_valve(&mut doc, 50.0, 50.0, 0.0, 1.0, false);
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let point = Seg2 {
+            a: [50.0, 50.0],
+            b: [50.0, 50.0],
+            len: 0.0,
+            mid: [50.0, 50.0],
+            entity_idx: None,
+            in_block: false,
+        };
+        let opts = MatchOptions {
+            min_score: 0.85,
+            allow_scale: false,
+            scale_band: (0.25, 4.0),
+            allow_mirror: false,
+            strict_local_precision: false,
+            legend_bboxes: &[],
+        };
+        assert_match_err(
+            match_template_from_geoms_with_budget(
+                &index,
+                [49.0, 49.0, 51.0, 51.0],
+                vec![point],
+                Vec::new(),
+                opts,
+                &MatchWorkBudget::default(),
+            ),
+            "INVALID_ARGS",
+            "InvalidArgs: EmptyTemplate: failed to sample template geometry",
+        );
     }
 }

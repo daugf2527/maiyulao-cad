@@ -275,6 +275,113 @@ impl ScaleContext {
             .max(self.sheet_diag * 0.06)
             .max(1e-9)
     }
+
+    /// Compute a local scale-relative tolerance `span * frac`, floored only at machine-safe
+    /// round-off (`span * 16 * EPSILON`), preserving linear homogeneity across micro (`1e-4`)
+    /// through GIS (`1e7`) coordinates without absolute CAD-unit floors (`#43`, `#75`).
+    #[inline]
+    pub fn relative_span_eps(span: f64, frac: f64) -> f64 {
+        let s = span.abs();
+        if !s.is_finite() || s == 0.0 {
+            f64::EPSILON * 16.0
+        } else {
+            (s * frac).max(s * f64::EPSILON * 16.0)
+        }
+    }
+
+    /// Extent `max(width, height)` of a finite 2D point sequence.
+    #[inline]
+    pub fn points_span(pts: &[[f64; 2]]) -> f64 {
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        for &[x, y] in pts {
+            if x.is_finite() && y.is_finite() {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+        if x0 <= x1 && y0 <= y1 {
+            (x1 - x0).max(y1 - y0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Scale-relative boundary-inclusive tolerance for `point_in_polygon`, derived from `poly`'s
+    /// extent (`span * 1e-5`) and capped at `1e-6` so astronomical edges (`span >> 1`) preserve
+    /// fine local offsets while micro-scale polygons (`span << 1`) scale proportionally.
+    #[inline]
+    pub fn polygon_boundary_eps(poly: &[[f64; 2]]) -> f64 {
+        const DISPLAY_BOUNDARY_CAP: f64 = 1e-6;
+        let s = Self::points_span(poly);
+        if !s.is_finite() || s <= 0.0 {
+            f64::EPSILON * 16.0
+        } else {
+            (s * 1e-5).min(DISPLAY_BOUNDARY_CAP).max(f64::MIN_POSITIVE)
+        }
+    }
+
+    /// Scale-relative ring closure / duplicate closing-vertex tolerance (`span * 1e-9`).
+    #[inline]
+    pub fn ring_close_eps(pts: &[[f64; 2]]) -> f64 {
+        Self::relative_span_eps(Self::points_span(pts), 1e-9)
+    }
+
+    /// Scale-relative coordinate equality tolerance (`max(|a|, |b|) * 1e-9`).
+    #[inline]
+    pub fn coord_eq_eps(a: f64, b: f64) -> f64 {
+        let mag = a.abs().max(b.abs());
+        if !mag.is_finite() || mag == 0.0 {
+            f64::EPSILON * 16.0
+        } else {
+            (mag * 1e-9).max(mag * f64::EPSILON * 16.0)
+        }
+    }
+
+    /// Scale-relative bounding-box expansion pad for connected-component spatial partitioning.
+    #[inline]
+    pub fn bbox_pad_rel(b: [f64; 4], pad_rel: f64) -> f64 {
+        let diag = (b[2] - b[0]).hypot(b[3] - b[1]);
+        let coord_mag = b[0].abs().max(b[1].abs()).max(b[2].abs()).max(b[3].abs());
+        let floor = (coord_mag.max(diag) * f64::EPSILON * 16.0).max(f64::MIN_POSITIVE);
+        if pad_rel <= 0.0 {
+            floor
+        } else {
+            (diag * pad_rel).max(floor)
+        }
+    }
+
+    /// Minimum non-degenerate area threshold scaled to an entity's bounding-box area.
+    #[inline]
+    pub fn area_zero_eps(bbox: [f64; 4]) -> f64 {
+        let w = (bbox[2] - bbox[0]).abs();
+        let h = (bbox[3] - bbox[1]).abs();
+        let box_area = w * h;
+        if box_area.is_finite() && box_area > 0.0 {
+            (box_area * 1e-12).max(f64::MIN_POSITIVE)
+        } else {
+            f64::MIN_POSITIVE
+        }
+    }
+
+    /// Minimum non-degenerate segment length scaled to endpoint coordinate magnitude.
+    #[inline]
+    pub fn segment_zero_eps(p0: [f64; 2], p1: [f64; 2]) -> f64 {
+        let mag = p0[0]
+            .abs()
+            .max(p0[1].abs())
+            .max(p1[0].abs())
+            .max(p1[1].abs());
+        if mag.is_finite() && mag > 0.0 {
+            (mag * 1e-12).max(f64::MIN_POSITIVE)
+        } else {
+            f64::MIN_POSITIVE
+        }
+    }
 }
 
 #[cfg(test)]
@@ -328,6 +435,12 @@ mod tests {
             assert!(ctx.geom_eps() <= ctx.coincident_tol());
             assert!(ctx.coincident_tol() <= ctx.collinear_tol());
             assert!(ctx.collinear_tol() <= ctx.snap_tol());
+
+            // Local Class (b) helpers preserve exact linear homogeneity across 11 orders of magnitude
+            let sq = [[0.0, 0.0], [10.0 * k, 0.0], [10.0 * k, 10.0 * k], [0.0, 10.0 * k]];
+            assert!(rel_err(ScaleContext::ring_close_eps(&sq), 10.0 * k * 1e-9) < 1e-9);
+            assert!(rel_err(ScaleContext::bbox_pad_rel([0.0, 0.0, 3.0 * k, 4.0 * k], 1e-4), 5.0 * k * 1e-4) < 1e-9);
+            assert!(rel_err(ScaleContext::area_zero_eps([0.0, 0.0, 10.0 * k, 10.0 * k]), 100.0 * k * k * 1e-12) < 1e-9);
         }
     }
 }

@@ -1,357 +1,150 @@
-<div align="center">
+<p align="center"><img src="./web/src/assets/brand/logo.svg" width="160" alt="Maiyulao CAD"></p>
 
 # 🐟 Maiyulao CAD (卖鱼佬看图王)
 
-### Draw, edit, measure and review DWG and DXF files with your AI agent
-**No AutoCAD · No ODA · Standalone Rust Binary · Local Offline Runtime · Native Built-in MCP Server**
-**免装 AutoCAD / 免 ODA · 一个纯 Rust 单文件 · 原生绘图与编辑 / 算量 BOM / 抓假尺寸审图 / 矢量 PDF / 红线对比**
+### Read, draw and measure DWG drawings with any AI — no AutoCAD, no TianZheng, works with DeepSeek
 
-[![Release](https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?include_prereleases&color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
-[![Downloads](https://img.shields.io/github/downloads/daugf2527/maiyulao-cad/total?color=2ea44f)](https://github.com/daugf2527/maiyulao-cad/releases)
-[![Stars](https://img.shields.io/github/stars/daugf2527/maiyulao-cad?style=flat&color=eab308)](https://github.com/daugf2527/maiyulao-cad/stargazers)
-[![Forks](https://img.shields.io/github/forks/daugf2527/maiyulao-cad?style=flat&color=0969da)](https://github.com/daugf2527/maiyulao-cad/network/members)
-[![CI](https://img.shields.io/github/actions/workflow/status/daugf2527/maiyulao-cad/ci.yml?branch=main&label=CI)](https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Pure%20Rust-Zero--Dep-orange)](./rust/cadpeek_rs)
-[![MCP Ready](https://img.shields.io/badge/Native%20MCP-Claude%20%7C%20Cursor%20%7C%20Codex%20%7C%20Windsurf-6f42c1)](#-1-click-ai-agent--mcp-setup)
-[![Platforms](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-0969da)](#-30-second-installation)
+**Free and open source · Works with any AI tool · Windows, macOS, Linux and Android phones · Drawings never upload**
 
-**English** | [简体中文 (完整中文推广版)](./README_ZH.md)
+<p>
+  <a href="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml"><img src="https://github.com/daugf2527/maiyulao-cad/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/releases/latest"><img src="https://img.shields.io/github/v/release/daugf2527/maiyulao-cad?label=release" alt="Latest Release"></a>
+  <a href="https://pypi.org/project/maiyulao-cad/"><img src="https://img.shields.io/pypi/v/maiyulao-cad?label=PyPI" alt="PyPI"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg" alt="License: AGPL-3.0-only"></a>
+  <a href="https://github.com/daugf2527/maiyulao-cad/stargazers"><img src="https://img.shields.io/github/stars/daugf2527/maiyulao-cad?style=flat" alt="GitHub Stars"></a>
+</p>
+
+**English** | [简体中文](./README_ZH.md) · [Download](https://github.com/daugf2527/maiyulao-cad/releases/latest) · [Docs](./docs/README.md) · [Changelog](./CHANGELOG.md) · [Contributing](./CONTRIBUTING.md) · [Security](./SECURITY.md) · [Code of Conduct](./CODE_OF_CONDUCT.md)
+
+> **💎 Sponsored by [AIPayPro](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)** · ChatGPT Plus / Pro top-up on your own account, no password needed, Alipay / WeChat / USDT, instant delivery, 30-day guarantee.
+>
+> <a href="https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad"><picture><source media="(prefers-color-scheme: dark)" srcset="https://aipaypro.net/brand/aipaypro-logo-v2-on-dark.png"><img src="https://aipaypro.net/brand/aipaypro-logo-v2.png" height="28" alt="AIPayPro"></picture></a>
+>
+> 👉 [Get started / pricing](https://aipaypro.net/go/maiyulao-cad?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad) · [Upgrade Plus to Pro with prorated difference](https://aipaypro.net/upgrade?utm_source=github&utm_medium=readme_en&utm_campaign=maiyulao-cad)
+
+> **🚀 Sponsored by [TuanTuan AI](https://tuantuan-ai.app/home)** · Open, stable, and cost-effective AI API gateway supporting relay access to popular models including Claude, OpenAI, Gemini, and DeepSeek — priced as low as 7% of official rates.
+>
+> 👉 [Get started / API gateway](https://tuantuan-ai.app/home)
+
+No AutoCAD installed and a DWG file you cannot open? A TianZheng drawing that opens as proxy objects, with walls, doors and windows missing? A DWG you cannot view on a Mac? Need to count doors and valves, measure pipe lengths and room areas, catch faked dimensions, batch-convert hundreds of DWG files to PDF, or have AI draw a floor plan or a pressure-piping weld map from scratch? Hand the drawing to your AI — it reads the geometry, blocks, layers and text directly and works from real numbers, not screenshot guesses. And when it draws, it generates a real DWG/DXF you can open, not an image.
+
+One small file of about 21 MB. No AutoCAD, no ODA, no license fee — open source under `AGPL-3.0-only`. Fully local and offline; drawings never leave your machine.
+
+![Maiyulao CAD live renders from real DWG drawings](./docs/showcase_public.jpg)
+
+## See it in action
+
+https://github.com/user-attachments/assets/04b0af93-0294-40e9-92b3-a1fdfdd9d2da
+
+**55-second WebUI recording:** open a DWG in the browser with no AutoCAD installed, and the quantities are taken off automatically on the right. Video not playing here (PyPI, npm, crates.io or an offline copy)? [Watch the video](https://github.com/user-attachments/assets/04b0af93-0294-40e9-92b3-a1fdfdd9d2da).
+
+- **One sentence → a 180 m² three-bedroom floor plan**, drawn and measured by AI: [Zhihu video](https://www.zhihu.com/pin/2116471745997809290)
+- **One sentence → a motorcycle engine split into 6 engineering drawings**: [Xiaohongshu video](https://www.xiaohongshu.com/explore/6b21f6cc000000000f03074a)
+
+Both run locally, driven by a Chinese model (DeepSeek).
+
+| Quantity takeoff: block counts, pipe lengths, net room areas | Fake dimension audit: labeled 1500, drawn 1200 — caught | Revision diff: every change as redlines |
+| --- | --- | --- |
+| ![Quantity takeoff](./docs/screenshots/takeoff_area_showcase.jpg) | ![Fake dimension audit](./docs/screenshots/audit_tamper_showcase.jpg) | ![Revision diff redlines](./docs/screenshots/diff_redline_showcase.jpg) |
+
+## Sound familiar?
+
+- **TianZheng drawing will not open** — it shows proxy objects and the walls, doors, windows and columns are missing. Read it without TianZheng: the 5 main component types (walls, doors, windows, columns, dimensions) decode and can be counted and measured. Honestly, complex TianZheng objects are not all covered; anything it cannot decode is reported, not faked.
+- **Batch DWG to PDF** — hundreds of DWG files to convert one by one? Batch-convert them to searchable vector PDFs, split by sheet frame, with drawing numbers and titles listed.
+- **How to draw a weld map** — marking every weld on a pressure-piping weld map by hand? Give your AI the isometric or piping drawing and your weld list: AI CAD drawing puts the symbols, leaders and weld numbers where you say, and saves a real DWG/DXF. Honestly, there is no weld recognition: it does not find, number or count the welds by itself. Weld marks that are already blocks can be counted like any other block.
+- **DeepSeek drawing CAD** — can DeepSeek draw CAD? Yes. DeepSeek CAD drawing and AI CAD drawing in one sentence: a floor plan from one sentence, as a real DWG/DXF you can open, not an image. Text to CAD, fully local, drawings never upload.
+- **View DWG on a Mac** — no DWG viewer on your Mac without a virtual machine? It runs on Mac, Windows, Linux and Android: read, measure and check DWG with no AutoCAD, quantity takeoff, AI drawing review and fake dimension audit included.
+
+## Install: one sentence to your AI
+
+Copy this and paste it into any AI tool — Claude Code, Cursor, Codex, Windsurf, Cline, Trae, Cherry Studio, DeepSeek, whatever you use. It downloads, configures and tests everything itself, then teaches you:
+
+```text
+Download https://github.com/daugf2527/maiyulao-cad and set it up in this AI tool as an MCP server or CLI tool. When it is configured, find or generate a sample CAD drawing, test it yourself, then teach me how to use it step by step.
+```
+
+Prefer manual install? Windows PowerShell: `irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex`. Linux, macOS, Android Termux: `curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh`. Or grab your platform package from [Releases](https://github.com/daugf2527/maiyulao-cad/releases/latest). Manual MCP setup is one entry: command `maiyulao-cad`, args `mcp`.
+
+## How to use it
+
+Just tell your AI in plain words; it picks the right command. For example:
+
+- "Count all door and window models in this drawing, sum wall lengths per layer, calculate net room areas, export CSV."
+- "Check this drawing for faked dimensions and circle them on a copy."
+- "Compare the two revisions, list every change, generate a redline PDF."
+- "This DWG has 25 sheets in model space — split every frame into searchable PDFs and list drawing numbers and titles."
+
+What it does: open and read DWG/DXF without CAD, automatic quantity takeoff (block counts, line lengths, net areas to CSV/JSON), faked-dimension checks, revision diff with redlines, DWG to searchable vector PDF/SVG/JPG, and AI drawing/editing that always writes a new file and never overwrites your original. GB, ISO, DIN, JIS and KS title blocks, `.shx` rebar fonts and TianZheng entities are supported.
+
+### Four Core API Modules
+
+All four entry surfaces — **CLI** (`maiyulao-cad`), **MCP** (`cad_eval`), **embedded JS/TS** (`cad.*` — 37 exports; call `cad.help()` for a ≤2 KiB 4-module index or `cad.dts()` for full types), and **Python** (`cadpeek` PyO3 thin wrapper) — share one pure-Rust kernel organized around four modules:
+
+| Module | What it covers | CLI | JS/TS (`cad_eval`) |
+| --- | --- | --- | --- |
+| **1. Viewing & Inspection** | Read structure, title blocks, tables, layers, spatial R-tree query, render JPG/PNG/SVG, local browser WebUI | `inspect`, `query`, `render`, `web` | `cad.open()`, `cad.inspect()`, `cad.query()`, `cad.render()` |
+| **2. Drafting & Editing** | Non-destructive draw/edit transactions, history, snaps, 2D constraint solver, parametric IR | `annotate`, `eval` | `cad.Drawing`, `cad.EditTransaction`, `cad.EditHistory`, `cad.snap`, `new cad.Sketch()`, `new cad.ConstructionIR()`, `new cad.Path()`, `cad.create()`, `cad.edit()`, `cad.annotate()` |
+| **3. PDF ↔ DWG Round-Trip** | Vector PDF → DWG/DXF (`mode='recover'`, `useSourceIdentity=true` by default; scanned/hybrid pages hand off to VLM); DWG → searchable OCG PDF & split frames | `import-pdf`, `render -o *.pdf` (`--split-frames`) | `cad.importPdf()`, `cad.render()` |
+| **4. Quantity Takeoff & QA** | BOM counts, lengths, net areas, formula `.xlsx`, fake-dimension/standards audit, 3-tier revision diff | `measure`, `audit`, `diff` | `cad.measure()`, `cad.audit()`, `cad.diff()`, `cad.exportXlsx()`, `cad.booleanPolygons()`, `cad.offsetPolygon()`, `cad.layoutLabels()`, `cad.place()`, `cad.match()` |
+
+Using the command line yourself? Run `maiyulao-cad --help` (also `doctor`, `mcp`, `eval`, `web`). Python (`pip install maiyulao-cad`), Node.js and Docker are available too.
+
+## Accuracy and limitations
+
+Confirm drawing units and scale before using quantities for construction or procurement, and check degradation warnings when they appear. In validation on 523 historical DXF files, 364 had stable area references and 18 of those comparisons exceeded tolerance — critical quantities still deserve independent review. Very dense drawings can take tens of seconds for full area solving.
+
+## Free version and enterprise support
+
+Starting from `v12.0.0`, Maiyulao CAD is licensed under **`AGPL-3.0-only`** (GNU Affero General Public License v3.0); historical releases `<= v11.7.0` remain under the MIT License. Free to use and modify under `AGPL-3.0-only`. For closed-source commercial integration, private commercial licensing, deployment help, drawing-compatibility adaptation, custom review/takeoff rules, priority fixes or training, please contact us via [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues).
+
+## Community
+
+- **QQ group （中文交流群）: 450053762**
+- Bugs and feature requests: [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues)
+
+If it saved you from installing a multi-gigabyte CAD suite, or helped your AI read its first real DWG drawing, a star helps other engineers find it.
+
+<details>
+<summary>Keywords</summary>
+
+AI CAD drawing · DeepSeek CAD · text to CAD · floor plan from one sentence · TianZheng drawing will not open · view DWG without TianZheng · weld map drawing · pressure piping weld map · batch DWG to PDF · view DWG on Mac · read DWG without AutoCAD · quantity takeoff · AI drawing review · fake dimension audit · block counting · pipe length measurement · room area measurement · BOM extraction · drawing revision diff · redline comparison · sheet frame splitting · DWG MCP · CAD MCP · DWG viewer · DWG editor · AutoCAD alternative · local offline · drawings never upload · Maiyulao CAD · 卖鱼佬看图王 · maiyulao-cad · AI画CAD图 · DeepSeek画CAD · 一句话生成户型图 · 不装天正看图 · 天正图纸打不开 · 焊点图怎么画 · DWG批量转PDF · Mac看DWG图纸 · 自动算量 · AI审图 · 查假尺寸 · QQ群450053762
+
+</details>
+
+## Used by
+
+- <a href="https://tzrender.com/"><img src="assets/tzrender.png" width="24" height="24" alt="TZrender" align="absmiddle" /></a> **[TZrender](https://tzrender.com/)**
+
+## Acknowledgments
+
+Thank you to the **1,000+ engineers and developers** who have starred and supported `maiyulao-cad`!
+
+- **[acadrust](https://github.com/hakanaktt/acadrust)** (by [@hakanaktt](https://github.com/hakanaktt) & [@HakanSeven12](https://github.com/HakanSeven12)) — Pure-Rust native DWG/DXF codec powering Maiyulao CAD's read/write pipeline, and **[Open CAD Studio](https://github.com/HakanSeven12/OpenCADStudio)** (by [@HakanSeven12](https://github.com/HakanSeven12)) — Open-source Rust 2D/3D desktop & web CAD application with GPU-accelerated rendering.
+- **Contributors**: Deep gratitude to [@tqsJohn](https://github.com/tqsJohn), [@yx-elite](https://github.com/yx-elite), [@wcnzd](https://github.com/wcnzd), [@suwubee](https://github.com/suwubee), [@shanliuling](https://github.com/shanliuling), [@Kaleidoscope-XinFang](https://github.com/Kaleidoscope-XinFang), [@asldja101](https://github.com/asldja101), [@AXBIAO](https://github.com/AXBIAO), [@dhb520cat](https://github.com/dhb520cat), [@xieqing0918](https://github.com/xieqing0918), [@liujiaqi222](https://github.com/liujiaqi222), [@Levier007](https://github.com/Levier007), [@mj8724](https://github.com/mj8724), [@pipiguai87-alt](https://github.com/pipiguai87-alt), and [@kanalia7355](https://github.com/kanalia7355), along with every developer who reported issues, test cases, and sample drawings.
+- Thanks also to the [LINUX DO](https://linux.do) community and our QQ group members for continuous feedback and support.
+
+## License
+
+[AGPL-3.0-only](./LICENSE) (GNU Affero General Public License v3.0), effective from `v12.0.0` (historical releases `<= v11.7.0` remain MIT-licensed). For closed-source commercial integration or private commercial licensing, please contact via [GitHub Issues](https://github.com/daugf2527/maiyulao-cad/issues).
+
+## MCP Directories
+
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/daugf2527/maiyulao-cad"><img src="https://glama.ai/mcp/servers/daugf2527/maiyulao-cad/badges/score.svg" alt="Glama MCP Server" height="20"></a>
+  <a href="https://lobehub.com/mcp/daugf2527-maiyulao-cad"><img src="https://lobehub.com/badge/mcp/daugf2527-maiyulao-cad" alt="LobeHub MCP Badge" height="20"></a>
+  <a href="https://grok-build.directory/plugins/maiyulao-cad"><img src="https://img.shields.io/badge/Grok_Build_Directory-Published-blue" alt="Grok Build Directory" height="20"></a>
+</p>
+
+<p align="center">
+  <a href="https://mcprush.com/to/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp?ref=badge"><img src="https://mcprush.com/badge/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp/card.svg" alt="MCPRush" width="380"></a>
+</p>
+
+
+<div align="center">
+
+[![M8ven Score](https://m8ven.ai/badge/mcp/daugf2527/maiyulao-cad)](https://m8ven.ai/mcp/daugf2527/maiyulao-cad?s=readme)
+[mcpservers.org](https://mcpservers.org/zh-CN/servers/daugf2527/maiyulao-cad)
 
 </div>
 
-## What's new in v11.4.0
-
-**Exact curve-containment topology, associative HATCH writeback, scale-adaptive geometry & full 24-bit True-Color extraction.** Plus all `v11.3.1` scratch-drawing (`annotate --create`) and selective quantity-takeoff (`measure --only blocks|lengths`) capabilities:
-
-```sh
-maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
-maiyulao-cad render apartment.dwg -o plan.jpg --theme dark --max-px 1000
-maiyulao-cad measure apartment.dwg --layer AREA --loops --json
-```
-
-Change the output suffix to `.dxf` for DXF. MCP exposes `cad_annotate` and Python exposes `create_drawing`. For edits, query a snapshot first and save the result to a new file.
-
-[Floor plan JSON](./examples/apartment.json) · [Detail sheet](./examples/detail-sheet.json) · [Drawing and editing guide](./examples/drawing.md)
-
-![Rendered apartment drawing with a 72 m² exterior outline](./examples/apartment.jpg)
-
-
-- **Request just the quantities you need.** Use `measure drawing.dwg --only blocks` for block counts or `measure drawing.dwg --layout Model --only lengths` for Model lengths. Both skip area solving.
-- **Reuse geometry on repeated requests.** Default Model measurements, loops and audits can share work in one process. To reuse eligible reports across CLI runs, set `CADPEEK_MEASURE_CACHE_DIR` to a private directory. Disk caching is off by default.
-
-[Full changelog](./CHANGELOG.md#1140---2026-12-17) · [Downloads and checksums](https://github.com/daugf2527/maiyulao-cad/releases/latest)
-
----
-
-> ### 🤖 Zero-Config Setup: Don't Read Docs — Just Copy & Paste This to Your AI!
->
-> Works out of the box with **Claude Code / Cursor / Windsurf / Cline / Roo Code / Codex / Trae / Cherry Studio / Antigravity / OpenCode**:
->
-> **中文（直接复制发给你的 AI 工具，全自动装好并教你用）：**
-> ```text
-> https://github.com/daugf2527/maiyulao-cad 帮我下载好，配置到当前 AI 工具内当成 MCP 工具或者 CLI 命令工具；配置完成后，你自己找一份（或生成一份）CAD 图纸文件自己测试一遍，后续要教我怎么使用。
-> ```
->
-> **English (copy & paste straight into your AI tool):**
-> ```text
-> Download https://github.com/daugf2527/maiyulao-cad and configure it inside this AI tool as an MCP server or CLI tool. After setup, find (or generate) a sample CAD drawing file to test it yourself, and then teach me how to use it step by step.
-> ```
-
-![Maiyulao CAD Public DWG Showcase](./docs/showcase_public.jpg)
-<p align="center"><sub><i>100% live renders by <code>maiyulao-cad</code> from permissive open datasets (<code>mlightcad</code> MIT · Autodesk Official Public Samples · WSDOT US Public Domain).</i></sub></p>
-
----
-
-## 💥 The Problem: Why AI Still Fails on Engineering Drawings
-
-Every team trying to automate **Quantity Takeoff / BOM (算量)**, **Drawing QA Review (审图)**, or **DWG-to-PDF Pipelines** hits three brutal walls:
-
-- **Commercial CAD & SDKs cost $7,000+/yr** and lock you into 4–8 GB Windows desktop installs.
-- **Legacy open-source glue (~487 MB `ODAFileConverter` + `Qt` + `ezdxf` + `PyMuPDF`)** crashes on headless Linux without `Xvfb`, garbles CJK `.shx` rebar fonts & legacy codepages, and hangs for minutes on 20 MB+ civil site plans.
-- **Feeding screenshots to Vision LLMs (`GPT-4o` / `Claude` / `Qwen-VL`) hallucinates wildly** — independent benchmarks show **< 25% accuracy** on dense floor plans: 100,000+ vectors blur into unreadable pixels, nested `INSERT` block attributes vanish, room areas are guessed, and **manually faked dimensions (`DIMOVERRIDE` — drawn at `1200mm` but typed as `"1500"`) are 100% invisible in an image**.
-
-**Maiyulao CAD (`maiyulao-cad`) fixes the root cause:**
-A **standalone Rust binary** reads DWG and DXF files directly. You can inspect the geometry, review measurement evidence and use your AI agent to interpret the results.
-
----
-
-## ⚡ 4-Way Showdown: Why Maiyulao CAD Wins
-
-| Dimension | Commercial CAD / SDK<br/>(`AutoCAD / RealDWG`) | Legacy Open-Source Glue<br/>(`ODA + Qt + Python`) | Screenshot-to-VLM<br/>(`GPT-4o / Claude / VL`) | 🐟 **Maiyulao CAD**<br/>(`Pure-Rust Single Binary`) |
-| :--- | :---: | :---: | :---: | :---: |
-| **License & Cost** | 💰 $7,000+ / yr | Free (proprietary ODA bin) | High vision-token cost | ✅ **100% Free MIT Open-Source** |
-| **Footprint & Runtime** | 4–8 GB desktop suite | ~487 MB (Qt + Xvfb + Python) | Cannot open `.dwg` | ✅ **<= 23 MiB single CLI file (`libc/libm` only)** |
-| **Takeoff & Area Accuracy** | Exact (manual or custom C++) | Arcs/splines often flattened | ❌ **Guesses areas & misses blocks** | ✅ **Curve measurements with source and precision details** |
-| **Catch Faked Dimensions** | Manual property inspection | No built-in check | ❌ **Completely blind** | ✅ **Instant `audit` catches tampered dims** |
-| **Dirty & Multilingual DWGs** | Native (needs vertical plugins) | Frequent SHX / GBK mojibake | ❌ Tiny text blurs into noise | ✅ **Auto `.shx` rebar, `TArch`, 5-lang title blocks** |
-| **Latency & Complex Plans** | Slow GUI startup | Hangs > 4 minutes | Unreadable after downscaling | ✅ **`~0.21 s` median (`query` / DXF `measure`); `10–35 s` on 1,000+ loop plans** |
-| **Data Security & Privacy** | Local | Local | ❌ **Uploads IP to cloud APIs** | ✅ **Offline Runtime + Path Sandbox (npm fetches release binary once on install)** |
-| **Cross-Platform / Headless** | Windows / macOS GUI | Painful on headless Linux | Cloud-dependent | ✅ **Win / Mac / Headless Linux / Docker / Android** |
-| **AI Agent Experience** | Fragile Windows COM | Custom Python glue needed | Pixel-only guessing | ✅ **Built-in Pure-Rust MCP + 7 Core Verbs** |
-
----
-
-## 🌟 8 Killer Capabilities & Highlights
-
-### 1️⃣ BOM Takeoff and Closed-Loop Net Area
-- **Deep Nested Block & Pipe Length Takeoff**: Recursively expands nested `INSERT`s, `MINSERT` arrays, and XREFs to count equipment/doors/valves and measure layer lengths — exporting **Excel-ready UTF-8-SIG CSVs** directly from Model or layout geometry.
-- **"Count by Example" for Exploded Symbols (`--like-bbox`)**: Even when anti-copy scripts explode blocks into raw `LINE`/`ARC` strokes, point at one sample box and `query --like-bbox` counts every matching symbol across the sheet (**rotation-, mirror-, and scale-invariant**)!
-- **Curved areas and gap repair**. Measure arcs, ellipses and splines, inspect hole deductions and select a gap tolerance in drawing units with `measure --loops --gap-tol`.
-- **Never Invents Fake Square Meters**: Separates **dimension-verified physical `total_net_area_m2`** from **header-declared `header_insunits_area_m2`**, and automatically splits multi-scale ModelSpace drawings (`1:1` plan + `10×` detail) into independent `scale_zones`.
-
-![BOM Takeoff, XREF Expansion & HD Region Cropping Showcase](./docs/screenshots/takeoff_area_showcase.jpg)
-
-### 2️⃣ Tamper-Proof Engineering QA Audit + AEC & MCAD Domain Packs
-- **Instant Fake-Dimension Catcher**: Compares every `DIMENSION`'s true geometric anchor distance against its displayed override text — catching "drawn `1200`, typed `1500`" tampering in one command.
-- **Pluggable Vertical Intelligence**:
-  - **AEC Building Mode (`--domain aec --with-axes`)**: Extracts structural axis grids, cross-checks door/window schedules against floor-plan counts, and decodes TianZheng (`TArch`) walls/openings/columns even when `PROXYGRAPHICS=0`.
-  - **MCAD Manufacturing Mode (`--domain mcad`)**: Parses GD&T Feature Control Frames (`TOLERANCE`), surface roughness callouts, and `ISO 286` (`H7/g6`) shaft/hole fit tolerances.
-
-![Catching Faked Dimensions & Native DWG Redline Write-Back](./docs/screenshots/audit_tamper_showcase.jpg)
-
-### 3️⃣ Auto-Aligned Revision Diff + CAD Revision-Cloud Redlines
-- Received a revised `.dwg` with zero changelog? `diff` runs a 3-tier spatial & semantic diff (with `--auto-align` RANSAC registration if the drawing shifted and translation-invariant `--tol`), listing every added/deleted/modified item and drawing **wavy CAD revision clouds (`DIFF_REVCLOUD`) onto a redline vector PDF or high-res JPG**.
-
-![Auto-Aligned Revision Diff & Wavy Revision-Cloud Redlines](./docs/screenshots/diff_redline_showcase.jpg)
-
-### 4️⃣ Crisp Headless Viewing, Multi-Frame Sheet Splitting & Searchable CJK Vector PDF
-- **1-Command Multi-Frame Sheet Splitter (`--split-frames`)**: Automatically detects 20–50 sub-frames packed inside one ModelSpace `.dwg` and splits them into individual JPGs or multi-page vector PDFs.
-- **Publication-Grade Fidelity**: Honors `.ctb / .stb` plot styles, PaperSpace multi-`VIEWPORT` polygonal clipping, true vector `HATCH` patterns (`ANSI31`, `AR-CONC`, gravel, sand), merged `ACAD_TABLE`s + `FIELD` formulas, and auto-straightens rotated `$UCSXDIR` sheets.
-- **Ctrl+F Searchable Vector PDF & Layered SVG**: Pure-Rust CJK font auto-discovery and glyph subsetting (`ToUnicode` CMap) produce razor-sharp vector PDFs whose text is selectable, copyable, and RAG-indexable.
-
-### 5️⃣ Non-Destructive AI Markup Write-Back to Native `.dwg` & `.dxf`
-- `annotate` draws AI review callouts, leaders, and revision clouds onto a dedicated `AI_REVIEW_NOTES` layer in a **new `.dwg` or `.dxf` copy** (strictly refusing to overwrite the original), ready for engineers to open directly in AutoCAD.
-
-### 6️⃣ Civil Site Plans to Interactive Satellite Web Maps (GIS Slippy Tiles)
-- Turn 20 MB+ highway, utility, or hydropower site plans into Leaflet slippy-tile pyramids + GeoJSON (`render --tiles --gcp`), overlaid onto OpenStreetMap or satellite imagery in seconds.
-
-### 7️⃣ Multi-Core Folder Cataloging & Instant Cross-Drawing Search
-- Index hundreds of project `.dwg` files in parallel (`inspect ./drawings -o ./catalog`) and run instant regex queries across the entire project binder (`query ./catalog --text "C30|DN150|FIRE PUMP" --regex`).
-
-### 8️⃣ Battle-Tested on Real "Dirty" Global & Chinese Drawings
-- **Zero-Config `.shx` Rebar Recognition**: Auto-discovers `.shx` fonts in the drawing's folder and identifies Grade I–IV rebar symbols `Φ(Ⅰ–Ⅳ)` by **glyph stroke topology** (never misclassifying standard BigFonts).
-- **5-Standard Title Blocks + Borderless 3-Line Schedules**: 4-corner topological PSLG extraction handles **Chinese (GB), English (ANSI/ISO), German (DIN), Japanese (JIS), and Korean (KS)** title blocks, R2018+ multiline `ATTRIB`s, and borderless 3-line open tables (`三线表`).
-- **What You See Is What AI Reads**: Automatically suppresses obsolete text/geometry hidden beneath higher-draw-order `WIPEOUT` masks (retrievable via `--include-occluded` for forensics) and isolates unknown custom ObjectARX classes without crashing.
-
----
-
-## 💬 Real Prompts You Can Ask Your AI Immediately After Setup
-
-Once connected via MCP in Claude Code, Cursor, or Windsurf, just talk to your drawings naturally:
-
-- 📐 **BOM & Room Area Takeoff**: *"Read `./floor1_plan.dwg`, count all door/window models, sum wall lengths per layer, calculate net floor areas for all closed rooms, and export CSV tables."*
-- 🕵️ **Catch Tampered Dimensions**: *"Audit `./steel_joint.dwg` for any manually overridden fake dimensions or broken leader bindings, and write redline review clouds to `reviewed_joint.dwg`."*
-- 🔄 **Compare Two Revisions**: *"Compare `./rev_A.dwg` and `./rev_B.dwg`, summarize every changed pipe, block, and note, and generate `changes_redline.pdf`."*
-- 🗂️ **Split Multi-Frame DWG to PDFs**: *"This `./hvac_all_sheets.dwg` has 25 sheets inside ModelSpace. Split every frame into searchable vector PDFs and list each sheet's drawing number and title."*
-- ⚙️ **Manufacturing Inspection Prep**: *"Run MCAD audit on `./spindle_housing.dwg` and extract the title block, technical notes, dimensional tolerances, GD&T frames, and ISO fits into an inspection checklist."*
-
----
-
-## 🧩 Clean Architecture: 7 Orthogonal AI Agent Primitives
-
-Instead of drowning LLMs in 40 brittle micro-tools, everything composes cleanly from **7 orthogonal verbs** shared identically across CLI and MCP:
-
-```mermaid
-flowchart LR
-  DWG["📄 Any .dwg / .dxf<br/>or Project Folder"] --> INS["1. inspect<br/>Spatial TOC / Title Block / Tables / Frames"]
-  INS --> QRY["2. query<br/>Regex Search / Spatial Filter / Symbol Match"]
-  INS --> MEA["3. measure<br/>BOM Counts / Lengths / Closed-Loop Net Area"]
-  INS --> AUD["5. audit<br/>Fake-Dim Check / AEC Axes / MCAD GD&T"]
-  DWG --> DIF["6. diff<br/>Auto-Aligned Diff + Redline Clouds"]
-  QRY & MEA & AUD --> REN["4. render<br/>HD Crop / Searchable PDF / SVG / GIS Tiles"]
-  AUD & DIF --> ANN["7. annotate<br/>Create, edit and annotate DWG / DXF"]
-```
-
----
-
-## 🚀 30-Second Installation
-
-### Option 1: Standalone Single Binary (Recommended — Zero Python / Zero Node)
-
-**Linux, macOS & Android (Termux):**
-```bash
-curl -fsSL https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | sh
-```
-
-**China mirror (fast download):**
-```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.sh | GH_PROXY=https://gh-proxy.com sh
-```
-
-**Windows (PowerShell):**
-```powershell
-irm https://raw.githubusercontent.com/daugf2527/maiyulao-cad/main/install.ps1 | iex
-```
-
-**[Download v11.4.0](https://github.com/daugf2527/maiyulao-cad/releases/tag/v11.4.0)**
-
-[Windows x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64.zip) · [Windows 7 SP1 x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-windows-x86_64-win7.zip) · [macOS Apple Silicon](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-arm64.tar.gz) · [macOS Intel](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-darwin-x86_64.tar.gz) · [Linux x64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-x86_64.tar.gz) · [Linux ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-linux-aarch64.tar.gz) · [Android ARM64](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-v11.4.0-android-aarch64.tar.gz)
-
-[Linux x64 MCPB](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/maiyulao-cad-11.4.0.mcpb) · [SHA-256](https://github.com/daugf2527/maiyulao-cad/releases/download/v11.4.0/SHA256SUMS.txt)
-
-### Option 2: `npx` / `pip` / `cargo` / `Docker`
-
-```bash
-# Node.js (postinstall downloads & SHA-256-verifies the GitHub Release binary;
-# for air-gapped hosts, pre-set MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad or MAIYULAO_CAD_SKIP_DOWNLOAD=1)
-npx github:daugf2527/maiyulao-cad doctor
-npm install -g github:daugf2527/maiyulao-cad
-
-# Python (prebuilt Pure-Rust PyO3 wheels, <=200 LoC shim, 100% offline runtime)
-python -m pip install -U maiyulao-cad
-
-# Rust Cargo
-cargo install --git https://github.com/daugf2527/maiyulao-cad --no-default-features --features cli --bin maiyulao-cad
-
-# Docker (~195 MB uncompressed: debian:bookworm-slim + ~91 MB fonts-noto-cjk + <= 23 MiB CLI; zero ODA / zero Xvfb)
-docker build -t maiyulao-cad .
-docker run --rm -v "$PWD:/work" maiyulao-cad inspect /work/drawing.dwg --json
-```
-
----
-
-## 🔌 1-Click AI Agent & MCP Setup
-
-### Claude Code Marketplace Plugin (bundles CAD reading `SKILL.md` + native MCP)
-```bash
-claude plugin marketplace add daugf2527/maiyulao-cad
-claude plugin install maiyulao-cad@maiyulao-cad
-```
-
-### Universal MCP Config (`Cursor`, `Windsurf`, `Claude Desktop`, `Codex`, `Cline`, `Cherry Studio`)
-```json
-{
-  "mcpServers": {
-    "maiyulao-cad": {
-      "command": "maiyulao-cad",
-      "args": ["mcp"]
-    }
-  }
-}
-```
-> Exposes the 7 lean core tools by default (`--profile core`). Pass `["mcp", "--profile", "aec"]`, `"mcad"`, or `"full"` to unlock vertical domain toolsets.
-
----
-
-## 🛠️ CLI & SDK Cheat Sheet
-
-### CLI Quick Reference
-```bash
-# 0. Self-check engine & inspect machine-readable CLI schema
-maiyulao-cad doctor --json
-maiyulao-cad schema --json
-
-# 1. INSPECT — Spatial TOC (title block, notes, tables, layers) + preview with coordinate grid
-maiyulao-cad inspect drawing.dwg --preview overview.jpg --grid --max-kb 98 --json
-
-# 2. QUERY — Regex search, block instances, or exploded-symbol matching (--like-bbox)
-maiyulao-cad query drawing.dwg --text "C30|DN100|Φ\(Ⅲ\)" --regex --json
-maiyulao-cad query drawing.dwg --instances --block "DOOR*" --json
-maiyulao-cad query drawing.dwg --like-bbox 100,200,150,250 --json
-
-# 3. MEASURE — BOM CSV export & closed-room net area with 1.0 drawing unit gap closure
-maiyulao-cad measure drawing.dwg --only blocks --json
-maiyulao-cad measure drawing.dwg --layout Model --only lengths --json
-maiyulao-cad measure drawing.dwg --csv-dir ./bom_csv --json
-maiyulao-cad measure drawing.dwg --loops --min-area 1.0 --gap-tol 1.0 --json
-
-# 4. RENDER — High-res crop, searchable vector PDF, layered SVG, multi-frame split, GIS tiles
-maiyulao-cad render drawing.dwg -o detail.jpg --norm 0.2,0.1,0.6,0.5 --theme light --ctb plot.ctb --json
-maiyulao-cad render drawing.dwg -o out.pdf --layout all --json
-maiyulao-cad render drawing.dwg -o out.svg --json
-maiyulao-cad render drawing.dwg -o ./sheets --split-frames --json
-maiyulao-cad render site_plan.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
-
-# 5. AUDIT — Fake-dimension check + optional AEC / MCAD domain packs
-maiyulao-cad audit drawing.dwg --domain aec --with-axes --json
-
-# 6. DIFF — RANSAC auto-aligned revision diff with wavy redline PDF
-maiyulao-cad diff v1.dwg v2.dwg --tol 0.5 --auto-align -o redline.pdf --json
-
-# Create a new editable drawing from the sample JSON
-maiyulao-cad annotate --create examples/apartment.json -o apartment.dwg --json
-maiyulao-cad measure apartment.dwg --layer AREA --loops --json
-
-# 7. ANNOTATE — Write AI review clouds & callouts to a new .dwg / .dxf
-maiyulao-cad annotate drawing.dwg -o reviewed.dwg --note "1200,850,Verify beam depth" --include-audit --json
-```
-
-The [detail sheet](examples/detail-sheet.json) shows solid hatching with a hole, a spline, an ellipse, multiline text, a dimension style and a paper viewport. Use `--edit` to move, copy, rotate, uniformly scale or delete independent Model entities.
-
-To move an existing block reference, get its handle and snapshot with `query --instances --layout Model --no-rotate`, then run `annotate apartment.dwg --edit moves.json -o moved.dwg --json`. Only the selected placements move. Wall openings and dimensions stay in place. The [drawing guide](examples/drawing.md) shows how to build the request for CLI, MCP and Python.
-
-### Repeated measurements
-
-Use `--only blocks` for grouped block counts or `--layout Model --only lengths` for model lengths. Both skip the area solver. MCP accepts the same `only` values. In a persistent process, a full default Model measurement supplies loops and layer areas for subsequent requests, including changes of unit or scale. Layers, windows, gap repair and nondefault visibility are computed separately.
-
-For reuse across CLI processes, set `export CADPEEK_MEASURE_CACHE_DIR="$HOME/.cache/maiyulao-cad"`. Use a private directory because entries contain the original JSON. Single-layout summaries and loop reports are keyed by arguments, build, settings, drawing and XREF snapshot. The cache holds up to 32 entries of up to 4 MiB each. Degraded results, CSV exports and context writes bypass reuse. Unset the variable to disable it or delete the `measure-v1` subdirectory to clear it.
-
-### Python SDK (Thin PyO3 Binding)
-```python
-from cadpeek import (
-    inspect_cad, query_entities, block_instances, extract_loops,
-    stats_drawing, crop_cad, export_pdf, export_svg,
-    audit_drawing, diff_drawings, annotate_drawing,
-)
-
-info = inspect_cad("drawing.dwg")
-print(info["active_layout"], info["layouts"], len(info["texts"]), info["title_block"])
-
-walls = query_entities("drawing.dwg", layers=["WALL"], offset=0, limit=200)
-blocks = block_instances("drawing.dwg", offset=0, limit=100)
-loops = extract_loops("drawing.dwg", min_area=1.0, gap_tol=1.0)
-stats = stats_drawing("drawing.dwg")
-export_pdf("drawing.dwg", "output.pdf", layout="all")
-report = audit_drawing("drawing.dwg")
-```
-
-### Node.js Wrapper
-```js
-const cad = require("maiyulao-cad");
-
-const info = cad.inspect("drawing.dwg");
-console.log(info.inspect.ok, info.inspect.active_layout, info.inspect.title_block);
-
-const renderMeta = JSON.parse(cad.run(["render", "drawing.dwg", "-o", "out.pdf", "--layout", "all", "--json"]));
-const takeoff = JSON.parse(cad.run(["measure", "drawing.dwg", "--json"]));
-```
-
----
-
-## Measurement checks and limits
-
-Before release, we compared two consecutive geometry revisions on 15 public DWGs. The 45 output pairs from `measure`, `measure --loops` and `audit` were byte-identical. These commands share geometry code, so this comparison checks for regressions.
-
-Of 523 historical DXFs, 364 had stable independent area references. In that subset, 300 nonzero comparisons were within tolerance, 46 pairs were both zero, and **18 exceeded tolerance**. The other 159 lacked stable references. For critical quantities, check units, source boundaries and degradation warnings. Output rounding in `net_area_error` covers only the last rounding step. Overall geometric error still needs independent review.
-
-[Evidence and open issues](./docs/scene_ir_worklist.md) · [Review method](./docs/layer_review.md)
-
-### Reproducible performance, offline & container notes
-
-- **Latency & memory scaling**: Across 2,242 evaluated corpus paths (1 thread/process), `inspect` and `query` run at a `~0.21 s` median (`measure --only lengths` `~0.51 s` median; 523-file DXF `measure` `0.21–0.25 s` median). On dense production drawings with thousands of intersecting closed loops (such as `canteen.dwg` with 17,650+ loops), full planar polygonization and Even-Odd boolean area solving take `10–35 s` and `~340–400 MiB` peak RSS per process. Skip area solving with `--only blocks` / `--only lengths` when areas are not needed, and cap batch memory or block expansion with `CADPEEK_WORKING_SET_MB` and `MAIYULAO_CAD_MAX_EXPANDED`. Reproducible benchmark entrypoints: [`scripts/eval/action_sweep.py`](./scripts/eval/action_sweep.py), [`scripts/eval/scale_baseline.py`](./scripts/eval/scale_baseline.py), [`scripts/eval/curve_regression.py`](./scripts/eval/curve_regression.py), and [`scripts/run_public_dwg_suite.py`](./scripts/run_public_dwg_suite.py).
-- **Offline vs. install-time downloads**: Both the standalone Rust CLI binary (`<= 23 MiB` release gate) and prebuilt Python PyO3 wheels run **100% offline at runtime** with zero cloud calls or external CAD converters. By contrast, `npm install` runs `npm/scripts/postinstall.js` once to fetch and SHA-256-verify the matching platform binary from GitHub Releases; in air-gapped environments, pre-provision the binary and set `MAIYULAO_CAD_BINARY_PATH=/path/to/maiyulao-cad` (or `MAIYULAO_CAD_SKIP_DOWNLOAD=1`).
-- **Docker image size**: Building [`Dockerfile`](./Dockerfile) produces a `~190–210 MB` uncompressed image (`debian:bookworm-slim` `~75 MB` + `fonts-noto-cjk` `~91 MB` for CJK vector PDF/raster text + `<= 23 MiB` stripped `maiyulao-cad` binary). Omitting `fonts-noto-cjk` reduces the runtime image to `~100 MB` on ASCII-only workloads.
-
----
-
-## Next steps
-
-We are checking multiple intersections and near-tangent curves, extending library polygonization while retaining source edges, and measuring total area error for mixed curved boundaries.
-
----
-
-## ⭐ Star & Share
-
-If **Maiyulao CAD** saved you from installing a 5 GB CAD suite or helped your AI Agent read its first real `.dwg` blueprint without hallucinating, please drop a **Star ⭐** on GitHub and share it with your fellow engineers & AI builders!
-
-- **License**: [MIT License](./LICENSE) (free for commercial & private on-prem use)
-- **Release History**: [CHANGELOG.md](./CHANGELOG.md)
-- **Community / QQ Group (中文交流群)**: `450053762`
-
-<!-- mcp-name: io.github.daugf2527/maiyulao-cad -->
-
-## Acknowledgements
-
-Thanks to the [LINUX DO](https://linux.do) community for feedback and support.
 

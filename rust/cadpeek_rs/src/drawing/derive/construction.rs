@@ -1,7 +1,12 @@
 //! Group placements and two-line corners, working only on native XY sources.
-use super::{coords, insert, line, point, replace, segment, target, Batch, Point};
-use crate::expander::as_insert_mut;
-use acadrust::{entities::Arc, types::Transform, CadDocument, EntityType, Handle};
+use super::super::geometry::{crossing, translated};
+use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
+use crate::{decode_ctx::DocDecodeCtx, expander::as_insert_mut, geometry_core::TextSource};
+use acadrust::{
+    entities::{Arc, MirrorOptions, TextHorizontalAlignment, TextVerticalAlignment},
+    types::Transform,
+    CadDocument, EntityType, Handle,
+};
 use kurbo::{Line, Point as P, Vec2};
 use std::collections::HashSet;
 
@@ -19,9 +24,15 @@ fn weight(doc: &CadDocument, batch: &Batch, e: &EntityType) -> Result<usize, Str
             .ok_or("missing block definition".into());
     }
     match e {
-        EntityType::Line(_) | EntityType::Circle(_) | EntityType::Arc(_) => Ok(1),
+        EntityType::Line(_)
+        | EntityType::Circle(_)
+        | EntityType::Arc(_)
+        | EntityType::Text(_)
+        | EntityType::MText(_) => Ok(1),
         EntityType::LwPolyline(p) => Ok(p.vertices.len()),
-        _ => Err("placement requires LINE, ARC, CIRCLE, LWPOLYLINE or static INSERT".into()),
+        _ => Err(
+            "placement requires LINE, ARC, CIRCLE, LWPOLYLINE, TEXT, MTEXT or static INSERT".into(),
+        ),
     }
 }
 
@@ -34,10 +45,11 @@ pub(super) fn array(
     [dx, dy]: Point,
 ) -> Result<Vec<Handle>, String> {
     let n = rows.saturating_mul(cols);
-    if !(2..=50000).contains(&n) || (rows > 1 && dy == 0.) || (cols > 1 && dx == 0.) {
-        return Err(
-            "array requires 2..50000 cells and nonzero spacing on each repeated axis".into(),
-        );
+    let max_entities = super::super::MAX_DRAWING_ENTITIES;
+    if !(2..=max_entities).contains(&n) || (rows > 1 && dy == 0.) || (cols > 1 && dx == 0.) {
+        return Err(format!(
+            "array requires 2..{max_entities} cells and nonzero spacing on each repeated axis"
+        ));
     }
     let source = super::super::attributes::placement(doc, h)?.clone();
     batch.reserve(n - 1, weight(doc, batch, &source)?)?;
@@ -52,6 +64,8 @@ pub(super) fn array(
         if let Some(ins) = as_insert_mut(&mut copy) {
             // A translation must not decompose the signed scale or rotation.
             ins.insert_point = ins.insert_point + offset;
+            let moved = Transform::from_translation(offset);
+            ins.common.extended_data.apply_transform(&moved);
             for a in &mut ins.attributes {
                 a.insertion_point = a.insertion_point + offset;
                 if a.horizontal_alignment.to_value() != 0 || a.vertical_alignment.to_value() != 0 {
@@ -66,7 +80,35 @@ pub(super) fn array(
         }
         out.push(insert(doc, copy)?);
     }
+    batch.record_lineage(Op::Array, &[h], &out[1..]);
     Ok(out)
+}
+
+/// The width of the box `query` reports, its value decoded with the font of its style.
+/// Readable text moves by it when its start and end swap.
+fn text_width(e: &EntityType, source: TextSource<'_>) -> Option<f64> {
+    let EntityType::Text(text) = e else {
+        return None;
+    };
+    let [a, b, ..] = crate::geometry_core::text_corners_2d(text, source)?;
+    Some((b.0 - a.0).hypot(b.1 - a.1))
+}
+
+/// Left-aligned text with a top, middle or bottom anchor hangs from the alignment point. The
+/// pinned reader moves only the insertion point by the width, so move the anchor along with it.
+fn keep_left_anchor(source: &EntityType, image: &mut EntityType, transform: &Transform) {
+    let (EntityType::Text(old), EntityType::Text(new)) = (source, image) else {
+        return;
+    };
+    if new.horizontal_alignment != TextHorizontalAlignment::Left
+        || new.vertical_alignment == TextVerticalAlignment::Baseline
+    {
+        return;
+    }
+    let shift = new.insertion_point - transform.apply(old.insertion_point);
+    if let Some(anchor) = old.alignment_point {
+        new.alignment_point = Some(transform.apply(anchor) + shift);
+    }
 }
 
 pub(super) fn mirror(
@@ -87,12 +129,29 @@ pub(super) fn mirror(
     if transform.is_identity() {
         return Err("invalid mirror axis".into());
     }
+    let ctx = DocDecodeCtx::from_doc(doc, None);
+    let mirror_text = doc.header.mirror_text;
     let mut out = Vec::with_capacity(ids.len());
-    for h in ids {
+    for &h in &ids {
         let source = super::super::attributes::placement(doc, h)?;
         let cost = weight(doc, batch, source)?;
         let mut image = source.clone();
-        image.apply_mirror(&transform);
+        let styled = TextSource { doc: &*doc, decode: &ctx };
+        let options = MirrorOptions {
+            mirror_text,
+            text_width: text_width(source, styled),
+            ..MirrorOptions::default()
+        };
+        // An INSERT would hand its one width to every ATTRIB; each moves by its own.
+        let attributes = as_insert_mut(&mut image).map(|ins| std::mem::take(&mut ins.attributes));
+        image.apply_mirror_with_options(&transform, options);
+        keep_left_anchor(source, &mut image, &transform);
+        if let (Some(mut attributes), Some(ins)) = (attributes, as_insert_mut(&mut image)) {
+            for a in &mut attributes {
+                super::super::attributes::mirror_attribute(a, &transform, mirror_text, styled);
+            }
+            ins.attributes = attributes;
+        }
         if keep {
             batch.reserve(1, cost)?;
             out.push(insert(doc, image)?);
@@ -100,6 +159,11 @@ pub(super) fn mirror(
             replace(doc, h, image)?;
             batch.modified.insert(h);
             out.push(h);
+        }
+    }
+    if keep {
+        for (source, &image) in ids.into_iter().zip(&out) {
+            batch.record_lineage(Op::Mirror, &[source], &[image]);
         }
     }
     Ok(out)
@@ -122,20 +186,23 @@ fn ray(l: Line, vertex: P, pick: Option<Point>) -> Result<(Vec2, bool), String> 
     Ok(if side > 0. { (u, true) } else { (-u, false) })
 }
 
+pub(super) struct CornerOpts<'a> {
+    pub(super) picks: Option<[Point; 2]>,
+    pub(super) radius: f64,
+    pub(super) bevel: Option<f64>,
+    pub(super) layer: Option<&'a str>,
+}
+
 pub(super) fn corner(
     doc: &mut CadDocument,
     batch: &mut Batch,
     ids: [Handle; 2],
-    picks: Option<[Point; 2]>,
-    radius: f64,
-    bevel: Option<f64>,
+    opts: CornerOpts<'_>,
 ) -> Result<Option<Handle>, String> {
+    let CornerOpts { picks, radius, bevel, layer } = opts;
     let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
     let lines = [line(sources[0])?, line(sources[1])?];
-    let vertex = lines[0]
-        .crossing_point(lines[1])
-        .filter(|p| p.is_finite())
-        .ok_or("no unique corner")?;
+    let vertex = crossing(lines[0], lines[1]).ok_or("no unique corner")?;
     let (u, first) = ray(lines[0], vertex, picks.map(|p| p[0]))?;
     let (v, second) = ray(lines[1], vertex, picks.map(|p| p[1]))?;
     let cross = u.cross(v);
@@ -148,7 +215,16 @@ pub(super) fn corner(
     let mut connector = None;
     let mut ends = [vertex; 2];
     if radius > 0. {
-        if sources[0].common().layer != sources[1].common().layer
+        let target_layer = if let Some(name) = layer {
+            let l = doc
+                .layers
+                .get(name)
+                .ok_or_else(|| format!("unknown layer {name}"))?;
+            Some(l.name.clone())
+        } else {
+            None
+        };
+        if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
             || sources
                 .iter()
                 .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
@@ -164,10 +240,7 @@ pub(super) fn corner(
             // the tangent points without approximating the arc with chords.
             let a = u.turn_90() * (radius * cross.signum());
             let b = v.turn_90() * (-radius * cross.signum());
-            let offset = |l: Line, n: Vec2| Line::new(l.p0 + n, l.p1 + n);
-            let center = offset(lines[0], a)
-                .crossing_point(offset(lines[1], b))
-                .filter(|p| p.is_finite())
+            let center = crossing(translated(lines[0], a), translated(lines[1], b))
                 .ok_or("unrepresentable fillet center")?;
             ends = [center - a, center - b];
             let mut angles =
@@ -183,6 +256,12 @@ pub(super) fn corner(
             ))
         };
         *shape.common_mut() = sources[0].common().clone();
+        if let Some(name) = target_layer {
+            shape.common_mut().layer = name;
+            shape.common_mut().layer_handle = None;
+        }
+        // A connector is not a copy of either line, so it does not take the data of one of them.
+        shape.common_mut().extended_data = Default::default();
         connector = Some(shape);
     }
     let mut parts = Vec::new();

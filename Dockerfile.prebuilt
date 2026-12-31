@@ -1,0 +1,22 @@
+# Fast runtime-only Docker image reusing verified GitHub Release Linux binaries (glibc <= 2.35).
+# Local source builds continue to use ./Dockerfile.
+FROM debian:bookworm-slim AS runtime
+
+LABEL io.modelcontextprotocol.server.name="io.github.daugf2527/maiyulao-cad"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      fonts-noto-cjk \
+      fontconfig \
+    && fc-cache -f \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY prebuilt/maiyulao-cad /usr/local/bin/maiyulao-cad
+RUN chmod 0755 /usr/local/bin/maiyulao-cad \
+    && ln -sf /usr/local/bin/maiyulao-cad /usr/local/bin/cadpeek-rs \
+    && maiyulao-cad --version \
+    && maiyulao-cad doctor --json
+
+WORKDIR /work
+ENTRYPOINT ["maiyulao-cad"]
+CMD ["--help"]

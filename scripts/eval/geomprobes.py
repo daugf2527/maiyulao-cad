@@ -36,7 +36,7 @@ def areas_case(name, shapes, expected, off=(0, 0)):
     return {"case": name, "offset": off, "expected_net": expected, **got, "ok": ok}
 
 
-def pdf_ink(pdf, crop=None):
+def pdf_ink(pdf):
     from PIL import Image
     try:
         import pymupdf  # PyMuPDF: zero external binary dependency, works on CI without poppler-utils

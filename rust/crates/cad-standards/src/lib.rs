@@ -61,6 +61,26 @@ impl From<regex::Error> for StandardsError {
     }
 }
 
+/// Largest `.toml` rule pack or `.las` layer state file read into memory.
+pub(crate) const MAX_SIDE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read `path` into memory, failing with `FileTooLarge` instead of buffering more than
+/// [`MAX_SIDE_FILE_BYTES`].
+pub(crate) fn read_side_file(path: &std::path::Path) -> Result<Vec<u8>, StandardsError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MAX_SIDE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SIDE_FILE_BYTES {
+        return Err(StandardsError::Io(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            format!("{} exceeds {} MiB", path.display(), MAX_SIDE_FILE_BYTES >> 20),
+        )));
+    }
+    Ok(bytes)
+}
+
 pub use dst_sheet_set::{
     read_dst_bytes, read_dst_database, read_dst_file, sheet_set_database_to_tree, SheetNode,
     SheetSetTree, SubsetNode,
@@ -78,3 +98,27 @@ pub use las_layer_state::{
     serialize_las, validate_document_against_layer_state, LayerStateDiffItem, LayerStateLayerInfo,
     LayerStateSummary, LayerStateValidationReport,
 };
+
+#[cfg(test)]
+mod side_file_tests {
+    use super::*;
+
+    #[test]
+    fn read_side_file_rejects_files_over_the_limit() {
+        let dir = std::env::temp_dir()
+            .join(format!("cad_standards_side_file_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("small.toml");
+        std::fs::write(&small, b"name = \"x\"").unwrap();
+        assert_eq!(read_side_file(&small).unwrap(), b"name = \"x\"");
+
+        let big = dir.join("big.las");
+        std::fs::File::create(&big).unwrap().set_len(MAX_SIDE_FILE_BYTES + 1).unwrap();
+        match read_side_file(&big) {
+            Err(StandardsError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::FileTooLarge),
+            other => panic!("expected FileTooLarge, got {other:?}"),
+        }
+        assert!(matches!(read_las_file(&big), Err(StandardsError::Io(_))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

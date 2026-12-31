@@ -4,7 +4,7 @@ use super::{
     batch::{handle, hex, Batch},
     parameters,
     path::Path,
-    snap::{coords, xy},
+    geometry::{coords, xy},
 };
 use acadrust::{CadDocument, EntityType, Handle};
 use kurbo::{Point, Vec2};

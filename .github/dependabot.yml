@@ -1,0 +1,51 @@
+version: 2
+updates:
+  # `/rust/cadpeek_rs` is the Cargo workspace root covering all 13 workspace members;
+  # `geo-compat` and `rstar-compat` are local `[patch.crates-io]` shim crates.
+  - package-ecosystem: "cargo"
+    directory: "/rust/cadpeek_rs"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      rust-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "npm"
+    directory: "/npm"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "npm"
+    directory: "/web"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      web-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    ignore:
+      # dtolnay/rust-toolchain tags select rustc toolchain versions (e.g. @1.98.0),
+      # not action semver releases; Dependabot otherwise proposes nonexistent rustc tags.
+      - dependency-name: "dtolnay/rust-toolchain"

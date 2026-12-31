@@ -6,12 +6,13 @@
 //! `.ctb` plot-style support, SHX + CJK TTF text, dense-GIS label de-confliction,
 //! clipped vector hatches, embedded `RasterImage`s, and adaptive JPEG compression.
 
+pub use crate::render_vello::RenderBackend;
 use crate::ctb::CtbMap;
 use crate::rich_ir::{
     build_rich_scene_ir_prepared_with_font, PreparedLayout, ResolvedColor, RichBuildOptions, RichFillRule,
-    RichPrimitive, RichSceneIR, StyleEntry,
+    GradientFillMeta, RichPrimitive, RichSceneIR, StyleEntry,
 };
-use crate::{rot_xy, ProbeInfo};
+use crate::rot_xy;
 use acadrust::{CadDocument, Color, Handle};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
@@ -32,14 +33,13 @@ struct CachedFont {
     source: String,
     requested_face: u32,
     version: Option<crate::cache_version::FileVersion>,
+    bytes: usize,
     font: Arc<Font>,
 }
 
 static FONT_CACHE: OnceLock<Mutex<Vec<CachedFont>>> = OnceLock::new();
 static FONT_BUILD_LOCKS: crate::cache_version::KeyLocks = crate::cache_version::KeyLocks::new();
 static FONT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(target_os = "linux")]
-static FC_MATCH_ZH_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 #[derive(Serialize, Clone, Default, Debug)]
 pub struct MissingGlyphsReport {
@@ -47,6 +47,25 @@ pub struct MissingGlyphsReport {
     pub unique_chars: usize,
     pub samples: Vec<String>,
     pub font_used: Option<String>,
+    /// Human-actionable remediation hint (install/pass a covering font).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+    /// True when some missing chars are dropped inside SHX-stroke layout — passing
+    /// a TTF cannot recover those; only the real SHX font files can.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shx_dropped: bool,
+}
+
+pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
+    "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
+
+pub(crate) const MISSING_GLYPHS_REMEDIATION_SHX: &str =
+    "some characters are dropped inside SHX-stroke layout which TTF substitution cannot reach: provide the referenced .shx font files in the drawing directory (or fonts or shx subfolder), via --shx-dir, or MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR (and/or pass --font for non-SHX text)";
+
+pub(crate) fn missing_glyphs_degraded_reason(mg: &MissingGlyphsReport) -> String {
+    format!("missing_font_glyphs({}chars x{})", mg.unique_chars, mg.count)
 }
 
 pub(crate) fn merge_missing_glyphs(
@@ -55,11 +74,13 @@ pub(crate) fn merge_missing_glyphs(
     let mut total_count = 0usize;
     let mut uniq: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut font_used: Option<String> = None;
+    let mut shx_dropped_any = false;
     for r in reports {
         if r.count == 0 {
             continue;
         }
         total_count += r.count;
+        shx_dropped_any |= r.shx_dropped;
         if font_used.is_none() {
             font_used = r.font_used;
         }
@@ -77,30 +98,102 @@ pub(crate) fn merge_missing_glyphs(
         unique_chars,
         samples,
         font_used,
+        remediation: Some(
+            if shx_dropped_any {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped: shx_dropped_any,
     })
+}
+
+pub(crate) fn load_fallback_fonts(exclude_source: Option<&str>) -> Vec<Arc<Font>> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuMathTeXGyre.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/PingFang.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\arial.ttf",
+    ];
+    let mut out: Vec<Arc<Font>> = Vec::new();
+    for path in CANDIDATES {
+        if out.len() >= 4 {
+            break;
+        }
+        if exclude_source.is_some_and(|ex| ex == *path) {
+            continue;
+        }
+        if let Some((f, used)) = load_font_with_source(Some(path)) {
+            if exclude_source.is_some_and(|ex| ex == used) {
+                continue;
+            }
+            if !out.iter().any(|prev| Arc::ptr_eq(prev, &f)) {
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 pub(crate) fn scan_ir_missing_glyphs(
     ir: &RichSceneIR,
     font: Option<&Font>,
     font_source: Option<&str>,
+    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+    raster_cull: Option<(f64, f64)>,
 ) -> Option<MissingGlyphsReport> {
+    let fallbacks = load_fallback_fonts(font_source);
+    let ttf_cov = |ch: char| {
+        font.is_some_and(|f| f.lookup_glyph_index(ch) != 0)
+            || fallbacks.iter().any(|f| f.lookup_glyph_index(ch) != 0)
+    };
     let mut total_missing = 0usize;
+    let mut shx_dropped = false;
     let mut uniq: std::collections::BTreeSet<char> = std::collections::BTreeSet::new();
     for prim in &ir.primitives {
         if let RichPrimitive::PositionedText(d) = prim {
-            let text = &d.text;
-            for ch in text.chars() {
+            if let Some((px_scale, min_px)) = raster_cull {
+                let px_h = d.height_world.abs()
+                    * px_scale
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT;
+                if px_h < min_px {
+                    continue;
+                }
+            }
+            let shx_cov = |ch: char| {
+                shx_reg.is_some_and(|reg| {
+                    let has_glyph = |name: &str| {
+                        !name.is_empty()
+                            && reg
+                                .get(name)
+                                .and_then(|f| f.encode_char(ch).and_then(|c| f.decode_glyph(c, 1.0, 1.0)))
+                                .is_some()
+                    };
+                    has_glyph(&d.primary_font) || has_glyph(&d.big_font)
+                })
+            };
+            let any_shx = shx_reg.is_some()
+                && d.text
+                    .chars()
+                    .any(|ch| !ch.is_whitespace() && !ch.is_control() && shx_cov(ch));
+            for ch in d.text.chars() {
                 if ch.is_whitespace() || ch.is_control() {
                     continue;
                 }
-                let missing = match font {
-                    Some(f) => f.lookup_glyph_index(ch) == 0,
-                    None => true,
-                };
+                let missing = !((any_shx && shx_cov(ch)) || ttf_cov(ch));
                 if missing {
                     total_missing += 1;
                     uniq.insert(ch);
+                    if any_shx {
+                        shx_dropped = true;
+                    }
                 }
             }
         }
@@ -115,14 +208,17 @@ pub(crate) fn scan_ir_missing_glyphs(
         unique_chars,
         samples,
         font_used: font_source.map(String::from),
+        remediation: Some(
+            if shx_dropped {
+                MISSING_GLYPHS_REMEDIATION_SHX
+            } else {
+                MISSING_GLYPHS_REMEDIATION
+            }
+            .to_string(),
+        ),
+        shx_dropped,
     })
 }
-
-const MAX_FONT_CACHE_ENTRIES: usize = 4;
-const MAX_SHX_CACHE_ENTRIES: usize = 8;
-
-static SHX_REGISTRY_CACHE: OnceLock<Mutex<Vec<(String, Arc<crate::shx_font::ShxFontRegistry>)>>> =
-    OnceLock::new();
 
 fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     m.lock().unwrap_or_else(|e| {
@@ -132,50 +228,19 @@ fn lock_vec_cache<T>(m: &Mutex<Vec<T>>) -> std::sync::MutexGuard<'_, Vec<T>> {
     })
 }
 
-pub(crate) fn cached_shx_registry(extra_dir: Option<&Path>) -> Arc<crate::shx_font::ShxFontRegistry> {
-    let env_key = std::env::var("CADPEEK_SHX_DIR").unwrap_or_default();
-    let extra_key = extra_dir
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let cache_key = format!("{env_key}|{extra_key}");
-    let map = SHX_REGISTRY_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut guard = lock_vec_cache(map);
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            let entry = guard.remove(pos);
-            let out = Arc::clone(&entry.1);
-            guard.push(entry);
-            return out;
-        }
-    }
-    let reg = Arc::new(match extra_dir {
-        Some(dir) => crate::shx_font::ShxFontRegistry::with_dirs([dir]),
-        None => crate::shx_font::ShxFontRegistry::new(),
-    });
-    let evicted = {
-        let mut guard = lock_vec_cache(map);
-        let mut ev = Vec::new();
-        if let Some(pos) = guard.iter().position(|(k, _)| k == &cache_key) {
-            ev.push(guard.remove(pos));
-        }
-        while guard.len() >= MAX_SHX_CACHE_ENTRIES {
-            ev.push(guard.remove(0));
-        }
-        guard.push((cache_key, Arc::clone(&reg)));
-        ev
-    };
-    drop(evicted);
-    reg
-}
+#[cfg(test)]
+pub(crate) use cad_shx::cached_shx_registry;
+pub(crate) use cad_shx::cached_shx_registry_for_drawing;
 
 pub(crate) fn build_text_style_font_map(doc: &CadDocument) -> HashMap<String, (String, String)> {
-    let mut m = HashMap::with_capacity(doc.text_styles.len());
+    let mut m = HashMap::with_capacity(doc.text_styles.len() + 1);
     for ts in doc.text_styles.iter() {
         m.insert(
             ts.name.to_ascii_lowercase(),
             (ts.font_file.clone(), ts.big_font_file.clone()),
         );
     }
+    crate::text_decode::alias_empty_text_style_to_standard(&mut m);
     m
 }
 
@@ -190,22 +255,35 @@ pub(crate) fn clear_typeface_cache() {
         std::mem::take(&mut *g)
     };
     drop(dropped_fonts);
+    lock_font_misses(&FONTS_WITHOUT_CJK).clear();
 }
 
 pub fn clear_font_caches() {
     clear_typeface_cache();
-    let mut dropped_shx = Vec::new();
-    if let Some(m) = SHX_REGISTRY_CACHE.get() {
-        let mut g = lock_vec_cache(m);
-        dropped_shx = std::mem::take(&mut *g);
-    }
-    drop(dropped_shx);
+    cad_shx::clear_shx_registry_cache();
 }
 
-pub fn load_cached_doc(path: &Path) -> Result<(Arc<CadDocument>, ProbeInfo, bool), String> {
-    let key_path = path.to_string_lossy();
-    let (cached, hit) = crate::load_cad_doc_cached_with_hit(&key_path)?;
-    Ok((Arc::clone(&cached.doc), cached.probe.clone(), hit))
+pub use crate::doc_loader::load_cached_doc;
+
+fn font_cache_limits() -> cad_shx::CacheLimits {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    cad_shx::CacheLimits { max_entries: cfg.font_cache_entries, max_bytes: cfg.font_cache_bytes() }
+}
+
+/// Insert `entry` as the newest one, returning the entries it replaced or pushed out.
+fn insert_cached_font(
+    cache: &mut Vec<CachedFont>,
+    entry: CachedFont,
+    limits: &cad_shx::CacheLimits,
+) -> Vec<CachedFont> {
+    let replaced = cache
+        .iter()
+        .position(|e| e.source == entry.source && e.requested_face == entry.requested_face)
+        .map(|pos| cache.remove(pos));
+    cache.push(entry);
+    let mut evicted = limits.evict_oldest(cache, |e| e.bytes);
+    evicted.extend(replaced);
+    evicted
 }
 
 pub(crate) fn load_font_with_source_checked(
@@ -231,7 +309,10 @@ pub(crate) fn load_font_with_source_checked(
 
 pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font>, String)> {
     use crate::cache_version::{FileVersion, MAX_LOAD_ATTEMPTS};
-    let cache = FONT_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let cache = FONT_CACHE.get_or_init(|| {
+        crate::ensure_cache_eviction_hooks_registered();
+        Mutex::new(Vec::new())
+    });
     // Resolve again so a newly installed, higher-priority font replaces a fallback.
     for _ in 0..MAX_LOAD_ATTEMPTS {
         let source = select_font_source(font_path)?;
@@ -265,21 +346,23 @@ pub(crate) fn load_font_with_source(font_path: Option<&str>) -> Option<(Arc<Font
         if version.is_some_and(|v| !v.unchanged(path)) {
             continue;
         }
-        let font = Arc::new(Font::from_bytes(bytes, source.index)?);
+        let font_bytes = bytes.len();
+        // `LazyFont::from_bytes` falls back to face 0 internally without cloning the TTC buffer.
+        let font = Font::from_bytes(bytes, source.index).map(Arc::new)?;
+        let limits = font_cache_limits();
         let evicted = {
             let mut g = lock_vec_cache(cache);
             if FONT_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != generation {
                 return Some((font, source.path));
             }
-            let pos = g.iter().position(matches).or_else(|| (g.len() >= MAX_FONT_CACHE_ENTRIES).then_some(0));
-            let evicted = pos.map(|pos| g.remove(pos));
-            g.push(CachedFont {
+            let entry = CachedFont {
                 source: source.path.clone(),
                 requested_face: source.index,
                 version,
+                bytes: font_bytes,
                 font: Arc::clone(&font),
-            });
-            evicted
+            };
+            insert_cached_font(&mut g, entry, &limits)
         };
         drop(evicted);
         return Some((font, source.path));
@@ -310,11 +393,15 @@ fn rel_lum(r: u8, g: u8, b: u8) -> f64 {
 /// (ACI 8/9/250..254 & neutral RGB grays) and true chromatic hues, only gently toning
 /// unreadable near-white or neon yellow/cyan strokes so hairlines stay authentically light.
 fn light_stroke_adjust(rgb: (u8, u8, u8), aci_opt: Option<u8>) -> (u8, u8, u8) {
+    // WCAG 2.1 §1.4.11 non-text contrast (>= 3.0:1 against white paper L = 1.0).
+    const WCAG_LIGHT_CONTRAST: f64 = 3.0;
     if let Some(aci) = aci_opt {
         match aci {
+            // ACI 2 yellow -> warm CAD gold (3.04:1 on white) instead of muddy dark olive.
+            2 => return (184, 134, 11),
             7 | 255 => return (22, 27, 34),
-            8 => return (128, 128, 128),
-            9 => return (168, 168, 168),
+            8 => return (108, 108, 108),
+            9 => return (142, 142, 142),
             250 => return (58, 58, 58),
             251 => return (96, 96, 96),
             252 => return (136, 136, 136),
@@ -330,27 +417,27 @@ fn light_stroke_adjust(rgb: (u8, u8, u8), aci_opt: Option<u8>) -> (u8, u8, u8) {
         if min_c >= 242 {
             return (22, 27, 34);
         }
-        if lum > 0.72 {
-            let f = 0.82;
+        if lum > 0.55 {
+            let f = 0.72;
             return (
-                ((rgb.0 as f64) * f).round().clamp(0.0, 210.0) as u8,
-                ((rgb.1 as f64) * f).round().clamp(0.0, 210.0) as u8,
-                ((rgb.2 as f64) * f).round().clamp(0.0, 210.0) as u8,
+                ((rgb.0 as f64) * f).round().clamp(0.0, 175.0) as u8,
+                ((rgb.1 as f64) * f).round().clamp(0.0, 175.0) as u8,
+                ((rgb.2 as f64) * f).round().clamp(0.0, 175.0) as u8,
             );
         }
         return rgb;
     }
-    if lum <= 0.62 {
+    if (1.05 / (lum + 0.05)) >= WCAG_LIGHT_CONTRAST {
         return rgb;
     }
     let mut lo = 0.0f64;
     let mut hi = 1.0f64;
-    for _ in 0..8 {
+    for _ in 0..10 {
         let mid = 0.5 * (lo + hi);
         let r = ((rgb.0 as f64) * mid).round() as u8;
         let g = ((rgb.1 as f64) * mid).round() as u8;
         let b = ((rgb.2 as f64) * mid).round() as u8;
-        if rel_lum(r, g, b) <= 0.56 {
+        if (1.05 / (rel_lum(r, g, b) + 0.05)) >= WCAG_LIGHT_CONTRAST {
             lo = mid;
         } else {
             hi = mid;
@@ -399,57 +486,117 @@ fn wcag_brighten(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     )
 }
 
-#[cfg(target_os = "linux")]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    let cell = FC_MATCH_ZH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(cached) = cell.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return Some(cached);
+/// Font directories to scan, user directories first (XDG precedence).
+fn font_scan_roots(cfg: &cad_runtime::runtime_config::RuntimeConfig) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = cfg.xdg_data_home.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(xdg).join("fonts"));
     }
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    if let Some(home) = cfg.home_dir.as_deref().filter(|v| !v.is_empty()) {
+        roots.push(Path::new(home).join(".local/share/fonts"));
+        roots.push(Path::new(home).join(".fonts"));
+    }
+    roots.push(PathBuf::from("/usr/local/share/fonts"));
+    roots.push(PathBuf::from("/usr/share/fonts"));
+    roots
+}
 
-    let mut child = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}\n", ":lang=zh"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout.by_ref().take(4096).read_to_string(&mut buf);
-        let _ = tx.send(buf);
+/// List the TrueType/OpenType fonts under `roots`, most likely CJK text font first.
+///
+/// File names only order the result; callers must verify glyph coverage.
+pub fn discover_fonts_in_dirs(roots: &[PathBuf]) -> Vec<String> {
+    const CJK_HINTS: [&str; 15] = [
+        "notosanscjk",
+        "notoserifcjk",
+        "notosanssc",
+        "sourcehansans",
+        "sourcehanserif",
+        "wqy",
+        "msyh",
+        "simhei",
+        "simsun",
+        "pingfang",
+        "uming",
+        "ukai",
+        "fangsong",
+        "kaiti",
+        "droidsansfallback",
+    ];
+    let mut fonts: Vec<String> = roots.iter().flat_map(|root| list_font_files(root)).collect();
+    // Stable sort: equal keys keep root precedence, then shallow-first order.
+    fonts.sort_by_cached_key(|path| {
+        let stem = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let hint = CJK_HINTS.iter().position(|h| stem.contains(h)).unwrap_or(CJK_HINTS.len());
+        // Without this, `-Black`/`-Bold` sort ahead of the regular weight.
+        let is_regular = stem.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "regular");
+        (hint, !is_regular)
     });
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let status = loop {
-        if let Ok(Some(st)) = child.try_wait() {
-            break st;
+    fonts
+}
+
+/// Breadth-first listing of the font files under one root.
+///
+/// The entry budget is per root so a large system directory cannot starve the others.
+/// Directories are tracked by canonical path, so symlink cycles are entered only once.
+fn list_font_files(root: &Path) -> Vec<String> {
+    const MAX_DEPTH: usize = 3;
+    const MAX_ENTRIES: usize = 4096;
+    let mut fonts = Vec::new();
+    let mut remaining = MAX_ENTRIES;
+    let mut seen = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), 0usize)]);
+    while let Some((dir, depth)) = queue.pop_front().filter(|_| remaining > 0) {
+        if !fs::canonicalize(&dir).is_ok_and(|real| seen.insert(real)) {
+            continue;
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> =
+            entries.take(remaining).filter_map(|e| e.ok().map(|e| e.path())).collect();
+        remaining -= paths.len();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                if depth < MAX_DEPTH {
+                    queue.push_back((path, depth + 1));
+                }
+                continue;
+            }
+            let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+                ["ttc", "ttf", "otf"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+            });
+            if let Some(path) = path.to_str().filter(|_| is_font) {
+                fonts.push(path.to_string());
+            }
         }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    if !status.success() {
-        return None;
     }
-    let raw = rx.recv_timeout(Duration::from_millis(200)).ok()?;
-    let p = raw.trim().to_string();
-    let found = (!p.is_empty() && Path::new(&p).is_file()).then_some(p)?;
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(found.clone());
-    Some(found)
+    fonts
 }
 
-#[cfg(not(target_os = "linux"))]
-fn discover_linux_cjk_font_via_fc_match() -> Option<String> {
-    None
+/// Face index 2 (Simplified Chinese) only applies to TrueType collections;
+/// a single-face .otf/.ttf has exactly one face at index 0, and requesting
+/// index 2 makes the font loader reject the file entirely (losing all CJK glyphs).
+fn cjk_face_index_for_path(path: &str) -> u32 {
+    let is_collection = path
+        .rsplit('.')
+        .next()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttc"));
+    if is_collection && path.contains("NotoSansCJK") {
+        2
+    } else {
+        0
+    }
 }
 
+/// Largest font file that is read into memory.
+const MAX_FONT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone)]
 struct FontSource {
     path: String,
     index: u32,
@@ -457,21 +604,118 @@ struct FontSource {
 }
 
 impl FontSource {
+    /// `None` for a file that [`Self::read`] would reject, so that selection moves on to the
+    /// next candidate instead of ending with no font at all.
     fn file(path: String) -> Option<Self> {
         let metadata = fs::metadata(&path).ok()?;
-        if !metadata.is_file() || metadata.len() == 0 || fs::File::open(&path).is_err() {
+        let size_ok = (1..=MAX_FONT_FILE_BYTES).contains(&metadata.len());
+        if !metadata.is_file() || !size_ok || fs::File::open(&path).is_err() {
             return None;
         }
-        let index = if path.contains("NotoSansCJK") { 2 } else { 0 };
+        let index = cjk_face_index_for_path(&path);
         Some(Self { path, index, embedded: None })
     }
 
     fn read(&self) -> Option<Vec<u8>> {
-        match self.embedded {
-            Some(data) => Some(data.to_vec()),
-            None => fs::read(&self.path).ok(),
+        if let Some(data) = self.embedded {
+            return Some(data.to_vec());
         }
+        use std::io::Read;
+        let file = fs::File::open(&self.path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_FONT_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > MAX_FONT_FILE_BYTES {
+            return None;
+        }
+        Some(buf)
     }
+
+    /// Whether the font parses and maps `ch` to a real glyph; `Err` if it cannot be read.
+    ///
+    /// Reads the few tables this needs instead of mapping the file: a mapped font that is
+    /// truncated during the scan raises `SIGBUS`, which `catch_unwind` cannot stop.
+    fn probe_char(&self, ch: char) -> std::io::Result<bool> {
+        if let Some(data) = self.embedded {
+            return Ok(Font::bytes_map_char_at(data, self.index, ch));
+        }
+        Font::reader_maps_char_at(&mut fs::File::open(&self.path)?, self.index, ch)
+    }
+
+    fn maps_char(&self, ch: char) -> bool {
+        self.probe_char(ch).unwrap_or(false)
+    }
+
+    fn probe_cjk(&self) -> std::io::Result<bool> {
+        self.probe_char('中')
+    }
+
+    fn covers_cjk(&self) -> bool {
+        self.probe_cjk().unwrap_or(false)
+    }
+}
+
+/// Metadata that changes when a font file is replaced, rewritten or made readable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FontStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl FontStamp {
+    fn read(path: &str) -> Option<Self> {
+        let m = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            size: m.len(),
+            modified: m.modified().ok(),
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
+type FontMisses = std::collections::BTreeMap<String, FontStamp>;
+
+/// Scanned font files known not to cover CJK, so that a machine without a Chinese font does
+/// not open and parse every installed font again each time a font is selected.
+static FONTS_WITHOUT_CJK: Mutex<FontMisses> = Mutex::new(FontMisses::new());
+
+fn lock_font_misses(misses: &Mutex<FontMisses>) -> std::sync::MutexGuard<'_, FontMisses> {
+    misses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// First of `scanned` for which `probe` finds CJK coverage, skipping the files in `misses`
+/// that have not changed since. A file that could not be read is probed again next time.
+fn first_cjk_font(
+    scanned: &[String],
+    misses: &Mutex<FontMisses>,
+    probe: impl Fn(&FontSource) -> std::io::Result<bool>,
+) -> Option<FontSource> {
+    // One full scan: five roots of at most 4096 entries each.
+    const MAX_MISSES: usize = 5 * 4096;
+    scanned.iter().find_map(|path| {
+        // Taken before probing: a file still being written then differs on the next call.
+        let stamp = FontStamp::read(path)?;
+        if lock_font_misses(misses).get(path) == Some(&stamp) {
+            return None;
+        }
+        let source = FontSource::file(path.clone())?;
+        match probe(&source) {
+            Ok(true) => return Some(source),
+            Ok(false) => {
+                let mut known = lock_font_misses(misses);
+                if known.len() >= MAX_MISSES {
+                    known.clear();
+                }
+                known.insert(path.clone(), stamp);
+            }
+            Err(_) => {}
+        }
+        None
+    })
 }
 
 pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, u32, String)> {
@@ -480,18 +724,29 @@ pub fn load_font_bytes_with_source(font_path: Option<&str>) -> Option<(Vec<u8>, 
 }
 
 fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
-    let mut candidates: Vec<String> = Vec::with_capacity(28);
+    select_font_source_traced(font_path).map(|(source, _)| source)
+}
+
+/// Same selection as [`select_font_source`], also returning where the chosen font came from:
+/// `explicit`, `env:MAIYULAO_CAD_FONT`, `env:CADPEEK_CJK_FONT`, `system`, `scanned`,
+/// `embedded` or `latin-fallback`.
+fn select_font_source_traced(
+    font_path: Option<&str>,
+) -> Option<(FontSource, &'static str)> {
+    let cfg = cad_runtime::runtime_config::RuntimeConfig::from_env();
+    let mut candidates: Vec<(String, &'static str)> = Vec::with_capacity(28);
     if let Some(p) = font_path {
         if !p.is_empty() {
-            candidates.push(p.to_string());
+            candidates.push((p.to_string(), "explicit"));
         }
     }
-    for env_k in ["MAIYULAO_CAD_FONT", "CADPEEK_CJK_FONT"] {
-        if let Ok(v) = std::env::var(env_k) {
-            if !v.is_empty() {
-                candidates.push(v);
-            }
-        }
+    for (p, key) in cfg.font_paths.iter().zip(cfg.font_path_sources.iter()) {
+        let origin = if *key == "MAIYULAO_CAD_FONT" {
+            "env:MAIYULAO_CAD_FONT"
+        } else {
+            "env:CADPEEK_CJK_FONT"
+        };
+        candidates.push((p.clone(), origin));
     }
     for p in [
         // Linux
@@ -518,13 +773,35 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
         "/system/fonts/NotoSansSC-Regular.otf",
         "/system/fonts/DroidSansFallback.ttf",
     ] {
-        candidates.push(p.to_string());
+        candidates.push((p.to_string(), "system"));
     }
-    if let Some(source) = candidates.into_iter().find_map(FontSource::file) {
-        return Some(source);
+    if let Some(found) = candidates
+        .into_iter()
+        .find_map(|(p, origin)| FontSource::file(p).map(|s| (s, origin)))
+    {
+        return Some(found);
     }
-    if let Some(source) = discover_linux_cjk_font_via_fc_match().and_then(FontSource::file) {
-        return Some(source);
+    select_fallback_font_source(
+        &font_scan_roots(&cfg),
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+            "C:\\Windows\\Fonts\\arial.ttf",
+            "/system/fonts/Roboto-Regular.ttf",
+        ],
+    )
+}
+
+/// Fallback once no well-known CJK font path exists: scanned CJK font, embedded CJK font,
+/// well-known Latin font, then any scanned Latin font so Latin text and digits still render.
+fn select_fallback_font_source(
+    roots: &[PathBuf],
+    latin_paths: &[&str],
+) -> Option<(FontSource, &'static str)> {
+    let scanned = discover_fonts_in_dirs(roots);
+    if let Some(source) = first_cjk_font(&scanned, &FONTS_WITHOUT_CJK, FontSource::probe_cjk) {
+        return Some((source, "scanned"));
     }
     #[cfg(feature = "embedded-cjk-font")]
     {
@@ -534,26 +811,40 @@ fn select_font_source(font_path: Option<&str>) -> Option<FontSource> {
             include_str!(concat!(env!("OUT_DIR"), "/embedded_cjk_font_idx.txt"));
         if !EMBEDDED_CJK_BYTES.is_empty() {
             let idx = EMBEDDED_CJK_IDX_STR.trim().parse::<u32>().unwrap_or(0);
-            return Some(FontSource {
-                embedded: Some(EMBEDDED_CJK_BYTES),
-                index: idx,
-                path: "<embedded-cjk-font>".to_string(),
-            });
+            return Some((
+                FontSource {
+                    embedded: Some(EMBEDDED_CJK_BYTES),
+                    index: idx,
+                    path: "<embedded-cjk-font>".to_string(),
+                },
+                "embedded",
+            ));
         }
     }
-    for cand in [
-        // Latin fallbacks
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        "/system/fonts/Roboto-Regular.ttf",
-    ] {
-        if let Some(source) = FontSource::file(cand.to_owned()) {
-            return Some(source);
-        }
-    }
-    None
+    latin_paths
+        .iter()
+        .find_map(|path| FontSource::file((*path).to_string()))
+        .or_else(|| scanned.into_iter().filter_map(FontSource::file).find(|s| s.maps_char('A')))
+        .map(|source| (source, "latin-fallback"))
+}
+
+/// Read-only description of the TTF/OTF/TTC font rendering selects when `--font` is not given.
+#[derive(Debug, Clone)]
+pub struct FontSelectionReport {
+    pub path: String,
+    pub source: &'static str,
+    pub face_index: u32,
+    pub covers_cjk: bool,
+}
+
+pub fn diagnose_font_selection() -> Option<FontSelectionReport> {
+    let (source, origin) = select_font_source_traced(None)?;
+    Some(FontSelectionReport {
+        covers_cjk: source.covers_cjk(),
+        path: source.path.clone(),
+        source: origin,
+        face_index: source.index,
+    })
 }
 
 pub fn load_font_bytes(font_path: Option<&str>) -> Option<(Vec<u8>, u32)> {
@@ -623,7 +914,7 @@ impl PaletteLut {
                         );
                     }
                     if let Some(mm) = st.lineweight_mm {
-                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 3.2);
+                        lw_mul[i as usize] = (mm / 0.25).clamp(0.55, 2.11 / 0.25);
                         lw_explicit[i as usize] = true;
                     }
                 }
@@ -716,6 +1007,10 @@ impl PaletteLut {
     }
 
     pub(crate) fn effective_lw_mul(&self, style: &StyleEntry) -> f32 {
+        // ISO/AutoCAD default lineweight is 0.25 mm (`acadrust-0.6.9` does not expose `$LWDEFAULT`);
+        // DXF ISO lineweights span [0.00 mm hairline, 2.11 mm max].
+        const DEFAULT_LW_MM: f64 = 0.25;
+        const MAX_LW_MM: f64 = 2.11;
         let aci = match style.color {
             ResolvedColor::Aci(idx) => idx as usize,
             ResolvedColor::Rgb(_) | ResolvedColor::FixedRgb(_) => 7,
@@ -724,8 +1019,10 @@ impl PaletteLut {
         if !self.aci_lw_explicit[aci] {
             if let Some(mm_x100) = style.lineweight_mm_x100 {
                 let mm = (mm_x100 as f64) / 100.0;
-                if mm > 0.0 {
-                    lw_mul = (mm / 0.25).clamp(0.55, 2.8) as f32;
+                if mm == 0.0 {
+                    lw_mul = 0.55;
+                } else if mm > 0.0 {
+                    lw_mul = (mm / DEFAULT_LW_MM).clamp(0.55, MAX_LW_MM / DEFAULT_LW_MM) as f32;
                 }
             }
         }
@@ -754,31 +1051,7 @@ pub(crate) fn effective_text_rot(local_rot: f64, entity_normal_z: f64, mat: &Mat
 // ---------------------------------------------------------------------------
 // 2D Affine Transform Stack & Shared Viewport / Linetype / Text Helpers
 // ---------------------------------------------------------------------------
-#[derive(Clone, Copy)]
-pub(crate) struct Mat2D {
-    pub(crate) a: f64,
-    pub(crate) b: f64,
-    pub(crate) c: f64,
-    pub(crate) d: f64,
-    pub(crate) tx: f64,
-    pub(crate) ty: f64,
-}
-
-impl Mat2D {
-    #[inline]
-    pub(crate) fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.a * x + self.b * y + self.tx,
-            self.c * x + self.d * y + self.ty,
-        )
-    }
-
-    pub(crate) fn scale_est(&self) -> f64 {
-        let sx = self.a.hypot(self.c);
-        let sy = self.b.hypot(self.d);
-        0.5 * (sx + sy)
-    }
-}
+pub(crate) type Mat2D = crate::scene_ir::SceneMat2D;
 
 #[inline]
 pub(crate) fn is_renderable_ps_viewport(vp: &acadrust::entities::Viewport) -> bool {
@@ -1054,17 +1327,33 @@ pub(crate) fn for_each_clipped_run(
     }
 }
 
-/// Sutherland-Hodgman 2D polygon clip in `f64` against axis-aligned `rect`.
+/// Keep paths near the viewport intact; clip only oversized coordinates before rasterization.
 pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> std::borrow::Cow<'_, [(f64, f64)]> {
+    clip_polygon_with_margin_f64(ring, rect, 4096.0)
+}
+
+/// Sutherland–Hodgman intersection with a rectangle, without the render safety margin.
+pub(crate) fn intersect_polygon_rect_f64(
+    ring: &[(f64, f64)],
+    rect: [f64; 4],
+) -> std::borrow::Cow<'_, [(f64, f64)]> {
+    clip_polygon_with_margin_f64(ring, rect, 0.0)
+}
+
+fn clip_polygon_with_margin_f64(
+    ring: &[(f64, f64)],
+    rect: [f64; 4],
+    margin: f64,
+) -> std::borrow::Cow<'_, [(f64, f64)]> {
     use std::borrow::Cow;
     if ring.len() < 3 {
         return Cow::Borrowed(&[]);
     }
     let safe = [
-        rect[0] - 4096.0,
-        rect[1] - 4096.0,
-        rect[2] + 4096.0,
-        rect[3] + 4096.0,
+        rect[0] - margin,
+        rect[1] - margin,
+        rect[2] + margin,
+        rect[3] + margin,
     ];
     let all_safe = ring.iter().all(|&(x, y)| {
         x.is_finite() && y.is_finite() && x >= safe[0] && x <= safe[2] && y >= safe[1] && y <= safe[3]
@@ -1115,7 +1404,10 @@ pub(crate) fn clip_polygon_f64(ring: &[(f64, f64)], rect: [f64; 4]) -> std::borr
             }
         };
         let mut next = Vec::with_capacity(cur.len() + 4);
-        let mut prev = *cur.last().unwrap();
+        let Some(&last_pt) = cur.last() else {
+            return Cow::Borrowed(&[]);
+        };
+        let mut prev = last_pt;
         let mut prev_in = inside(prev);
         for &curr in &cur {
             let curr_in = inside(curr);
@@ -1168,104 +1460,153 @@ pub fn register_linetype_name_fallback(f: LinetypeNameFallbackFn) {
     let _ = LINETYPE_NAME_FALLBACK.set(f);
 }
 
-pub(crate) fn name_fallback_dash_px(lt_lower: &str) -> Option<Vec<f32>> {
+/// Keep an explicitly solid line distinct from a dash pattern we could not resolve.
+pub(crate) enum DashPattern {
+    Solid,
+    Dashes(Vec<f32>),
+    Unresolved,
+}
+
+fn solid_linetype(name: &str) -> bool {
+    matches!(name, "" | "continuous" | "continous" | "solid" | "bylayer" | "byblock")
+}
+
+/// Whether a name draws solid before any `LTYPE` lookup, with the same
+/// spellings and xref prefixes as `resolve_linetype_pattern`.
+pub(crate) fn is_solid_linetype_name(name: &str) -> bool {
+    solid_linetype(&strip_linetype_xref_prefix(name).to_ascii_lowercase())
+}
+
+fn name_fallback_dash_px(lt_lower: &str, scale: f32) -> DashPattern {
     let base = strip_linetype_xref_prefix(lt_lower);
-    if base.is_empty()
-        || base == "continuous"
-        || base == "continous"
-        || base == "solid"
-        || base == "bylayer"
-        || base == "byblock"
-    {
-        return None;
+    if solid_linetype(base) {
+        return DashPattern::Solid;
     }
-    if cad_kernel::domain_lexicons_disabled() {
-        return None;
+    if crate::domain_lexicons_disabled() {
+        return DashPattern::Unresolved;
     }
     crate::ensure_domain_hooks_registered();
-    if let Some(hook) = LINETYPE_NAME_FALLBACK.get() {
-        if let Some(res) = hook(base) {
-            return res;
+    match LINETYPE_NAME_FALLBACK.get().and_then(|hook| hook(base)) {
+        Some(Some(v)) if (scale - 1.0).abs() <= 1e-6 => DashPattern::Dashes(v),
+        Some(Some(v)) => DashPattern::Dashes(v.into_iter().map(|x| x * scale).collect()),
+        Some(None) => DashPattern::Solid,
+        None => DashPattern::Unresolved,
+    }
+}
+
+/// Shared linetype scaling context across raster (`render.rs`), SVG (`svg_labels.rs`),
+/// and PDF (`pdf_export.rs`) vector backends.
+#[derive(Clone, Copy)]
+pub(crate) struct LinetypeScaleCtx<'a> {
+    pub(crate) linetypes: &'a HashMap<String, Vec<f64>>,
+    pub(crate) lt_lower: &'a str,
+    pub(crate) world_lt_scale: f64,
+    pub(crate) pt_per_world_unit: f64,
+    pub(crate) stroke_width_pt: f32,
+    pub(crate) path_len_pt: f64,
+    pub(crate) paper_space_linetype_scaling: bool,
+    pub(crate) measurement_metric: bool,
+    pub(crate) fallback_scale: f32,
+}
+
+/// Shared stroke appearance primitive across raster (`render.rs`) and SVG (`svg_labels.rs`) backends.
+#[derive(Clone, Copy)]
+pub(crate) struct StrokeStyle<'a> {
+    pub(crate) rgb: (u8, u8, u8),
+    pub(crate) alpha: u8,
+    pub(crate) width: f32,
+    pub(crate) dash: Option<&'a [f32]>,
+    pub(crate) force_butt_cap: bool,
+}
+
+/// Shared text placement primitive across raster (`render.rs`), SVG/labels (`svg_labels.rs`),
+/// and PDF (`pdf_export.rs`) backends.
+#[derive(Clone, Copy)]
+pub(crate) struct TextPlacement<'a> {
+    pub(crate) text: &'a str,
+    pub(crate) anchor_world: [f64; 2],
+    pub(crate) height_world: f64,
+    pub(crate) rot_rad: f64,
+    pub(crate) width_factor: f64,
+    pub(crate) align_x: f32,
+    pub(crate) align_y: f32,
+    pub(crate) underlined: bool,
+    pub(crate) primary_font: &'a str,
+    pub(crate) big_font: &'a str,
+    pub(crate) alpha: u8,
+}
+
+impl<'a> TextPlacement<'a> {
+    #[inline]
+    pub(crate) fn from_rich(pt: &'a crate::rich_ir::PositionedTextData, alpha: u8) -> Self {
+        Self {
+            text: pt.text.as_str(),
+            anchor_world: pt.anchor_world,
+            height_world: pt.height_world,
+            rot_rad: pt.rotation_rad,
+            width_factor: pt.width_factor,
+            align_x: pt.align_x,
+            align_y: pt.align_y,
+            underlined: pt.underlined,
+            primary_font: pt.primary_font.as_str(),
+            big_font: pt.big_font.as_str(),
+            alpha,
         }
     }
-    // AutoCAD spec: unknown/custom unresolved linetypes render Continuous (solid), never dashed.
-    None
+}
+
+/// Shared read-only resources passed when constructing raster scene emitters.
+#[derive(Clone, Copy)]
+pub(crate) struct RenderResources<'a> {
+    pub(crate) ir: &'a RichSceneIR,
+    pub(crate) lut: &'a PaletteLut,
+    pub(crate) shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
+    pub(crate) font: Option<&'a Arc<Font>>,
 }
 
 /// Vector-medium linetype dash resolver (PDF / SVG / PNG / Tiles) obeying the AutoCAD 4-variable linetype
 /// protocol (`$LTSCALE`, `$CELTSCALE`, `$PSLTSCALE`, `$MEASUREMENT`) and physical stroke-gap
 /// resolvability (`max_gap_pt > max(0.03 pt, 0.35 * stroke_width_pt)` and `cycles <= 10_000`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_linetype_dash_vector(
-    linetypes: &HashMap<String, Vec<f64>>,
-    lt_lower: &str,
-    world_lt_scale: f64,
-    pt_per_world_unit: f64,
-    stroke_width_pt: f32,
-    path_len_pt: f64,
-    paper_space_linetype_scaling: bool,
-    measurement_metric: bool,
-    fallback_scale: f32,
-) -> Option<Vec<f32>> {
-    let trimmed = lt_lower.trim();
-    if trimmed.is_empty()
-        || trimmed == "continuous"
-        || trimmed == "continous"
-        || trimmed == "solid"
-        || trimmed == "bylayer"
-        || trimmed == "byblock"
-    {
-        return None;
+pub(crate) fn resolve_linetype_dash_vector(ctx: &LinetypeScaleCtx<'_>) -> Option<Vec<f32>> {
+    match resolve_linetype_pattern(ctx) {
+        DashPattern::Dashes(v) => Some(v),
+        DashPattern::Solid | DashPattern::Unresolved => None,
     }
-    let elems_opt = linetypes.get(trimmed).or_else(|| {
+}
+
+pub(crate) fn resolve_linetype_pattern(ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
+    let trimmed = ctx.lt_lower.trim();
+    if solid_linetype(trimmed) {
+        return DashPattern::Solid;
+    }
+    let elems_opt = ctx.linetypes.get(trimmed).or_else(|| {
         let base = strip_linetype_xref_prefix(trimmed);
         if base != trimmed {
-            linetypes.get(base)
+            ctx.linetypes.get(base)
         } else {
             None
         }
     });
     if let Some(elems) = elems_opt {
-        return elems_to_vector_dash_vec(
-            elems,
-            world_lt_scale,
-            pt_per_world_unit,
-            stroke_width_pt,
-            path_len_pt,
-            paper_space_linetype_scaling,
-            measurement_metric,
-        );
+        return elems_to_vector_dash_vec(elems, ctx);
     }
-    name_fallback_dash_px(trimmed).map(|v| {
-        if (fallback_scale - 1.0).abs() <= 1e-6 {
-            v
-        } else {
-            v.into_iter().map(|x| x * fallback_scale).collect()
-        }
-    })
+    name_fallback_dash_px(trimmed, ctx.fallback_scale)
 }
 
-fn elems_to_vector_dash_vec(
-    elems: &[f64],
-    world_lt_scale: f64,
-    pt_per_world_unit: f64,
-    stroke_width_pt: f32,
-    path_len_pt: f64,
-    paper_space_linetype_scaling: bool,
-    measurement_metric: bool,
-) -> Option<Vec<f32>> {
-    if elems.len() < 2
-        || !world_lt_scale.is_finite()
-        || world_lt_scale <= 0.0
-        || !pt_per_world_unit.is_finite()
-        || pt_per_world_unit <= 0.0
-    {
-        return None;
-    }
+fn elems_to_vector_dash_vec(elems: &[f64], ctx: &LinetypeScaleCtx<'_>) -> DashPattern {
+    let LinetypeScaleCtx {
+        world_lt_scale,
+        pt_per_world_unit,
+        stroke_width_pt,
+        path_len_pt,
+        paper_space_linetype_scaling,
+        measurement_metric,
+        ..
+    } = *ctx;
     let mut norm: Vec<(bool, bool, f64)> = Vec::with_capacity(elems.len() + 1);
     for &v in elems {
         if !v.is_finite() {
-            return None;
+            return DashPattern::Unresolved;
         }
         let is_dash = v >= 0.0;
         let is_dot = v == 0.0;
@@ -1281,7 +1622,14 @@ fn elems_to_vector_dash_vec(
     }
     // Authoritative solid check: no pen-down/pen-up alternation -> strictly solid.
     if norm.len() < 2 {
-        return None;
+        return DashPattern::Solid;
+    }
+    if !world_lt_scale.is_finite()
+        || world_lt_scale <= 0.0
+        || !pt_per_world_unit.is_finite()
+        || pt_per_world_unit <= 0.0
+    {
+        return DashPattern::Unresolved;
     }
     // Cyclic normalization: if the pattern begins with a gap, rotate it to the end and
     // coalesce with a trailing gap so [gap, dash, gap] becomes [dash, gap1+gap2].
@@ -1301,16 +1649,19 @@ fn elems_to_vector_dash_vec(
     // Odd-length alternating sequence starts and ends with a dash: coalesce cyclically
     // into the leading dash instead of inventing a synthetic gap.
     if norm.len() % 2 == 1 && norm.len() >= 3 {
-        let tail = norm.pop().unwrap();
-        if norm[0].0 == tail.0 {
-            norm[0].2 += tail.2;
-            norm[0].1 = norm[0].1 && tail.1;
-        } else {
-            norm.push(tail);
+        if let Some(tail) = norm.pop() {
+            if let Some(first) = norm.first_mut() {
+                if first.0 == tail.0 {
+                    first.2 += tail.2;
+                    first.1 = first.1 && tail.1;
+                } else {
+                    norm.push(tail);
+                }
+            }
         }
     }
     if norm.len() < 2 || norm.len() % 2 != 0 {
-        return None;
+        return DashPattern::Unresolved;
     }
     let min_nz_world = norm
         .iter()
@@ -1320,7 +1671,7 @@ fn elems_to_vector_dash_vec(
     let dot_world = if min_nz_world.is_finite() {
         min_nz_world * 0.24
     } else {
-        return None;
+        return DashPattern::Unresolved;
     };
     let min_gap_pt = (0.03_f64).max(0.35 * (stroke_width_pt.max(0.05) as f64));
 
@@ -1370,7 +1721,7 @@ fn elems_to_vector_dash_vec(
     };
 
     if let Some(arr) = eval_at_scale(world_lt_scale * pt_per_world_unit) {
-        return Some(arr);
+        return DashPattern::Dashes(arr);
     }
     // AutoCAD ModelSpace Fit-to-Page paper-space linetype scaling (`$PSLTSCALE == 1`):
     // When a large real-world ModelSpace drawing (e.g. 60m building plan plotted shrunk onto
@@ -1383,9 +1734,11 @@ fn elems_to_vector_dash_vec(
         } else {
             72.0
         };
-        return eval_at_scale(world_lt_scale * beta_paper);
+        if let Some(arr) = eval_at_scale(world_lt_scale * beta_paper) {
+            return DashPattern::Dashes(arr);
+        }
     }
-    None
+    DashPattern::Unresolved
 }
 
 // ---------------------------------------------------------------------------
@@ -1401,6 +1754,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
     pub(crate) pixmap: Pixmap,
     pub(crate) font: Option<&'a Arc<Font>>,
+    pub(crate) fallback_fonts: Vec<Arc<Font>>,
     pub(crate) glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
     pub(crate) stroke_w: f32,
     pub(crate) min_stroke_w: f32,
@@ -1414,6 +1768,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) scratch_mask: Option<Mask>,
     pub(crate) drawn: usize,
     pub(crate) text_drawn: usize,
+    pub(crate) text_greeked: usize,
 }
 
 const MAX_RASTER_CLIP_MASK_SLOTS: usize = 8;
@@ -1464,6 +1819,35 @@ const MAX_GLYPH_CACHE_ENTRIES: usize = 8_192;
 const MAX_GLYPH_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Compute the visual pixel bounds & render single-line styled text with `fontdue`.
+/// Unified dash-pattern resolver returning raw pixel dash lengths for both
+/// `tiny-skia` (`render.rs`/`tiles.rs`) and `vello_cpu` (`render_vello.rs`).
+pub(crate) fn resolve_ir_dash_vec(
+    ir: &RichSceneIR,
+    style: &StyleEntry,
+    force_solid: bool,
+    explicit_dash_px: Option<[f32; 2]>,
+    px_scale: f64,
+    stroke_w: f32,
+) -> Option<Vec<f32>> {
+    if let Some([a, b]) = explicit_dash_px {
+        return Some(vec![a, b]);
+    }
+    if force_solid {
+        return None;
+    }
+    resolve_linetype_dash_vector(&LinetypeScaleCtx {
+        linetypes: &ir.linetypes,
+        lt_lower: style.linetype_name.as_str(),
+        world_lt_scale: style.world_lt_scale(),
+        pt_per_world_unit: px_scale,
+        stroke_width_pt: stroke_w,
+        path_len_pt: 0.0,
+        paper_space_linetype_scaling: ir.paper_space_linetype_scaling,
+        measurement_metric: ir.measurement_metric,
+        fallback_scale: 1.0,
+    })
+}
+
 /// Unified `tiny-skia` stroke dash resolver shared by `render.rs` and `tiles.rs`,
 /// honoring `$PSLTSCALE` (`paper_space_linetype_scaling`) and `$MEASUREMENT` (`measurement_metric`).
 pub(crate) fn resolve_ir_skia_dash(
@@ -1474,24 +1858,8 @@ pub(crate) fn resolve_ir_skia_dash(
     px_scale: f64,
     stroke_w: f32,
 ) -> Option<StrokeDash> {
-    if let Some([a, b]) = explicit_dash_px {
-        return StrokeDash::new(vec![a, b], 0.0);
-    }
-    if force_solid {
-        return None;
-    }
-    resolve_linetype_dash_vector(
-        &ir.linetypes,
-        style.linetype_name.as_str(),
-        style.world_lt_scale(),
-        px_scale,
-        stroke_w,
-        0.0,
-        ir.paper_space_linetype_scaling,
-        ir.measurement_metric,
-        1.0,
-    )
-    .and_then(|arr| StrokeDash::new(arr, 0.0))
+    resolve_ir_dash_vec(ir, style, force_solid, explicit_dash_px, px_scale, stroke_w)
+        .and_then(|arr| StrokeDash::new(arr, 0.0))
 }
 
 /// Shared RGB8 -> JPEG encoder powered by `image::codecs::jpeg::JpegEncoder` (eliminates duplicate `jpeg-encoder` crate).
@@ -1520,6 +1888,32 @@ pub(crate) fn stroke_projected(
     pixmap: &mut Pixmap, proj: &impl PixelProjector, pts: &[[f64; 2]], closed: bool,
     rgb: (u8, u8, u8), alpha: u8, width: f32, dash: Option<StrokeDash>, clip_mask: Option<&Mask>,
 ) -> usize {
+    stroke_projected_styled(
+        pixmap,
+        proj,
+        pts,
+        closed,
+        &StrokeStyle {
+            rgb,
+            alpha,
+            width,
+            dash: None,
+            force_butt_cap: false,
+        },
+        dash,
+        clip_mask,
+    )
+}
+
+pub(crate) fn stroke_projected_styled(
+    pixmap: &mut Pixmap,
+    proj: &impl PixelProjector,
+    pts: &[[f64; 2]],
+    closed: bool,
+    style: &StrokeStyle<'_>,
+    dash: Option<StrokeDash>,
+    clip_mask: Option<&Mask>,
+) -> usize {
     let mut drawn = 0;
     if pts.len() < 2 {
         return 0;
@@ -1543,11 +1937,16 @@ pub(crate) fn stroke_projected(
         });
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+            paint.set_color(SkColor::from_rgba8(
+                style.rgb.0,
+                style.rgb.1,
+                style.rgb.2,
+                style.alpha,
+            ));
             paint.anti_alias = true;
             let stroke = Stroke {
-                width,
-                line_cap: if dash.is_some() {
+                width: style.width,
+                line_cap: if dash.is_some() || style.force_butt_cap {
                     LineCap::Butt
                 } else {
                     LineCap::Round
@@ -1581,34 +1980,38 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke_world_pts(
         &mut self,
         pts: &[[f64; 2]],
         closed: bool,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
+        style: &StrokeStyle<'_>,
         dash: Option<StrokeDash>,
         clip_mask: Option<&Mask>,
     ) {
-        self.drawn += stroke_projected(
-            &mut self.pixmap, self.proj, pts, closed, rgb, alpha,
-            (self.stroke_w * width_mul).max(self.min_stroke_w), dash, clip_mask,
+        let resolved = StrokeStyle {
+            width: (self.stroke_w * style.width).max(self.min_stroke_w),
+            ..*style
+        };
+        self.drawn += stroke_projected_styled(
+            &mut self.pixmap,
+            self.proj,
+            pts,
+            closed,
+            &resolved,
+            dash,
+            clip_mask,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke_segments(
         &mut self,
         segments: &[([f64; 2], [f64; 2])],
         hatch_clip: Option<&(Vec<Vec<[f64; 2]>>, RichFillRule)>,
-        rgb: (u8, u8, u8),
-        alpha: u8,
-        width_mul: f32,
+        style: &StrokeStyle<'_>,
         dash: Option<StrokeDash>,
         outer_mask: Option<&Mask>,
     ) {
+        let (rgb, alpha, width_mul) = (style.rgb, style.alpha, style.width);
         if segments.is_empty() {
             return;
         }
@@ -1716,12 +2119,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
     pub(crate) fn fill_contours(
         &mut self,
         contours: &[Vec<[f64; 2]>],
-        rgb: (u8, u8, u8),
-        alpha: u8,
+        rgba: (u8, u8, u8, u8),
+        blend_mode: BlendMode,
         rule: RichFillRule,
         gradient: Option<&crate::rich_ir::GradientFillMeta>,
         clip_mask: Option<&Mask>,
     ) {
+        let (red, green, blue, alpha) = rgba;
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
@@ -1765,40 +2169,22 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
+            paint.blend_mode = blend_mode;
             let mut used_grad = false;
             if let Some(g) = gradient {
-                if gx0 < gx1 && gy0 < gy1 {
-                    let c0 = self.lut.resolve_fill_resolved(g.color0);
-                    let c1 = self.lut.resolve_fill_resolved(g.color1);
-                    let ang_px = -(g.angle_rad + self.proj.extra_rot_rad());
-                    let cx = (gx0 + gx1) * 0.5;
-                    let cy = (gy0 + gy1) * 0.5;
-                    let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
-                    let dx = (ang_px.cos() as f32) * half;
-                    let dy = (ang_px.sin() as f32) * half;
-                    if let Some(shader) = tiny_skia::LinearGradient::new(
-                        tiny_skia::Point::from_xy(cx - dx, cy - dy),
-                        tiny_skia::Point::from_xy(cx + dx, cy + dy),
-                        vec![
-                            tiny_skia::GradientStop::new(
-                                0.0,
-                                SkColor::from_rgba8(c0.0, c0.1, c0.2, alpha),
-                            ),
-                            tiny_skia::GradientStop::new(
-                                1.0,
-                                SkColor::from_rgba8(c1.0, c1.1, c1.2, alpha),
-                            ),
-                        ],
-                        tiny_skia::SpreadMode::Pad,
-                        Transform::identity(),
-                    ) {
-                        paint.shader = shader;
-                        used_grad = true;
-                    }
+                if let Some(shader) = Self::build_skia_gradient(
+                    g,
+                    self.lut,
+                    [gx0, gy0, gx1, gy1],
+                    self.proj.extra_rot_rad(),
+                    alpha,
+                ) {
+                    paint.shader = shader;
+                    used_grad = true;
                 }
             }
             if !used_grad {
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, alpha));
+                paint.set_color(SkColor::from_rgba8(red, green, blue, alpha));
             }
             let sk_rule = match rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
@@ -1807,6 +2193,53 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             self.pixmap
                 .fill_path(&path, &paint, sk_rule, Transform::identity(), clip_mask);
             self.drawn += 1;
+        }
+    }
+
+    fn build_skia_gradient(
+        g: &crate::rich_ir::GradientFillMeta,
+        lut: &PaletteLut,
+        bounds: [f32; 4],
+        extra_rot_rad: f64,
+        alpha: u8,
+    ) -> Option<tiny_skia::Shader<'static>> {
+        let [gx0, gy0, gx1, gy1] = bounds;
+        if !(gx0 < gx1 && gy0 < gy1) {
+            return None;
+        }
+        let stops: Vec<tiny_skia::GradientStop> = g
+            .effective_stops()
+            .into_iter()
+            .map(|(pos, col)| {
+                let c = lut.resolve_fill_resolved(col);
+                tiny_skia::GradientStop::new(pos, SkColor::from_rgba8(c.0, c.1, c.2, alpha))
+            })
+            .collect();
+        let cx = (gx0 + gx1) * 0.5;
+        let cy = (gy0 + gy1) * 0.5;
+        let half = (((gx1 - gx0) * 0.5).hypot((gy1 - gy0) * 0.5)).max(1.0);
+        if g.kind.is_radial() {
+            let center = tiny_skia::Point::from_xy(cx, cy);
+            tiny_skia::RadialGradient::new(
+                center,
+                0.0,
+                center,
+                half,
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            )
+        } else {
+            let ang_px = -(g.angle_rad + extra_rot_rad);
+            let dx = (ang_px.cos() as f32) * half;
+            let dy = (ang_px.sin() as f32) * half;
+            tiny_skia::LinearGradient::new(
+                tiny_skia::Point::from_xy(cx - dx, cy - dy),
+                tiny_skia::Point::from_xy(cx + dx, cy + dy),
+                stops,
+                tiny_skia::SpreadMode::Pad,
+                Transform::identity(),
+            )
         }
     }
 
@@ -1821,36 +2254,11 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         else {
             return;
         };
-        let img_w = decoded.width.max(1) as f64;
-        let img_h = decoded.height.max(1) as f64;
-        let spec_w = spec.pixel_size[0].max(1) as f64;
-        let spec_h = spec.pixel_size[1].max(1) as f64;
-        let sx = spec_w / img_w;
-        let sy = spec_h / img_h;
-        let u_wx = spec.u_vec[0] * sx;
-        let u_wy = spec.u_vec[1] * sx;
-        let v_wx = spec.v_vec[0] * sy;
-        let v_wy = spec.v_vec[1] * sy;
-
-        let tl_wx = spec.origin[0] + v_wx * img_h;
-        let tl_wy = spec.origin[1] + v_wy * img_h;
-        let tr_wx = tl_wx + u_wx * img_w;
-        let tr_wy = tl_wy + u_wy * img_w;
-        let bl_wx = spec.origin[0];
-        let bl_wy = spec.origin[1];
-
-        let (tl_px, tl_py) = self.proj.to_px_f64(tl_wx, tl_wy);
-        let (tr_px, tr_py) = self.proj.to_px_f64(tr_wx, tr_wy);
-        let (bl_px, bl_py) = self.proj.to_px_f64(bl_wx, bl_wy);
-
-        let a = ((tr_px - tl_px) / img_w) as f32;
-        let ky = ((tr_py - tl_py) / img_w) as f32;
-        let kx = ((bl_px - tl_px) / img_h) as f32;
-        let d = ((bl_py - tl_py) / img_h) as f32;
-        let (tl_px, tl_py) = (tl_px as f32, tl_py as f32);
-        if !(tl_px.is_finite() && tl_py.is_finite() && a.is_finite() && ky.is_finite() && kx.is_finite() && d.is_finite()) {
+        let Some([a, ky, kx, d, tl_px, tl_py]) =
+            spec.placement_f32(decoded, |x, y| self.proj.to_px_f64(x, y))
+        else {
             return;
-        }
+        };
         let xform = Transform::from_row(a, ky, kx, d, tl_px, tl_py);
         let paint = PixmapPaint {
             opacity: (spec.alpha as f32) / 255.0,
@@ -1922,30 +2330,26 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         self.drawn += 1;
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_text_styled_u(
         &mut self,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
-        let Some(font) = self.font else {
-            return;
-        };
-        if text.is_empty() {
-            return;
-        }
+        let TextPlacement { text, anchor_world: [wx, wy], height_world, rot_rad, width_factor, align_x, align_y, underlined, alpha: text_alpha, .. } = *placement;
+        let Some(font) = self.font else { return; };
+        if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
+            let est_w = height_world.abs()
+                * crate::rich_ir::text_layout::EM_PER_HEIGHT
+                * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
+                * text
+                    .chars()
+                    .map(|ch| font.advance_width(ch, 1.0) as f64)
+                    .sum::<f64>();
+            self.emit_text_greeking_bar(placement, est_w, rgb, clip_mask);
             return;
         }
         let max_h = self.max_text_px_h;
@@ -1976,13 +2380,22 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         {
             self.glyph_cache.clear();
         }
+        let resolve_font = |ch: char| -> &Font {
+            if font.lookup_glyph_index(ch) != 0 {
+                return font.as_ref();
+            }
+            self.fallback_fonts
+                .iter()
+                .find(|fb| fb.lookup_glyph_index(ch) != 0)
+                .map_or(font.as_ref(), Arc::as_ref)
+        };
         let mut total_w = 0.0f32;
         let cad_adv = |i, adv| crate::rich_ir::text_layout::pixel_advance(&chars, i, adv, quant_h, wf);
         for (i, &ch) in chars.iter().enumerate() {
             let adv = if let Some((m, _)) = self.glyph_cache.get(&(ch, quant_h)) {
                 m.advance_width
             } else {
-                font.advance_width(ch, quant_h as f32)
+                resolve_font(ch).advance_width(ch, quant_h as f32)
             };
             total_w += cad_adv(i, adv);
         }
@@ -2025,7 +2438,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         for &ch in &chars {
             self.glyph_cache
                 .entry((ch, quant_h))
-                .or_insert_with(|| font.rasterize(ch, quant_h as f32));
+                .or_insert_with(|| resolve_font(ch).rasterize(ch, quant_h as f32));
         }
 
         let use_halo = self.label_occ.is_some();
@@ -2063,7 +2476,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             };
                             let ix = sx.round() as i32;
                             let iy = sy.round() as i32;
-                            let a = ((cov as u32) * 215) / 255;
+                            let a = ((cov as u32) * 215 * (text_alpha as u32)) / (255 * 255);
                             for &(dx, dy) in &[
                                 (-1, 0),
                                 (1, 0),
@@ -2152,7 +2565,8 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                                 continue;
                             }
                             let idx = (iy as usize) * stride + (ix as usize) * 4;
-                            let sa = eff_cov;
+                            let sa = (eff_cov * (text_alpha as u32) + 127) / 255;
+                            if sa == 0 { continue; }
                             let inv = 255 - sa;
                             if transparent_bg {
                                 // Porter-Duff SourceOver in premultiplied RGBA (transparent-tile safe)
@@ -2208,7 +2622,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             pb.line_to(sx1, sy1);
             if let Some(p) = pb.finish() {
                 let mut paint = Paint::default();
-                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255));
+                paint.set_color(SkColor::from_rgba8(rgb.0, rgb.1, rgb.2, text_alpha));
                 paint.anti_alias = true;
                 let st = Stroke {
                     width: (px_h * 0.075).clamp(0.75, 2.2),
@@ -2224,25 +2638,101 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn emit_text_greeking_bar(
+        &mut self,
+        placement: &TextPlacement<'_>,
+        total_w_world: f64,
+        rgb: (u8, u8, u8),
+        clip_mask: Option<&Mask>,
+    ) {
+        let Some((p0, p1, bar_w_px, alpha)) =
+            compute_text_greeking_bar(placement, total_w_world, self.proj.px_scale())
+        else {
+            return;
+        };
+        let style = StrokeStyle {
+            rgb,
+            alpha,
+            width: bar_w_px,
+            dash: None,
+            force_butt_cap: true,
+        };
+        self.drawn += stroke_projected_styled(
+            &mut self.pixmap,
+            self.proj,
+            &[p0, p1],
+            false,
+            &style,
+            None,
+            clip_mask,
+        );
+        self.text_greeked += 1;
+    }
+
+    fn polyline_hits_clip_mask(&self, wpts: &[[f64; 2]], clip_mask: Option<&Mask>) -> bool {
+        if wpts.len() < 2 {
+            return false;
+        }
+        let (pw, ph) = self.proj.dims();
+        let w = pw as usize;
+        let h = ph as usize;
+        let Some(mask) = clip_mask else {
+            let mut hit = false;
+            let raw: Vec<(f64, f64)> = wpts
+                .iter()
+                .map(|p| self.proj.to_px_f64(p[0], p[1]))
+                .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                .collect();
+            for_each_clipped_run(&raw, false, self.proj.clip_rect(), |run, _| {
+                if !run.is_empty() {
+                    hit = true;
+                }
+            });
+            return hit;
+        };
+        let mdata = mask.data();
+        for seg in wpts.windows(2) {
+            let (x0, y0) = self.proj.to_px_f64(seg[0][0], seg[0][1]);
+            let (x1, y1) = self.proj.to_px_f64(seg[1][0], seg[1][1]);
+            if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+                continue;
+            }
+            let steps = (((x1 - x0).hypot(y1 - y0) / 2.0).ceil() as usize).clamp(1, 64);
+            for s in 0..=steps {
+                let t = (s as f64) / (steps as f64);
+                let ix = (x0 + (x1 - x0) * t).round() as i32;
+                let iy = (y0 + (y1 - y0) * t).round() as i32;
+                if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
+                    if mdata[(iy as usize) * w + (ix as usize)] >= 12 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn draw_text_with_shx(
         &mut self,
-        primary_font: &str,
-        big_font: &str,
-        text: &str,
-        wx: f64,
-        wy: f64,
-        height_world: f64,
-        rot_rad: f64,
-        width_factor: f64,
-        align_x: f32,
-        align_y: f32,
-        underlined: bool,
+        placement: &TextPlacement<'_>,
         rgb: (u8, u8, u8),
         clip_mask: Option<&Mask>,
         clip_rect_opt: Option<(f32, f32, f32, f32)>,
     ) {
-        if text.is_empty() {
+        let TextPlacement {
+            text,
+            anchor_world: [wx, wy],
+            height_world,
+            rot_rad,
+            width_factor,
+            align_x,
+            align_y,
+            underlined,
+            primary_font,
+            big_font,
+            alpha: text_alpha,
+        } = *placement;
+        if text.is_empty() || text_alpha == 0 {
             return;
         }
         let h_abs = height_world.abs();
@@ -2250,23 +2740,51 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             let expanded_owned: Option<String> = (text.contains('\t') || text.contains('\r'))
                 .then(|| expand_single_line_tabs(text, 512).into_iter().collect());
             let shx_text = expanded_owned.as_deref().unwrap_or(text);
-            if let Some((polylines, total_w)) = self.shx_registry.layout_shx_text(
+            if let Some(hybrid) = self.shx_registry.layout_shx_hybrid(
                 shx_text,
-                primary_font,
-                big_font,
-                h_abs,
-                width_factor,
+                (primary_font, big_font),
+                (h_abs, width_factor),
+                |ch, h, wf| {
+                    let f = self.font.and_then(|pf| {
+                        if pf.lookup_glyph_index(ch) != 0 {
+                            Some(pf.as_ref())
+                        } else {
+                            self.fallback_fonts
+                                .iter()
+                                .find(|fb| fb.lookup_glyph_index(ch) != 0)
+                                .map(Arc::as_ref)
+                        }
+                    });
+                    f.map(|ff| {
+                        let em = (h * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                        (ff.advance_width(ch, em) * (wf as f32)) as f64
+                    })
+                    .unwrap_or(if ch.is_ascii() { 0.6 * h * wf } else { h * wf })
+                },
             ) {
-                if (h_abs * self.proj.px_scale()) < (self.min_text_px_h as f64) {
+                let total_w = hybrid.total_width;
+                let em_px = (h_abs
+                    * self.proj.px_scale()
+                    * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
+                if em_px < self.min_text_px_h {
+                    self.emit_text_greeking_bar(placement, total_w, rgb, clip_mask);
                     return;
                 }
                 let dx = -total_w * (align_x as f64);
                 let dy = -h_abs * (align_y as f64);
                 let cr = rot_rad.cos();
                 let sr = rot_rad.sin();
-                let shx_mul = self.shx_stroke_mul;
-                let mut any = false;
-                for poly in &polylines {
+                let shx_style = StrokeStyle {
+                    rgb,
+                    alpha: text_alpha,
+                    width: self.shx_stroke_mul,
+                    dash: None,
+                    force_butt_cap: false,
+                };
+                let prev_drawn = self.drawn;
+                let prev_text_drawn = self.text_drawn;
+                let mut visible_stroke = false;
+                for poly in &hybrid.polylines {
                     if poly.len() < 2 {
                         continue;
                     }
@@ -2278,37 +2796,109 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                             [wx + rx * cr - ry * sr, wy + rx * sr + ry * cr]
                         })
                         .collect();
-                    self.stroke_world_pts(&wpts, false, rgb, 255, shx_mul, None, clip_mask);
-                    any = true;
+                    if self.polyline_hits_clip_mask(&wpts, clip_mask) {
+                        visible_stroke = true;
+                        self.stroke_world_pts(&wpts, false, &shx_style, None, clip_mask);
+                    }
+                }
+                for span in &hybrid.fallback_spans {
+                    let rx = dx + span.x_offset;
+                    let span_anchor = [wx + rx * cr - dy * sr, wy + rx * sr + dy * cr];
+                    let span_pl = TextPlacement {
+                        text: &span.text,
+                        anchor_world: span_anchor,
+                        align_x: 0.0,
+                        align_y: 0.0,
+                        primary_font: "",
+                        big_font: "",
+                        underlined: false,
+                        ..*placement
+                    };
+                    self.draw_text_styled_u(&span_pl, rgb, clip_mask, clip_rect_opt);
                 }
                 if underlined && total_w > 1e-6 {
                     let uy = dy - h_abs * 0.14;
                     let u0 = [wx + dx * cr - uy * sr, wy + dx * sr + uy * cr];
                     let ux1 = dx + total_w;
                     let u1 = [wx + ux1 * cr - uy * sr, wy + ux1 * sr + uy * cr];
-                    self.stroke_world_pts(&[u0, u1], false, rgb, 255, shx_mul, None, clip_mask);
-                    any = true;
+                    if self.polyline_hits_clip_mask(&[u0, u1], clip_mask) {
+                        visible_stroke = true;
+                        self.stroke_world_pts(&[u0, u1], false, &shx_style, None, clip_mask);
+                    }
                 }
-                if any {
+                let visible_fallback = self.text_drawn > prev_text_drawn;
+                self.drawn = prev_drawn;
+                self.text_drawn = prev_text_drawn;
+                if visible_stroke || visible_fallback {
                     self.text_drawn += 1;
                     self.drawn += 1;
                 }
                 return;
             }
         }
-        self.draw_text_styled_u(
-            text,
-            wx,
-            wy,
-            height_world,
-            rot_rad,
-            width_factor,
-            align_x,
-            align_y,
-            underlined,
-            rgb,
+        self.draw_text_styled_u(placement, rgb, clip_mask, clip_rect_opt);
+    }
+
+    fn emit_filled_contours(
+        &mut self,
+        prim: &RichPrimitive,
+        contours: &[Vec<[f64; 2]>],
+        fill_rule: RichFillRule,
+        use_fill_palette: bool,
+        alpha_override: Option<u8>,
+        gradient: Option<&GradientFillMeta>,
+        style: &StyleEntry,
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let contours = canonical
+            .as_deref()
+            .filter(|rings| !rings.is_empty())
+            .unwrap_or(contours);
+        let rgb = if use_fill_palette {
+            self.lut.resolve_fill_resolved(style.color)
+        } else {
+            self.lut.resolve_resolved(style.color)
+        };
+        self.fill_contours(
+            contours,
+            (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
+            BlendMode::SourceOver,
+            fill_rule,
+            gradient,
             clip_mask,
-            clip_rect_opt,
+        );
+    }
+
+    fn emit_wipeout_mask(
+        &mut self,
+        prim: &RichPrimitive,
+        polygon: &[[f64; 2]],
+        clip_mask: Option<&Mask>,
+    ) {
+        let canonical = prim
+            .canonical_geometry()
+            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
+        let polygon = canonical
+            .as_deref()
+            .and_then(|rings| rings.first())
+            .map_or(polygon, Vec::as_slice);
+        let (rgba, blend_mode) = if self.transparent_bg {
+            ((0, 0, 0, 255), BlendMode::DestinationOut)
+        } else if self.lut.theme == ThemeMode::Dark {
+            ((0, 0, 0, 255), BlendMode::SourceOver)
+        } else {
+            ((255, 255, 255, 255), BlendMode::SourceOver)
+        };
+        self.fill_contours(
+            std::slice::from_ref(&polygon.to_vec()),
+            rgba,
+            blend_mode,
+            RichFillRule::EvenOdd,
+            None,
+            clip_mask,
         );
     }
 
@@ -2339,14 +2929,29 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 ..
             } => {
                 let rgb = self.lut.resolve_resolved(style.color);
-                let eff_mul = if *constant_width_world > 1e-6 {
+                let is_wide = *constant_width_world > 1e-6;
+                let (pw, ph) = self.proj.dims();
+                let max_mul = (pw.max(ph) as f32 / self.stroke_w.max(0.2)).max(6.0);
+                let eff_mul = if is_wide {
                     let cw_px = (*constant_width_world * self.proj.px_scale()) as f32;
-                    (cw_px / self.stroke_w.max(0.2)).clamp(base_lw * *width_mul, 6.0)
+                    clamp_wide_stroke_mul(cw_px / self.stroke_w.max(0.2), base_lw * *width_mul, max_mul)
                 } else {
                     base_lw * *width_mul
                 };
                 let dash = self.resolve_dash(style, *force_solid, *explicit_dash_px);
-                self.stroke_world_pts(pts, *closed, rgb, stroke_alpha, eff_mul, dash, clip_mask);
+                self.stroke_world_pts(
+                    pts,
+                    *closed,
+                    &StrokeStyle {
+                        rgb,
+                        alpha: stroke_alpha,
+                        width: eff_mul,
+                        dash: None,
+                        force_butt_cap: is_wide,
+                    },
+                    dash,
+                    clip_mask,
+                );
             }
             RichPrimitive::Circle {
                 center,
@@ -2399,9 +3004,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 self.stroke_world_pts(
                     &pts,
                     true,
-                    rgb,
-                    stroke_alpha,
-                    base_lw * *width_mul,
+                    &StrokeStyle {
+                        rgb,
+                        alpha: stroke_alpha,
+                        width: base_lw * *width_mul,
+                        dash: None,
+                        force_butt_cap: false,
+                    },
                     dash,
                     clip_mask,
                 );
@@ -2429,9 +3038,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 self.stroke_segments(
                     segments,
                     hatch_clip_loops.as_ref(),
-                    rgb,
-                    alpha,
-                    eff_mul,
+                    &StrokeStyle {
+                        rgb,
+                        alpha,
+                        width: eff_mul,
+                        dash: None,
+                        force_butt_cap: false,
+                    },
                     dash,
                     clip_mask,
                 );
@@ -2443,31 +3056,18 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
                 alpha_override,
                 gradient,
                 ..
-            } => {
-                let rgb = if *use_fill_palette {
-                    self.lut.resolve_fill_resolved(style.color)
-                } else {
-                    self.lut.resolve_resolved(style.color)
-                };
-                let alpha = alpha_override.unwrap_or(style.alpha);
-                self.fill_contours(contours, rgb, alpha, *fill_rule, gradient.as_deref(), clip_mask);
-            }
+            } => self.emit_filled_contours(
+                prim,
+                contours,
+                *fill_rule,
+                *use_fill_palette,
+                *alpha_override,
+                gradient.as_deref(),
+                style,
+                clip_mask,
+            ),
             RichPrimitive::WipeoutMask { polygon, .. } => {
-                if !self.transparent_bg {
-                    let bg_rgb = if self.lut.theme == ThemeMode::Dark {
-                        (0, 0, 0)
-                    } else {
-                        (255, 255, 255)
-                    };
-                    self.fill_contours(
-                        std::slice::from_ref(polygon),
-                        bg_rgb,
-                        255,
-                        RichFillRule::EvenOdd,
-                        None,
-                        clip_mask,
-                    );
-                }
+                self.emit_wipeout_mask(prim, polygon, clip_mask);
             }
             RichPrimitive::RasterQuad(rq) => {
                 self.draw_raster_quad(&rq.spec, &rq.decoded, clip_mask);
@@ -2475,73 +3075,51 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             RichPrimitive::PointMarker { pos, .. } => {
                 let rgb = self.lut.resolve_resolved(style.color);
                 let d = 1.6 / self.proj.px_scale().max(1e-9);
+                let pt_style = StrokeStyle {
+                    rgb,
+                    alpha: stroke_alpha,
+                    width: 0.75,
+                    dash: None,
+                    force_butt_cap: false,
+                };
                 self.stroke_world_pts(
                     &[[pos[0] - d, pos[1]], [pos[0] + d, pos[1]]],
                     false,
-                    rgb,
-                    stroke_alpha,
-                    0.75,
+                    &pt_style,
                     None,
                     clip_mask,
                 );
                 self.stroke_world_pts(
                     &[[pos[0], pos[1] - d], [pos[0], pos[1] + d]],
                     false,
-                    rgb,
-                    stroke_alpha,
-                    0.75,
+                    &pt_style,
                     None,
                     clip_mask,
                 );
             }
             RichPrimitive::PositionedText(pt_data) => {
-                let crate::rich_ir::PositionedTextData {
-                    text,
-                    anchor_world,
-                    height_world,
-                    width_factor,
-                    rotation_rad,
-                    align_x,
-                    align_y,
-                    underlined,
-                    primary_font,
-                    big_font,
-                    ..
-                } = pt_data.as_ref();
                 let rgb = self.lut.resolve_resolved(style.color);
-                self.draw_text_with_shx(
-                    primary_font,
-                    big_font,
-                    text,
-                    anchor_world[0],
-                    anchor_world[1],
-                    *height_world,
-                    *rotation_rad,
-                    *width_factor,
-                    *align_x,
-                    *align_y,
-                    *underlined,
-                    rgb,
-                    clip_mask,
-                    clip_rect_opt,
-                );
+                let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
+                self.draw_text_with_shx(&placement, rgb, clip_mask, clip_rect_opt);
             }
         }
     }
 }
 
 impl<'a, 'b> RasterEmitter<'a, 'b> {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        ir: &'a RichSceneIR,
+    pub(crate) fn new(
+        res: RenderResources<'a>,
         vp: &'a Viewport,
-        lut: &'a PaletteLut,
-        shx_registry: &'a Arc<crate::shx_font::ShxFontRegistry>,
         pixmap: Pixmap,
-        font: Option<&'a Arc<Font>>,
         glyph_cache: &'b mut HashMap<(char, u16), (Metrics, Vec<u8>)>,
         dense_labels: bool,
     ) -> Self {
+        let RenderResources {
+            ir,
+            lut,
+            shx_registry,
+            font,
+        } = res;
         let label_occ = if dense_labels {
             let gw = ((vp.width as usize) + 3) / 4;
             let gh = ((vp.height as usize) + 3) / 4;
@@ -2562,19 +3140,21 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 shx_registry,
                 pixmap,
                 font,
+                fallback_fonts: load_fallback_fonts(None),
                 glyph_cache,
                 stroke_w: 0.95,
                 min_stroke_w: 0.55,
-                min_text_px_h: 1.5,
+                min_text_px_h: RASTER_MIN_TEXT_PX_H as f32,
                 max_text_px_h: 112.0,
                 shx_stroke_mul: 0.72,
                 transparent_bg: false,
-                respect_stroke_alpha: false,
+                respect_stroke_alpha: true,
                 label_occ,
                 halo_rgb,
                 scratch_mask: None,
                 drawn: 0,
                 text_drawn: 0,
+                text_greeked: 0,
             },
             clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
             slots: MAX_RASTER_CLIP_MASK_SLOTS,
@@ -2718,7 +3298,7 @@ impl<'a, 'b, P: PixelProjector> RasterEmitter<'a, 'b, P> {
 }
 
 impl RasterEmitter<'_, '_> {
-    fn emit_all(&mut self) {
+    pub(crate) fn emit_all(&mut self) {
         for prim in &self.canvas.ir.primitives {
             self.emit_primitive(prim);
         }
@@ -2773,30 +3353,40 @@ impl RasterEmitter<'_, '_> {
             let frac = (i as f64) / (divs as f64);
             let wx = bbox.0 + span_x * frac;
             let wy = bbox.3 - span_y * frac;
+            let tick_x = fmt_tick(wx, span_x);
             self.canvas.draw_text_styled_u(
-                &fmt_tick(wx, span_x),
-                wx + span_x * 0.008,
-                bbox.1 + span_y * 0.012,
-                badge_h_world,
-                0.0,
-                0.85,
-                0.0,
-                0.0,
-                false,
+                &TextPlacement {
+                    text: &tick_x,
+                    anchor_world: [wx + span_x * 0.008, bbox.1 + span_y * 0.012],
+                    height_world: badge_h_world,
+                    rot_rad: 0.0,
+                    width_factor: 0.85,
+                    align_x: 0.0,
+                    align_y: 0.0,
+                    underlined: false,
+                    primary_font: "",
+                    big_font: "",
+                    alpha: 255,
+                },
                 (25, 70, 140),
                 None,
                 None,
             );
+            let tick_y = fmt_tick(wy, span_y);
             self.canvas.draw_text_styled_u(
-                &fmt_tick(wy, span_y),
-                bbox.0 + span_x * 0.008,
-                wy - span_y * 0.015,
-                badge_h_world,
-                0.0,
-                0.85,
-                0.0,
-                1.0,
-                false,
+                &TextPlacement {
+                    text: &tick_y,
+                    anchor_world: [bbox.0 + span_x * 0.008, wy - span_y * 0.015],
+                    height_world: badge_h_world,
+                    rot_rad: 0.0,
+                    width_factor: 0.85,
+                    align_x: 0.0,
+                    align_y: 1.0,
+                    underlined: false,
+                    primary_font: "",
+                    big_font: "",
+                    alpha: 255,
+                },
                 (25, 70, 140),
                 None,
                 None,
@@ -2809,15 +3399,19 @@ impl RasterEmitter<'_, '_> {
                 let cy = bbox.3 - span_y * ((row as f64) + 0.16) / (divs as f64);
                 let tag = format!("{col_ch}{}", row + 1);
                 self.canvas.draw_text_styled_u(
-                    &tag,
-                    cx,
-                    cy,
-                    badge_h_world,
-                    0.0,
-                    0.85,
-                    0.0,
-                    1.0,
-                    false,
+                    &TextPlacement {
+                        text: &tag,
+                        anchor_world: [cx, cy],
+                        height_world: badge_h_world,
+                        rot_rad: 0.0,
+                        width_factor: 0.85,
+                        align_x: 0.0,
+                        align_y: 1.0,
+                        underlined: false,
+                        primary_font: "",
+                        big_font: "",
+                        alpha: 255,
+                    },
                     (25, 70, 140),
                     None,
                     None,
@@ -2840,6 +3434,46 @@ pub struct PixelMapping {
     pub pixel_basis: [[f64; 2]; 2],
 }
 
+/// Shared analytical text-greeking bar for sub-legibility text runs across raster & Vello backends.
+/// Returns `Some((world_p0, world_p1, bar_width_px, alpha))` conserving glyph ink energy.
+pub(crate) fn compute_text_greeking_bar(
+    placement: &TextPlacement<'_>,
+    total_w_world: f64,
+    px_scale: f64,
+) -> Option<([f64; 2], [f64; 2], f32, u8)> {
+    // Average sans/SHX glyph ink fill fraction over `(advance x cap_height)`.
+    const AVG_GLYPH_INK_DENSITY: f64 = 0.45;
+    let h_abs = placement.height_world.abs();
+    if !(h_abs.is_finite() && total_w_world.is_finite() && px_scale.is_finite() && px_scale > 0.0) {
+        return None;
+    }
+    let cap_px = h_abs * px_scale;
+    if cap_px < 0.15 {
+        return None;
+    }
+    let w_px = total_w_world * px_scale;
+    if w_px < 1.0 {
+        return None;
+    }
+    let bar_w_px = cap_px.clamp(0.55, 1.5) as f32;
+    let area_ratio = (cap_px / f64::from(bar_w_px)).min(1.0);
+    let base_alpha = (AVG_GLYPH_INK_DENSITY * area_ratio * 255.0)
+        .round()
+        .clamp(16.0, 140.0);
+    if placement.alpha == 0 {
+        return None;
+    }
+    let alpha = ((base_alpha * f64::from(placement.alpha)) / 255.0).round() as u8;
+    let dx = -total_w_world * f64::from(placement.align_x);
+    let y_mid = h_abs * (0.5 - f64::from(placement.align_y));
+    let (sr, cr) = placement.rot_rad.sin_cos();
+    let [wx, wy] = placement.anchor_world;
+    let p0 = [wx + dx * cr - y_mid * sr, wy + dx * sr + y_mid * cr];
+    let x1 = dx + total_w_world;
+    let p1 = [wx + x1 * cr - y_mid * sr, wy + x1 * sr + y_mid * cr];
+    Some((p0, p1, bar_w_px, alpha))
+}
+
 #[derive(Serialize)]
 pub struct RenderOutcome {
     pub ok: bool,
@@ -2855,6 +3489,8 @@ pub struct RenderOutcome {
     pub visible_entities: usize,
     pub drawn_primitives: usize,
     pub text_drawn: usize,
+    #[serde(default)]
+    pub text_greeked: usize,
     pub unsupported_count: usize,
     pub unsupported_kinds: Vec<String>,
     pub recommend_fallback: bool,
@@ -2867,6 +3503,10 @@ pub struct RenderOutcome {
     pub degraded: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_backend_fallback: Option<String>,
 }
 
 // tiny-skia #203: explicitly choose fast PNG compression for batch output.
@@ -3024,6 +3664,66 @@ pub fn compute_robust_bbox_for_doc(
     })
 }
 
+/// Strongly-typed options for raster rendering ([`render_scene`]).
+#[derive(Clone, Copy)]
+pub struct RenderSceneOpts<'a> {
+    pub path: &'a str,
+    pub out_path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    pub shx_dir: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub labels_path: Option<&'a str>,
+    pub allow_labels_overwrite: bool,
+    pub renderer: RenderBackend,
+}
+
+/// Strongly-typed options for pure-memory PNG raster rendering ([`render_scene_to_png_bytes`]).
+#[derive(Clone, Copy)]
+pub struct RenderMemOpts<'a> {
+    pub path: &'a str,
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub bbox_override: Option<(f64, f64, f64, f64)>,
+    pub max_px: u32,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    pub shx_dir: Option<&'a str>,
+    pub layers: Option<&'a [String]>,
+    pub renderer: RenderBackend,
+}
+
+impl<'a> From<&RenderSceneOpts<'a>> for RenderMemOpts<'a> {
+    fn from(opts: &RenderSceneOpts<'a>) -> Self {
+        Self {
+            path: opts.path,
+            layout: opts.layout,
+            auto_rotate: opts.auto_rotate,
+            theme: opts.theme,
+            bbox_override: opts.bbox_override,
+            max_px: opts.max_px,
+            font_path: opts.font_path,
+            ctb_path: opts.ctb_path,
+            coord_grid: opts.coord_grid,
+            revcloud_boxes: opts.revcloud_boxes,
+            shx_dir: opts.shx_dir,
+            layers: opts.layers,
+            renderer: opts.renderer,
+        }
+    }
+}
+
 pub fn render_file_impl(
     path_str: &str,
     out_path_str: &str,
@@ -3035,19 +3735,26 @@ pub fn render_file_impl(
     max_kb: usize,
     font_path: Option<&str>,
 ) -> Result<RenderOutcome, String> {
-    render_file_ex(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
         max_px,
         max_kb,
         font_path,
-        None,
-        false,
-    )
+        ctb_path: None,
+        coord_grid: false,
+        revcloud_boxes: &[],
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3064,10 +3771,10 @@ pub fn render_file_ex(
     ctb_path: Option<&str>,
     coord_grid: bool,
 ) -> Result<RenderOutcome, String> {
-    render_file_with_revclouds(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3076,8 +3783,14 @@ pub fn render_file_ex(
         font_path,
         ctb_path,
         coord_grid,
-        &[],
-    )
+        revcloud_boxes: &[],
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3095,10 +3808,10 @@ pub fn render_file_with_revclouds(
     coord_grid: bool,
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
 ) -> Result<RenderOutcome, String> {
-    render_file_with_options(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3108,8 +3821,13 @@ pub fn render_file_with_revclouds(
         ctb_path,
         coord_grid,
         revcloud_boxes,
-        None,
-    )
+        shx_dir: None,
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3128,10 +3846,10 @@ pub fn render_file_with_options(
     revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
     shx_dir: Option<&str>,
 ) -> Result<RenderOutcome, String> {
-    render_file_with_layers(
-        path_str,
-        out_path_str,
-        layout_arg,
+    render_scene(&RenderSceneOpts {
+        path: path_str,
+        out_path: out_path_str,
+        layout: layout_arg,
         auto_rotate,
         theme,
         bbox_override,
@@ -3142,31 +3860,12 @@ pub fn render_file_with_options(
         coord_grid,
         revcloud_boxes,
         shx_dir,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn render_file_with_layers(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
-) -> Result<RenderOutcome, String> {
-    render_file_with_labels(
-        path_str, out_path_str, layout_arg, auto_rotate, theme, bbox_override, max_px, max_kb,
-        font_path, ctb_path, coord_grid, revcloud_boxes, shx_dir, layers, None,
-    ).map(|(render, _)| render)
+        layers: None,
+        labels_path: None,
+        allow_labels_overwrite: false,
+        renderer: RenderBackend::TinySkia,
+    })
+    .map(|(outcome, _)| outcome)
 }
 
 fn canonicalize_target_for_compare(p: &Path) -> Option<PathBuf> {
@@ -3194,113 +3893,322 @@ fn paths_refer_to_same_target(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// A label sidecar must use this render's exact IR, projection and fonts.
-#[allow(clippy::too_many_arguments)]
-pub fn render_file_with_labels(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+/// Read-only shared rendering resources hoisted once per host drawing so multi-frame exports
+/// (`split-frames`) prepare `PreparedLayout`, CTB palette, SHX registry, and TrueType font once
+/// and rasterize every frame in parallel with zero repeated layout preparation.
+pub(crate) struct PreparedFrameRenderBatch<'a> {
+    pub doc: &'a CadDocument,
+    pub path: &'a Path,
+    pub prepared: PreparedLayout<'a>,
+    pub theme_mode: ThemeMode,
+    pub lut: PaletteLut,
+    pub font: Option<Arc<Font>>,
+    pub shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
+    pub shx_dir: Option<String>,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub coord_grid: bool,
+}
+
+pub(crate) struct PreparedFrameBatchOpts<'a> {
+    pub layout: &'a str,
+    pub auto_rotate: bool,
+    pub theme: &'a str,
+    pub max_px: u32,
+    pub max_kb: usize,
+    pub font_path: Option<&'a str>,
+    pub ctb_path: Option<&'a str>,
+    pub coord_grid: bool,
+    pub shx_dir: Option<&'a str>,
+}
+
+impl<'a> PreparedFrameRenderBatch<'a> {
+    pub(crate) fn prepare(
+        doc: &'a CadDocument,
+        path: &'a Path,
+        opts: &PreparedFrameBatchOpts<'_>,
+    ) -> Result<Self, String> {
+        crate::error_classify::validate_theme(opts.theme)?;
+        let theme_mode = ThemeMode::parse(opts.theme);
+        let prepared = PreparedLayout::prepare(doc, path, opts.layout, opts.auto_rotate, false)?;
+        let ctb_map = match opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cp) => crate::ctb::parse_ctb_file_checked(Path::new(cp)).ok(),
+            None => None,
+        };
+        let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+        let (font_pair, _) = load_font_with_source_checked(opts.font_path);
+        let font = font_pair.map(|(f, _)| f);
+        let shx_reg = cached_shx_registry_for_drawing(
+            opts.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+            Some(path),
+        );
+        Ok(Self {
+            doc,
+            path,
+            prepared,
+            theme_mode,
+            lut,
+            font,
+            shx_reg,
+            shx_dir: opts.shx_dir.map(String::from),
+            max_px: opts.max_px,
+            max_kb: opts.max_kb,
+            coord_grid: opts.coord_grid,
+        })
+    }
+
+    /// Rasterize a single frame crop using the shared read-only [`PreparedLayout`] and resources.
+    pub(crate) fn render_frame_jpg(
+        &self,
+        out_path_str: &str,
+        bbox: (f64, f64, f64, f64),
+    ) -> Result<(), String> {
+        if !(bbox.0.is_finite() && bbox.1.is_finite() && bbox.2.is_finite() && bbox.3.is_finite()) {
+            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
+        }
+        let target_bbox = self.prepared.framed_bbox(Some(bbox)).ok_or_else(|| {
+            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        })?;
+        let vp = Viewport::new(target_bbox, self.max_px, self.prepared.ucs_deg);
+        let _canvas = crate::memory_budget::reserve(
+            "raster canvas",
+            (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12),
+        )?;
+        let mut pixmap =
+            Pixmap::new(vp.width, vp.height).ok_or_else(|| "Failed to allocate Pixmap".to_string())?;
+        let bg = if self.theme_mode == ThemeMode::Dark {
+            SkColor::from_rgba8(0, 0, 0, 255)
+        } else {
+            SkColor::from_rgba8(255, 255, 255, 255)
+        };
+        pixmap.fill(bg);
+        let ir_opts = RichBuildOptions {
+            px_per_unit: vp.scale,
+            cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+            view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+            allow_subpixel_cull: true,
+            allow_mega_guard: false,
+            allow_raster_lod: true,
+            text_only: false,
+            expand_complex_linetypes: true,
+            generate_hatch_patterns: true,
+            decode_rasters: true,
+            shx_dir: self.shx_dir.clone(),
+            layer_filter: None,
+            include_nonplot: false,
+            skip_acis_wireframe: false,
+            shaded_3d_handles: None,
+        };
+        let ir = build_rich_scene_ir_prepared_with_font(
+            self.doc,
+            self.path,
+            &self.prepared,
+            &ir_opts,
+            self.font.as_deref(),
+        );
+        ir.check_text_layout()?;
+        let mut glyph_cache = HashMap::with_capacity(256);
+        let mut emitter = RasterEmitter::new(
+            RenderResources {
+                ir: &ir,
+                lut: &self.lut,
+                shx_registry: &self.shx_reg,
+                font: self.font.as_ref(),
+            },
+            &vp,
+            pixmap,
+            &mut glyph_cache,
+            self.prepared.visible_texts > 4_000,
+        );
+        emitter.emit_all();
+        if self.coord_grid {
+            emitter.draw_coord_grid_ruler(target_bbox, 4);
+        }
+        encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
+        Ok(())
+    }
+}
+
+/// SHX registry for a render of `path`: explicit `--shx-dir`, then SHX fonts bundled beside
+/// the drawing (same discovery as `inspect`/`query`), then the configured SHX directories and standard dirs.
+fn shx_registry_for_render(
     shx_dir: Option<&str>,
-    layers: Option<&[String]>,
-    labels_path: Option<&str>,
-) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
-    render_file_with_labels_opts(
-        path_str,
-        out_path_str,
-        layout_arg,
-        auto_rotate,
-        theme,
-        bbox_override,
-        max_px,
-        max_kb,
-        font_path,
-        ctb_path,
-        coord_grid,
-        revcloud_boxes,
-        shx_dir,
-        layers,
-        labels_path,
-        false,
+    path: &Path,
+) -> Arc<crate::shx_font::ShxFontRegistry> {
+    cached_shx_registry_for_drawing(
+        shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
+        Some(path),
     )
 }
 
-/// Internal variant of [`render_file_with_labels`] accepting explicit `allow_labels_overwrite`
-/// for MCP `cad_render` / `cad_crop` (`overwrite: true`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_file_with_labels_opts(
-    path_str: &str,
-    out_path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    theme: &str,
-    bbox_override: Option<(f64, f64, f64, f64)>,
-    max_px: u32,
-    max_kb: usize,
-    font_path: Option<&str>,
-    ctb_path: Option<&str>,
-    coord_grid: bool,
-    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
+/// Composite 3D ACIS solids when no layer filter is active and return `(tris, shaded_handles)`.
+fn composite_3d_layer(
+    doc: &CadDocument,
+    raw_layout: &str,
+    vp: &Viewport,
+    theme_mode: ThemeMode,
+    pixmap: &mut Pixmap,
+) -> Result<(usize, Option<std::collections::HashSet<acadrust::types::Handle>>), String> {
+    let out = crate::render_3d_zbuf::composite_3d_solids_zbuf(doc, raw_layout, vp, theme_mode, pixmap)?;
+    let handles = (!out.shaded_handles.is_empty()).then_some(out.shaded_handles);
+    Ok((out.tris, handles))
+}
+
+/// Fail fast before any rendering or image write: an output path that must be refused aborts
+/// the whole command up front, otherwise the caller loses the pre-existing image at `out` even
+/// though the command reports an error.
+fn check_scene_outputs(
+    source: &Path,
+    out: &str,
     labels_path: Option<&str>,
     allow_labels_overwrite: bool,
-) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+) -> Result<(), crate::CadError> {
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(out))?;
+    let Some(lp) = labels_path else {
+        return Ok(());
+    };
+    // The image and the labels export cannot share one path: whichever is
+    // written second destroys the first, so reject the combination before
+    // either write happens.
+    if paths_refer_to_same_target(Path::new(lp), Path::new(out)) {
+        return Err(crate::CadError::invalid_args(format!(
+            "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
+        )));
+    }
+    crate::writeback::refuse_source_overwrite(&[source], Path::new(lp))?;
+    crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
+    Ok(())
+}
+
+struct RenderedSceneResult {
+    pixmap: Pixmap,
+    vp: Viewport,
+    ir: RichSceneIR,
+    font: Option<Arc<Font>>,
+    shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
+    out_bb: [f64; 4],
+    doc_cache_hit: bool,
+    visible_entities: usize,
+    drawn_primitives: usize,
+    text_drawn: usize,
+    text_greeked: usize,
+    fallback_reason: Option<String>,
+    missing_glyphs: Option<MissingGlyphsReport>,
+    font_source: Option<String>,
+    degraded: bool,
+    degraded_reasons: Vec<String>,
+    active_backend: &'static str,
+    backend_fallback: Option<String>,
+    _canvas: crate::memory_budget::Reservation<'static>,
+}
+
+impl RenderedSceneResult {
+    fn into_outcome(self, out_path: String, width: u32, height: u32, size_kb: f64) -> RenderOutcome {
+        RenderOutcome {
+            ok: true,
+            out_path,
+            layout: self.ir.active_layout,
+            width,
+            height,
+            size_kb,
+            bbox: self.out_bb,
+            mapping: self.vp.pixel_mapping(width, height),
+            doc_cache_hit: self.doc_cache_hit,
+            visible_entities: self.visible_entities,
+            drawn_primitives: self.drawn_primitives,
+            text_drawn: self.text_drawn,
+            text_greeked: self.text_greeked,
+            unsupported_count: self.ir.unsupported_count,
+            unsupported_kinds: self.ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
+            recommend_fallback: self.fallback_reason.is_some(),
+            fallback_reason: self.fallback_reason,
+            missing_glyphs: self.missing_glyphs,
+            font_source: self.font_source,
+            degraded: self.degraded,
+            degraded_reasons: self.degraded_reasons,
+            render_backend: Some(self.active_backend.to_string()),
+            render_backend_fallback: self.backend_fallback,
+        }
+    }
+}
+
+fn validate_bbox_override(bbox_override: Option<(f64, f64, f64, f64)>) -> Result<(), crate::CadError> {
     if let Some(b) = bbox_override {
         if !(b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite()) {
-            return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
-        }
-    }
-    // Fail fast before any rendering or image write: a labels output path that
-    // would be refused at export time must abort the whole command up front,
-    // otherwise the caller loses the pre-existing image at `out_path_str` even
-    // though the command reports an error.
-    if let Some(lp) = labels_path {
-        // The image and the labels export cannot share one path: whichever is
-        // written second destroys the first, so reject the combination before
-        // either write happens.
-        if paths_refer_to_same_target(Path::new(lp), Path::new(out_path_str)) {
-            return Err(format!(
-                "InvalidArgs: InvalidArgument: labels_json path {lp} must differ from the image output path"
+            return Err(crate::CadError::invalid_bbox(
+                "InvalidBBox: bbox coordinates must be finite numbers",
             ));
         }
-        crate::svg_labels::check_labels_out_writable(Path::new(lp), allow_labels_overwrite)?;
     }
-    let path = Path::new(path_str);
-    let (doc, probe, doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare(&doc, path, layout_arg, auto_rotate, bbox_override.is_none())?;
+    Ok(())
+}
+
+fn compute_scene_and_target_bboxes(
+    prepared: &PreparedLayout<'_>,
+    bbox_override: Option<(f64, f64, f64, f64)>,
+) -> Result<((f64, f64, f64, f64), (f64, f64, f64, f64)), crate::CadError> {
     let scene_bbox = if let Some(b) = bbox_override {
         (b.0.min(b.2), b.1.min(b.3), b.0.max(b.2), b.1.max(b.3))
     } else {
         prepared.smart_bbox.ok_or_else(|| {
-            "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+            crate::CadError::empty_drawing(
+                "EmptyFile: no drawable entities or non-empty bounding box in layout",
+            )
         })?
     };
     let target_bbox = prepared.framed_bbox(bbox_override).ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        crate::CadError::empty_drawing(
+            "EmptyFile: no drawable entities or non-empty bounding box in layout",
+        )
     })?;
+    Ok((scene_bbox, target_bbox))
+}
 
-    let mut fallback_reason: Option<String> = None;
+fn resolve_initial_fallback_reason(probe: &crate::ProbeInfo) -> Option<String> {
     if probe.tianzheng_suspected {
-        fallback_reason = Some("tianzheng_suspected".to_string());
+        Some("tianzheng_suspected".to_string())
     } else if probe.unknown_entities > 0 {
-        fallback_reason = Some(format!("unknown_entities={}", probe.unknown_entities));
-    } else if prepared.has_underlay {
-        fallback_reason = Some("unsupported_UNDERLAY".to_string());
+        Some(format!("unknown_entities={}", probe.unknown_entities))
+    } else {
+        None
     }
+}
 
-    crate::error_classify::validate_theme(theme)?;
-    let theme_mode = ThemeMode::parse(theme);
-    let mut degraded_reasons: Vec<String> = Vec::new();
-    let ctb_map = match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
+fn resolve_post_render_fallback_reason(
+    mut fallback_reason: Option<String>,
+    ir: &RichSceneIR,
+    drawn_no_3d: usize,
+    zbuf_3d_tris: usize,
+    visible_entities: usize,
+) -> Option<String> {
+    if fallback_reason.is_none() && ir.unsupported_count > 0 {
+        for &k in &ir.unsupported_kinds {
+            if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
+                fallback_reason = Some(format!("unsupported_{k}"));
+                break;
+            }
+            if k == "3DSOLID"
+                && ((ir.unsupported_count >= 5
+                    && ir.unsupported_count * 2 >= visible_entities.max(1))
+                    || (ir.unsupported_count >= 10 && drawn_no_3d < ir.unsupported_count))
+            {
+                fallback_reason = Some("unsupported_3DSOLID".to_string());
+                break;
+            }
+        }
+    }
+    if fallback_reason.is_none()
+        && drawn_no_3d == 0
+        && zbuf_3d_tris == 0
+        && visible_entities > 0
+    {
+        fallback_reason = Some("zero_drawn_primitives".to_string());
+    }
+    fallback_reason
+}
+
+fn load_raster_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
+    match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(cp) => match crate::ctb::parse_ctb_file_checked(Path::new(cp)) {
             Ok(m) => Some(m),
             Err(err) => {
@@ -3309,69 +4217,36 @@ pub(crate) fn render_file_with_labels_opts(
             }
         },
         None => None,
-    };
-    let vp = Viewport::new(target_bbox, max_px, prepared.ucs_deg);
-    let _canvas = crate::memory_budget::reserve("raster canvas", (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12))?;
-    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
-    let mut pixmap =
-        Pixmap::new(vp.width, vp.height).ok_or_else(|| "Failed to allocate Pixmap".to_string())?;
+    }
+}
+
+fn alloc_bg_pixmap(width: u32, height: u32, theme_mode: ThemeMode) -> Result<Pixmap, crate::CadError> {
+    let mut pixmap = Pixmap::new(width, height)
+        .ok_or_else(|| crate::CadError::runtime("Failed to allocate Pixmap"))?;
     let bg = if theme_mode == ThemeMode::Dark {
         SkColor::from_rgba8(0, 0, 0, 255)
     } else {
         SkColor::from_rgba8(255, 255, 255, 255)
     };
     pixmap.fill(bg);
+    Ok(pixmap)
+}
 
-    let layer_filter = layers.and_then(|ls| {
+fn parse_layer_filter_set(layers: Option<&[String]>) -> Option<std::collections::HashSet<String>> {
+    layers.and_then(|ls| {
         let s: std::collections::HashSet<String> = ls
             .iter()
             .map(|l| l.trim().to_ascii_lowercase())
             .filter(|l| !l.is_empty())
             .collect();
         if s.is_empty() { None } else { Some(s) }
-    });
-    let opts = RichBuildOptions {
-        px_per_unit: vp.scale,
-        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
-        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
-        allow_subpixel_cull: true,
-        allow_mega_guard: false,
-        text_only: false,
-        expand_complex_linetypes: true,
-        generate_hatch_patterns: true,
-        decode_rasters: true,
-        shx_dir: shx_dir.map(String::from),
-        layer_filter,
-    };
-    let (font_pair, font_warn) = load_font_with_source_checked(font_path);
-    if let Some(w) = font_warn {
-        degraded_reasons.push(w);
-    }
-    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
-    let ir = build_rich_scene_ir_prepared_with_font(
-        &doc, path, &prepared, &opts, font_pair.as_ref().map(|(f, _)| f.as_ref()),
-    );
-    ir.check_text_layout()?;
-    let missing_glyphs = scan_ir_missing_glyphs(
-        &ir,
-        font_pair.as_ref().map(|(f, _)| f.as_ref()),
-        font_pair.as_ref().map(|(_, s)| s.as_str()),
-    );
-    let font = font_pair.map(|(f, _)| f);
-    let shx_reg = cached_shx_registry(shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new));
-    let mut glyph_cache = HashMap::with_capacity(256);
-    let mut emitter = RasterEmitter::new(
-        &ir,
-        &vp,
-        &lut,
-        &shx_reg,
-        pixmap,
-        font.as_ref(),
-        &mut glyph_cache,
-        prepared.visible_texts > 4_000,
-    );
-    emitter.emit_all();
+    })
+}
 
+fn paint_revcloud_boxes(
+    emitter: &mut RasterEmitter<'_, '_>,
+    revcloud_boxes: &[(f64, f64, f64, f64, [u8; 3])],
+) {
     // Draw wavy scalloped CAD revision clouds + tinted highlights for `diff --jpg`
     for &(rx0, ry0, rx1, ry1, rgb_col) in revcloud_boxes {
         let (px0, py0) = emitter.canvas.proj.to_px(rx0, ry0);
@@ -3392,10 +4267,13 @@ pub(crate) fn render_file_with_labels_opts(
                 let mut fpaint = Paint::default();
                 fpaint.set_color(SkColor::from_rgba8(rgb_col[0], rgb_col[1], rgb_col[2], 36));
                 fpaint.anti_alias = true;
-                emitter
-                    .canvas
-                    .pixmap
-                    .fill_path(&p, &fpaint, FillRule::Winding, Transform::identity(), None);
+                emitter.canvas.pixmap.fill_path(
+                    &p,
+                    &fpaint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
                 let mut spaint = Paint::default();
                 spaint.set_color(SkColor::from_rgba8(rgb_col[0], rgb_col[1], rgb_col[2], 235));
                 spaint.anti_alias = true;
@@ -3405,44 +4283,163 @@ pub(crate) fn render_file_with_labels_opts(
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 };
-                emitter
-                    .canvas
-                    .pixmap
-                    .stroke_path(&p, &spaint, &st, Transform::identity(), None);
+                emitter.canvas.pixmap.stroke_path(
+                    &p,
+                    &spaint,
+                    &st,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
     }
+}
 
-    if coord_grid {
-        emitter.draw_coord_grid_ruler(target_bbox, 4);
-    }
+struct RasterEmitInput<'a> {
+    resources: RenderResources<'a>,
+    vp: &'a Viewport,
+    target_bbox: (f64, f64, f64, f64),
+    dense_labels: bool,
+    has_zbuf_3d: bool,
+    renderer: RenderBackend,
+    revcloud_boxes: &'a [(f64, f64, f64, f64, [u8; 3])],
+    coord_grid: bool,
+}
 
-    if fallback_reason.is_none() && ir.unsupported_count > 0 {
-        for &k in &ir.unsupported_kinds {
-            if matches!(k, "IMAGE" | "UNDERLAY" | "UNKNOWN") {
-                fallback_reason = Some(format!("unsupported_{k}"));
-                break;
-            }
-            if k == "3DSOLID"
-                && ((ir.unsupported_count >= 5
-                    && ir.unsupported_count * 2 >= prepared.visible_entities.max(1))
-                    || (ir.unsupported_count >= 10 && emitter.canvas.drawn < ir.unsupported_count))
-            {
-                fallback_reason = Some("unsupported_3DSOLID".to_string());
-                break;
-            }
-        }
-    }
-    if fallback_reason.is_none() && emitter.canvas.drawn == 0 && prepared.visible_entities > 0 {
-        fallback_reason = Some("zero_drawn_primitives".to_string());
-    }
+struct RasterEmitOutput {
+    pixmap: Pixmap,
+    drawn_no_3d: usize,
+    text_drawn: usize,
+    text_greeked: usize,
+    active_backend: &'static str,
+    backend_fallback: Option<String>,
+}
 
-    let (size_kb, final_w, final_h) =
-        encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), max_kb)?;
-    let drawn_primitives = emitter.canvas.drawn;
-    let text_drawn = emitter.canvas.text_drawn;
-    drop(emitter);
-    drop(glyph_cache);
+fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmitOutput {
+    let mut glyph_cache = HashMap::with_capacity(256);
+    let mut emitter = RasterEmitter::new(
+        input.resources,
+        input.vp,
+        pixmap,
+        &mut glyph_cache,
+        input.dense_labels,
+    );
+    let (active_backend, backend_fallback) =
+        crate::render_vello::render_ir_with_backend_composited(
+            &mut emitter,
+            input.renderer,
+            input.has_zbuf_3d,
+        );
+    paint_revcloud_boxes(&mut emitter, input.revcloud_boxes);
+    if input.coord_grid {
+        emitter.draw_coord_grid_ruler(input.target_bbox, 4);
+    }
+    RasterEmitOutput {
+        pixmap: emitter.canvas.pixmap,
+        drawn_no_3d: emitter.canvas.drawn,
+        text_drawn: emitter.canvas.text_drawn,
+        text_greeked: emitter.canvas.text_greeked,
+        active_backend,
+        backend_fallback,
+    }
+}
+
+fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, crate::CadError> {
+    validate_bbox_override(opts.bbox_override)?;
+    let path = Path::new(opts.path);
+    let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
+    let prepared = PreparedLayout::prepare_cached(
+        &doc,
+        path,
+        opts.layout,
+        opts.auto_rotate,
+        opts.bbox_override.is_none(),
+    )?;
+    // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
+    probe.project_layout(&prepared.raw_layout);
+    let (scene_bbox, target_bbox) =
+        compute_scene_and_target_bboxes(&prepared, opts.bbox_override)?;
+    let initial_fallback = resolve_initial_fallback_reason(&probe);
+
+    crate::error_classify::validate_theme_typed(opts.theme)?;
+    let theme_mode = ThemeMode::parse(opts.theme);
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let ctb_map = load_raster_ctb(opts.ctb_path, &mut degraded_reasons);
+    let vp = Viewport::new(target_bbox, opts.max_px, prepared.ucs_deg);
+    let canvas_budget = crate::memory_budget::reserve_typed(
+        "raster canvas",
+        (vp.width as usize).saturating_mul(vp.height as usize).saturating_mul(12),
+    )?;
+    let lut = PaletteLut::new_with_ctb(theme_mode, ctb_map.as_ref());
+    let mut pixmap = alloc_bg_pixmap(vp.width, vp.height, theme_mode)?;
+
+    let layer_filter = parse_layer_filter_set(opts.layers);
+    let (zbuf_3d_tris, shaded_3d_handles) = if opts.layers.is_none() {
+        composite_3d_layer(&doc, &prepared.raw_layout, &vp, theme_mode, &mut pixmap)?
+    } else {
+        (0, None)
+    };
+    let ir_opts = RichBuildOptions {
+        px_per_unit: vp.scale,
+        cull_bbox: Some([target_bbox.0, target_bbox.1, target_bbox.2, target_bbox.3]),
+        view_span_world: ((vp.width.max(vp.height) as f64) / vp.scale.max(1e-9)) * 2.0,
+        allow_subpixel_cull: true,
+        allow_raster_lod: true,
+        shx_dir: opts.shx_dir.map(String::from),
+        layer_filter,
+        skip_acis_wireframe: zbuf_3d_tris > 0,
+        shaded_3d_handles,
+        ..RichBuildOptions::default()
+    };
+    let (font_pair, font_warn) = load_font_with_source_checked(opts.font_path);
+    if let Some(w) = font_warn {
+        degraded_reasons.push(w);
+    }
+    let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
+    let ir = build_rich_scene_ir_prepared_with_font(
+        &doc,
+        path,
+        &prepared,
+        &ir_opts,
+        font_pair.as_ref().map(|(f, _)| f.as_ref()),
+    );
+    ir.check_text_layout()?;
+    let font = font_pair.map(|(f, _)| f);
+    let shx_reg = shx_registry_for_render(opts.shx_dir, path);
+    let missing_glyphs = scan_ir_missing_glyphs(
+        &ir,
+        font.as_ref().map(|f| f.as_ref()),
+        font_source.as_deref(),
+        Some(shx_reg.as_ref()),
+        Some((vp.scale, RASTER_MIN_TEXT_PX_H)),
+    );
+    let emit_out = execute_raster_emit(
+        pixmap,
+        &RasterEmitInput {
+            resources: RenderResources {
+                ir: &ir,
+                lut: &lut,
+                shx_registry: &shx_reg,
+                font: font.as_ref(),
+            },
+            vp: &vp,
+            target_bbox,
+            dense_labels: prepared.visible_texts > 4_000,
+            has_zbuf_3d: zbuf_3d_tris > 0,
+            renderer: opts.renderer,
+            revcloud_boxes: opts.revcloud_boxes,
+            coord_grid: opts.coord_grid,
+        },
+    );
+    let fallback_reason = resolve_post_render_fallback_reason(
+        initial_fallback,
+        &ir,
+        emit_out.drawn_no_3d,
+        zbuf_3d_tris,
+        prepared.visible_entities,
+    );
+    let drawn_primitives = emit_out.drawn_no_3d.saturating_add(zbuf_3d_tris);
+    ir.wide_dash_fallbacks.append_reasons(&mut degraded_reasons);
     let out_bb = crate::round_bbox4_like_inspect([
         scene_bbox.0,
         scene_bbox.1,
@@ -3450,50 +4447,251 @@ pub(crate) fn render_file_with_labels_opts(
         scene_bbox.3,
     ]);
     let xref_status = crate::fidelity_ext::collect_xref_status_rs(&doc, path);
+    ir.hatch_limits.append_reason(&mut degraded_reasons);
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
         &probe,
         &xref_status,
-        shx_dir,
+        opts.shx_dir,
+        Some(path),
         ir.cycle_refs_count,
         ir.depth_truncated_count,
     );
-    let degraded = !degraded_reasons.is_empty();
-    let labels = labels_path.map(|path| crate::svg_labels::export_labels_from_scene_with_overwrite(
-        path, &ir, vp, (final_w, final_h), out_bb, font, shx_reg, allow_labels_overwrite,
-    )).transpose()?;
-    Ok((RenderOutcome {
-        ok: true,
-        out_path: out_path_str.to_string(),
-        layout: ir.active_layout.clone(),
-        width: final_w,
-        height: final_h,
-        size_kb,
-        bbox: out_bb,
-        mapping: vp.pixel_mapping(final_w, final_h),
+    ir.linetype_rep_limits.append_reason(&mut degraded_reasons);
+    if let Some(mg) = &missing_glyphs {
+        degraded_reasons.push(missing_glyphs_degraded_reason(mg));
+    }
+    Ok(RenderedSceneResult {
+        pixmap: emit_out.pixmap,
+        vp,
+        ir,
+        font,
+        shx_reg,
+        out_bb,
         doc_cache_hit: doc_hit,
         visible_entities: prepared.visible_entities,
         drawn_primitives,
-        text_drawn,
-        unsupported_count: ir.unsupported_count,
-        unsupported_kinds: ir.unsupported_kinds.iter().map(|s| (*s).to_string()).collect(),
-        recommend_fallback: fallback_reason.is_some(),
+        text_drawn: emit_out.text_drawn,
+        text_greeked: emit_out.text_greeked,
         fallback_reason,
         missing_glyphs,
         font_source,
-        degraded,
+        degraded: !degraded_reasons.is_empty(),
         degraded_reasons,
-    }, labels))
+        active_backend: emit_out.active_backend,
+        backend_fallback: emit_out.backend_fallback,
+        _canvas: canvas_budget,
+    })
+}
+
+/// Pure-memory PNG scene renderer encoding RGBA pixels via [`encode_rgba_png`] with zero temp files.
+pub fn render_scene_to_png_bytes(
+    opts: &RenderMemOpts<'_>,
+) -> Result<(RenderOutcome, Vec<u8>), crate::CadError> {
+    crate::ensure_domain_hooks_registered();
+    let rendered = render_scene_pixmap(opts)?;
+    let bytes = encode_rgba_png(&rendered.pixmap)?;
+    let final_w = rendered.pixmap.width();
+    let final_h = rendered.pixmap.height();
+    let size_kb = (bytes.len() as f64 / 1024.0 * 10.0).round() / 10.0;
+    let outcome = rendered.into_outcome(String::new(), final_w, final_h, size_kb);
+    Ok((outcome, bytes))
+}
+
+/// Unified raster scene renderer (with optional synchronized label sidecar export).
+pub fn render_scene(
+    render_opts: &RenderSceneOpts<'_>,
+) -> Result<(RenderOutcome, Option<crate::svg_labels::LabelsExportOutcome>), String> {
+    let render_started = std::time::Instant::now();
+    crate::ensure_domain_hooks_registered();
+    validate_bbox_override(render_opts.bbox_override).map_err(String::from)?;
+    let path = Path::new(render_opts.path);
+    check_scene_outputs(
+        path,
+        render_opts.out_path,
+        render_opts.labels_path,
+        render_opts.allow_labels_overwrite,
+    )?;
+    let mem_opts = RenderMemOpts::from(render_opts);
+    let rendered = render_scene_pixmap(&mem_opts).map_err(String::from)?;
+    let (size_kb, final_w, final_h) = encode_pixmap(
+        &rendered.pixmap,
+        Path::new(render_opts.out_path),
+        render_opts.max_kb,
+    )?;
+    let labels = render_opts
+        .labels_path
+        .map(|lp| {
+            crate::svg_labels::export_labels_from_scene_opts(
+                crate::svg_labels::LabelSceneExportOpts {
+                    out_json_path: lp,
+                    ir: &rendered.ir,
+                    vp: rendered.vp,
+                    rendered_dims: (final_w, final_h),
+                    rendered_bbox: rendered.out_bb,
+                    font: rendered.font.clone(),
+                    shx_registry: rendered.shx_reg.clone(),
+                    allow_overwrite: render_opts.allow_labels_overwrite,
+                },
+            )
+        })
+        .transpose()?;
+    crate::cad_flow_step!(
+        "render.out",
+        format!(
+            "{}->{},{}x{}",
+            crate::cad_trace::compact_path(render_opts.path),
+            crate::cad_trace::compact_path(render_opts.out_path),
+            final_w,
+            final_h
+        ),
+        format!("prims={},kb={size_kb}", rendered.drawn_primitives)
+    );
+    let outcome = rendered.into_outcome(
+        render_opts.out_path.to_string(),
+        final_w,
+        final_h,
+        size_kb,
+    );
+    emit_render_summary(&outcome, render_started.elapsed().as_millis() as u64);
+    Ok((outcome, labels))
+}
+
+fn emit_render_summary(outcome: &RenderOutcome, elapsed_ms: u64) {
+    if !crate::cad_trace::is_enabled() {
+        return;
+    }
+    crate::cad_trace::emit(
+        "render.summary",
+        serde_json::json!({
+            "backend": outcome.render_backend,
+            "layout": outcome.layout,
+            "visible_entities": outcome.visible_entities,
+            "drawn_primitives": outcome.drawn_primitives,
+            "text_drawn": outcome.text_drawn,
+            "text_greeked": outcome.text_greeked,
+            "unsupported_count": outcome.unsupported_count,
+            "degraded": outcome.degraded,
+            "degraded_reasons": outcome.degraded_reasons,
+            "elapsed_ms": elapsed_ms,
+        }),
+    );
+}
+
+/// Render a single isolated model/paper/viewport source entity highlight PNG for
+/// `scene_ir::source::run` so `scene_ir::source` stays free of `tiny-skia` / `render`.
+pub fn render_source_entity_highlight(
+    input: &crate::scene_ir::source::HighlightInput<'_>,
+) -> Result<serde_json::Value, String> {
+    let e = input.entity;
+    let out = input.out;
+    let max_px = input.max_px;
+    if !out.to_ascii_lowercase().ends_with(".png") || !(32..=4096).contains(&max_px) {
+        return Err("InvalidArgs: source highlight requires PNG, 32..4096 px".into());
+    }
+    if e.points.len() < 2 || !crate::scene_ir::source::is_highlightable(e) {
+        return Err("UnsupportedSource: highlight requires a native curve or polyline".into());
+    }
+    let [x, y, u, v] = e.bbox;
+    let span = (u - x).max(v - y);
+    if span <= 0. || !span.is_finite() {
+        return Err("EmptyProjection: no XY extent".into());
+    }
+    let margin = span * 0.08;
+    let bbox = [x - margin, y - margin, u + margin, v + margin];
+    let vp = Viewport::new((bbox[0], bbox[1], bbox[2], bbox[3]), max_px, 0.);
+    let (w, h) = vp.dims();
+    let _lease = crate::memory_budget::reserve("source highlight", w as usize * h as usize * 12)?;
+    let mut pix = Pixmap::new(w, h).ok_or("ResourceLimit: source highlight")?;
+    pix.fill(SkColor::WHITE);
+    let mut stroke = |points: &[[f64; 2]], closed| {
+        stroke_projected(
+            &mut pix,
+            &vp,
+            points,
+            closed,
+            (211, 55, 25),
+            255,
+            2.,
+            None,
+            None,
+        )
+    };
+    let (drawn, samples) = if let Some(paths) = input.clipped_paths {
+        (
+            paths.iter().map(|p| stroke(p, false)).sum::<usize>(),
+            paths.iter().map(Vec::len).sum::<usize>(),
+        )
+    } else if e.hatch_paths.is_some() {
+        (e.hatch_rings().map(|ring| stroke(ring, true)).sum(), e.points.len())
+    } else {
+        (stroke(&e.points, e.closed), e.points.len())
+    };
+    if drawn == 0 || !pix.pixels().iter().any(|p| p.green() < 255) {
+        return Err("EmptyProjection: no visible ink".into());
+    }
+    let bytes = encode_rgba_png(&pix)?;
+    fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    let mapping = vp.pixel_mapping(w, h);
+    Ok(serde_json::json!({
+        "scope": "isolated_model_geometry",
+        "out": out,
+        "bbox": bbox,
+        "width": w,
+        "height": h,
+        "scene_anchor": mapping.scene_anchor,
+        "pixel_anchor": mapping.pixel_anchor,
+        "pixel_basis": mapping.pixel_basis,
+        "pixel_scale": [vp.scale, -vp.scale],
+        "sample_count": samples,
+        "bytes": bytes.len(),
+    }))
+}
+
+/// Clamp a wide polyline stroke multiplier into `[min(base_mul, max_mul), max_mul]`
+/// without panicking when `base_mul > max_mul` (e.g. `effective_lw_mul > 6.0` on a
+/// small canvas) or when any input is non-finite.
+pub(crate) fn clamp_wide_stroke_mul(cw_mul: f32, base_mul: f32, max_mul: f32) -> f32 {
+    let hi = if max_mul.is_finite() {
+        max_mul.max(0.0)
+    } else {
+        0.0
+    };
+    let lo = if base_mul.is_finite() {
+        base_mul.max(0.0).min(hi)
+    } else {
+        0.0
+    };
+    if cw_mul.is_finite() {
+        cw_mul.clamp(lo, hi)
+    } else {
+        lo
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rich_ir::normalize::{cap_proxy_text_height, should_skip_proxy_stub_text};
+    use crate::fidelity_ext::{cap_proxy_text_height, should_skip_proxy_stub_text};
     use acadrust::entities::{Circle, Insert, Line};
     use acadrust::tables::BlockRecord;
     use acadrust::{DxfWriter, EntityType, Vector3};
+
+    #[test]
+    fn text_style_font_map_reads_an_empty_style_name_as_standard() {
+        let mut doc = CadDocument::new();
+        {
+            let st = doc.text_styles.get_mut("Standard").expect("Standard");
+            st.font_file = "tssdeng.shx".to_string();
+            st.big_font_file = "gbcbig.shx".to_string();
+        }
+        let m = build_text_style_font_map(&doc);
+        let want = ("tssdeng.shx".to_string(), "gbcbig.shx".to_string());
+        assert_eq!(m.get(""), Some(&want));
+        assert_eq!(m.get("standard"), Some(&want));
+        assert_eq!(crate::inspect_engine::resolve_primary_style_font(&m, ""), "tssdeng.shx");
+    }
 
     #[test]
     fn fast_png_matches_skia_for_opaque_and_premultiplied_colors() {
@@ -3563,6 +4761,58 @@ mod tests {
     }
 
     #[test]
+    fn font_cache_evicts_to_limits_and_keeps_borrowed_fonts_usable() {
+        let Some((data, index, _)) = load_font_bytes_with_source(None) else {
+            return;
+        };
+        let font = || Arc::new(Font::from_bytes(data.clone(), index).unwrap());
+        let entry = |source: &str, bytes, font| CachedFont {
+            source: source.into(), requested_face: 0, version: None, bytes, font,
+        };
+        let limits = cad_shx::CacheLimits { max_entries: 3, max_bytes: 100 };
+        let sources = |cache: &[CachedFont]| cache.iter().map(|e| e.source.clone()).collect::<Vec<_>>();
+
+        let mut cache = Vec::new();
+        let borrowed = font();
+        drop(insert_cached_font(&mut cache, entry("a", 60, Arc::clone(&borrowed)), &limits));
+        drop(insert_cached_font(&mut cache, entry("b", 60, font()), &limits));
+        assert_eq!(sources(&cache), ["b"]);
+        assert_eq!(Arc::strong_count(&borrowed), 1);
+        assert_ne!(borrowed.lookup_glyph_index('A'), 0);
+
+        // Replacing a source must not count its old bytes against the budget.
+        drop(insert_cached_font(&mut cache, entry("x", 40, font()), &limits));
+        drop(insert_cached_font(&mut cache, entry("b", 60, font()), &limits));
+        assert_eq!(sources(&cache), ["x", "b"]);
+        for source in ["c", "d", "e"] {
+            drop(insert_cached_font(&mut cache, entry(source, 20, font()), &limits));
+            assert!(cache.len() <= limits.max_entries);
+            assert!(cache.iter().map(|e| e.bytes).sum::<usize>() <= limits.max_bytes);
+        }
+        assert_eq!(sources(&cache), ["c", "d", "e"]);
+
+        // The newest font stays even when it is larger than the whole budget.
+        drop(insert_cached_font(&mut cache, entry("huge", 500, font()), &limits));
+        assert_eq!(sources(&cache), ["huge"]);
+    }
+
+    #[test]
+    fn clear_font_caches_releases_fonts_and_shx_registries() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::downgrade(&cached_shx_registry(Some(dir.path())));
+        let path = dir.path().join("user.ttf");
+        let font = load_font_bytes_with_source(None).map(|(bytes, _, _)| {
+            fs::write(&path, bytes).unwrap();
+            let (font, source) = load_font_with_source(path.to_str()).unwrap();
+            assert_eq!(Some(source.as_str()), path.to_str());
+            Arc::downgrade(&font)
+        });
+        clear_font_caches();
+        assert!(registry.upgrade().is_none());
+        assert!(font.is_none_or(|font| font.upgrade().is_none()));
+    }
+
+    #[test]
     fn polygon_projection_borrows_safe_rings_and_cuts_large_coordinates() {
         let rect = [0., 0., 16., 16.];
         let safe = [(-4., 3.), (4., 8.), (20., 7.)];
@@ -3573,6 +4823,31 @@ mod tests {
         for corner in [(0., 4.), (16., 4.), (16., 12.), (0., 12.)] {
             assert!(clipped.contains(&corner));
         }
+    }
+
+    #[test]
+    fn exact_polygon_rect_intersection_respects_concave_cutout() {
+        let clip = [(0., 0.), (20., 0.), (20., 10.), (10., 10.), (10., 20.), (0., 20.)];
+        let outside = [12., 12., 18., 18.];
+        assert!(!clip_polygon_f64(&clip, outside).is_empty()); // Render margin retains the path.
+        assert!(intersect_polygon_rect_f64(&clip, outside).is_empty());
+
+        let inside = [2., 12., 8., 18.];
+        let straddling = [8., 12., 18., 18.];
+        for (box_, expected_right) in [(inside, 8.), (straddling, 10.)] {
+            let polygon = intersect_polygon_rect_f64(&clip, box_);
+            for corner in [
+                (box_[0], 12.), (expected_right, 12.),
+                (expected_right, 18.), (box_[0], 18.),
+            ] {
+                assert!(polygon.contains(&corner));
+            }
+            assert_eq!(polygon.len(), 4);
+        }
+
+        // A box that only touches the cut edge contributes no positive-width coverage.
+        let touching = intersect_polygon_rect_f64(&clip, [10., 12., 18., 18.]);
+        assert!(touching.iter().all(|&(x, _)| x == 10.));
     }
 
     #[test]
@@ -3708,19 +4983,25 @@ mod tests {
         pdoc.add_entity(EntityType::Insert(ins)).unwrap();
         DxfWriter::new(&pdoc).write_to_file(&parent_dxf).unwrap();
 
-        let outcome = render_file_ex(
-            parent_dxf.to_str().unwrap(),
-            out_jpg.to_str().unwrap(),
-            "Model",
-            true,
-            "light",
-            None,
-            800,
-            120,
-            None,
-            None,
-            false,
-        )
+        let (outcome, _) = render_scene(&RenderSceneOpts {
+            path: parent_dxf.to_str().unwrap(),
+            out_path: out_jpg.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: true,
+            theme: "light",
+            bbox_override: None,
+            max_px: 800,
+            max_kb: 120,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            labels_path: None,
+            allow_labels_overwrite: false,
+            renderer: RenderBackend::TinySkia,
+        })
         .unwrap();
 
         assert!(
@@ -3738,6 +5019,309 @@ mod tests {
     }
 
     #[test]
+    fn cjk_face_index_only_for_ttc_collections() {
+        assert_eq!(cjk_face_index_for_path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), 2);
+        assert_eq!(cjk_face_index_for_path("/home/u/.local/share/fonts/NotoSansCJKsc-Regular.otf"), 0);
+        assert_eq!(cjk_face_index_for_path("C:\\Windows\\Fonts\\msyh.TTC"), 0);
+        assert_eq!(cjk_face_index_for_path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"), 0);
+    }
+
+    #[test]
+    fn installed_latin_font_lacks_cjk_coverage() {
+        for latin in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ] {
+            if let Some(source) = FontSource::file(latin.to_string()) {
+                assert!(!source.covers_cjk(), "{latin} must not pass CJK coverage validation");
+                assert!(source.maps_char('A'), "{latin} must stay usable as a Latin fallback");
+            }
+        }
+    }
+
+    /// Smallest sfnt `ttf-parser` accepts, mapping only `ch` (to glyph 1).
+    fn minimal_font(ch: char) -> Vec<u8> {
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 10, 0, 12, 12, 0] {
+            cmap.extend(v.to_be_bytes()); // one (Windows, full Unicode) format 12 subtable at 12
+        }
+        for v in [28u32, 0, 1, ch as u32, ch as u32, 1] {
+            cmap.extend(v.to_be_bytes());
+        }
+        let mut head = vec![0u8; 54];
+        head[..4].copy_from_slice(&[0, 1, 0, 0]);
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[..4].copy_from_slice(&[0, 1, 0, 0]);
+        let maxp = vec![0, 0, 0x50, 0, 0, 2];
+
+        let tables = [(b"cmap", cmap), (b"head", head), (b"hhea", hhea), (b"maxp", maxp)];
+        let mut out = vec![0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0];
+        let mut offset = 12 + 16 * tables.len();
+        for (tag, data) in &tables {
+            out.extend(*tag);
+            for v in [0, offset as u32, data.len() as u32] {
+                out.extend(v.to_be_bytes());
+            }
+            offset += data.len();
+        }
+        out.extend(tables.into_iter().flat_map(|(_, data)| data));
+        out
+    }
+
+    fn write_font(path: &Path, bytes: &[u8]) -> String {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+
+    fn fallback_path(roots: &[PathBuf], latin: &[&str]) -> Option<String> {
+        select_fallback_font_source(roots, latin).map(|(s, _)| s.path)
+    }
+
+    #[test]
+    fn font_scan_accepts_cjk_coverage_not_file_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        // Best-looking names, none usable: Latin-only, corrupt, empty, and a directory.
+        write_font(&root.join("NotoSansCJK-Regular.ttc"), &minimal_font('A'));
+        write_font(&root.join("wqy-zenhei.ttc"), b"not a font");
+        write_font(&root.join("simhei.ttf"), b"");
+        fs::create_dir(root.join("msyh.ttf")).unwrap();
+        // `fc-match` used to find CJK fonts whose name is not in the hint list.
+        let unhinted = write_font(&root.join("lxgw/LXGWWenKai-Regular.ttf"), &minimal_font('中'));
+        let roots = [root];
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(unhinted.as_str()));
+
+        let hinted = write_font(&roots[0].join("arphic/ukai.ttc"), &minimal_font('中'));
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(hinted.as_str()));
+    }
+
+    /// A TrueType collection holding `fonts` one after another.
+    fn font_collection(fonts: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"ttcf\0\x01\0\0".to_vec();
+        out.extend((fonts.len() as u32).to_be_bytes());
+        let mut base = (12 + 4 * fonts.len()) as u32;
+        for font in fonts {
+            out.extend(base.to_be_bytes());
+            base += font.len() as u32;
+        }
+        for font in fonts {
+            let base = out.len() as u32;
+            let mut font = font.clone();
+            let tables = usize::from(u16::from_be_bytes([font[4], font[5]]));
+            for record in font[12..12 + 16 * tables].chunks_exact_mut(16) {
+                let offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+                record[8..12].copy_from_slice(&(base + offset).to_be_bytes());
+            }
+            out.extend(font);
+        }
+        out
+    }
+
+    #[test]
+    fn reading_a_font_in_parts_answers_like_reading_it_whole() {
+        let single = minimal_font('中');
+        let collection = font_collection(&[minimal_font('A'), minimal_font('中')]);
+        let in_parts = |data: &[u8], index, ch| {
+            Font::reader_maps_char_at(&mut std::io::Cursor::new(data), index, ch).unwrap()
+        };
+        assert!(in_parts(&single, 0, '中') && !in_parts(&single, 0, 'A'));
+        assert!(in_parts(&collection, 1, '中') && !in_parts(&collection, 0, '中'));
+        // An index past the last face falls back to the first one.
+        assert!(in_parts(&single, 2, '中') && in_parts(&collection, 2, 'A'));
+
+        // Cut off at any byte, both ways agree and neither fails.
+        for font in [&single, &collection] {
+            for len in 0..=font.len() {
+                for (index, ch) in [(0, 'A'), (0, '中'), (1, '中'), (2, 'A')] {
+                    let data = &font[..len];
+                    let whole = Font::bytes_map_char_at(data, index, ch);
+                    assert_eq!(in_parts(data, index, ch), whole, "{len} bytes, {index}, {ch}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_font_that_shrinks_or_fails_while_it_is_read_is_not_fatal() {
+        use std::io::{Cursor, Error, Read, Result, Seek, SeekFrom};
+        /// Serves `reads` reads, then acts as a truncated file or as a failing disk.
+        struct Unstable {
+            data: Cursor<Vec<u8>>,
+            reads: usize,
+            failure: Option<std::io::ErrorKind>,
+        }
+        impl Read for Unstable {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if self.reads == 0 {
+                    return self.failure.map_or(Ok(0), |kind| Err(Error::from(kind)));
+                }
+                self.reads -= 1;
+                self.data.read(buf)
+            }
+        }
+        impl Seek for Unstable {
+            fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+                self.data.seek(pos)
+            }
+        }
+        let probe = |reads, failure| {
+            let mut font = Unstable { data: Cursor::new(minimal_font('中')), reads, failure };
+            Font::reader_maps_char_at(&mut font, 0, '中')
+        };
+        assert!(probe(usize::MAX, None).unwrap());
+        for reads in 0..4 {
+            assert!(!probe(reads, None).unwrap());
+            assert!(probe(reads, Some(std::io::ErrorKind::Other)).is_err());
+        }
+    }
+
+    #[test]
+    fn fonts_without_cjk_are_probed_once_until_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let latin = write_font(&dir.path().join("latin.ttf"), &minimal_font('A'));
+        let corrupt = write_font(&dir.path().join("corrupt.ttf"), b"not a font");
+        let misses = Mutex::new(FontMisses::new());
+        let probed = Mutex::new(Vec::new());
+        let find = |scanned: &[String]| {
+            let found = first_cjk_font(scanned, &misses, |source| {
+                probed.lock().unwrap().push(source.path.clone());
+                source.probe_cjk()
+            });
+            (found.map(|s| s.path), std::mem::take(&mut *probed.lock().unwrap()))
+        };
+
+        let mut scanned = vec![latin.clone(), corrupt.clone()];
+        assert_eq!(find(&scanned), (None, vec![latin.clone(), corrupt.clone()]));
+        assert_eq!(find(&scanned), (None, vec![]));
+
+        // Overwriting a known file in place does not touch its directory, and must count.
+        write_font(Path::new(&corrupt), &minimal_font('中'));
+        assert_eq!(find(&scanned), (Some(corrupt.clone()), vec![corrupt.clone()]));
+        write_font(Path::new(&corrupt), b"broken again");
+        assert_eq!(find(&scanned), (None, vec![corrupt]));
+
+        // A newly installed font is the only one that needs probing.
+        let added = write_font(&dir.path().join("added.ttf"), &minimal_font('中'));
+        scanned.push(added.clone());
+        assert_eq!(find(&scanned), (Some(added.clone()), vec![added]));
+    }
+
+    #[test]
+    fn a_font_that_could_not_be_read_is_probed_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let font = write_font(&dir.path().join("font.ttf"), &minimal_font('中'));
+        let misses = Mutex::new(FontMisses::new());
+        let scanned = [font.clone()];
+        let failed = first_cjk_font(&scanned, &misses, |_| Err(std::io::ErrorKind::Other.into()));
+        assert!(failed.is_none());
+        let found = first_cjk_font(&scanned, &misses, FontSource::probe_cjk);
+        assert_eq!(found.map(|s| s.path), Some(font));
+    }
+
+    #[test]
+    fn a_font_over_the_size_limit_does_not_hide_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let resize = |path: &str, len| {
+            fs::File::options().write(true).open(path).unwrap().set_len(len).unwrap();
+        };
+        // The name puts it first, as for the 120 MB collection Source Han Sans ships.
+        let large = write_font(&dir.path().join("SourceHanSans.ttc"), &minimal_font('中'));
+        let usable = write_font(&dir.path().join("other.ttf"), &minimal_font('中'));
+        let roots = [dir.path().to_path_buf()];
+        resize(&large, MAX_FONT_FILE_BYTES + 1);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(usable.as_str()));
+
+        // Asked for by name: report it and draw with the default font.
+        if let Some((_, default)) = load_font_with_source(None) {
+            let (loaded, warning) = load_font_with_source_checked(Some(&large));
+            assert_eq!(loaded.map(|(_, source)| source), Some(default));
+            assert_eq!(warning, Some(format!("font_unavailable({large})")));
+        }
+
+        resize(&large, MAX_FONT_FILE_BYTES);
+        assert_eq!(fallback_path(&roots, &[]).as_deref(), Some(large.as_str()));
+    }
+
+    #[test]
+    fn font_scan_prefers_regular_weight() {
+        let dir = tempfile::tempdir().unwrap();
+        for weight in ["Black", "Bold", "Irregular", "Regular", "Thin"] {
+            let name = format!("NotoSansCJK-{weight}.ttc");
+            write_font(&dir.path().join(name), &minimal_font('中'));
+        }
+        let picked = fallback_path(&[dir.path().to_path_buf()], &[]).unwrap();
+        assert!(picked.ends_with("NotoSansCJK-Regular.ttc"), "{picked}");
+    }
+
+    #[test]
+    fn missing_system_cjk_font_falls_back_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = [dir.path().join("missing"), dir.path().to_path_buf()];
+        let embedded = cfg!(feature = "embedded-cjk-font");
+        assert_eq!(fallback_path(&empty, &["/missing/latin.ttf"]).is_some(), embedded);
+        if embedded {
+            return;
+        }
+        // Symbol-only fonts are not a Latin fallback; any scanned Latin font is.
+        write_font(&dir.path().join("Emoji.ttf"), &minimal_font('\u{1F600}'));
+        assert_eq!(fallback_path(&empty, &[]), None);
+        let scanned = write_font(&dir.path().join("Some-Latin.ttf"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[]).as_deref(), Some(scanned.as_str()));
+        // A well-known Latin path still outranks an arbitrary scanned one.
+        let known = write_font(&dir.path().join("known/latin.dat"), &minimal_font('A'));
+        assert_eq!(fallback_path(&empty, &[&known]).as_deref(), Some(known.as_str()));
+    }
+
+    #[test]
+    fn font_scan_budget_is_per_root_and_depth_is_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (crowded, small) = (dir.path().join("crowded"), dir.path().join("small"));
+        fs::create_dir_all(&crowded).unwrap();
+        for i in 0..4100 {
+            fs::write(crowded.join(format!("{i}.ttf")), b"").unwrap();
+        }
+        let reachable = write_font(&small.join("1/2/3/a.ttf"), b"x");
+        write_font(&small.join("1/2/3/4/too-deep.ttf"), b"x");
+        assert_eq!(discover_fonts_in_dirs(std::slice::from_ref(&crowded)).len(), 4096);
+        let fonts = discover_fonts_in_dirs(&[crowded, small]);
+        assert_eq!(fonts.len(), 4097);
+        assert!(fonts.contains(&reachable));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn font_scan_enters_symlink_cycles_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("fonts");
+        // Shallow enough to be listed again through `a/z` and `b/z` without the guard.
+        let font = write_font(&root.join("z/a.ttf"), b"x");
+        for link in ["a", "b"] {
+            std::os::unix::fs::symlink(&root, root.join(link)).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("missing"), root.join("dangling.ttf")).unwrap();
+        let fonts = discover_fonts_in_dirs(std::slice::from_ref(&root));
+        assert_eq!(fonts.iter().filter(|f| f.ends_with("a.ttf")).collect::<Vec<_>>(), [&font]);
+        assert_eq!(fallback_path(&[root], &[]).is_some(), cfg!(feature = "embedded-cjk-font"));
+    }
+
+    #[test]
+    fn font_scan_roots_follow_runtime_config() {
+        let system = ["/usr/local/share/fonts", "/usr/share/fonts"].map(PathBuf::from);
+        let roots = |xdg: &'static str, home: &'static str| {
+            font_scan_roots(&cad_runtime::runtime_config::RuntimeConfig::from_lookup(|k| match k {
+                "XDG_DATA_HOME" => Some(xdg),
+                "HOME" => Some(home),
+                _ => None,
+            }))
+        };
+        assert_eq!(roots("", ""), system);
+        let user = ["/x/fonts", "/h/.local/share/fonts", "/h/.fonts"].map(PathBuf::from);
+        assert_eq!(roots("/x", "/h"), [&user[..], &system[..]].concat());
+    }
+
+    #[test]
     fn test_fontdue_0x80_0x100_engineering_symbols_regression_issue_169() {
         // Guard against `fontdue #169` (wrong glyphs returned for U+0080..U+0100 on certain TTC cmap tables).
         if let Some(font) = load_font(None) {
@@ -3752,5 +5336,245 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn effective_lw_mul_preserves_hairline_and_thick_dxf_weights() {
+        let lut = PaletteLut::new(ThemeMode::Light);
+        let mk = |mm_x100: Option<u16>| crate::rich_ir::StyleEntry {
+            layer_name: "0".to_string(),
+            color: ResolvedColor::Aci(7),
+            alpha: 255,
+            lineweight_mm_x100: mm_x100,
+            linetype_name: "continuous".to_string(),
+            linetype_scale_bits: crate::rich_ir::StyleEntry::encode_lt_scale(1.0),
+        };
+        assert!((lut.effective_lw_mul(&mk(Some(0))) - 0.55).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(25))) - 1.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(100))) - 4.0).abs() < 1e-4);
+        assert!((lut.effective_lw_mul(&mk(Some(211))) - (2.11 / 0.25) as f32).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wide_bulged_lwpolyline_emits_filled_contours() {
+        let mut doc = acadrust::CadDocument::new();
+        let mut lp = acadrust::entities::LwPolyline::default();
+        lp.constant_width = 4.0;
+        lp.vertices = vec![
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(0.0, 0.0),
+                bulge: 0.5,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 0,
+            },
+            acadrust::entities::LwVertex {
+                location: acadrust::types::Vector2::new(100.0, 0.0),
+                bulge: 0.0,
+                start_width: 0.0,
+                end_width: 0.0,
+                vertex_id: 1,
+            },
+        ];
+        doc.add_entity(acadrust::EntityType::LwPolyline(lp)).unwrap();
+        let ir = crate::rich_ir::build_rich_scene_ir(
+            &doc,
+            std::path::Path::new("/tmp/wide_bulge.dwg"),
+            "Model",
+            false,
+            None,
+        )
+        .unwrap();
+        let filled = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::FilledContours { .. }))
+            .count();
+        let stroked = ir
+            .primitives
+            .iter()
+            .filter(|p| matches!(p, RichPrimitive::StrokePolyline { .. }))
+            .count();
+        assert!(filled >= 1, "expected FilledContours for wide bulged LwPolyline");
+        assert_eq!(stroked, 0, "expected no redundant round-capped centerline stroke");
+    }
+
+    #[test]
+    fn text_greeking_bar_conserves_energy_and_respects_bounds() {
+        let mk = |h: f64| TextPlacement {
+            text: "NOTE",
+            anchor_world: [10.0, 20.0],
+            height_world: h,
+            rot_rad: 0.0,
+            width_factor: 1.0,
+            align_x: 0.0,
+            align_y: 0.0,
+            underlined: false,
+            primary_font: "",
+            big_font: "",
+            alpha: 255,
+        };
+        // Below 0.15 px cap height -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.10), 10.0, 1.0).is_none());
+        // Sub-1px total width -> suppressed completely.
+        assert!(compute_text_greeking_bar(&mk(0.50), 0.8, 1.0).is_none());
+        // Legible-silhouette sub-glyph run (0.5 px tall, 20 px wide) -> soft alpha bar.
+        let (p0, p1, bar_w, alpha) =
+            compute_text_greeking_bar(&mk(0.50), 20.0, 1.0).expect("greeking bar expected");
+        assert!((p0[0] - 10.0).abs() < 1e-6 && (p1[0] - 30.0).abs() < 1e-6);
+        assert!((p0[1] - 20.25).abs() < 1e-6 && (p1[1] - 20.25).abs() < 1e-6);
+        assert!((bar_w - 0.55).abs() < 1e-4);
+        assert!(alpha > 60 && alpha < 140, "unexpected alpha={alpha}");
+        // Taller 1.1 px run just under min_text_px_h=1.5 -> darker than 0.5 px run.
+        let (_, _, bar_w2, alpha2) =
+            compute_text_greeking_bar(&mk(1.10), 20.0, 1.0).expect("greeking bar expected");
+        assert!((bar_w2 - 1.10).abs() < 1e-4);
+        assert!(alpha2 >= alpha, "taller greeked run must not be fainter than shorter run");
+    }
+
+    #[test]
+    fn full_frame_respects_stroke_alpha_on_tiny_skia_and_vello() {
+        let make_doc = |transparency: acadrust::types::Transparency| {
+            let mut doc = acadrust::CadDocument::new();
+            let mut line = acadrust::entities::Line::from_coords(0.0, 50.0, 0.0, 100.0, 50.0, 0.0);
+            line.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            line.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Line(line)).unwrap();
+            let mut txt = acadrust::entities::Text::with_value(
+                "WATERMARK".to_string(),
+                acadrust::types::Vector3::new(10.0, 10.0, 0.0),
+            )
+            .with_height(15.0);
+            txt.common.color = acadrust::types::Color::Rgb { r: 0, g: 0, b: 0 };
+            txt.common.transparency = transparency;
+            doc.add_entity(acadrust::EntityType::Text(txt)).unwrap();
+            doc
+        };
+        let render_min_luma = |doc: &acadrust::CadDocument, backend: RenderBackend| {
+            let dir = std::env::temp_dir().join(format!(
+                "cadpeek_alpha_{}_{}",
+                std::process::id(),
+                backend.as_str()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dxf = dir.join("in.dxf");
+            let png = dir.join("out.png");
+            acadrust::DxfWriter::new(doc).write_to_file(&dxf).unwrap();
+            let path_s = dxf.to_string_lossy();
+            let out_s = png.to_string_lossy();
+            let (outcome, _) = render_scene(&RenderSceneOpts {
+                path: &path_s,
+                out_path: &out_s,
+                layout: "Model",
+                auto_rotate: false,
+                theme: "light",
+                bbox_override: None,
+                max_px: 200,
+                max_kb: 0,
+                font_path: None,
+                ctb_path: None,
+                coord_grid: false,
+                revcloud_boxes: &[],
+                shx_dir: None,
+                layers: None,
+                labels_path: None,
+                allow_labels_overwrite: false,
+                renderer: backend,
+            })
+            .unwrap();
+            assert!(outcome.ok);
+            let img = image::open(&png).unwrap().to_rgba8();
+            let min_luma = img
+                .pixels()
+                .map(|p| p[0].min(p[1]).min(p[2]))
+                .min()
+                .unwrap_or(255);
+            let _ = std::fs::remove_dir_all(&dir);
+            min_luma
+        };
+        let opaque = make_doc(acadrust::types::Transparency::OPAQUE);
+        let semi = make_doc(acadrust::types::Transparency::Explicit(204));
+        let backends: &[RenderBackend] = if cfg!(feature = "vello-experimental") {
+            &[RenderBackend::TinySkia, RenderBackend::Vello]
+        } else {
+            &[RenderBackend::TinySkia]
+        };
+        for &backend in backends {
+            let luma_opaque = render_min_luma(&opaque, backend);
+            let luma_semi = render_min_luma(&semi, backend);
+            assert!(
+                luma_semi > luma_opaque.saturating_add(100),
+                "backend={backend:?}: expected semi-transparent stroke/text to be much lighter than opaque (opaque={luma_opaque}, semi={luma_semi})"
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_wide_stroke_mul_handles_inverted_and_non_finite_bounds() {
+        assert_eq!(clamp_wide_stroke_mul(10.0, 2.0, 8.0), 8.0);
+        assert_eq!(clamp_wide_stroke_mul(1.0, 2.0, 8.0), 2.0);
+        // Previously panicked when `base_lw * width_mul` (e.g. 8.44) > `max_mul` (6.0).
+        assert_eq!(clamp_wide_stroke_mul(12.0, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(3.0, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(f32::NAN, 8.44, 6.0), 6.0);
+        assert_eq!(clamp_wide_stroke_mul(5.0, f32::NAN, 6.0), 5.0);
+        assert_eq!(clamp_wide_stroke_mul(5.0, 2.0, f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn render_scene_to_png_bytes_matches_png_file_and_writes_no_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dxf = dir.path().join("scene.dxf");
+        let png = dir.path().join("scene.png");
+        let mut doc = acadrust::CadDocument::new();
+        doc.add_entity(acadrust::EntityType::Line(
+            acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 120.0, 60.0, 0.0),
+        ))
+        .unwrap();
+        acadrust::DxfWriter::new(&doc).write_to_file(&dxf).unwrap();
+        let dxf_s = dxf.to_string_lossy();
+        let png_s = png.to_string_lossy();
+        let (mem_out, mem_bytes) = render_scene_to_png_bytes(&RenderMemOpts {
+            path: &dxf_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_override: None,
+            max_px: 300,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            renderer: RenderBackend::TinySkia,
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let (file_out, _) = render_scene(&RenderSceneOpts {
+            path: &dxf_s,
+            out_path: &png_s,
+            layout: "Model",
+            auto_rotate: false,
+            theme: "light",
+            bbox_override: None,
+            max_px: 300,
+            max_kb: 0,
+            font_path: None,
+            ctb_path: None,
+            coord_grid: false,
+            revcloud_boxes: &[],
+            shx_dir: None,
+            layers: None,
+            labels_path: None,
+            allow_labels_overwrite: false,
+            renderer: RenderBackend::TinySkia,
+        })
+        .unwrap();
+        assert_eq!(mem_bytes, std::fs::read(&png).unwrap());
+        assert_eq!(mem_out.width, file_out.width);
+        assert_eq!(mem_out.height, file_out.height);
+        assert_eq!(mem_out.bbox, file_out.bbox);
     }
 }

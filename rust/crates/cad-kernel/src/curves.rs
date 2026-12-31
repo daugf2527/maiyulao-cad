@@ -19,6 +19,19 @@
 use acadrust::entities::Spline;
 use acadrust::types::Vector3;
 
+pub mod biarc;
+pub mod bulge;
+pub mod policy;
+pub mod shallow;
+
+pub use bulge::{
+    append_bulge_arc_pts, append_bulge_arc_pts_policy, bulge_arc, bulge_poly_bbox_xy,
+    display_arc_steps, drawable_bulge_arc, emit_bulge_arc_interior, placed_bulge_arc,
+    project_bulge_poly, tessellate_ocs_bulge_poly, viewport_bulge_poly, visit_bulge_poly,
+    visit_bulge_segment, visit_placed_bulge_poly, visit_placed_bulge_poly_policy,
+};
+pub use policy::ArcStepPolicy;
+
 mod crossings;
 mod branches;
 pub use branches::CommonProjection;
@@ -46,6 +59,17 @@ pub struct SplinePart {
     pub points: Vec<Vector3>,
     pub length_xy: f64,
     pub parameters: SplineMap,
+}
+
+impl SplinePart {
+    /// The curve itself instead of samples on it, one cubic for each span. `None` if a span is
+    /// rational, has a degree above 3 or no length. Lines gain nothing as cubics.
+    pub fn cubics(&self) -> Option<Vec<CubicBez>> {
+        self.parameters.spans.iter().map(|span| match span.polynomial()? {
+            PathSeg::Line(_) => None,
+            curve => Some(curve.to_cubic()),
+        }).collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq, Default)]
@@ -105,12 +129,14 @@ impl SplineSpan {
     }
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FitBoundary {
     Linear,
     Natural,
     UnitTangent,
+    /// The stored vector is the derivative itself (uniform knots).
+    Derivative,
     Periodic,
 }
 
@@ -189,6 +215,45 @@ impl SplineMap {
     }
 }
 
+/// Forward error bound of evaluating or subdividing a degree-n Bernstein
+/// polynomial: de Casteljau and Horner-Bernstein both stay within
+/// `γ(2n)·Σ|b_i|B_i(t) <= 2n·ε·max|b_i|` (Farouki & Rajan 1987, Higham §5),
+/// and the monotone piece is evaluated once more after subdivision.
+/// Two samples closer than this cannot be distinguished as curve points.
+fn bernstein_roundoff(magnitude: f64, degree: usize) -> f64 {
+    (4 * degree.max(1)) as f64 * f64::EPSILON * magnitude
+}
+
+/// Where the current span starts in its part, and the roundoff of each
+/// coordinate the trace keeps. Rational blending is componentwise with a
+/// shared fraction, so the error of a coordinate is bounded by that
+/// coordinate's own control magnitude. X and Y share one bound so the test
+/// stays invariant under rotation in the drawing plane (#999). Z has its own
+/// bound: a large elevation cannot widen the XY test, and Z is compared
+/// exactly where it is constant (a constant coordinate blends exactly) or
+/// zeroed by the XY projection.
+#[derive(Default, Debug, Clone, Copy)]
+struct SpanRoundoff {
+    floor: usize,
+    xy: f64,
+    z: f64,
+}
+
+impl SpanRoundoff {
+    fn new(floor: usize, controls: &[Weighted]) -> Self {
+        let degree = controls.len().saturating_sub(1);
+        let (xy, z) = controls.iter().fold((0.0, 0.0), |(xy, z): (f64, f64), p| {
+            (xy.max(p.0.x.abs()).max(p.0.y.abs()), z.max(p.0.z.abs()))
+        });
+        Self { floor, xy: bernstein_roundoff(xy, degree), z: bernstein_roundoff(z, degree) }
+    }
+
+    /// Whether two samples of this span are the same curve point.
+    fn coincident(&self, a: Vector3, b: Vector3) -> bool {
+        (a.x - b.x).abs() <= self.xy && (a.y - b.y).abs() <= self.xy && (a.z - b.z).abs() <= self.z
+    }
+}
+
 fn lerp_parameter(a: f64, b: f64, t: f64) -> f64 {
     if t == 0. {
         a
@@ -211,10 +276,14 @@ pub struct SplineTrace {
     project_xy: bool,
     metric_only: bool,
     display_only: bool,
+    /// Keep the spans although only vertices are displayed.
+    display_spans: bool,
     contour_tol: f64,
     basis: SplineBasis,
     integral_origin: Point,
     integral_end: Point,
+    /// Vertices of the part before the current span, and its roundoff.
+    span_floor: SpanRoundoff,
 }
 
 /// Projected Bézier controls in traversal order. Each entry is (x,y,z,w), with
@@ -243,7 +312,7 @@ impl SplineTrace {
         if !finite(point) {
             return Err("spline_nonfinite");
         }
-        let part = self.parts.last_mut().unwrap();
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
         if !self.display_only && !part.points.is_empty() {
             part.parameters.ends.push(t);
             part.parameters.projected.push(projected);
@@ -251,6 +320,40 @@ impl SplineTrace {
         part.points.push(point);
         self.point_count += 1;
         Ok(())
+    }
+
+    /// Append one sample of the current span (`span_floor`: the vertex count
+    /// of the part when the span began, and its Bernstein roundoff). A
+    /// sample inside the evaluation roundoff of the previous vertex in every
+    /// coordinate the trace keeps is the same curve point: a chord between
+    /// them has no length and only exists for some orientations (an extremum
+    /// root landing on a span end, or a flattening sample rounding onto it).
+    /// Such a chord is merged away by noding and breaks the vertex/parameter
+    /// correspondence of the integrated walk. A 3D trace keeps Z, so a run
+    /// with constant XY and varying Z (a vertical segment) is a real chord.
+    /// The terminal parameter wins over a sample of this span so the exact
+    /// Bezier endpoint is kept; otherwise the earlier vertex is kept.
+    fn append_sample(&mut self, point: Vector3, t: f64, projected: bool) -> CurveResult<()> {
+        if self.metric_only {
+            return self.append(point, t, projected);
+        }
+        let roundoff = self.span_floor;
+        let display_only = self.display_only;
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
+        if let Some(&last) = part.points.last() {
+            if roundoff.coincident(point, last) {
+                if t != 1.0 || part.points.len() <= roundoff.floor {
+                    return Ok(());
+                }
+                part.points.pop();
+                if !display_only {
+                    part.parameters.ends.pop();
+                    part.parameters.projected.pop();
+                }
+                self.point_count -= 1;
+            }
+        }
+        self.append(point, t, projected)
     }
 
     fn start(&mut self, point: Vector3) -> CurveResult<()> {
@@ -282,7 +385,7 @@ impl SplineTrace {
             } else {
                 seg
             };
-            self.parts.last_mut().unwrap().length_xy += metric.arclen(accuracy);
+            self.parts.last_mut().ok_or("spline_missing_part")?.length_xy += metric.arclen(accuracy);
         }
         if self.metric_only {
             return Ok(());
@@ -318,14 +421,14 @@ impl SplineTrace {
                                 }
                                 lerp_parameter(range.start, range.end, t)
                             };
-                            result = self.append(Vector3::new(prev.x, prev.y, z), u, true);
+                            result = self.append_sample(Vector3::new(prev.x, prev.y, z), u, true);
                         }
                     }
                 }
             });
             result?;
             if let Some(p) = pending {
-                self.append(Vector3::new(p.x, p.y, z), range.end, false)?;
+                self.append_sample(Vector3::new(p.x, p.y, z), range.end, false)?;
             }
         }
         Ok(())
@@ -350,8 +453,8 @@ impl SplineTrace {
     ) -> CurveResult<()> {
         self.max_depth = self.max_depth.max(depth);
         self.spend(controls.len().pow(2))?;
-        let a = controls[0].0;
-        let b = controls.last().unwrap().0;
+        let a = controls.first().ok_or("spline_empty_controls")?.0;
+        let b = controls.last().ok_or("spline_empty_controls")?.0;
         let polygon = controls
             .windows(2)
             .map(|w| (w[1].0 - w[0].0).length())
@@ -379,7 +482,7 @@ impl SplineTrace {
         if polygon - (b - a).length() <= limit.max(polygon * 1e-6)
             && polygon_xy - chord_xy <= limit.max(polygon_xy * 1e-6)
         {
-            self.parts.last_mut().unwrap().length_xy += (polygon_xy + chord_xy) * 0.5;
+            self.parts.last_mut().ok_or("spline_missing_part")?.length_xy += (polygon_xy + chord_xy) * 0.5;
             // Flat enough for length does not imply containment in the
             // endpoint box. Keep extrema in both the display and scene walk.
             if !self.metric_only && (3..=4).contains(&controls.len())
@@ -390,7 +493,7 @@ impl SplineTrace {
             {
                 self.rational_extrema(controls, range)?;
             }
-            return self.append(b, range[1], false);
+            return self.append_sample(b, range[1], false);
         }
         if depth == MAX_DEPTH {
             return Err("spline_depth_budget");
@@ -447,7 +550,7 @@ impl SplineTrace {
                     net[i] = net[i].blend(net[i+1], t)?;
                 }
             }
-            self.append(net[0].0, u, false)?;
+            self.append_sample(net[0].0, u, false)?;
             prev = u;
         }
         Ok(())
@@ -467,7 +570,7 @@ impl SplineTrace {
             let scale = controls.iter().map(|p| p.1).fold(0.0, f64::max);
             parts
                 .last_mut()
-                .unwrap()
+                .ok_or("spline_missing_controls")?
                 .extend(controls.iter().map(|p| [p.0.x, p.0.y, p.0.z, p.1 / scale]));
             if !self.project_xy {
                 return Ok(());
@@ -482,7 +585,8 @@ impl SplineTrace {
         if split || self.parts.is_empty() {
             self.start(first.0)?;
         }
-        let part = self.parts.last_mut().unwrap();
+        let part = self.parts.last_mut().ok_or("spline_missing_part")?;
+        self.span_floor = SpanRoundoff::new(part.points.len(), controls);
         let map = &mut part.parameters;
         let a = xy(first.0);
         let b = xy(controls[controls.len()-1].0);
@@ -490,7 +594,8 @@ impl SplineTrace {
             map.integral = None;
         }
         self.integral_end = b;
-        if !self.metric_only && !self.display_only {
+        let keep_span = !self.metric_only && (!self.display_only || self.display_spans);
+        if keep_span {
             map.spans.push(SplineSpan {
                 index,
                 domain,
@@ -511,14 +616,14 @@ impl SplineTrace {
                 };
                 let metrics = span.measure_piece(0., 1.);
                 if !self.metric_only {
-                    *map.spans.last_mut().unwrap() = span;
+                    *map.spans.last_mut().ok_or("spline_missing_span")? = span;
                 }
                 metrics
             } else { None };
             // Keep subdivision and its limits unchanged. Only replace the
             // chord/polygon estimate when both quadratures agreed.
             self.rational(controls, 0, 0.0, [0., 1.])?;
-            let part = self.parts.last_mut().unwrap();
+            let part = self.parts.last_mut().ok_or("spline_missing_part")?;
             if let Some((_, delta, length)) = verified {
                 part.length_xy = previous + length;
                 let o = self.integral_origin;
@@ -536,7 +641,7 @@ impl SplineTrace {
             return Err("spline_nonfinite");
         }
         if scale <= f64::MIN_POSITIVE {
-            return self.append(controls.last().unwrap().0, 1., false);
+            return self.append(controls.last().ok_or("spline_empty_controls")?.0, 1., false);
         }
         let seg = match controls {
             [a, b] => PathSeg::Line(Line::new(xy(a.0), xy(b.0))),
@@ -551,17 +656,17 @@ impl SplineTrace {
         if self.metric_only {
             return self.polynomial(seg, first.0.z, scale);
         }
-        if !self.display_only {
-            map.spans.last_mut().unwrap().geometry = SpanGeometry::Polynomial(seg);
+        if keep_span {
+            map.spans.last_mut().ok_or("spline_missing_span")?.geometry = SpanGeometry::Polynomial(seg);
         }
-        let start = self.parts.last().unwrap().points.len();
+        let start = self.parts.last().ok_or("spline_missing_part")?.points.len();
         self.polynomial(seg, first.0.z, scale)?;
         // A constant Bezier coordinate is exact. One ulp of flattening drift
         // can turn a returning line into a nonzero-area ring after placement.
         let fixed_x = controls.iter().all(|p| p.0.x == first.0.x);
         let fixed_y = controls.iter().all(|p| p.0.y == first.0.y);
         if fixed_x || fixed_y {
-            for p in &mut self.parts.last_mut().unwrap().points[start..] {
+            for p in &mut self.parts.last_mut().ok_or("spline_missing_part")?.points[start..] {
                 if fixed_x {
                     p.x = first.0.x;
                 }
@@ -575,7 +680,11 @@ impl SplineTrace {
 
     fn single(self) -> Vec<Vector3> {
         if self.parts.len() == 1 {
-            self.parts.into_iter().next().unwrap().points
+            self.parts
+                .into_iter()
+                .next()
+                .map(|part| part.points)
+                .unwrap_or_default()
         } else {
             // A flat point list cannot represent pen-up moves.
             Vec::new()
@@ -727,7 +836,9 @@ pub fn spline_controls(
         controls: Some(Vec::new()),
         ..Default::default()
     };
-    Ok(trace_spline_into(sp, map, sink)?.controls.unwrap())
+    trace_spline_into(sp, map, sink)?
+        .controls
+        .ok_or("missing_spline_controls")
 }
 
 fn trace_spline_into(
@@ -757,11 +868,12 @@ fn trace_spline_into(
             trace,
         );
     }
+    let [start_tangent, end_tangent] = fit_end_tangents(sp);
     trace_fit(
         &sp.fit_points,
         sp.flags.closed || sp.flags.periodic,
-        nonzero_tangent(sp.begin_tangent),
-        nonzero_tangent(sp.end_tangent),
+        start_tangent,
+        end_tangent,
         sp.knot_parameterization,
         map,
         trace,
@@ -786,6 +898,14 @@ pub fn eval_spline_2d_arr(sp: &Spline) -> Vec<[f64; 2]> {
 
 /// Evaluate a 2D NURBS / fit-point spline from a Hatch `BoundaryEdge::Spline`.
 pub fn eval_hatch_spline_edge_2d(se: &acadrust::entities::hatch::SplineEdge) -> Vec<(f64, f64)> {
+    eval_hatch_spline_edge_2d_checked(se).unwrap_or_default()
+}
+
+/// Like [`eval_hatch_spline_edge_2d`] but returns the same error codes as [`trace_spline`]
+/// (e.g. `spline_degree_exceeds_limit`) instead of an empty point list.
+pub fn eval_hatch_spline_edge_2d_checked(
+    se: &acadrust::entities::hatch::SplineEdge,
+) -> CurveResult<Vec<(f64, f64)>> {
     let ctrl: Vec<(f64, f64)> = se.control_points.iter().map(|p| (p.x, p.y)).collect();
     let weights: Vec<f64> = if se.rational {
         se.control_points.iter().map(|p| p.z).collect()
@@ -793,7 +913,7 @@ pub fn eval_hatch_spline_edge_2d(se: &acadrust::entities::hatch::SplineEdge) -> 
         Vec::new()
     };
     let fits: Vec<(f64, f64)> = se.fit_points.iter().map(|p| (p.x, p.y)).collect();
-    eval_nurbs_2d_raw(se.degree, &se.knots, &ctrl, &weights, &fits, se.periodic)
+    eval_nurbs_2d_raw_checked(se.degree, &se.knots, &ctrl, &weights, &fits, se.periodic)
 }
 
 /// Evaluate a 2D NURBS / fit-point spline given raw Hatch `BoundaryEdge::Spline` arrays.
@@ -805,6 +925,19 @@ pub fn eval_nurbs_2d_raw(
     fit_points: &[(f64, f64)],
     closed: bool,
 ) -> Vec<(f64, f64)> {
+    eval_nurbs_2d_raw_checked(degree, knots, control_points, weights, fit_points, closed)
+        .unwrap_or_default()
+}
+
+/// Like [`eval_nurbs_2d_raw`] but surfaces the evaluation error code.
+pub fn eval_nurbs_2d_raw_checked(
+    degree: i32,
+    knots: &[f64],
+    control_points: &[(f64, f64)],
+    weights: &[f64],
+    fit_points: &[(f64, f64)],
+    closed: bool,
+) -> CurveResult<Vec<(f64, f64)>> {
     let ctrl3: Vec<Vector3> = control_points
         .iter()
         .map(|&(x, y)| Vector3::new(x, y, 0.0))
@@ -825,12 +958,7 @@ pub fn eval_nurbs_2d_raw(
             .collect();
         trace_fit(&fits, closed, None, None, 0, |p| p, SplineTrace::default())
     };
-    trace
-        .map(SplineTrace::single)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| (p.x, p.y))
-        .collect()
+    trace.map(|t| t.single().into_iter().map(|p| (p.x, p.y)).collect())
 }
 
 #[inline]
@@ -844,6 +972,15 @@ fn nonzero_tangent(v: Vector3) -> Option<Vector3> {
     } else {
         None
     }
+}
+
+/// The derivatives at the two ends of a fit-point curve, `None` for a natural
+/// end. AutoCAD stores a unit vector with chord-length knots, but the full
+/// derivative with uniform ones, where each fit segment has length 1.
+pub fn fit_end_tangents(sp: &Spline) -> [Option<Vector3>; 2] {
+    [sp.begin_tangent, sp.end_tangent].map(|v| {
+        nonzero_tangent(v).map(|unit| if sp.knot_parameterization == 2 { v } else { unit })
+    })
 }
 
 // The locked acadrust revision exposes flatten() but keeps nurbs_curve_parts
@@ -964,7 +1101,7 @@ fn trace_fit(
     mut trace: SplineTrace,
 ) -> CurveResult<SplineTrace> {
     let (pts, is_periodic) = fit_points(raw_fit_points, closed_flag, start_tangent, end_tangent)?;
-    if pts.len() == 2 {
+    if pts.len() == 2 && start_tangent.is_none() && end_tangent.is_none() {
         trace.basis = SplineBasis::FitLine;
         trace.bezier(
             &mut [pts[0], pts[1]].map(|p| Weighted(map(p), 1.0)),
@@ -1007,7 +1144,7 @@ fn fit_points(
         return Err("spline_invalid_fit");
     }
     let first = pts[0];
-    let last = *pts.last().unwrap();
+    let last = *pts.last().ok_or("spline_invalid_fit")?;
     let is_periodic =
         closed_flag && pts.len() >= 3 && start_tangent.is_none() && end_tangent.is_none();
     if is_periodic && first != last {
@@ -1015,6 +1152,77 @@ fn fit_points(
     }
 
     Ok((pts, is_periodic))
+}
+
+/// Materialized clamped cubic B-spline (Scenario 1 control points + clamped knots).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClampedCubicNurbs {
+    pub control_points: Vec<Vector3>,
+    pub knots: Vec<f64>,
+    pub closed: bool,
+}
+
+/// Interpolate planar/3D fit points with a $C^2$ cubic spline and materialize it as a
+/// clamped cubic B-spline (multiplicity-3 interior knots, multiplicity-4 clamped ends)
+/// with empty `fit_points`. Reuses the exact Thomas / Sherman-Morrison solvers used for
+/// CAD readback conservation, avoiding DWG Scenario 2 and `acadrust#234` fit-point pitfalls.
+pub fn fit_cubic_to_clamped_nurbs(
+    raw_fit_points: &[Vector3],
+    closed: bool,
+    start_tangent: Option<Vector3>,
+    end_tangent: Option<Vector3>,
+    parameterization: i32,
+) -> CurveResult<ClampedCubicNurbs> {
+    if raw_fit_points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
+        return Err("spline_invalid_fit");
+    }
+    let mut cleaned: Vec<Vector3> = Vec::with_capacity(raw_fit_points.len() + 1);
+    for &p in raw_fit_points {
+        if cleaned.last().copied() != Some(p) {
+            cleaned.push(p);
+        }
+    }
+    if closed && cleaned.len() >= 2 && cleaned.first() == cleaned.last() {
+        cleaned.pop();
+    }
+    let min_pts = if closed { 3 } else { 2 };
+    if cleaned.len() < min_pts {
+        return Err("spline_invalid_fit");
+    }
+    let (pts, is_periodic) = fit_points(&cleaned, closed, start_tangent, end_tangent)?;
+    if pts.windows(2).any(|w| {
+        let d = w[1] - w[0];
+        d.x.hypot(d.y).hypot(d.z) <= 0.0
+    }) {
+        return Err("spline_invalid_fit");
+    }
+    let mut control_points = Vec::with_capacity(3 * pts.len());
+    let mut knots = Vec::with_capacity(3 * pts.len() + 4);
+    let mut last_hi = 0.0;
+    fit_cubics(
+        &pts,
+        is_periodic,
+        start_tangent,
+        end_tangent,
+        parameterization,
+        |i, [a, c1, c2, b], [lo, hi], _| {
+            if i == 0 {
+                control_points.extend_from_slice(&[a, c1, c2, b]);
+                knots.extend_from_slice(&[lo, lo, lo, lo, hi, hi, hi]);
+            } else {
+                control_points.extend_from_slice(&[c1, c2, b]);
+                knots.extend_from_slice(&[hi, hi, hi]);
+            }
+            last_hi = hi;
+            Ok(())
+        },
+    )?;
+    knots.push(last_hi);
+    Ok(ClampedCubicNurbs {
+        control_points,
+        knots,
+        closed,
+    })
 }
 
 fn fit_cubics(
@@ -1071,7 +1279,11 @@ fn fit_cubics(
         [FitBoundary::Periodic; 2]
     } else {
         [start_tangent, end_tangent].map(|t| {
-            if t.is_some() { FitBoundary::UnitTangent } else { FitBoundary::Natural }
+            match t {
+                Some(_) if parameterization == 2 => FitBoundary::Derivative,
+                Some(_) => FitBoundary::UnitTangent,
+                None => FitBoundary::Natural,
+            }
         })
     };
     Ok(boundary)
@@ -1131,7 +1343,7 @@ fn solve_clamped_or_natural_second_derivs_3d(
     end_t: Option<Vector3>,
 ) -> Vec<Vector3> {
     let n = pts.len();
-    if n < 3 {
+    if n < 2 {
         return vec![Vector3::new(0., 0., 0.); n];
     }
     let mut a = vec![0.0; n];
@@ -1231,137 +1443,6 @@ fn solve_periodic_second_derivs_3d(h: &[f64], pts: &[Vector3]) -> Vec<Vector3> {
     rhs
 }
 
-/// Convert the signed DXF bulge to a circular arc in object coordinates.
-pub fn bulge_arc(p0: [f64; 2], p1: [f64; 2], bulge: f64) -> Option<kurbo::Arc> {
-    if bulge == 0.0 || !bulge.is_finite() {
-        return None;
-    }
-    let (a, b) = (Point::new(p0[0], p0[1]), Point::new(p1[0], p1[1]));
-    let delta = b - a;
-    let offset = 0.25 * (bulge.recip() - bulge);
-    let center = a.midpoint(b) + kurbo::Vec2::new(-delta.y, delta.x) * offset;
-    let radius = delta.hypot() * 0.25 * (bulge.abs() + bulge.abs().recip());
-    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
-        return None;
-    }
-    Some(kurbo::Arc::new(center, (radius, radius), (a - center).atan2(), 4.0 * bulge.atan(), 0.0))
-}
-
-/// Shared chord cutoff for scene subdivision and drawing. Preserve native
-/// geometry separately when the display chord is too short to tessellate.
-pub fn drawable_bulge_arc(a: [f64; 2], b: [f64; 2], bulge: f64) -> Option<kurbo::Arc> {
-    placed_bulge_arc(a, b, bulge, [1., 0., 0., 1.])
-}
-
-/// Return local geometry. A block can enlarge a sub-threshold chord.
-pub fn placed_bulge_arc(
-    a: [f64; 2], b: [f64; 2], bulge: f64, [xx, xy, yx, yy]: [f64; 4],
-) -> Option<kurbo::Arc> {
-    let d = kurbo::Vec2::new(b[0] - a[0], b[1] - a[1]);
-    if d.hypot2() < 1e-18 {
-        let placed = kurbo::Vec2::new(xx * d.x + xy * d.y, yx * d.x + yy * d.y);
-        if placed.hypot2() < 1e-18 {
-            return None;
-        }
-    }
-    bulge_arc(a, b, bulge)
-}
-
-/// Emit only interior samples and the exact source endpoint.
-pub fn visit_bulge_segment(
-    a: [f64; 2], b: [f64; 2], bulge: f64,
-    steps: impl FnOnce(f64, f64) -> usize, emit: impl FnMut([f64; 2]),
-) {
-    visit_placed_segment(a, b, bulge, [1., 0., 0., 1.], steps, emit);
-}
-
-fn visit_placed_segment(
-    a: [f64; 2], b: [f64; 2], bulge: f64, axes: [f64; 4],
-    steps: impl FnOnce(f64, f64) -> usize, mut emit: impl FnMut([f64; 2]),
-) {
-    if bulge.abs() >= 1e-6 {
-        if let Some(arc) = placed_bulge_arc(a, b, bulge, axes) {
-            let n = steps(arc.sweep_angle.abs(), arc.radii.x);
-            for i in 1..n {
-                let p = arc.eval(i as f64 / n as f64);
-                emit([p.x, p.y]);
-            }
-        }
-    }
-    emit(b);
-}
-
-pub fn display_arc_steps(angle: f64, _: f64) -> usize {
-    ((angle / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 32)
-}
-
-fn viewport_steps(angle: f64, _: f64) -> usize {
-    ((angle / (std::f64::consts::PI / 18.0)).ceil() as usize).clamp(4, 36)
-}
-
-pub fn append_bulge_arc_pts(pts: &mut Vec<[f64; 2]>, p0: [f64; 2], p1: [f64; 2], bulge: f64) {
-    visit_bulge_segment(p0, p1, bulge, viewport_steps, |p| pts.push(p));
-}
-
-/// Stream borrowed vertices, including the closing segment when requested.
-pub fn visit_bulge_poly(
-    vertices: impl Iterator<Item = ([f64; 2], f64)>, closed: bool,
-    steps: impl Fn(f64, f64) -> usize, emit: impl FnMut([f64; 2]),
-) {
-    visit_placed_bulge_poly(vertices, closed, &crate::transform::Mat4::IDENTITY, steps, emit);
-}
-
-pub fn visit_placed_bulge_poly(
-    mut vertices: impl Iterator<Item = ([f64; 2], f64)>, closed: bool,
-    plane: &crate::transform::Mat4,
-    steps: impl Fn(f64, f64) -> usize, mut emit: impl FnMut([f64; 2]),
-) {
-    let [a, b, c, d, _, _] = plane.to_affine2d();
-    let Some(first) = vertices.next() else { return };
-    emit(first.0);
-    let mut prev = first;
-    for next in vertices.chain(closed.then_some(first)) {
-        visit_placed_segment(prev.0, next.0, prev.1, [a, b, c, d], &steps, &mut emit);
-        prev = next;
-    }
-}
-
-/// Apply the object transform once per polyline, projecting directly to the output.
-pub fn project_bulge_poly(
-    vertices: impl ExactSizeIterator<Item = ([f64; 2], f64)>, closed: bool,
-    elevation: f64, normal: Vector3, steps: impl Fn(f64, f64) -> usize,
-    mut project: impl FnMut(Vector3) -> Option<[f64; 2]>,
-) -> Vec<[f64; 2]> {
-    if vertices.len() < 2 {
-        return Vec::new();
-    }
-    let mut pts = Vec::with_capacity(vertices.len() + 8);
-    let to_wcs = crate::transform::Mat4::from_ocs_arbitrary_axis(normal);
-    visit_bulge_poly(vertices, closed, steps, |[x, y]| {
-        if let Some(p) = project(to_wcs.transform_point(Vector3::new(x, y, elevation))) {
-            pts.push(p);
-        }
-    });
-    if closed && pts.len() > 2 && pts.first() == pts.last() {
-        pts.pop();
-    }
-    pts
-}
-
-pub fn viewport_bulge_poly(
-    vertices: impl ExactSizeIterator<Item = ([f64; 2], f64)>, closed: bool,
-    elevation: f64, normal: Vector3,
-) -> Vec<[f64; 2]> {
-    project_bulge_poly(vertices, closed, elevation, normal, viewport_steps, |p|
-        (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y]))
-}
-
-pub fn tessellate_ocs_bulge_poly(
-    verts: &[([f64; 2], f64)], closed: bool, elevation: f64, normal: Vector3,
-) -> Vec<[f64; 2]> {
-    viewport_bulge_poly(verts.iter().copied(), closed, elevation, normal)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1434,6 +1515,208 @@ mod tests {
                 (dx * dx + dy * dy + dz * dz).sqrt()
             })
             .sum()
+    }
+
+    /// #999: an extremum root on a knot (t≈4e-17) or a flattening sample that
+    /// rounds onto a span end must not leave a roundoff-length chord. Noding
+    /// drops such a chord and the face loses its integrated area.
+    #[test]
+    fn extrema_on_knots_leave_no_roundoff_chord() {
+        fn uniform_knots(count: usize) -> Vec<f64> {
+            let mut knots = vec![0.; 4];
+            knots.extend((1..count - 3).map(|i| i as f64 / (count - 3) as f64));
+            knots.extend([1.; 4]);
+            knots
+        }
+        fn check(controls: Vec<Vector3>, weights: Option<Vec<f64>>) -> usize {
+            let count = controls.len();
+            let roundoff = 12. * f64::EPSILON
+                * controls.iter().fold(0., |m: f64, p| m.max(p.x.abs()).max(p.y.abs()));
+            let (first, last) = (controls[0], controls[count - 1]);
+            let mut sp = Spline::from_control_points(3, controls);
+            sp.knots = uniform_knots(count);
+            if let Some(w) = weights {
+                sp.weights = w;
+            }
+            let trace = trace_spline(&sp, |p| p).unwrap();
+            assert_eq!(trace.parts.len(), 1);
+            let part = &trace.parts[0];
+            let map = &part.parameters;
+            assert_eq!(part.points.first(), Some(&first));
+            assert_eq!(part.points.last(), Some(&last));
+            assert_eq!(map.ends.len() + 1, part.points.len());
+            assert_eq!(map.ends.len(), map.projected.len());
+            for (k, w) in part.points.windows(2).enumerate() {
+                assert!(
+                    (w[1].x - w[0].x).abs().max((w[1].y - w[0].y).abs()) > roundoff,
+                    "roundoff chord {k}: {:?} -> {:?}", w[0], w[1],
+                );
+            }
+            // Local parameters increase strictly inside every span.
+            for (i, span) in map.spans.iter().enumerate() {
+                let end = map.spans.get(i + 1).map_or(map.ends.len(), |s| s.first_chord);
+                let local = &map.ends[span.first_chord..end];
+                assert!(local.first().is_some_and(|&t| t > 0.));
+                assert!(local.windows(2).all(|p| p[0] < p[1]), "{local:?}");
+                assert_eq!(local.last(), Some(&1.));
+            }
+            part.points.len()
+        }
+        for waves in [5usize, 8, 20] {
+            let base: Vec<_> = (0..waves)
+                .map(|i| (i as f64, if i % 2 == 1 { 8. } else { -8. }))
+                .chain([(waves as f64 - 1., -20.), (0., -20.)])
+                .collect();
+            let placed = |angle: f64, scale: f64, shift: f64| {
+                let (s, c) = angle.sin_cos();
+                base.iter()
+                    .map(|&(x, y)| Vector3::new(
+                        (x * c - y * s) * scale + shift, (x * s + y * c) * scale - 2. * shift, 0.,
+                    ))
+                    .collect::<Vec<_>>()
+            };
+            // Axis aligned (every Y extremum on a knot), a quarter turn, a
+            // mirror, sub-micron and kilometre scales, and a far placement.
+            let axis = check(placed(0., 1., 0.), None);
+            assert_eq!(check(placed(0., 1e-6, 0.), None), axis);
+            assert_eq!(check(placed(0., 1e6, 0.), None), axis);
+            check(placed(std::f64::consts::FRAC_PI_2, 1., 0.), None);
+            check(base.iter().map(|&(x, y)| Vector3::new(-x, y, 0.)).collect(), None);
+            check(placed(0., 1., 1e6), None);
+            // A 3D trace keeps a constant elevation exactly, so Z never
+            // separates roundoff duplicates and never widens the XY test.
+            for elevation in [250., -1e6, 1e12] {
+                let lifted = placed(0., 1., 0.).into_iter()
+                    .map(|p| Vector3::new(p.x, p.y, elevation))
+                    .collect();
+                assert_eq!(check(lifted, None), axis);
+            }
+            for k in 0..64 {
+                check(placed(std::f64::consts::TAU * k as f64 / 64., 1., 0.), None);
+            }
+            // Weighted spans reach the same roots through rational_extrema.
+            let weights = (0..base.len()).map(|i| 1. + (i % 3) as f64 * 0.5).collect();
+            check(placed(0., 1., 0.), Some(weights));
+        }
+        // Exact controls of ezdxf's 1.5 rad rotation: the flattening sample
+        // two ulps before the span end used to survive as its own vertex.
+        let rotated = [
+            (7.979959892832436, -0.5658976133416233), (-7.909222691164732, 1.5633925999456777),
+            (8.121434296167841, 1.4290923598664858), (-7.767748287829327, 3.5583825731537866),
+            (8.262908699503248, 3.4240823330745944), (20.232848538751902, 2.5752359130621594),
+            (19.94989973208109, -1.4147440333540582),
+        ];
+        check(rotated.iter().map(|&(x, y)| Vector3::new(x, y, 0.)).collect(), None);
+    }
+
+    /// Clamped uniform knots for `count` controls of the given degree.
+    fn clamped_knots(degree: usize, count: usize) -> Vec<f64> {
+        let spans = count - degree;
+        let mut knots = vec![0.; degree + 1];
+        knots.extend((1..spans).map(|i| i as f64 / spans as f64));
+        knots.resize(knots.len() + degree + 1, 1.);
+        knots
+    }
+
+    /// Vertex/parameter correspondence of every part of a full trace.
+    fn assert_trace_parameters(trace: &SplineTrace) {
+        for part in &trace.parts {
+            let map = &part.parameters;
+            assert_eq!(map.ends.len() + 1, part.points.len());
+            assert_eq!(map.ends.len(), map.projected.len());
+        }
+    }
+
+    /// Review of #1004: the roundoff merge compares every coordinate the
+    /// trace keeps. A riser (constant XY, varying Z) of a 3D trace is a real
+    /// chord: its vertices and its terminal endpoint must survive, under any
+    /// rotation in the drawing plane, at any scale and placement.
+    #[test]
+    fn vertical_risers_keep_vertices_in_3d_traces() {
+        // Degree 1: up, across, down. Both risers run through `rational`.
+        let stairs = [(0., 0., 0.), (0., 0., 10.), (10., 0., 10.), (10., 0., 0.)];
+        for (scale, shift, elevation) in [
+            (1., 0., 0.), (1e-6, 0., 0.), (1e6, 0., 0.), (1., 1e6, 0.), (1e-3, 1e6, -5e5),
+        ] {
+            for k in 0..16 {
+                let (s, c) = (std::f64::consts::TAU * k as f64 / 16.).sin_cos();
+                let controls: Vec<_> = stairs.iter()
+                    .map(|&(x, y, z)| Vector3::new(
+                        (x * c - y * s) * scale + shift,
+                        (x * s + y * c) * scale - 2. * shift,
+                        z * scale + elevation,
+                    ))
+                    .collect();
+                let mut sp = Spline::from_control_points(1, controls.clone());
+                sp.knots = clamped_knots(1, controls.len());
+                let trace = trace_spline(&sp, |p| p).unwrap();
+                assert_trace_parameters(&trace);
+                let pts = eval_spline_3d(&sp);
+                assert_eq!(pts.len(), controls.len(), "scale {scale} shift {shift} turn {k}: {pts:?}");
+                let magnitude = controls.iter()
+                    .fold(0., |m: f64, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+                for (p, q) in pts.iter().zip(&controls) {
+                    assert!((*p - *q).length() <= 64. * f64::EPSILON * magnitude, "{p:?} != {q:?}");
+                }
+                assert_eq!(pts.last(), controls.last());
+                let length = polyline_len_3d(&pts);
+                // Placement rounds each coordinate once; the chords are exact.
+                let placed_roundoff = 256. * f64::EPSILON * magnitude;
+                assert!((length - 30. * scale).abs() <= 1e-12 * scale + placed_roundoff, "{length}");
+            }
+        }
+
+        // Cubic on one vertical line: z = 90t - 240t^2 + 160t^3 climbs to
+        // 10 at t = 1/4, returns to 0 at t = 3/4 and ends at 10. Every sample
+        // shares its XY, so a merge that ignores Z keeps only the start.
+        let controls: Vec<_> = [0., 30., -20., 10.].iter()
+            .map(|&z| Vector3::new(3.5, -7.25, z))
+            .collect();
+        let mut sp = Spline::from_control_points(3, controls.clone());
+        sp.knots = clamped_knots(3, controls.len());
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        assert_trace_parameters(&trace);
+        let pts = eval_spline_3d(&sp);
+        assert!(pts.len() > 3, "{pts:?}");
+        assert_eq!(pts.first(), controls.first());
+        assert_eq!(pts.last(), controls.last());
+        assert!(pts.iter().all(|p| p.x == 3.5 && p.y == -7.25));
+        assert!(pts.windows(2).all(|w| w[0].z != w[1].z), "{pts:?}");
+        let top = pts[..pts.len() / 2].iter().map(|p| p.z).fold(f64::MIN, f64::max);
+        let valley = pts[pts.len() / 4..].iter().map(|p| p.z).fold(f64::MAX, f64::min);
+        assert!((top - 10.).abs() < 1e-4 && valley.abs() < 1e-4, "{top} {valley}");
+        assert!((polyline_len_3d(&pts) - 30.).abs() < 1e-4);
+        // The XY projection keeps the riser's Z in its control net.
+        let (_, nets) = trace_spline_xy_with_controls(&sp, |p| p).unwrap();
+        assert_eq!(nets[0].iter().map(|c| c[2]).collect::<Vec<_>>(), [0., 30., -20., 10.]);
+    }
+
+    /// Counter-examples: Z only separates samples by more than its own
+    /// roundoff. A riser below the evaluation roundoff of its elevation is
+    /// the same curve point, like the XY duplicates of #999.
+    #[test]
+    fn sub_roundoff_risers_still_merge() {
+        let elevation = 1e6_f64;
+        let lifted = elevation.next_up();
+        let controls = vec![
+            Vector3::new(0., 0., elevation),
+            Vector3::new(0., 0., lifted),
+            Vector3::new(10., 0., lifted),
+        ];
+        let mut sp = Spline::from_control_points(1, controls.clone());
+        sp.knots = clamped_knots(1, controls.len());
+        let trace = trace_spline(&sp, |p| p).unwrap();
+        assert_trace_parameters(&trace);
+        assert_eq!(trace.parts[0].points, [controls[0], controls[2]]);
+        // One ulp is far above the roundoff of a riser near the origin.
+        let near = vec![
+            Vector3::new(0., 0., 0.),
+            Vector3::new(0., 0., f64::EPSILON),
+            Vector3::new(10., 0., f64::EPSILON),
+        ];
+        let mut sp = Spline::from_control_points(1, near.clone());
+        sp.knots = clamped_knots(1, near.len());
+        assert_eq!(eval_spline_3d(&sp), near);
     }
 
     #[test]
@@ -1706,6 +1989,46 @@ mod tests {
         assert_ne!(plain.parts[0].length_xy, clamped.parts[0].length_xy);
     }
 
+    /// SPLINE 434 of the public ACadSharp sample `sample_AC1027.dwg` stores two fit points, uniform
+    /// knots and the derivatives at both ends. The control points are those of AutoCAD's own DXF.
+    #[test]
+    fn two_fit_points_follow_their_end_tangents_like_autocad() {
+        let near = |a: Vector3, b: Vector3| (a - b).length() < 1e-9;
+        let mut sp = Spline::from_fit_points(vec![
+            Vector3::new(250.45879078322412, 17.426024184844767, 0.),
+            Vector3::new(259.2245511100041, 27.28750455247221, 0.),
+        ]);
+        assert_eq!(trace_spline(&sp, |p| p).unwrap().parts[0].parameters.basis, SplineBasis::FitLine);
+        sp.knot_parameterization = 2;
+        sp.begin_tangent = Vector3::new(12.764940978905884, 32.4868715404406, 0.);
+        sp.end_tangent = Vector3::new(-0.4902389308192596, 29.35314911115819, 0.);
+        let expected = [
+            sp.fit_points[0],
+            Vector3::new(254.7137711095261, 28.25498136499163, 0.),
+            Vector3::new(259.3879640869438, 17.50312151541948, 0.),
+            sp.fit_points[1],
+        ];
+        let net = |sp: &Spline| -> Vec<Vector3> {
+            let net = spline_controls(sp, |p| p).unwrap();
+            net[0].iter().map(|c| Vector3::new(c[0], c[1], c[2])).collect()
+        };
+        assert!(net(&sp).iter().zip(expected).all(|(&a, b)| near(a, b)), "{:?}", net(&sp));
+        let part = &trace_spline(&sp, |p| p).unwrap().parts[0];
+        assert_eq!(part.parameters.basis, SplineBasis::FitUniform);
+        assert_eq!(part.parameters.fit_boundary, Some([FitBoundary::Derivative; 2]));
+        // Scaling the drawing scales the stored derivative with it.
+        let mut large = sp.clone();
+        large.fit_points.iter_mut().for_each(|p| *p = *p * 10.);
+        large.begin_tangent = sp.begin_tangent * 10.;
+        large.end_tangent = sp.end_tangent * 10.;
+        assert!(net(&large).iter().zip(expected).all(|(&a, b)| near(a, b * 10.)));
+        // With chord-length knots only the direction of a tangent counts.
+        sp.knot_parameterization = 0;
+        let chord = (sp.fit_points[1] - sp.fit_points[0]).length();
+        let expected = sp.fit_points[0] + sp.begin_tangent.normalize() * (chord / 3.);
+        assert!(near(net(&sp)[1], expected), "{:?}", net(&sp));
+    }
+
     #[test]
     fn fit_xyz_matches_independent_cubic_interpolation() {
         let mut pts = vec![
@@ -1812,5 +2135,35 @@ mod tests {
             len > 60.0 && len < 66.0,
             "expected smooth closed loop ~62.83, got {len}"
         );
+    }
+
+    #[test]
+    fn hatch_spline_edge_checked_surfaces_degree_error() {
+        // a rejected HATCH spline edge must report why, not just vanish.
+        let edge = |degree: i32| {
+            let d = degree as usize;
+            let n = d + 2;
+            let mut knots = vec![0.0; d + 1];
+            knots.push(0.5);
+            knots.extend(std::iter::repeat(1.0).take(d + 1));
+            acadrust::entities::hatch::SplineEdge {
+                degree,
+                rational: false,
+                periodic: false,
+                knots,
+                control_points: (0..n).map(|i| Vector3::new(i as f64, (i % 2) as f64, 1.0)).collect(),
+                fit_points: Vec::new(),
+                start_tangent: acadrust::types::Vector2::new(0.0, 0.0),
+                end_tangent: acadrust::types::Vector2::new(0.0, 0.0),
+            }
+        };
+        let ok = eval_hatch_spline_edge_2d_checked(&edge(3)).expect("degree 3 evaluates");
+        assert!(ok.len() >= 2);
+        assert_eq!(eval_hatch_spline_edge_2d(&edge(3)), ok);
+        assert_eq!(
+            eval_hatch_spline_edge_2d_checked(&edge(17)).unwrap_err(),
+            "spline_degree_exceeds_limit"
+        );
+        assert!(eval_hatch_spline_edge_2d(&edge(17)).is_empty());
     }
 }

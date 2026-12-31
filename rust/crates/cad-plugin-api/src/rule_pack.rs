@@ -204,6 +204,7 @@ impl ProjectContext {
                 | "semantic_layers"
                 | "titleblock_aliases"
                 | "compliance_rules"
+                | "takeoff"
                 | "extra" => {}
                 "multi_frame_target" => {
                     if let Some(s) = non_empty_str(val) {
@@ -612,6 +613,288 @@ pub struct ComplianceRule {
     pub description: Option<String>,
 }
 
+fn default_wall_min_mm() -> f64 { 60.0 }
+fn default_wall_max_mm() -> f64 { 500.0 }
+fn default_door_min_mm() -> f64 { 500.0 }
+fn default_door_max_mm() -> f64 { 2600.0 }
+fn default_column_pocket_max_mm() -> f64 { 350.0 }
+fn default_drafting_gap_max_mm() -> f64 { 175.0 }
+fn default_min_room_area_m2() -> f64 { 0.45 }
+fn default_min_island_area_m2() -> f64 { 0.02 }
+fn default_max_island_area_m2() -> f64 { 4.0 }
+fn default_door_facing_angle_deg() -> f64 { 15.0 }
+fn default_min_single_line_wall_mm() -> f64 { 150.0 }
+fn default_area_tight_tol_pct() -> f64 { 2.0 }
+fn default_area_pass_tol_pct() -> f64 { 5.0 }
+fn default_ignore_door_swings() -> bool { true }
+
+/// Physical & geometric parameters for semantic room closure (`[takeoff.room_closure]`).
+///
+/// Every length is expressed in physical millimeters (`mm`) so room topology remains
+/// scale-invariant across mm / cm / m / inch / foot drawings via the unified drawing scale.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoomClosureRules {
+    #[serde(default = "default_wall_min_mm")]
+    pub wall_min_mm: f64,
+    #[serde(default = "default_wall_max_mm")]
+    pub wall_max_mm: f64,
+    #[serde(default = "default_door_min_mm")]
+    pub door_min_mm: f64,
+    #[serde(default = "default_door_max_mm")]
+    pub door_max_mm: f64,
+    #[serde(default = "default_column_pocket_max_mm")]
+    pub column_pocket_max_mm: f64,
+    #[serde(default = "default_drafting_gap_max_mm")]
+    pub drafting_gap_max_mm: f64,
+    #[serde(default = "default_min_room_area_m2")]
+    pub min_room_area_m2: f64,
+    #[serde(default = "default_min_island_area_m2")]
+    pub min_island_area_m2: f64,
+    #[serde(default = "default_max_island_area_m2")]
+    pub max_island_area_m2: f64,
+    #[serde(default = "default_door_facing_angle_deg")]
+    pub door_facing_angle_deg: f64,
+    #[serde(default = "default_min_single_line_wall_mm")]
+    pub min_single_line_wall_mm: f64,
+    #[serde(default = "default_area_tight_tol_pct")]
+    pub area_tight_tol_pct: f64,
+    #[serde(default = "default_area_pass_tol_pct")]
+    pub area_pass_tol_pct: f64,
+    /// Exclude door-swing arc samples and door-leaf LINEs from room boundary candidates (#1117).
+    #[serde(default = "default_ignore_door_swings")]
+    pub ignore_door_swings: bool,
+}
+
+impl Default for RoomClosureRules {
+    fn default() -> Self {
+        Self {
+            wall_min_mm: default_wall_min_mm(),
+            wall_max_mm: default_wall_max_mm(),
+            door_min_mm: default_door_min_mm(),
+            door_max_mm: default_door_max_mm(),
+            column_pocket_max_mm: default_column_pocket_max_mm(),
+            drafting_gap_max_mm: default_drafting_gap_max_mm(),
+            min_room_area_m2: default_min_room_area_m2(),
+            min_island_area_m2: default_min_island_area_m2(),
+            max_island_area_m2: default_max_island_area_m2(),
+            door_facing_angle_deg: default_door_facing_angle_deg(),
+            min_single_line_wall_mm: default_min_single_line_wall_mm(),
+            area_tight_tol_pct: default_area_tight_tol_pct(),
+            area_pass_tol_pct: default_area_pass_tol_pct(),
+            ignore_door_swings: default_ignore_door_swings(),
+        }
+    }
+}
+
+/// Declarative column-header schema for room-area & capacity schedule tables
+/// (`[[takeoff.schedule_schemas]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ScheduleSchemaRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub name_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub area_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capacity_headers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_row_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_capacity_suffixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_capacity_prefixes: Vec<String>,
+}
+
+/// Declarative rule classifying CAD blocks/layers into a semantic quantity category
+/// (e.g. `"seat"`, `"smoke_detector"`, `"downlight"`) (`[[takeoff.counting_rules]]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CountingRule {
+    pub category: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_block_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_block_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_regex: Option<String>,
+}
+
+impl CountingRule {
+    /// Evaluate whether a block placement (`block_name`, optional `canonical_block`, `layer`)
+    /// belongs to this counting rule.
+    pub fn matches(&self, block_name: &str, canonical_block: Option<&str>, layer: &str) -> bool {
+        let names = [canonical_block.unwrap_or(""), block_name];
+        for raw in names {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lo = t.to_ascii_lowercase();
+            if self
+                .exclude_block_tokens
+                .iter()
+                .any(|ex| !ex.is_empty() && lo.contains(&ex.to_ascii_lowercase()))
+            {
+                return false;
+            }
+        }
+        if let Some(ref lre) = self.layer_regex {
+            if !lre.is_empty() && !cached_regex_is_match(lre, layer) {
+                return false;
+            }
+        }
+        if let Some(ref bre) = self.block_regex {
+            if !bre.is_empty()
+                && names
+                    .iter()
+                    .filter(|s| !s.trim().is_empty())
+                    .any(|s| cached_regex_is_match(bre, s))
+            {
+                return true;
+            }
+        }
+        for raw in names {
+            let t = raw.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let lo = t.to_ascii_lowercase();
+            if self
+                .include_block_tokens
+                .iter()
+                .any(|inc| !inc.is_empty() && lo.contains(&inc.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn default_sym_min_score() -> f64 {
+    0.85
+}
+fn default_sym_size_band_min() -> f64 {
+    0.55
+}
+fn default_sym_size_band_max() -> f64 {
+    1.80
+}
+fn default_sym_min_mm() -> f64 {
+    30.0
+}
+fn default_sym_max_mm() -> f64 {
+    1800.0
+}
+fn default_sym_min_cluster_count() -> usize {
+    2
+}
+fn default_true_flag() -> bool {
+    true
+}
+
+/// Declarative exploded-symbol takeoff parameters (`[takeoff.symbol_takeoff]`).
+///
+/// Governs legend-guided template matching and unsupervised 0-layer exploded-symbol
+/// clustering across rotations, mirrors, and bounded scale bands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolTakeoffRules {
+    #[serde(default = "default_sym_min_score")]
+    pub min_score: f64,
+    #[serde(default = "default_sym_size_band_min")]
+    pub size_band_min: f64,
+    #[serde(default = "default_sym_size_band_max")]
+    pub size_band_max: f64,
+    #[serde(default = "default_sym_min_mm")]
+    pub min_symbol_mm: f64,
+    #[serde(default = "default_sym_max_mm")]
+    pub max_symbol_mm: f64,
+    #[serde(default = "default_true_flag")]
+    pub allow_scale: bool,
+    #[serde(default = "default_true_flag")]
+    pub allow_mirror: bool,
+    #[serde(default = "default_true_flag")]
+    pub exclude_legend_tables: bool,
+    #[serde(default = "default_true_flag")]
+    pub discover_unlabeled: bool,
+    #[serde(default = "default_sym_min_cluster_count")]
+    pub min_cluster_count: usize,
+}
+
+impl Default for SymbolTakeoffRules {
+    fn default() -> Self {
+        Self {
+            min_score: default_sym_min_score(),
+            size_band_min: default_sym_size_band_min(),
+            size_band_max: default_sym_size_band_max(),
+            min_symbol_mm: default_sym_min_mm(),
+            max_symbol_mm: default_sym_max_mm(),
+            allow_scale: true,
+            allow_mirror: true,
+            exclude_legend_tables: true,
+            discover_unlabeled: true,
+            min_cluster_count: default_sym_min_cluster_count(),
+        }
+    }
+}
+
+/// Optional project-specific room name selection. The geometry and the full
+/// label list are independent of these regexes. Use anchors for exact values.
+/// A matching rule decides the name score before the built-in text heuristics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RoomLabelRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude_regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefer_regex: Option<String>,
+}
+
+impl RoomLabelRules {
+    /// An explicit exclusion takes priority over a preference.
+    pub fn name_preference(&self, label: &str) -> Option<bool> {
+        let matches = |pat: &str| !pat.is_empty() && cached_regex_is_match(pat, label);
+        if self.exclude_regex.as_deref().is_some_and(matches) {
+            Some(false)
+        } else if self.prefer_regex.as_deref().is_some_and(matches) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+}
+
+/// Declarative quantity-takeoff rules section on [`RulePack`] (`[takeoff]`).
+///
+/// Open-source engines consume this strictly as typed configuration; domain packs and
+/// vertical industry plugins override thresholds, schedules, and counting rules via TOML/JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct TakeoffRules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_closure: Option<RoomClosureRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_labels: Option<RoomLabelRules>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_takeoff: Option<SymbolTakeoffRules>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schedule_schemas: Vec<ScheduleSchemaRule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counting_rules: Vec<CountingRule>,
+}
+
+impl TakeoffRules {
+    pub fn is_empty(&self) -> bool {
+        self.room_closure.is_none()
+            && self.room_labels.is_none()
+            && self.symbol_takeoff.is_none()
+            && self.schedule_schemas.is_empty()
+            && self.counting_rules.is_empty()
+    }
+}
+
 /// Unified declarative rule pack + project context stored in `.maiyulao-context.toml`
 /// or external institute `.toml` / `.json` standards packs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -626,6 +909,8 @@ pub struct RulePack {
     pub titleblock_aliases: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compliance_rules: Vec<ComplianceRule>,
+    #[serde(default, skip_serializing_if = "TakeoffRules::is_empty")]
+    pub takeoff: TakeoffRules,
 }
 
 impl RulePack {
@@ -691,6 +976,29 @@ impl RulePack {
                 }
             }
         }
+        let check = |field: &str, value: &Option<String>| {
+            if let Some(pat) = value.as_deref().filter(|s| !s.is_empty()) {
+                if pat.len() > MAX_PAT_BYTES {
+                    return Err(format!(
+                        "InvalidArgs: takeoff.{field} exceeds maximum regex length of {MAX_PAT_BYTES} bytes"
+                    ));
+                }
+                regex::RegexBuilder::new(pat)
+                    .size_limit(2 * 1024 * 1024)
+                    .dfa_size_limit(2 * 1024 * 1024)
+                    .build()
+                    .map_err(|e| format!("InvalidArgs: takeoff.{field} invalid regex: {e}"))?;
+            }
+            Ok(())
+        };
+        for (idx, rule) in self.takeoff.counting_rules.iter().enumerate() {
+            check(&format!("counting_rules[{idx}].block_regex"), &rule.block_regex)?;
+            check(&format!("counting_rules[{idx}].layer_regex"), &rule.layer_regex)?;
+        }
+        if let Some(rules) = &self.takeoff.room_labels {
+            check("room_labels.exclude_regex", &rules.exclude_regex)?;
+            check("room_labels.prefer_regex", &rules.prefer_regex)?;
+        }
         Ok(())
     }
 
@@ -715,7 +1023,8 @@ impl RulePack {
             || obj.contains_key("context")
             || obj.contains_key("semantic_layers")
             || obj.contains_key("titleblock_aliases")
-            || obj.contains_key("compliance_rules");
+            || obj.contains_key("compliance_rules")
+            || obj.contains_key("takeoff");
         if has_pack_envelope {
             let mut pack: RulePack = serde_json::from_value(val.clone())
                 .map_err(|e| format!("Failed decoding RulePack JSON: {e}"))?;
@@ -998,20 +1307,22 @@ pub fn save_or_merge_context_toml(
     );
     let tmp_path = dir_path.join(tmp_name);
 
+    let cleanup = |message: String| match fs::remove_file(&tmp_path) {
+        Ok(()) => message,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => message,
+        Err(e) => format!("{message} (failed to remove '{}': {e})", tmp_path.display()),
+    };
     fs::write(&tmp_path, serialized.as_bytes()).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
+        cleanup(format!(
             "Failed writing temporary context file '{}': {e}",
             tmp_path.display()
-        )
+        ))
     })?;
-
     fs::rename(&tmp_path, &target_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!(
+        cleanup(format!(
             "Failed atomically replacing '{}': {e}",
             target_path.display()
-        )
+        ))
     })?;
 
     Ok(target_path)

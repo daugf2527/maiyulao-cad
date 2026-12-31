@@ -1,0 +1,245 @@
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use acadrust::{DwgReader, EntityType};
+use serde_json::{json, Value};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_maiyulao-cad")
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs")
+        .join(name)
+}
+
+fn run_cli(args: &[&str], stdin_json: Option<&Value>) -> (bool, Value, String) {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, _) in std::env::vars() {
+        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
+            cmd.env_remove(k);
+        }
+    }
+    if stdin_json.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("spawn maiyulao-cad");
+    if let Some(payload) = stdin_json {
+        let s = serde_json::to_string(payload).expect("serialize edit json");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(s.as_bytes())
+            .expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait maiyulao-cad");
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let stderr_s = String::from_utf8_lossy(&out.stderr).to_string();
+    let parsed = serde_json::from_str::<Value>(&stdout_s).unwrap_or(Value::Null);
+    (out.status.success(), parsed, stderr_s)
+}
+
+#[test]
+fn dynamic_block_plain_attributes_edit_losslessly_while_field_attributes_refuse() {
+    let src = fixture("blocks_and_tables_-_metric.dwg");
+    assert!(src.is_file(), "missing fixture {src:?}");
+    let orig_doc = DwgReader::from_file(&src)
+        .expect("open original AC1021 dwg")
+        .read()
+        .expect("read original AC1021 dwg");
+
+    let (ok_q, q, err_q) = run_cli(
+        &[
+            "query",
+            src.to_str().unwrap(),
+            "--type",
+            "INSERT",
+            "--layout",
+            "Model",
+            "--no-rotate",
+            "--limit",
+            "2000",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok_q, "query failed: {err_q}");
+    let snap = q["snapshot_version"].as_str().expect("snapshot_version");
+    let rows = q["instances"]
+        .as_array()
+        .or_else(|| q["entities"].as_array())
+        .expect("rows");
+
+    // Collect top-level attributed dynamic INSERTs:
+    //   1) one WITHOUT INSERT xdictionary (anonymous/dynamic static-rule failure previously, e.g. 135B7)
+    //   2) one WITH AcDbBlockRepresentation INSERT xdictionary + a sibling ACAD_FIELD `WIDTH` tag!
+    let mut no_xdict_cand: Option<(String, String)> = None;
+    let mut xdict_with_field_cand: Option<(String, String)> = None;
+
+    for row in rows {
+        if row["is_dynamic_block"] != json!(true) {
+            continue;
+        }
+        let path_len = row["insert_handle_path"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        if path_len != 1 {
+            continue;
+        }
+        let Some(attribs) = row["attribs"].as_object() else {
+            continue;
+        };
+        if attribs.is_empty() {
+            continue;
+        }
+        let hex = row["handle_hex"].as_str().unwrap().to_string();
+        let h_val = u64::from_str_radix(&hex, 16).unwrap();
+        let ent = orig_doc
+            .get_entity(acadrust::Handle::new(h_val))
+            .expect("entity in doc");
+        let has_ins_xdict = ent.common().xdictionary_handle.is_some();
+        let mut first_plain_tag: Option<String> = None;
+        let mut has_width_field = false;
+        if let EntityType::Insert(ins) = ent {
+            for a in &ins.attributes {
+                if a.common.xdictionary_handle.is_some() && a.tag.eq_ignore_ascii_case("WIDTH") {
+                    has_width_field = true;
+                } else if a.common.xdictionary_handle.is_none() && first_plain_tag.is_none() {
+                    first_plain_tag = Some(a.tag.clone());
+                }
+            }
+        }
+        if !has_ins_xdict && no_xdict_cand.is_none() {
+            if let Some(tag) = first_plain_tag {
+                no_xdict_cand = Some((hex, tag));
+            }
+        } else if has_ins_xdict && has_width_field && xdict_with_field_cand.is_none() {
+            if let Some(tag) = first_plain_tag {
+                xdict_with_field_cand = Some((hex, tag));
+            }
+        }
+    }
+
+    let (h1, t1) = no_xdict_cand.expect("dynamic INSERT without xdict");
+    let (h2, t2) = xdict_with_field_cand.expect("dynamic INSERT with AcDbBlockRepresentation + WIDTH field");
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let new_val = "DYN-ÄΩ-测试-99";
+
+    // Positive 1 & 2: Both dynamic block categories edit cleanly in AC1021 and preserve xdict + AcDbBlockRepETag!
+    for (idx, (h, tag)) in [(&h1, &t1), (&h2, &t2)].into_iter().enumerate() {
+        let out_dwg = tmp.path().join(format!("edited_{idx}.dwg"));
+        let spec = json!({
+            "snapshot_version": snap,
+            "operations": [{
+                "op": "set",
+                "handle_hex": h,
+                "attributes": { tag: new_val }
+            }],
+            "assertions": [{
+                "type": "changed_handles",
+                "handles": [h]
+            }]
+        });
+        let (ok, res, err) = run_cli(
+            &[
+                "annotate",
+                src.to_str().unwrap(),
+                "--edit",
+                "-",
+                "-o",
+                out_dwg.to_str().unwrap(),
+                "--json",
+            ],
+            Some(&spec),
+        );
+        assert!(ok && res["ok"] == json!(true), "edit {h}.{tag} failed: {err} / {res}");
+        assert_eq!(&std::fs::read(&out_dwg).unwrap()[..6], b"AC1021");
+
+        let saved_doc = DwgReader::from_file(&out_dwg)
+            .expect("open edited AC1021")
+            .read()
+            .expect("reopen edited AC1021");
+        let hv = acadrust::Handle::new(u64::from_str_radix(h, 16).unwrap());
+        let orig_ent = orig_doc.get_entity(hv).unwrap();
+        let saved_ent = saved_doc.get_entity(hv).unwrap();
+        assert_eq!(
+            orig_ent.common().xdictionary_handle,
+            saved_ent.common().xdictionary_handle,
+            "INSERT xdictionary handle must remain untouched"
+        );
+        if let (EntityType::Insert(oi), EntityType::Insert(si)) = (orig_ent, saved_ent) {
+            for (oa, sa) in oi.attributes.iter().zip(&si.attributes) {
+                assert_eq!(
+                    oa.common.extended_data, sa.common.extended_data,
+                    "AcDbBlockRepETag XDATA must be preserved verbatim"
+                );
+                if oa.tag.eq_ignore_ascii_case(tag) {
+                    assert_eq!(sa.value, new_val);
+                } else {
+                    assert_eq!(sa.value, oa.value);
+                }
+            }
+        }
+    }
+
+    // Negative 1: Attempting to overwrite the ACAD_FIELD-backed `WIDTH` attribute MUST be refused!
+    let bad_field_out = tmp.path().join("should_not_exist_field.dwg");
+    let bad_field_spec = json!({
+        "snapshot_version": snap,
+        "operations": [{
+            "op": "set",
+            "handle_hex": h2,
+            "attributes": { "WIDTH": "999" }
+        }]
+    });
+    let (ok_bad, _, err_bad) = run_cli(
+        &[
+            "annotate",
+            src.to_str().unwrap(),
+            "--edit",
+            "-",
+            "-o",
+            bad_field_out.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&bad_field_spec),
+    );
+    assert!(!ok_bad, "ACAD_FIELD attribute overwrite must be refused");
+    assert!(
+        err_bad.contains("protected extension dictionary") || err_bad.contains("field"),
+        "unexpected error: {err_bad}"
+    );
+    assert!(!bad_field_out.exists(), "refused edit must not leave output file");
+
+    // Negative 2: Attempting to inject raw `%<...>%` field syntax into a plain attribute MUST be refused!
+    let bad_expr_out = tmp.path().join("should_not_exist_expr.dwg");
+    let bad_expr_spec = json!({
+        "snapshot_version": snap,
+        "operations": [{
+            "op": "set",
+            "handle_hex": h1,
+            "attributes": { t1: "%<\\AcVar CustomDP>%" }
+        }]
+    });
+    let (ok_expr, _, _) = run_cli(
+        &[
+            "annotate",
+            src.to_str().unwrap(),
+            "--edit",
+            "-",
+            "-o",
+            bad_expr_out.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&bad_expr_spec),
+    );
+    assert!(!ok_expr && !bad_expr_out.exists());
+}

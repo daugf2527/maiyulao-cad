@@ -125,7 +125,29 @@ pub struct CustomEntityRawView {
     pub xdata: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     pub raw_bytes: Vec<u8>,
+    /// Raw DXF group codes when the host format carries them (DXF-saved custom
+    /// objects or proxy entity data); empty for binary-only payloads.
+    #[serde(default)]
+    pub dxf_codes: Vec<(i32, String)>,
+    /// The host document's `$DIMSCALE`; annotation payloads store some fields in
+    /// paper units that only convert with the drawing's own scale.
+    #[serde(default)]
+    pub dim_scale: Option<f64>,
+    /// The entity's space ownership mode (0/2 model or block, 1 paper) as recorded
+    /// by the host object; paper entities annotate at scale 1.
+    #[serde(default)]
+    pub entity_mode: Option<u8>,
+    /// Source DWG format version (e.g. `"AC1027"`) when `raw_bytes` comes from a DWG record.
+    #[serde(default)]
+    pub dwg_source_version: Option<String>,
+    /// Bit offset of the entity's handle stream inside `raw_bytes`, used for DWG record framing.
+    #[serde(default)]
+    pub dwg_handle_bits: i64,
 }
+
+/// Standardized domain-agnostic key in [`EnablerOutput::semantic_props`] used by
+/// custom object enablers to carry their structured decoded record for kernel hydration.
+pub const ENABLER_RICH_RECORD_KEY: &str = "decoded_record";
 
 /// Deterministic decoded output returned by a [`CustomObjectEnabler`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -138,6 +160,16 @@ pub struct EnablerOutput {
     pub warnings: Vec<String>,
 }
 
+/// Result of an in-process zero-copy [`CustomObjectEnabler::decode_rich_entity`] call.
+pub enum RichDecodeOutcome {
+    /// Enabler does not implement the native in-process fast path; fall back to `decode_entity`.
+    Unsupported,
+    /// Enabler ran its native decoder and produced no structured record (do not re-decode).
+    Empty,
+    /// Native decoded record returned without JSON serialization or cloning.
+    Decoded(Box<dyn std::any::Any + Send + Sync>),
+}
+
 /// Compile-time zero-copy ObjectDBX-equivalent plugin trait for decoding custom CAD classes.
 pub trait CustomObjectEnabler: Send + Sync {
     /// Unique stable identifier for this enabler (e.g. `"enabler-tarch"`, `"enabler-aec"`).
@@ -148,6 +180,13 @@ pub trait CustomObjectEnabler: Send + Sync {
 
     /// Decode a raw custom entity into canonical 2D primitives and structured semantic properties.
     fn decode_entity(&self, raw: &CustomEntityRawView) -> EnablerOutput;
+
+    /// Optional zero-copy in-process fast path returning the enabler's native decoded record
+    /// so in-process kernel callers avoid serializing, cloning, and deserializing it via JSON
+    /// inside [`EnablerOutput::semantic_props`].
+    fn decode_rich_entity(&self, _raw: &CustomEntityRawView) -> RichDecodeOutcome {
+        RichDecodeOutcome::Unsupported
+    }
 }
 
 /// Result record emitted for each item processed by [`EnablerRegistry::decode_batch`].
@@ -297,5 +336,109 @@ impl EnablerRegistry {
     /// Deterministically decode a batch of custom entities in input order.
     pub fn decode_batch(&self, entities: &[CustomEntityRawView]) -> Vec<BatchDecodeRecord> {
         entities.iter().map(|e| self.decode_entity(e)).collect()
+    }
+}
+
+/// Typed value for an extracted dynamic block parameter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum DynamicParamValue {
+    Real(f64),
+    Bool(bool),
+    Integer(i64),
+    Text(String),
+    Point([f64; 2]),
+    Handle(String),
+    None,
+}
+
+impl DynamicParamValue {
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Real(v) => Some(*v),
+            Self::Integer(v) => Some(*v as f64),
+            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+            Self::Text(s) => s.trim().parse::<f64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<String> {
+        match self {
+            Self::Text(s) => Some(s.clone()),
+            Self::Real(v) => Some(format_canonical_float(*v)),
+            Self::Integer(v) => Some(v.to_string()),
+            Self::Bool(b) => Some(if *b { "1".to_string() } else { "0".to_string() }),
+            Self::Handle(h) => Some(h.clone()),
+            Self::Point([x, y]) => Some(format!(
+                "{},{}",
+                format_canonical_float(*x),
+                format_canonical_float(*y)
+            )),
+            Self::None => None,
+        }
+    }
+
+    pub fn canonical_key(&self) -> String {
+        match self {
+            Self::Real(v) => format_canonical_float(*v),
+            Self::Bool(b) => b.to_string(),
+            Self::Integer(v) => v.to_string(),
+            Self::Text(s) => s.clone(),
+            Self::Point([x, y]) => format!(
+                "[{},{}]",
+                format_canonical_float(*x),
+                format_canonical_float(*y)
+            ),
+            Self::Handle(h) => h.clone(),
+            Self::None => "none".to_string(),
+        }
+    }
+}
+
+/// Resolution record for a `BlockLookupParameter` or `BlockPropertiesTable` match.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicLookupMatch {
+    pub parameter_name: String,
+    pub resolved_value: String,
+    pub matched_row_index: usize,
+    pub matched_from_table: bool,
+    pub source: String,
+}
+
+/// Full dynamic block metadata extracted for a single `INSERT` entity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicBlockInstanceInfo {
+    pub insert_handle: String,
+    pub raw_block_name: String,
+    pub canonical_block_name: String,
+    pub definition_handle: Option<String>,
+    pub is_dynamic: bool,
+    pub has_purge_preventer: bool,
+    pub visibility_state: Option<String>,
+    pub available_visibility_states: Vec<String>,
+    pub parameters: BTreeMap<String, DynamicParamValue>,
+    pub lookup_matches: Vec<DynamicLookupMatch>,
+    pub attributes: BTreeMap<String, String>,
+}
+
+/// BOM variant aggregated by `(canonical_block_name, visibility_state, key_dimensional_params)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicBomVariant {
+    pub canonical_block_name: String,
+    pub visibility_state: Option<String>,
+    pub key_dimensional_params: BTreeMap<String, DynamicParamValue>,
+    pub variant_signature: String,
+    pub count: usize,
+    pub insert_handles: Vec<String>,
+}
+
+fn format_canonical_float(v: f64) -> String {
+    let rounded = (v * 10_000.0).round() / 10_000.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        let s = format!("{rounded:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }

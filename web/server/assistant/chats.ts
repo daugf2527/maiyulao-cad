@@ -1,0 +1,346 @@
+import { mkdir } from 'node:fs/promises'
+import path from 'node:path'
+import { ANTHROPIC, type AiStatus, type ChatEvent, type ChatProblem, type Question, type Reply, type SignIn } from '../../shared/chat.ts'
+import { CliError } from '../cli/run.ts'
+import { createFolder, FORGOTTEN_MS, type Folder, type StoredDoc } from '../documents/store.ts'
+import { AiError, type Session } from './adapter.ts'
+import { CadProgram, cadProgramsGone, cadProgramsLeft, killCadPrograms } from './cadProgram.ts'
+import { claude } from './claude/run.ts'
+import { killPrograms, programsGone, programsLeft } from './claude/program.ts'
+import { forgetUntil, lastBegun, type Memory } from './memory.ts'
+import { personFor, type Waiting } from './person.ts'
+import { INSTRUCTIONS, wordsFor } from './prompt.ts'
+import { scriptsOf } from './scripts.ts'
+import { openDoor } from './toolDoor.ts'
+import { shortTitle, toolsFor, type Begin } from './tools.ts'
+import { withoutPaths } from './withoutPaths.ts'
+
+/** Each chat has a copy of its drawing and two programs. Nobody needs this many at the same time. */
+const MAX_CHATS = 12
+
+type Chat = Waiting & {
+  id: string
+  /** Holds only the copy of the drawing. The CAD program sees nothing else. */
+  drawing: Folder
+  /** Holds what belongs to the AI program. */
+  own: Folder
+  program: CadProgram
+  copy?: { of: string; name: string }
+  /** By the turn that the page made. Also those that the person went back from: the page brings them back when a new answer does not begin. */
+  memories: Map<string, Memory>
+  lastUsed: number
+  answer?: { stop: AbortController; ended: Promise<unknown> }
+}
+
+const chats = new Map<string, Promise<Chat>>()
+/** The same chats, for when there is no time to wait. */
+const open = new Set<Chat>()
+/** The questions that somebody still waits for, from the first moment on. Their chats must stay. */
+const asked = new Set<Question>()
+/** Chats that are being deleted. They still use the computer. */
+const ending = new Set<Promise<void>>()
+/** The end of a chat can arrive before its question. Only the last ones matter. */
+const ended = new Set<string>()
+const MAX_ENDED = 1000
+/** Answers that are not over yet, each with what stops it. Also those whose chat is not there yet or was taken away. */
+const answering = new Map<Promise<void>, AbortController>()
+/** How many `closeChats` are not over. Meanwhile nothing new starts, so that what they wait for comes to an end. */
+let closing = 0
+const CLOSE_MS = 10_000
+const stopping = () => new CliError('HELPER_DOWN', 'The local helper is stopping.', 503)
+
+async function openChat(id: string): Promise<Chat> {
+  const [drawing, own] = await Promise.all([createFolder(), createFolder()])
+  await mkdir(path.join(own.path, 'work'))
+  const chat: Chat = { id, drawing, own, program: new CadProgram(drawing.path), memories: new Map(), lastUsed: Date.now(), requests: new Map(), askedUntil: 0 }
+  open.add(chat)
+  return chat
+}
+
+const workOf = (chat: Chat) => path.join(chat.own.path, 'work')
+
+/**
+ * Makes place for one more chat: ends the ones that nobody came back to, and the oldest ones when all places are taken.
+ * A chat with a question is never ended for another one. Must take the places before it waits for anything, so two chats
+ * that open at the same time do not count on the same place.
+ */
+async function makeRoom() {
+  const busy = new Set([...asked].map(({ chat }) => chat))
+  const idle = [...open].filter(({ id }) => chats.has(id) && !busy.has(id)).sort((a, b) => a.lastUsed - b.lastUsed)
+  const tooMany = chats.size + 1 - MAX_CHATS
+  if (tooMany > idle.length) throw new AiError('AI_TOO_MANY', `${MAX_CHATS} chats are answering now. Please wait until one is ready, or stop one.`)
+  for (const [i, { id, lastUsed }] of idle.entries()) if (i < tooMany || lastUsed < Date.now() - FORGOTTEN_MS) void endChat(id).catch(() => {})
+  // Also those that the page ended. A folder that cannot be deleted now is no reason to refuse a new chat. It goes when the helper stops.
+  await Promise.allSettled(ending)
+}
+
+function chatFor(id: string): Promise<Chat> {
+  const known = chats.get(id)
+  if (known) return known
+  const opened = makeRoom().then(() => openChat(id))
+  chats.set(id, opened)
+  opened.catch(() => chats.get(id) === opened && chats.delete(id))
+  return opened
+}
+
+async function close(opened: Promise<Chat>) {
+  const chat = await opened.catch(() => null)
+  if (!chat) return
+  open.delete(chat)
+  chat.answer?.stop.abort()
+  await chat.answer?.ended
+  await chat.program.stop()
+  claude.forget(workOf(chat))
+  await Promise.all([chat.drawing.remove(), chat.own.remove()])
+}
+
+/** Stops the answer and the programs, and deletes everything the chat left on this computer. */
+export async function endChat(id: string) {
+  ended.add(id)
+  const [oldest] = ended
+  if (oldest && ended.size > MAX_ENDED) ended.delete(oldest)
+  const opened = chats.get(id)
+  if (!opened) return
+  chats.delete(id)
+  const closing = close(opened)
+  ending.add(closing)
+  await closing.finally(() => ending.delete(closing))
+}
+
+/** Nobody looks at the chat now. The next question starts the CAD program again, which takes a moment. */
+export async function restChat(id: string) {
+  const chat = await chats.get(id)?.catch(() => null)
+  if (chat && !chat.answer) await chat.program.stop()
+}
+
+/** The person replied to something that the AI asked. */
+export async function replyTo(id: string, asked: string, reply: Reply) {
+  const chat = await chats.get(id)?.catch(() => null)
+  const request = chat?.requests.get(asked)
+  if (!request || ('permission' in reply) !== (request.kind === 'search')) throw new CliError('BAD_REQUEST', 'Nothing waits for this reply.')
+  request.reply(reply)
+}
+
+/**
+ * For when the helper stops, so nothing here may take time. The folders are inside the one that `cleanUp` deletes.
+ * Programs that are killed now can still write for a moment, and answers that were on their way go on, so a folder that
+ * must be gone afterwards needs `closeChats` instead.
+ */
+export function stopChats() {
+  killPrograms()
+  killCadPrograms()
+  for (const chat of open) claude.forget(workOf(chat))
+  open.clear()
+  chats.clear()
+}
+
+/**
+ * Stops every answer and chat, and ends when nothing that they started is there any more: no answer that could start a
+ * program, and no program, also none that tidies up after a chat. Only then may their folders be deleted. Questions that
+ * come meanwhile are refused. Fails with what is still there after `within` milliseconds, and the rest still goes on.
+ */
+export async function closeChats(within = CLOSE_MS) {
+  closing++
+  const closed = closeAll().finally(() => closing--)
+  let timer: NodeJS.Timeout | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const pids = [...programsLeft(), ...cadProgramsLeft()]
+      reject(new Error(`The chats did not stop within ${within} ms. Still there: ${answering.size} answers, programs ${pids.join(', ') || 'none'}.`))
+    }, within)
+  })
+  try {
+    await Promise.race([closed, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function closeAll() {
+  // An answer can start programs until it is over, so the answers end first.
+  while (answering.size > 0) {
+    for (const stop of answering.values()) stop.abort()
+    await Promise.allSettled(answering.keys())
+  }
+  await Promise.allSettled([...chats.keys()].map(endChat))
+  await Promise.allSettled(ending)
+  // What is left only asked about Claude Code itself, and nobody waits for that now.
+  killPrograms()
+  await Promise.all([programsGone(), cadProgramsGone()])
+}
+
+let asking: Promise<AiStatus> | undefined
+/** What the AI program told last. The page shows the same list. */
+let known: AiStatus | undefined
+
+/** Two windows that ask at the same time get the same answer. */
+export function aiStatus(): Promise<AiStatus> {
+  if (closing > 0) return Promise.reject(stopping())
+  const answer: Promise<AiStatus> = (asking ??= claude.status().then((status) => {
+    if (asking === answer) known = status
+    return status
+  }).finally(() => {
+    if (asking === answer) asking = undefined
+  }))
+  return answer
+}
+
+const isOffered = ({ model, effort }: Pick<Question, 'model' | 'effort'>) => {
+  const chosen = known?.models?.find(({ id }) => id === model)
+  return !known?.models || (chosen !== undefined && (!effort || chosen.efforts.includes(effort)))
+}
+
+/** Lets only through what the person can choose from. Without a list, the AI program itself says what is wrong. */
+async function withModel(question: Question): Promise<Question> {
+  const choose = () => ({ ...question, model: question.model ?? known?.model })
+  // The list may have changed since the page got it.
+  if (!isOffered(choose())) {
+    const status = await aiStatus()
+    // A different service can offer different models. Ask for agreement before asking for another model.
+    if ((status.runsOn ?? ANTHROPIC) !== question.service) throw new AiError('AI_OTHER_SERVICE', 'Claude Code now uses another service.')
+  }
+  const chosen = choose()
+  if (!isOffered(chosen)) throw new AiError('AI_MODEL', 'This model cannot be used.')
+  return chosen
+}
+
+const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
+
+async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
+  signal.throwIfAborted()
+  if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
+  const { name } = chat.copy
+  // An old CLI must be found out before anything goes to the AI.
+  await chat.program.start(signal)
+  let steps = 0
+  const begin: Begin = (about) => {
+    const id = ++steps
+    send({ type: 'step', step: { id, ...about } })
+    return (failed) => send({ type: 'step-end', id, failed })
+  }
+  const over = new AbortController()
+  const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
+  const scripts = scriptsOf(chat.program, chat.drawing, name, layout)
+  const tools = await openDoor(
+    toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person).map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
+  )
+  const seen = `${doc.id} ${layout}`
+  const before = after.findLast((earlier) => chat.memories.has(earlier))
+  const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
+  chat.memories.set(id, memory)
+  const answerAfter = async (from: Memory | undefined): Promise<void> => {
+    const turn = {
+      question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, search, files: files.length }),
+      files, service, askedUntil: () => (chat.requests.size > 0 ? Date.now() : chat.askedUntil), instructions: INSTRUCTIONS, model, effort, search, session: from?.session, folder: workOf(chat), secretFile: path.join(chat.own.path, 'tools.json'), tools, signal,
+      onSearch: (words: string) => begin({ tool: 'search', title: shortTitle(words) }),
+      onCost,
+      onText: (text: string) => send({ type: 'text', text }),
+      onSession: (session: Session) => (memory.session = session),
+    }
+    try {
+      await claude.answer(turn)
+    } catch (error) {
+      if (!from || !isLost(error)) throw error
+      // An answer that was stopped very early may not be saved. Nothing is lost then, and the person need not know.
+      if (!from.isComplete) return answerAfter(lastBegun(from.before))
+      // The next try starts again from nothing. What came after this place stays, because the page shows it again.
+      forgetUntil(from)
+      throw error
+    }
+  }
+  try {
+    await answerAfter(lastBegun(memory.before))
+    memory.seen = seen
+    memory.isComplete = true
+  } catch (error) {
+    // The session holds what the AI could not take, so every answer that goes on in it would fail too.
+    if (error instanceof AiError && error.code === 'AI_TOO_MUCH') memory.session = undefined
+    throw error
+  } finally {
+    // Also ends what still waits for the person. A program that died cannot hear the reply.
+    over.abort()
+    tools.close()
+    await scripts.end()
+  }
+}
+
+function problemOf(error: unknown): ChatProblem {
+  if (error instanceof AiError) return { code: error.code, message: error.message, resetsAt: error.resetsAt }
+  if (error instanceof CliError) return { code: error.code, message: error.message }
+  console.error(error)
+  return { code: 'SERVER_ERROR', message: 'Something went wrong in the local helper.' }
+}
+
+/** Answers one question about one version of a drawing. `send` gets the answer piece by piece, and `end` as the last one. */
+export function askChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
+  const stop = new AbortController()
+  const answer = answerChat(doc, question, AbortSignal.any([signal, stop.signal]), send)
+  answering.set(answer, stop)
+  return answer.finally(() => answering.delete(answer))
+}
+
+async function answerChat(doc: StoredDoc, question: Question, signal: AbortSignal, send: (event: ChatEvent) => void) {
+  let done: () => void = () => {}
+  let chat: Chat | undefined
+  /** An answer that failed can cost something too. */
+  let cost: number | undefined
+  const onCost = (more: number) => {
+    // On a plan nobody pays for one answer. The sign-in can change later, so this must be decided now.
+    if (known?.pays !== 'plan') cost = (cost ?? 0) + more
+  }
+  // The page then offers to start the chat again. A page that is gone does not see it.
+  const refuseEnded = () => {
+    if (closing > 0) throw stopping()
+    if (ended.delete(question.chat) || (chat && !open.has(chat))) throw new AiError('AI_CHAT_LOST', 'This chat has ended.')
+  }
+  try {
+    signal.throwIfAborted()
+    refuseEnded()
+    asked.add(question)
+    const chosen = await withModel(question)
+    // Much can happen while the list is read again.
+    signal.throwIfAborted()
+    refuseEnded()
+    chat = await chatFor(question.chat)
+    // One answer at a time. The page asks again only after a stop, which may still be on its way.
+    while (chat.answer) {
+      chat.answer.stop.abort()
+      await chat.answer.ended
+    }
+    refuseEnded()
+    const stop = new AbortController()
+    chat.answer = { stop, ended: new Promise<void>((resolve) => (done = resolve)) }
+    chat.lastUsed = Date.now()
+    await makeAnswer(chat, doc, chosen, AbortSignal.any([signal, stop.signal]), send, onCost)
+    send({ type: 'end', cost })
+  } catch (error) {
+    // Who stopped it knows that.
+    send(signal.aborted || (error as Error)?.name === 'AbortError' ? { type: 'end', cost } : { type: 'end', cost, problem: problemOf(error) })
+  } finally {
+    asked.delete(question)
+    if (chat) chat.answer = undefined
+    done()
+  }
+}
+
+/** Waits for the person in the browser, and then sends `end`, with a problem when they are not signed in. */
+export function signIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void): Promise<void> {
+  // `closeChats` stops it like an answer, because it starts programs too.
+  const stop = new AbortController()
+  const over = waitForSignIn(way, AbortSignal.any([signal, stop.signal]), send)
+  answering.set(over, stop)
+  return over.finally(() => answering.delete(over))
+}
+
+async function waitForSignIn(way: SignIn, signal: AbortSignal, send: (event: ChatEvent) => void) {
+  try {
+    if (closing > 0) throw stopping()
+    await claude.signIn(way, signal)
+    // What is known, and an answer that is still on its way, may be from before.
+    asking = undefined
+    known = undefined
+    send({ type: 'end' })
+  } catch (error) {
+    send({ type: 'end', problem: signal.aborted ? { code: 'CANCELLED', message: 'The sign-in was stopped.' } : problemOf(error) })
+  }
+}

@@ -1,0 +1,110 @@
+/** What the page and the helper tell each other about the chat with an AI. */
+
+export const MAX_QUESTION = 8000
+/** As many as the page can select at once. */
+export const MAX_SELECTED = 100_000
+
+/** The files on one question. */
+export const MAX_FILES = 10
+/** All of them together. The AI takes 32 MB for a whole chat, and in a request the files are a third larger. */
+export const MAX_FILE_BYTES = 15 * 1024 * 1024
+/** In characters. A longer text would fill the memory of the AI. */
+export const MAX_FILE_TEXT = 300_000
+export const IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'] as const
+
+/** A file that the person put on a question. `data` is the text itself, or base64 for the others. */
+export type ChatFile = { name: string; type: (typeof IMAGE_TYPES)[number] | 'application/pdf' | 'text/plain'; data: string }
+
+/** The tools of the AI. It has no others. `permit` is only for the AI program, which asks there before it searches the web. */
+export type AiTool = 'look' | 'ask' | 'ask_person' | 'permit'
+
+/** What a script is for, which is only for the icon in the chat. */
+export const STEP_KINDS = ['count', 'measure', 'read', 'check'] as const
+
+/** One use of a tool, or one search on the web. `title` is in the words of the AI, so it is only ever shown as text. */
+export type Step = { id: number; tool: 'look' | 'ask' | 'search'; kind?: (typeof STEP_KINDS)[number]; title?: string }
+
+export type Choice = { name: string; detail?: string; recommended?: boolean }
+/** Something that the AI wants to know. Without choices, it is a question for yes or no. */
+export type PersonQuestion = { question: string; choices: Choice[]; several: boolean }
+/** The answer waits until the person replies. The words are those of the AI, so they are only ever shown as text. */
+export type Request = { id: string } & ({ kind: 'questions'; questions: PersonQuestion[] } | { kind: 'search'; words: string })
+export const PERMISSIONS = ['no', 'once', 'always'] as const
+/** For each question what the person chose or wrote, or null when they skipped it. */
+export type Reply = { answers: (string[] | null)[] } | { permission: (typeof PERMISSIONS)[number] }
+
+export type AiModel = {
+  id: string
+  name: string
+  /** How hard it can think, from little to much. Empty when it has no such choice. */
+  efforts: string[]
+  /** A newer one of the same kind is in the list too. */
+  isOlder: boolean
+}
+
+export const ANTHROPIC = 'Anthropic'
+
+export type AiStatus = {
+  state: 'ready' | 'missing' | 'signed-out'
+  /** Who pays: a plan of Claude, or the person for each use. Not known for another service or an older program. */
+  pays?: 'plan' | 'use'
+  /** Where the AI runs when the person's own settings send it to another service, such as a company's gateway. */
+  runsOn?: string
+  /** What the person can choose from, as the AI program itself tells. Without a list there is no choice. */
+  models?: AiModel[]
+  /** The one to use when the person has not chosen. */
+  model?: string
+}
+
+/** The two ways to sign in. Both belong to the AI program, and the page never sees a password or a key. */
+export const SIGN_INS = ['plan', 'console'] as const
+export type SignIn = (typeof SIGN_INS)[number]
+
+/** What the person chose, for every browser on this computer. Never a password, a key or who is signed in. */
+export type AiSettings = {
+  /** The services that the person agreed to send to. */
+  agreed: string[]
+  search: boolean
+  model?: string
+  effort?: string
+}
+/** Only what changes. Null takes the choice back. */
+export type SettingsChange = { agree?: string; search?: boolean; model?: string; effort?: string | null }
+
+/** The page names this many of the questions before. The newest one that the helper knows is enough. */
+export const MAX_KEPT = 100
+
+export type Question = {
+  /** Made by the page, one for each chat. */
+  chat: string
+  /** Made by the page, a new one for each time that a question is sent. */
+  turn: string
+  /** The turns before this question that still count, oldest first. The AI remembers nothing of any other. */
+  after: string[]
+  /** The service the person agreed to use for this question. */
+  service: string
+  question: string
+  layout: string
+  /** Handles of the selected objects. */
+  selected: string[]
+  /** Names from `AiStatus.models`. Without them, the AI program decides. */
+  model?: string
+  effort?: string
+  /** The person allows the AI to search the web for this answer. */
+  search?: boolean
+  files?: ChatFile[]
+}
+
+/** The answer comes as lines, each with one of these. The last one is always `end`. */
+export type ChatEvent =
+  | { type: 'text'; text: string }
+  | { type: 'step'; step: Step }
+  | { type: 'step-end'; id: number; failed: boolean }
+  | { type: 'request'; request: Request }
+  /** The AI does not wait for a reply any more, with or without one. */
+  | { type: 'request-end'; id: string; reply?: Reply }
+  /** `cost` is in US dollars, as the AI program estimates it. */
+  | { type: 'end'; problem?: ChatProblem; cost?: number }
+
+/** `code` has its words in the page's languages. `message` is the English one. `resetsAt` is in milliseconds. */
+export type ChatProblem = { code: string; message: string; resetsAt?: number }

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "samples": [
+    {
+      "id": "door_attr",
+      "source": {"create": "examples/door-array.json"},
+      "formats": ["dxf", "dwg"],
+      "select": {"etype": "INSERT", "attrib": {"NUMBER": "D-03"}},
+      "set": {"attributes": {"NUMBER": "D-13"}},
+      "expected_old": {"attributes": {"NUMBER": "D-03"}},
+      "expect": {"attrib": {"NUMBER": "D-13"}}
+    },
+    {
+      "id": "apartment_text",
+      "source": {"create": "examples/apartment.json"},
+      "formats": ["dxf", "dwg"],
+      "select": {"etype": "TEXT", "text": "客厅"},
+      "set": {"value": "起居室"},
+      "expected_old": {"value": "客厅"},
+      "expect": {"text": "起居室"}
+    },
+    {
+      "id": "apartment_dim_override",
+      "source": {"create": "examples/apartment.json"},
+      "formats": ["dxf", "dwg"],
+      "select": {"etype": "DIMENSION", "layer": "DIM", "index": 0},
+      "set": {"text_override": "10000 (checked)"},
+      "expected_old": {"text_override": ""},
+      "expect": {"dimension_text": "10000 (checked)"}
+    },
+    {
+      "id": "torture_text",
+      "source": {"fixture": "tests/fixtures/torture_master.dxf"},
+      "formats": ["dxf"],
+      "select": {"handle": "99"},
+      "set": {"value": "ORACLE-Ω测"},
+      "expected_old": {"value": "SORTENTS_TEXT_OVER_HATCH"},
+      "expect": {"text": "ORACLE-Ω测"}
+    }
+  ]
+}

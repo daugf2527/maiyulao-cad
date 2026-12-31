@@ -14,12 +14,11 @@
 //!   (matching `acadrust::entities::ClipBoundary::full_image`). Mapping `(px, py)` to world space:
 //!   `world = origin + u_vec * (px + 0.5) + v_vec * (height - 0.5 - py)`.
 
-use acadrust::entities::{ClipMode, ClipType, ImageDisplayFlags, RasterImage, Viewport};
+use acadrust::entities::{ClipMode, ClipType, ImageDisplayFlags, RasterImage};
 use acadrust::objects::ObjectType;
-use acadrust::types::Vector3;
-use acadrust::{CadDocument, EntityType};
+use acadrust::CadDocument;
+use cad_kernel::KernelMat2D;
 use image::{ImageFormat, ImageReader, Limits};
-use std::f64::consts::{PI, TAU};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::sync::Arc;
@@ -42,6 +41,15 @@ pub struct DecodedRasterImage {
     pub source_path: PathBuf,
 }
 
+impl DecodedRasterImage {
+    /// Bytes this image keeps in memory: its pixels and, for a JPEG, the original file.
+    pub fn held_bytes(&self) -> usize {
+        self.rgba_premul
+            .len()
+            .saturating_add(self.raw_jpeg.as_ref().map_or(0, |jpeg| jpeg.len()))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RasterQuadSpec {
     pub resolved_path: PathBuf,
@@ -61,14 +69,45 @@ pub struct RasterQuadSpec {
     pub alpha: u8,
 }
 
-#[inline]
-fn apply_mat2d(mat: [f64; 6], x: f64, y: f64) -> [f64; 2] {
-    [mat[0] * x + mat[1] * y + mat[4], mat[2] * x + mat[3] * y + mat[5]]
-}
+impl RasterQuadSpec {
+    /// Project the three image corners in f64 before converting to a backend matrix.
+    /// The CAD pixel dimensions can differ from the decoded dimensions.
+    pub(crate) fn placement(
+        &self,
+        image: &DecodedRasterImage,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Option<KernelMat2D> {
+        let (w, h) = (f64::from(image.width), f64::from(image.height));
+        if w == 0.0 || h == 0.0 {
+            return None;
+        }
+        let sx = f64::from(self.pixel_size[0].max(1)) / w;
+        let sy = f64::from(self.pixel_size[1].max(1)) / h;
+        let [x, y] = self.origin;
+        let [u, v] = [x + self.v_vec[0] * sy * h, y + self.v_vec[1] * sy * h];
+        let (tx, ty) = project(u, v);
+        let (rx, ry) = project(u + self.u_vec[0] * sx * w, v + self.u_vec[1] * sx * w);
+        let (bx, by) = project(x, y);
+        let matrix = KernelMat2D {
+            a: (rx - tx) / w,
+            b: (bx - tx) / h,
+            c: (ry - ty) / w,
+            d: (by - ty) / h,
+            tx,
+            ty,
+        };
+        all_finite(&matrix.to_array()).then_some(matrix)
+    }
 
-#[inline]
-fn apply_mat2d_vec(mat: [f64; 6], vx: f64, vy: f64) -> [f64; 2] {
-    [mat[0] * vx + mat[1] * vy, mat[2] * vx + mat[3] * vy]
+    pub(crate) fn placement_f32(
+        &self,
+        image: &DecodedRasterImage,
+        project: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Option<[f32; 6]> {
+        let m = self.placement(image, project)?;
+        let matrix = [m.a, m.c, m.b, m.d, m.tx, m.ty].map(|v| v as f32);
+        matrix.iter().all(|v| v.is_finite()).then_some(matrix)
+    }
 }
 
 #[inline]
@@ -106,15 +145,27 @@ pub fn resolve_raster_image_path(
 }
 
 /// Extract world-space `RasterQuadSpec` (including optional `clip_boundary` polygon in world coords).
-/// Applies 2D affine matrix `mat = [a, b, c, d, tx, ty]` (`x' = a*x + b*y + tx`, `y' = c*x + d*y + ty`).
+/// Applies 2D affine transform `mat` (`x' = a*x + b*y + tx`, `y' = c*x + d*y + ty`).
 pub fn build_raster_quad_spec(
     doc: &CadDocument,
     img: &RasterImage,
     parent_path: &Path,
-    mat: [f64; 6],
+    mat: KernelMat2D,
     entity_alpha: u8,
 ) -> Option<RasterQuadSpec> {
-    if !all_finite(&mat)
+    let resolved_path = resolve_raster_image_path(doc, img, parent_path)?;
+    raster_quad_spec_at(doc, img, resolved_path, mat, entity_alpha)
+}
+
+/// [`build_raster_quad_spec`] for an image that is already found.
+pub(crate) fn raster_quad_spec_at(
+    doc: &CadDocument,
+    img: &RasterImage,
+    resolved_path: PathBuf,
+    mat: KernelMat2D,
+    entity_alpha: u8,
+) -> Option<RasterQuadSpec> {
+    if !mat.is_finite()
         || !all_finite(&[
             img.insertion_point.x,
             img.insertion_point.y,
@@ -126,8 +177,6 @@ pub fn build_raster_quad_spec(
     {
         return None;
     }
-
-    let resolved_path = resolve_raster_image_path(doc, img, parent_path)?;
 
     let (w_f, h_f) = if img.size.x.is_finite()
         && img.size.y.is_finite()
@@ -154,9 +203,12 @@ pub fn build_raster_quad_spec(
         return None;
     }
 
-    let origin = apply_mat2d(mat, img.insertion_point.x, img.insertion_point.y);
-    let u_vec = apply_mat2d_vec(mat, img.u_vector.x, img.u_vector.y);
-    let v_vec = apply_mat2d_vec(mat, img.v_vector.x, img.v_vector.y);
+    let (ox, oy) = mat.apply(img.insertion_point.x, img.insertion_point.y);
+    let origin = [ox, oy];
+    let (ux, uy) = mat.apply_vec(img.u_vector.x, img.u_vector.y);
+    let u_vec = [ux, uy];
+    let (vx, vy) = mat.apply_vec(img.v_vector.x, img.v_vector.y);
+    let v_vec = [vx, vy];
     if u_vec[0].hypot(u_vec[1]) < 1e-15 || v_vec[0].hypot(v_vec[1]) < 1e-15 {
         return None;
     }
@@ -284,6 +336,23 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
         ));
     }
     decode_raster_image_from_bytes(&bytes, path.to_path_buf(), Some(path))
+}
+
+/// Premultiply RGBA8 for tiny_skia::Pixmap compatibility (r,g,b <= a invariant).
+pub(crate) fn premultiply_rgba(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a16 = a as u16;
+            px[0] = ((px[0] as u16 * a16 + 127) / 255) as u8;
+            px[1] = ((px[1] as u16 * a16 + 127) / 255) as u8;
+            px[2] = ((px[2] as u16 * a16 + 127) / 255) as u8;
+        }
+    }
 }
 
 /// Safely decode in-memory raster image bytes (PNG/JPEG/BMP/TIFF/WebP, or headerless Windows DIB)
@@ -416,20 +485,7 @@ pub fn decode_raster_image_from_bytes(
     }
 
     let mut buf = rgba.into_raw();
-    // Premultiply RGBA8 for tiny_skia::Pixmap compatibility (r,g,b <= a invariant).
-    for px in buf.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let a16 = a as u16;
-            px[0] = ((px[0] as u16 * a16 + 127) / 255) as u8;
-            px[1] = ((px[1] as u16 * a16 + 127) / 255) as u8;
-            px[2] = ((px[2] as u16 * a16 + 127) / 255) as u8;
-        }
-    }
+    premultiply_rgba(&mut buf);
 
     let raw_jpeg = if format == ImageFormat::Jpeg {
         Some(Arc::new(bytes.to_vec()))
@@ -446,118 +502,17 @@ pub fn decode_raster_image_from_bytes(
     })
 }
 
-fn sample_spline_2d(sp: &acadrust::entities::Spline) -> Vec<[f64; 2]> {
-    let mut out = crate::curves::eval_spline_2d_arr(sp);
-    if out.len() >= 3 {
-        if let (Some(first), Some(last)) = (out.first().copied(), out.last().copied()) {
-            if (first[0] - last[0]).hypot(first[1] - last[1]) < 1e-9 {
-                out.pop();
-            }
-        }
-    }
-    out
-}
-
 /// Extract non-rectangular PaperSpace `Viewport` clip polygon from `vp.clip_boundary_handle`
-/// (supporting `LwPolyline` with bulge arcs, `Polyline2D`, `Circle`, `Ellipse`, `Spline`).
-/// Returns `None` for plain rectangular viewports (`clip_boundary_handle.is_null()`).
-pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option<Vec<[f64; 2]>> {
-    if vp.clip_boundary_handle.is_null() {
-        return None;
-    }
-    let entity = doc.get_entity(vp.clip_boundary_handle)?;
-    let pts: Vec<[f64; 2]> = match entity {
-        EntityType::LwPolyline(lp) => {
-            crate::curves::viewport_bulge_poly(
-                lp.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                lp.is_closed, lp.elevation, lp.normal,
-            )
-        }
-        EntityType::Polyline2D(pl) => {
-            crate::curves::viewport_bulge_poly(
-                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
-                pl.flags.is_closed(), pl.elevation, pl.normal,
-            )
-        }
-        EntityType::Circle(ci) => {
-            if !ci.radius.is_finite() || ci.radius <= 1e-9 {
-                return None;
-            }
-            // 128 segments keeps inscribed-polygon area error <= 0.04% (< 1e-3 relative tolerance).
-            let steps = 128usize;
-            (0..steps)
-                .filter_map(|i| {
-                    let ang = TAU * (i as f64) / (steps as f64);
-                    let p = ci.point_at_angle_wcs(ang);
-                    (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
-                })
-                .collect()
-        }
-        EntityType::Ellipse(el) => {
-            let a = el.major_axis_length();
-            let b = el.minor_axis_length();
-            if !a.is_finite() || !b.is_finite() || a <= 1e-9 || b.abs() <= 1e-9 {
-                return None;
-            }
-            let major_dir = el.major_axis.normalize();
-            let normal = if el.normal.length_squared() > 1e-20 {
-                el.normal.normalize()
-            } else {
-                Vector3::UNIT_Z
-            };
-            let minor_dir = normal.cross(&major_dir).normalize();
-            let is_full = el.is_full();
-            let mut sweep = if is_full {
-                TAU
-            } else {
-                el.end_parameter - el.start_parameter
-            };
-            if !is_full && sweep <= 1e-9 {
-                sweep += TAU;
-            }
-            let steps = if is_full {
-                128usize
-            } else {
-                ((sweep / (PI / 48.0)).ceil() as usize).clamp(16, 128)
-            };
-            let limit = if is_full { steps } else { steps + 1 };
-            (0..limit)
-                .filter_map(|i| {
-                    let t = el.start_parameter + sweep * (i as f64) / (steps as f64);
-                    let p = el.center + major_dir * (a * t.cos()) + minor_dir * (b * t.sin());
-                    (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
-                })
-                .collect()
-        }
-        EntityType::Spline(sp) => sample_spline_2d(sp),
-        EntityType::Polyline(pl) => pl
-            .vertices
-            .iter()
-            .filter(|v| v.location.x.is_finite() && v.location.y.is_finite())
-            .map(|v| [v.location.x, v.location.y])
-            .collect(),
-        EntityType::Polyline3D(pl) => pl
-            .vertices
-            .iter()
-            .filter(|v| v.position.x.is_finite() && v.position.y.is_finite())
-            .map(|v| [v.position.x, v.position.y])
-            .collect(),
-        _ => return None,
-    };
-
-    if pts.len() >= 3 {
-        Some(pts)
-    } else {
-        None
-    }
-}
+/// (re-exported from `scene_ir` so pure VPCLIP geometry stays free of `image` dependencies).
+pub use crate::scene_ir::extract_viewport_clip_polygon;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::entities::{Circle, Ellipse, LwPolyline, LwVertex, Spline};
+    use acadrust::entities::{Circle, Ellipse, LwPolyline, LwVertex, Spline, Viewport};
     use acadrust::objects::ImageDefinition;
-    use acadrust::types::{Handle, Vector2};
+    use acadrust::types::{Handle, Vector2, Vector3};
+    use acadrust::EntityType;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -572,6 +527,22 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn held_bytes_counts_the_pixels_and_a_kept_jpeg() {
+        let mut image = DecodedRasterImage {
+            width: 1,
+            height: 1,
+            rgba_premul: vec![0; 4],
+            raw_jpeg: None,
+            source_path: PathBuf::from("a.png"),
+        };
+        assert_eq!(image.held_bytes(), 4);
+        image.raw_jpeg = Some(Arc::new(vec![0; 3]));
+        assert_eq!(image.held_bytes(), 7);
+        image.rgba_premul.clear();
+        assert_eq!(image.held_bytes(), 3);
     }
 
     #[test]
@@ -659,7 +630,7 @@ mod tests {
             &doc,
             &img,
             &parent_dwg,
-            [2.0, 0.0, 0.0, 2.0, 10.0, 20.0],
+            KernelMat2D::from_array([2.0, 0.0, 0.0, 2.0, 10.0, 20.0]),
             200,
         )
         .expect("quad spec");
@@ -739,5 +710,57 @@ mod tests {
         vp_sp.clip_boundary_handle = sp_h;
         let sp_pts = extract_viewport_clip_polygon(&doc, &vp_sp).expect("spline clip");
         assert!(sp_pts.len() >= 4);
+    }
+
+    #[test]
+    fn test_extract_viewport_clip_polygon_multipart_penup_spline_b2() {
+        let mut doc = CadDocument::new();
+
+        // Case 1: Disjoint pen-up spline (degree 1, knot multiplicity d+1 = 2 at break)
+        // Part 0 = closed 100x80 rectangle (area 8000), Part 1 = detached tiny stub.
+        let mut sp_disjoint = Spline::from_control_points(
+            1,
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(100.0, 0.0, 0.0),
+                Vector3::new(100.0, 80.0, 0.0),
+                Vector3::new(0.0, 80.0, 0.0),
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(500.0, 500.0, 0.0),
+                Vector3::new(510.0, 500.0, 0.0),
+            ],
+        );
+        sp_disjoint.knots = vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0, 5.0, 5.0];
+        let h1 = doc.add_entity(EntityType::Spline(sp_disjoint)).unwrap();
+        let mut vp1 = Viewport::new();
+        vp1.clip_boundary_handle = h1;
+        let pts1 = extract_viewport_clip_polygon(&doc, &vp1)
+            .expect("multi-part pen-up spline must not silently drop viewport clip");
+        assert_eq!(pts1.len(), 4, "must retain dominant 4-corner clip loop");
+        assert!((cad_kernel::contour_signed_area(&pts1).abs() - 8000.0).abs() < 1e-6);
+
+        // Case 2: Corner-split connected multi-part spline forming a closed 40x20 rectangle
+        // via repeated degree+1 knots between adjacent sides.
+        let mut sp_chain = Spline::from_control_points(
+            1,
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(40.0, 0.0, 0.0),
+                Vector3::new(40.0, 0.0, 0.0),
+                Vector3::new(40.0, 20.0, 0.0),
+                Vector3::new(40.0, 20.0, 0.0),
+                Vector3::new(0.0, 20.0, 0.0),
+                Vector3::new(0.0, 20.0, 0.0),
+                Vector3::new(0.0, 0.0, 0.0),
+            ],
+        );
+        sp_chain.knots = vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0];
+        let h2 = doc.add_entity(EntityType::Spline(sp_chain)).unwrap();
+        let mut vp2 = Viewport::new();
+        vp2.clip_boundary_handle = h2;
+        let pts2 = extract_viewport_clip_polygon(&doc, &vp2)
+            .expect("corner-split connected spline must merge into closed clip polygon");
+        assert_eq!(pts2.len(), 4);
+        assert!((cad_kernel::contour_signed_area(&pts2).abs() - 800.0).abs() < 1e-6);
     }
 }

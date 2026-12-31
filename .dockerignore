@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+.pytest_cache
+.oracle_eval
+node_modules
+verification
+tests
+docs
+examples
+dist
+rust/cadpeek_rs/target
+rust/target
+**/*.dwg
+**/*.dxf
+**/*.pdf
+**/*.png

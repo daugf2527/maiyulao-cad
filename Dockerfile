@@ -1,21 +1,23 @@
-# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v11.4.0
+# Multi-stage Pure-Rust Docker image for 卖鱼佬看图王 (Maiyulao CAD) v14.0.0
 # Zero AutoCAD, zero ODAFileConverter, zero Xvfb, zero Python runtime required
-# (~195 MB uncompressed: debian:bookworm-slim ~75 MB + fonts-noto-cjk ~91 MB + <= 23 MiB stripped Rust CLI).
+# (debian:bookworm-slim + fonts-noto-cjk + <= 50 MiB stripped Rust CLI).
 #
 # Build:
-#   docker build -t maiyulao-cad:11.4.0 .
+#   docker build -t maiyulao-cad:14.0.0 .
 # Usage:
-#   docker run --rm -v "$PWD:/work" maiyulao-cad:11.4.0 inspect /work/drawing.dwg --json
-#   docker run --rm -i -v "$PWD:/work" maiyulao-cad:11.4.0 mcp
+#   docker run --rm -v "$PWD:/work" maiyulao-cad:14.0.0 inspect /work/drawing.dwg --json
+#   docker run --rm -i -v "$PWD:/work" maiyulao-cad:14.0.0 mcp
 
 FROM rust:1.98-slim-bookworm AS builder
 
 WORKDIR /src
+COPY README.md /src/README.md
+COPY scripts/eval/agent_ab/compiler.d.ts /src/scripts/eval/agent_ab/compiler.d.ts
 COPY rust/cadpeek_rs /src/rust/cadpeek_rs
 COPY rust/crates /src/rust/crates
 
 WORKDIR /src/rust/cadpeek_rs
-RUN cargo build --release --no-default-features --features cli --bin maiyulao-cad \
+RUN cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad \
     && strip target/release/maiyulao-cad
 
 FROM debian:bookworm-slim AS runtime

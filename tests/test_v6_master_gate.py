@@ -51,10 +51,10 @@ def _rel(a: float, b: float) -> float:
 
 
 def test_v6_static_zero_tls_decode_guard():
-    src_root = REPO / "rust" / "cadpeek_rs" / "src"
+    src_roots = (REPO / "rust/cadpeek_rs/src", REPO / "rust/plugins/domains", REPO / "rust/crates/cad-json-projection/src")
     forbidden = ("ACTIVE_DECODE_SCOPE", "CURRENT_DOC_TEXT_CTX", "DocTextDecodeGuard")
     hits = []
-    for rs in src_root.rglob("*.rs"):
+    for rs in (p for root in src_roots for p in root.rglob("*.rs")):
         txt = rs.read_text(encoding="utf-8", errors="ignore")
         for sym in forbidden:
             if sym in txt:
@@ -397,6 +397,40 @@ def test_v6_17_r2018_multiline_attrib_embedded_mtext(tmp_path: Path):
     assert "\\P" not in joined and "\\f" not in joined
 
 
+def test_single_line_attrib_attdef_keep_literal_backslashes_like_text(tmp_path: Path):
+    # Single-line ATTRIB/ATTDEF decode like TEXT (only %%x, \U+, \M+): `\P` in a Windows
+    # path is not a paragraph break and `{\`/`\A1` are not MTEXT codes (#1219).
+    val = r"D:\Projects\P001\new\Asm{\x}\A1.dwg"
+    d = ezdxf.new("R2018")
+    bk = d.blocks.new("TB_PATH")
+    bk.add_attdef("PATH", (0, 0), dxfattribs={"height": 2.5})
+    bk.add_attdef("CPATH", (0, -10), text=val, dxfattribs={"height": 2.5, "flags": 2})
+    msp = d.modelspace()
+    att = msp.add_blockref("TB_PATH", (0, 0)).add_attrib("PATH", val, (0, 0), dxfattribs={"height": 2.5})
+    assert not att.has_embedded_mtext_entity
+    msp.add_text(val, dxfattribs={"height": 2.5, "insert": (0, -20)})
+    fp = tmp_path / "attrib_literal_backslash.dxf"
+    d.saveas(fp)
+
+    _, _, err, jq = _run_cli("query", fp, "--type", "ATTRIB,ATTDEF,TEXT", "--json")
+    texts = {}
+    for e in (jq or {}).get("entities") or []:
+        texts.setdefault(e["etype"], []).append(e.get("text"))
+    assert texts.get("TEXT") == [val], (texts, err)
+    # The variable ATTRIB and the constant ATTDEF the INSERT shows (extract_attdef_text).
+    assert texts.get("ATTRIB") == [val, val], texts
+
+    _, _, _, jt = _run_cli("query", fp, "--text", "Projects", "--json")
+    hits = {e["etype"] for e in (jt or {}).get("entities") or []}
+    assert {"ATTRIB", "TEXT"} <= hits, hits
+
+    _, _, _, ji = _run_cli("inspect", fp, "--json")
+    inspect_texts = [
+        t.get("text") for t in ((ji or {}).get("inspect") or {}).get("texts") or [] if t.get("type") == "ATTRIB"
+    ]
+    assert inspect_texts and all(t == val for t in inspect_texts), inspect_texts
+
+
 def test_v6_18_top_right_din_jis_three_line_table_and_2line_note(tmp_path: Path):
     # Top-right TB
     da = ezdxf.new("R2007")
@@ -478,7 +512,7 @@ def test_v6_18_top_right_din_jis_three_line_table_and_2line_note(tmp_path: Path)
     assert len(insc.get("design_notes") or []) >= 1
 
 
-def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
+def test_v6_19_query_text_schema_invariant(tmp_path: Path):
     d = ezdxf.new("R2018")
     bk = d.blocks.new("PUMP")
     bk.add_text("VALVE_X", dxfattribs={"height": 5})
@@ -487,12 +521,8 @@ def test_v6_19_query_text_schema_invariant_and_schema_flags(tmp_path: Path):
     d.saveas(fp)
     _, _, _, qa = _run_cli("query", fp, "--text", "VALVE_X", "--json")
     _, _, _, qb = _run_cli("query", fp, "--text", "VALVE_X", "--block", "PUMP", "--json")
-    _, _, _, jsch = _run_cli("schema", "--json")
     assert "entities" in qa and "entities" in qb
     assert len(qa["entities"]) >= 1 and len(qb["entities"]) >= 1
-    sch_text = json.dumps(jsch)
-    for fl in ("--include-nonplot-layers", "--allow-lossy-dwg", "--gap-tol", "--include-occluded", "--allow-external-xrefs"):
-        assert fl in sch_text
 
 
 def test_inspect_only_reports_missing_font_when_geometry_needs_text(tmp_path: Path):

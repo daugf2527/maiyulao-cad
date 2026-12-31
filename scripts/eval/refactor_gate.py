@@ -172,8 +172,13 @@ def xref():
     d.modelspace().add_line((0, 2), (1, 2))
     xref.attach(d, block_name="PART", filename="part.dxf", insert=(0, 0))
     d.saveas(main)
-    # Issue #31: default MCP server ceiling (`--allow-external-xrefs` omitted)
-    # must reject per-call widening (`allow_external_xrefs=True`).
+    # Default MCP server ceiling (`--allow-external-xrefs` omitted) must keep external
+    # parent-directory XREFs blocked even if a script passes `allow_external_xrefs: true`.
+    update(666, W / "leaf.dxf")
+    nested_check = ezdxf.readfile(child)
+    xref.attach(nested_check, block_name="LEAF", filename="leaf.dxf", insert=(0, 0))
+    nested_check.saveas(child)
+    ceiling_code = f"return cad.query({json.dumps(str(main))}, {{ layout: 'Model', limit: 10, allow_external_xrefs: true }});"
     ceiling_req = "\n".join(
         [
             json.dumps(
@@ -194,15 +199,7 @@ def xref():
                     jsonrpc="2.0",
                     id=1,
                     method="tools/call",
-                    params=dict(
-                        name="cad_query",
-                        arguments=dict(
-                            file=str(main),
-                            layout="Model",
-                            limit=10,
-                            allow_external_xrefs=True,
-                        ),
-                    ),
+                    params=dict(name="cad_eval", arguments=dict(code=ceiling_code)),
                 )
             ),
         ]
@@ -228,8 +225,13 @@ def xref():
         for obj in [json.loads(line)]
         if "id" in obj
     }
-    if ceiling_frames.get(1, {}).get("isError") is not True:
-        raise RuntimeError("default MCP server failed to enforce allow_external_xrefs ceiling")
+    ceiling_body = json.loads(ceiling_frames[1]["content"][0]["text"])
+    ceiling_xs = sorted(r["bbox"][2] for r in ceiling_body["result"]["entities"] if r["etype"] == "LINE")
+    if 666 in ceiling_xs:
+        raise RuntimeError(f"default MCP server widened allow_external_xrefs ceiling: {ceiling_xs}")
+    # Reset fixtures before running the live XREF mutation sequence.
+    (W / "leaf.dxf").unlink()
+    update(10)
 
     with subprocess.Popen(
         [B, "--allow-external-xrefs", "mcp"],
@@ -279,16 +281,17 @@ def xref():
                 0,
             )
             send("notifications/initialized", {})
-            def query(i, allow=False):
+            def query(i):
+                code = f"return cad.query({json.dumps(str(main))}, {{ layout: 'Model', limit: 10 }});"
                 data = send(
                     "tools/call",
-                    dict(
-                        name="cad_query",
-                        arguments=dict(file=str(main), layout="Model", limit=10, allow_external_xrefs=allow),
-                    ),
+                    dict(name="cad_eval", arguments=dict(code=code)),
                     i,
                 )
-                e = json.loads(data["content"][0]["text"])["entities"]
+                body = json.loads(data["content"][0]["text"])
+                if not body.get("ok"):
+                    raise RuntimeError(f"cad_eval failed: {body}")
+                e = body["result"]["entities"]
                 vals.append(sorted([r["bbox"][2] for r in e if r["etype"] == "LINE"]))
 
             query(1)
@@ -317,7 +320,8 @@ def xref():
             fallback.unlink()
             query(8)
             update(666, W / "leaf.dxf")
-            query(9, allow=True)
+            query(9)
+            (W / "leaf.dxf").unlink()
             query(10)
             proc.stdin.close()
             if proc.wait(timeout=5) != 0:

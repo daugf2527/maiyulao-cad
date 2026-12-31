@@ -1,4 +1,5 @@
-use acadrust::classes::{arch, civil, DxfClass};
+use acadrust::classes::aec::{arch, civil};
+use acadrust::classes::DxfClass;
 use acadrust::document::FieldDef;
 use acadrust::entities::{
     AttributeEntity, EntityType, Insert, Line, MText, Underlay, UnderlayDisplayFlags,
@@ -1002,7 +1003,15 @@ fn vertical_classes_inspects_arch_wall_door_civil_tin_and_map3d() {
         Vector3::new(50.0, 100.0, 15.0),
         Vector3::new(100.0, 100.0, 11.0),
     ];
-    civil::add_tin_surface(&mut civil_doc, "EG_SURFACE", &pts, None).unwrap();
+    civil::add_tin_surface_from_triangles(
+        &mut civil_doc,
+        "EG_SURFACE",
+        &pts,
+        &[[0, 1, 2], [1, 3, 2]],
+        &[false, false],
+        None,
+    )
+    .unwrap();
 
     let civil_report = inspect_vertical_classes(&civil_doc);
     assert!(civil_report.has_civil3d);

@@ -9,31 +9,119 @@ pub mod ablation;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
+pub mod entity_geom;
 pub mod expander;
 pub mod format_units;
+pub mod geom2d;
+pub mod hatch_patterns;
+pub mod layer_table;
+pub mod mat2d;
+pub mod matching;
+pub mod mtext;
+pub mod origin;
+pub mod quantity;
+pub mod request_ctx;
 pub mod scale_context;
+pub mod sort_order;
 pub mod transform;
 
-pub use ablation::domain_lexicons_disabled;
-pub use canonical_scene::{
-    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalScene,
-    CanonicalVisualStyle,
+pub use ablation::{
+    domain_lexicons_disabled, project_consistency_disabled, register_ablation_source,
+    AblationSwitches,
 };
+pub use canonical_scene::{
+    canonical_fill_rings, canonical_geometry_metrics, canonical_polygons_area, canonical_polygons_from_rings,
+    canonical_polygons_perimeter,
+    CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalGeometry, CanonicalPolygon,
+    CanonicalScene, CanonicalVisualStyle,
+};
+pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
+pub use geom2d::{
+    bbox_from_points, boxes_intersect, contour_signed_area, coord_is_valid, normalize_bbox,
+    orient2d, point_in_or_on_polygon, point_in_polygon, polyline_perimeter, ring_edge_crosses,
+    round_sig12, signed_walk_area, union_box, xyz_is_valid, MAX_SAFE_COORD,
+};
+pub use layer_table::{
+    build_normalized_layer_table, build_vp_frozen_set, get_ascii_ci, normalize_vp_frozen_names,
+    reported_aci, resolve_effective_layer, resolve_effective_layer_at_depth, ExcludedNonplotLayer, LayerTable,
+    NormalizedLayerState, PlottableEntity,
+};
+pub use mat2d::{
+    effective_bulge, effective_text_rotation_rad, effective_text_rotation_wcs_rad, ocs_xy,
+    KernelMat2D, ReadableTextBaseline,
+};
+pub use mtext::{
+    cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
+    estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
+    is_cjk_break_char, map_unicode_subscript, map_unicode_superscript, mtext_rotation,
+    mtext_rotation_deg, parse_mtext_keeping_carets,
+    parse_mtext_spans_with_decoder, plain_mtext,
+    preprocess_mtext_for_acadrust, preprocess_mtext_syntax, strip_mtext_codes,
+    MTextStackMappers,
+};
 pub use scale_context::{CadUnits, PhysicalMm, ScaleContext};
+pub use sort_order::{canonical_traversal, SortOrderIndex};
 pub use expander::{
-    as_insert, block_base_point, build_layer_states, check_block_expand, compose_mat2d,
-    effective_child_layer, expand_insert_cells, expand_insert_cells_checked,
-    expand_insert_cells_se3, expand_insert_cells_se3_capped,
-    expand_insert_corner_cells_se3, is_insert, minsert_grid_dims, minsert_raw_cell_count,
-    resolve_block_record, resolve_insert_block, walk_entity_dag_with_mat4, walk_insert_entities,
-    walk_insert_entities_rec, BlockExpandGuard, DagWalkOpts, InsertCellSe3, InsertCellTransform,
-    LayerState, MAX_BLOCK_DEPTH,
-    MAX_MINSERT_DIM,
+    as_insert, block_base_point, build_layer_states, check_block_expand, effective_child_layer,
+    expand_insert_cells, expand_insert_cells_checked, expand_insert_cells_se3,
+    expand_insert_cells_se3_capped, expand_insert_corner_cells_se3, is_insert, minsert_grid_dims,
+    minsert_raw_cell_count, resolve_block_record, resolve_insert_block, BlockExpandGuard,
+    InsertCellSe3, InsertCellTransform, LayerState, WalkControl, MAX_BLOCK_DEPTH, MAX_MINSERT_DIM,
 };
 pub use format_units::{
-    detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m, DeclaredUnitVote,
+    contains_ascii_alpha_token, detect_declared_unit_vote_from_texts, parse_dimpost_unit_to_m,
+    parse_explicit_unit_to_meters, DeclaredUnitVote,
 };
 pub use transform::{
-    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_to_wcs_2d,
+    is_ocs_normal_standard_z, normalize_ocs_normal, normalized_ocs_z, ocs_normal_is_defined,
+    ocs_to_wcs_2d, OrthoCamera3D,
 };
+
+/// Canonical DXF entity type label (`"LINE"`, `"LWPOLYLINE"`, `"INSERT"`, etc.).
+pub fn dxftype_name(e: &acadrust::EntityType) -> &'static str {
+    use acadrust::EntityType;
+    // Preserve the query vocabulary where it differs from the native entity name.
+    match e {
+        EntityType::Dimension(_) => "DIMENSION",
+        EntityType::PolyfaceMesh(_) => "POLYFACE",
+        EntityType::PolygonMesh(_) => "POLYGONMESH",
+        EntityType::Underlay(_) => "UNDERLAY",
+        EntityType::Extended(_) => "ACAD_PROXY_ENTITY",
+        EntityType::Block(_)
+        | EntityType::BlockEnd(_)
+        | EntityType::Seqend(_)
+        | EntityType::Light(_)
+        | EntityType::SectionSymbol(_)
+        | EntityType::ViewBorder(_) => "OTHER",
+        other if expander::is_insert(other) => "INSERT",
+        _ => e.as_entity().entity_type(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dxftype_name;
+    use acadrust::entities::{BlockEnd, Dimension, DimensionLinear, Insert, PolyfaceMesh, Underlay};
+    use acadrust::{EntityType, Vector3};
+
+    #[test]
+    fn query_labels_preserve_native_exceptions() {
+        let p = Vector3::ZERO;
+        let mut grid = Insert::new("grid", p);
+        grid.mark_as_minsert();
+        let line = EntityType::Line(acadrust::entities::Line::new());
+        assert_eq!(dxftype_name(&line), "LINE");
+        let dim = Dimension::Linear(DimensionLinear::new(p, Vector3::UNIT_X));
+        for (e, expected) in [
+            (EntityType::Insert(grid), "INSERT"),
+            (EntityType::Dimension(Box::new(dim)), "DIMENSION"),
+            (EntityType::PolyfaceMesh(PolyfaceMesh::new()), "POLYFACE"),
+            (EntityType::Underlay(Underlay::pdf()), "UNDERLAY"),
+            (EntityType::BlockEnd(BlockEnd::new()), "OTHER"),
+        ] {
+            assert_ne!(e.as_entity().entity_type(), expected);
+            assert_eq!(dxftype_name(&e), expected);
+        }
+    }
+}

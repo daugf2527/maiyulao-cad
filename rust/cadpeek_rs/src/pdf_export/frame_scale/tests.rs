@@ -1,0 +1,542 @@
+use crate::pdf_curves::PdfCurveMode;
+use crate::pdf_ingest::{load_single_pdf_page_for_export, PdfScaleMode};
+use acadrust::entities::{Circle, Line, LwPolyline, Text, Viewport};
+use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
+
+fn sheets() -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(
+        13000., 22000., 0., 1000.,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Text(
+        Text::with_value("MODEL-ONLY".to_string(), Vector3::new(12000., 16500., 0.))
+            .with_height(500.),
+    ))
+    .unwrap();
+    for (id, x, label) in [(2, 0., "SHEET-A"), (3, 1000., "SHEET-B")] {
+        let mut frame = LwPolyline::new();
+        frame.close();
+        for (dx, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+            frame.add_point(Vector2::new(x + dx, y));
+        }
+        doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+            .unwrap();
+        let mut vp = Viewport::with_size(Vector3::new(x + 420., 300., 0.), 600., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = if id == 2 { 40000. } else { 80000. };
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+        for (y, value) in [(20., "1:100"), (45., label), (70., "PLAN")] {
+            let text =
+                Text::with_value(value.to_string(), Vector3::new(x + 620., y, 0.)).with_height(10.);
+            doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+                .unwrap();
+        }
+    }
+    doc
+}
+
+#[test]
+fn sheet_scale_tracks_cropped_details_without_imposing_a_page_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("sheets.dxf");
+    let pdf = tmp.path().join("sheets.pdf");
+    DxfWriter::new(&sheets()).write_to_file(&src).unwrap();
+    // The unscaled control exactly fills the landscape drawing width
+    // between the two 22 pt margins at one paper unit per millimetre.
+    let unscaled_width = (1190.55 - 44.) * 25.4 / 72.;
+    let frames = [
+        ("first".to_string(), (0., 0., 841., 594.)),
+        ("second".to_string(), (1000., 0., 1841., 594.)),
+        ("portrait".to_string(), (90., -160., 750., 760.)),
+        ("both".to_string(), (240., 0., 1800., 594.)),
+        (
+            "control".to_string(),
+            (220., 160., 220. + unscaled_width, 440.),
+        ),
+        ("edge".to_string(), (0., 0., 1120., 594.)),
+    ];
+    super::super::export_pdf_frames(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        &frames,
+        None,
+        None,
+    )
+    .unwrap();
+    for page in [1, 2, 3, 5, 6] {
+        let imported =
+            load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native)
+                .unwrap();
+        let lengths: Vec<_> = imported
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .collect();
+        let diameters: Vec<_> = imported
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Circle(c) => Some(2. * c.radius),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lengths.iter().any(|l| (l - 20000.).abs() < 1.),
+            "page {page}: {lengths:?}, {diameters:?}, {}",
+            imported.scale_source
+        );
+        assert!(
+            diameters.iter().any(|d| (d - 2000.).abs() < 1.),
+            "page {page}: {diameters:?}"
+        );
+        assert_eq!(imported.scale_source, "pdf_vp_measure");
+        assert_eq!(imported.doc.header.insertion_units, 4);
+        if page == 5 {
+            assert!((imported.scale_ratio.unwrap() - 100.).abs() < 0.01);
+        }
+    }
+    let mixed =
+        load_single_pdf_page_for_export(&pdf, 4, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(mixed.scale_ratio, None);
+    assert_eq!(mixed.scale_source, "frame_viewport_uncalibrated");
+    assert_eq!(mixed.doc.header.insertion_units, 0);
+    assert_detail_extents(&pdf);
+}
+
+fn assert_detail_extents(pdf: &std::path::Path) {
+    // The left viewport is clipped by 120 paper units, the right one is intact.
+    let parsed = lopdf::Document::load(pdf).unwrap();
+    let page = parsed.get_dictionary(parsed.get_pages()[&4]).unwrap();
+    let entries = page
+        .get(b"VP")
+        .expect("missing per-view measurements")
+        .as_array()
+        .unwrap();
+    assert_eq!(entries.len(), 2);
+    let mut spans = Vec::new();
+    for entry in entries {
+        let dict = entry.as_dict().unwrap();
+        let bbox = dict.get(b"BBox").unwrap().as_array().unwrap();
+        let width = bbox[2].as_float_f64().unwrap() - bbox[0].as_float_f64().unwrap();
+        let height = bbox[3].as_float_f64().unwrap() - bbox[1].as_float_f64().unwrap();
+        let measure = parsed
+            .get_dictionary(dict.get(b"Measure").unwrap().as_reference().unwrap())
+            .unwrap();
+        let unit = measure.get(b"X").unwrap().as_array().unwrap()[0]
+            .as_dict()
+            .unwrap();
+        let k = unit.get(b"C").unwrap().as_float_f64().unwrap();
+        spans.push((width * k, height * k));
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for ((width, height), (w, h)) in spans.into_iter().zip([(48000., 40000.), (120000., 80000.)]) {
+        assert!((width - w).abs() < 1., "{width}");
+        assert!((height - h).abs() < 1., "{height}");
+    }
+}
+
+#[test]
+fn sheet_scale_split_pdf_survives_page_fit_and_honours_explicit_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("two.dxf");
+    DxfWriter::new(&sheets()).write_to_file(&src).unwrap();
+    let split = crate::batch_frames::split_frames_export_rs(
+        src.to_str().unwrap(),
+        tmp.path().to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        800,
+        100,
+        true,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(split.items.len(), 2);
+    let path = std::path::Path::new(split.items[0].pdf_path.as_deref().unwrap());
+    let read = |mode| load_single_pdf_page_for_export(path, 1, mode, PdfCurveMode::Native).unwrap();
+    let auto = read(PdfScaleMode::Auto);
+    let paper = read(PdfScaleMode::Paper);
+    let fixed = read(PdfScaleMode::Fixed(100.));
+    let length = |doc: &CadDocument| {
+        doc.entities()
+            .find_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!((length(&auto.doc) - 20000.).abs() < 1.);
+    assert_eq!(paper.scale_ratio, None);
+    assert_eq!(fixed.scale_source, "explicit");
+    assert!((length(&fixed.doc) - 100. * length(&paper.doc)).abs() < 0.01);
+    assert!((length(&fixed.doc) - 9201.36).abs() < 1.);
+}
+
+#[test]
+fn sheet_scale_fitted_label_alone_cannot_calibrate_unitless_geometry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("unitless.dxf");
+    let pdf = tmp.path().join("unitless.pdf");
+    let mut doc = sheets();
+    doc.header.insertion_units = 0;
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        Some((1000., 0., 1841., 594.)),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let back =
+        load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_ratio, None);
+    assert_eq!(back.doc.header.insertion_units, 0);
+    assert_eq!(back.scale_source, "frame_viewport_uncalibrated");
+}
+
+#[test]
+fn sheet_scale_split_pdf_ignores_neighbor_viewport_inside_padding() {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    // Place Sheet B within Sheet A's 1.5% render padding (841 + 12.6 = 853.6),
+    // with Sheet B's viewport starting at x = 845 so padded crop overlaps it
+    // while unpadded frame [0, 0, 841, 594] excludes it cleanly.
+    for (id, x, label, vh) in [
+        (2, 0., "SHEET-A", 40000.),
+        (3, 844., "SHEET-B", 80000.),
+    ] {
+        let mut frame = LwPolyline::new();
+        frame.close();
+        for (dx, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+            frame.add_point(Vector2::new(x + dx, y));
+        }
+        doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+            .unwrap();
+        let vp_x = if id == 2 { 639. } else { x + 201. };
+        let mut vp = Viewport::with_size(Vector3::new(vp_x, 300., 0.), 400., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = vh;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+        let text =
+            Text::with_value(label.to_string(), Vector3::new(x + 620., 45., 0.)).with_height(10.);
+        doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            .unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("tight.dxf");
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    let split = crate::batch_frames::split_frames_export_rs(
+        src.to_str().unwrap(),
+        tmp.path().to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        800,
+        100,
+        true,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(split.items.len(), 2);
+    let line_len = |doc: &CadDocument| {
+        doc.entities()
+            .find_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut single_ratios = Vec::new();
+    let mut combined_ratios = Vec::new();
+    let combined = std::path::Path::new(split.combined_pdf_path.as_deref().unwrap());
+    for idx in 0..2 {
+        let single_pdf = std::path::Path::new(split.items[idx].pdf_path.as_deref().unwrap());
+        let parsed = lopdf::Document::load(single_pdf).unwrap();
+        let vp_entries = parsed
+            .get_dictionary(parsed.get_pages()[&1])
+            .unwrap()
+            .get(b"VP")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(vp_entries.len(), 1, "frame {idx} leaked neighbor viewport");
+        let imported =
+            load_single_pdf_page_for_export(single_pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
+                .unwrap();
+        assert_eq!(imported.scale_source, "pdf_vp_measure", "frame {idx}");
+        assert!((line_len(&imported.doc) - 20000.).abs() < 1., "frame {idx}");
+        single_ratios.push(imported.scale_ratio.unwrap());
+
+        let combined_page = load_single_pdf_page_for_export(
+            combined,
+            idx + 1,
+            PdfScaleMode::Auto,
+            PdfCurveMode::Native,
+        )
+        .unwrap();
+        assert_eq!(combined_page.scale_source, "pdf_vp_measure", "combined page {}", idx + 1);
+        assert!((line_len(&combined_page.doc) - 20000.).abs() < 1., "combined {}", idx + 1);
+        combined_ratios.push(combined_page.scale_ratio.unwrap());
+    }
+    assert!(
+        (single_ratios[1] / single_ratios[0] - 2.).abs() < 1e-4,
+        "single ratios: {single_ratios:?}"
+    );
+    assert!(
+        (combined_ratios[1] / combined_ratios[0] - 2.).abs() < 1e-4,
+        "combined ratios: {combined_ratios:?}"
+    );
+}
+
+/// #1308: one A1 sheet on `Layout1` whose printed "1:50" disagrees with its views, drawn
+/// with a 1:100 or 1:200 viewport per entry of `view_heights` (400 paper mm high each).
+fn whole_sheet(units: i16, view_heights: &[f64]) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = units;
+    doc.add_entity(EntityType::Line(Line::from_coords(
+        10000., 20000., 0., 30000., 20000., 0.,
+    )))
+    .unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(
+        13000., 22000., 0., 1000.,
+    )))
+    .unwrap();
+    let mut frame = LwPolyline::new();
+    frame.close();
+    for (x, y) in [(0., 0.), (841., 0.), (841., 594.), (0., 594.)] {
+        frame.add_point(Vector2::new(x, y));
+    }
+    doc.add_entity_to_layout(EntityType::LwPolyline(frame), "Layout1")
+        .unwrap();
+    for ((id, x), &vh) in [(2, 210.), (3, 620.)].into_iter().zip(view_heights) {
+        let mut vp = Viewport::with_size(Vector3::new(x, 300., 0.), 380., 400.);
+        vp.id = id;
+        vp.view_center = Vector3::new(20000., 20000., 0.);
+        vp.view_height = vh;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let text = Text::with_value("1:50".to_string(), Vector3::new(700., 20., 0.)).with_height(10.);
+    doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+        .unwrap();
+    doc
+}
+
+/// Export `layout` without --bbox or a plot and return the PDF with the 1-based page of `Layout1`.
+fn export_whole(
+    tmp: &tempfile::TempDir,
+    name: &str,
+    doc: &CadDocument,
+    layout: &str,
+) -> (std::path::PathBuf, usize, super::super::PdfPageInfo) {
+    let src = tmp.path().join(format!("{name}.dxf"));
+    let pdf = tmp.path().join(format!("{name}.pdf"));
+    DxfWriter::new(doc).write_to_file(&src).unwrap();
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        layout,
+        false,
+        "color",
+        None,
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    let idx = outcome
+        .pages
+        .iter()
+        .position(|p| p.layout == "Layout1")
+        .expect("Layout1 page");
+    (pdf, idx + 1, outcome.pages[idx].clone())
+}
+
+fn page_dict_has(pdf: &std::path::Path, page: usize, key: &[u8]) -> bool {
+    let parsed = lopdf::Document::load(pdf).unwrap();
+    let id = parsed.get_pages()[&(page as u32)];
+    parsed.get_dictionary(id).unwrap().has(key)
+}
+
+#[test]
+fn whole_sheet_export_is_calibrated_by_its_view_like_a_crop() {
+    let tmp = tempfile::tempdir().unwrap();
+    for layout in ["Layout1", "all"] {
+        let name = format!("whole-{layout}");
+        let (pdf, page, info) = export_whole(&tmp, &name, &whole_sheet(4, &[40000.]), layout);
+        assert!(!info.physical_plot);
+        assert!(info.model_mm_per_paper_mm.is_some(), "{layout}");
+        assert!(!info.ambiguous_frame_scale, "{layout}");
+        let back =
+            load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native)
+                .unwrap();
+        assert_eq!(back.scale_source, "pdf_vp_measure", "{layout}");
+        assert_eq!(back.doc.header.insertion_units, 4);
+        let lines: Vec<_> = back
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                _ => None,
+            })
+            .collect();
+        let circles: Vec<_> = back
+            .doc
+            .entities()
+            .filter_map(|e| match e {
+                EntityType::Circle(c) => Some(2. * c.radius),
+                _ => None,
+            })
+            .collect();
+        // The printed 1:50 would have scaled the fitted page instead of the view.
+        assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{layout}: {lines:?}");
+        assert!(circles.iter().any(|d| (d - 2000.).abs() < 1.), "{layout}: {circles:?}");
+        if layout == "all" {
+            let model = load_single_pdf_page_for_export(
+                &pdf,
+                if page == 1 { 2 } else { 1 },
+                PdfScaleMode::Auto,
+                PdfCurveMode::Native,
+            )
+            .unwrap();
+            assert_eq!(model.scale_source, "pdf_vp_measure");
+        }
+    }
+}
+
+#[test]
+fn whole_sheet_export_without_one_view_scale_drops_the_printed_scale() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Two scales, or a scale without units: no single page /Measure, and never the 1:50.
+    for (name, doc) in [
+        ("mixed", whole_sheet(4, &[40000., 80000.])),
+        ("unitless", whole_sheet(0, &[40000.])),
+    ] {
+        for layout in ["Layout1", "all"] {
+            let (pdf, page, info) = export_whole(&tmp, &format!("{name}-{layout}"), &doc, layout);
+            assert!(info.ambiguous_frame_scale, "{name} {layout}");
+            assert_eq!(info.model_mm_per_paper_mm, None, "{name} {layout}");
+            let back = load_single_pdf_page_for_export(
+                &pdf,
+                page,
+                PdfScaleMode::Auto,
+                PdfCurveMode::Native,
+            )
+            .unwrap();
+            assert_eq!(back.scale_ratio, None, "{name} {layout}");
+            assert_eq!(back.scale_source, "frame_viewport_uncalibrated", "{name} {layout}");
+            assert_eq!(back.doc.header.insertion_units, 0);
+            assert!(page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
+        }
+    }
+}
+
+#[test]
+fn whole_sheet_export_without_views_is_left_as_it_was() {
+    // Nothing on the sheet shows Model, so there is no view scale to write or to distrust.
+    let tmp = tempfile::tempdir().unwrap();
+    let (pdf, page, info) = export_whole(&tmp, "bare", &whole_sheet(4, &[]), "Layout1");
+    assert!(!info.ambiguous_frame_scale);
+    assert_eq!(info.model_mm_per_paper_mm, None);
+    assert!(!page_dict_has(&pdf, page, b"VP"));
+    assert!(!page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
+}
+
+/// #1308: a VIEWPORT left in Model (a malformed or converted file) shows nothing on the Model
+/// page, so neither the whole Model page nor a --bbox crop of it may take that view's ratio.
+fn model_with_stray_view(stray: bool) -> CadDocument {
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 4;
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10000., 0., 0.)))
+        .unwrap();
+    doc.add_entity(EntityType::Circle(Circle::from_coords(5000., 3000., 0., 1000.)))
+        .unwrap();
+    if stray {
+        // 1:200 if it were believed: 80000 model units across 400 paper units.
+        let mut vp = Viewport::with_size(Vector3::new(5000., 3000., 0.), 380., 400.);
+        vp.id = 2;
+        vp.view_center = Vector3::new(5000., 3000., 0.);
+        vp.view_height = 80000.;
+        doc.add_entity(EntityType::Viewport(Box::new(vp))).unwrap();
+    }
+    doc
+}
+
+#[test]
+fn model_page_ignores_a_viewport_stored_in_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    for bbox in [None, Some((-500., -500., 10500., 4500.))] {
+        let mut ratios = Vec::new();
+        for stray in [false, true] {
+            let src = tmp.path().join(format!("m-{stray}-{}.dxf", bbox.is_some()));
+            let pdf = src.with_extension("pdf");
+            DxfWriter::new(&model_with_stray_view(stray))
+                .write_to_file(&src)
+                .unwrap();
+            let outcome = super::super::export_pdf_impl(
+                src.to_str().unwrap(),
+                pdf.to_str().unwrap(),
+                "Model",
+                false,
+                "color",
+                bbox,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let info = &outcome.pages[0];
+            assert!(!info.ambiguous_frame_scale, "stray={stray} bbox={bbox:?}");
+            assert!(!page_dict_has(&pdf, 1, b"MaiyulaoUncalibratedFrame"));
+            ratios.push(info.model_mm_per_paper_mm.expect("Model page ratio"));
+            let back =
+                load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native)
+                    .unwrap();
+            assert_eq!(back.scale_source, "pdf_vp_measure", "stray={stray} bbox={bbox:?}");
+            let lines: Vec<_> = back
+                .doc
+                .entities()
+                .filter_map(|e| match e {
+                    EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+                    _ => None,
+                })
+                .collect();
+            // Believing the stray 1:200 view would restore the 10 m line as 2 km.
+            assert!(
+                lines.iter().any(|l| (l - 10000.).abs() < 1.),
+                "stray={stray} bbox={bbox:?}: {lines:?}"
+            );
+        }
+        assert_eq!(ratios[0], ratios[1], "bbox={bbox:?}");
+    }
+}

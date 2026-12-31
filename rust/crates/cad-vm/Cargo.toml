@@ -1,0 +1,33 @@
+[package]
+name = "cad-vm"
+version = "14.0.0"
+edition = "2021"
+rust-version = "1.92"
+license = "AGPL-3.0-only"
+workspace = "../../cadpeek_rs"
+description = "Deterministic pure-Rust JavaScript/TypeScript execution VM for Maiyulao CAD"
+
+[dependencies]
+anyhow = "1"
+regex = { workspace = true }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11.3"
+swc_common = "28.0.0"
+swc_ecma_ast = "31.0.1"
+swc_ecma_parser = "48.1.1"
+swc_ecma_visit = "31.0.0"
+web-time = "1"
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+acadrust = { workspace = true }
+wasm-bindgen = "0.2"
+
+[[example]]
+name = "wasm_probe"
+path = "examples/wasm_probe/main.rs"
+crate-type = ["cdylib"]
+test = true
+
+[lints]
+workspace = true

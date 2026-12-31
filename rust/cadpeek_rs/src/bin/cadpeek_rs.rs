@@ -12,38 +12,44 @@
 #[path = "cadpeek_rs/measure_cache.rs"]
 mod measure_cache;
 
-use _rust_core::cli_schema as schema;
-use _rust_core::domains::{
-    attach_axis_locations_to_json, attach_axis_locations_with_grid,
-    enrich_audit_json_with_domain_filtered_returning_grid,
+use _rust_core::plugin_host::attach_axis_locations_to_json_with_pack;
+use _rust_core::elicitation_eval::{
+    self, ContextEnvelope, EnvelopeFinalizeOpts, SceneSummarySignals,
 };
+use _rust_core::native_enablers_bridge::{
+    self, AuditNativeOpts, InspectNativeEnrichments, InspectNativeOpts,
+};
+use _rust_core::project_audit::{self, ProjectAuditOptions};
+use _rust_core::rule_pack_ctx;
 
-use _rust_core::batch_frames::{
-    batch_catalog_rs, detect_frames_rs,
-    export_frames_unified_with_cad_rs, search_catalog_rs, search_dir_or_catalog_rs,
-    split_frames_export_rs, split_frames_export_with_shx_rs, FramesOutput,
+use _rust_core::batch_frames::{batch_catalog_rs, export_frames_unified_with_cad_rs};
+use _rust_core::command_dispatch::{
+    self, AuditLayoutBuildOpts, ContextOpts, InspectPreviewOpts, InspectRequest, InspectTarget,
+    LoopsRequest, MatchSymbolRequest, MeasureFinalizeOpts, MeasureFlagSpec, PdfRenderOutput,
+    PdfRenderRequest, QueryFinalizeOpts, QueryFlagSpec, RasterRenderOutput, RasterRenderRequest,
+    RenderRequest, RenderRoute, StatsRequest, SvgRenderRequest, TileRenderRequest,
 };
+use _rust_core::error_classify::CadError;
 use _rust_core::health_annotate::{audit_with_health, ReviewAnnotation};
 use _rust_core::mcp_stdio::{run_mcp_stdio_with_config, validate_workspace_arg, McpServerConfig};
-use _rust_core::pdf_export::export_pdf_options;
-use _rust_core::render::{
-    compute_robust_bbox_for_doc, load_font_bytes, render_file_ex, render_file_with_labels,
-    RenderOutcome,
-};
+use _rust_core::render::{load_font_bytes, render_file_ex, RenderBackend, RenderOutcome};
 use _rust_core::scene_ir::{
-    clear_scene_cache, extract_closed_loops_rs_with_all_opts,
-    query_layouts_paged, QueryPage,
+    clear_scene_cache,
+    QueryPage,
 };
-use _rust_core::svg_labels::export_svg_with_font;
-use _rust_core::symbol_match::match_symbol_file_rs;
-use _rust_core::tiles::{generate_tiles_with_opts_and_layers_rs, parse_gcp_arg, GcpPoint};
-use _rust_core::v7_bridge::{self, finalize_measure_json};
+use _rust_core::tiles::{parse_gcp_arg, GcpPoint};
+use _rust_core::response_envelope::{
+    format_inspect_typed_value, AuditLayoutBody, AuditLayoutBodyOpts,
+    Chain2, EmptyExtra, InspectBody, InspectCliEnvelope,
+    InspectFormatOpts, RenderLabelsExtra,
+    ResponseEnvelope, TypedAgentEnvelope,
+};
 use _rust_core::{
-    attach_frames_to_inspect_obj, build_layer_states, clear_cad_doc_cache, format_inspect_obj_value,
-    inspect_for_output, list_target_layouts_for_all_file,
-    load_cad_doc_cached, load_cad_doc_cached_with_hit, maybe_trim_heap,
-    resolve_measure_layout_with_reason, search_file_rs_filtered_paged, stats_impl_with_all_opts,
-    InspectOutput, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION,
+    build_layer_states, clear_cad_doc_cache, inspect_for_output_with_aliases,
+    list_target_layouts_for_all_file, load_cad_doc_cached, load_cad_doc_cached_with_hit,
+    maybe_trim_heap, resolve_measure_layout_with_reason,
+    InspectOutput, InspectOutputOpts, BUILD_GIT_HEAD, BUILD_ID,
+    BUILD_SRC_HASH, CORE_VERSION,
 };
 use cad_plugin_api::VerbKind;
 use clap::{Args, Parser, Subcommand};
@@ -89,13 +95,23 @@ fn linux_rlimit_as() -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_vm_size_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmSize:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 /// Compute the planned Rayon thread count without spawning any OS threads.
 fn planned_rayon_threads() -> usize {
-    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
-        if let Ok(n) = raw.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
+    if let Some(n) = cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads {
+        if n > 0 {
+            return n;
         }
     }
     let cores = std::thread::available_parallelism().map_or(2, usize::from);
@@ -121,6 +137,23 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         8 * 1024 * 1024
     };
 
+    #[cfg(target_os = "linux")]
+    if let (Some(limit), Some(vm_used)) = (rlimit_as, linux_vm_size_bytes()) {
+        // Spawning a Rayon worker thread needs virtual address space for its stack,
+        // glibc TLS destructor registration (`__cxa_thread_atexit_impl`, which aborts on
+        // ENOMEM), and mimalloc thread-local metadata. Refuse cleanly before `pthread_create`
+        // if remaining virtual address-space headroom is too small.
+        let required_headroom = (stack_bytes as u64).saturating_add(16 * 1024 * 1024);
+        let free_as = limit.saturating_sub(vm_used);
+        if free_as < required_headroom {
+            return Err(format!(
+                "ResourceLimitExceeded: insufficient virtual address-space headroom ({} MiB free, need >= {} MiB) to initialize Rayon worker pool",
+                free_as / (1024 * 1024),
+                required_headroom / (1024 * 1024),
+            ));
+        }
+    }
+
     let build_with = |stack: Option<usize>, force_single: bool| {
         let mut builder = rayon::ThreadPoolBuilder::new()
             .thread_name(|i| format!("cadpeek-rayon-{i}"));
@@ -129,7 +162,7 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
         if force_single {
             builder = builder.num_threads(1);
-        } else if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+        } else if !cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set {
             builder = builder.num_threads(planned_rayon_threads());
         }
         builder.build_global()
@@ -148,23 +181,57 @@ fn configure_global_rayon_pool() -> Result<(), String> {
         }
     }
     _rust_core::cad_trace!("runtime.rayon", "threads" => rayon::current_num_threads(),
-        "explicit" => std::env::var_os("RAYON_NUM_THREADS").is_some());
+        "explicit" => cad_runtime::runtime_config::RuntimeConfig::from_env().rayon_num_threads_is_set);
     Ok(())
 }
-use serde::Serialize;
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::collections::HashSet;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+fn write_bytes_to<W: Write>(mut writer: W, bytes: &[u8]) -> Result<(), String> {
+    match writer.write_all(bytes) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn write_stdout_bytes(bytes: &[u8]) -> Result<(), String> {
+    write_bytes_to(std::io::stdout().lock(), bytes)
+}
+
+fn write_stdout_line(args: std::fmt::Arguments<'_>) {
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_fmt(args).and_then(|()| out.write_all(b"\n")) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "error: stdout write failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Shadow `std::println!` in the CLI binary so piping output to consumers that close
+/// stdout early (e.g. `| head`) exits cleanly on `ErrorKind::BrokenPipe` instead of panicking.
+macro_rules! println {
+    () => {
+        write_stdout_line(format_args!(""))
+    };
+    ($($arg:tt)*) => {
+        write_stdout_line(format_args!($($arg)*))
+    };
+}
+
 const TOP_LONG_ABOUT: &str = "\
 卖鱼佬看图王 (Maiyulao CAD) — Pure-Rust standalone CAD (.dwg/.dxf) engine for humans & AI Agents.
 Zero Python, zero ODA, zero GUI required. Reads binary DWG (AC1009–AC1032) & DXF natively with
 7 orthogonal core primitives (inspect, query, measure, render, audit, diff, annotate),
-deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error), and structured --json.";
+deterministic exit codes (0=ok, 1=runtime/parse error, 2=CLI usage error), and structured --json.
+Desktop viewer: `maiyulao-cad web --open [drawing.dwg]` serves the embedded web viewer and opens it
+in your browser; close that terminal window (or press Ctrl+C) to stop it. Release archives ship a
+double-click launcher for this (see README).";
 
 const AGENT_AFTER_HELP: &str = "\
 AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
@@ -193,9 +260,9 @@ AI AGENT QUICKSTART (7 ORTHOGONAL CORE PRIMITIVES):
   5. audit / diff / annotate — QA audit (with objective hygiene findings), revision diff & review markup:
        maiyulao-cad audit drawing.dwg --json
        maiyulao-cad diff rev1.dwg rev2.dwg -o redline.jpg --json
-       maiyulao-cad annotate --create drawing.json -o plan.dwg --json
        maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"100,200,Check clearance\" --include-audit --json
-       maiyulao-cad mcp   # pure-Rust stdio MCP server (7 core tools by default; --profile full for 15 legacy)
+       maiyulao-cad eval --code \"const d = new cad.Drawing(); d.circle(0, 0, 50); return d.save('disc.dwg');\"
+       maiyulao-cad mcp   # pure-Rust stdio MCP server (exposes embedded JS/TS compiler tool `cad_eval` by default)
 
 CRITICAL RULES FOR AI AGENTS:
   * Always pass --json to get pure machine-readable JSON on stdout (errors go to stderr).
@@ -204,8 +271,8 @@ CRITICAL RULES FOR AI AGENTS:
   * Always check `needs_oda_fallback` in `inspect --json`: if true (3D ACIS solid or proprietary
     custom objects), inform the user that full 3D/proprietary geometry requires AutoCAD/ODA.
   * For VLM context efficiency, keep --max-kb <= 100 and --max-px <= 1200.
-  * Set CADPEEK_SHX_DIR or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
-  * Run `maiyulao-cad schema` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
+  * Set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR) or pass --shx-dir <DIR> to enable native AutoCAD .shx vector fonts.
+  * Run `maiyulao-cad eval --dts` or `maiyulao-cad <SUBCOMMAND> --help` for exact flags and JSON fields.";
 
 #[derive(Parser)]
 #[command(
@@ -300,7 +367,7 @@ struct InspectArgs {
     /// Max items for texts, dims, and callout_clusters in default summary --json mode
     #[arg(long, default_value_t = 80)]
     max_texts: usize,
-    /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB)
+    /// Optional approximate token budget for --json inspect output (prunes lower-priority arrays with retrieval hints; e.g. 5000 targets <= 20 KB; doc_id and degraded_hints are added after pruning and are not counted)
     #[arg(long)]
     budget_tokens: Option<usize>,
     /// Output catalog directory when <PATH> is a directory (default: <PATH>/.cadpeek_catalog)
@@ -330,13 +397,10 @@ struct InspectArgs {
 }
 
 #[derive(Args)]
-struct PdfArgs {
+struct RenderCommonArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Output PDF path (or output directory when --split-frames is set)
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// Layout name ('auto', 'all' for multi-page, 'Model', or PaperSpace name)
+    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
     #[arg(long, default_value = "auto")]
     layout: String,
     /// Disable automatic UCS rotation normalization
@@ -345,51 +409,6 @@ struct PdfArgs {
     /// Color theme: color | dark | bw
     #[arg(long, default_value = "color")]
     theme: String,
-    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-    #[arg(long, allow_hyphen_values = true)]
-    bbox: Option<String>,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
-    /// Overlay CAD world coordinate ruler grid
-    #[arg(long)]
-    grid: bool,
-    /// Optional explicit TTF/TTC/OTF CJK font file path
-    #[arg(long)]
-    font: Option<String>,
-    /// Auto-detect all drawing frames and export per-frame PDFs into -o dir
-    #[arg(long)]
-    split_frames: bool,
-    /// Output machine-readable JSON metadata
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Args)]
-struct SvgArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
-    /// Output SVG file path
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-    #[arg(long, allow_hyphen_values = true)]
-    bbox: Option<String>,
-    /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
-    #[arg(long, allow_hyphen_values = true)]
-    norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
-    /// Max output viewport edge in SVG pixels (8..4096)
-    #[arg(long, default_value_t = 1600)]
-    max_px: u32,
     /// Optional AutoCAD .ctb plot-style file
     #[arg(long)]
     ctb: Option<String>,
@@ -402,8 +421,8 @@ struct SvgArgs {
 struct MeasureArgs {
     /// Path to .dwg or .dxf file
     file: String,
-    /// Measure a native source_ref or a viewport path in paper units
-    #[arg(long, conflicts_with_all = ["instances","loops","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir"])]
+    /// Measure by lineage ID, instance:ID or source_ref (viewport paths use paper units)
+    #[arg(long, conflicts_with_all = ["instances","loops","rooms","line_faces","mixed_faces","layer","block","bbox","norm","unit","scale","csv_dir","xlsx"])]
     source: Option<String>,
     /// Layout name (default: auto)
     #[arg(long, default_value = "auto")]
@@ -426,15 +445,35 @@ struct MeasureArgs {
     /// Extract individual closed planar polygon loops with area_m2 & contained_texts
     #[arg(long)]
     loops: bool,
+    /// Extract semantic enclosed rooms (excluding Axes/grid seams, bridging open doorways) with schedule reconciliation
+    #[arg(long, conflicts_with_all = ["source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
+    rooms: bool,
+    /// Create a new DWG/DXF in millimeters with replayable net areas and source instances.
+    #[arg(long, requires_all = ["rooms", "json"], conflicts_with_all = ["no_vertices", "save_context"])]
+    net_drawing: Option<String>,
+    /// Recompute embedded net areas and verify all recorded output identities and geometry.
+    #[arg(long, requires = "json", conflicts_with_all = [
+        "rooms", "source", "loops", "symbols", "instances", "line_faces", "mixed_faces", "only",
+        "layer", "block", "bbox", "norm", "unit", "scale", "csv_dir", "xlsx", "no_vertices",
+        "layout", "offset", "limit", "context", "save_context", "no_rotate", "gap_tol", "min_area",
+        "include_occluded", "include_nonplot_layers"
+    ])]
+    replay_areas: bool,
+    /// Include the original boundaries, deductions and instance history in a new PDF.
+    #[arg(long, requires = "replay_areas")]
+    evidence_pdf: Option<String>,
+    /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
+    #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
+    symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     line_faces: bool,
     /// Compare current and source-curve faces per local partition. Does not affect quantities.
     #[arg(long, requires = "json", conflicts_with = "instances")]
     mixed_faces: bool,
-    /// Skip area solving. Return grouped blocks or Model lengths for one layout.
-    #[arg(long, value_parser = ["blocks", "lengths"], conflicts_with_all = [
-        "source", "loops", "instances", "line_faces", "mixed_faces", "csv_dir", "gap_tol", "block",
+    /// Return grouped blocks, Model lengths or independent Model layer areas without a whole drawing union.
+    #[arg(long, value_parser = ["blocks", "lengths", "layer-areas"], conflicts_with_all = [
+        "source", "loops", "rooms", "symbols", "instances", "line_faces", "mixed_faces", "csv_dir", "xlsx", "gap_tol", "block",
     ])]
     only: Option<String>,
     /// Minimum polygon area in CAD squared units (when --loops is set)
@@ -461,9 +500,12 @@ struct MeasureArgs {
     /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
     #[arg(long)]
     gap_tol: Option<f64>,
-    /// Optional directory to export blocks.csv & layers.csv
+    /// Export blocks.csv and layers.csv from full statistics for one layout
     #[arg(long)]
     csv_dir: Option<String>,
+    /// Export Summary, Layers, and Blocks Excel workbook (.xlsx) with live formulas from full statistics for one layout
+    #[arg(long)]
+    xlsx: Option<String>,
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -489,23 +531,17 @@ struct RenderArgs {
     /// JSON object mapping CAD layers to named STB styles (PDF plot only)
     #[arg(long,requires_all=["plot","ctb"])]
     stb_layers: Option<String>,
-    /// Path to .dwg or .dxf file
-    file: String,
-    /// Highlight a native entity or viewport path by source_ref in an isolated PNG
+    #[command(flatten)]
+    common: RenderCommonArgs,
+    /// Highlight a lineage ID, instance:ID or native/viewport source_ref in an isolated PNG
     #[arg(long, conflicts_with_all = ["preview","tiles","split_frames","export_cad_dir","grid","ctb","layer","bbox","norm","labels_json"])]
     source: Option<String>,
-    /// Output path (.jpg/.png/.pdf/.svg/.glb, or directory when --split-frames or --tiles is set)
+    /// Output path (.jpg/.png/.pdf/.svg, or directory when --split-frames or --tiles is set)
     #[arg(short = 'o', long = "out")]
     out: String,
     /// Extract the embedded native DWG preview thumbnail (0ms, zero rendering) directly to --out
     #[arg(long)]
     preview: bool,
-    /// Chord tolerance in drawing units when exporting 3D .glb (default: 0.05)
-    #[arg(long)]
-    chord_tol: Option<f64>,
-    /// Layout name ('auto', 'all' for multi-page PDF, 'Model', or PaperSpace name)
-    #[arg(long, default_value = "auto")]
-    layout: String,
     /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
     #[arg(long, allow_hyphen_values = true)]
     bbox: Option<String>,
@@ -515,28 +551,19 @@ struct RenderArgs {
     /// Optional layer filter
     #[arg(long)]
     layer: Vec<String>,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
-    #[arg(long)]
-    ctb: Option<String>,
     /// Overlay CAD world coordinate ruler grid
     #[arg(long)]
     grid: bool,
     /// Optional explicit TTF/TTC/OTF CJK font file path
     #[arg(long)]
     font: Option<String>,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    /// Directory containing AutoCAD .shx fonts (overrides/augments MAIYULAO_SHX_DIR / CADPEEK_SHX_DIR)
     #[arg(long)]
     shx_dir: Option<String>,
     /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
@@ -574,112 +601,227 @@ struct RenderArgs {
     /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
     #[arg(long, allow_hyphen_values = true)]
     gcp: Vec<String>,
+    /// Raster backend: tiny-skia (default) | auto ('vello' requires feature 'vello-experimental')
+    #[arg(long, default_value = "tiny-skia")]
+    renderer: String,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
     #[arg(long)]
     context: Option<String>,
     /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
     #[arg(long)]
     save_context: bool,
+}
+
+// A group of its own, because every option listed in `Commands` enlarges one stack frame, which in
+// an unoptimized build nearly fills the 2 MiB of a test thread.
+#[derive(Args)]
+struct QueryRowArgs {
+    /// With --instances: include referenced block definitions (base_point, attdefs, local entities)
+    #[arg(long)]
+    include_blocks: bool,
+    /// With --json: add the color, linetype and lineweight stored on each object (`own`), before ByLayer and ByBlock are resolved
+    #[arg(long)]
+    include_properties: bool,
+    /// With --json: include raw unstripped `raw_text` on formatted MTEXT, TOLERANCE and ProxyText rows
+    #[arg(long)]
+    include_raw_text: bool,
+}
+
+#[derive(Args)]
+struct ImportPdfArgs {
+    /// Path to source .pdf file
+    file: String,
+    /// Output .dwg or .dxf path (must be a new file)
+    #[arg(short = 'o', long = "out")]
+    out: String,
+    /// 1-based page number to import (conflicts with --layout)
+    #[arg(long, conflicts_with = "layout")]
+    page: Option<usize>,
+    /// Page selector: auto (page 1), "Page N", or N with N >= 1
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Import mode: recover (default: reconstruct dims/dashed/blocks) | visual (raw strokes)
+    #[arg(long, default_value = "recover", value_parser = ["recover", "visual"])]
+    mode: String,
+    /// Scale policy: auto (default), paper, or positive finite ratio
+    #[arg(long, default_value = "auto")]
+    scale: String,
+    /// Curve representation: native (default) | biarc
+    #[arg(long = "curve-mode", default_value = "native", value_parser = ["native", "biarc"])]
+    curve_mode: String,
+    /// Embedded raster image handling: sidecar (default) | skip
+    #[arg(long, default_value = "sidecar", value_parser = ["sidecar", "skip"])]
+    images: String,
+    /// Disable V1 source-identity lineage verification/recovery
+    #[arg(long = "no-source-identity")]
+    no_source_identity: bool,
+    /// Keep recovered dimension primitives separate instead of collapsing
+    #[arg(long = "separate-dimensions")]
+    separate_dimensions: bool,
+    /// Preserve coincident line segments instead of deduplicating
+    #[arg(long = "preserve-coincident-lines")]
+    preserve_coincident_lines: bool,
+    /// Export vector overlays even when the page is raster-only or mostly scanned
+    #[arg(long = "allow-partial-hybrid")]
+    allow_partial_hybrid: bool,
+    /// Write an explicitly empty drawing for a blank source page
+    #[arg(long = "allow-empty-page")]
+    allow_empty_page: bool,
     /// Output machine-readable JSON metadata
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Args)]
-struct CropArgs {
-    /// Path to .dwg or .dxf file
+struct DoctorArgs {
+    /// Read an existing MAIYULAO_TRACE_JSONL timeline without executing recorded actions
+    #[arg(long, value_name = "LOG")]
+    replay: Option<std::path::PathBuf>,
+    /// Select one recorded request
+    #[arg(long, requires = "replay")]
+    trace_id: Option<String>,
+    /// Select events for a recorded entity or placement ID
+    #[arg(long, requires = "replay")]
+    source: Option<String>,
+    /// First matching event (zero based)
+    #[arg(long, requires = "replay")]
+    offset: Option<usize>,
+    /// Maximum events per page (1..1000, default 200)
+    #[arg(long, requires = "replay")]
+    limit: Option<usize>,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct QueryArgs {
+    /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
+    #[arg(value_name = "PATH")]
     file: String,
-    /// Output JPEG path (or output directory when --split-frames is set)
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
+    /// Emit the Model PDF instance index, optionally filtered by --source INSTANCE_ID
+    #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes","no_rotate","regex","group_by","count_only","dependencies","suggest_links","include_hidden","include_occluded","context","save_context","allow_scale","allow_mirror","min_score","limit","offset"])]
+    origin_index: bool,
+    /// Match saved PDF origins in a returned DWG/DXF against the original index
+    #[arg(long, requires = "origin_index", value_name = "DWG_OR_DXF")]
+    returned: Option<String>,
+    /// Select by handle, lineage ID, source_ref or instance:ID from --origin-index
+    #[arg(long, conflicts_with_all = ["text","instances","include_blocks","include_properties","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
+    source: Option<String>,
+    /// Layout name (default: auto)
+    #[arg(long, default_value = "auto")]
+    layout: String,
+    /// Disable automatic UCS rotation normalization
+    #[arg(long)]
+    no_rotate: bool,
+    /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
     #[arg(long, allow_hyphen_values = true)]
     bbox: Option<String>,
     /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
     #[arg(long, allow_hyphen_values = true)]
     norm: Option<String>,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
+    /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
     #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
-    /// Max output edge in pixels (8..4096)
-    #[arg(long, default_value_t = 1200)]
-    max_px: u32,
-    /// Target max JPEG size in KB (use <=100 for VLM context windows)
-    #[arg(long, default_value_t = 100)]
-    max_kb: usize,
-    /// Optional AutoCAD .ctb plot-style file
+    layer: Vec<String>,
+    /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
+    #[arg(long = "type")]
+    entity_type: Vec<String>,
+    /// Filter entities or block instances by block name
     #[arg(long)]
-    ctb: Option<String>,
-    /// Overlay CAD world coordinate ruler grid
+    block: Option<String>,
+    /// Include full vertex coordinates on each returned entity
     #[arg(long)]
-    grid: bool,
-    /// Optional explicit TTF/TTC/OTF CJK font file path
+    include_points: bool,
+    /// Include entities occluded behind higher-draw-order WIPEOUT masks
     #[arg(long)]
-    font: Option<String>,
-    /// Auto-detect all drawing frames and export one clean JPEG per frame into -o dir
+    include_occluded: bool,
+    /// Include entities on frozen, turned-off, or viewport-frozen layers
     #[arg(long)]
-    split_frames: bool,
-    /// Directory containing AutoCAD .shx fonts (overrides/augments CADPEEK_SHX_DIR)
+    include_hidden: bool,
+    /// Text substring or regex pattern to search (file or catalog directory)
     #[arg(long)]
-    shx_dir: Option<String>,
-    /// Export grounded pixel/world bounding boxes for visible text/labels to JSON
+    text: Option<String>,
+    /// Interpret --text pattern as a regular expression
     #[arg(long)]
-    labels_json: Option<String>,
-    /// Output machine-readable JSON metadata
+    regex: bool,
+    /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
+    #[arg(long)]
+    instances: bool,
+    #[command(flatten)]
+    rows: QueryRowArgs,
+    /// Count all matches before pagination without returning rows
+    #[arg(long)]
+    count_only: bool,
+    /// Count by layer, type or block_name (implies --count-only)
+    #[arg(long)]
+    group_by: Option<String>,
+    /// Preview a possible width binding for a Model linear dimension handle
+    #[arg(long)]
+    suggest_links: Option<String>,
+    /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
+    #[arg(long, conflicts_with = "suggest_links")]
+    dependencies: Option<String>,
+    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
+    #[arg(long, allow_hyphen_values = true)]
+    like_bbox: Option<String>,
+    /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
+    #[arg(long, default_value_t = 0.85)]
+    min_score: f64,
+    /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
+    #[arg(long)]
+    allow_scale: bool,
+    /// Allow mirrored copies when matching --like-bbox
+    #[arg(long)]
+    allow_mirror: bool,
+    /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
+    #[arg(long)]
+    with_axes: bool,
+    /// Zero-based cursor offset for pagination
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum number of items to return (0 = unlimited for geometry/instances)
+    #[arg(long, default_value_t = 200)]
+    limit: usize,
+    /// Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if drawing changed between pages
+    #[arg(long)]
+    snapshot_version: Option<String>,
+    /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
+    #[arg(long)]
+    context: Option<String>,
+    /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
+    #[arg(long)]
+    save_context: bool,
+    /// Output machine-readable JSON
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Args)]
-struct TileArgs {
-    /// Path to .dwg or .dxf file
-    file: String,
-    /// Output directory for tile pyramid, tilemap.json & index.html
-    #[arg(short = 'o', long = "out")]
-    out: String,
-    /// Layout name (default: auto)
-    #[arg(long, default_value = "auto")]
-    layout: String,
-    /// Disable automatic UCS rotation normalization
-    #[arg(long)]
-    no_rotate: bool,
-    /// Color theme: color | dark | bw
-    #[arg(long, default_value = "color")]
-    theme: String,
-    /// Minimum zoom level (inclusive)
+struct WebArgs {
+    /// Optional .dwg or .dxf file to open immediately in the web viewer
+    file: Option<String>,
+    /// Bind host address for the embedded web server
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// Bind TCP port (0 selects an available ephemeral port)
     #[arg(long, default_value_t = 0)]
-    min_zoom: u32,
-    /// Maximum zoom level (inclusive; auto-capped safely at 4096 total tiles)
-    #[arg(long, default_value_t = 4)]
-    max_zoom: u32,
-    /// Tile width/height in pixels (typically 256 or 512)
-    #[arg(long, default_value_t = 256)]
-    tile_size: u32,
-    /// Tile output format: png (transparent for geo overlays) | jpg | geojson
-    #[arg(long, default_value = "png")]
-    format: String,
-    /// Optional EPSG code override (e.g. 4490, 4326, 3857, 3301, 27700, 4525..4554)
+    port: u16,
+    /// Open the viewer URL automatically in the default browser
     #[arg(long)]
-    epsg: Option<u32>,
-    /// Ground Control Point 'cad_x,cad_y,lon,lat' (repeat >=2x to georeference unprojected CAD onto satellite maps)
-    #[arg(long, allow_hyphen_values = true)]
-    gcp: Vec<String>,
-    /// Optional AutoCAD .ctb plot-style file
+    open: bool,
+    /// Disable opening the browser automatically
     #[arg(long)]
-    ctb: Option<String>,
-    /// Optional explicit TTF/TTC/OTF CJK font file path
+    no_open: bool,
+    /// Optional directory containing built web UI assets
     #[arg(long)]
-    font: Option<String>,
-    /// Directory containing AutoCAD .shx fonts
+    ui_dir: Option<String>,
+    /// Optional directory of sample CAD drawings
     #[arg(long)]
-    shx_dir: Option<String>,
-    /// Output machine-readable JSON summary
+    samples_dir: Option<String>,
+    /// Enable frontend dev-server proxy mode
+    #[arg(long)]
+    dev_proxy: bool,
+    /// Output machine-readable JSON
     #[arg(long)]
     json: bool,
 }
@@ -690,13 +832,11 @@ enum Commands {
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad doctor --json
+  MAIYULAO_TRACE_JSONL=run.jsonl maiyulao-cad measure drawing.dwg --json
+  maiyulao-cad doctor --replay run.jsonl --json
 JSON OUTPUT:
-  { ok, version, runtime, python_required, oda_required, engines, cjk_font_detected }")]
-    Doctor {
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+  { ok, version, build_id, git_head, src_hash, runtime, rayon_threads, allocator, python_required, oda_required, engines, cjk_font_detected, identity_fastpath, cache_budgets, xref_policy, mcp, ablation, fonts }")]
+    Doctor(DoctorArgs),
     /// Inspect CAD file (structure, title_block, tables, frames) OR batch-index a directory into a catalog
     #[command(after_long_help = "\
 EXAMPLES:
@@ -709,34 +849,6 @@ AI AGENT NOTES:
   dims, geodata (AcDbGeoData EPSG), xref_status, bbox, and needs_oda_fallback.
   On a directory, routes to parallel batch catalog indexing (default -o <dir>/.cadpeek_catalog).")]
     Inspect(Box<InspectArgs>),
-    /// Search text, MTEXT, MULTILEADER, DIMENSION, tables & design notes with CAD coordinates
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad search drawing.dwg \"TITLE\" --json
-  maiyulao-cad search drawing.dwg \"M10|DN100|DOOR\" --regex --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad query drawing.dwg --text ...`!")]
-    Search {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Substring (case-insensitive) or regex pattern (with --regex)
-        pattern: String,
-        /// Interpret PATTERN as a regular expression
-        #[arg(long)]
-        regex: bool,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Maximum number of hits to return
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
     /// Unified search & spatial RTree query (text/regex search, geometry filtering, or --instances)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -747,142 +859,24 @@ EXAMPLES:
   maiyulao-cad query drawing.dwg --instances --layer A-DOOR --json
 AI AGENT NOTES:
   * Pass --text <pattern> on a file to search texts/tables/notes with suggested_bbox, or on a
-    directory/catalog to search across all indexed drawings.
+    directory/catalog to search across indexed drawings. A named layout searches source drawings
+    instead of the folder's index. Standalone catalog indexes accept only auto; use layout all on
+    individual drawings, not directory text search.
   * Pass --instances to expand INSERT/MINSERT block instances and ATTRIBs.
   * Otherwise queries the normalized 2D scene IR using an R*-Tree spatial index.")]
-    Query {
-        /// Path to .dwg/.dxf file (or catalog/drawing directory when --text is set)
-        #[arg(value_name = "PATH")]
-        file: String,
-        /// List native instances by hex handle or resolve a native or viewport source_ref
-        #[arg(long, conflicts_with_all = ["text","instances","block","like_bbox","layer","entity_type","bbox","norm","include_points","with_axes"])]
-        source: Option<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Normalized bbox in [0..1]: u0,v0,u1,v1 (e.g. 0.2,0.1,0.6,0.5)
-        #[arg(long, allow_hyphen_values = true)]
-        norm: Option<String>,
-        /// Comma-separated layer filter (e.g. A-WALL,A-DOOR)
-        #[arg(long)]
-        layer: Vec<String>,
-        /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
-        #[arg(long = "type")]
-        entity_type: Vec<String>,
-        /// Filter entities or block instances by block name
-        #[arg(long)]
-        block: Option<String>,
-        /// Include full vertex coordinates on each returned entity
-        #[arg(long)]
-        include_points: bool,
-        /// Include entities occluded behind higher-draw-order WIPEOUT masks
-        #[arg(long)]
-        include_occluded: bool,
-        /// Text substring or regex pattern to search (file or catalog directory)
-        #[arg(long)]
-        text: Option<String>,
-        /// Interpret --text pattern as a regular expression
-        #[arg(long)]
-        regex: bool,
-        /// Expand INSERT/MINSERT block instances with coordinates, rotation, scale & ATTRIBs
-        #[arg(long)]
-        instances: bool,
-        /// Count all matches before pagination without returning rows
-        #[arg(long)]
-        count_only: bool,
-        /// Count by layer, type or block_name (implies --count-only)
-        #[arg(long)]
-        group_by: Option<String>,
-        /// Preview a possible width binding for a Model linear dimension handle
-        #[arg(long)]
-        suggest_links: Option<String>,
-        /// Inspect incoming and outgoing native links for a Model entity handle
-        #[arg(long, conflicts_with = "suggest_links")]
-        dependencies: Option<String>,
-        /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
-        #[arg(long, allow_hyphen_values = true)]
-        like_bbox: Option<String>,
-        /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)
-        #[arg(long, default_value_t = 0.85)]
-        min_score: f64,
-        /// Allow scaled copies (0.25x..4.0x) when matching --like-bbox
-        #[arg(long)]
-        allow_scale: bool,
-        /// Allow mirrored copies when matching --like-bbox
-        #[arg(long)]
-        allow_mirror: bool,
-        /// Automatically attach human-readable structural axis grid coordinates (e.g. "2-3轴交B-C轴") to every result
-        #[arg(long)]
-        with_axes: bool,
-        /// Zero-based cursor offset for pagination
-        #[arg(long, default_value_t = 0)]
-        offset: usize,
-        /// Maximum number of items to return (0 = unlimited for geometry/instances)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Optional snapshot_version token from a previous page; fails with INPUT_CHANGED if drawing changed between pages
-        #[arg(long)]
-        snapshot_version: Option<String>,
-        /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
-        #[arg(long)]
-        context: Option<String>,
-        /// Atomically merge and persist answered --context fields into <drawing_dir>/.maiyulao-context.toml
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Legacy alias for `query --like-bbox`: find all rotated/mirrored/scaled copies of an exploded symbol
-    #[command(hide = true, name = "match-symbol")]
-    MatchSymbol {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Example symbol bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        sample_bbox: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Comma-separated layer filter
-        #[arg(long)]
-        layer: Vec<String>,
-        /// Minimum geometric similarity score in [0..1] (default: 0.85)
-        #[arg(long, default_value_t = 0.85)]
-        min_score: f64,
-        /// Allow scaled copies (0.25x..4.0x)
-        #[arg(long)]
-        allow_scale: bool,
-        /// Allow mirrored copies
-        #[arg(long)]
-        allow_mirror: bool,
-        /// Maximum matches to return (0 = unlimited)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+    Query(QueryArgs),
     /// Unified engineering takeoff: BOM stats, per-layer lengths/areas (--csv-dir), --instances, or --loops
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad measure drawing.dwg --json
   maiyulao-cad measure drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
   maiyulao-cad measure drawing.dwg --only lengths --layout Model --json
+  maiyulao-cad measure drawing.dwg --only layer-areas --layout Model --json
   maiyulao-cad measure drawing.dwg --only blocks --json
   maiyulao-cad measure drawing.dwg --loops --layer A-AREA --min-area 10.0 --json
   maiyulao-cad measure drawing.dwg --instances --block DOOR --json
 AI AGENT NOTES:
-  * Default: computes block BOM counts and per-layer lengths/closed areas (optional --csv-dir).
+  * Default: computes block BOM counts and per-layer lengths/closed areas across ALL visible closed loops (including grids/frames; pass --rooms for room-only architectural areas).
   * With --loops: extracts individual closed planar polygon loops with area_m2 and contained_texts.
   * With --instances: emits per-INSERT/MINSERT coordinates, rotation, scale, handle & ATTRIBs.")]
     Measure(Box<MeasureArgs>),
@@ -894,148 +888,28 @@ EXAMPLES:
   maiyulao-cad render drawing.dwg -o drawing.pdf --layout all --json
   maiyulao-cad render drawing.dwg -o drawing.svg --theme dark --json
   maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --json
+  maiyulao-cad render multi.dwg -o ./frames_dir --split-frames --format pdf --json
   maiyulao-cad render map.dwg -o ./tiles --tiles --min-zoom 0 --max-zoom 4 --json
 AI AGENT NOTES:
-  Routes automatically by --tiles or -o file extension:
+  Routes automatically by --tiles, --split-frames, or -o file extension:
     * --tiles        -> Slippy XYZ or Deep-Zoom tile pyramid + tilemap.json + Leaflet viewer
-    * -o *.pdf       -> searchable vector PDF (supports --layout all & --split-frames)
+    * --split-frames -> -o is ALWAYS an output directory; use --format jpg (default), png, or pdf (writes per-frame PDFs + <out>/frames_all.pdf)
+    * -o *.pdf       -> searchable vector PDF (supports --layout all)
     * -o *.svg       -> layer-grouped vector SVG
-    * -o *.jpg/.png  -> VLM-optimized raster crop (or per-frame JPEGs when --split-frames)")]
+    * -o *.jpg/.png  -> VLM-optimized raster crop
+  For vector PDF -> DWG/DXF import, use `maiyulao-cad import-pdf <in.pdf> -o <out.dwg|dxf>`.")]
     Render(Box<RenderArgs>),
-    /// Extract closed planar polygon loops with exact area, $INSUNITS m2 conversion & contained text
-    #[command(hide = true, after_long_help = "\
+    /// Import one whole vector PDF page into an editable .dwg or .dxf (defaults: --mode recover, useSourceIdentity=true)
+    #[command(name = "import-pdf", after_long_help = "\
 EXAMPLES:
-  maiyulao-cad loops drawing.dwg --layer A-WALL --min-area 10.0 --json
-  maiyulao-cad loops drawing.dwg --bbox 0,0,1000,1000 --no-vertices --json
+  maiyulao-cad import-pdf sheet.pdf -o recovered.dwg --json
+  maiyulao-cad import-pdf sheet.pdf -o page2.dwg --page 2 --mode visual --json
+  maiyulao-cad import-pdf sheet.pdf -o out.dxf --scale paper --no-source-identity --json
 AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad measure drawing.dwg --loops`!")]
-    Loops {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Comma-separated layer filter (e.g. A-WALL,A-AREA)
-        #[arg(long)]
-        layer: Vec<String>,
-        /// Optional CAD world bbox: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Minimum polygon area in CAD squared units
-        #[arg(long, default_value_t = 0.0)]
-        min_area: f64,
-        /// Omit polygon vertex coordinates from output
-        #[arg(long)]
-        no_vertices: bool,
-        /// Optional endpoint snapping tolerance in CAD world units to close small open-segment drafting gaps
-        #[arg(long)]
-        gap_tol: Option<f64>,
-        /// Maximum number of loops to return (0 = unlimited)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Render full drawing, cropped region (--bbox/--norm), or split frames (--split-frames) to JPEG
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad crop drawing.dwg -o full.jpg --grid --max-px 1200 --max-kb 100
-  maiyulao-cad crop drawing.dwg -o detail.jpg --bbox -1660,-560,-460,-100 --labels-json labels.json --json
-  maiyulao-cad crop drawing.dwg -o center.jpg --norm 0.35,0.35,0.65,0.65 --max-kb 100
-  maiyulao-cad crop multi.dwg -o ./frames_dir --split-frames --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad render`!")]
-    Crop(Box<CropArgs>),
-    /// Export pure-Rust vector PDF (supports --layout all, --split-frames & CJK font subsetting)
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad pdf drawing.dwg -o drawing.pdf --layout all --json
-  maiyulao-cad pdf multi.dwg -o ./frames_pdf --split-frames --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.pdf`!")]
-    Pdf(Box<PdfArgs>),
-    /// Detect multi-frame drawing sheets and optionally batch-export JPGs / multi-page PDF
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad frames drawing.dwg --json
-  maiyulao-cad frames drawing.dwg --export-dir ./sheets --export-pdf sheets.pdf --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad inspect` (frames summary) or `maiyulao-cad render --split-frames`!")]
-    Frames {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional directory to export one JPEG per detected frame
-        #[arg(long)]
-        export_dir: Option<String>,
-        /// Optional path to export a multi-page vector PDF (one page per frame)
-        #[arg(long)]
-        export_pdf: Option<String>,
-        /// Optional directory to physically split detected frames into standalone .dwg or .dxf files
-        #[arg(long)]
-        export_cad_dir: Option<String>,
-        /// Format for --export-cad-dir: dwg (native binary) | dxf
-        #[arg(long, default_value = "dwg")]
-        cad_format: String,
-        /// Color theme: color | dark | bw
-        #[arg(long, default_value = "color")]
-        theme: String,
-        /// Max edge in pixels for exported frame JPEGs
-        #[arg(long, default_value_t = 980)]
-        max_px: u32,
-        /// Target max KB for exported frame JPEGs
-        #[arg(long, default_value_t = 98)]
-        max_kb: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Compute block BOM counts, per-layer lengths & closed areas, or per-INSERT/MINSERT instances
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad stats drawing.dwg --json
-  maiyulao-cad stats drawing.dwg --layer A-WALL --csv-dir ./bom_csv --json
-  maiyulao-cad stats drawing.dwg --instances --layer A-DOOR --json")]
-    Stats {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Filter statistics or instances to a specific layer name
-        #[arg(long)]
-        layer: Option<String>,
-        /// Optional CAD world bbox filter: xmin,ymin,xmax,ymax (negative values supported)
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: Option<String>,
-        /// Emit full per-INSERT/MINSERT coordinates, rotation, scale, layer, handle & attributes
-        #[arg(long)]
-        instances: bool,
-        /// Filter --instances output by block name substring
-        #[arg(long)]
-        block: Option<String>,
-        /// Maximum number of block instances to return when --instances is set (0 = unlimited)
-        #[arg(long, default_value_t = 500)]
-        limit: usize,
-        /// Optional directory to export BOM & layer length CSV tables
-        #[arg(long)]
-        csv_dir: Option<String>,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
+  * Matches JS `cad.importPdf(pdfPath, outPath, opts)` and Python `cadpeek.import_pdf(pdf_path, out_path, **opts)` identically.
+  * Defaults to `--mode recover` and `useSourceIdentity=true`; pass `--mode visual` for raw unrecovered strokes or `--no-source-identity` to skip V1 lineage verification.
+  * Imports one whole page per drawing (`--page N` or `--layout \"Page N\"`); refuses `--layout all`.")]
+    ImportPdf(Box<ImportPdfArgs>),
     /// Unified engineering QA audit (with objective hygiene findings)
     #[command(after_long_help = "\
 EXAMPLES:
@@ -1065,6 +939,9 @@ AI AGENT NOTES:
         /// Report LINE-only faces before gap repair, hole deduction and area filters.
         #[arg(long, requires = "json")]
         line_faces: bool,
+        /// Check Autodesk DXF/DWG specification invariants (HATCH 453/SplineEdge, APPID, symbol names, MTEXT/ELLIPSE/SPLINE, orphan dictionaries)
+        #[arg(long)]
+        spec: bool,
         /// Audit rule domain profile: core | auto | aec | mcad
         #[arg(long, default_value = "core", value_parser = ["core", "auto", "aec", "mcad"])]
         domain: String,
@@ -1074,9 +951,6 @@ AI AGENT NOTES:
         /// External AutoCAD .las layer-state file to validate drawing layer properties against
         #[arg(long)]
         layer_state: Option<String>,
-        /// Read-only step-budgeted AutoLISP probe expression (e.g. '(sslength (ssget "X"))')
-        #[arg(long)]
-        lisp: Option<String>,
         /// Optional AutoCAD/ZWCAD plugin (.arx/.dbx/.dll/.vlx/.fas/.lsp) to stage or execute headlessly via MAIYULAO_ACCORE_BIN
         #[arg(long)]
         accore_plugin: Option<String>,
@@ -1086,6 +960,15 @@ AI AGENT NOTES:
         /// Optional endpoint snapping tolerance in CAD world units to close small drafting gaps
         #[arg(long)]
         gap_tol: Option<f64>,
+        /// Recursively scan subdirectories in directory mode (default: true; ignored for .dst sheet sets)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
+        recursive: bool,
+        /// Disable recursive subdirectory scanning in directory mode
+        #[arg(long)]
+        no_recursive: bool,
+        /// Optional max number of drawings to check in directory or .dst mode
+        #[arg(long)]
+        max_files: Option<usize>,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -1146,91 +1029,16 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
-    /// Generate multi-zoom Slippy XYZ or Deep-Zoom tile pyramid + self-contained Leaflet viewer
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad tile shanghai.dwg -o ./tiles_sh --min-zoom 0 --max-zoom 4 --format png --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad render map.dwg -o ./tiles --tiles`!")]
-    Tile(Box<TileArgs>),
-    /// Batch-inspect a folder of DWG/DXF drawings in parallel and build a searchable catalog
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad batch ./project_drawings -o ./catalog --recursive --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad inspect ./project_drawings -o ./catalog`!")]
-    Batch {
-        /// Input directory containing .dwg / .dxf files
-        input_dir: String,
-        /// Output catalog directory
-        #[arg(short = 'o', long = "out")]
-        out: String,
-        /// Recursively scan subdirectories (default: true; pass --no-recursive to disable)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::SetTrue)]
-        recursive: bool,
-        /// Disable recursive subdirectory scanning
-        #[arg(long)]
-        no_recursive: bool,
-        /// Layout name per drawing (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional max number of files to process
-        #[arg(long)]
-        max_files: Option<usize>,
-        /// Output machine-readable JSON summary
-        #[arg(long)]
-        json: bool,
-    },
-    /// Search across a batch-indexed CAD catalog directory (title blocks, tables, notes, texts)
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad catalog-search ./catalog \"TITLE\" --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad query ./catalog --text \"TITLE\"`!")]
-    CatalogSearch {
-        /// Catalog directory previously generated by `maiyulao-cad batch`
-        catalog_dir: String,
-        /// Substring (case-insensitive) or regex pattern (with --regex)
-        query: String,
-        /// Interpret QUERY as a regular expression
-        #[arg(long)]
-        regex: bool,
-        /// Maximum number of matching drawings to return
-        #[arg(long, default_value_t = 50)]
-        limit: usize,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Machine-readable command & parameter schema introspection for AI Agents
-    #[command(after_long_help = "\
-EXAMPLES:
-  maiyulao-cad schema
-  maiyulao-cad schema render")]
-    Schema {
-        /// Optional subcommand name (core primitive or legacy alias)
-        command: Option<String>,
-        /// Compatibility flag (schema always outputs JSON)
-        #[arg(long)]
-        json: bool,
-    },
-    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (7 core tools by default; --profile full for 15 legacy tools)
+    /// Start native pure-Rust JSON-RPC 2.0 stdio MCP Server (exposes embedded JS/TS compiler tool `cad_eval` by default)
     #[command(after_long_help = "\
 EXAMPLES:
   maiyulao-cad mcp
-  maiyulao-cad mcp --profile full
+  maiyulao-cad mcp --workspace ./drawings
 AI AGENT NOTES:
   Speaks newline-delimited JSON-RPC 2.0 or Content-Length LSP framing over stdin/stdout
-  (protocolVersion 2024-11-05). Default `core` profile exposes 7 orthogonal tools:
-  cad_inspect, cad_query, cad_measure, cad_render, cad_audit, cad_diff, cad_annotate.
-  All 15 legacy tool names remain callable regardless of profile.")]
+  (protocolVersion 2024-11-05 / 2025-06-18 / 2025-11-25). Exposes the embedded Rust
+  JS/TS CAD compiler tool `cad_eval` by default.")]
     Mcp {
-        /// MCP tool exposure profile: core | full | aec | mcad | extended
-        #[arg(long, default_value = "core", value_parser = ["core", "full", "aec", "mcad", "extended"])]
-        profile: String,
         /// Optional workspace root directory permitted for MCP disk output paths
         #[arg(long)]
         workspace: Option<String>,
@@ -1238,141 +1046,52 @@ AI AGENT NOTES:
         #[arg(long)]
         allow_external_output: bool,
     },
-    /// [AEC Domain] Extract structural axis grid (1..N, A..Z) and optionally locate a CAD point
-    #[command(hide = true, name = "axes")]
-    Axes {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Optional CAD point "x,y" to locate on the extracted axis grid
-        #[arg(long, allow_hyphen_values = true)]
-        locate: Option<String>,
-        /// Project context JSON string or .toml/.json file path
-        #[arg(long)]
-        context: Option<String>,
-        /// Persist effective project context into .maiyulao-context.toml beside target drawing
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// [AEC Domain] Reconcile door/window/equipment schedules against plan occurrences
-    #[command(hide = true, name = "cross-check")]
-    CrossCheck {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Project context JSON string or .toml/.json file path
-        #[arg(long)]
-        context: Option<String>,
-        /// Persist effective project context into .maiyulao-context.toml beside target drawing
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// [AEC Domain] Align 2..N discipline drawings by shared axis grid and detect spatial clashes
-    #[command(hide = true, name = "overlay-check")]
-    OverlayCheck {
-        /// Two or more .dwg/.dxf files (first file is master reference frame)
-        #[arg(required = true, num_args = 2..)]
-        files: Vec<String>,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Comma-separated layer filter for base drawing (first file)
-        #[arg(long)]
-        base_layer: Vec<String>,
-        /// Comma-separated layer filter for secondary drawings
-        #[arg(long)]
-        other_layer: Vec<String>,
-        /// Spatial clash tolerance in base CAD units
-        #[arg(long, default_value_t = 0.0)]
-        clash_tol: f64,
-        /// Max clash items to return (0 = default 500)
-        #[arg(long, default_value_t = 200)]
-        limit: usize,
-        /// Project context JSON string or .toml/.json file path
-        #[arg(long)]
-        context: Option<String>,
-        /// Persist effective project context into .maiyulao-context.toml beside target drawing
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// [MCAD Domain] Extract GD&T frames, ISO 286 tolerance bands/fits, threads, chamfers & roughness
-    #[command(hide = true, name = "pmi")]
-    Pmi {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Project context JSON string or .toml/.json file path
-        #[arg(long)]
-        context: Option<String>,
-        /// Persist effective project context into .maiyulao-context.toml beside target drawing
-        #[arg(long)]
-        save_context: bool,
-        /// Output machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export pure-Rust layer-grouped vector SVG (supports --bbox/--norm, themes & .ctb)
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad svg drawing.dwg -o drawing.svg --json
-AI AGENT NOTES:
-  Legacy alias; prefer `maiyulao-cad render drawing.dwg -o drawing.svg`!")]
-    Svg(Box<SvgArgs>),
-    /// Report objective CAD drawing engineering hygiene findings and advisories
-    #[command(hide = true, after_long_help = "\
-EXAMPLES:
-  maiyulao-cad health drawing.dwg --json
-AI AGENT NOTES:
-  Legacy alias; health is automatically embedded in `maiyulao-cad audit --json`!")]
-    Health {
-        /// Path to .dwg or .dxf file
-        file: String,
-        /// Layout name (default: auto)
-        #[arg(long, default_value = "auto")]
-        layout: String,
-        /// Disable automatic UCS rotation normalization
-        #[arg(long)]
-        no_rotate: bool,
-        /// Output machine-readable JSON health report
-        #[arg(long)]
-        json: bool,
-    },
-    /// Create CAD geometry, edit Model entities or add review notes to a copy
+    /// Execute JavaScript/TypeScript in-process against the pure-Rust CAD compiler & geometry coach
     #[command(after_long_help = "\
 EXAMPLES:
-  maiyulao-cad annotate --create drawing.json -o plan.dwg --json
-  maiyulao-cad annotate plan.dwg --edit moves.json -o moved.dwg --json
+  maiyulao-cad eval --dts
+  maiyulao-cad eval --code \"const d = new cad.Drawing(); d.circle(0, 0, 50); d.save('disc.dxf'); return d.save('disc.dwg');\"
+  maiyulao-cad eval --file draw.js --workspace out
+AI AGENT NOTES:
+  * save() writes the whole drawing. Call it again on the same object for another file or format.
+  * Output files must be new. If the path exists, call save() again with a new path; do not delete the old file.
+  * If save() reports invalid content, correct the script and draw the drawing again.
+  * Call toSpec() before the first save().
+  * If a documented method is missing, run 'type -a maiyulao-cad' (Windows: 'where.exe maiyulao-cad') and check --version of each copy.")]
+    Eval {
+        /// Optional '-' to read JavaScript/TypeScript source from stdin
+        input: Option<String>,
+        /// Inline JavaScript/TypeScript source to execute
+        #[arg(long)]
+        code: Option<String>,
+        /// Path to a .js/.ts script file to execute
+        #[arg(long)]
+        file: Option<String>,
+        /// Print built-in compiler.d.ts API declaration to stdout and exit 0
+        #[arg(long)]
+        dts: bool,
+        /// Base directory for resolving relative drawing paths
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Deterministic VM instruction budget (default: 5_000_000)
+        #[arg(long, default_value_t = 5_000_000)]
+        max_instructions: usize,
+        /// Open DrawingDoc total byte budget (default: 256 MiB, max: 1 GiB)
+        #[arg(long, default_value_t = cad_runtime::runtime_config::DEFAULT_MAX_OPEN_DOC_BYTES)]
+        max_open_bytes: u64,
+        /// Output machine-readable JSON (eval always emits JSON when executing scripts)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add review notes or XREF overlay annotations to a copy (use `eval` for JS/TS drawing & editing)
+    #[command(after_long_help = "\
+EXAMPLES:
   maiyulao-cad annotate drawing.dwg -o reviewed.dxf --note \"1200,850,Check beam depth, verify stirrups\" --json
   maiyulao-cad annotate drawing.dwg -o reviewed.dwg --notes-json notes.json --include-audit --json
+  maiyulao-cad annotate drawing.dwg -o review_overlay.dwg --overlay --note \"1200,850,Check beam depth\" --json
 AI AGENT NOTES:
-  * --create takes JSON, see maiyulao-cad schema annotate for drawing_schema. The output must be new.
+  * For creating or editing CAD geometry, use `maiyulao-cad eval` (see `maiyulao-cad eval --dts`).
+  * --overlay creates a lightweight standalone XREF Overlay (.dwg/.dxf) referencing the untouched source file.
   * Supports both .dxf and .dwg output paths (via DxfWriter / DwgWriter).
   * Strictly refuses to overwrite the input CAD file (must specify a distinct -o .dxf/.dwg path).
   * --note is repeatable; parses the first 2 commas (`x,y,message`) so messages can contain commas.
@@ -1380,11 +1099,14 @@ AI AGENT NOTES:
     Annotate {
         /// Path to source .dwg or .dxf file
         file: Option<String>,
-        /// Create an editable Model drawing from JSON (units, layers, blocks, entities). Use - for stdin.
-        #[arg(long, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        /// Legacy hidden JSON drawing creation flag (use `maiyulao-cad eval` instead).
+        #[arg(long, hide = true, conflicts_with_all = ["file", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "overlay", "context", "save_context"])]
         create: Option<String>,
-        /// Apply a JSON transaction to Model entities. Use - for stdin. See schema annotate.
-        #[arg(long, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "allow_lossy_dwg", "strict_lossless", "context", "save_context"])]
+        /// Legacy hidden target DWG/DXF format version for --create.
+        #[arg(long = "dwg-version", hide = true, requires = "create")]
+        dwg_version: Option<String>,
+        /// Legacy hidden JSON transaction editing flag (use `maiyulao-cad eval` instead).
+        #[arg(long, hide = true, requires = "file", conflicts_with_all = ["create", "note", "notes_json", "include_audit", "layer", "layout", "no_rotate", "overlay", "context", "save_context"])]
         edit: Option<String>,
         /// Output .dxf or .dwg file path (must differ from input file)
         #[arg(short = 'o', long = "out")]
@@ -1407,12 +1129,15 @@ AI AGENT NOTES:
         /// Disable automatic UCS rotation normalization
         #[arg(long)]
         no_rotate: bool,
-        /// Explicitly allow lossy DWG version upgrade or stripping non-encodable custom records when writing .dwg
-        #[arg(long)]
+        /// Explicitly allow lossy DWG/DXF writeback (version upgrade or omitting/substituting unsupported custom/proxy records)
+        #[arg(long, alias = "allow-lossy")]
         allow_lossy_dwg: bool,
         /// Refuse publishing output (.dxf or .dwg) if readback detects any metadata, XDATA, handle, custom-record, or version loss
         #[arg(long)]
         strict_lossless: bool,
+        /// Emit a lightweight non-destructive XREF Overlay drawing referencing the untouched source file
+        #[arg(long, alias = "xref-overlay")]
+        overlay: bool,
         /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)
         #[arg(long)]
         context: Option<String>,
@@ -1423,60 +1148,21 @@ AI AGENT NOTES:
         #[arg(long)]
         json: bool,
     },
+    /// Launch the embedded local CAD web viewer and editor server
+    Web(Box<WebArgs>),
 }
 
-fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), String> {
-    let parts: Vec<&str> = s.split(',').map(|x| x.trim()).collect();
-    if parts.len() != 4 {
-        return Err(format!("Expected 4 comma-separated numbers, got: '{s}'"));
-    }
-    let x0: f64 = parts[0].parse().map_err(|_| format!("Invalid float: {}", parts[0]))?;
-    let y0: f64 = parts[1].parse().map_err(|_| format!("Invalid float: {}", parts[1]))?;
-    let x1: f64 = parts[2].parse().map_err(|_| format!("Invalid float: {}", parts[2]))?;
-    let y1: f64 = parts[3].parse().map_err(|_| format!("Invalid float: {}", parts[3]))?;
-    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return Err("BBox coordinates must be finite".to_string());
-    }
-    Ok((x0, y0, x1, y1))
+fn parse_bbox4(s: &str) -> Result<(f64, f64, f64, f64), CadError> {
+    command_dispatch::parse_bbox4_str(s)
 }
 
-fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), String> {
-    if !(u0.is_finite() && v0.is_finite() && u1.is_finite() && v1.is_finite())
-        || !(0.0..=1.0).contains(&u0)
-        || !(0.0..=1.0).contains(&v0)
-        || !(0.0..=1.0).contains(&u1)
-        || !(0.0..=1.0).contains(&v1)
-    {
-        return Err(format!(
-            "InvalidBBox: --norm expects normalized [0.0..1.0] fractions, got ({u0}, {v0}, {u1}, {v1})"
-        ));
-    }
-    if u0 == u1 || v0 == v1 {
-        return Err(format!(
-            "InvalidBBox: --norm expects non-degenerate [0.0..1.0] bounds with u0 != u1 and v0 != v1, got ({u0}, {v0}, {u1}, {v1})"
-        ));
-    }
-    Ok(())
+#[cfg(test)]
+fn validate_norm4(u0: f64, v0: f64, u1: f64, v1: f64) -> Result<(), CadError> {
+    _rust_core::error_classify::validate_norm4_typed(u0, v0, u1, v1)
 }
 
-fn resolve_bbox_or_norm(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
-    resolve_bbox_or_norm_opts(file, layout, auto_rotate, bbox, norm, false)
-}
-
-fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, String> {
-    if !layout.is_empty() && !layout.eq_ignore_ascii_case("auto") {
-        return Ok(layout.to_string());
-    }
-    let cached = load_cad_doc_cached(file)?;
-    let layer_states = build_layer_states(&cached.doc);
-    let (eff, _, _) = resolve_measure_layout_with_reason(&cached.doc, layout, &layer_states)?;
-    Ok(eff)
+fn resolve_effective_measure_layout(file: &str, layout: &str) -> Result<String, CadError> {
+    command_dispatch::resolve_measure_norm_layout(file, layout).map(|(resolved, _)| resolved)
 }
 
 fn resolve_bbox_or_norm_opts(
@@ -1486,27 +1172,17 @@ fn resolve_bbox_or_norm_opts(
     bbox: Option<&str>,
     norm: Option<&str>,
     full_norm_unbounded: bool,
-) -> Result<Option<(f64, f64, f64, f64)>, String> {
-    if let Some(b) = bbox {
-        Ok(Some(parse_bbox4(b)?))
-    } else if let Some(n) = norm {
-        let (u0, v0, u1, v1) = parse_bbox4(n)?;
-        validate_norm4(u0, v0, u1, v1)?;
-        if full_norm_unbounded
-            && u0.min(u1) <= 0.0
-            && v0.min(v1) <= 0.0
-            && u0.max(u1) >= 1.0
-            && v0.max(v1) >= 1.0
-        {
-            return Ok(None);
-        }
-        let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
-        Ok(Some(_rust_core::render::overview_window((xmin,ymin,xmax,ymax), [u0,v0,u1,v1])))
-    } else {
-        Ok(None)
-    }
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let bb = bbox.map(parse_bbox4).transpose()?;
+    let nm = norm.map(parse_bbox4).transpose()?;
+    command_dispatch::resolve_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        bb,
+        nm,
+        full_norm_unbounded,
+    )
 }
 
 fn parse_review_note_arg(raw: &str) -> Result<ReviewAnnotation, String> {
@@ -1576,6 +1252,14 @@ fn parse_csv_list(items: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// CLI `inspect --json` doc_id: the inspect result's own identity, else the request snapshot's.
+fn inspect_doc_id(res: &InspectOutput, file: &str) -> Option<String> {
+    res.doc_id
+        .clone()
+        .or_else(|| _rust_core::request_doc_id_or_derive(file))
+}
+
+#[cfg(test)]
 fn format_inspect_json(
     res: &InspectOutput,
     preview_out: Option<&RenderOutcome>,
@@ -1584,57 +1268,25 @@ fn format_inspect_json(
     include_entities: bool,
     max_texts: usize,
 ) -> Value {
-    let val = format_inspect_obj_value(res, fields, full, max_texts, include_entities);
-    json!({
-        "inspect": val,
-        "preview": preview_out,
+    let val = format_inspect_typed_value(
+        res,
+        res.doc_id.clone(),
+        &InspectFormatOpts {
+            frames_out: None,
+            fields,
+            full,
+            max_texts,
+            include_entities,
+            native: None,
+        },
+        ContextEnvelope::default(),
+    );
+    serde_json::to_value(InspectCliEnvelope {
+        doc_id: res.doc_id.as_deref(),
+        inspect: &val,
+        preview: preview_out,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn inspect_all_layouts_payload(
-    file: &str,
-    cached: &_rust_core::CachedCadDoc,
-    preview_out: Option<&RenderOutcome>,
-    fields: Option<&str>,
-    full: bool,
-    include_entities: bool,
-    include_occluded: bool,
-    max_texts: usize,
-    no_rotate: bool,
-) -> Result<(InspectOutput, Value), String> {
-    let layout_names = _rust_core::list_target_layouts_for_all(&cached.doc, &build_layer_states(&cached.doc));
-    let mut primary_res: Option<InspectOutput> = None;
-    let mut layouts_inspected: Vec<Value> = Vec::with_capacity(layout_names.len());
-    for lay in &layout_names {
-        let (res, frames) = _rust_core::inspect_for_output_scoped(
-            file, cached, lay, !no_rotate, include_occluded, fields, include_entities, false,
-        )?;
-        let mut obj_val =
-            format_inspect_obj_value(&res, fields, full, max_texts, include_entities);
-        if let (Some(fr), Some(m)) = (frames.as_ref(), obj_val.as_object_mut()) {
-            attach_frames_to_inspect_obj(m, fr);
-        }
-        if primary_res.is_none() {
-            primary_res = Some(res);
-        }
-        layouts_inspected.push(obj_val);
-    }
-    let res0 = primary_res.ok_or_else(|| "EmptyFile: no inspectable layouts found".to_string())?;
-    let top_obj = json!({
-        "ok": true,
-        "multi_layout": true,
-        "active_layout": "all",
-        "layout_count": layouts_inspected.len(),
-        "layouts_inspected": layouts_inspected,
-    });
-    Ok((
-        res0,
-        json!({
-            "inspect": top_obj,
-            "preview": preview_out,
-        }),
-    ))
+    .unwrap_or_else(|_| json!({}))
 }
 
 #[cfg(test)]
@@ -1643,215 +1295,199 @@ fn classify_error(msg: &str) -> (&'static str, &'static str) {
     (c.code, c.hint)
 }
 
+const TEXT_QUERY_PREVIEW_LIMIT: usize = 50;
+
+fn print_text_query_preview_note(page_rows: usize) {
+    if page_rows > TEXT_QUERY_PREVIEW_LIMIT {
+        println!(
+            "  Showing first {TEXT_QUERY_PREVIEW_LIMIT} of {page_rows} rows on this page. Use --json to see all rows on this page."
+        );
+    }
+}
+
+/// JSON value of `val` with `degraded_hints` derived from its `degraded_reasons` (idempotent).
+fn with_degraded_hints<T: serde::Serialize>(val: &T) -> Result<Value, String> {
+    let mut value = serde_json::to_value(val).map_err(|e| format!("json serialize: {e}"))?;
+    _rust_core::agent_hints::attach_degraded_hints(&mut value);
+    Ok(value)
+}
+
+fn write_json_to<W: Write, T: serde::Serialize>(
+    writer: W,
+    val: &T,
+    pretty: bool,
+) -> Result<(), String> {
+    let mut writer = BufWriter::new(writer);
+    let ser_res = if pretty {
+        serde_json::to_writer_pretty(&mut writer, val)
+    } else {
+        serde_json::to_writer(&mut writer, val)
+    };
+    if let Err(e) = ser_res {
+        if e.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
+            return Ok(());
+        }
+        return Err(format!("json serialize: {e}"));
+    }
+    if let Err(e) = writeln!(&mut writer) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json write newline: {e}"));
+    }
+    if let Err(e) = writer.flush() {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            return Ok(());
+        }
+        return Err(format!("json flush: {e}"));
+    }
+    Ok(())
+}
+
+fn emit_inspect_all_layouts_cli(
+    req: &command_dispatch::InspectRequest<'_>,
+    cached: &_rust_core::CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &cad_plugin_api::RulePack,
+    preview_out: Option<&RenderOutcome>,
+    json: bool,
+) -> Result<(), CadError> {
+    if json && req.budget_tokens.is_none_or(|n| n == 0) {
+        let (res, stream_env) = command_dispatch::inspect_all_layouts_streaming_envelope(
+            req, cached, source_file, pack, true,
+        )?;
+        let doc_id = inspect_doc_id(&res, req.file);
+        let wrapped = TypedAgentEnvelope::with_doc_id(&stream_env, doc_id.as_deref(), EmptyExtra);
+        let cli_env = InspectCliEnvelope {
+            doc_id: doc_id.as_deref(),
+            inspect: &wrapped,
+            preview: preview_out,
+        };
+        if req.full || req.fields.is_some() {
+            print_json_pretty(&cli_env)?;
+        } else {
+            print_json_compact(&cli_env)?;
+        }
+        return Ok(());
+    }
+    let (res, top_inspect) = command_dispatch::inspect_all_layouts_enriched(
+        req, cached, source_file, pack, json,
+    )?;
+    if json {
+        let doc_id = inspect_doc_id(&res, req.file);
+        let wrapped = TypedAgentEnvelope::with_doc_id(&top_inspect, doc_id.as_deref(), EmptyExtra);
+        let cli_env = InspectCliEnvelope {
+            doc_id: doc_id.as_deref(),
+            inspect: &wrapped,
+            preview: preview_out,
+        };
+        if req.full || req.fields.is_some() {
+            print_json_pretty(&cli_env)?;
+        } else {
+            print_json_compact(&cli_env)?;
+        }
+    } else {
+        let lc = top_inspect.get("layout_count").and_then(|v| v.as_u64()).unwrap_or(1);
+        println!("File         : {} (multi_layout=all, layouts={})", req.file, lc);
+        println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
+    }
+    Ok(())
+}
+
 fn print_json_pretty<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer_pretty(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, true)
 }
 
 fn print_json_compact<T: serde::Serialize>(val: &T) -> Result<(), String> {
-    let stdout = std::io::stdout();
-    let mut writer = BufWriter::new(stdout.lock());
-    serde_json::to_writer(&mut writer, val).map_err(|e| format!("json serialize: {e}"))?;
-    writeln!(&mut writer).map_err(|e| format!("json write newline: {e}"))?;
-    writer.flush().map_err(|e| format!("json flush: {e}"))
+    write_json_to(std::io::stdout().lock(), val, false)
 }
 
-fn print_inspect_full_streaming(
+fn print_inspect_streaming(
     res: &InspectOutput,
     preview_out: Option<&RenderOutcome>,
-    frames_out: Option<&FramesOutput>,
-    extra_inner: serde_json::Map<String, Value>,
+    doc_id: Option<String>,
+    opts: &InspectFormatOpts<'_>,
+    envelope: ContextEnvelope,
 ) -> Result<(), String> {
-    #[derive(Serialize)]
-    struct FramesSection {
-        frame_count: usize,
-        total_frames_detected: usize,
-        frames_truncated: bool,
-        frames: Value,
-    }
-
-    #[derive(Serialize)]
-    struct InspectFullInner<'a> {
-        #[serde(flatten)]
-        base: &'a InspectOutput,
-        summary_mode: bool,
-        texts_total: usize,
-        texts_truncated: bool,
-        dims_total: usize,
-        dims_truncated: bool,
-        callout_clusters_total: usize,
-        callout_clusters_truncated: bool,
-        entity_rows_total: usize,
-        entity_rows_omitted: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        multi_frame: Option<bool>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        frames: Option<FramesSection>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        sub_views: Option<Value>,
-        #[serde(flatten)]
-        extra: serde_json::Map<String, Value>,
-    }
-
-    #[derive(Serialize)]
-    struct InspectFullEnvelope<'a> {
-        inspect: InspectFullInner<'a>,
-        preview: Option<&'a RenderOutcome>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        elicitation: Option<Value>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        context_applied: Option<Value>,
-    }
-
-    let top_elicitation = extra_inner.get("elicitation").cloned();
-    let top_context_applied = extra_inner.get("context_applied").cloned();
-    let inner = InspectFullInner {
-        base: res,
-        summary_mode: false,
-        texts_total: res.texts.len(),
-        texts_truncated: false,
-        dims_total: res.dims.len(),
-        dims_truncated: false,
-        callout_clusters_total: res.callout_clusters.len(),
-        callout_clusters_truncated: false,
-        entity_rows_total: res.entity_rows_total,
-        entity_rows_omitted: true,
-        multi_frame: frames_out.map(|fr| fr.frame_count > 1),
-        frames: frames_out.map(|fr| FramesSection {
-            frame_count: fr.frame_count,
-            total_frames_detected: fr.total_frames_detected,
-            frames_truncated: fr.frames_truncated,
-            frames: serde_json::to_value(&fr.frames).unwrap_or(Value::Null),
-        }),
-        sub_views: frames_out
-            .filter(|fr| !fr.sub_views.is_empty())
-            .and_then(|fr| serde_json::to_value(&fr.sub_views).ok()),
-        extra: extra_inner,
-    };
-    let env = InspectFullEnvelope {
-        inspect: inner,
+    let body = InspectBody::from_inspect(
+        res,
+        opts.frames_out,
+        opts.full,
+        opts.max_texts,
+        opts.include_entities,
+        opts.native,
+    );
+    let inspect_env = ResponseEnvelope::with_context(doc_id.clone(), body, envelope);
+    let cli_env = InspectCliEnvelope {
+        doc_id: doc_id.as_deref(),
+        inspect: &inspect_env,
         preview: preview_out,
-        elicitation: top_elicitation,
-        context_applied: top_context_applied,
     };
-    print_json_pretty(&env)
-}
-
-fn finalize_query_json(
-    val: &mut Value,
-    file: &str,
-    instances: bool,
-    source_file: Option<&Path>,
-    pack: &cad_plugin_api::RulePack,
-    snap_token: Option<&str>,
-) -> Result<(), String> {
-    if Path::new(file).is_dir() {
-        return Ok(());
-    }
-    if let Some(tok) = snap_token {
-        _rust_core::verify_file_snapshot_version(Path::new(file), Some(tok))?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("snapshot_version".into(), json!(tok));
-        }
-    }
-    if let Some(qe) = _rust_core::scene_ir::peek_cached_query_enrich_for_file(file) {
-        v7_bridge::enrich_query_response_from_cache(val, &qe, instances, source_file, pack);
-    } else if let Ok(cached) = load_cad_doc_cached(file) {
-        v7_bridge::enrich_response(val, VerbKind::Query, &cached.doc, instances, source_file, pack);
-    }
-    Ok(())
-}
-
-// Enrich the summary as before, but stream the original rows at the existing
-// key position. Neither the JSON tree nor the context snapshot owns the rows.
-struct ResponseRows<'a, T> {
-    summary: &'a serde_json::Map<String, Value>,
-    field: &'static str,
-    rows: &'a [T],
-}
-
-impl<T: serde::Serialize> serde::Serialize for ResponseRows<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.summary.len()))?;
-        for (key, value) in self.summary {
-            if key == self.field || (self.field == "entities" && key == "hits") {
-                map.serialize_entry(key, self.rows)?;
-            } else {
-                map.serialize_entry(key, value)?;
-            }
-        }
-        map.end()
+    if opts.full {
+        print_json_pretty(&cli_env)
+    } else {
+        print_json_compact(&cli_env)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn print_query_page<T: serde::Serialize>(
-    metadata: &impl serde::Serialize,
-    rows: &[T],
-    field: &'static str,
-    pattern: Option<&str>,
-    axes: Option<(&str, bool)>,
-    file: &str,
-    source_file: Option<&Path>,
-    pack: &cad_plugin_api::RulePack,
-    snap_token: Option<&str>,
-) -> Result<(), String> {
-    let mut val = serde_json::to_value(metadata).map_err(|e| e.to_string())?;
-    if let Some(pattern) = pattern {
-        val["query"] = json!(pattern);
-        val["hit_count"] = val["total"].clone();
-        val["returned_hits"] = val["returned"].clone();
-        val["hits"] = json!([]);
+struct CliJson(Option<measure_cache::Entry>);
+
+impl command_dispatch::JsonOutput for CliJson {
+    type Output = ();
+    const DEGRADE_AXES: bool = false;
+
+    fn write(self, _label: &str, value: &impl serde::Serialize) -> Result<(), CadError> {
+        print_json_pretty(value).map_err(CadError::from)
     }
-    // Axis annotations mutate individual rows. Preserve the original hits
-    // alias before annotating the entities in this mode.
-    if let Some((layout, rotate)) = axes {
-        val[field] = serde_json::to_value(rows).map_err(|e| e.to_string())?;
-        if pattern.is_some() {
-            val["hits"] = val[field].clone();
-        }
-        attach_axis_locations_to_json(&mut val, file, layout, rotate)?;
+
+    fn write_measure(self, _label: &str, value: &impl serde::Serialize, cacheable: bool) -> Result<(), CadError> {
+        measure_cache::output(self.0.filter(|_| cacheable), value).map_err(CadError::from)
     }
-    finalize_query_json(&mut val, file, field == "instances", source_file, pack, snap_token)?;
-    if axes.is_some() {
-        return print_json_pretty(&val);
-    }
-    let summary = val.as_object().ok_or("missing query summary")?;
-    print_json_pretty(&ResponseRows { summary, field, rows })
 }
 
-fn finalize_render_json(
-    val: &mut Value,
+/// Stream any strongly-typed render outcome directly to stdout with `doc_id`, live
+/// `degraded_hints`, and optional persisted [`ContextEnvelope`].
+fn print_render_outcome(
+    body: &impl serde::Serialize,
+    active_layout: &str,
     file: &str,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
 ) -> Result<(), String> {
-    let Some((source_file, pack, save_context)) = v7_ctx else {
-        return Ok(());
+    let envelope = match v7_ctx {
+        Some((source_file, pack, save_context)) => Some(command_dispatch::finalize_render_envelope(
+            file,
+            active_layout,
+            source_file,
+            pack,
+            save_context,
+        )?),
+        None => None,
     };
-    let saved_path = if save_context {
-        Some(v7_bridge::persist_rule_pack_context(Path::new(file), pack)?)
-    } else {
-        None
-    };
-    let eff_source = saved_path.as_deref().or(source_file);
-    if let Ok(cached) = load_cad_doc_cached(file) {
-        v7_bridge::enrich_response(val, VerbKind::Render, &cached.doc, false, eff_source, pack);
-    }
-    Ok(())
+    let doc_id = _rust_core::request_doc_id_or_derive(file);
+    print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+        body,
+        doc_id.as_deref(),
+        envelope,
+    ))
+}
+
+/// The part of a version before its second '.' (`0.12.0` -> `0.12`); a version with fewer than
+/// two dots is returned unchanged.
+fn major_minor(v: &str) -> &str {
+    v.match_indices('.').nth(1).map_or(v, |(i, _)| &v[..i])
 }
 
 fn build_doctor_json() -> Value {
+    use _rust_core::engine_versions::{
+        ACADRUST, ACADRUST_GIT_REV, I_OVERLAY, KRILLA, RSTAR, TINY_SKIA, TTF_PARSER,
+    };
     let font_ok = load_font_bytes(None).is_some();
     let allocator = if cfg!(not(any(target_os = "android", target_vendor = "win7"))) {
         "mimalloc"
     } else {
         "system"
     };
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "ok": true,
         "version": CORE_VERSION,
         "build_id": BUILD_ID,
@@ -1863,33 +1499,118 @@ fn build_doctor_json() -> Value {
         "python_required": false,
         "oda_required": false,
         "engines": {
-            "parser": "acadrust 0.6.9",
-            "rasterizer": "tiny-skia 0.12 + ttf-parser 0.25",
-            "vector_pdf": "krilla 0.8 (CJK subsetting + ToUnicode)",
-            "topology": "i_overlay 9.3.0 + geo-polygonize-core + planar half-edge",
-            "spatial_index": "rstar 0.14",
+            "parser": format!("acadrust {ACADRUST}"),
+            "rasterizer": format!("tiny-skia {} + ttf-parser {}", major_minor(TINY_SKIA), major_minor(TTF_PARSER)),
+            "vector_pdf": format!("krilla {} (CJK subsetting + ToUnicode)", major_minor(KRILLA)),
+            "topology": format!("i_overlay {I_OVERLAY} + geo-polygonize-core + planar half-edge"),
+            "spatial_index": format!("rstar {}", major_minor(RSTAR)),
             "ctb_parser": "native flate2",
             "cad_plugin_api": format!("{} (epistemic elicitation + .maiyulao-context.toml + CommandSpec)", env!("CARGO_PKG_VERSION")),
             "cad_enablers": format!("{} (dynamic blocks + annotative + DIESEL fields + smart count + DB audit + vertical classes)", env!("CARGO_PKG_VERSION")),
             "cad_standards": format!("{} (.dws/.dwt/.toml CHECKSTANDARDS + .dst sheet sets + .las layer states)", env!("CARGO_PKG_VERSION")),
-            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-OCR + accoreconsole bridge + AutoLISP probe)", env!("CARGO_PKG_VERSION"))
+            "cad_sidecar": format!("{} (ProjectGraph + exploded stroke-ROI detector + accoreconsole bridge)", env!("CARGO_PKG_VERSION")),
+            "parser_git_rev": (!ACADRUST_GIT_REV.is_empty()).then_some(ACADRUST_GIT_REV),
+            "font_raster": format!("ttf-parser {TTF_PARSER} + tiny-skia {} (LazyFont)", major_minor(TINY_SKIA))
         },
         "cjk_font_detected": font_ok
+    });
+    if let Value::Object(map) = &mut obj {
+        map.extend(_rust_core::runtime_report::doctor_runtime_fields(measure_cache::enabled()));
+        // Only present while a removed variable is still set, so a removal is never silent.
+        let retired = cad_runtime::runtime_config::RuntimeConfig::retired_env_vars_from_env();
+        if !retired.is_empty() {
+            let entries = retired
+                .iter()
+                .map(|v| serde_json::json!({ "name": v.name, "status": "ignored", "note": v.note }))
+                .collect();
+            map.insert("retired_env_vars".to_string(), Value::Array(entries));
+        }
+        // Appended last so every existing key keeps its position.
+        map.insert("fonts".to_string(), build_doctor_fonts_json());
+    }
+    obj
+}
+
+/// Read-only font diagnostics for `doctor` (#133): SHX search directories and the TTF font
+/// rendering selects without `--font`. Nothing is created, downloaded or written.
+fn build_doctor_fonts_json() -> Value {
+    let (shx_env, dirs) = _rust_core::shx_font::shx_search_dir_report();
+    let search_dirs: Vec<Value> = dirs
+        .iter()
+        .map(|d| {
+            serde_json::json!({
+                "path": d.path.to_string_lossy(),
+                "source": d.source,
+                "exists": d.exists,
+                "shx_files": d.shx_files,
+            })
+        })
+        .collect();
+    let shx_found: usize = dirs.iter().map(|d| d.shx_files.len()).sum();
+    let ttf = match _rust_core::render::diagnose_font_selection() {
+        Some(f) => serde_json::json!({
+            "path": f.path,
+            "source": f.source,
+            "face_index": f.face_index,
+            "covers_cjk": f.covers_cjk,
+        }),
+        None => Value::Null,
+    };
+    // Unset keeps reporting the original variable name (doctor JSON compatibility).
+    let (env_var, env_value) = shx_env.map_or(("CADPEEK_SHX_DIR", None), |(name, v)| (name, Some(v)));
+    serde_json::json!({
+        "shx": {
+            "env_var": env_var,
+            "env_value": env_value,
+            "search_dirs": search_dirs,
+            "shx_files_found": shx_found,
+            "drawing_dir_note": "Some commands also look for .shx files in the drawing directory and its fonts/ and shx/ subdirectories; doctor does not list those per-drawing directories",
+        },
+        "ttf": ttf,
+        "setup_hint": "maiyulao-cad does not bundle or download SHX fonts; copy licensed .shx files into one of the search directories, or pass --shx-dir <dir> / set MAIYULAO_SHX_DIR (alias CADPEEK_SHX_DIR). For CJK text pass --font <path> or set MAIYULAO_CAD_FONT.",
     })
 }
 
-fn resolve_catalog_dir_for_query(dir_str: &str) -> String {
-    let p = Path::new(dir_str);
-    if p.join("catalog_search.jsonl").is_file() || p.join("catalog.json").is_file() {
-        return dir_str.to_string();
+/// Append the font diagnostic lines to the `doctor` text report.
+fn print_doctor_font_lines(obj: &Value) {
+    fn text(v: &Value) -> &str {
+        v.as_str().unwrap_or_default()
     }
-    let nested = p.join(".cadpeek_catalog");
-    if nested.join("catalog_search.jsonl").is_file() || nested.join("catalog.json").is_file() {
-        return nested.to_string_lossy().into_owned();
+    let fonts = &obj["fonts"];
+    let shx = &fonts["shx"];
+    let dirs: Vec<String> = shx["search_dirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|d| {
+            let files: Vec<&str> = d["shx_files"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            let state = if d["exists"].as_bool() == Some(true) {
+                if files.is_empty() { "exists, no .shx".to_string() } else { format!("exists, .shx: {}", files.join(", ")) }
+            } else {
+                "missing".to_string()
+            };
+            format!("{} [{}, {}]", text(&d["path"]), text(&d["source"]), state)
+        })
+        .collect();
+    println!(
+        "SHX dirs    : {}={}; {}",
+        text(&shx["env_var"]),
+        shx["env_value"].as_str().unwrap_or("(not set)"),
+        dirs.join("; ")
+    );
+    let ttf = &fonts["ttf"];
+    if ttf.is_object() {
+        println!(
+            "TTF font    : {} (source {}, CJK {})",
+            text(&ttf["path"]),
+            text(&ttf["source"]),
+            if ttf["covers_cjk"].as_bool() == Some(true) { "covered" } else { "not covered" }
+        );
+    } else {
+        println!("TTF font    : none found");
     }
-    dir_str.to_string()
+    println!("Font setup  : {}", text(&fonts["setup_hint"]));
 }
-
 
 
 fn execute_batch_cmd(
@@ -1929,134 +1650,7 @@ fn execute_batch_cmd(
     Ok(())
 }
 
-fn execute_search_file_cmd_paged(
-    file: &str,
-    pattern: &str,
-    regex: bool,
-    layout: &str,
-    no_rotate: bool,
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    execute_search_file_cmd_filtered_paged(
-        file,
-        pattern,
-        regex,
-        layout,
-        no_rotate,
-        None,
-        &[],
-        &[],
-        offset,
-        limit,
-        json,
-    )
-}
-
-fn execute_search_file_cmd_filtered_paged(
-    file: &str,
-    pattern: &str,
-    regex: bool,
-    layout: &str,
-    no_rotate: bool,
-    bb: Option<[f64; 4]>,
-    layers: &[String],
-    types: &[String],
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let out = search_file_rs_filtered_paged(
-        file,
-        pattern,
-        regex,
-        layout,
-        !no_rotate,
-        bb,
-        layers,
-        types,
-        offset,
-        limit,
-    )?;
-    if json {
-        print_json_pretty(&out)?;
-    } else {
-        println!(
-            "Layout: {} | Hits: {} (offset={}, returned={}, truncated={})",
-            out.active_layout, out.hit_count, out.offset, out.returned_hits, out.truncated
-        );
-        for (i, h) in out.hits.iter().take(50).enumerate() {
-            println!(
-                "  {:>2}. [{} | {} | {}] ({:.1}, {:.1}) {}",
-                i + 1,
-                h.source,
-                h.layer,
-                h.handle.as_deref().unwrap_or("-"),
-                h.x,
-                h.y,
-                h.text
-            );
-        }
-    }
-    Ok(())
-}
-
-fn execute_search_file_cmd(
-    file: &str,
-    pattern: &str,
-    regex: bool,
-    layout: &str,
-    no_rotate: bool,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    execute_search_file_cmd_paged(file, pattern, regex, layout, no_rotate, 0, limit, json)
-}
-
-fn execute_catalog_search_cmd(
-    catalog_dir: &str,
-    query: &str,
-    regex: bool,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let res = search_catalog_rs(catalog_dir, query, regex, limit)?;
-    if json {
-        print_json_pretty(&res)?;
-    } else {
-        println!(
-            "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
-            res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
-        );
-        for (i, h) in res.results.iter().enumerate() {
-            println!(
-                "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
-                i + 1,
-                h.score,
-                h.source,
-                h.rel_path,
-                h.drawing_no,
-                h.drawing_title,
-                h.matched_snippet
-            );
-        }
-    }
-    Ok(())
-}
-
-fn execute_instances_cmd_paged(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    block: Option<&str>,
-    bb: Option<[f64; 4]>,
-    layers: &[String],
-    offset: usize,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let page = QueryPage::load(file, layout, !no_rotate, bb, layers, &[], block, None, true, offset, limit)?;
+fn print_instances_page(page: &QueryPage<'_>, json: bool) -> Result<(), String> {
     let res = page.instances()?;
     if json {
         print_json_pretty(&res)?;
@@ -2065,7 +1659,8 @@ fn execute_instances_cmd_paged(
             "Layout: {} | Instances: {} (offset={}, returned={}, truncated={})",
             res.active_layout, res.total, res.offset, res.returned, res.truncated
         );
-        for (i, inst) in res.instances.iter().take(50).enumerate() {
+        print_text_query_preview_note(res.instances.len());
+        for (i, inst) in res.instances.iter().take(TEXT_QUERY_PREVIEW_LIMIT).enumerate() {
             println!(
                 "  {:>2}. [{} | {} | {}] ({:.2}, {:.2}) rot={:.1}deg scale=({:.2},{:.2}) attrs={}",
                 i + 1,
@@ -2084,51 +1679,10 @@ fn execute_instances_cmd_paged(
     Ok(())
 }
 
-fn execute_instances_cmd(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    block: Option<&str>,
-    bb: Option<[f64; 4]>,
-    layers: &[String],
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    execute_instances_cmd_paged(file, layout, no_rotate, block, bb, layers, 0, limit, json)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_stats_cmd(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    layer: Option<&str>,
-    bb: Option<(f64, f64, f64, f64)>,
-    unit: Option<&str>,
-    scale: Option<f64>,
-    csv_dir: Option<&str>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
-    json: bool,
-) -> Result<(), String> {
-    let res = stats_impl_with_all_opts(
-        file,
-        layout,
-        !no_rotate,
-        layer,
-        bb,
-        unit,
-        scale,
-        include_nonplot_layers,
-        gap_tol,
-        include_occluded,
-    )?;
-    if let Some(dir) = csv_dir {
-        _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
-    }
+fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError> {
+    let res = command_dispatch::execute_stats(req)?;
     if json {
-        print_json_pretty(&res)?;
+        print_json_pretty(&with_degraded_hints(&res)?)?;
     } else {
         println!(
             "Layout: {} | Visible: {} | Inserts: {} | Length: {:.2} | Closed Area: {:?}",
@@ -2153,44 +1707,17 @@ fn execute_stats_cmd(
                 l.layer, l.entity_count, l.total_length, area_s
             );
         }
+        if let Some(xlsx_path) = req.xlsx {
+            println!("Exported XLSX: {xlsx_path}");
+        }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_loops_cmd(
-    file: &str,
-    layout: &str,
-    no_rotate: bool,
-    layers: &[String],
-    bb: Option<[f64; 4]>,
-    min_area: f64,
-    no_vertices: bool,
-    limit: usize,
-    unit: Option<&str>,
-    scale: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-    include_occluded: bool,
-    json: bool,
-) -> Result<(), String> {
-    let res = extract_closed_loops_rs_with_all_opts(
-        file,
-        layout,
-        !no_rotate,
-        layers,
-        bb,
-        min_area,
-        !no_vertices,
-        limit,
-        unit,
-        scale,
-        include_nonplot_layers,
-        gap_tol,
-        include_occluded,
-    )?;
+fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError> {
+    let res = command_dispatch::execute_loops(req)?;
     if json {
-        print_json_pretty(&res)?;
+        print_json_pretty(&with_degraded_hints(&res)?)?;
     } else {
         println!(
             "Layout: {} | Loops: {} (returned={}, truncated={}, incomplete={}) | Net Area: {:?} ({:?} m2)",
@@ -2217,225 +1744,249 @@ fn execute_loops_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_crop_cmd(
-    file: &str,
-    out: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    max_px: u32,
-    max_kb: usize,
-    ctb: Option<&str>,
-    grid: bool,
-    font: Option<&str>,
-    split_frames: bool,
-    shx_dir: Option<&str>,
-    labels_json: Option<&str>,
-    layers: Option<&[String]>,
+    req: &RasterRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
-    if split_frames {
-        let res = split_frames_export_with_shx_rs(
-            file,
-            out,
-            layout,
-            !no_rotate,
-            theme,
-            max_px,
-            max_kb,
-            false,
-            ctb,
-            font,
-            grid,
-            shx_dir,
-        )?;
-        if json {
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing split-frames result: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx)?;
-            print_json_pretty(&val)?;
-        } else {
-            println!(
-                "Split Frames JPG -> {} ({} frames, layout={}, manifest={})",
-                res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
-            );
-            for it in &res.items {
+) -> Result<(), CadError> {
+    match command_dispatch::execute_raster_render(req)? {
+        RasterRenderOutput::SplitFrames(res) => {
+            if json {
+                print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
+            } else if req.split_frames_pdf {
                 println!(
-                    "  #{:>2} {} {} -> {:?}",
-                    it.index,
-                    it.drawing_no.as_deref().unwrap_or("-"),
-                    it.drawing_title.as_deref().unwrap_or(""),
-                    it.jpg_path
+                    "Split Frames PDF -> {} ({} frames, combined={:?})",
+                    res.out_dir, res.frame_count, res.combined_pdf_path
                 );
+                for it in &res.items {
+                    println!(
+                        "  #{:>2} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.pdf_path
+                    );
+                }
+            } else {
+                let kind = if req.split_frames_png { "PNG" } else { "JPG" };
+                println!(
+                    "Split Frames {kind} -> {} ({} frames, layout={}, manifest={})",
+                    res.out_dir, res.frame_count, res.active_layout, res.frames_json_path
+                );
+                for it in &res.items {
+                    let img = it.png_path.as_ref().or(it.jpg_path.as_ref());
+                    println!(
+                        "  #{:>2} {} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.drawing_title.as_deref().unwrap_or(""),
+                        img
+                    );
+                }
             }
         }
-        return Ok(());
-    }
-    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let (res, labels_out) = render_file_with_labels(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        resolved_bbox,
-        max_px,
-        max_kb,
-        font,
-        ctb,
-        grid,
-        &[],
-        shx_dir,
-        layers,
-        labels_json,
-    )?;
-    if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing crop result: {e}"))?;
-        if let Some(ref lo) = labels_out {
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "labels_json".into(),
-                    json!({
-                        "out_json_path": lo.out_json_path,
-                        "label_count": lo.label_count,
-                        "image_width": lo.image_width,
-                        "image_height": lo.image_height,
-                    }),
+        RasterRenderOutput::Image(res, labels_out) => {
+            if json {
+                let envelope = match v7_ctx {
+                    Some((source_file, pack, save_context)) => Some(
+                        command_dispatch::finalize_render_envelope(
+                            req.file,
+                            "auto",
+                            source_file,
+                            pack,
+                            save_context,
+                        )?,
+                    ),
+                    None => None,
+                };
+                let doc_id = _rust_core::request_doc_id_or_derive(req.file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &res,
+                    doc_id.as_deref(),
+                    Chain2 {
+                        a: RenderLabelsExtra::from_outcome(labels_out.as_ref(), false),
+                        b: envelope,
+                    },
+                ))?;
+            } else {
+                println!(
+                    "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
+                    res.out_path,
+                    res.width,
+                    res.height,
+                    res.size_kb,
+                    res.drawn_primitives,
+                    res.text_drawn,
+                    res.layout
                 );
+                if let Some(ref lo) = labels_out {
+                    println!(
+                        "Labels JSON  : {} ({} labels)",
+                        lo.out_json_path, lo.label_count
+                    );
+                }
             }
-        }
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
-    } else {
-        println!(
-            "Rendered {} ({}x{}, {:.1} KB, drawn={}, text={}, layout={})",
-            res.out_path,
-            res.width,
-            res.height,
-            res.size_kb,
-            res.drawn_primitives,
-            res.text_drawn,
-            res.layout
-        );
-        if let Some(ref lo) = labels_out {
-            println!("Labels JSON  : {} ({} labels)", lo.out_json_path, lo.label_count);
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `import-pdf <in>.pdf -o <out>.dwg|.dxf`: import one whole PDF page with the same defaults as
+/// JS `cad.importPdf` (`mode='recover'`, `useSourceIdentity=true`).
+fn execute_pdf_import_cmd(args: &ImportPdfArgs) -> Result<(), CadError> {
+    use _rust_core::cad_trace::record_step;
+    let (layout_label, page) = match args.page {
+        Some(0) => {
+            return Err(CadError::invalid_args(
+                "import-pdf --page must be >= 1",
+            ));
+        }
+        Some(n) => (
+            format!("Page {n}"),
+            command_dispatch::PdfImportPage {
+                page: n,
+                auto: false,
+            },
+        ),
+        None => (
+            args.layout.clone(),
+            command_dispatch::PdfImportPage::parse(&args.layout)?,
+        ),
+    };
+    let scale_val = parse_import_scale_arg(&args.scale)?;
+    let requested = format!("page={}", page.page);
+    record_step(
+        "pdf_import.select",
+        &layout_label,
+        &format!("{requested} ({})", page.selection()),
+    );
+    record_step("pdf_import.region", "bbox=none norm=none", "full_page");
+    let mut opts = serde_json::Map::new();
+    opts.insert("page".into(), json!(page.page));
+    opts.insert("mode".into(), json!(args.mode));
+    opts.insert("scale".into(), scale_val);
+    opts.insert("curveMode".into(), json!(args.curve_mode));
+    opts.insert("images".into(), json!(args.images));
+    opts.insert("useSourceIdentity".into(), json!(!args.no_source_identity));
+    if args.separate_dimensions {
+        opts.insert("separateDimensions".into(), json!(true));
+    }
+    if args.preserve_coincident_lines {
+        opts.insert("preserveCoincidentLines".into(), json!(true));
+    }
+    if args.allow_partial_hybrid {
+        opts.insert("allowPartialHybrid".into(), json!(true));
+    }
+    if args.allow_empty_page {
+        opts.insert("allowEmptyPage".into(), json!(true));
+    }
+    let val = _rust_core::compiler_host::pdf_import::import_pdf_in_process(
+        Path::new(&args.file),
+        Path::new(&args.out),
+        Some(&opts),
+    )
+    .map_err(|e| {
+        record_step("pdf_import.write", &requested, "ERR");
+        _rust_core::compiler_host::pdf_import::cad_error_from_host(&e)
+    })?;
+    record_step(
+        "pdf_import.write",
+        &requested,
+        &format!(
+            "page={}/{} {}",
+            val["page"],
+            val["page_count"],
+            val["format"].as_str().unwrap_or("?")
+        ),
+    );
+    if args.json {
+        print_json_pretty(&val)?;
+    } else {
+        println!(
+            "Imported PDF page {} -> {} ({} vector, {} text entities)",
+            val["page"], val["out_path"], val["vector_entities"], val["text_entities"]
+        );
+    }
+    Ok(())
+}
+
+fn parse_import_scale_arg(raw: &str) -> Result<Value, CadError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(json!("auto"));
+    }
+    if trimmed.eq_ignore_ascii_case("paper") {
+        return Ok(json!("paper"));
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if n.is_finite() && n > 0.0 {
+            return Ok(json!(n));
+        }
+    }
+    Err(CadError::invalid_args(format!(
+        "import-pdf --scale must be 'auto', 'paper', or a positive finite number (got '{raw}')"
+    )))
+}
+
 fn execute_pdf_cmd(
-    file: &str,
-    out: &str,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    ctb: Option<&str>,
-    grid: bool,
-    font: Option<&str>,
-    split_frames: bool,
-    layers: Option<&[String]>,
-    plot: bool,
-    stb_layers: Option<&str>,
+    req: &PdfRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
-    if split_frames {
-        let res = split_frames_export_rs(
-            file, out, layout, !no_rotate, theme, 1200, 150, true, ctb, font, grid,
-        )?;
-        if json {
-            let mut val = serde_json::to_value(&res)
-                .map_err(|e| format!("Failed serializing split-frames PDF: {e}"))?;
-            finalize_render_json(&mut val, file, v7_ctx)?;
-            print_json_pretty(&val)?;
-        } else {
-            println!(
-                "Split Frames PDF -> {} ({} frames, combined={:?})",
-                res.out_dir, res.frame_count, res.combined_pdf_path
-            );
-            for it in &res.items {
+) -> Result<(), CadError> {
+    match command_dispatch::execute_pdf_render(req)? {
+        PdfRenderOutput::SplitFrames(res) => {
+            if json {
+                print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
+            } else {
                 println!(
-                    "  #{:>2} {} -> {:?}",
-                    it.index,
-                    it.drawing_no.as_deref().unwrap_or("-"),
-                    it.pdf_path
+                    "Split Frames PDF -> {} ({} frames, combined={:?})",
+                    res.out_dir, res.frame_count, res.combined_pdf_path
                 );
+                for it in &res.items {
+                    println!(
+                        "  #{:>2} {} -> {:?}",
+                        it.index,
+                        it.drawing_no.as_deref().unwrap_or("-"),
+                        it.pdf_path
+                    );
+                }
             }
         }
-        return Ok(());
-    }
-    let bb = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_pdf_options(
-        file, out, layout, !no_rotate, theme, bb, font, ctb, grid, layers, plot, stb_layers,
-    )?;
-    if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing PDF result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
-    } else {
-        println!(
-            "Exported Vector PDF {} ({} pages, {:.1} KB)",
-            res.out_path, res.total_pages, res.size_kb
-        );
-        for (i, p) in res.pages.iter().enumerate() {
-            println!(
-                "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
-                i + 1,
-                p.label,
-                p.width_pt,
-                p.height_pt,
-                p.drawn_primitives,
-                p.text_drawn
-            );
+        PdfRenderOutput::Document(res) => {
+            if json {
+                print_render_outcome(&res, "auto", req.file, v7_ctx)?;
+            } else {
+                println!(
+                    "Exported Vector PDF {} ({} pages, {:.1} KB)",
+                    res.out_path, res.total_pages, res.size_kb
+                );
+                for (i, p) in res.pages.iter().enumerate() {
+                    println!(
+                        "  Page {}: {} ({:.0}x{:.0} pt, drawn={}, text={})",
+                        i + 1,
+                        p.label,
+                        p.width_pt,
+                        p.height_pt,
+                        p.drawn_primitives,
+                        p.text_drawn
+                    );
+                }
+                for name in &res.skipped_layouts {
+                    println!("  Skipped {name}: no visible content");
+                }
+            }
         }
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_svg_cmd(
-    file: &str,
-    out: &str,
-    bbox: Option<&str>,
-    norm: Option<&str>,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    max_px: u32,
-    ctb: Option<&str>,
-    font: Option<&str>,
-    layers: Option<&[String]>,
+    req: &SvgRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
-    let resolved_bbox = resolve_bbox_or_norm(file, layout, !no_rotate, bbox, norm)?;
-    let res = export_svg_with_font(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        resolved_bbox,
-        max_px,
-        ctb,
-        layers,
-        font,
-    )?;
+) -> Result<(), CadError> {
+    let res = command_dispatch::execute_svg_render(req)?;
     if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing SVG result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
+        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
     } else {
         println!(
             "Exported SVG {} ({}x{}, {:.1} KB, elements={}, text={}, layout={})",
@@ -2451,31 +2002,8 @@ fn execute_svg_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_match_symbol_cmd(
-    file: &str,
-    sample_bbox_str: &str,
-    layout: &str,
-    no_rotate: bool,
-    layers: &[String],
-    min_score: f64,
-    allow_scale: bool,
-    allow_mirror: bool,
-    limit: usize,
-    json: bool,
-) -> Result<(), String> {
-    let (x0, y0, x1, y1) = parse_bbox4(sample_bbox_str)?;
-    let res = match_symbol_file_rs(
-        file,
-        [x0, y0, x1, y1],
-        layout,
-        !no_rotate,
-        min_score,
-        allow_scale,
-        allow_mirror,
-        layers,
-        limit,
-    )?;
+fn execute_match_symbol_cmd(req: &MatchSymbolRequest<'_>, json: bool) -> Result<(), CadError> {
+    let res = command_dispatch::execute_match_symbol(req)?.outcome;
     if json {
         print_json_pretty(&res)?;
     } else {
@@ -2505,52 +2033,14 @@ fn execute_match_symbol_cmd(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_tile_cmd(
-    file: &str,
-    out: &str,
-    layout: &str,
-    no_rotate: bool,
-    theme: &str,
-    min_zoom: u32,
-    max_zoom: u32,
-    tile_size: u32,
-    format: &str,
-    epsg: Option<u32>,
-    gcp_args: &[String],
-    ctb: Option<&str>,
-    font: Option<&str>,
-    shx_dir: Option<&str>,
-    layers: Option<&[String]>,
+    req: &TileRenderRequest<'_>,
     json: bool,
     v7_ctx: Option<(Option<&Path>, &cad_plugin_api::RulePack, bool)>,
-) -> Result<(), String> {
-    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(gcp_args.len());
-    for raw in gcp_args {
-        gcps.push(parse_gcp_arg(raw)?);
-    }
-    let res = generate_tiles_with_opts_and_layers_rs(
-        file,
-        out,
-        layout,
-        !no_rotate,
-        theme,
-        min_zoom,
-        max_zoom,
-        tile_size,
-        format,
-        epsg,
-        font,
-        ctb,
-        shx_dir,
-        &gcps,
-        layers,
-    )?;
+) -> Result<(), CadError> {
+    let res = command_dispatch::execute_tile_render(req)?;
     if json {
-        let mut val = serde_json::to_value(&res)
-            .map_err(|e| format!("Failed serializing tile result: {e}"))?;
-        finalize_render_json(&mut val, file, v7_ctx)?;
-        print_json_pretty(&val)?;
+        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
     } else if let Some(ref gj) = res.geojson_path {
         println!(
             "GeoJSON [{}] -> {} (features={}, epsg={:?}, {} ms)",
@@ -2585,7 +2075,23 @@ fn execute_tile_cmd(
     Ok(())
 }
 
-fn run() -> Result<(), String> {
+fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
+    if let Some(ref sa) = native.standards_audit {
+        if let Ok(v) = serde_json::to_value(sa) {
+            println!("  [STANDARDS] {v}");
+        }
+    }
+    if let Some(ref ls) = native.layer_state_audit {
+        if let Ok(v) = serde_json::to_value(ls) {
+            println!("  [LAYER-STATE] {v}");
+        }
+    }
+    if let Some(ref ap) = native.accore_plugin {
+        println!("  [ACCORE] {ap}");
+    }
+}
+
+fn run_cli() -> Result<(), CadError> {
     let raw_args: Vec<String> = std::env::args().collect();
     if let Some(ver_out) = format_top_level_version_args(&raw_args) {
         println!("{ver_out}");
@@ -2607,10 +2113,15 @@ fn run() -> Result<(), String> {
                     "hint": "Run `maiyulao-cad --help` for usage.",
                 });
                 match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
-                    Err(_) => println!(
-                        "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
-                    ),
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
+                    Err(_) => {
+                        let _ = writeln!(
+                            std::io::stdout().lock(),
+                            "{{\"ok\":false,\"error_code\":\"INVALID_ARGS\",\"message\":\"Invalid CLI arguments\",\"hint\":\"Run `maiyulao-cad --help` for usage.\"}}"
+                        );
+                    }
                 }
                 std::process::exit(2);
             }
@@ -2622,31 +2133,135 @@ fn run() -> Result<(), String> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
-    if !matches!(cli.command, Commands::Doctor { .. } | Commands::Schema { .. }) {
+    if !matches!(
+        cli.command,
+        Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. }
+    ) {
         configure_global_rayon_pool()?;
     }
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
     }
+    // Replay never opens a writer, even when the same log is configured for tracing.
+    if let Commands::Doctor(DoctorArgs { replay: Some(path), trace_id, source, offset, limit, .. }) = &cli.command {
+        let result = _rust_core::trace_journal::replay(
+            path, trace_id.as_deref(), source.as_deref(), offset.unwrap_or(0), limit.unwrap_or(200),
+        ).map_err(|e| CadError::invalid_args(format!("Cannot replay log: {e}")))?;
+        print_json_pretty(&result)?;
+        return Ok(());
+    }
+    _rust_core::cad_trace::check_sink()
+        .map_err(|e| CadError::runtime(format!("Cannot open trace output: {e}")))?;
+    // One identity.summary per CLI command (MCP emits per tools/call); re-parse only when tracing.
+    let _identity_trace = if _rust_core::cad_trace::is_enabled()
+        && !matches!(cli.command, Commands::Mcp { .. })
+    {
+        let verb = <Cli as clap::CommandFactory>::command()
+            .try_get_matches_from(&raw_args)
+            .ok()
+            .and_then(|m| m.subcommand_name().map(str::to_owned))
+            .unwrap_or_default();
+        _rust_core::cad_trace::IdentityTrace::begin("cli", &verb)
+    } else {
+        None
+    };
+    if _identity_trace.is_some() {
+        _rust_core::cad_trace::emit("trace.step", json!({"stage":"cli.build","build_id":BUILD_ID}));
+    }
+    let mut eval_failed = false;
+    let result = run(cli, &raw_args, &mut eval_failed);
+    if let Err(error) = &result {
+        _rust_core::cad_trace::mark_outcome(false, error.classify().code);
+    }
+    drop(_identity_trace);
+    // A completed write may already be published. Never encourage a blind retry.
+    if let Err(error) = _rust_core::cad_trace::check_sink() {
+        eprintln!("warning: incomplete trace ({error}). Check command output before retrying.");
+    }
+    if eval_failed {
+        std::process::exit(1);
+    }
+    result
+}
+
+fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadError> {
     match cli.command {
-        Commands::Doctor { json } => {
+        Commands::Doctor(DoctorArgs { json, .. }) => {
             let obj = build_doctor_json();
             if json {
                 print_json_pretty(&obj)?;
             } else {
+                use _rust_core::engine_versions::{I_OVERLAY, KRILLA, RSTAR};
+                fn text(v: &Value) -> &str {
+                    v.as_str().unwrap_or_default()
+                }
+                fn on_off(v: &Value) -> &'static str {
+                    if v.as_bool() == Some(true) { "on" } else { "off" }
+                }
                 let font_ok = obj["cjk_font_detected"].as_bool().unwrap_or(false);
                 let allocator = obj["allocator"].as_str().unwrap_or("system");
+                let engines = &obj["engines"];
+                let budgets = &obj["cache_budgets"];
+                let mcp = &obj["mcp"];
+                let protocols: Vec<&str> = mcp["protocol_versions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let lexicons = if obj["ablation"]["domain_lexicons_disabled"].as_bool() == Some(true) {
+                    "disabled"
+                } else {
+                    "enabled"
+                };
                 println!("cadpeek-rs {}", CORE_VERSION);
                 println!("Runtime     : Pure-Rust standalone (ZERO Python / ZERO ODA / ZERO PyMuPDF)");
                 println!("Allocator   : {}", allocator);
-                println!("Parser      : acadrust 0.6.9 (native binary DWG AC1009..AC1032 + DXF)");
-                println!("Rasterizer  : tiny-skia 0.12 + ttf-parser 0.25 (PaperSpace VIEWPORT + CTB + Grid)");
-                println!("Vector PDF  : krilla 0.8 (multi-page + CJK font subsetting + searchable text)");
-                println!("Topology    : i_overlay 9.3 + rstar 0.14 (unbounded segment stitching)");
+                println!("Parser      : {} (native binary DWG AC1009..AC1032 + DXF)", text(&engines["parser"]));
+                println!("Rasterizer  : {} (PaperSpace VIEWPORT + CTB + Grid)", text(&engines["rasterizer"]));
+                println!("Vector PDF  : krilla {} (multi-page + CJK font subsetting + searchable text)", major_minor(KRILLA));
+                println!(
+                    "Topology    : i_overlay {} + rstar {} (unbounded segment stitching)",
+                    major_minor(I_OVERLAY),
+                    major_minor(RSTAR)
+                );
+                println!("Font raster : {}", text(&engines["font_raster"]));
+                println!("XREF policy : {}", text(&obj["xref_policy"]));
+                println!(
+                    "MCP         : protocols {} (default {}), result limit {} MiB, output limit {} MiB, structured {}",
+                    protocols.join(", "),
+                    text(&mcp["default_protocol"]),
+                    mcp["result_limit_mb"],
+                    mcp["output_limit_mb"],
+                    on_off(&mcp["structured"])
+                );
+                println!(
+                    "Caches      : doc {} MiB, scene {} MiB, working set {} MiB (effective {} MiB), XREF scene reuse {}, measure disk cache {}",
+                    budgets["doc_cache_mb"],
+                    budgets["scene_cache_mb"],
+                    budgets["working_set_mb"],
+                    budgets["working_set_effective_mb"],
+                    on_off(&budgets["xref_scene_cache"]),
+                    on_off(&budgets["measure_disk_cache"])
+                );
+                println!("Identity    : fast path {}", on_off(&obj["identity_fastpath"]));
+                println!(
+                    "Ablation    : domain lexicons {}, verify content {}",
+                    lexicons,
+                    on_off(&obj["ablation"]["verify_content"])
+                );
                 println!("CJK Font    : {}", if font_ok { "OK (detected)" } else { "MISSING (install fonts-noto-cjk)" });
+                print_doctor_font_lines(&obj);
+                for v in obj["retired_env_vars"].as_array().into_iter().flatten() {
+                    println!(
+                        "Retired env : {} is set but ignored. {}",
+                        v["name"].as_str().unwrap_or_default(),
+                        v["note"].as_str().unwrap_or_default()
+                    );
+                }
             }
         }
-        Commands::Inspect(args) => {
+        Commands::Inspect(args) => _rust_core::with_request_layout_snapshot(&args.file.clone(), &args.layout.clone(), || -> Result<(), CadError> {
             let InspectArgs {
                 file,
                 layout,
@@ -2672,172 +2287,123 @@ fn run() -> Result<(), String> {
                 save_context,
                 json,
             } = *args;
+            let effective_recursive = recursive && !no_recursive;
+            let inspect_req = InspectRequest {
+                file: &file,
+                layout: &layout,
+                auto_rotate: !no_rotate,
+                fields: fields.as_deref(),
+                full,
+                include_entities,
+                include_occluded,
+                max_texts,
+                budget_tokens,
+                sheet_set: sheet_set.as_deref(),
+                out: out.as_deref(),
+                recursive: effective_recursive,
+                max_files,
+                preview: preview.as_deref().map(|p_out| InspectPreviewOpts {
+                    out: p_out,
+                    theme: &theme,
+                    ctb: ctb.as_deref(),
+                    grid,
+                    max_px,
+                    max_kb,
+                }),
+                ctx: ContextOpts {
+                    context: context.as_deref(),
+                    save_context,
+                },
+            };
+            inspect_req.validate()?;
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if v7_bridge::is_dst_path(Path::new(&file)) {
-                let mut val = v7_bridge::inspect_dst_path(Path::new(&file))?;
-                if let Some(ctx_v) =
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
-                {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("context_applied".into(), ctx_v);
-                    }
-                }
-                v7_bridge::finalize_saved_context_in_json(
-                    Path::new(&file),
-                    &pack,
-                    save_context,
-                    Some(&mut val),
-                )?;
-                if json {
-                    print_json_pretty(&val)?;
-                } else {
-                    let sheets_n = val
-                        .pointer("/project_graph/sheets")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    println!("Sheet Set (.dst): {} (sheets={})", file, sheets_n);
-                }
-            } else if Path::new(&file).is_dir() {
-                let effective_recursive = recursive && !no_recursive;
-                let default_out = Path::new(&file)
-                    .join(".cadpeek_catalog")
-                    .to_string_lossy()
-                    .into_owned();
-                let out_dir = out.as_deref().unwrap_or(&default_out);
-                if json {
-                    let t0 = std::time::Instant::now();
-                    let mut res = _rust_core::batch_frames::inspect_directory_rs(
-                        &file,
-                        out_dir,
-                        effective_recursive,
-                        &layout,
-                        !no_rotate,
-                        max_files,
-                    )?;
-                    res.elapsed_ms = Some(t0.elapsed().as_millis() as u64);
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing batch catalog: {e}"))?;
-                    if let Some(ctx_v) =
-                        v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
-                    {
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("context_applied".into(), ctx_v);
-                        }
-                    }
-                    v7_bridge::finalize_saved_context_in_json(
-                        Path::new(&file),
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            match inspect_req.target_kind() {
+                InspectTarget::SheetSetDst => {
+                    let val = command_dispatch::execute_inspect_dst(
+                        &inspect_req,
+                        source_file.as_deref(),
                         &pack,
-                        save_context,
-                        Some(&mut val),
                     )?;
-                    print_json_pretty(&val)?;
-                } else {
-                    execute_batch_cmd(
-                        &file,
-                        out_dir,
-                        effective_recursive,
-                        &layout,
-                        no_rotate,
-                        max_files,
-                        false,
-                    )?;
-                    v7_bridge::finalize_saved_context_in_json(
-                        Path::new(&file),
-                        &pack,
-                        save_context,
-                        None,
-                    )?;
-                }
-            } else if layout.eq_ignore_ascii_case("all") {
-                let preview_out = if let Some(ref p) = preview {
-                    Some(render_file_ex(
-                        &file,
-                        p,
-                        "auto",
-                        !no_rotate,
-                        &theme,
-                        None,
-                        max_px,
-                        max_kb,
-                        None,
-                        ctb.as_deref(),
-                        grid,
-                    )?)
-                } else {
-                    None
-                };
-                let cached = load_cad_doc_cached(&file)?;
-                let (res, mut val) = inspect_all_layouts_payload(
-                    &file,
-                    &cached,
-                    preview_out.as_ref(),
-                    fields.as_deref(),
-                    full,
-                    include_entities,
-                    include_occluded,
-                    max_texts,
-                    no_rotate,
-                )?;
-                let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
-                if json {
-                    {
-                        let snap = v7_bridge::summary_inputs(&val);
-                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                            v7_bridge::attach_inspect_native_enrichments_with_opts(
-                                ins_obj,
-                                &cached.doc,
-                                res.texts.len(),
-                                fields_set.as_ref(),
-                                Some(Path::new(&file)),
-                                sheet_set.as_deref().map(Path::new),
-                            );
-                            v7_bridge::attach_elicitation_and_context(
-                                ins_obj,
-                                VerbKind::Inspect,
-                                &cached.doc,
-                                Some(&snap),
-                                None,
-                                source_file.as_deref(),
-                                &pack,
-                                fields_set.as_ref(),
-                            );
-                        }
-                    }
-                }
-                if let Some(bt) = budget_tokens {
-                    if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut()) {
-                        _rust_core::apply_multi_layout_inspect_token_budget(ins_obj, bt, &file);
-                    }
-                }
-                v7_bridge::finalize_saved_context_in_json(
-                    Path::new(&file),
-                    &pack,
-                    save_context,
-                    Some(&mut val),
-                )?;
-                if json {
-                    if full || fields.is_some() {
+                    if json {
                         print_json_pretty(&val)?;
                     } else {
-                        print_json_compact(&val)?;
+                        let sheets_n = val
+                            .pointer("/project_graph/sheets")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        println!("Sheet Set (.dst): {} (sheets={})", file, sheets_n);
                     }
-                } else {
-                    let lc = val
-                        .get("inspect")
-                        .and_then(|v| v.get("layout_count"))
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(1);
-                    println!("File         : {} (multi_layout=all, layouts={})", file, lc);
-                    println!("Primary      : {} (visible={})", res.active_layout, res.visible_entities);
                 }
-            } else {
+                InspectTarget::Directory => {
+                    let out_dir = inspect_req.default_catalog_out_dir();
+                    if json {
+                        let (_, val) = command_dispatch::execute_inspect_directory(
+                            &inspect_req,
+                            &out_dir,
+                            source_file.as_deref(),
+                            &pack,
+                        )?;
+                        print_json_pretty(&val)?;
+                    } else {
+                        execute_batch_cmd(
+                            &file,
+                            &out_dir,
+                            effective_recursive,
+                            &layout,
+                            no_rotate,
+                            max_files,
+                            false,
+                        )?;
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                        }
+                    }
+                }
+                InspectTarget::FileAllLayouts => {
+                    let preview_out = if let Some(ref p) = preview {
+                        Some(render_file_ex(
+                            &file,
+                            p,
+                            "auto",
+                            !no_rotate,
+                            &theme,
+                            None,
+                            max_px,
+                            max_kb,
+                            None,
+                            ctb.as_deref(),
+                            grid,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let cached = load_cad_doc_cached(&file)?;
+                    emit_inspect_all_layouts_cli(
+                        &inspect_req,
+                        &cached,
+                        source_file.as_deref(),
+                        &pack,
+                        preview_out.as_ref(),
+                        json,
+                    )?;
+                }
+                InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
-                let (res, frames_out) = inspect_for_output(
-                    &file, &cached, &layout, !no_rotate, include_occluded,
-                    fields.as_deref(), include_entities,
+                let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
+                let (res, frames_out) = inspect_for_output_with_aliases(
+                    &file,
+                    &cached,
+                    InspectOutputOpts {
+                        layout: &layout,
+                        rotate: !no_rotate,
+                        include_occluded,
+                        fields: fields.as_deref(),
+                        include_entities,
+                        single_layout: true,
+                        tb_aliases,
+                    },
                 )?;
                 let preview_out = if let Some(ref p) = preview {
                     Some(render_file_ex(
@@ -2856,127 +2422,88 @@ fn run() -> Result<(), String> {
                 } else {
                     None
                 };
-                let saved_source = if save_context {
-                    Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
+                let fields_set = _rust_core::parse_fields_set(fields.as_deref());
+                let file_path = Path::new(&file);
+                let (native_enrich, context_env) = if json {
+                    let signals = SceneSummarySignals::from_inspect(
+                        Some(file_path),
+                        &res,
+                        frames_out.as_ref(),
+                    );
+                    let native = native_enablers_bridge::build_inspect_native_enrichments(
+                        &cached.doc,
+                        &InspectNativeOpts {
+                            texts_total: res.texts.len(),
+                            fields_filter: fields_set.as_ref(),
+                            dwg_path: Some(file_path),
+                            sheet_set_path: sheet_set.as_deref().map(Path::new),
+                        },
+                    );
+                    let env = elicitation_eval::finalize_context_and_envelope(
+                        Some(VerbKind::Inspect),
+                        Some(&cached.doc),
+                        Some(&signals),
+                        &EnvelopeFinalizeOpts {
+                            target_path: file_path,
+                            source_file: source_file.as_deref(),
+                            pack: &pack,
+                            save_context,
+                            fields_filter: fields_set.as_ref(),
+                        },
+                    )?;
+                    (native, env)
                 } else {
-                    None
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(file_path, &pack)?;
+                    }
+                    (InspectNativeEnrichments::default(), ContextEnvelope::default())
                 };
-                let eff_source_file = saved_source.as_deref().or(source_file.as_deref());
-                let fields_set = v7_bridge::parse_fields_set(fields.as_deref());
-                let mut v7_extra = serde_json::Map::new();
-                if json {
-                    let frames_brief = frames_out.as_ref().map(|fr| {
-                        fr.frames
-                            .iter()
-                            .enumerate()
-                            .map(|(i, f)| cad_plugin_api::FrameSummaryBrief {
-                                frame_id: f
-                                    .drawing_no
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| format!("frame_{}", i + 1)),
-                                bbox: f.bbox,
-                                title_hint: f
-                                    .drawing_title
-                                    .as_deref()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .map(str::to_string),
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    let mut summary_hint = serde_json::Map::new();
-                    if let Some(ref bb) = res.bbox {
-                        summary_hint.insert(
-                            "sheet_bbox".into(),
-                            json!([bb.xmin, bb.ymin, bb.xmax, bb.ymax]),
-                        );
-                    }
-                    summary_hint.insert("missing_shx_fonts".into(), json!(res.missing_shx_fonts));
-                    if let Ok(xs) = serde_json::to_value(&res.xref_status) {
-                        summary_hint.insert("xref_status".into(), xs);
-                    }
-                    let summary_val = Value::Object(summary_hint);
-                    v7_bridge::attach_inspect_native_enrichments_with_opts(
-                        &mut v7_extra,
-                        &cached.doc,
-                        res.texts.len(),
-                        fields_set.as_ref(),
-                        Some(Path::new(&file)),
-                        sheet_set.as_deref().map(Path::new),
-                    );
-                    v7_bridge::attach_elicitation_and_context(
-                        &mut v7_extra,
-                        VerbKind::Inspect,
-                        &cached.doc,
-                        Some(&summary_val),
-                        frames_brief,
-                        eff_source_file,
-                        &pack,
-                        fields_set.as_ref(),
-                    );
-                }
                 drop(cached);
                 clear_cad_doc_cache();
                 clear_scene_cache();
                 maybe_trim_heap(100_000);
                 if json {
-                    if full && fields.is_none() && !include_entities && budget_tokens.is_none() {
-                        print_inspect_full_streaming(
+                    let doc_id = inspect_doc_id(&res, &file);
+                    let fmt_opts = InspectFormatOpts {
+                        frames_out: frames_out.as_ref(),
+                        fields: fields.as_deref(),
+                        full,
+                        max_texts,
+                        include_entities,
+                        native: Some(&native_enrich),
+                    };
+                    if fields_set.is_none() && budget_tokens.is_none() {
+                        print_inspect_streaming(
                             &res,
                             preview_out.as_ref(),
-                            frames_out.as_ref(),
-                            v7_extra,
+                            doc_id,
+                            &fmt_opts,
+                            context_env,
                         )?;
                     } else {
-                        let mut val = format_inspect_json(
+                        let mut inspect_val = format_inspect_typed_value(
                             &res,
-                            preview_out.as_ref(),
-                            fields.as_deref(),
-                            full,
-                            include_entities,
-                            max_texts,
+                            doc_id.clone(),
+                            &fmt_opts,
+                            context_env,
                         );
-                        if let Some(ref fr) = frames_out {
-                            if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
-                            {
-                                attach_frames_to_inspect_obj(ins_obj, fr);
-                            }
+                        if let Some(bt) = budget_tokens.filter(|&n| n > 0) {
+                            _rust_core::json_projection::apply_token_budget(
+                                &mut inspect_val,
+                                bt,
+                                &file,
+                                false,
+                            );
                         }
-                        let top_elicit = if budget_tokens.is_none() && fields_set.is_none() {
-                            v7_extra.get("elicitation").cloned()
-                        } else {
-                            None
+                        let cli_env = InspectCliEnvelope {
+                            doc_id: doc_id.as_deref(),
+                            inspect: &inspect_val,
+                            preview: preview_out.as_ref(),
                         };
-                        let top_ctx = if budget_tokens.is_none() && fields_set.is_none() {
-                            v7_extra.get("context_applied").cloned()
-                        } else {
-                            None
-                        };
-                        if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
-                        {
-                            for (k, v) in v7_extra {
-                                ins_obj.insert(k, v);
-                            }
-                        }
-                        if let Some(bt) = budget_tokens {
-                            if let Some(ins_obj) = val.get_mut("inspect").and_then(|v| v.as_object_mut())
-                            {
-                                _rust_core::apply_inspect_token_budget(ins_obj, bt, &file);
-                            }
-                        }
-                        if let Some(top_obj) = val.as_object_mut() {
-                            if let Some(el) = top_elicit {
-                                top_obj.insert("elicitation".into(), el);
-                            }
-                            if let Some(ca) = top_ctx {
-                                top_obj.insert("context_applied".into(), ca);
-                            }
-                        }
                         if full || fields.is_some() {
-                            print_json_pretty(&val)?;
+                            print_json_pretty(&cli_env)?;
                         } else {
-                            print_json_compact(&val)?;
+                            print_json_compact(&cli_env)?;
                         }
                     }
                 } else {
@@ -3029,52 +2556,13 @@ fn run() -> Result<(), String> {
                         );
                     }
                 }
-            }
-        }
-        Commands::Search {
-            file,
-            pattern,
-            regex,
-            layout,
-            no_rotate,
-            limit,
-            json,
-        } => {
-            if Path::new(&file).is_dir() {
-                let cat_dir = resolve_catalog_dir_for_query(&file);
-                let res = search_dir_or_catalog_rs(
-                    &cat_dir,
-                    &pattern,
-                    regex,
-                    &layout,
-                    !no_rotate,
-                    limit.max(1),
-                )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!(
-                        "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
-                        res.query, res.total_hits, res.matched_drawings, res.total_drawings_searched
-                    );
-                    for (i, h) in res.results.iter().enumerate() {
-                        println!(
-                            "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
-                            i + 1,
-                            h.score,
-                            h.source,
-                            h.rel_path,
-                            h.drawing_no,
-                            h.drawing_title,
-                            h.matched_snippet
-                        );
-                    }
                 }
-            } else {
-                execute_search_file_cmd(&file, &pattern, regex, &layout, no_rotate, limit, json)?;
             }
-        }
-        Commands::Query {
+            Ok(())
+        })?,
+        Commands::Query(QueryArgs {
+            origin_index,
+            returned,
             file,
             source,
             layout,
@@ -3086,9 +2574,11 @@ fn run() -> Result<(), String> {
             block,
             include_points,
             include_occluded,
+            include_hidden,
             text,
             regex,
             instances,
+            rows: QueryRowArgs { include_blocks, include_properties, include_raw_text },
             count_only,
             group_by,
             suggest_links,
@@ -3104,15 +2594,14 @@ fn run() -> Result<(), String> {
             context,
             save_context,
             json,
-        } => _rust_core::with_request_snapshot(&file, || -> Result<(), String> {
-            let snap_token = if !Path::new(&file).is_dir() {
-                Some(_rust_core::verify_file_snapshot_version(
-                    Path::new(&file),
-                    snapshot_version.as_deref(),
-                )?)
-            } else {
-                None
-            };
+        }) => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
+            if origin_index {
+                let output = _rust_core::scene_ir::source::origin_report(
+                    &file, &layout, source.as_deref(), returned.as_deref(), snapshot_version.as_deref(),
+                )?;
+                print_json_compact(&output)?;
+                return Ok(());
+            }
             let kinds = parse_csv_list(&entity_type);
             if let Some(key) = dependencies.as_ref().or(suggest_links.as_ref()) {
                 let filters = source.is_some()
@@ -3123,9 +2612,13 @@ fn run() -> Result<(), String> {
                     || block.is_some()
                     || include_points
                     || include_occluded
+                    || include_hidden
                     || text.is_some()
                     || regex
                     || instances
+                    || include_blocks
+                    || include_properties
+                    || include_raw_text
                     || count_only
                     || group_by.is_some()
                     || like_bbox.is_some()
@@ -3141,181 +2634,212 @@ fn run() -> Result<(), String> {
                 } else {
                     _rust_core::drawing::suggest_links
                 };
+                // Edit-preparation results keep their own file-level snapshot_version and no
+                // doc_id, so CLI, MCP and Python return the same JSON.
+                _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
                 let res = query(&file, key, &layout, filters)?;
-                _rust_core::verify_file_snapshot_version(Path::new(&file), snap_token.as_deref())?;
-                return print_json_pretty(&res);
+                print_json_pretty(&res)?;
+                return Ok(());
             }
             let instances = _rust_core::scene_ir::instance_mode(&kinds, instances, group_by.as_deref())?;
-            if count_only || group_by.is_some() {
-                if source.is_some() || text.is_some() || like_bbox.is_some() || offset != 0 {
-                    return Err("InvalidArgs: counts cannot combine with text, source, like_bbox or offset".into());
-                }
+            let layers_parsed = parse_csv_list(&layer);
+            let group_canon = QueryFlagSpec {
+                has_source: source.is_some(),
+                has_text: text.is_some(),
+                has_like_bbox: like_bbox.is_some(),
+                has_instances: instances,
+                include_blocks,
+                include_properties,
+                all_layouts: layout.eq_ignore_ascii_case("all"),
+                has_block: block.is_some(),
+                count_only,
+                group_by: group_by.as_deref(),
+                offset,
+                is_dir: Path::new(&file).is_dir(),
+                has_spatial_filter: bbox.is_some() || norm.is_some(),
+                has_layer_filter: !layers_parsed.is_empty(),
+                has_type_filter: !kinds.is_empty(),
+            }
+            .validate()?;
+            let (source_file, pack) =
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            let response = command_dispatch::query::QueryResponse {
+                finalize: QueryFinalizeOpts {
+                    file: &file, layout: &layout, auto_rotate: !no_rotate, instances,
+                    source_file: source_file.as_deref(), pack: &pack, save_context,
+                },
+                expected: snapshot_version.as_deref(), with_axes, include_blocks,
+            };
+            if count_only || group_canon.is_some() {
                 let bb = resolve_bbox_or_norm_opts(&file,&layout,!no_rotate,bbox.as_deref(),norm.as_deref(),true)?
                     .map(|(x,y,u,v)| [x,y,u,v]);
-                let counts = QueryPage::counts(&file,&layout,!no_rotate,bb,&parse_csv_list(&layer),&kinds,
-                    block.as_deref(),instances,include_occluded,group_by.as_deref())?;
-                _rust_core::verify_file_snapshot_version(Path::new(&file),snap_token.as_deref())?;
-                return print_json_pretty(&counts);
+                let counts = QueryPage::counts_typed(
+                    &file, &layout,
+                    &_rust_core::scene_ir::QueryCountsOpts {
+                        auto_rotate: !no_rotate,
+                        filter: _rust_core::scene_ir::SceneQueryFilter {
+                            bbox: bb, layers: &layers_parsed, etypes: &kinds,
+                            block_name: block.as_deref(), text_filter: None,
+                            include_occluded, include_hidden_layers: include_hidden,
+                        },
+                        instances, group_by: group_canon,
+                    },
+                )?;
+                let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
+                let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                })?;
+                print_json_pretty(
+                    &TypedAgentEnvelope::with_doc_id(&counts, Some(doc_id.as_str()), &envelope)
+                        .with_snapshot_version(Some(doc_id.as_str())),
+                )?;
+                return Ok(());
             }
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
                 let result = run(&file, &layout, !no_rotate, &id, Action::Query { offset, limit })?;
-                _rust_core::verify_file_snapshot_version(Path::new(&file), snap_token.as_deref())?;
-                return print_json_pretty(&result);
+                let doc_id = _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
+                let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                })?;
+                print_json_pretty(
+                    &TypedAgentEnvelope::with_doc_id(&result, Some(doc_id.as_str()), &envelope)
+                        .with_snapshot_version(Some(doc_id.as_str())),
+                )?;
+                return Ok(());
             }
-            let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if like_bbox.is_some() && (text.is_some() || instances || block.is_some()) {
-                return Err(
-                    "InvalidArgs: `--like-bbox` cannot be combined with `--text`, `--instances`, or `--block`"
-                        .to_string(),
-                );
-            }
-            if instances && text.is_some() {
-                return Err(
-                    "InvalidArgs: `--instances` cannot be combined with `--text`; omit `--instances` to filter entities by both `--block` and `--text`"
-                        .to_string(),
-                );
+            // Text output has no JSON finalization step, so an explicit cursor binding is
+            // still checked before any work.
+            if !json && snapshot_version.is_some() && !Path::new(&file).is_dir() {
+                _rust_core::verify_request_snapshot_version(Path::new(&file), snapshot_version.as_deref())?;
             }
             if let Some(ref sample_bb) = like_bbox {
                 let layers = parse_csv_list(&layer);
+                let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
+                let req = MatchSymbolRequest {
+                    file: &file,
+                    sample_bbox: [x0, y0, x1, y1],
+                    layout: &layout,
+                    auto_rotate: !no_rotate,
+                    min_score,
+                    allow_scale,
+                    allow_mirror,
+                    layers: &layers,
+                    offset,
+                    limit,
+                };
                 if json {
-                    let (x0, y0, x1, y1) = parse_bbox4(sample_bb)?;
-                    let res = match_symbol_file_rs(
-                        &file,
-                        [x0, y0, x1, y1],
-                        &layout,
-                        !no_rotate,
-                        min_score,
-                        allow_scale,
-                        allow_mirror,
-                        &layers,
-                        limit,
-                    )?;
+                    let res = command_dispatch::execute_match_symbol(&req)?;
                     let mut val = serde_json::to_value(&res)
                         .map_err(|e| format!("Failed serializing symbol match: {e}"))?;
                     if with_axes {
-                        attach_axis_locations_to_json(&mut val, &file, &layout, !no_rotate)?;
+                        attach_axis_locations_to_json_with_pack(&mut val, &file, &layout, !no_rotate, Some(&pack))?;
                     }
-                    finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                    print_json_pretty(&val)?;
+                    command_dispatch::query::QueryResponse { with_axes: false, ..response }
+                        .write_map(val, CliJson(None))?;
                 } else {
-                    execute_match_symbol_cmd(
-                        &file,
-                        sample_bb,
-                        &layout,
-                        no_rotate,
-                        &layers,
-                        min_score,
-                        allow_scale,
-                        allow_mirror,
-                        limit,
-                        false,
-                    )?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                    execute_match_symbol_cmd(&req, false)?;
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                    }
                 }
-            } else if let Some(ref pattern) = text {
-                let layers = parse_csv_list(&layer);
-                let etypes = parse_csv_list(&entity_type);
-                let eff_limit = if limit == 0 { 0 } else { limit.max(1) };
-                if Path::new(&file).is_dir() {
-                    if block.is_some() || bbox.is_some() || norm.is_some() || !layers.is_empty() || !etypes.is_empty() {
-                        return Err(
-                            "InvalidArgs: directory catalog `--text` search does not accept `--block`, `--bbox`, `--norm`, `--layer`, or `--type`"
-                                .to_string(),
-                        );
-                    }
-                    let cat_dir = resolve_catalog_dir_for_query(&file);
-                    let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
-                        &cat_dir,
-                        pattern,
-                        regex,
-                        &layout,
-                        !no_rotate,
-                        offset,
-                        eff_limit,
-                    )?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    if json {
-                        print_json_pretty(&res)?;
-                    } else {
+                return Ok(());
+            }
+            if let Some(pattern) = text.as_deref().filter(|_| Path::new(&file).is_dir()) {
+                let res = _rust_core::batch_frames::search_dir_or_catalog_paged_rs(
+                    &file,
+                    pattern,
+                    regex,
+                    &layout,
+                    !no_rotate,
+                    offset,
+                    limit,
+                )?;
+                let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                })?;
+                if json {
+                    print_json_pretty(&TypedAgentEnvelope::with_doc_id(&res, None, &envelope))?;
+                } else {
+                    println!(
+                        "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
+                        res.query,
+                        res.total_hits,
+                        res.matched_drawings,
+                        res.total_drawings_searched
+                    );
+                    for (i, h) in res.results.iter().enumerate() {
                         println!(
-                            "Catalog Search \"{}\" -> {} hits across {}/{} drawings",
-                            res.query,
-                            res.total_hits,
-                            res.matched_drawings,
-                            res.total_drawings_searched
-                        );
-                        for (i, h) in res.results.iter().enumerate() {
-                            println!(
-                                "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
-                                i + 1,
-                                h.score,
-                                h.source,
-                                h.rel_path,
-                                h.drawing_no,
-                                h.drawing_title,
-                                h.matched_snippet
-                            );
-                        }
-                    }
-                } else if layout.eq_ignore_ascii_case("all") {
-                    // Unified NormalizedScene pipeline for ALL `query --text` calls (`P1-7`, `P1-10`, `BOMB-10`):
-                    // identical `SceneEntityOut` schema with or without `block`, honoring `--include-occluded`.
-                    let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut val = query_layouts_paged(
-                        &file, &layout_names, !no_rotate, &layers, &etypes, block.as_deref(),
-                        Some((pattern.as_str(), regex)), false, include_points, include_occluded, offset, eff_limit,
-                        |lay| {
-                            Ok(resolve_bbox_or_norm_opts(
-                                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                            )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
-                        },
-                    )?;
-                    if with_axes {
-                        _rust_core::domains::attach_axis_locations_for_layout_or_all(
-                            &mut val,
-                            &file,
-                            "all",
-                            !no_rotate,
+                            "  {:>2}. [score={} | {}] {} | no={:?} title={:?} | {}",
+                            i + 1,
+                            h.score,
+                            h.source,
+                            h.rel_path,
+                            h.drawing_no,
+                            h.drawing_title,
+                            h.matched_snippet
                         );
                     }
-                    if json {
-                        finalize_query_json(&mut val, &file, false, source_file.as_deref(), &pack, snap_token.as_deref())?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        print_json_pretty(&val)?;
-                    } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                        println!("Layout: all ({} layouts) | Matched entities: {}", layout_names.len(), val["total"]);
+                }
+                return Ok(());
+            }
+            let bounds = |lay: &str| -> Result<_, CadError> {
+                Ok(resolve_bbox_or_norm_opts(
+                    &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+                )?.map(Into::into))
+            };
+            let mut opts = _rust_core::scene_ir::QueryExecOpts {
+                auto_rotate: !no_rotate,
+                filter: _rust_core::scene_ir::SceneQueryFilter {
+                    bbox: None, layers: &layers_parsed, etypes: if instances { &[] } else { &kinds },
+                    block_name: block.as_deref(), text_filter: text.as_deref().map(|p| (p, regex)),
+                    include_occluded, include_hidden_layers: include_hidden,
+                },
+                cursor: _rust_core::scene_ir::PageCursor::new(offset, limit),
+                include_points, include_raw_text, instances,
+            };
+            if layout.eq_ignore_ascii_case("all") {
+                let (count, val) = command_dispatch::query::query_all_layouts(&file, &opts, bounds)?;
+                if json {
+                    return command_dispatch::query::QueryResponse {
+                        finalize: QueryFinalizeOpts { layout: "all", ..response.finalize },
+                        ..response
+                    }.write_map(val, CliJson(None));
+                }
+                if save_context {
+                    rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                }
+                let label = if text.is_some() { "Matched entities" } else { "Matched" };
+                println!("Layout: all ({count} layouts) | {label}: {}", val["total"]);
+            } else {
+                opts.filter.bbox = bounds(&layout)?;
+                let page = response.load_page(&opts, include_properties && json)?;
+                if json {
+                    return response.write_page(&page, &opts, CliJson(None));
+                }
+                if instances {
+                    print_instances_page(&page, false)?;
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                     }
                 } else {
-                    let bb = resolve_bbox_or_norm_opts(
-                        &file,
-                        &layout,
-                        !no_rotate,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        true,
-                    )?
-                    .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
-                        block.as_deref(), Some((pattern.as_str(), regex)), false, offset, eff_limit)?;
-                    let mut res = page.entities(include_points, include_occluded)?;
-                    let saved = if save_context {
-                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
-                    } else {
-                        None
-                    };
-                    let eff_src = saved.as_deref().or(source_file.as_deref());
-                    if json {
-                        let rows = std::mem::take(&mut res.entities);
-                        print_query_page(
-                            &res, &rows, "entities", Some(pattern), with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
-                        )?;
-                    } else {
+                    let res = page.entities(include_points, include_occluded)?;
+                    if save_context {
+                        rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                    }
+                    if text.is_some() {
                         println!(
                             "Layout: {} | Matched entities: {} (showing {})",
                             res.active_layout, res.total, res.returned
@@ -3327,100 +2851,13 @@ fn run() -> Result<(), String> {
                                 e.handle_hex, e.etype, e.layer, e.block_path, e.text
                             );
                         }
-                    }
-                }
-            } else if layout.eq_ignore_ascii_case("all") {
-                let layout_names = list_target_layouts_for_all_file(&file)?;
-                let layers = parse_csv_list(&layer);
-                let mut val = query_layouts_paged(
-                    &file, &layout_names, !no_rotate, &layers, if instances { &[] } else { &kinds },
-                    block.as_deref(), None, instances, include_points, include_occluded, offset, limit,
-                    |lay| {
-                        Ok(resolve_bbox_or_norm_opts(
-                            &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                        )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
-                    },
-                )?;
-                if with_axes {
-                    _rust_core::domains::attach_axis_locations_for_layout_or_all(
-                        &mut val,
-                        &file,
-                        "all",
-                        !no_rotate,
-                    );
-                }
-                if json {
-                    finalize_query_json(&mut val, &file, instances, source_file.as_deref(), &pack, snap_token.as_deref())?;
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                    print_json_pretty(&val)?;
-                } else {
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    println!("Layout: all ({} layouts) | Matched: {}", layout_names.len(), val["total"]);
-                }
-            } else {
-                let bb = resolve_bbox_or_norm_opts(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                    true,
-                )?
-                .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let layers = parse_csv_list(&layer);
-                if instances {
-                    if json {
-                        let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &[],
-                            block.as_deref(), None, true, offset, limit)?;
-                        let mut res = page.instances()?;
-                        let saved = if save_context {
-                            Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
-                        } else {
-                            None
-                        };
-                        let eff_src = saved.as_deref().or(source_file.as_deref());
-                        let rows = std::mem::take(&mut res.instances);
-                        print_query_page(
-                            &res, &rows, "instances", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
-                        )?;
-                    } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    }
-                } else {
-                    let etypes = parse_csv_list(&entity_type);
-                    let page = QueryPage::load(&file, &layout, !no_rotate, bb, &layers, &etypes,
-                        block.as_deref(), None, false, offset, limit)?;
-                    let mut res = page.entities(include_points, include_occluded)?;
-                    let saved = if save_context {
-                        Some(v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?)
-                    } else {
-                        None
-                    };
-                    let eff_src = saved.as_deref().or(source_file.as_deref());
-                    if json {
-                        let rows = std::mem::take(&mut res.entities);
-                        print_query_page(
-                            &res, &rows, "entities", None, with_axes.then_some((&layout, !no_rotate)),
-                            &file, eff_src, &pack, snap_token.as_deref(),
-                        )?;
                     } else {
                         println!(
                             "Layout: {} | Units: {} | Matched: {} (returned={}, truncated={})",
                             res.active_layout, res.units.name, res.total, res.returned, res.truncated
                         );
-                        for (i, ent) in res.entities.iter().take(50).enumerate() {
+                        print_text_query_preview_note(res.entities.len());
+                        for (i, ent) in res.entities.iter().take(TEXT_QUERY_PREVIEW_LIMIT).enumerate() {
                             let ent = ent.entity;
                             println!(
                                 "  {:>2}. [{} | {} | {}] bbox={:?} len={:.2} area={:.2} {}",
@@ -3439,33 +2876,7 @@ fn run() -> Result<(), String> {
             }
             Ok(())
         })?,
-        Commands::MatchSymbol {
-            file,
-            sample_bbox,
-            layout,
-            no_rotate,
-            layer,
-            min_score,
-            allow_scale,
-            allow_mirror,
-            limit,
-            json,
-        } => {
-            let layers = parse_csv_list(&layer);
-            execute_match_symbol_cmd(
-                &file,
-                &sample_bbox,
-                &layout,
-                no_rotate,
-                &layers,
-                min_score,
-                allow_scale,
-                allow_mirror,
-                limit,
-                json,
-            )?;
-        }
-        Commands::Measure(boxed) => _rust_core::with_measure_snapshot(&boxed.file.clone(), || -> Result<(), String> {
+        Commands::Measure(boxed) => _rust_core::with_request_layout_snapshot(&boxed.file.clone(), &boxed.layout.clone(), || -> Result<(), CadError> {
             let MeasureArgs {
                 file,
                 source,
@@ -3476,6 +2887,11 @@ fn run() -> Result<(), String> {
                 no_rotate,
                 block,
                 loops,
+                net_drawing,
+                replay_areas,
+                evidence_pdf,
+                rooms,
+                symbols,
                 line_faces,
                 mixed_faces,
                 only,
@@ -3488,786 +2904,427 @@ fn run() -> Result<(), String> {
                 include_occluded,
                 gap_tol,
                 csv_dir,
+                xlsx,
                 offset,
                 limit,
                 context,
                 save_context,
                 json,
             } = *boxed;
+            if replay_areas {
+                if let Some(out) = evidence_pdf {
+                    return print_json_pretty(&_rust_core::drawing::export_evidence_pdf(&file, &out)?).map_err(CadError::from);
+                }
+                return print_json_pretty(&_rust_core::drawing::replay_areas(&file)?).map_err(CadError::from);
+            }
+            if net_drawing.is_some() && layout.eq_ignore_ascii_case("all") {
+                return Err(CadError::invalid_args("--net-drawing requires one layout"));
+            }
+            let flags = MeasureFlagSpec {
+                layout: &layout,
+                only: only.as_deref(),
+                loops,
+                rooms,
+                symbols,
+                instances,
+                line_faces,
+                mixed_faces,
+                has_csv_dir: csv_dir.is_some(),
+                has_xlsx: xlsx.is_some(),
+                has_gap_tol: gap_tol.is_some(),
+                has_block: block.is_some(),
+                has_source: source.is_some(),
+                unit: unit.as_deref(),
+                scale,
+                gap_tol,
+                min_area: Some(min_area),
+            };
+            let only_canon = flags.validate()?;
             if let Some(id) = source {
                 use _rust_core::scene_ir::source::{run, Action};
-                return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Measure)?);
-            }
-            if only.is_some() && layout.eq_ignore_ascii_case("all") {
-                return Err("InvalidArgs: --only requires one layout".into());
-            }
-            if (line_faces || mixed_faces) && (instances || layout.eq_ignore_ascii_case("all")) {
-                return Err("InvalidArgs: face reports require a single layout without instances".into());
+                let val = run(&file, &layout, !no_rotate, &id, Action::Measure)?;
+                let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &val,
+                    doc_id.as_deref(),
+                    EmptyExtra,
+                ))?;
+                return Ok(());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             let (eff_unit, eff_scale, unit_from_context) =
-                v7_bridge::resolve_measure_priors(unit.as_deref(), scale, &pack);
-            if layout.eq_ignore_ascii_case("all") {
-                let layout_names = list_target_layouts_for_all_file(&file)?;
-                let layers = parse_csv_list(&layer);
-                let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                let mut layout_loops = Vec::new();
-                let mut agg = _rust_core::command_dispatch::MultiLayoutMeasureAggregator::new(loops);
-                if instances && !loops {
-                    let mut val = query_layouts_paged(
-                        &file, &layout_names, !no_rotate, &layers, &[], block.as_deref(),
-                        None, true, false, false, offset, limit,
-                        |lay| {
-                            Ok(resolve_bbox_or_norm_opts(
-                                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
-                            )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]))
-                        },
-                    )?;
-                    if json {
-                        finalize_measure_json(
-                            &mut val,
-                            &file,
-                            unit_from_context,
-                            source_file.as_deref(),
-                            &pack,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        print_json_pretty(&val)?;
-                    } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                        println!(
-                            "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
-                            layout_names.len(), val["total"], val["offset"], val["returned"]
-                        );
-                    }
-                } else {
-                    for lay in &layout_names {
-                        let bb = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?;
-                        let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        if loops {
-                            let mut res = extract_closed_loops_rs_with_all_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                &layers,
-                                bb_arr,
-                                min_area,
-                                !no_vertices,
-                                limit,
-                                eff_unit,
-                                eff_scale,
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            )?;
-                            agg.push_layout(lay, res.total_net_area, None);
-                            if json {
-                                layout_loops.push(std::mem::take(&mut res.loops));
-                                layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
-                            }
-                        } else {
-                            let res = stats_impl_with_all_opts(
-                                &file,
-                                lay,
-                                !no_rotate,
-                                layer_csv.as_deref(),
-                                bb,
-                                eff_unit,
-                                eff_scale,
-                                include_nonplot_layers,
-                                gap_tol,
-                                include_occluded,
-                            )?;
-                            agg.push_layout(lay, res.total_net_area, Some(res.total_linear_length));
-                            if json {
-                                layouts_data.push(serde_json::to_value(res).map_err(|e| e.to_string())?);
-                            }
-                        }
-                    }
-                    let (summary_net_area, _) = agg.resolved_net_area();
-                    let (summary_linear_len, _) = agg.resolved_linear_length();
-                    let mut val = agg.into_json(Vec::new());
-                    if json {
-                        val["layouts_data"] = Value::Array(layouts_data);
-                        finalize_measure_json(
-                            &mut val,
-                            &file,
-                            unit_from_context,
-                            source_file.as_deref(),
-                            &pack,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        if loops {
-                            let summary = val.as_object().ok_or("missing measure summary")?;
-                            let layouts = val["layouts_data"].as_array()
-                                .filter(|v| v.len() == layout_loops.len())
-                                .ok_or("layout count mismatch")?;
-                            let views = layouts.iter().zip(&layout_loops)
-                                .map(|(layout, rows)| {
-                                    let summary = layout.as_object().filter(|v| v.contains_key("loops"))
-                                        .ok_or("missing loop summary")?;
-                                    Ok::<_, &str>(ResponseRows { summary, field: "loops", rows })
-                                }).collect::<Result<Vec<_>, _>>()?;
-                            print_json_pretty(&ResponseRows { summary, field: "layouts_data", rows: &views })?;
-                        } else {
-                            print_json_pretty(&val)?;
-                        }
-                    } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                        println!(
-                            "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
-                            layout_names.len(),
-                            summary_linear_len,
-                            summary_net_area
-                        );
-                    }
+                rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
+            let finalize = MeasureFinalizeOpts {
+                file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
+                skip_block_enrichments: false, unit_from_context,
+                source_file: source_file.as_deref(), pack: &pack, save_context,
+            };
+            let layers = parse_csv_list(&layer);
+            let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
+            let request = command_dispatch::measure::MeasureRequest {
+                flags, only: only_canon, finalize, offset, block: block.as_deref(), csv_dir: csv_dir.as_deref(), xlsx: xlsx.as_deref(),
+                options: command_dispatch::LayoutMeasureRequest {
+                    file: &file, auto_rotate: !no_rotate, layers: &layers, layer_csv: layer_csv.as_deref(),
+                    min_area, include_vertices: !no_vertices, limit, unit: eff_unit, scale: eff_scale,
+                    include_nonplot_layers, gap_tol, include_occluded, unit_from_context, skip_closed_loops: false,
+                },
+            };
+            let bounds = |lay: &str| resolve_bbox_or_norm_opts(
+                &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+            );
+            let persist = || -> Result<(), CadError> {
+                if save_context {
+                    rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
                 }
-            } else {
-                let (norm_layout, layout_selection_reason): (String, Option<String>) =
-                    if layout.eq_ignore_ascii_case("auto") {
-                        let cached = load_cad_doc_cached(&file)?;
-                        let ls = _rust_core::build_layer_states(&cached.doc);
-                        let (resolved, reason, _) =
-                            _rust_core::resolve_measure_layout_with_reason(&cached.doc, &layout, &ls)?;
-                        (resolved, Some(reason))
-                    } else {
-                        (layout.clone(), None)
-                    };
-                let bb = resolve_bbox_or_norm_opts(
-                    &file,
-                    &norm_layout,
-                    !no_rotate,
-                    bbox.as_deref(),
-                    norm.as_deref(),
-                    true,
-                )?;
-                let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let layers = parse_csv_list(&layer);
-                let cache = if json && !save_context && csv_dir.is_none() && !line_faces
-                    && !mixed_faces && !instances && only.is_none()
+                Ok(())
+            };
+            if layout.eq_ignore_ascii_case("all") {
+                let layouts = list_target_layouts_for_all_file(&file)?;
+                if json {
+                    return request.write_all(&layouts, bounds, CliJson(None));
+                }
+                if instances && !loops {
+                    let val = request.all_instances(&layouts, bounds)?;
+                    persist()?;
+                    println!(
+                        "Measure Instances Layout: all ({} layouts) | total={} offset={} returned={}",
+                        layouts.len(), val["total"], val["offset"], val["returned"]
+                    );
+                } else {
+                    let mut agg = command_dispatch::MultiLayoutMeasureAggregator::new(loops);
+                    for lay in &layouts {
+                        agg.measure_layout(&request.options, lay, bounds(lay)?)?;
+                    }
+                    persist()?;
+                    println!(
+                        "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
+                        layouts.len(), agg.resolved_linear_length().0, agg.resolved_net_area().0
+                    );
+                }
+                return Ok(());
+            }
+            let (active, reason) = command_dispatch::resolve_measure_norm_layout(&file, &layout)?;
+            let bb = bounds(&active)?;
+            if let Some(out) = net_drawing {
+                let report = request.rooms(bb)?;
+                let receipt = _rust_core::drawing::export_net_drawing(&file, &report, &out)?;
+                return print_json_pretty(&receipt).map_err(CadError::from);
+            }
+            let region = command_dispatch::measure::MeasureRegion {
+                layout: &active, reason: reason.as_deref(), bbox: bb,
+            };
+            if json || only_canon.is_some() {
+                let cache = if json && !save_context && csv_dir.is_none() && xlsx.is_none() && !line_faces
+                    && !mixed_faces && !instances && !rooms && only.is_none() && measure_cache::enabled()
                 {
-                    measure_cache::Entry::new(&file, &raw_args, &pack, source_file.as_deref())
+                    // Load the scene under the key the loops/stats pipeline uses, so the cache
+                    // key carries the doc_id this request reports; the pipeline then hits it.
+                    let cached = load_cad_doc_cached(&file)?;
+                    let (measure_layout, _, _) = resolve_measure_layout_with_reason(
+                        &cached.doc, &layout, &build_layer_states(&cached.doc),
+                    )?;
+                    drop(cached);
+                    _rust_core::scene_ir::load_or_build_scene_with_rotate(&file, &measure_layout, !no_rotate)?;
+                    _rust_core::request_doc_id(&file).and_then(|snapshot| {
+                        measure_cache::Entry::new(&file, raw_args, &pack, source_file.as_deref(), &snapshot)
+                    })
                 } else {
                     None
                 };
                 if let Some(bytes) = cache.as_ref().and_then(measure_cache::Entry::read) {
-                    return std::io::stdout().lock().write_all(&bytes).map_err(|e| e.to_string());
+                    write_stdout_bytes(&bytes).map_err(CadError::runtime)?;
+                    return Ok(());
                 }
-                if let Some(mode) = only.as_deref() {
-                    let mut val = _rust_core::measure_only(
-                        &file, &layout, !no_rotate, &layers, bb, eff_unit, eff_scale,
-                        include_nonplot_layers, include_occluded, mode,
-                    )?;
-                    if json {
-                        finalize_measure_json(&mut val, &file, unit_from_context, source_file.as_deref(), &pack)?;
-                    }
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                    return print_json_pretty(&val);
+                return request.write_single(&region, |_| Ok(bb), CliJson(cache));
+            }
+            if symbols {
+                let body = request.symbols(bb)?;
+                persist()?;
+                println!(
+                    "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
+                    body.active_layout,
+                    body.total_symbol_groups,
+                    body.legend_templates_count,
+                    body.unlabeled_clusters_count,
+                    body.total_field_instances,
+                    body.total_legend_excluded
+                );
+                for s in &body.symbols {
+                    println!(
+                        "  [{}] {} => count={} (legend_excluded={})",
+                        s.source, s.label, s.field_count, s.legend_excluded_count
+                    );
                 }
-                let attach_faces = |val: &mut Value, active: &str| -> Result<(), String> {
-                    if line_faces || mixed_faces {
-                        use _rust_core::scene_ir::{line_faces, mixed_faces, load_or_build_scene_with_rotate};
-                        let scene = load_or_build_scene_with_rotate(&file, active, !no_rotate)?;
-                        let opts = line_faces::Options {
-                            include_nonplot_layers, include_occluded, details: loops,
-                            no_vertices, offset, limit,
-                        };
-                        if line_faces {
-                            val["line_faces"] = line_faces::report(&scene, &layers, bb_arr, &opts)?;
-                        }
-                        if mixed_faces {
-                            val["mixed_faces"] = mixed_faces::report(&scene, &layers, bb_arr, &opts)?;
-                        }
-                    }
-                    Ok(())
-                };
+            } else if rooms {
+                let body = request.rooms(bb)?;
+                persist()?;
+                print!("{}", body.human_summary);
+            } else {
                 if loops {
-                    if json {
-                        let mut res = extract_closed_loops_rs_with_all_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            !no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        let rows = std::mem::take(&mut res.loops);
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing loops result: {e}"))?;
-                        finalize_measure_json(
-                            &mut val,
-                            &file,
-                            unit_from_context,
-                            source_file.as_deref(),
-                            &pack,
-                        )?;
-                        attach_faces(&mut val, &res.active_layout)?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        let summary = val.as_object().filter(|v| v.contains_key("loops"))
-                            .ok_or("missing loop summary")?;
-                        measure_cache::output(cache, &val, &ResponseRows { summary, field: "loops", rows: &rows })?;
-                    } else {
-                        execute_loops_cmd(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            &layers,
-                            bb_arr,
-                            min_area,
-                            no_vertices,
-                            limit,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                            false,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    }
+                    execute_loops_cmd(&request.loops(bb), false)?;
                 } else if instances {
-                    if json {
-                        let page = QueryPage::load(&file, &norm_layout, !no_rotate, bb_arr, &layers, &[],
-                            block.as_deref(), None, true, offset, limit)?;
-                        let res = page.instances()?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing instances result: {e}"))?;
-                        if let (Some(reason), Some(obj)) = (layout_selection_reason, val.as_object_mut()) {
-                            obj.insert("layout_selection_reason".into(), json!(reason));
-                        }
-                        finalize_measure_json(
-                            &mut val,
-                            &file,
-                            unit_from_context,
-                            source_file.as_deref(),
-                            &pack,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        print_json_pretty(&val)?;
-                    } else {
-                        execute_instances_cmd_paged(
-                            &file,
-                            &norm_layout,
-                            no_rotate,
-                            block.as_deref(),
-                            bb_arr,
-                            &layers,
-                            offset,
-                            limit,
-                            false,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    }
+                    print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
-                    if json {
-                        let res = stats_impl_with_all_opts(
-                            &file,
-                            &layout,
-                            !no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                        )?;
-                        if let Some(dir) = csv_dir.as_deref() {
-                            _rust_core::batch_frames::write_stats_csv(Path::new(dir), &res)?;
-                        }
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing stats result: {e}"))?;
-                        finalize_measure_json(
-                            &mut val,
-                            &file,
-                            unit_from_context,
-                            source_file.as_deref(),
-                            &pack,
-                        )?;
-                        attach_faces(&mut val, &res.active_layout)?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                        measure_cache::output(cache, &val, &val)?;
-                    } else {
-                        execute_stats_cmd(
-                            &file,
-                            &layout,
-                            no_rotate,
-                            layer_csv.as_deref(),
-                            bb,
-                            eff_unit,
-                            eff_scale,
-                            csv_dir.as_deref(),
-                            include_nonplot_layers,
-                            gap_tol,
-                            include_occluded,
-                            false,
-                        )?;
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
-                    }
+                    execute_stats_cmd(&request.stats(bb), false)?;
                 }
+                persist()?;
             }
             Ok(())
         })?,
-        Commands::Render(boxed) => {
-            let RenderArgs {
-                plot,
-                stb_layers,
-                file,
-                source,
-                out,
-                preview,
-                chord_tol,
-                layout,
-                bbox,
-                norm,
-                layer,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                shx_dir,
-                labels_json,
-                split_frames,
-                export_cad_dir,
-                cad_format,
-                tiles,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                context,
-                save_context,
-                json,
-            } = *boxed;
-            if plot && !out.to_ascii_lowercase().ends_with(".pdf") {
-                return Err("InvalidArgs: plot requires PDF output".into());
-            }
-            if let Some(id) = source {
+        Commands::Render(args) => {
+            _rust_core::with_request_layout_snapshot(&args.common.file, &args.common.layout, || -> Result<(), CadError> {
+            let renderer_backend = args
+                .renderer
+                .parse::<RenderBackend>()
+                .map_err(CadError::invalid_args)?;
+            let bbox_parsed = args.bbox.as_deref().map(parse_bbox4).transpose()?;
+            let norm_parsed = args.norm.as_deref().map(parse_bbox4).transpose()?;
+            let layers = parse_csv_list(&args.layer);
+            let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
+            let req = RenderRequest {
+                file: &args.common.file,
+                out: &args.out,
+                layout: &args.common.layout,
+                auto_rotate: !args.common.no_rotate,
+                theme: &args.common.theme,
+                bbox: bbox_parsed,
+                norm: norm_parsed,
+                layers: &layers,
+                max_px: args.max_px,
+                max_kb: args.max_kb,
+                ctb: args.common.ctb.as_deref(),
+                grid: args.grid,
+                font: args.font.as_deref(),
+                shx_dir: args.shx_dir.as_deref(),
+                labels_json: args.labels_json.as_deref(),
+                overwrite: false,
+                plot: args.plot,
+                stb_layers: args.stb_layers.as_deref(),
+                source: args.source.as_deref(),
+                preview: args.preview,
+                close_gaps: None,
+                split_frames: args.split_frames,
+                export_cad_dir: args.export_cad_dir.as_deref(),
+                cad_format: &args.cad_format,
+                tiles: args.tiles,
+                min_zoom: args.min_zoom,
+                max_zoom: args.max_zoom,
+                tile_size: args.tile_size,
+                format: args.format.as_deref(),
+                epsg: args.epsg,
+                renderer: renderer_backend,
+                ctx: ContextOpts {
+                    context: args.context.as_deref(),
+                    save_context: args.save_context,
+                },
+            };
+            let route = req.validate_and_route()?;
+            if let (RenderRoute::Source, Some(id)) = (route, req.source) {
                 use _rust_core::scene_ir::source::{run, Action};
-                return print_json_pretty(&run(&file, &layout, !no_rotate, &id, Action::Render { out: &out, max_px })?);
+                let val = run(
+                    req.file,
+                    req.layout,
+                    req.auto_rotate,
+                    id,
+                    Action::Render {
+                        out: req.out,
+                        max_px: req.max_px,
+                        render: _rust_core::render::render_source_entity_highlight,
+                    },
+                )?;
+                let doc_id = _rust_core::request_doc_id_or_derive(req.file);
+                print_json_pretty(&TypedAgentEnvelope::with_doc_id(
+                    &val,
+                    doc_id.as_deref(),
+                    EmptyExtra,
+                ))?;
+                return Ok(());
             }
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            let v7_ctx = Some((source_file.as_deref(), &pack, save_context));
-            let layers = parse_csv_list(&layer);
-            let layers_opt = (!layers.is_empty()).then_some(layers.as_slice());
-            if preview {
-                let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(&file, &out)?;
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing preview outcome: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx)?;
-                    print_json_pretty(&val)?;
-                } else {
-                    println!("Preview extracted [{}]: {} ({:.2} KB)", res.format, res.out_path, res.size_kb);
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(req.file), args.context.as_deref())?;
+            let v7_ctx = Some((source_file.as_deref(), &pack, args.save_context));
+            match route {
+                RenderRoute::Source => return Err(CadError::invalid_args("missing source")),
+                RenderRoute::Preview => {
+                    let res = _rust_core::rich_ir::explode_bridge::extract_dwg_preview_file(req.file, req.out)?;
+                    if args.common.json {
+                        print_render_outcome(&res, "auto", req.file, v7_ctx)?;
+                    } else {
+                        println!(
+                            "Preview extracted [{}]: {} ({:.2} KB)",
+                            res.format, res.out_path, res.size_kb
+                        );
+                    }
                 }
-            } else if tiles {
-                execute_tile_cmd(
-                    &file,
-                    &out,
-                    &layout,
-                    no_rotate,
-                    &theme,
-                    min_zoom,
-                    max_zoom,
-                    tile_size,
-                    format.as_deref().unwrap_or("png"),
-                    epsg,
-                    &gcp,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    shx_dir.as_deref(),
-                    layers_opt,
-                    json,
+                RenderRoute::Tiles => {
+                    let mut gcps: Vec<GcpPoint> = Vec::with_capacity(args.gcp.len());
+                    for raw in &args.gcp {
+                        gcps.push(parse_gcp_arg(raw)?);
+                    }
+                    execute_tile_cmd(
+                        &TileRenderRequest {
+                            file: req.file,
+                            out: req.out,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            min_zoom: req.min_zoom,
+                            max_zoom: req.max_zoom,
+                            tile_size: req.tile_size,
+                            format: req.format.unwrap_or("png"),
+                            epsg: req.epsg,
+                            gcps: &gcps,
+                            ctb: req.ctb,
+                            font: req.font,
+                            shx_dir: req.shx_dir,
+                            layers: layers_opt,
+                        },
+                        args.common.json,
+                        v7_ctx,
+                    )?;
+                }
+                RenderRoute::ExportCad => {
+                    let out_path = Path::new(req.out);
+                    let ext_is_pdf = out_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false);
+                    let fmt_is_pdf = req
+                        .format
+                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
+                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
+                        Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    let exp_dir = (req.split_frames && !out_is_pdf).then_some(req.out);
+                    let exp_pdf = out_is_pdf.then_some(pdf_target.as_deref().unwrap_or(req.out));
+                    let res = export_frames_unified_with_cad_rs(
+                        req.file,
+                        req.layout,
+                        req.auto_rotate,
+                        exp_dir,
+                        exp_pdf,
+                        req.export_cad_dir,
+                        req.cad_format,
+                        req.theme,
+                        req.max_px,
+                        req.max_kb,
+                        req.ctb,
+                        req.font,
+                        req.grid,
+                        req.shx_dir,
+                    )?;
+                    if args.common.json {
+                        print_render_outcome(&res, &res.active_layout, req.file, v7_ctx)?;
+                    } else {
+                        println!(
+                            "SplitFrames CAD [{}]: {} frames -> {:?}",
+                            res.active_layout, res.frame_count, args.export_cad_dir
+                        );
+                    }
+                }
+                RenderRoute::Pdf => execute_pdf_cmd(
+                    &PdfRenderRequest {
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
+                        full_norm_unbounded: false,
+                        ctb: req.ctb,
+                        grid: req.grid,
+                        font: req.font,
+                        split_frames: false,
+                        layers: layers_opt,
+                        plot: req.plot,
+                        stb_layers: req.stb_layers,
+                        shx_dir: req.shx_dir,
+                    },
+                    args.common.json,
                     v7_ctx,
-                )?;
-            } else if export_cad_dir.is_some() {
-                let out_is_pdf = Path::new(&out)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-                let exp_dir = if split_frames && !out_is_pdf {
-                    Some(out.as_str())
-                } else {
-                    None
-                };
-                let exp_pdf = if out_is_pdf { Some(out.as_str()) } else { None };
-                let res = export_frames_unified_with_cad_rs(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    exp_dir,
-                    exp_pdf,
-                    export_cad_dir.as_deref(),
-                    &cad_format,
-                    &theme,
-                    max_px,
-                    max_kb,
-                    ctb.as_deref(),
-                    font.as_deref(),
-                    grid,
-                )?;
-                if json {
-                    let mut val = serde_json::to_value(&res)
-                        .map_err(|e| format!("Failed serializing split-frames CAD: {e}"))?;
-                    finalize_render_json(&mut val, &file, v7_ctx)?;
-                    print_json_pretty(&val)?;
-                } else {
-                    println!(
-                        "SplitFrames CAD [{}]: {} frames -> {:?}",
-                        res.active_layout, res.frame_count, export_cad_dir
-                    );
-                }
-            } else {
-                let ext = Path::new(&out)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase());
-                if format.is_some() && split_frames {
-                    return Err(
-                        "InvalidFormat: --format does not apply to --split-frames output (per-frame JPEG/PDF); omit it"
-                            .to_string(),
-                    );
-                }
-                if format.is_some() && matches!(ext.as_deref(), Some("pdf" | "svg" | "glb")) {
-                    return Err(
-                        "InvalidFormat: --format (png/jpg/jpeg) only applies to raster render output; omit it for .pdf/.svg/.glb"
-                            .to_string(),
-                    );
-                }
-                match ext.as_deref() {
-                    Some("glb") => {
-                        let res = _rust_core::rich_ir::explode_bridge::export_document_glb_file(
-                            &file,
-                            &out,
-                            chord_tol,
-                            None,
-                        )?;
-                        if json {
-                            let mut val = serde_json::to_value(&res)
-                                .map_err(|e| format!("Failed serializing GLB outcome: {e}"))?;
-                            finalize_render_json(&mut val, &file, v7_ctx)?;
-                            print_json_pretty(&val)?;
-                        } else {
-                            println!(
-                                "GLB exported: {} ({:.2} KB, {} tris, {} verts, unit={})",
-                                res.out_path, res.size_kb, res.triangle_count, res.vertex_count, res.source_unit
-                            );
-                        }
-                    }
-                    Some("pdf") => execute_pdf_cmd(
-                        &file,
-                        &out,
-                        &layout,
-                        no_rotate,
-                        &theme,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        ctb.as_deref(),
-                        grid,
-                        font.as_deref(),
-                        split_frames,
-                        layers_opt,
-                        plot,
-                        stb_layers.as_deref(),
-                        json,
+                )?,
+                RenderRoute::Svg => execute_svg_cmd(
+                    &SvgRenderRequest {
+                        file: req.file,
+                        out: req.out,
+                        layout: req.layout,
+                        auto_rotate: req.auto_rotate,
+                        theme: req.theme,
+                        bbox: req.bbox,
+                        norm: req.norm,
+                        max_px: req.max_px,
+                        ctb: req.ctb,
+                        font: req.font,
+                        shx_dir: req.shx_dir,
+                        layers: layers_opt,
+                    },
+                    args.common.json,
+                    v7_ctx,
+                )?,
+                RenderRoute::Raster | RenderRoute::SplitFrames { .. } => {
+                    let resolved;
+                    let output: &str = if req.split_frames {
+                        req.out
+                    } else {
+                        resolved = _rust_core::render::resolve_raster_out_path(req.out, req.format)?;
+                        &resolved
+                    };
+                    execute_crop_cmd(
+                        &RasterRenderRequest {
+                            file: req.file,
+                            out: output,
+                            layout: req.layout,
+                            auto_rotate: req.auto_rotate,
+                            theme: req.theme,
+                            bbox: req.bbox,
+                            norm: req.norm,
+                            max_px: req.max_px,
+                            max_kb: req.max_kb,
+                            ctb: req.ctb,
+                            grid: req.grid,
+                            font: req.font,
+                            split_frames: req.split_frames,
+                            split_frames_pdf: matches!(
+                                route,
+                                RenderRoute::SplitFrames {
+                                    format: command_dispatch::SplitFramesFormat::Pdf
+                                }
+                            ),
+                            split_frames_png: matches!(
+                                route,
+                                RenderRoute::SplitFrames {
+                                    format: command_dispatch::SplitFramesFormat::Png
+                                }
+                            ),
+                            export_cad_dir: if req.split_frames {
+                                req.export_cad_dir
+                            } else {
+                                None
+                            },
+                            cad_format: req.cad_format,
+                            shx_dir: req.shx_dir,
+                            labels_json: if req.split_frames { None } else { req.labels_json },
+                            allow_labels_overwrite: false,
+                            revclouds: &[],
+                            layers: layers_opt,
+                            renderer: renderer_backend,
+                        },
+                        args.common.json,
                         v7_ctx,
-                    )?,
-                    Some("svg") => execute_svg_cmd(
-                        &file,
-                        &out,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        &layout,
-                        no_rotate,
-                        &theme,
-                        max_px,
-                        ctb.as_deref(),
-                        font.as_deref(),
-                        layers_opt,
-                        json,
-                        v7_ctx,
-                    )?,
-                    _ => execute_crop_cmd(
-                        &file,
-                        &_rust_core::render::resolve_raster_out_path(&out, format.as_deref())?,
-                        bbox.as_deref(),
-                        norm.as_deref(),
-                        &layout,
-                        no_rotate,
-                        &theme,
-                        max_px,
-                        max_kb,
-                        ctb.as_deref(),
-                        grid,
-                        font.as_deref(),
-                        split_frames,
-                        shx_dir.as_deref(),
-                        labels_json.as_deref(),
-                        layers_opt,
-                        json,
-                        v7_ctx,
-                    )?,
+                    )?;
                 }
             }
-            if !json && save_context {
-                v7_bridge::persist_rule_pack_context(Path::new(&file), &pack)?;
+            if !args.common.json && args.save_context {
+                rule_pack_ctx::persist_rule_pack_context(Path::new(req.file), &pack)?;
             }
-        }
-        Commands::Loops {
-            file,
-            layout,
-            no_rotate,
-            layer,
-            bbox,
-            min_area,
-            no_vertices,
-            gap_tol,
-            limit,
-            json,
-        } => {
-            let bb = match bbox {
-                Some(ref s) => {
-                    let (x0, y0, x1, y1) = parse_bbox4(s)?;
-                    Some([x0, y0, x1, y1])
-                }
-                None => None,
-            };
-            let layers = parse_csv_list(&layer);
-            execute_loops_cmd(
-                &file,
-                &layout,
-                no_rotate,
-                &layers,
-                bb,
-                min_area,
-                no_vertices,
-                limit,
-                None,
-                None,
-                false,
-                gap_tol,
-                false,
-                json,
-            )?;
-        }
-        Commands::Crop(boxed) => {
-            let CropArgs {
-                file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                max_kb,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                shx_dir,
-                labels_json,
-                json,
-            } = *boxed;
-            execute_crop_cmd(
-                &file,
-                &out,
-                bbox.as_deref(),
-                norm.as_deref(),
-                &layout,
-                no_rotate,
-                &theme,
-                max_px,
-                max_kb,
-                ctb.as_deref(),
-                grid,
-                font.as_deref(),
-                split_frames,
-                shx_dir.as_deref(),
-                labels_json.as_deref(),
-                None,
-                json,
-                None,
-            )?;
-        }
-        Commands::Pdf(args) => {
-            let PdfArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                bbox,
-                ctb,
-                grid,
-                font,
-                split_frames,
-                json,
-            } = *args;
-            execute_pdf_cmd(
-                &file,
-                &out,
-                &layout,
-                no_rotate,
-                &theme,
-                bbox.as_deref(),
-                None,
-                ctb.as_deref(),
-                grid,
-                font.as_deref(),
-                split_frames,
-                None,
-                false,
-                None,
-                json,
-                None,
-            )?;
-        }
-        Commands::Frames {
-            file,
-            layout,
-            no_rotate,
-            export_dir,
-            export_pdf,
-            export_cad_dir,
-            cad_format,
-            theme,
-            max_px,
-            max_kb,
-            json,
-        } => {
-            if export_dir.is_none() && export_pdf.is_none() && export_cad_dir.is_none() {
-                let res = detect_frames_rs(&file, &layout, !no_rotate)?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
-                    for f in &res.frames {
-                        println!(
-                            "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} no={:?} title={:?} (texts={}, tables={})",
-                            f.index,
-                            f.source,
-                            f.layer,
-                            f.width,
-                            f.height,
-                            f.bbox,
-                            f.drawing_no,
-                            f.drawing_title,
-                            f.text_count,
-                            f.table_count
-                        );
-                    }
-                }
-            } else {
-                let res = export_frames_unified_with_cad_rs(
-                    &file,
-                    &layout,
-                    !no_rotate,
-                    export_dir.as_deref(),
-                    export_pdf.as_deref(),
-                    export_cad_dir.as_deref(),
-                    &cad_format,
-                    &theme,
-                    max_px,
-                    max_kb,
-                    None,
-                    None,
-                    false,
-                )?;
-                if json {
-                    print_json_pretty(&res)?;
-                } else {
-                    println!("Layout: {} | Detected Frames: {}", res.active_layout, res.frame_count);
-                    for f in &res.frames {
-                        println!(
-                            "  #{:>2} [{} | {}] {:.0}x{:.0} bbox={:?} no={:?} title={:?}",
-                            f.index,
-                            f.source,
-                            f.layer,
-                            f.width,
-                            f.height,
-                            f.bbox,
-                            f.drawing_no,
-                            f.drawing_title
-                        );
-                    }
-                    if let Some(ref p) = res.combined_pdf_path {
-                        println!("Exported Multi-Page PDF: {}", p);
-                    }
-                }
-            }
-        }
-        Commands::Stats {
-            file,
-            layout,
-            no_rotate,
-            layer,
-            bbox,
-            instances,
-            block,
-            limit,
-            csv_dir,
-            json,
-        } => {
-            let bb = match bbox {
-                Some(ref s) => Some(parse_bbox4(s)?),
-                None => None,
-            };
-            if instances {
-                let bb_arr = bb.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                let layers: Vec<String> = layer.into_iter().collect();
-                execute_instances_cmd(
-                    &file,
-                    &layout,
-                    no_rotate,
-                    block.as_deref(),
-                    bb_arr,
-                    &layers,
-                    limit,
-                    json,
-                )?;
-            } else {
-                execute_stats_cmd(
-                    &file,
-                    &layout,
-                    no_rotate,
-                    layer.as_deref(),
-                    bb,
-                    None,
-                    None,
-                    csv_dir.as_deref(),
-                    false,
-                    None,
-                    false,
-                    json,
-                )?;
-            }
+            Ok(())
+        })?
         }
         Commands::Audit {
             file,
@@ -4278,35 +3335,36 @@ fn run() -> Result<(), String> {
             no_rotate,
             domain,
             line_faces,
+            spec,
             standards,
             layer_state,
-            lisp,
             accore_plugin,
             with_axes,
             gap_tol,
+            recursive,
+            no_recursive,
+            max_files,
             context,
             save_context,
             json,
-        } => {
-            if line_faces && (layout.eq_ignore_ascii_case("all") || Path::new(&file).is_dir()
-                || v7_bridge::is_dst_path(Path::new(&file))) {
-                return Err("InvalidArgs: --line-faces requires one drawing and a single layout".into());
-            }
+        } => _rust_core::with_request_layout_snapshot(&file, &layout, || -> Result<(), CadError> {
+            command_dispatch::validate_audit_line_faces(&file, &layout, line_faces)?;
+            _rust_core::error_classify::validate_domain_typed(&domain)?;
             let (source_file, pack) =
-                v7_bridge::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
-            let _rule_pack_guard = v7_bridge::enter_active_rule_pack(&pack);
-            if Path::new(&file).is_dir() || v7_bridge::is_dst_path(Path::new(&file)) {
-                let mut val = v7_bridge::audit_project_graph_path(Path::new(&file))?;
-                if let Some(ctx_v) =
-                    v7_bridge::build_context_applied_json(source_file.as_deref(), &pack)
-                {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("context_applied".into(), ctx_v);
-                    }
-                }
-                v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
+                rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
+            if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
+                project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
+                let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
+                let val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
+                let envelope = elicitation_eval::finalize_context_only(&EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                })?;
                 if json {
-                    print_json_pretty(&val)?;
+                    print_json_pretty(&TypedAgentEnvelope::with_doc_id(&val, None, &envelope))?;
                 } else {
                     println!(
                         "ProjectGraph Audit: {} | sheets={} | contradictions={} | dangling_callouts={}",
@@ -4317,107 +3375,60 @@ fn run() -> Result<(), String> {
                     );
                 }
             } else {
-                let eff_domain = v7_bridge::resolve_audit_domain(&domain, &pack).to_string();
+                let eff_domain = rule_pack_ctx::resolve_audit_domain(&domain, &pack).to_string();
                 let layers = parse_csv_list(&layer);
+                let native_opts = AuditNativeOpts {
+                    dwg_path: Some(Path::new(&file)),
+                    standards_path: standards.as_deref(),
+                    layer_state_path: layer_state.as_deref(),
+                    accore_plugin_path: accore_plugin.as_deref(),
+                };
+                let env_opts = EnvelopeFinalizeOpts {
+                    target_path: Path::new(&file),
+                    source_file: source_file.as_deref(),
+                    pack: &pack,
+                    save_context,
+                    fields_filter: None,
+                };
                 if layout.eq_ignore_ascii_case("all") {
-                    let layout_names = list_target_layouts_for_all_file(&file)?;
-                    let mut layouts_data: Vec<Value> = Vec::with_capacity(layout_names.len());
-                    let mut total_dims = 0usize;
-                    let mut total_anomalies = 0usize;
-                    for lay in &layout_names {
-                        let bbox_arr = resolve_bbox_or_norm_opts(
-                            &file,
-                            lay,
-                            !no_rotate,
-                            bbox.as_deref(),
-                            norm.as_deref(),
-                            true,
-                        )?
-                        .map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
-                        let (res, health) = audit_with_health(
-                            &file, lay, !no_rotate, bbox_arr, &layers, gap_tol,
-                        )?;
-                        total_dims += res.total_dims;
-                        total_anomalies += res.dim_anomalies.len();
-                        let health_val = serde_json::to_value(&health)
-                            .map_err(|e| format!("Failed serializing health result: {e}"))?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing audit result: {e}"))?;
-                        let mut aec_grid = None;
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("domain".into(), json!(eff_domain));
-                            obj.insert("health".into(), health_val);
-                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-                                obj, &file, lay, !no_rotate, &eff_domain, bbox_arr, &layers,
-                            )?;
-                        }
-                        if with_axes {
-                            if let Some(ref grid) = aec_grid {
-                                attach_axis_locations_with_grid(&mut val, grid);
-                            } else {
-                                attach_axis_locations_to_json(&mut val, &file, lay, !no_rotate)?;
-                            }
-                        }
-                        layouts_data.push(val);
-                    }
-                    let mut out_val = json!({
-                        "ok": true,
-                        "multi_layout": true,
-                        "active_layout": "all",
-                        "layout_count": layouts_data.len(),
-                        "domain": eff_domain,
-                        "total_dims": total_dims,
-                        "dim_anomalies_total": total_anomalies,
-                        "layouts_data": layouts_data,
-                    });
-                    let cached = load_cad_doc_cached(&file)?;
-                    let snap = out_val.clone();
-                    if let Some(obj) = out_val.as_object_mut() {
-                        v7_bridge::attach_audit_native_enrichments_with_plugin(
-                            obj,
-                            &cached.doc,
-                            Some(Path::new(&file)),
-                            standards.as_deref(),
-                            layer_state.as_deref(),
-                            lisp.as_deref(),
-                            accore_plugin.as_deref(),
-                        )?;
-                        if json {
-                            v7_bridge::attach_elicitation_and_context(
-                                obj,
-                                VerbKind::Audit,
-                                &cached.doc,
-                                Some(&snap),
-                                None,
-                                source_file.as_deref(),
-                                &pack,
-                                None,
-                            );
-                        }
-                    }
-                    v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut out_val))?;
+                    let (mut multi_body, signals, agg_metrics) = command_dispatch::audit_all_layouts(
+                        AuditLayoutBuildOpts {
+                            file: &file, layout: "all", auto_rotate: !no_rotate, domain: &eff_domain,
+                            bbox_filter: None, layers: &layers, max_anomalies: None, pack: &pack,
+                        },
+                        gap_tol, with_axes, json,
+                        |lay| Ok(resolve_bbox_or_norm_opts(
+                            &file, lay, !no_rotate, bbox.as_deref(), norm.as_deref(), true,
+                        )?.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1])),
+                    )?;
+                    let (native, envelope) = command_dispatch::build_audit_enablers_and_envelope(
+                        &file,
+                        &signals,
+                        &agg_metrics,
+                        &native_opts,
+                        &env_opts,
+                        json,
+                    )?;
                     if json {
-                        print_json_pretty(&out_val)?;
+                        let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                        multi_body.native = Some(&native);
+                        let env = ResponseEnvelope::with_context(
+                            doc_id,
+                            multi_body,
+                            envelope.unwrap_or_default(),
+                        );
+                        print_json_pretty(&env)?;
                     } else {
                         println!(
-                            "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={}",
-                            layout_names.len(),
+                            "Audit Layout: all ({} layouts) [domain={}] | total_dims={} | dim_anomalies={} | anchor_anomalies={} | chain_anomalies={}",
+                            multi_body.layout_count,
                             eff_domain,
-                            total_dims,
-                            total_anomalies
+                            multi_body.total_dims,
+                            multi_body.dim_anomalies_total,
+                            multi_body.dim_anchor_anomalies_total,
+                            multi_body.dim_chain_anomalies_total
                         );
-                        if let Some(sa) = out_val.get("standards_audit") {
-                            println!("  [STANDARDS] {sa}");
-                        }
-                        if let Some(ls) = out_val.get("layer_state_audit") {
-                            println!("  [LAYER-STATE] {ls}");
-                        }
-                        if let Some(lp) = out_val.get("lisp_probe") {
-                            println!("  [LISP] {lp}");
-                        }
-                        if let Some(ap) = out_val.get("accore_plugin") {
-                            println!("  [ACCORE] {ap}");
-                        }
+                        print_audit_native(&native);
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -4440,80 +3451,89 @@ fn run() -> Result<(), String> {
                     let eff_audit_layout = res.active_layout.clone();
                     let has_native_flags = standards.is_some()
                         || layer_state.is_some()
-                        || lisp.is_some()
                         || accore_plugin.is_some();
                     if json || has_native_flags {
-                        let health_val = serde_json::to_value(&health)
-                            .map_err(|e| format!("Failed serializing health result: {e}"))?;
-                        let mut val = serde_json::to_value(&res)
-                            .map_err(|e| format!("Failed serializing audit result: {e}"))?;
-                        let mut aec_grid = None;
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("domain".into(), json!(eff_domain));
-                            obj.insert("health".into(), health_val);
-                            aec_grid = enrich_audit_json_with_domain_filtered_returning_grid(
-                                obj,
+                        let prepared = command_dispatch::prepare_audit_layout(
+                            &res,
+                            &AuditLayoutBuildOpts {
+                                file: &file,
+                                layout: &eff_audit_layout,
+                                auto_rotate: !no_rotate,
+                                domain: &eff_domain,
+                                bbox_filter: bbox_arr,
+                                layers: &layers,
+                                max_anomalies: None,
+                                pack: &pack,
+                            },
+                        )?;
+                        let (native, envelope) =
+                            command_dispatch::build_audit_enablers_and_envelope(
                                 &file,
-                                &eff_audit_layout,
-                                !no_rotate,
-                                &eff_domain,
-                                bbox_arr,
-                                &layers,
+                                &prepared.signals,
+                                &prepared.metrics,
+                                &native_opts,
+                                &env_opts,
+                                json,
                             )?;
-                            let cached = load_cad_doc_cached(&file)?;
-                            v7_bridge::attach_audit_native_enrichments_with_plugin(
-                                obj,
-                                &cached.doc,
-                                Some(Path::new(&file)),
-                                standards.as_deref(),
-                                layer_state.as_deref(),
-                                lisp.as_deref(),
-                                accore_plugin.as_deref(),
-                            )?;
-                            if json {
-                                let snap = Value::Object(obj.clone());
-                                v7_bridge::attach_elicitation_and_context(
-                                    obj,
-                                    VerbKind::Audit,
-                                    &cached.doc,
-                                    Some(&snap),
-                                    None,
-                                    source_file.as_deref(),
-                                    &pack,
-                                    None,
-                                );
-                            }
-                        }
                         if json {
-                            if with_axes {
-                                if let Some(ref grid) = aec_grid {
-                                    attach_axis_locations_with_grid(&mut val, grid);
-                                } else {
-                                    attach_axis_locations_to_json(
-                                        &mut val,
-                                        &file,
-                                        &eff_audit_layout,
-                                        !no_rotate,
-                                    )?;
-                                }
-                            }
-                            if line_faces {
-                                use _rust_core::scene_ir::{line_faces, load_or_build_scene_with_rotate};
-                                let scene = load_or_build_scene_with_rotate(&file, &eff_audit_layout, !no_rotate)?;
-                                val["line_faces"] = line_faces::report(&scene, &layers, bbox_arr, &Default::default())?;
-                            }
-                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, Some(&mut val))?;
-                            print_json_pretty(&val)?;
+                            let (item_grid, axis_summary) =
+                                command_dispatch::resolve_audit_axis_grid(
+                                    with_axes,
+                                    &prepared.domain_result,
+                                    &file,
+                                    &eff_audit_layout,
+                                    !no_rotate,
+                                    &pack,
+                                )?;
+                            let line_faces_val = if line_faces {
+                                use _rust_core::scene_ir::{
+                                    line_faces as lf, load_or_build_scene_with_rotate,
+                                };
+                                let scene = load_or_build_scene_with_rotate(
+                                    &file,
+                                    &eff_audit_layout,
+                                    !no_rotate,
+                                )?;
+                                Some(lf::report(&scene, &layers, bbox_arr, &Default::default())?)
+                            } else {
+                                None
+                            };
+                            let spec_audit_val = if spec {
+                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                                Some(serde_json::to_value(&report).map_err(|e| CadError::runtime(e.to_string()))?)
+                            } else {
+                                None
+                            };
+                            let doc_id = _rust_core::request_doc_id_or_derive(&file);
+                            let body = AuditLayoutBody::from_opts(AuditLayoutBodyOpts {
+                                res: &res,
+                                health: &health,
+                                domain: &eff_domain,
+                                domain_payload: &prepared.domain_result.payload,
+                                extra_degraded_reasons: &prepared
+                                    .domain_result
+                                    .extra_degraded_reasons,
+                                max_anomalies: None,
+                                item_axis_grid: item_grid.as_deref().map(|v| v.as_ref()),
+                                axis_grid_summary: axis_summary,
+                                native: Some(&native),
+                                context: envelope.as_ref(),
+                                line_faces: line_faces_val,
+                                spec_audit: spec_audit_val,
+                            });
+                            let env = ResponseEnvelope::new(doc_id, body);
+                            print_json_pretty(&env)?;
                         } else {
-                            v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
                             println!(
-                                "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                                "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                                 res.active_layout,
                                 eff_domain,
                                 health.status,
                                 health.finding_count,
                                 res.total_dims,
                                 res.dim_anomalies.len(),
+                                res.dim_anchor_anomalies_total,
+                                res.dim_chain_anomalies_total,
                                 res.leader_bindings.len()
                             );
                             println!(
@@ -4523,29 +3543,31 @@ fn run() -> Result<(), String> {
                                 res.overlay_shapes_count,
                                 res.total_net_area_cad
                             );
-                            if let Some(sa) = val.get("standards_audit") {
-                                println!("  [STANDARDS] {sa}");
-                            }
-                            if let Some(ls) = val.get("layer_state_audit") {
-                                println!("  [LAYER-STATE] {ls}");
-                            }
-                            if let Some(lp) = val.get("lisp_probe") {
-                                println!("  [LISP] {lp}");
-                            }
-                            if let Some(ap) = val.get("accore_plugin") {
-                                println!("  [ACCORE] {ap}");
+                            print_audit_native(&native);
+                            if spec {
+                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                                println!(
+                                    "DXF Spec    : {} errors, {} warnings{}",
+                                    report.error_count,
+                                    report.warning_count,
+                                    if report.truncated { " (truncated)" } else { "" }
+                                );
                             }
                         }
                     } else {
-                        v7_bridge::finalize_saved_context_in_json(Path::new(&file), &pack, save_context, None)?;
+                        if save_context {
+                            rule_pack_ctx::persist_rule_pack_context(Path::new(&file), &pack)?;
+                        }
                         println!(
-                            "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (anomalies: {}) | Leaders bound: {}",
+                            "Audit Layout: {} [domain={}] | Health: {} ({} findings) | Dims: {} (overrides: {}, anchor: {}, chain: {}) | Leaders bound: {}",
                             res.active_layout,
                             eff_domain,
                             health.status,
                             health.finding_count,
                             res.total_dims,
                             res.dim_anomalies.len(),
+                            res.dim_anchor_anomalies_total,
+                            res.dim_chain_anomalies_total,
                             res.leader_bindings.len()
                         );
                         println!(
@@ -4555,10 +3577,31 @@ fn run() -> Result<(), String> {
                             res.overlay_shapes_count,
                             res.total_net_area_cad
                         );
+                        if spec {
+                            let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
+                            println!(
+                                "DXF Spec    : {} errors, {} warnings{}",
+                                report.error_count,
+                                report.warning_count,
+                                if report.truncated { " (truncated)" } else { "" }
+                            );
+                        }
                         for a in res.dim_anomalies.iter().take(15) {
                             println!(
                                 "  [DIM {}] handle={} shown=\"{}\" measured={:.2} ratio={:?}",
                                 a.severity, a.handle, a.shown, a.measured_cad, a.ratio
+                            );
+                        }
+                        for aa in res.dim_anchor_anomalies.iter().take(15) {
+                            println!(
+                                "  [ANCHOR {}] handle={} {} shown=\"{}\" kind={} drift_cad={:?} nearest={:?}",
+                                aa.severity, aa.handle, aa.anchor_which, aa.shown, aa.kind, aa.axis_drift_cad, aa.nearest_handle
+                            );
+                        }
+                        for ca in res.dim_chain_anomalies.iter().take(10) {
+                            println!(
+                                "  [CHAIN {}] total={} (\"{}\", {:.2}) vs {} subs (sum={:.2}, diff={:+.2}) kind={}",
+                                ca.severity, ca.total_handle, ca.total_shown, ca.total_measured_cad, ca.sub_handles.len(), ca.sub_sum_measured_cad, ca.geometric_diff_cad, ca.kind
                             );
                         }
                         for ac in res.area_checks.iter().take(10) {
@@ -4570,7 +3613,8 @@ fn run() -> Result<(), String> {
                     }
                 }
             }
-        }
+            Ok(())
+        })?,
         Commands::Diff {
             file_a,
             file_b,
@@ -4642,83 +3686,7 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        Commands::Tile(boxed) => {
-            let TileArgs {
-                file,
-                out,
-                layout,
-                no_rotate,
-                theme,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                format,
-                epsg,
-                gcp,
-                ctb,
-                font,
-                shx_dir,
-                json,
-            } = *boxed;
-            execute_tile_cmd(
-                &file,
-                &out,
-                &layout,
-                no_rotate,
-                &theme,
-                min_zoom,
-                max_zoom,
-                tile_size,
-                &format,
-                epsg,
-                &gcp,
-                ctb.as_deref(),
-                font.as_deref(),
-                shx_dir.as_deref(),
-                None,
-                json,
-                None,
-            )?;
-        }
-        Commands::Batch {
-            input_dir,
-            out,
-            recursive,
-            no_recursive,
-            layout,
-            no_rotate,
-            max_files,
-            json,
-        } => {
-            let effective_recursive = recursive && !no_recursive;
-            execute_batch_cmd(
-                &input_dir,
-                &out,
-                effective_recursive,
-                &layout,
-                no_rotate,
-                max_files,
-                json,
-            )?;
-        }
-        Commands::CatalogSearch {
-            catalog_dir,
-            query,
-            regex,
-            limit,
-            json,
-        } => {
-            execute_catalog_search_cmd(&catalog_dir, &query, regex, limit, json)?;
-        }
-        Commands::Schema { command, json: _ } => {
-            let val = match command {
-                Some(ref cmd) => schema::build_command_schema(cmd)?,
-                None => schema::build_top_schema(),
-            };
-            print_json_pretty(&val)?;
-        }
         Commands::Mcp {
-            profile,
             workspace,
             allow_external_output,
         } => {
@@ -4727,7 +3695,6 @@ fn run() -> Result<(), String> {
                 None => None,
             };
             let cfg = McpServerConfig {
-                profile,
                 workspace: ws,
                 allow_external_output,
                 allow_external_xrefs: cli.allow_external_xrefs,
@@ -4735,228 +3702,33 @@ fn run() -> Result<(), String> {
             };
             run_mcp_stdio_with_config(cfg)?;
         }
-        Commands::Axes {
+        Commands::Eval {
+            input,
+            code,
             file,
-            layout,
-            no_rotate,
-            locate,
-            context,
-            save_context,
-            json,
+            dts,
+            workspace,
+            max_instructions,
+            max_open_bytes,
+            json: _,
         } => {
-            let locate_xy = match locate.as_deref() {
-                Some(pt_str) => Some(_rust_core::command_dispatch::parse_xy_str(pt_str)?),
-                None => None,
-            };
-            let (grid, located, val) = _rust_core::command_dispatch::execute_axes(
-                _rust_core::command_dispatch::AxesRequest {
-                    file: &file,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    locate: locate_xy,
-                    ctx: _rust_core::command_dispatch::ContextOpts {
-                        context: context.as_deref(),
-                        save_context,
-                    },
-                },
-            )?;
-            if json {
-                print_json_pretty(&val)?;
-            } else {
-                println!(
-                    "Axes [{}]: {} X-axes, {} Y-axes, {} intersections",
-                    grid.layout,
-                    grid.x_axes.len(),
-                    grid.y_axes.len(),
-                    grid.intersections.len()
-                );
-                if let Some(loc) = located {
-                    println!("Located: {}", loc.description);
-                }
-            }
-        }
-        Commands::CrossCheck {
-            file,
-            layout,
-            no_rotate,
-            context,
-            save_context,
-            json,
-        } => {
-            let (rep, val) = _rust_core::command_dispatch::execute_cross_check(
-                _rust_core::command_dispatch::CrossCheckRequest {
-                    file: &file,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    ctx: _rust_core::command_dispatch::ContextOpts {
-                        context: context.as_deref(),
-                        save_context,
-                    },
-                },
-            )?;
-            if json {
-                print_json_pretty(&val)?;
-            } else {
-                println!(
-                    "CrossCheck [{}]: tables={} items={} match={} missing={} extra={}",
-                    rep.layout,
-                    rep.schedule_tables_found,
-                    rep.items_checked,
-                    rep.matched,
-                    rep.plan_missing,
-                    rep.plan_extra
-                );
-                for it in rep.items.iter().take(30) {
-                    println!(
-                        "  [{}] {} table={} plan={} delta={:+}",
-                        it.status, it.code, it.table_qty, it.plan_qty, it.delta
-                    );
-                }
-            }
-        }
-        Commands::OverlayCheck {
-            files,
-            layout,
-            no_rotate,
-            base_layer,
-            other_layer,
-            clash_tol,
-            limit,
-            context,
-            save_context,
-            json,
-        } => {
-            let bl = parse_csv_list(&base_layer);
-            let ol = parse_csv_list(&other_layer);
-            let (rep, val) = _rust_core::command_dispatch::execute_overlay_check(
-                _rust_core::command_dispatch::OverlayCheckRequest {
-                    files: &files,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    base_layers: &bl,
-                    other_layers: &ol,
-                    clash_tol,
-                    limit,
-                    ctx: _rust_core::command_dispatch::ContextOpts {
-                        context: context.as_deref(),
-                        save_context,
-                    },
-                },
-            )?;
-            if json {
-                print_json_pretty(&val)?;
-            } else {
-                println!(
-                    "OverlayCheck base={} axes={}x{} clashes={}",
-                    rep.base_file, rep.base_axes[0], rep.base_axes[1], rep.total_clashes
-                );
-                for al in &rep.alignments {
-                    println!(
-                        "  Align {}: aligned={} matches={} scale={:?} rot={:?}deg rms={:?}",
-                        al.file, al.aligned, al.matched_intersections, al.scale, al.rotation_deg, al.rms_error
-                    );
-                }
-            }
-        }
-        Commands::Pmi {
-            file,
-            layout,
-            no_rotate,
-            context,
-            save_context,
-            json,
-        } => {
-            let (rep, val) = _rust_core::command_dispatch::execute_pmi(
-                _rust_core::command_dispatch::PmiRequest {
-                    file: &file,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                    ctx: _rust_core::command_dispatch::ContextOpts {
-                        context: context.as_deref(),
-                        save_context,
-                    },
-                },
-            )?;
-            if json {
-                print_json_pretty(&val)?;
-            } else {
-                println!(
-                    "PMI [{}]: GD&T={} ISO286={} Threads={} Chamfers={} Roughness={}",
-                    rep.layout,
-                    rep.gdt_count,
-                    rep.iso286_count,
-                    rep.thread_count,
-                    rep.chamfer_count,
-                    rep.roughness_count
-                );
-            }
-        }
-        Commands::Svg(args) => {
-            let SvgArgs {
+            if !run_eval_cmd(EvalCmdArgs {
+                input,
+                code,
                 file,
-                out,
-                bbox,
-                norm,
-                layout,
-                no_rotate,
-                theme,
-                max_px,
-                ctb,
-                json,
-            } = *args;
-            execute_svg_cmd(
-                &file,
-                &out,
-                bbox.as_deref(),
-                norm.as_deref(),
-                &layout,
-                no_rotate,
-                &theme,
-                max_px,
-                ctb.as_deref(),
-                None,
-                None,
-                json,
-                None,
-            )?;
-        }
-        Commands::Health {
-            file,
-            layout,
-            no_rotate,
-            json,
-        } => {
-            let (res, val) = _rust_core::command_dispatch::execute_health(
-                _rust_core::command_dispatch::HealthRequest {
-                    file: &file,
-                    layout: &layout,
-                    auto_rotate: !no_rotate,
-                },
-            )?;
-            if json {
-                print_json_pretty(&val)?;
-            } else {
-                println!(
-                    "Health [{}]: {} ({} findings) | visible={}, texts={}, tables={}, oda_fallback={}",
-                    res.layout,
-                    res.status,
-                    res.finding_count,
-                    res.visible_entities,
-                    res.text_count,
-                    res.table_count,
-                    res.needs_oda_fallback
-                );
-                for f in &res.findings {
-                    println!(
-                        "  [{} | {} | count={}] {} -> {}",
-                        f.severity, f.code, f.count, f.message, f.recommendation
-                    );
-                }
+                dts,
+                workspace,
+                max_instructions,
+                max_open_bytes,
+            })? {
+                *eval_failed = true;
+                return Ok(());
             }
         }
         Commands::Annotate {
             file,
             create,
+            dwg_version,
             edit,
             out,
             note,
@@ -4967,12 +3739,17 @@ fn run() -> Result<(), String> {
             no_rotate,
             allow_lossy_dwg,
             strict_lossless,
+            overlay,
             context,
             save_context,
             json,
         } => {
             if let Some(spec) = create {
-                let result = _rust_core::drawing::create_from_file(&spec, &out)?;
+                let result = _rust_core::drawing::create_from_file_with_version_typed(
+                    &spec,
+                    &out,
+                    dwg_version.as_deref(),
+                )?;
                 if json {
                     print_json_pretty(&result)?;
                 } else {
@@ -4982,14 +3759,30 @@ fn run() -> Result<(), String> {
             }
             let file = file.ok_or("InvalidArgs: provide a source drawing or --create <spec.json>")?;
             if let Some(spec) = edit {
-                let result = _rust_core::drawing::edit_from_file(&file, &spec, &out)?;
+                let result = _rust_core::drawing::edit_from_file_with_opts(
+                    &file,
+                    &spec,
+                    &out,
+                    strict_lossless,
+                )?;
                 if json || result["published"] != true {
                     print_json_pretty(&result)?;
+                } else if result["degraded"] == true {
+                    println!("Saved edits to {out} (degraded)");
+                    eprintln!(
+                        "warning: degraded edit {}. Use --strict-lossless to reject lossy writes.",
+                        result["degraded_reasons"]
+                    );
                 } else {
                     println!("Saved verified Model edits to {out}");
                 }
                 return Ok(());
             }
+            let effective_allow_lossy = if strict_lossless && !allow_lossy_dwg {
+                false
+            } else {
+                true
+            };
             let mut all_notes: Vec<ReviewAnnotation> = Vec::new();
             if let Some(ref np) = notes_json {
                 all_notes.extend(parse_notes_json_file(np)?);
@@ -5006,8 +3799,9 @@ fn run() -> Result<(), String> {
                     layer: Some(&layer),
                     layout: &layout,
                     auto_rotate: !no_rotate,
-                    allow_lossy_dwg,
+                    allow_lossy_dwg: effective_allow_lossy,
                     strict_lossless,
+                    overlay,
                     ctx: _rust_core::command_dispatch::ContextOpts {
                         context: context.as_deref(),
                         save_context,
@@ -5017,41 +3811,191 @@ fn run() -> Result<(), String> {
             if json {
                 print_json_pretty(&val)?;
             } else {
-                println!(
-                    "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
-                    res.out_dxf_path,
-                    res.layer,
-                    res.annotations_added,
-                    res.audit_anomalies_added
-                );
+                print_annotate_human_summary(&res);
             }
         }
+        Commands::ImportPdf(args) => execute_pdf_import_cmd(&args)?,
+        Commands::Web(args) => run_web_cmd(*args)?,
     }
+    _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
 }
 
+fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateReviewOutcome) {
+    if res.overlay_mode {
+        println!(
+            "Annotated XREF overlay -> {} (base={}, layer={}, added={}, audit_anomalies={})",
+            res.out_dxf_path,
+            res.xref_base_path.as_deref().unwrap_or(""),
+            res.layer,
+            res.annotations_added,
+            res.audit_anomalies_added
+        );
+    } else {
+        println!(
+            "Annotated DXF -> {} (layer={}, added={}, audit_anomalies={})",
+            res.out_dxf_path,
+            res.layer,
+            res.annotations_added,
+            res.audit_anomalies_added
+        );
+    }
+}
+
+fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
+    #[cfg(feature = "web")]
+    {
+        _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
+            file: args.file,
+            host: args.host,
+            port: args.port,
+            open: args.open,
+            no_open: args.no_open,
+            ui_dir: args.ui_dir,
+            samples_dir: args.samples_dir,
+            dev_proxy: args.dev_proxy,
+            json: args.json,
+        })
+    }
+    #[cfg(not(feature = "web"))]
+    {
+        let _ = args;
+        Err(CadError::invalid_args(
+            "This build was compiled without the `web` feature; rebuild with `--features cli` or `--features web`.",
+        ))
+    }
+}
+
+struct EvalCmdArgs {
+    input: Option<String>,
+    code: Option<String>,
+    file: Option<String>,
+    dts: bool,
+    workspace: Option<String>,
+    max_instructions: usize,
+    max_open_bytes: u64,
+}
+
+fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
+    #[cfg(feature = "agent-compiler")]
+    {
+        let EvalCmdArgs {
+            input,
+            code,
+            file,
+            dts,
+            workspace,
+            max_instructions,
+            max_open_bytes,
+        } = args;
+        let hard_cap = _rust_core::compiler_host::HARD_MAX_OPEN_DOC_BYTES;
+        if max_open_bytes == 0 || max_open_bytes > hard_cap {
+            return Err(CadError::invalid_args(format!(
+                "eval: --max-open-bytes must be in 1..={hard_cap} (got {max_open_bytes})"
+            )));
+        }
+        if dts {
+            print!("{}", _rust_core::compiler_host::COMPILER_DTS);
+            return Ok(true);
+        }
+        let stdin_mode = input.as_deref() == Some("-");
+        if let Some(ref pos) = input {
+            if pos != "-" && file.is_some() {
+                return Err(CadError::invalid_args(
+                    "eval: specify only one of positional input, --file, or --code",
+                ));
+            }
+        }
+        let src_count = usize::from(code.is_some())
+            + usize::from(file.is_some())
+            + usize::from(input.is_some());
+        if src_count != 1 {
+            return Err(CadError::invalid_args(
+                "eval: pass exactly one of --code '<js>', --file <path>, '-', or --dts",
+            ));
+        }
+        let (source, filename) = if let Some(inline) = code {
+            (inline, "<inline>.js".to_owned())
+        } else if stdin_mode {
+            use std::io::Read as _;
+            let mut buf = String::new();
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .map_err(|e| CadError::runtime(format!("eval: failed reading stdin: {e}")))?;
+            (buf, "<stdin>.js".to_owned())
+        } else {
+            let path_str = file.or(input).unwrap_or_default();
+            let text = std::fs::read_to_string(&path_str).map_err(|e| {
+                CadError::runtime(format!("eval: failed reading '{path_str}': {e}"))
+            })?;
+            (text, path_str)
+        };
+        let ws = match workspace {
+            Some(ref dir) => Some(validate_workspace_arg(dir)?),
+            None => std::env::current_dir().ok(),
+        };
+        let opts = _rust_core::compiler_host::CompilerEvalOpts {
+            workspace: ws,
+            max_instructions,
+            max_open_doc_bytes: max_open_bytes,
+            filename,
+        };
+        match _rust_core::compiler_host::eval_cad_script(&source, &opts) {
+            Ok(val) => {
+                print_json_pretty(&val)?;
+                Ok(true)
+            }
+            Err(err_val) => {
+                let code = err_val
+                    .get("error_code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("EVAL_ERROR");
+                _rust_core::cad_trace::mark_outcome(false, code);
+                _rust_core::cad_trace::record_step("cli.exit", "eval", &format!("ERR:{code}"));
+                print_json_pretty(&err_val)?;
+                Ok(false)
+            }
+        }
+    }
+    #[cfg(not(feature = "agent-compiler"))]
+    {
+        let _ = args;
+        Err(CadError::runtime(
+            "eval requires building maiyulao-cad with the `agent-compiler` feature",
+        ))
+    }
+}
+
 fn main() -> ExitCode {
+    _rust_core::ensure_domain_hooks_registered();
     let want_json = std::env::args().any(|a| a == "--json");
-    match run() {
+    match run_cli() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            let classified = _rust_core::error_classify::classify_error_message(&e);
+        Err(err) => {
+            let classified = err.classify();
+            let message = err.to_string();
             let error_code = classified.code;
             let hint = classified.hint;
             if want_json {
-                let envelope = json!({
+                let mut envelope = json!({
                     "ok": false,
                     "error_code": error_code,
-                    "message": e,
+                    "message": message,
                     "hint": hint,
                 });
-                match serde_json::to_string_pretty(&envelope) {
-                    Ok(s) => println!("{s}"),
-                    Err(ser_err) => eprintln!("error [{error_code}]: {e} (json serialize failed: {ser_err})"),
+                if let Some((blocked, total)) = err.blocked_report() {
+                    envelope["blocked"] = json!(blocked);
+                    envelope["blocked_total"] = json!(total);
                 }
-                eprintln!("error [{error_code}]: {e}");
+                match serde_json::to_string_pretty(&envelope) {
+                    Ok(s) => {
+                        let _ = writeln!(std::io::stdout().lock(), "{s}");
+                    }
+                    Err(ser_err) => eprintln!("error [{error_code}]: {message} (json serialize failed: {ser_err})"),
+                }
+                eprintln!("error [{error_code}]: {message}");
             } else {
-                eprintln!("error: {e}");
+                eprintln!("error: {message}");
             }
             ExitCode::from(classified.exit_code)
         }
@@ -5080,62 +4024,6 @@ mod tests {
     }
 
     #[test]
-    fn test_schema_builders_cover_commands() {
-        let top = schema::build_top_schema();
-        let cmds = top["commands"].as_array().unwrap();
-        assert_eq!(cmds.len(), 10);
-        let top_names: Vec<&str> = cmds.iter().filter_map(|c| c["name"].as_str()).collect();
-        assert_eq!(
-            top_names,
-            vec![
-                "inspect", "query", "measure", "render", "audit", "diff", "annotate", "doctor",
-                "schema", "mcp",
-            ]
-        );
-        let legacy = top["legacy_aliases"].as_array().unwrap();
-        assert_eq!(legacy.len(), 16);
-
-        for name in [
-            "doctor",
-            "inspect",
-            "search",
-            "query",
-            "match-symbol",
-            "axes",
-            "cross-check",
-            "overlay-check",
-            "pmi",
-            "measure",
-            "render",
-            "loops",
-            "crop",
-            "pdf",
-            "frames",
-            "stats",
-            "audit",
-            "diff",
-            "tile",
-            "batch",
-            "catalog-search",
-            "schema",
-            "mcp",
-            "svg",
-            "health",
-            "annotate",
-        ] {
-            let s = schema::build_command_schema(name).unwrap();
-            assert_eq!(s["command"], name);
-        }
-        let crop = schema::build_command_schema("crop").unwrap();
-        assert!(crop["flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|f| f["name"] == "--labels-json"));
-        assert!(schema::build_command_schema("unknown_cmd").is_err());
-    }
-
-    #[test]
     fn test_cli_flags_query_loops_stats_batch_and_negative_bbox() {
         let q = Cli::try_parse_from([
             "maiyulao-cad",
@@ -5156,7 +4044,7 @@ mod tests {
         ])
         .unwrap();
         match q.command {
-            Commands::Query {
+            Commands::Query(QueryArgs {
                 bbox,
                 layer,
                 entity_type,
@@ -5164,7 +4052,7 @@ mod tests {
                 include_points,
                 limit,
                 ..
-            } => {
+            }) => {
                 assert_eq!(bbox.as_deref(), Some("-100,-200,300,400"));
                 assert_eq!(parse_csv_list(&layer), vec!["A-WALL", "A-DOOR"]);
                 assert_eq!(parse_csv_list(&entity_type), vec!["LINE", "ARC", "INSERT"]);
@@ -5174,98 +4062,6 @@ mod tests {
             }
             _ => panic!("expected Query"),
         }
-
-        let lp = Cli::try_parse_from([
-            "maiyulao-cad",
-            "loops",
-            "a.dwg",
-            "--bbox",
-            "-50,-50,50,50",
-            "--min-area",
-            "12.5",
-            "--no-vertices",
-            "--json",
-        ])
-        .unwrap();
-        match lp.command {
-            Commands::Loops {
-                bbox,
-                min_area,
-                no_vertices,
-                limit,
-                ..
-            } => {
-                assert_eq!(bbox.as_deref(), Some("-50,-50,50,50"));
-                assert!((min_area - 12.5).abs() < 1e-9);
-                assert!(no_vertices);
-                assert_eq!(limit, 200);
-            }
-            _ => panic!("expected Loops"),
-        }
-
-        let st = Cli::try_parse_from([
-            "maiyulao-cad",
-            "stats",
-            "a.dwg",
-            "--instances",
-            "--block",
-            "VALVE",
-            "--layer",
-            "P-VALVE",
-            "--limit",
-            "25",
-            "--json",
-        ])
-        .unwrap();
-        match st.command {
-            Commands::Stats {
-                instances,
-                block,
-                layer,
-                limit,
-                ..
-            } => {
-                assert!(instances);
-                assert_eq!(block.as_deref(), Some("VALVE"));
-                assert_eq!(layer.as_deref(), Some("P-VALVE"));
-                assert_eq!(limit, 25);
-            }
-            _ => panic!("expected Stats"),
-        }
-
-        let b_default = Cli::try_parse_from(["maiyulao-cad", "batch", "in", "-o", "out"]).unwrap();
-        match b_default.command {
-            Commands::Batch {
-                recursive,
-                no_recursive,
-                ..
-            } => assert!(recursive && !no_recursive),
-            _ => panic!("expected Batch"),
-        }
-
-        let b_no_rec = Cli::try_parse_from([
-            "maiyulao-cad",
-            "batch",
-            "in",
-            "-o",
-            "out",
-            "--no-recursive",
-        ])
-        .unwrap();
-        match b_no_rec.command {
-            Commands::Batch {
-                recursive,
-                no_recursive,
-                ..
-            } => assert!(!(recursive && !no_recursive)),
-            _ => panic!("expected Batch"),
-        }
-
-        let cr = Cli::try_parse_from(["maiyulao-cad", "crop", "a.dwg", "-o", "a.jpg"]).unwrap();
-        match cr.command {
-            Commands::Crop(ref a) => assert_eq!(a.max_kb, 100),
-            _ => panic!("expected Crop"),
-        }
     }
 
     #[test]
@@ -5273,6 +4069,7 @@ mod tests {
         use _rust_core::{BBoxDict, DimItem, ProbeInfo};
         let out = InspectOutput {
             ok: true,
+            doc_id: None,
             probe: ProbeInfo {
                 version_code: None,
                 tianzheng_suspected: false,
@@ -5288,6 +4085,7 @@ mod tests {
                 invalid_entity_samples: Vec::new(),
                 minsert_clamped_count: 0,
                 dxf_has_geodata_marker: false,
+                ..Default::default()
             },
             active_layout: "Model".to_string(),
             raw_layout: "Model".to_string(),
@@ -5319,12 +4117,14 @@ mod tests {
                 height: 10.0,
             }),
             bbox_outliers_excluded: 0,
+            excluded_outlier_clusters: 0,
             layouts: Vec::new(),
             rich_other_layouts: Vec::new(),
             other_layouts: Vec::new(),
             entity_types: std::collections::BTreeMap::new(),
             layers_counts: std::collections::BTreeMap::new(),
             aci_counts: std::collections::BTreeMap::new(),
+            linetype_counts: std::collections::BTreeMap::new(),
             texts: Vec::new(),
             text_rows: Vec::new(),
             vertical_labels: Vec::new(),
@@ -5355,6 +4155,7 @@ mod tests {
             oda_fallback_reason: None,
             degraded: false,
             degraded_reasons: Vec::new(),
+            degraded_hints: Vec::new(),
             calibrated_scale: None,
             warning_counts: std::collections::BTreeMap::new(),
             warning_samples: std::collections::BTreeMap::new(),
@@ -5413,9 +4214,6 @@ mod tests {
             "system"
         };
         assert_eq!(payload["allocator"], expected);
-        let doc_schema = schema::build_command_schema("doctor").unwrap();
-        let keys = doc_schema["json_output_keys"].as_array().unwrap();
-        assert!(keys.iter().any(|k| k == "allocator"));
     }
 
     #[test]
@@ -5425,11 +4223,11 @@ mod tests {
 
         let err_range = validate_norm4(-0.1, 0.0, 1.0, 1.0).err();
         assert!(err_range
-            .as_deref()
-            .is_some_and(|m| m.contains("--norm expects normalized [0.0..1.0] fractions")));
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("--norm expects normalized [0.0..1.0] fractions")));
         assert_eq!(
-            classify_error(err_range.as_deref().unwrap_or("")).0,
-            "INVALID_BBOX"
+            err_range.as_ref().map(|e| e.classify().code),
+            Some("INVALID_BBOX")
         );
         assert!(validate_norm4(0.0, 0.0, 1.1, 1.0).is_err());
         assert!(validate_norm4(f64::NAN, 0.0, 1.0, 1.0).is_err());
@@ -5440,16 +4238,7 @@ mod tests {
         assert!(matches!(
             q,
             Ok(Cli {
-                command: Commands::Query { no_rotate: true, .. },
-                ..
-            })
-        ));
-
-        let lp = Cli::try_parse_from(["maiyulao-cad", "loops", "a.dwg", "--no-rotate"]);
-        assert!(matches!(
-            lp,
-            Ok(Cli {
-                command: Commands::Loops { no_rotate: true, .. },
+                command: Commands::Query(QueryArgs { no_rotate: true, .. }),
                 ..
             })
         ));
@@ -5485,38 +4274,17 @@ mod tests {
         assert_eq!(
             visible,
             vec![
-                "annotate", "audit", "diff", "doctor", "inspect", "mcp", "measure", "query",
-                "render", "schema",
+                "annotate", "audit", "diff", "doctor", "eval", "import-pdf", "inspect", "mcp",
+                "measure", "query", "render", "web",
             ]
         );
 
-        let mut hidden: Vec<&str> = cmd
+        let hidden: Vec<&str> = cmd
             .get_subcommands()
             .filter(|sc| sc.is_hide_set())
             .map(|sc| sc.get_name())
             .collect();
-        hidden.sort_unstable();
-        assert_eq!(
-            hidden,
-            vec![
-                "axes",
-                "batch",
-                "catalog-search",
-                "crop",
-                "cross-check",
-                "frames",
-                "health",
-                "loops",
-                "match-symbol",
-                "overlay-check",
-                "pdf",
-                "pmi",
-                "search",
-                "stats",
-                "svg",
-                "tile",
-            ]
-        );
+        assert!(hidden.is_empty(), "unexpected hidden subcommands: {hidden:?}");
 
         // M3 CLI flags parse cleanly on core verbs
         assert!(matches!(
@@ -5524,7 +4292,7 @@ mod tests {
                 "maiyulao-cad", "query", "a.dwg", "--like-bbox", "-10,-20,30,40",
                 "--min-score", "0.88", "--allow-scale", "--allow-mirror", "--json",
             ]).unwrap().command,
-            Commands::Query { like_bbox: Some(_), allow_scale: true, allow_mirror: true, .. }
+            Commands::Query(QueryArgs { like_bbox: Some(_), allow_scale: true, allow_mirror: true, .. })
         ));
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "diff", "old.dwg", "new.dwg", "--auto-align", "--json"])
@@ -5540,13 +4308,6 @@ mod tests {
         ));
         assert!(matches!(
             Cli::try_parse_from([
-                "maiyulao-cad", "frames", "multi.dwg", "--export-cad-dir", "./sheets",
-                "--cad-format", "dwg", "--json",
-            ]).unwrap().command,
-            Commands::Frames { export_cad_dir: Some(_), ref cad_format, .. } if cad_format == "dwg"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from([
                 "maiyulao-cad", "measure", "a.dwg", "--loops", "--min-area", "15.5",
                 "--no-vertices", "--norm", "0.1,0.1,0.9,0.9", "--layer", "A-AREA", "--json",
             ]).unwrap().command,
@@ -5558,6 +4319,13 @@ mod tests {
                 "--instances", "--block", "VALVE", "--json",
             ]).unwrap().command,
             Commands::Measure(ref a) if a.instances && a.csv_dir.is_some() && a.block.is_some()
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "maiyulao-cad", "import-pdf", "sheet.pdf", "-o", "out.dwg",
+                "--page", "2", "--mode", "visual", "--no-source-identity", "--scale", "paper", "--json",
+            ]).unwrap().command,
+            Commands::ImportPdf(ref a) if a.page == Some(2) && a.mode == "visual" && a.no_source_identity && a.scale == "paper" && a.json
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -5585,7 +4353,7 @@ mod tests {
                 "maiyulao-cad", "query", "a.dwg", "--text", "M10|DN100",
                 "--regex", "--instances", "--norm", "0.0,0.0,1.0,1.0",
             ]).unwrap().command,
-            Commands::Query { text: Some(_), regex: true, instances: true, norm: Some(_), .. }
+            Commands::Query(QueryArgs { text: Some(_), regex: true, instances: true, norm: Some(_), .. })
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -5603,18 +4371,9 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["maiyulao-cad", "mcp"]).unwrap().command,
             Commands::Mcp {
-                profile,
                 workspace: None,
                 allow_external_output: false
-            } if profile == "core"
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["maiyulao-cad", "mcp", "--profile", "full"]).unwrap().command,
-            Commands::Mcp {
-                profile,
-                workspace: None,
-                allow_external_output: false
-            } if profile == "full"
+            }
         ));
         assert!(matches!(
             Cli::try_parse_from([
@@ -5643,158 +4402,117 @@ mod tests {
         assert_eq!(parsed["build_id"], BUILD_ID);
         assert_eq!(parsed["src_hash"], BUILD_SRC_HASH);
 
-        // All 11 hidden legacy aliases continue parsing
+        // All 16 retired legacy aliases must now be rejected.
         for args in [
             vec!["maiyulao-cad", "crop", "a.dwg", "-o", "a.jpg"],
             vec!["maiyulao-cad", "pdf", "a.dwg", "-o", "a.pdf"],
             vec!["maiyulao-cad", "svg", "a.dwg", "-o", "a.svg"],
             vec!["maiyulao-cad", "tile", "a.dwg", "-o", "./tiles"],
             vec!["maiyulao-cad", "search", "a.dwg", "DOOR"],
+            vec!["maiyulao-cad", "match-symbol", "a.dwg", "--sample-bbox", "0,0,1,1"],
             vec!["maiyulao-cad", "loops", "a.dwg"],
             vec!["maiyulao-cad", "stats", "a.dwg"],
             vec!["maiyulao-cad", "frames", "a.dwg"],
             vec!["maiyulao-cad", "health", "a.dwg"],
             vec!["maiyulao-cad", "batch", "./in", "-o", "./out"],
             vec!["maiyulao-cad", "catalog-search", "./cat", "TITLE"],
+            vec!["maiyulao-cad", "axes", "a.dwg"],
+            vec!["maiyulao-cad", "cross-check", "a.dwg"],
+            vec!["maiyulao-cad", "overlay-check", "a.dwg", "b.dwg"],
+            vec!["maiyulao-cad", "pmi", "a.dwg"],
         ] {
-            assert!(Cli::try_parse_from(args.clone()).is_ok(), "failed to parse legacy alias: {args:?}");
+            assert!(Cli::try_parse_from(args.clone()).is_err(), "retired alias must be rejected: {args:?}");
         }
     }
 
     #[test]
-    fn test_v6_schema_matches_all_clap_core_flags() {
-        use clap::CommandFactory;
-        let top_cmd = Cli::command();
-        let top_schema = schema::build_top_schema();
-        let top_text = top_schema.to_string();
-        assert!(top_text.contains("--allow-external-xrefs"));
-        assert!(top_text.contains("--include-nonplot-layers"));
-        assert!(top_text.contains("--allow-lossy-dwg"));
-        assert!(top_text.contains("--gap-tol"));
-        assert!(top_text.contains("--include-occluded"));
-
-        let clap_globals: HashSet<String> = top_cmd
+    fn budget_tokens_help_says_agent_fields_are_not_counted() {
+        // The --help text and the schema/tools/list description are written separately and must
+        // both say that the agent fields attached after pruning fall outside the budget.
+        const PHRASE: &str = "doc_id and degraded_hints are added after pruning and are not counted";
+        let cmd = Cli::command();
+        let inspect = cmd.find_subcommand("inspect").expect("inspect subcommand");
+        let arg = inspect
             .get_arguments()
-            .filter(|a| a.is_global_set())
-            .filter_map(|a| a.get_long().map(|l| format!("--{l}")))
-            .collect();
-        let spec_globals: HashSet<String> = top_schema["global_flags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        assert_eq!(
-            clap_globals, spec_globals,
-            "Top-level global_flags drift between Clap AST and command_spec!"
-        );
+            .find(|a| a.get_id() == "budget_tokens")
+            .expect("budget_tokens argument");
+        let help = arg.get_help().expect("budget_tokens help").to_string();
+        assert!(help.contains(PHRASE), "--help: {help}");
+    }
 
-        let domain_hidden = ["axes", "cross-check", "overlay-check", "pmi"];
-        for sub in top_cmd.get_subcommands() {
-            let name = sub.get_name();
-            if sub.is_hide_set() && !domain_hidden.contains(&name) {
-                continue;
+    struct FailingWriter {
+        kind: std::io::ErrorKind,
+        fail_after_bytes: usize,
+        written: usize,
+    }
+
+    impl FailingWriter {
+        fn new(kind: std::io::ErrorKind, fail_after_bytes: usize) -> Self {
+            Self {
+                kind,
+                fail_after_bytes,
+                written: 0,
             }
-            let sch = schema::build_command_schema(name)
-                .unwrap_or_else(|e| panic!("missing schema for subcommand '{name}': {e}"));
-            let sch_flags_map: std::collections::HashMap<String, &serde_json::Value> = sch["flags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|f| f["name"].as_str().map(|s| (s.to_string(), f)))
-                .collect();
-            let sch_flags: HashSet<String> = sch_flags_map.keys().cloned().collect();
-            let mut clap_flags: HashSet<String> = clap_globals.clone();
-            for arg in sub.get_arguments() {
-                let Some(long_name) = arg.get_long() else {
-                    continue;
-                };
-                if matches!(long_name, "help" | "version" | "allow-external-xrefs") {
-                    continue;
-                }
-                let flag = format!("--{long_name}");
-                clap_flags.insert(flag.clone());
-                assert!(
-                    sch_flags.contains(&flag),
-                    "CLI/Schema drift on '{name}': Clap flag '{flag}' missing from command_spec! schema={sch_flags:?}"
-                );
-                // Short flag & boolean-vs-value type check
-                let spec_entry = sch_flags_map[&flag];
-                if let Some(sh) = arg.get_short() {
-                    let expected_short = format!("-{sh}");
-                    assert_eq!(
-                        spec_entry.get("short").and_then(|v| v.as_str()),
-                        Some(expected_short.as_str()),
-                        "Short flag mismatch on '{name} {flag}'"
-                    );
-                }
-                let clap_is_bool = matches!(
-                    arg.get_action(),
-                    clap::ArgAction::SetTrue | clap::ArgAction::SetFalse | clap::ArgAction::Count
-                );
-                let spec_is_bool = spec_entry.get("type").and_then(|v| v.as_str()) == Some("bool");
-                assert_eq!(
-                    clap_is_bool, spec_is_bool,
-                    "Bool type mismatch on '{name} {flag}': clap_is_bool={clap_is_bool}, spec={spec_entry}"
-                );
-                if let Some(enum_arr) = spec_entry.get("enum").and_then(|v| v.as_array()) {
-                    let clap_possible: Vec<String> = arg
-                        .get_possible_values()
-                        .into_iter()
-                        .map(|pv| pv.get_name().to_string())
-                        .collect();
-                    if !clap_possible.is_empty() {
-                        let spec_enum: Vec<String> = enum_arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        for expected_val in &spec_enum {
-                            assert!(
-                                clap_possible.contains(expected_val),
-                                "Enum value '{expected_val}' declared in schema for '{name} {flag}' is rejected by Clap value_parser={clap_possible:?}"
-                            );
-                        }
-                    }
-                }
+        }
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated write failure"));
             }
-            // Reverse direction: every flag in command_spec MUST exist on the Clap subcommand!
-            for sflag in &sch_flags {
-                assert!(
-                    clap_flags.contains(sflag),
-                    "Reverse CLI/Schema drift on '{name}': command_spec flag '{sflag}' does NOT exist on Clap AST! clap={clap_flags:?}"
-                );
+            let take = buf.len().min(self.fail_after_bytes - self.written);
+            self.written += take;
+            Ok(take)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.written >= self.fail_after_bytes {
+                return Err(std::io::Error::new(self.kind, "simulated flush failure"));
             }
-            // Positional argument bidirectional check
-            let clap_pos: HashSet<String> = sub
-                .get_positionals()
-                .map(|a| a.get_id().as_str().to_string())
-                .collect();
-            let spec_pos: HashSet<String> = sch["args"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|a| a["name"].as_str().map(String::from))
-                .collect();
-            assert_eq!(
-                clap_pos.len(),
-                spec_pos.len(),
-                "Positional count mismatch on '{name}': clap={clap_pos:?}, spec={spec_pos:?}"
-            );
+            Ok(())
         }
     }
 
     #[test]
-    fn test_clap_ast_matches_command_spec_1_to_1() {
-        use clap::CommandFactory;
-        let top_cmd = Cli::command();
-        // Verify all 7 core verbs + 3 meta commands + 16 legacy aliases are registered in command_spec
-        for sub in top_cmd.get_subcommands() {
-            let name = sub.get_name();
-            let spec = cad_plugin_api::find_command_spec(name)
-                .unwrap_or_else(|| panic!("Clap subcommand '{name}' missing from cad_plugin_api::COMMAND_SPECS"));
-            assert_eq!(spec.name, name);
+    fn test_write_json_to_ignores_broken_pipe_and_propagates_other_io_errors() {
+        let large_payload = json!({
+            "ok": true,
+            "items": (0..800).map(|i| format!("entity-{i:04}")).collect::<Vec<_>>(),
+        });
+        let small_payload = json!({ "ok": true });
+        for payload in [&small_payload, &large_payload] {
+            for pretty in [true, false] {
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "immediate BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::BrokenPipe, 32),
+                        payload,
+                        pretty
+                    )
+                    .is_ok(),
+                    "mid-stream BrokenPipe should return Ok(()) (pretty={pretty})"
+                );
+                assert!(
+                    write_json_to(
+                        FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0),
+                        payload,
+                        pretty
+                    )
+                    .is_err(),
+                    "non-BrokenPipe IO error must propagate (pretty={pretty})"
+                );
+            }
         }
-        // Verify MCP <-> CLI parity self-check from cad-plugin-api
-        cad_plugin_api::verify_cli_mcp_flag_parity().expect("cad_plugin_api CLI<->MCP parity must pass");
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::BrokenPipe, 0), b"hello").is_ok());
+        assert!(write_bytes_to(FailingWriter::new(std::io::ErrorKind::PermissionDenied, 0), b"hello").is_err());
     }
 }

@@ -8,7 +8,6 @@
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
 
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
@@ -20,113 +19,21 @@ use acadrust::objects::{
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
 
-/// Typed value for an extracted dynamic block parameter.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "value", rename_all = "snake_case")]
-pub enum DynamicParamValue {
-    Real(f64),
-    Bool(bool),
-    Integer(i64),
-    Text(String),
-    Point([f64; 2]),
-    Handle(String),
-    None,
-}
+pub use cad_plugin_api::{
+    DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
+};
 
-impl DynamicParamValue {
-    fn from_eval_value(value: &BlockEvalValue) -> Self {
-        match value {
-            BlockEvalValue::None => Self::None,
-            BlockEvalValue::Real(v) => Self::Real(*v),
-            BlockEvalValue::Point(p) => Self::Point(*p),
-            BlockEvalValue::Text(s) => Self::Text(s.clone()),
-            BlockEvalValue::Long(v) => Self::Integer(i64::from(*v)),
-            BlockEvalValue::Short(v) => Self::Integer(i64::from(*v)),
-            BlockEvalValue::Handle(h) => Self::Handle(format!("{:X}", h.value())),
-        }
+fn param_value_from_eval(value: &BlockEvalValue) -> DynamicParamValue {
+    match value {
+        BlockEvalValue::None => DynamicParamValue::None,
+        BlockEvalValue::Real(v) => DynamicParamValue::Real(*v),
+        BlockEvalValue::Point(p) => DynamicParamValue::Point(*p),
+        BlockEvalValue::Text(s) => DynamicParamValue::Text(s.clone()),
+        BlockEvalValue::Long(v) => DynamicParamValue::Integer(i64::from(*v)),
+        BlockEvalValue::Short(v) => DynamicParamValue::Integer(i64::from(*v)),
+        BlockEvalValue::Handle(h) => DynamicParamValue::Handle(format!("{:X}", h.value())),
     }
-
-    fn as_f64(&self) -> Option<f64> {
-        match self {
-            Self::Real(v) => Some(*v),
-            Self::Integer(v) => Some(*v as f64),
-            Self::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-            Self::Text(s) => s.trim().parse::<f64>().ok(),
-            _ => None,
-        }
-    }
-
-    fn as_text(&self) -> Option<String> {
-        match self {
-            Self::Text(s) => Some(s.clone()),
-            Self::Real(v) => Some(format_canonical_float(*v)),
-            Self::Integer(v) => Some(v.to_string()),
-            Self::Bool(b) => Some(if *b { "1".to_string() } else { "0".to_string() }),
-            Self::Handle(h) => Some(h.clone()),
-            Self::Point([x, y]) => Some(format!(
-                "{},{}",
-                format_canonical_float(*x),
-                format_canonical_float(*y)
-            )),
-            Self::None => None,
-        }
-    }
-
-    fn canonical_key(&self) -> String {
-        match self {
-            Self::Real(v) => format_canonical_float(*v),
-            Self::Bool(b) => b.to_string(),
-            Self::Integer(v) => v.to_string(),
-            Self::Text(s) => s.clone(),
-            Self::Point([x, y]) => format!(
-                "[{},{}]",
-                format_canonical_float(*x),
-                format_canonical_float(*y)
-            ),
-            Self::Handle(h) => h.clone(),
-            Self::None => "none".to_string(),
-        }
-    }
-}
-
-/// Resolution record for a `BlockLookupParameter` or `BlockPropertiesTable` match.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicLookupMatch {
-    pub parameter_name: String,
-    pub resolved_value: String,
-    pub matched_row_index: usize,
-    pub matched_from_table: bool,
-    pub source: String,
-}
-
-/// Full dynamic block metadata extracted for a single `INSERT` entity.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicBlockInstanceInfo {
-    pub insert_handle: String,
-    pub raw_block_name: String,
-    pub canonical_block_name: String,
-    pub definition_handle: Option<String>,
-    pub is_dynamic: bool,
-    pub has_purge_preventer: bool,
-    pub visibility_state: Option<String>,
-    pub available_visibility_states: Vec<String>,
-    pub parameters: BTreeMap<String, DynamicParamValue>,
-    pub lookup_matches: Vec<DynamicLookupMatch>,
-    pub attributes: BTreeMap<String, String>,
-}
-
-/// BOM variant aggregated by `(canonical_block_name, visibility_state, key_dimensional_params)`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DynamicBomVariant {
-    pub canonical_block_name: String,
-    pub visibility_state: Option<String>,
-    pub key_dimensional_params: BTreeMap<String, DynamicParamValue>,
-    pub variant_signature: String,
-    pub count: usize,
-    pub insert_handles: Vec<String>,
 }
 
 /// Extract full dynamic block metadata, parameters, visibility state, evaluated
@@ -254,10 +161,10 @@ pub fn extract_dynamic_block_instance(
             match prop.value {
                 BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
                 BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
-                other => DynamicParamValue::from_eval_value(&other),
+                other => param_value_from_eval(&other),
             }
         } else {
-            DynamicParamValue::from_eval_value(&prop.value)
+            param_value_from_eval(&prop.value)
         };
         if vis_handles.contains(&prop.parameter_handle) {
             if let DynamicParamValue::Text(ref state_name) = typed {
@@ -446,6 +353,21 @@ pub fn group_dynamic_bom_variants(doc: &CadDocument) -> Vec<DynamicBomVariant> {
     group_dynamic_bom_variants_from_entities(doc, doc.model_space_entities())
 }
 
+/// Split a `<BASE>_<SEQ>` attribute tag (`SEQ` 2 to 4 digits, `BASE` non-empty and on one
+/// line) into its parts; the zero-regex form of `^(.+?)_(\d{2,4})$` (#279). Digits are ASCII
+/// and full-width.
+fn split_seq_suffix(tag: &str) -> Option<(&str, &str)> {
+    let underscore = tag.rfind('_')?;
+    let (base, seq) = (&tag[..underscore], &tag[underscore + 1..]);
+    let is_digit = |c: char| c.is_ascii_digit() || ('０'..='９').contains(&c);
+    let digits = seq.chars().count();
+    let ok = !base.is_empty()
+        && !base.contains('\n')
+        && (2..=4).contains(&digits)
+        && seq.chars().all(is_digit);
+    ok.then_some((base, seq))
+}
+
 /// Merge pre-R2018 multiline attributes (`ACAD_MLATT` in extension dictionary or
 /// XData, or sequential `<TAG>`, `<TAG>_001`, `<TAG>_002` attributes) as well as
 /// R2018+ `embedded_mtext` attributes into a clean `TAG -> value` map stitched with `\n`.
@@ -459,11 +381,6 @@ pub fn merge_legacy_multiline_attribs(
     attribs: &[AttributeEntity],
     doc: &CadDocument,
 ) -> BTreeMap<String, String> {
-    static SEQ_RE: OnceLock<Regex> = OnceLock::new();
-    let seq_re = SEQ_RE.get_or_init(|| {
-        Regex::new(r"^(?P<base>.+?)_(?P<seq>\d{2,4})$").expect("valid multiline sequence regex")
-    });
-
     // Pass 1: record unsuffixed tags, ACAD_MLATT markers, and 3-digit `_001` chains.
     let mut unsuffixed_tags: HashSet<String> = HashSet::new();
     let mut canonical_tag: HashMap<String, String> = HashMap::new();
@@ -476,12 +393,7 @@ pub fn merge_legacy_multiline_attribs(
         let has_mlatt = attrib_has_acad_mlatt(attrib, doc);
         attrib_mlatt.push(has_mlatt);
 
-        if let Some(caps) = seq_re.captures(tag_trimmed) {
-            let base = caps
-                .name("base")
-                .map(|m| m.as_str())
-                .unwrap_or(tag_trimmed);
-            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+        if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
             let base_upper = base.to_ascii_uppercase();
             if has_mlatt {
                 mlatt_bases.insert(base_upper.clone());
@@ -523,9 +435,7 @@ pub fn merge_legacy_multiline_attribs(
         let raw_text = extract_single_attrib_text(attrib, doc);
         let tag_trimmed = attrib.tag.trim();
 
-        if let Some(caps) = seq_re.captures(tag_trimmed) {
-            let base = caps.name("base").map(|m| m.as_str()).unwrap_or(tag_trimmed);
-            let seq_str = caps.name("seq").map(|m| m.as_str()).unwrap_or("");
+        if let Some((base, seq_str)) = split_seq_suffix(tag_trimmed) {
             let seq: u32 = seq_str.parse::<u32>().unwrap_or(0);
             let base_upper = base.to_ascii_uppercase();
 
@@ -580,10 +490,7 @@ fn attrib_has_acad_mlatt(attrib: &AttributeEntity, doc: &CadDocument) -> bool {
     let Some(ObjectType::Dictionary(xdict)) = doc.objects.get(&xdict_handle) else {
         return false;
     };
-    xdict
-        .entries
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("ACAD_MLATT"))
+    xdict.contains_key("ACAD_MLATT")
 }
 
 fn extract_single_attrib_text(attrib: &AttributeEntity, doc: &CadDocument) -> String {
@@ -648,11 +555,7 @@ fn extract_acad_mlatt_from_xdict(attrib: &AttributeEntity, doc: &CadDocument) ->
     let ObjectType::Dictionary(xdict) = doc.objects.get(&xdict_handle)? else {
         return None;
     };
-    let mlatt_handle = xdict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_MLATT"))
-        .map(|(_, h)| *h)?;
+    let mlatt_handle = xdict.get("ACAD_MLATT")?;
 
     let mut lines = Vec::new();
     collect_mlatt_strings(doc, mlatt_handle, &mut lines, 0);
@@ -862,11 +765,7 @@ fn find_evaluation_graph(doc: &CadDocument, def_handle: Handle) -> Option<&Block
     let ObjectType::Dictionary(dict) = doc.objects.get(&xdict)? else {
         return None;
     };
-    let graph_handle = dict
-        .entries
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("ACAD_ENHANCEDBLOCK"))
-        .map(|(_, h)| *h)?;
+    let graph_handle = dict.get("ACAD_ENHANCEDBLOCK")?;
     match doc.objects.get(&graph_handle)? {
         ObjectType::DynamicBlock(DynamicBlockObject {
             data: DynamicBlockData::EvaluationGraph(graph),
@@ -890,22 +789,13 @@ fn saved_parameter_xrecord(doc: &CadDocument, insert: Handle, node_id: i32) -> O
         let ObjectType::Dictionary(d) = doc.objects.get(&dict_handle)? else {
             return None;
         };
-        dict_handle = d
-            .entries
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, h)| *h)?;
+        dict_handle = d.get(key)?;
     }
 
     let ObjectType::Dictionary(data_dict) = doc.objects.get(&dict_handle)? else {
         return None;
     };
-    let target_key = node_id.to_string();
-    let rec_handle = data_dict
-        .entries
-        .iter()
-        .find(|(k, _)| k == &target_key)
-        .map(|(_, h)| *h)?;
+    let rec_handle = data_dict.get(&node_id.to_string())?;
     match doc.objects.get(&rec_handle)? {
         ObjectType::XRecord(xr) => Some(xr),
         _ => None,
@@ -1435,15 +1325,5 @@ fn consume_properties_table_value(
             Some(DynamicParamValue::Handle(format!("{:X}", h.value())))
         }
         BlockPropertiesTableValue::Binary(_) => None,
-    }
-}
-
-fn format_canonical_float(v: f64) -> String {
-    let rounded = (v * 10_000.0).round() / 10_000.0;
-    if (rounded - rounded.round()).abs() < 1e-9 {
-        format!("{}", rounded.round() as i64)
-    } else {
-        let s = format!("{rounded:.4}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }

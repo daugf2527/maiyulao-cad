@@ -8,26 +8,12 @@
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant};
-
-thread_local! {
-    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
-}
 
 /// Bind cancellation to a synchronous request, restoring any outer request on unwind.
 pub fn with_cancellation<T>(flag: Option<Arc<AtomicBool>>, run: impl FnOnce() -> T) -> T {
-    struct Restore(Option<Arc<AtomicBool>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CANCEL.set(self.0.take());
-        }
-    }
-    let _restore = Restore(CANCEL.replace(flag));
-    run()
+    cad_kernel::request_ctx::with_request(flag, run)
 }
 
 /// Shared by spawning, all three pipes, waiting and result decoding.
@@ -46,7 +32,7 @@ impl Deadline {
     }
 
     pub(crate) fn remaining(self) -> io::Result<Duration> {
-        if CANCEL.with_borrow(|flag| flag.as_ref().is_some_and(|v| v.load(Ordering::Acquire))) {
+        if cad_kernel::request_ctx::request_cancelled() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "sidecar request cancelled",
@@ -81,7 +67,7 @@ pub(crate) fn run_bounded(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut guard = ProcessTreeGuard::spawn(cmd, deadline)?;
-    let child = guard.inner_mut();
+    let child = guard.inner_mut()?;
     // Do not reap the group leader while a descendant might still hold a pipe.
     // On Unix this also keeps the process-group ID from being recycled.
     let (stdout, stderr, write_result) = exchange(child, input, limit, deadline)?;
@@ -402,7 +388,25 @@ impl ProcessTreeGuard {
         {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
-            let child = cmd.spawn()?;
+            // Retry briefly on ETXTBSY (ExecutableFileBusy): under parallel multi-threaded
+            // execution (e.g. concurrent tests or rapid script staging), a sibling thread's
+            // fork() can momentarily inherit a writable fd to a freshly staged script.
+            let mut attempts = 0u32;
+            let child = loop {
+                match cmd.spawn() {
+                    Ok(c) => break c,
+                    Err(e)
+                        if (e.kind() == io::ErrorKind::ExecutableFileBusy
+                            || e.raw_os_error() == Some(26))
+                            && attempts < 10 =>
+                    {
+                        attempts += 1;
+                        let left = deadline.remaining()?;
+                        std::thread::sleep(left.min(Duration::from_millis(10)));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             Ok(Self {
                 child: Some(child),
                 deadline,
@@ -422,8 +426,10 @@ impl ProcessTreeGuard {
         }
     }
 
-    pub(crate) fn inner_mut(&mut self) -> &mut Child {
-        self.child.as_mut().expect("child guard already consumed")
+    pub(crate) fn inner_mut(&mut self) -> io::Result<&mut Child> {
+        self.child.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "child guard already consumed")
+        })
     }
 
     pub(crate) fn disarm_on_exit(&mut self) {
@@ -471,11 +477,17 @@ impl Drop for ProcessTreeGuard {
                 };
                 std::thread::sleep(left.min(Duration::from_millis(1)));
             }
-            let _ = std::thread::Builder::new()
+            if std::thread::Builder::new()
                 .name("cad-child-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
-                });
+                    // Best-effort background reap after timeout kill; ignore exit status.
+                    drop(child.wait());
+                })
+                .is_err()
+            {
+                // Under tight RLIMIT_AS/RLIMIT_NPROC where thread creation is denied,
+                // avoid silently panicking; OS init will reap the already-killed child.
+            }
         }
     }
 }
@@ -534,7 +546,7 @@ mod tests {
         let signal = flag.clone();
         let cancel = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(60));
-            signal.store(true, Ordering::Release);
+            signal.store(true, std::sync::atomic::Ordering::Release);
         });
         let start = Instant::now();
         let err = with_cancellation(Some(flag), || run("exec sleep 5", 0, 4000)).unwrap_err();

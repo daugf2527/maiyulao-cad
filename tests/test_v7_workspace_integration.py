@@ -5,14 +5,14 @@ Covers:
    `--context '{"base_unit":"mm"}' --save-context` writing `.maiyulao-context.toml`,
    `units_source == "context_verified"` + `total_net_area_m2`, and folder auto-discovery.
 2. `render` on a unitless layer-`0` DXF emitting 0 elicitation questions.
-3. `audit <dxf> --standards <rules.toml> --lisp '(sslength (ssget "X"))' --json`
-   returning `standards_audit` (`compliance_rule_results`), `lisp_probe`, and `db_integrity`.
+3. `audit <dxf> --standards <rules.toml> --json`
+   returning `standards_audit` (`compliance_rule_results`) and `db_integrity`.
 4. `audit` on `blocks_and_tables_-_metric.dwg` with `--standards canteen.dwg`
    returning real `standards_audit.compliance_score`.
 5. Multi-sheet directory `audit <dir> --json` detecting `CrossSheetContradiction`
    (M1021 schedule qty 3 vs plan qty 2) and `DanglingCalloutRef` (`3/J-99`) via `ProjectGraph`.
 6. MCP stdio `tools/call` for `cad_measure` with `"context": {"base_unit": "mm"}` and
-   `cad_audit` with `"lisp"`.
+   `cad_audit`.
 """
 from __future__ import annotations
 
@@ -175,8 +175,6 @@ assert_min_width_mm = 900.0
         str(dxf),
         "--standards",
         str(rules_toml),
-        "--lisp",
-        '(sslength (ssget "X"))',
         "--json",
     )
     assert res["ok"] is True
@@ -184,12 +182,6 @@ assert_min_width_mm = 900.0
     assert sa is not None, f"missing standards_audit: {res.keys()}"
     assert isinstance(sa.get("compliance_rule_results"), list)
     assert len(sa["compliance_rule_results"]) >= 2
-
-    lp = res.get("lisp_probe")
-    assert lp is not None, f"missing lisp_probe: {res.keys()}"
-    assert lp["ok"] is True
-    assert lp["value"] == 3
-    assert lp["steps_used"] > 0
     assert "db_integrity" in res
     assert "overlapping_block_duplicates" in res
 
@@ -277,10 +269,9 @@ def test_6_mcp_stdio_measure_context_and_audit_lisp_and_doctor(tmp_path: Path) -
             "id": 2,
             "method": "tools/call",
             "params": {
-                "name": "cad_measure",
+                "name": "cad_eval",
                 "arguments": {
-                    "file": str(dxf),
-                    "context": {"base_unit": "mm"},
+                    "code": f'return cad.measure({json.dumps(dxf.name)}, {{context: {{base_unit: "mm"}}}});',
                 },
             },
         },
@@ -289,17 +280,16 @@ def test_6_mcp_stdio_measure_context_and_audit_lisp_and_doctor(tmp_path: Path) -
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "cad_audit",
+                "name": "cad_eval",
                 "arguments": {
-                    "file": str(dxf),
-                    "lisp": '(sslength (ssget "X"))',
+                    "code": f'return cad.audit({json.dumps(dxf.name)}, {{}});',
                 },
             },
         },
     ]
     stdin_payload = "\n".join(json.dumps(r) for r in reqs) + "\n"
     proc = subprocess.run(
-        [str(BIN), "mcp"],
+        [str(BIN), "mcp", "--workspace", str(tmp_path)],
         input=stdin_payload,
         capture_output=True,
         text=True,
@@ -310,18 +300,17 @@ def test_6_mcp_stdio_measure_context_and_audit_lisp_and_doctor(tmp_path: Path) -
     assert len(lines) == 3, f"expected 3 JSON-RPC responses, got {len(lines)}: {proc.stdout}"
     responses = {json.loads(ln)["id"]: json.loads(ln) for ln in lines}
 
-    # Check cad_measure with context={"base_unit": "mm"}
+    # Check cad_eval measure with context={"base_unit": "mm"}
     r2 = responses[2]["result"]
     assert r2["isError"] is False
-    body2 = json.loads(r2["content"][0]["text"])
+    body2 = json.loads(r2["content"][0]["text"])["result"]
     assert body2["ok"] is True
     assert body2["units_source"] == "context_verified"
     assert body2["total_net_area_m2"] == pytest.approx(12.0, rel=1e-3)
 
-    # Check cad_audit with lisp
+    # Check cad_eval audit
     r3 = responses[3]["result"]
     assert r3["isError"] is False
-    body3 = json.loads(r3["content"][0]["text"])
+    body3 = json.loads(r3["content"][0]["text"])["result"]
     assert body3["ok"] is True
-    assert body3["lisp_probe"]["ok"] is True
-    assert body3["lisp_probe"]["value"] == 2
+    assert "audit" in body3

@@ -36,23 +36,11 @@ def _stats(path, binary):
         capture_output=True, check=True, timeout=30,
     )
     stats = json.loads(result.stdout)
-    for name in ("stats", "measure"):
+    for name in ("measure",):
         subprocess.run(
             [binary, name, SAMPLE, "--csv-dir", path / (name + "-text")],
             capture_output=True, check=True, timeout=30,
         )
-    calls = [
-        {"jsonrpc": "2.0", "method": "tools/call", "id": i,
-         "params": {"name": name, "arguments": {"file": str(SAMPLE), "csv_dir": str(path / name)}}}
-        for i, name in enumerate(("cad_measure", "cad_stats"))
-    ]
-    result = subprocess.run(
-        [binary, "mcp", "--workspace", str(path)], input=b"".join(json.dumps(c).encode() + b"\n" for c in calls),
-        capture_output=True, check=True, timeout=30,
-    )
-    frames = [json.loads(line) for line in result.stdout.splitlines()]
-    assert sorted(frame["id"] for frame in frames) == [0, 1]
-    assert all(not frame["result"]["isError"] for frame in frames)
     blocks = [["block", "count", "dynamic_count", "layers"]]
     layers = [["layer", "entity_count", "total_length", "closed_area"]]
     for row in stats["by_block"]:
@@ -62,7 +50,7 @@ def _stats(path, binary):
                        f'{row["closed_area"]:.3f}'])
     assert len(layers) > 1 and len(blocks) > 1
     for tab, rows in [("blocks.csv", blocks), ("layers.csv", layers)]:
-        for invocation in ("measure", "measure-text", "stats-text", "cad_measure", "cad_stats"):
+        for invocation in ("measure", "measure-text"):
             assert (path / invocation / tab).read_bytes() == _csv_bytes(rows, "\n")
 
 
@@ -101,3 +89,53 @@ def test_bad_second_target_preserves_first_table(tmp_path):
     assert b"layers.csv" in result.stderr + result.stdout
     assert existing.read_bytes() == b"previous blocks"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["blocks.csv", "layers.csv"]
+
+
+def test_stats_csv_requires_full_statistics_for_one_layout(tmp_path):
+    """JSON/statistics projections must not claim success while silently dropping CSV output."""
+    import ezdxf
+
+    drawing = tmp_path / "two-layouts.dxf"
+    doc = ezdxf.new("R2018", units=4)
+    block = doc.blocks.new("Valve")
+    block.add_line((0, 0), (1, 0))
+    model = doc.modelspace()
+    model.add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    for layout in (model, doc.layout("Layout1")):
+        layout.add_blockref("Valve", (2, 2))
+    doc.layout("Layout1").add_lwpolyline([(0, 0), (12, 0), (12, 10), (0, 10)], close=True)
+    doc.saveas(drawing)
+
+    bin_path = _cli()
+    reason = "requires full statistics for one layout"
+    # Run every case before asserting, so a baseline failure shows all routes that lost CSVs.
+    cli_cases = [
+        ("measure", "aLl", ("--json",), False),
+        ("measure", "all", (), False),
+        ("measure", "Model", ("--instances", "--json"), False),
+        ("measure", "Model", ("--loops", "--json"), False),
+        ("measure", "Model", ("--json",), True),
+        ("measure", "Layout1", (), True),
+        ("measure", "auto", ("--json",), True),
+    ]
+    failed = []
+    for i, (verb, layout, options, supported) in enumerate(cli_cases):
+        out = tmp_path / f"cli-{i}"
+        result = subprocess.run(
+            [bin_path, verb, drawing, "--layout", layout, "--no-rotate", "--csv-dir", out, *options],
+            capture_output=True, timeout=30, text=True,
+        )
+        if supported:
+            assert result.returncode == 0, (options, result.stdout, result.stderr)
+            assert (out / "blocks.csv").read_bytes().startswith(codecs.BOM_UTF8)
+            assert (out / "layers.csv").read_bytes().startswith(codecs.BOM_UTF8)
+        elif result.returncode == 0 or reason not in result.stdout + result.stderr or out.exists():
+            failed.append((verb, layout, options, result.returncode, out.exists()))
+    ordinary = subprocess.run(
+        [bin_path, "measure", drawing, "--layout", "all", "--json"],
+        capture_output=True, check=True, timeout=30,
+    )
+    assert {row["active_layout"] for row in json.loads(ordinary.stdout)["layouts_data"]} == {
+        "Model", "Layout1",
+    }
+    assert not failed, failed

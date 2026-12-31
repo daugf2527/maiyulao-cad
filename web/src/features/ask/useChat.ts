@@ -1,0 +1,185 @@
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
+import { MAX_KEPT, type Reply } from '../../../shared/chat.ts'
+import { api, ApiError } from '../../lib/api.ts'
+import { resend, settle, trimFileMemory, withEvent, type About, type Message, type Written } from './messages.ts'
+
+type Options = {
+  /** Absent until the person agrees. */
+  service?: string
+  about: About
+  /** What the person chose. It counts for the next question, also in the middle of a chat. */
+  model?: string
+  effort?: string
+  search?: boolean
+  /** A change is still on its way to the CLI. The question waits for it, so the answer is about what the person sees. */
+  changing: boolean
+  /** False while nobody sees the chat. */
+  shown: boolean
+  /** A question that was sent again did not begin, so the old messages are back. This is the one that failed or was stopped. */
+  onUndone: (message: Message) => void
+}
+
+/** One chat about one drawing. It lives as long as the drawing is open, or until the person starts a new one. */
+export function useChat({ about, service, model, effort, search, changing, shown, onUndone }: Options) {
+  const choice = service ? { service, model, effort, search } : undefined
+  const [chat, setChat] = useState<string>(() => crypto.randomUUID())
+  const [messages, setMessages] = useState<Message[]>([])
+  /** The same list, for what happens before the page is drawn again. */
+  const now = useRef<Message[]>([])
+  const update = (next: Message[]) => {
+    now.current = next
+    setMessages(next)
+  }
+  /** How the last answer ended, also when the old messages are back. */
+  const [outcome, setOutcome] = useState<Message['state']>()
+  const finish = (ended: Message) => {
+    const { all, isUndone } = settle(now.current, { ...ended, endedAt: Date.now() })
+    update(trimFileMemory(all))
+    setOutcome(ended.state)
+    if (isUndone) onUndone(ended)
+  }
+  /** The answer that is being made. Without one, a running message still waits for its turn. */
+  const answer = useRef<AbortController | null>(null)
+  // The stream can confirm a reply before its POST finishes, even when that response gets lost.
+  const posting = useRef(new Set<string>())
+  /** The helper knows a chat only after its first question. */
+  const isKnown = useRef(false)
+  const last = messages.at(-1)
+  const running = last?.state === 'running'
+
+  const run = useEffectEvent(async (next: Message) => {
+    // React can run an effect of an older render after a stop, a new chat or the whole answer. A question that began is another object by then.
+    if (!now.current.includes(next)) return
+    const { turn, question, service, model, effort, search, files, about: first } = next
+    const stop = new AbortController()
+    answer.current = stop
+    isKnown.current = true
+    /** Not there any more after a stop. */
+    const message = () => now.current.find((one) => one.turn === turn && one.state === 'running')
+    const change = (next: (message: Message) => Partial<Message>) =>
+      update(now.current.map((one) => (one === message() ? { ...one, ...next(one) } : one)))
+    const end = (more: Partial<Message>) => {
+      const ended = message()
+      if (ended) finish({ ...ended, ...more })
+    }
+    const after = now.current.map((one) => one.turn)
+    // Again means the same question, also when something else is selected now. After a change the new version counts.
+    const { docId, layout, selected } = first?.docId === about.docId ? first : about
+    change(() => ({ about: { docId, layout, selected } }))
+    try {
+      for await (const event of api.ask(docId, { chat, turn, after: after.slice(0, after.indexOf(turn)).slice(-MAX_KEPT), question, layout, selected, service, model, effort, search, files: files.filter(({ data }) => data.length > 0).map(({ name, type, data }) => ({ name, type, data })) }, stop.signal)) {
+        if (event.type === 'request-end') posting.current.delete(event.id)
+        if (event.type !== 'end') {
+          change(({ parts: before, replaced }) => {
+            const parts = withEvent(before, event)
+            return { parts, replaced: parts.length > 0 ? undefined : replaced }
+          })
+          // Until it begins, the old messages may come back, with all their files.
+          update(trimFileMemory(now.current))
+        } else {
+          const { problem, cost } = event
+          end(problem ? { state: 'failed', cost, problem: new ApiError(problem.code, problem.message), resetsAt: problem.resetsAt } : { state: 'done', cost })
+          return
+        }
+      }
+      // Without its last line, the answer is not complete. The helper has stopped.
+      throw new ApiError('HELPER_DOWN', 'The local helper did not answer.')
+    } catch (problem) {
+      // After a stop the message already says so, and this changes nothing.
+      end({ state: 'failed', problem })
+    } finally {
+      if (answer.current === stop) answer.current = null
+    }
+  })
+  useEffect(() => {
+    if (last?.state === 'running' && !changing && !answer.current) void run(last)
+  }, [changing, last])
+
+  const send = (written: Written) => {
+    const before = now.current.at(-1)
+    if (!choice || before?.state === 'running' || !written.text.trim()) return
+    update(trimFileMemory([...now.current, { ...written, id: (before?.id ?? 0) + 1, turn: crypto.randomUUID(), ...choice, parts: [], state: 'running', sentAt: Date.now() }]))
+  }
+  const abort = () => {
+    answer.current?.abort()
+    answer.current = null
+  }
+  const stop = () => {
+    abort()
+    const stopped = now.current.find(({ state }) => state === 'running')
+    if (stopped) finish({ ...stopped, state: 'stopped' })
+  }
+
+  /** The first thing that the AI still waits for. */
+  const request = running ? last?.parts.find((part) => part.type === 'request' && !part.reply && !part.ended) : undefined
+  // Wait for confirmation before showing another request. Otherwise a later Always can overtake a No.
+  const reply = async (id: string, said: Reply) => {
+    const pending = posting.current
+    if (pending.has(id)) return
+    pending.add(id)
+    try {
+      await api.reply(chat, id, said)
+      if (pending.has(id)) {
+        const event = { type: 'request-end' as const, id, reply: said }
+        update(now.current.map((message) => (message.state === 'running' ? { ...message, parts: withEvent(message.parts, event) } : message)))
+      }
+    } catch (error) {
+      if (pending.has(id)) throw error
+    } finally {
+      pending.delete(id)
+    }
+  }
+
+  const stopNow = useEffectEvent(stop)
+
+  useEffect(() => {
+    const end = () => {
+      answer.current?.abort()
+      if (isKnown.current) api.endChat(chat)
+      isKnown.current = false
+    }
+    // Also when the browser keeps the page for the Back button: it may throw it away later without a word.
+    const leave = () => {
+      stopNow()
+      end()
+    }
+    window.addEventListener('pagehide', leave)
+    return () => {
+      window.removeEventListener('pagehide', leave)
+      end()
+    }
+  }, [chat])
+
+  const isIdle = !shown && !running
+  const wasUsed = messages.length > 0
+  useEffect(() => {
+    if (isIdle && wasUsed) api.restChat(chat)
+  }, [isIdle, wasUsed, chat])
+
+  return {
+    messages,
+    running,
+    outcome,
+    /** What the AI wants to know from the person now. */
+    request: request?.type === 'request' ? request.request : undefined,
+    reply,
+    send,
+    stop,
+    /** Sends a question again, as it was. Everything after it is gone, also for the AI. */
+    again: (id: number) => {
+      if (choice) update(resend(now.current, id, choice))
+    },
+    /** The same with other words. It is about what the person sees now, or about its old objects when nothing is selected. */
+    edit: (id: number, written: Written) => {
+      if (!choice) return
+      const old = now.current.find((message) => message.id === id)?.about
+      const isSame = old?.docId === about.docId && old.layout === about.layout && about.selected.length === 0
+      update(resend(now.current, id, choice, { ...written, about: isSame ? old : undefined }))
+    },
+    startNew: () => {
+      abort()
+      update([])
+      setChat(crypto.randomUUID())
+    },
+  }
+}

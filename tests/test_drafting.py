@@ -6,7 +6,7 @@ from pathlib import Path
 
 import ezdxf
 import pytest
-from test_edit_drawing import CLI, mcp, run
+from test_edit_drawing import CLI, run
 
 import cadpeek
 
@@ -14,7 +14,7 @@ OPENING = Path(__file__).resolve().parents[1] / "examples/opening.json"
 
 
 def edit(path, receipt, out, *operations):
-    return cadpeek.edit_drawing(
+    return cadpeek.edit(
         path,
         {
             "snapshot_version": receipt["snapshot_version"],
@@ -27,7 +27,7 @@ def edit(path, receipt, out, *operations):
 @pytest.mark.parametrize("ext", ["dwg", "dxf"])
 def test_opening_without_requery(tmp_path, ext):
     src, dest, final = (tmp_path / f"{name}.{ext}" for name in ("src", "dest", "final"))
-    r = mcp("cad_annotate", create=json.loads(OPENING.read_text()), out=str(src))
+    r = run("annotate", "--create", "-", "-o", src, "--json", stdin=OPENING.read_text())
     rows = r["entities"]
     assert (
         r["entities_created"] == len(rows) == len({x["handle_hex"] for x in rows}) == 7
@@ -101,7 +101,7 @@ def test_opening_without_requery(tmp_path, ext):
 
 def test_snap_join_and_rollback(tmp_path):
     p, out = tmp_path / "src.dxf", tmp_path / "next.dxf"
-    r = cadpeek.create_drawing(
+    r = cadpeek.create(
         {
             "units": "mm",
             "entities": [
@@ -219,7 +219,7 @@ def test_native_fields(tmp_path, ext):
             {"type": "dimension", "continue_from": 4, "to": [620, 0]},
         ],
     }
-    assert cadpeek.create_drawing(spec, p)["readback_verified"]
+    assert cadpeek.create(spec, p)["readback_verified"]
     if ext == "dxf":
         doc = ezdxf.readfile(p)
         layer = doc.layers.get("A").dxf
@@ -254,7 +254,7 @@ def test_first_dimensions_on_existing_blocks(tmp_path, ext):
             {"type": "insert", "block": f"B{i}", "at": [i * 10, 0]} for i in range(205)
         ],
     }
-    r = cadpeek.create_drawing(spec, p)
+    r = cadpeek.create(spec, p)
     ops = [
         {
             "op": "add",
@@ -281,11 +281,11 @@ def test_first_dimensions_on_existing_blocks(tmp_path, ext):
     ]
     out = edit(p, r, q, *ops)
     assert out["readback_verified"] and len(out["entities"]) == 42
-    assert cadpeek.query_entities(q, group_by="block_name")["groups"] == [
+    assert cadpeek.query(q, group_by="block_name")["groups"] == [
         {"block_name": name, "count": 1} for name in sorted(f"B{i}" for i in range(205))
     ]
     assert (
-        cadpeek.query_entities(q, types=["DIMENSION"], count_only=True)["total"] == 41
+        cadpeek.query(q, types=["DIMENSION"], count_only=True)["total"] == 41
     )
     if ext == "dxf":
         doc = ezdxf.readfile(q)
@@ -313,39 +313,31 @@ def test_instance_query_and_mcp_error(tmp_path):
             {"type": "insert", "block": "PAIR", "at": [i * 3, 0]} for i in range(205)
         ],
     }
-    cadpeek.create_drawing(spec, p)
-    q = cadpeek.query_entities(p, types=["INSERT"], limit=0)
+    cadpeek.create(spec, p)
+    q = cadpeek.query(p, types=["INSERT"], limit=0)
     assert q["total"] == len(q["instances"]) == 205
-    assert cadpeek.query_entities(p, count_only=True)["total"] == 410
+    assert cadpeek.query(p, count_only=True)["total"] == 410
     assert run("query", p, "--type", "INSERT", "--count-only", "--json")["total"] == 205
     for key in ("block_name", "layer"):
-        counts = mcp("cad_query", file=str(p), types=["INSERT"], group_by=key, limit=1)
+        counts = run("query", p, "--type", "INSERT", "--group-by", key, "--limit", "1", "--json")
         assert counts["total"] == 205 and "instances" not in counts
         assert counts["groups"] == [
             {key: "PAIR" if key == "block_name" else "0", "count": 205}
         ]
-    args = {
-        "create": {
-            "units": "mm",
-            "entities": [
-                {"type": "circle", "center": [0, 0], "radius": 1, "bogus": True}
-            ],
-        },
-        "out": str(tmp_path / "bad.dxf"),
+    bad_spec = {
+        "units": "mm",
+        "entities": [
+            {"type": "circle", "center": [0, 0], "radius": 1, "bogus": True}
+        ],
     }
-    request = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": "cad_annotate", "arguments": args},
-    }
-    result = json.loads(
-        subprocess.check_output(
-            [CLI, "mcp"], input=json.dumps(request) + "\n", text=True, timeout=30
-        )
-    )["result"]
-    assert (
-        result["isError"]
-        and json.loads(result["content"][0]["text"])["error_code"] == "INVALID_ARGS"
+    bad_out = tmp_path / "bad.dxf"
+    proc = subprocess.run(
+        [CLI, "annotate", "--create", "-", "-o", str(bad_out), "--json"],
+        input=json.dumps(bad_spec),
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
-    assert not Path(args["out"]).exists()
+    assert proc.returncode != 0
+    assert json.loads(proc.stdout)["error_code"] == "INVALID_ARGS"
+    assert not bad_out.exists()

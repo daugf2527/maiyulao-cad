@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      run_full_corpus:
+        description: "Run the 546-file 4-dimension full corpus gate on GitHub-hosted runner (normally executed by hark/8c16g)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,21 +18,41 @@ jobs:
     name: L4 Public 15-DWG Gate & CI Eval Suite
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Checkout public cad-benchmark-corpus (546 clean fixtures, SHA-pinned)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        uses: actions/checkout@v7
+        with:
+          repository: daugf2527/cad-benchmark-corpus
+          ref: b3687f526e1d51a689ef070fbde667e1e830ba38
+          path: _cad_benchmark_corpus
+      - name: Relocate benchmark corpus outside workspace tree
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        run: |
+          rm -rf "${RUNNER_TEMP}/cad-benchmark-corpus"
+          mv _cad_benchmark_corpus "${RUNNER_TEMP}/cad-benchmark-corpus"
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+      - name: Cache pip wheels
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-nightly-${{ runner.os }}-${{ hashFiles('pyproject.toml', '.github/workflows/nightly.yml', 'scripts/ci/install_ci_deps.py') }}
+          restore-keys: |
+            pip-nightly-${{ runner.os }}-
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust/cadpeek_rs
-      - name: Install dependencies & build release CLI
+      - name: Install system packages & Python dependencies
+        timeout-minutes: 17
+        run: python scripts/ci/install_ci_deps.py --profile nightly
+      - name: Build PyO3 extension & release CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk xvfb poppler-utils time util-linux
-          python -m venv .venv
-          .venv/bin/pip install --upgrade pip maturin pytest ezdxf pymupdf Pillow numpy 'shapely>=2' 'networkx>=3' scipy
-          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release
-          cd rust/cadpeek_rs && cargo build --release --no-default-features --features cli --bin maiyulao-cad
+          set -euo pipefail
+          VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --locked
+          cd rust/cadpeek_rs && cargo build --locked --release --no-default-features --features cli --bin maiyulao-cad
       - name: Check 1008 paired geometry cases
         timeout-minutes: 20
         run: .venv/bin/python scripts/eval/geometry_oracle.py --out verification/geometry
@@ -37,15 +62,15 @@ jobs:
           CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
         run: |
           status=0
-          for mode in flat tiled; do
-            .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/$mode" \
-              --mode "$mode" --counts 1000000 || status=1
-          done
+          .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/flat" \
+            --mode flat --counts 1000000 || status=1
+          MAIYULAO_CAD_MAX_EXPANDED=0 .venv/bin/python scripts/eval/scale_baseline.py "$CAD_BIN" "verification/tiled" \
+            --mode tiled --counts 1000000 || status=1
           .venv/bin/python scripts/eval/scale_geometry.py "$CAD_BIN" verification/matrix || status=1
           exit "$status"
       - name: Retain geometry measurements and failed reproducers
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: geometry-oracle
           path: |
@@ -89,30 +114,135 @@ jobs:
           if full_pass < base["full_pass"]:
               raise SystemExit(f"Regression: {full_pass} < {base['full_pass']}")
           PY
+      - name: Optional edit oracle on DWG samples (ODA→DXF→ezdxf)
+        env:
+          ODA_APPIMAGE_URL: ${{ secrets.ODA_APPIMAGE_URL }}
+          CAD_BIN: ${{ github.workspace }}/rust/cadpeek_rs/target/release/maiyulao-cad
+        run: |
+          if [ -z "$ODA_APPIMAGE_URL" ] || [ ! -x /tmp/oda/squashfs-root/usr/bin/ODAFileConverter ]; then
+            echo "ODA not available; skipping DWG edit oracle."
+            exit 0
+          fi
+          ODA_BIN=/tmp/oda/squashfs-root/usr/bin/ODAFileConverter \
+            .venv/bin/python scripts/eval/edit_oracle.py --dwg --out verification/edit_oracle_dwg
+      - name: Retain DWG edit oracle report
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: edit-oracle-dwg
+          path: verification/edit_oracle_dwg
+          if-no-files-found: ignore
+      - name: Run 4-dimension full 546-file corpus referee matrix (manual only; regular runs live on hark/8c16g)
+        if: github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        timeout-minutes: 45
+        run: |
+          ODA_ARGS=()
+          if [ -x /tmp/oda/squashfs-root/usr/bin/ODAFileConverter ]; then
+            ODA_ARGS=(--oda-bin /tmp/oda/squashfs-root/usr/bin/ODAFileConverter)
+          fi
+          .venv/bin/python scripts/eval/four_dim_gate.py \
+            --bin rust/cadpeek_rs/target/release/maiyulao-cad \
+            --mode full \
+            --profile release \
+            --runner-class "${{ vars.NIGHTLY_RUNNER_CLASS || 'github-hosted' }}" \
+            --corpus-sha b3687f526e1d51a689ef070fbde667e1e830ba38 \
+            --corpus-dir "${RUNNER_TEMP}/cad-benchmark-corpus/corpus" \
+            --jobs 4 \
+            "${ODA_ARGS[@]}" \
+            --out verification/four_dim_nightly_report.json
+      - name: Upload 4-dimension nightly corpus report
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true
+        uses: actions/upload-artifact@v7
+        with:
+          name: four-dim-nightly-report
+          path: verification/four_dim_nightly_report.json
+          if-no-files-found: warn
 
   upstream-acadrust-main:
     name: Non-blocking acadrust main compatibility check
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Point Cargo.toml to acadrust upstream main & test
+      - name: Point Cargo.toml to upstream hakanaktt/acadrust main & test
         working-directory: rust/cadpeek_rs
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import tomllib
           p = Path("Cargo.toml")
           txt = p.read_text(encoding="utf-8")
-          import tomllib
           dep = tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"]
-          pin = f'rev = "{dep["rev"]}"'
-          if txt.count(pin) != 1:
-              raise SystemExit("Missing or ambiguous acadrust revision")
-          txt = txt.replace(pin, 'branch = "main"')
-          if tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"].get("branch") != "main":
-              raise SystemExit("Workspace did not select acadrust main")
+          old_git = f'git = "{dep["git"]}"'
+          old_rev = f'rev = "{dep["rev"]}"'
+          if txt.count(old_git) != 1 or txt.count(old_rev) != 1:
+              raise SystemExit("Missing or ambiguous acadrust git/rev pin")
+          upstream_git = "https://github.com/hakanaktt/acadrust.git"
+          txt = txt.replace(old_git, f'git = "{upstream_git}"', 1)
+          txt = txt.replace(old_rev, 'branch = "main"', 1)
+          parsed = tomllib.loads(txt)["workspace"]["dependencies"]["acadrust"]
+          if parsed.get("git") != upstream_git or parsed.get("branch") != "main":
+              raise SystemExit(f"Workspace did not select upstream acadrust main: {parsed}")
           p.write_text(txt, encoding="utf-8")
           PY
           cargo update -p acadrust
           cargo test --no-default-features --features cli
+
+  ratchet-propose:
+    name: Propose nightly baseline ratchet PR (manual merge required)
+    needs: [l4-public-oracle]
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.run_full_corpus == true && needs.l4-public-oracle.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download 4-dimension nightly corpus report
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: four-dim-nightly-report
+          path: verification
+      - name: Compute deterministic ratchet proposal
+        id: propose
+        run: |
+          if [ ! -f verification/four_dim_nightly_report.json ]; then
+            echo "No nightly report artifact found; skipping ratchet proposal."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          python3 scripts/eval/ratchet_propose.py \
+            --report verification/four_dim_nightly_report.json \
+            --baseline scripts/eval/four_dim_baseline_full.json \
+            --backlog scripts/eval/capability_backlog.json \
+            --out-baseline verification/candidate_baseline_full.json \
+            --out-backlog verification/candidate_backlog.json \
+            --summary-md verification/ratchet_summary.md
+          rc=$?
+          set -e
+          if [ -f verification/ratchet_summary.md ]; then
+            cat verification/ratchet_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$rc" -eq 0 ] && [ -f verification/candidate_baseline_full.json ]; then
+            cp verification/candidate_baseline_full.json scripts/eval/four_dim_baseline_full.json
+            if [ -f verification/candidate_backlog.json ]; then
+              cp verification/candidate_backlog.json scripts/eval/capability_backlog.json
+            fi
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Ratchet proposal exited with rc=$rc (no baseline PR created)."
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open baseline ratchet PR (never auto-merged)
+        if: steps.propose.outputs.has_changes == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: chore/eval-ratchet-nightly
+          delete-branch: true
+          commit-message: "chore(eval): propose nightly ratchet baseline update"
+          title: "chore(eval): ratchet nightly 546-file baseline"
+          body-path: verification/ratchet_summary.md
+          labels: "eval,ratchet"

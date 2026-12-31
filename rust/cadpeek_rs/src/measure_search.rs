@@ -1,48 +1,116 @@
-#![allow(unused_imports)]
-use acadrust::entities::{AttachmentPoint, Entity, TextHorizontalAlignment, TextVerticalAlignment};
-use acadrust::objects::ObjectType;
-use acadrust::{CadDocument, Color, DwgReader, DxfReader, EntityType, Handle};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
-use std::io::Read;
-use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::{
-    advanced_tables, batch_frames, cad_protocol, cad_trace, ctb, curves, decode_ctx, domains,
-    expander, format_units, hatch_table, health_annotate, mcp_stdio, pdf_export,
-    protocol, render, rich_ir, scene_ir, shx_font, svg_labels, symbol_match, tiles, topology,
-    transform, v7_bridge,
+use crate::dimensions_scale::{
+    detect_unit_mismatch_from_texts, round_sig12, BlockStatRow,
+    InspectOutput, LayerStatRow, StatsOutput,
 };
+use crate::geometry_core::resolve_measure_layout_with_reason;
+use crate::inspect_engine::inspect_impl;
+use crate::{build_layer_states, detect_declared_unit_vote_from_texts, scene_ir};
 
-use crate::{
-    build_layer_states, check_block_expand, detect_declared_unit_vote_from_texts,
-    ensure_domain_hooks_registered, parse_dimpost_unit_to_m, BlockExpandGuard, DeclaredUnitVote,
-    LayerState, BUILD_GIT_HEAD, BUILD_ID, BUILD_SRC_HASH, CORE_VERSION, MAX_BLOCK_DEPTH,
-};
-use crate::text_decode::*;
-use crate::doc_loader::*;
-use crate::geometry_core::*;
-use crate::dimensions_scale::*;
-use crate::inspect_engine::*;
-use crate::titleblock_tables::*;
+pub(crate) use cad_kernel::format_units::parse_explicit_unit_to_meters;
 
-pub(crate) fn parse_explicit_unit_to_meters(unit: Option<&str>) -> Result<Option<f64>, String> {
-    let Some(raw) = unit else {
-        return Ok(None);
-    };
-    let u = raw.trim().to_ascii_lowercase();
-    match u.as_str() {
-        "" | "auto" => Ok(None),
-        _ => cad_plugin_api::rule_pack::unit_conversion_for(&u, "explicit")
-            .map(|factor| Some(factor.len_to_m))
-            .ok_or_else(|| format!(
-                "InvalidUnit: unsupported --unit '{}', expected auto|mm|cm|m|in|ft",
-                raw
-            )),
+/// Structured options bundle for [`stats_impl_with_opts`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureStatsOpts<'a> {
+    pub auto_rotate: bool,
+    pub layer_filter: Option<&'a str>,
+    pub region_bbox: Option<(f64, f64, f64, f64)>,
+    pub unit_arg: Option<&'a str>,
+    pub scale_arg: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub gap_tol: Option<f64>,
+    pub include_occluded: bool,
+    pub skip_closed_loops: bool,
+}
+
+impl Default for MeasureStatsOpts<'_> {
+    fn default() -> Self {
+        Self {
+            auto_rotate: true,
+            layer_filter: None,
+            region_bbox: None,
+            unit_arg: None,
+            scale_arg: None,
+            include_nonplot_layers: false,
+            gap_tol: None,
+            include_occluded: false,
+            skip_closed_loops: false,
+        }
     }
+}
+
+/// Structured options bundle for [`measure_only_typed`].
+#[derive(Debug, Clone, Copy)]
+pub struct MeasureOnlyOpts<'a> {
+    pub auto_rotate: bool,
+    pub layers: &'a [String],
+    pub bbox: Option<(f64, f64, f64, f64)>,
+    pub unit: Option<&'a str>,
+    pub scale: Option<f64>,
+    pub include_nonplot_layers: bool,
+    pub include_occluded: bool,
+    pub only: &'a str,
+}
+
+/// Per-layer linear length row emitted by `measure --only lengths`.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureOnlyLayerLengthRow {
+    pub layer: String,
+    pub entity_count: usize,
+    pub total_length: f64,
+    pub types: BTreeMap<String, usize>,
+}
+
+/// Narrow projection payload for [`MeasureOnlyOutput`].
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "only", rename_all = "lowercase")]
+pub enum MeasureOnlyDetail {
+    #[serde(rename = "layer-areas")]
+    LayerAreas {
+        by_layer: Vec<LayerStatRow>,
+        measure_scale: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measure_unit: Option<String>,
+    },
+    Blocks {
+        total_inserts: usize,
+        by_block: Vec<BlockStatRow>,
+    },
+    Lengths {
+        total_visible_entities: usize,
+        total_linear_length: f64,
+        length_basis: scene_ir::length::LengthBasisReport,
+        by_layer: Vec<MeasureOnlyLayerLengthRow>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        xclip: Option<scene_ir::source::ModelClipLengthReport>,
+        meters_per_scaled_unit: Option<f64>,
+        scale_source: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        length_unit_unavailable_reason: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measure_scale: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        measure_unit: Option<String>,
+    },
+}
+
+/// Strongly-typed output for narrow `measure --only` projections.
+#[derive(Debug, Clone, Serialize)]
+pub struct MeasureOnlyOutput {
+    pub ok: bool,
+    pub active_layout: String,
+    pub layout_selection_reason: String,
+    pub units: scene_ir::DrawingUnits,
+    pub units_source: String,
+    pub degraded: bool,
+    pub degraded_reasons: Vec<String>,
+    pub depth_truncated_count: usize,
+    pub cycle_refs_count: usize,
+    pub invalid_entities_skipped: usize,
+    #[serde(flatten)]
+    pub detail: MeasureOnlyDetail,
 }
 
 pub fn stats_impl(
@@ -52,7 +120,16 @@ pub fn stats_impl(
     layer_filter: Option<&str>,
     region_bbox: Option<(f64, f64, f64, f64)>,
 ) -> Result<StatsOutput, String> {
-    stats_impl_with_measure_opts(path_str, layout_arg, auto_rotate, layer_filter, region_bbox, None, None)
+    stats_impl_with_opts(
+        path_str,
+        layout_arg,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            ..MeasureStatsOpts::default()
+        },
+    )
 }
 
 pub fn stats_impl_with_measure_opts(
@@ -64,72 +141,23 @@ pub fn stats_impl_with_measure_opts(
     unit_arg: Option<&str>,
     scale_arg: Option<f64>,
 ) -> Result<StatsOutput, String> {
-    stats_impl_with_full_opts(
+    stats_impl_with_opts(
         path_str,
         layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn stats_impl_with_full_opts(
-    path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    layer_filter: Option<&str>,
-    region_bbox: Option<(f64, f64, f64, f64)>,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-) -> Result<StatsOutput, String> {
-    stats_impl_with_gap_tol(
-        path_str,
-        layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        include_nonplot_layers,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn stats_impl_with_gap_tol(
-    path_str: &str,
-    layout_arg: &str,
-    auto_rotate: bool,
-    layer_filter: Option<&str>,
-    region_bbox: Option<(f64, f64, f64, f64)>,
-    unit_arg: Option<&str>,
-    scale_arg: Option<f64>,
-    include_nonplot_layers: bool,
-    gap_tol: Option<f64>,
-) -> Result<StatsOutput, String> {
-    stats_impl_with_all_opts(
-        path_str,
-        layout_arg,
-        auto_rotate,
-        layer_filter,
-        region_bbox,
-        unit_arg,
-        scale_arg,
-        include_nonplot_layers,
-        gap_tol,
-        false,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            unit_arg,
+            scale_arg,
+            ..MeasureStatsOpts::default()
+        },
     )
 }
 
 struct LyAcc {
     entity_count: usize,
     total_length: f64,
-    closed_area: f64,
     types: BTreeMap<String, usize>,
 }
 
@@ -144,18 +172,42 @@ struct Quantities<'a> {
     xclip: Option<scene_ir::source::ModelClipTotals<'a>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_quantities<'a>(
-    scene: &'a scene_ir::NormalizedScene,
-    effective_layout: &str,
-    layer_set: &HashSet<String>,
+struct QuantityScope<'a> {
+    effective_layout: &'a str,
+    layer_set: &'a HashSet<String>,
     norm_region: Option<[f64; 4]>,
     include_nonplot_layers: bool,
     include_occluded: bool,
+}
+
+fn trace_contribution(
+    scene: &scene_ir::NormalizedScene,
+    ent: &scene_ir::SceneEntity,
+    contribution: scene_ir::length::LengthContribution,
+) {
+    let Some(version) = scene.doc_id() else { return };
+    let source = scene_ir::source::key(version, scene, ent);
+    crate::cad_trace::emit_entity("measure.contribution", &source, serde_json::json!({
+        "handle":ent.handle_hex, "kind":ent.etype, "source_document_id":ent.source_document_id,
+        "insert_handle_path":ent.insert_handle_path, "pdf_origin":ent.pdf_origin,
+        "length_before_xclip":contribution.length, "reason":contribution.reason,
+    }));
+}
+
+fn collect_quantities<'a>(
+    scene: &'a scene_ir::NormalizedScene,
+    scope: &QuantityScope<'_>,
     ps_breakdown: Option<&scene_ir::PaperSpaceMeasureBreakdown>,
     only: Option<&str>,
 ) -> Result<Quantities<'a>, String> {
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
+    let QuantityScope {
+        effective_layout,
+        layer_set,
+        norm_region,
+        include_nonplot_layers,
+        include_occluded,
+    } = *scope;
+    let is_paperspace = !scene.is_model_space;
     struct BlkAcc {
         count: usize,
         layers: HashSet<String>,
@@ -186,6 +238,7 @@ fn collect_quantities<'a>(
     };
     let mut xclip = scene_ir::source::ModelClipTotals::new(scene, length_policy);
     let entities = if only == Some("blocks") { &[][..] } else { &scene.entities[..] };
+    let tracing = crate::cad_trace::is_enabled() && crate::cad_trace::is_recording_flow();
     for ent in entities {
         if !layer_set.is_empty() && !layer_set.contains(&ent.layer.to_ascii_lowercase()) {
             continue;
@@ -202,7 +255,7 @@ fn collect_quantities<'a>(
                     // Keep a zero-valued row for viewport-only layouts for API compatibility.
                     if ps.paper_layer_lengths.is_empty() && ps.paper_rows.is_empty() {
                         ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
-                            entity_count: 0, total_length: 0., closed_area: 0., types: BTreeMap::new(),
+                            entity_count: 0, total_length: 0., types: BTreeMap::new(),
                         });
                     }
                     continue;
@@ -215,6 +268,9 @@ fn collect_quantities<'a>(
             0.0
         } else {
             let contribution = length_policy.contribution(&scene.layers, ent);
+            if tracing {
+                trace_contribution(scene, ent, contribution);
+            }
             breakdown.add(contribution);
             if let Some(totals) = &mut xclip {
                 totals.add(ent, contribution)?;
@@ -231,7 +287,6 @@ fn collect_quantities<'a>(
         let lacc = ly_map.entry(ent.layer.clone()).or_insert_with(|| LyAcc {
             entity_count: 0,
             total_length: 0.0,
-            closed_area: 0.0,
             types: BTreeMap::new(),
         });
         lacc.entity_count += 1;
@@ -245,7 +300,7 @@ fn collect_quantities<'a>(
         }
     }
 
-    let instances = if only == Some("lengths") { &[][..] } else { &scene.block_instances[..] };
+    let instances = if matches!(only, Some("lengths" | "layer-areas")) { &[][..] } else { &scene.block_instances[..] };
     for bi in instances {
         if is_paperspace && !bi.space.eq_ignore_ascii_case(effective_layout) {
             continue;
@@ -317,36 +372,28 @@ fn resolve_length_units(
         return (explicit_to_m, "explicit_override".into(), None, false);
     }
 
-    // Read already-normalized drawing text, not just text on the measured layers.
-    // An attached document's note does not describe the host's insertion units.
-    let texts = scene.text_rtree.iter().filter_map(|row| {
-        let ent = &scene.entities[row.data];
-        if ent.source_document_id == 0 && (include_occluded || !ent.occluded_by_wipeout) {
-            ent.text.as_deref()
-        } else {
-            None
-        }
-    });
-    let vote = detect_declared_unit_vote_from_texts(texts, bounds.is_some());
+    let vote = detect_declared_unit_vote_from_texts(scene.unit_note_texts(include_occluded), bounds.is_some());
     let samples = scene.dim_samples_view(bounds);
-    // Samples do not carry source or occlusion metadata. Do not mix in evidence
-    // from another drawing or from hidden dimensions when resolving host units.
-    let unscoped_samples = !samples.is_empty()
+    // Only host dimensions contribute samples. Their occlusion is resolved after sampling.
+    let unscoped_samples = !include_occluded && !samples.is_empty()
         && scene.entities.iter().any(|ent| {
             ent.representation == scene_ir::spatial::Representation::Dimension
-                && (ent.source_document_id != 0 || (!include_occluded && ent.occluded_by_wipeout))
+                && ent.source_document_id == 0 && ent.occluded_by_wipeout
         });
     let header = scene.units.to_meters;
-    let (to_m, _, source, mut reason, mut conflict) = resolve_m_per_cad_with_vote(
-        None,
-        None,
-        scene.units.insunits_code,
-        header,
-        None,
-        &vote,
-        if unscoped_samples { &[] } else { samples.as_ref() },
-        None,
-    );
+    let scene_evidence = scene.host_scale_evidence(bounds, include_occluded);
+    let (to_m, _, source, mut reason, mut conflict) =
+        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            None,
+            None,
+            scene.units.insunits_code,
+            header,
+            None,
+            &vote,
+            if unscoped_samples { &[] } else { samples.as_ref() },
+            scene.pdf_scale_provenance.as_ref(),
+            &scene_evidence,
+        );
     if reason.as_deref() == Some("no_calibrating_dimensions") {
         // A note without dimensions does not calibrate physical lengths, but it can
         // still flag that the header conversion is unsafe to use automatically.
@@ -372,81 +419,177 @@ fn resolve_length_units(
     (to_m, source, reason, conflict)
 }
 
+/// Strongly-typed narrow measurement projection.
 /// Narrow projections never emit zero-valued placeholders for unrequested areas.
-#[allow(clippy::too_many_arguments)]
-pub fn measure_only(
-    path: &str, layout: &str, rotate: bool, layers: &[String],
-    bbox: Option<(f64, f64, f64, f64)>, unit: Option<&str>, scale: Option<f64>,
-    nonplot: bool, occluded: bool, only: &str,
-) -> Result<serde_json::Value, String> {
-    use serde_json::json;
-    if !matches!(only, "blocks" | "lengths") {
-        return Err("InvalidArgs: only must be blocks or lengths".into());
+pub fn measure_only_typed(
+    path: &str,
+    layout: &str,
+    opts: &MeasureOnlyOpts<'_>,
+) -> Result<MeasureOnlyOutput, crate::CadError> {
+    let MeasureOnlyOpts {
+        auto_rotate: rotate,
+        layers,
+        bbox,
+        unit,
+        scale,
+        include_nonplot_layers: nonplot,
+        include_occluded: occluded,
+        only,
+    } = *opts;
+    if !matches!(only, "blocks" | "lengths" | "layer-areas") {
+        return Err(crate::CadError::invalid_args(
+            "only must be blocks, lengths or layer-areas",
+        ));
     }
     let explicit_to_m = parse_explicit_unit_to_meters(unit)?;
     let factor = scale.unwrap_or(1.);
     if !factor.is_finite() || factor <= 0. {
-        return Err("InvalidScale: --scale must be finite and > 0".into());
+        return Err(crate::CadError::invalid_scale(
+            "--scale must be finite and > 0",
+        ));
     }
-    let bounds = bbox.map(crate::error_classify::validate_region_bbox).transpose()?;
-    let (doc, _, version) = crate::doc_loader::load_versioned_doc(path, None)?;
-    let (active, reason, _) = resolve_measure_layout_with_reason(
-        &doc.doc, layout, &build_layer_states(&doc.doc),
-    )?;
-    if only == "lengths" && !active.eq_ignore_ascii_case("Model") {
-        return Err("InvalidArgs: lengths requires Model. Use full measure for paper and viewport lengths".into());
+    let bounds = bbox
+        .map(crate::error_classify::validate_region_bbox)
+        .transpose()?;
+    let (doc, _, version) = crate::doc_loader::load_versioned_doc_for_layout(path, layout, None)?;
+    let (active, reason, _) =
+        resolve_measure_layout_with_reason(&doc.doc, layout, &build_layer_states(&doc.doc))?;
+    if only == "lengths" && !cad_scene_ir::is_model_layout(&doc.doc, &active) {
+        return Err(crate::CadError::invalid_args(
+            "lengths requires Model. Use full measure for paper and viewport lengths",
+        ));
+    }
+    if only == "layer-areas" && !cad_scene_ir::is_model_layout(&doc.doc, &active) {
+        return Err(crate::CadError::invalid_args("layer-areas requires Model. Use full measure for paper and viewports"));
     }
     let scene = scene_ir::load_scene_snapshot(path, &active, rotate, Some((&doc, version)))?;
     drop(doc);
-    let filter = layers.iter().flat_map(|s| s.split(',')).map(str::trim)
-        .filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
-    let q = collect_quantities(&scene, &active, &filter, bounds, nonplot, occluded, None, Some(only))?;
+    let filter: HashSet<String> = layers
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let scope = QuantityScope {
+        effective_layout: &active,
+        layer_set: &filter,
+        norm_region: bounds,
+        include_nonplot_layers: nonplot,
+        include_occluded: occluded,
+    };
+    let q = collect_quantities(&scene, &scope, None, Some(only))?;
     let mut reasons = scene.quantity_degradations();
-    let mut out = json!({
-        "ok":true, "only":only, "active_layout":scene.active_layout,
-        "layout_selection_reason":reason, "units":scene.units, "units_source":scene.units.units_source,
-        "degraded":!reasons.is_empty(), "degraded_reasons":reasons,
-        "depth_truncated_count":scene.depth_truncated_count, "cycle_refs_count":scene.cycle_refs_count,
-        "invalid_entities_skipped":scene.invalid_entities_skipped + q.skipped_nonfinite_len,
-    });
-    if only == "blocks" {
-        out["total_inserts"] = json!(q.total_inserts);
-        out["by_block"] = json!(q.by_block);
+    let detail = if only == "layer-areas" {
+        let mut selected: Vec<_> = filter.into_iter().collect();
+        selected.sort_unstable();
+        let summary = scene_ir::compute_layer_areas(&scene, &selected, bounds, nonplot, occluded);
+        reasons.extend(summary.degraded_reasons.iter().cloned());
+        let reliable = !summary.loops_incomplete && !crate::has_doc_completeness_degradation(&reasons);
+        MeasureOnlyDetail::LayerAreas {
+            by_layer: layer_rows(q.layers, &summary, factor, reliable),
+            measure_scale: factor,
+            measure_unit: unit.map(|u| u.trim().to_string()),
+        }
+    } else if only == "blocks" {
+        MeasureOnlyDetail::Blocks {
+            total_inserts: q.total_inserts,
+            by_block: q.by_block,
+        }
     } else {
         let mut rows: Vec<_> = q.layers.into_iter().collect();
-        rows.sort_by(|(a,x),(b,y)| y.entity_count.cmp(&x.entity_count).then_with(|| a.cmp(b)));
-        out["total_visible_entities"] = json!(q.vis_entities);
-        out["total_linear_length"] = json!(round_sig12(q.total_length * factor));
-        out["length_basis"] = q.breakdown.report(factor, bounds);
-        out["by_layer"] = serde_json::Value::Array(rows.into_iter().map(|(layer,row)| json!({
-            "layer":layer, "entity_count":row.entity_count,
-            "total_length":round_sig12(row.total_length * factor), "types":row.types,
-        })).collect());
-        if let Some(totals) = q.xclip {
-            let mut clip = totals.finish(None, factor, None, crate::has_doc_completeness_degradation(&reasons))?;
-            if let Some(obj) = clip.as_object_mut() {
-                obj.retain(|k, _| !k.contains("area"));
-            }
-            out["xclip"] = clip;
-        }
+        rows.sort_by(|(a, x), (b, y)| {
+            y.entity_count
+                .cmp(&x.entity_count)
+                .then_with(|| a.cmp(b))
+        });
+        let by_layer = rows
+            .into_iter()
+            .map(|(layer, row)| MeasureOnlyLayerLengthRow {
+                layer,
+                entity_count: row.entity_count,
+                total_length: round_sig12(row.total_length * factor),
+                types: row.types,
+            })
+            .collect();
+        let xclip = q
+            .xclip
+            .map(|totals| {
+                totals.finish_lengths_only(
+                    factor,
+                    crate::has_doc_completeness_degradation(&reasons),
+                )
+            })
+            .transpose()?;
         let (to_m, source, unavailable, conflict) =
             resolve_length_units(&scene, bounds, explicit_to_m, scale.is_some(), occluded);
-        out["meters_per_scaled_unit"] = json!(to_m);
-        out["scale_source"] = json!(source);
-        if let Some(reason) = unavailable {
+        if let Some(ref reason) = unavailable {
             if conflict {
                 reasons.push(reason.clone());
-                out["degraded"] = json!(true);
-                out["degraded_reasons"] = json!(reasons);
             }
-            out["length_unit_unavailable_reason"] = json!(reason);
         }
-        if scale.is_some() { out["measure_scale"] = json!(factor); }
-        if let Some(u) = unit { out["measure_unit"] = json!(u.trim()); }
-    }
-    Ok(out)
+        MeasureOnlyDetail::Lengths {
+            total_visible_entities: q.vis_entities,
+            total_linear_length: round_sig12(q.total_length * factor),
+            length_basis: q.breakdown.report(factor, bounds),
+            by_layer,
+            xclip,
+            meters_per_scaled_unit: to_m,
+            scale_source: source,
+            length_unit_unavailable_reason: unavailable,
+            measure_scale: scale.is_some().then_some(factor),
+            measure_unit: unit.map(|u| u.trim().to_string()),
+        }
+    };
+    Ok(MeasureOnlyOutput {
+        ok: true,
+        active_layout: scene.active_layout.clone(),
+        layout_selection_reason: reason,
+        units_source: scene.units.units_source.clone(),
+        units: scene.units.clone(),
+        degraded: !reasons.is_empty(),
+        degraded_reasons: reasons,
+        depth_truncated_count: scene.depth_truncated_count,
+        cycle_refs_count: scene.cycle_refs_count,
+        invalid_entities_skipped: scene.invalid_entities_skipped + q.skipped_nonfinite_len,
+        detail,
+    })
 }
 
+/// Compatibility JSON-Value wrapper for untouched CLI/MCP callers; delegates to
+/// [`measure_only_typed`].
+#[allow(clippy::too_many_arguments)]
+pub fn measure_only(
+    path: &str,
+    layout: &str,
+    rotate: bool,
+    layers: &[String],
+    bbox: Option<(f64, f64, f64, f64)>,
+    unit: Option<&str>,
+    scale: Option<f64>,
+    nonplot: bool,
+    occluded: bool,
+    only: &str,
+) -> Result<serde_json::Value, String> {
+    let typed = measure_only_typed(
+        path,
+        layout,
+        &MeasureOnlyOpts {
+            auto_rotate: rotate,
+            layers,
+            bbox,
+            unit,
+            scale,
+            include_nonplot_layers: nonplot,
+            include_occluded: occluded,
+            only,
+        },
+    )?;
+    serde_json::to_value(typed).map_err(|e| e.to_string())
+}
+
+/// Compatibility wrapper for untouched CLI/MCP/dispatch callers; delegates to
+/// [`stats_impl_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub fn stats_impl_with_all_opts(
     path_str: &str,
@@ -460,6 +603,84 @@ pub fn stats_impl_with_all_opts(
     gap_tol: Option<f64>,
     include_occluded: bool,
 ) -> Result<StatsOutput, String> {
+    stats_impl_with_opts(
+        path_str,
+        layout_arg,
+        &MeasureStatsOpts {
+            auto_rotate,
+            layer_filter,
+            region_bbox,
+            unit_arg,
+            scale_arg,
+            include_nonplot_layers,
+            gap_tol,
+            include_occluded,
+            skip_closed_loops: false,
+        },
+    )
+}
+
+fn layer_rows(
+    ly_map: HashMap<String, LyAcc>,
+    loop_summary: &scene_ir::CachedAllLoops,
+    s_mult: f64,
+    layer_areas_reliable: bool,
+) -> Vec<LayerStatRow> {
+    let area_scale = s_mult * s_mult;
+    let default_layer_certainty = scene_ir::AreaCertainty::Exact;
+    let mut by_layer: Vec<LayerStatRow> = ly_map
+        .into_iter()
+        .map(|(layer, acc)| {
+            let ly_key = layer.to_ascii_lowercase();
+            let ly_cert = if layer_areas_reliable {
+                loop_summary
+                    .by_layer_certainty
+                    .get(&ly_key)
+                    .copied()
+                    .unwrap_or(default_layer_certainty)
+            } else {
+                loop_summary.area_certainty
+            };
+            let net = loop_summary.by_layer_net_area.get(&ly_key).copied().unwrap_or_default();
+            LayerStatRow {
+                layer,
+                entity_count: acc.entity_count,
+                total_length: round_sig12(acc.total_length * s_mult),
+                closed_area: (layer_areas_reliable && ly_cert.is_reliable())
+                    .then(|| round_sig12(net * area_scale)),
+                area_certainty: ly_cert,
+                types: acc.types,
+            }
+        })
+        .collect();
+    by_layer.sort_by(|a, b| {
+        b.entity_count
+            .cmp(&a.entity_count)
+            .then_with(|| a.layer.cmp(&b.layer))
+    });
+    by_layer
+}
+
+fn skipped_loop_summary() -> scene_ir::LoopOverlaySummary {
+    scene_ir::LoopOverlaySummary::empty_skipped()
+}
+
+pub fn stats_impl_with_opts(
+    path_str: &str,
+    layout_arg: &str,
+    opts: &MeasureStatsOpts<'_>,
+) -> Result<StatsOutput, String> {
+    let MeasureStatsOpts {
+        auto_rotate,
+        layer_filter,
+        region_bbox,
+        unit_arg,
+        scale_arg,
+        include_nonplot_layers,
+        gap_tol,
+        include_occluded,
+        skip_closed_loops,
+    } = *opts;
     let gap_tol = crate::error_classify::validate_gap_tol(gap_tol)?;
     let norm_region = region_bbox
         .map(crate::error_classify::validate_region_bbox)
@@ -470,47 +691,52 @@ pub fn stats_impl_with_all_opts(
         Some(s) => return Err(format!("InvalidScale: --scale must be finite and > 0 (got {s})")),
         None => 1.0,
     };
-    let (cached, _, version) = crate::doc_loader::load_versioned_doc(path_str, None)?;
-    let probe = cached.probe.clone();
-    let (effective_layout, layout_selection_reason, active_layout_per_tilemode, unit_mismatch_warning) = {
+    let (cached, _, version) =
+        crate::doc_loader::load_versioned_doc_for_layout(path_str, layout_arg, None)?;
+    let (effective_layout, layout_selection_reason, active_layout_per_tilemode) = {
         let doc = &cached.doc;
         let layer_states = build_layer_states(doc);
-        let (eff_lay, reason, tm_lay) =
-            resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?;
-        let (_raw_layout, _br_h, ents, _layouts) =
-            resolve_active_layout(doc, &eff_lay, &layer_states)?;
-        let umw = if eff_lay.eq_ignore_ascii_case("Model") {
-            detect_unit_mismatch_for_doc(doc, &ents)
-        } else {
-            None
-        };
-        (eff_lay, reason, tm_lay, umw)
+        resolve_measure_layout_with_reason(doc, layout_arg, &layer_states)?
     };
-    let is_paperspace = !effective_layout.eq_ignore_ascii_case("Model");
-
+    let probe = cached.probe.for_layout(&effective_layout).into_owned();
     let scene = crate::scene_ir::load_scene_snapshot(
         path_str,
         &effective_layout,
         auto_rotate,
         Some((&cached, version)),
     )?;
-    let layers_vec: Vec<String> = layer_filter
-        .map(|lf| {
-            lf.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    let is_paperspace = !scene.is_model_space;
+    let unit_mismatch_warning = if !is_paperspace {
+        detect_unit_mismatch_from_texts(
+            cached.doc.header.insertion_units,
+            scene.unit_note_texts(include_occluded),
+        )
+    } else {
+        None
+    };
+    let layers_vec = crate::scene_ir::split_layer_filter_csv(layer_filter);
     let layer_set: HashSet<String> = layers_vec.iter().map(|s| s.to_ascii_lowercase()).collect();
 
     let (ps_breakdown, loop_summary) = if is_paperspace {
-        let (bd, native) = crate::scene_ir::paperspace_measure_with_visibility(
-            &cached.doc, &effective_layout, &scene, &layers_vec, norm_region,
-            include_nonplot_layers, include_occluded, unit_arg, scale_arg, gap_tol,
+        let (bd, native) = crate::scene_ir::paperspace_measure_with_opts(
+            &cached.doc,
+            &effective_layout,
+            &scene,
+            &crate::scene_ir::PaperSpaceMeasureOpts {
+                layers_filter: &layers_vec,
+                bbox_filter: norm_region,
+                include_nonplot_layers,
+                include_occluded,
+                unit_arg,
+                scale_arg,
+                gap_tol,
+            },
         )?;
         drop(cached);
         (Some(bd), std::borrow::Cow::Owned(native))
+    } else if skip_closed_loops {
+        drop(cached);
+        (None, std::borrow::Cow::Owned(skipped_loop_summary()))
     } else {
         // Model topology consumes only the immutable scene. Do not pin the
         // decoded document (or its working-set lease) during noding.
@@ -519,15 +745,14 @@ pub fn stats_impl_with_all_opts(
             &scene, &layers_vec, norm_region, gap_tol, include_nonplot_layers, include_occluded,
         ))
     };
-    let mut totals = collect_quantities(
-        &scene, &effective_layout, &layer_set, norm_region, include_nonplot_layers,
-        include_occluded, ps_breakdown.as_ref(), None,
-    )?;
-    for (name, row) in &mut totals.layers {
-        if let Some(&net) = loop_summary.by_layer_net_area.get(&name.to_ascii_lowercase()) {
-            row.closed_area = net;
-        }
-    }
+    let scope = QuantityScope {
+        effective_layout: &effective_layout,
+        layer_set: &layer_set,
+        norm_region,
+        include_nonplot_layers,
+        include_occluded,
+    };
+    let totals = collect_quantities(&scene, &scope, ps_breakdown.as_ref(), None)?;
     let Quantities {
         breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
@@ -547,111 +772,15 @@ pub fn stats_impl_with_all_opts(
     let total_net_area = total_net_area_raw.map(round_sig12);
     let total_gross_area = total_gross_area_raw.map(round_sig12);
     let hatch_area = round_sig12(hatch_area_raw);
-    let local_dim_samples = scene.dim_samples_view(norm_region);
-    let declared_unit_vote = detect_declared_unit_vote_from_texts(
-        scene.entities.iter().filter_map(|e| e.text.as_deref()),
-        norm_region.is_some(),
-    );
-    let (resolved_to_m, calibrated_scale, scale_source, mut area_m2_unavailable_reason, emit_unit_warn) =
-        resolve_m_per_cad_with_vote(
-            explicit_to_m,
-            scale_arg,
-            scene.units.insunits_code,
-            scene.units.to_meters,
-            unit_mismatch_warning.as_ref(),
-            &declared_unit_vote,
-            &local_dim_samples,
-            None,
-        );
-    let total_net_area_m2 = match (total_net_area_raw, resolved_to_m) {
-        (Some(net), Some(m)) => Some(round_sig12(net * m * m)),
-        _ => None,
-    };
-    if total_net_area_raw.is_none() {
-        area_m2_unavailable_reason = Some(crate::derive_area_m2_unavailable_reason(
-            &loop_summary.degraded_reasons,
-            area_m2_unavailable_reason,
-        ));
-    }
-    let scale_zones: Vec<ScaleZoneRow> =
-        if !is_paperspace && area_m2_unavailable_reason.as_deref() == Some("multi_scale_modelspace")
-        {
-            compute_scale_zones_for_loops(
-                &local_dim_samples,
-                &loop_summary.rows,
-                scene.units.insunits_code,
-                scene.units.to_meters,
-                &declared_unit_vote,
-                area_scale,
-            )
-        } else {
-            Vec::new()
-        };
-    let header_insunits_area_m2 = if !is_paperspace
-        && total_net_area_m2.is_none()
-        && explicit_to_m.is_none()
-        && scale_arg.is_none()
-        && scene.units.insunits_code != 0
-        && unit_mismatch_warning.is_none()
-        && area_m2_unavailable_reason.as_deref() == Some("no_calibrating_dimensions")
-    {
-        match (total_net_area_raw, scene.units.to_meters) {
-            (Some(net), Some(hm)) => Some(round_sig12(net * hm * hm)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let area_m2_confidence =
-        crate::area_m2_confidence_label(total_net_area_m2, header_insunits_area_m2);
-    let total_net_area_m2_declared = if emit_unit_warn {
-        match (total_net_area_raw, unit_mismatch_warning.as_ref()) {
-            (Some(net), Some(w)) => Some(round_sig12(net * w.suggested_area_scale_to_m2)),
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let unit_mismatch_warning = if emit_unit_warn {
-        unit_mismatch_warning
-    } else {
-        None
-    };
-    let default_layer_certainty = if loop_summary.total_net_area.is_none() {
-        loop_summary.area_certainty
-    } else {
-        crate::scene_ir::AreaCertainty::Exact
-    };
-    let layer_areas_reliable = loop_summary.total_net_area.is_some();
-    let mut by_layer: Vec<LayerStatRow> = ly_map
-        .into_iter()
-        .map(|(layer, acc)| {
-            let ly_key = layer.to_ascii_lowercase();
-            let ly_cert = if layer_areas_reliable {
-                loop_summary
-                    .by_layer_certainty
-                    .get(&ly_key)
-                    .copied()
-                    .unwrap_or(default_layer_certainty)
-            } else {
-                loop_summary.area_certainty
-            };
-            LayerStatRow {
-                layer,
-                entity_count: acc.entity_count,
-                total_length: round_sig12(acc.total_length * s_mult),
-                closed_area: (layer_areas_reliable && ly_cert.is_reliable())
-                    .then(|| round_sig12(acc.closed_area * area_scale)),
-                area_certainty: ly_cert,
-                types: acc.types,
-            }
-        })
-        .collect();
-    by_layer.sort_by(|a, b| {
-        b.entity_count
-            .cmp(&a.entity_count)
-            .then_with(|| a.layer.cmp(&b.layer))
+    let scene_ir::AreaCalibration {
+        resolved_to_m, calibrated_scale, scale_source, area_m2_unavailable_reason,
+        total_net_area_m2, header_insunits_area_m2, total_net_area_m2_declared,
+        area_m2_confidence, scale_zones, unit_mismatch_warning,
+    } = loop_summary.calibrate_area(&scene, scene_ir::AreaScaleOptions {
+        bbox: norm_region, include_occluded, explicit_to_m, scale_arg,
+        unit_mismatch: unit_mismatch_warning,
     });
+    let mut by_layer = layer_rows(ly_map, &loop_summary, s_mult, loop_summary.total_net_area.is_some());
 
     let (clustered_loop_count, touching_holes) = crate::scene_ir::loop_evidence_counts(
         ps_breakdown.as_ref().map_or(&loop_summary.rows, |ps| &ps.paper_rows),
@@ -769,18 +898,9 @@ pub fn stats_impl_with_all_opts(
         out_area_m2_confidence = "unavailable".to_string();
         out_scale_zones.clear();
         if !is_paperspace {
-            let mut derived = crate::derive_area_m2_unavailable_reason(
-                &out_degraded_reasons,
-                out_m2_reason,
-            );
-            if !crate::has_doc_completeness_degradation(&out_degraded_reasons)
-                && out_degraded_reasons
-                    .iter()
-                    .any(|r| r.starts_with("loop_budget_exceeded"))
-            {
-                derived = "loop_budget_exceeded".to_string();
-            }
-            out_m2_reason = Some(derived);
+            out_m2_reason = Some(scene_ir::loop_area_unavailable_reason(
+                &out_degraded_reasons, out_m2_reason,
+            ));
         }
         for row in &mut by_layer {
             row.closed_area = None;
@@ -793,6 +913,11 @@ pub fn stats_impl_with_all_opts(
         (out_net_area.is_some() && !out_loops_incomplete).then_some(out_area_certainty),
         crate::has_doc_completeness_degradation(&out_degraded_reasons),
     )).transpose()?;
+    crate::cad_flow_step!(
+        "measure.compute",
+        format!("{},layout={}", crate::cad_trace::compact_path(path_str), scene.active_layout),
+        format!("vis={vis_entities},inc={},net_m2={}", usize::from(out_loops_incomplete), out_net_area_m2.map_or_else(|| "none".to_owned(), |a| format!("{a:.2}")))
+    );
     Ok(StatsOutput {
         ok: true,
         probe,
@@ -823,6 +948,14 @@ pub fn stats_impl_with_all_opts(
         degraded: out_degraded,
         degraded_reasons: out_degraded_reasons,
         area_certainty: out_area_certainty,
+        area_scope: if is_paperspace {
+            "paper_space"
+        } else {
+            "all_visible_closed_loops"
+        },
+        area_scope_note: (!is_paperspace).then_some(
+            "Includes all visible closed loops across plotted layers (e.g. grids/frames); pass --rooms for room-only architectural area.",
+        ),
         excluded_nonplot_layers: out_excluded_nonplot,
         total_net_area_m2: out_net_area_m2,
         header_insunits_area_m2: out_header_insunits_area_m2,
@@ -901,73 +1034,35 @@ pub struct SearchOutput {
     pub entities: Vec<SearchEntityItem>,
 }
 
-#[inline]
-pub(crate) fn canonical_entity_type(raw: &str) -> &str {
-    match raw {
-        "dim" => "dimension",
-        "mleader" => "multileader",
-        "native_table" => "acad_table",
-        other => other,
-    }
-}
+pub use cad_scene_ir::entity_filter::{
+    entity_matches_type_filter, entity_matches_type_filter_with_text,
+};
 
-pub(crate) fn entity_matches_type_filter(actual_etype: &str, allowed_types: &HashSet<String>) -> bool {
-    entity_matches_type_filter_with_text(actual_etype, Some("_"), allowed_types)
-}
-
-pub(crate) fn entity_matches_type_filter_with_text(
-    actual_etype: &str,
-    text: Option<&str>,
-    allowed_types: &HashSet<String>,
-) -> bool {
-    if allowed_types.is_empty() {
-        return true;
-    }
-    let actual = actual_etype.trim().to_ascii_lowercase();
-    let canonical = canonical_entity_type(&actual);
-    if allowed_types.contains("any_text")
-        && matches!(
-            canonical,
-            "text"
-                | "mtext"
-                | "attrib"
-                | "tolerance"
-                | "multileader"
-                | "acad_table_cell"
-                | "acad_table_field"
-                | "acad_proxy_text"
-                | "vertical_label"
-                | "callout_cluster"
-                | "design_note"
-        )
-    {
-        if matches!(canonical, "multileader" | "tolerance" | "acad_proxy_text")
-            && !text.is_some_and(|s| !s.trim().is_empty())
-        {
-            return false;
-        }
-        return true;
-    }
-    allowed_types.iter().any(|t| {
-        let low = t.trim().to_ascii_lowercase();
-        let want = canonical_entity_type(&low);
-        want == canonical || want == actual
-    })
+/// Filter + cursor bundle for [`search_inspect_output_with_opts`] and [`search_file_rs_with_opts`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SearchFilterOpts<'a> {
+    pub bbox: Option<[f64; 4]>,
+    pub layers: &'a [String],
+    pub types: &'a [String],
+    pub offset: usize,
+    pub limit: usize,
 }
 
 /// Search an inspected CAD document across texts, vertical labels, dimensions,
 /// native tables, grid tables, and design notes, supporting optional spatial/layer/type filters and pagination.
-#[allow(clippy::too_many_arguments)]
-pub fn search_inspect_output_filtered_paged(
+pub fn search_inspect_output_with_opts(
     res: &InspectOutput,
     pattern: &str,
     is_regex: bool,
-    bbox: Option<[f64; 4]>,
-    layers: &[String],
-    types: &[String],
-    offset: usize,
-    limit: usize,
+    filter: &SearchFilterOpts<'_>,
 ) -> Result<SearchOutput, String> {
+    let SearchFilterOpts {
+        bbox,
+        layers,
+        types,
+        offset,
+        limit,
+    } = *filter;
     let norm_bbox = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
     let layer_set: HashSet<String> = layers
         .iter()
@@ -1304,7 +1399,16 @@ pub fn search_inspect_output_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    search_inspect_output_filtered_paged(res, pattern, is_regex, None, &[], &[], offset, limit)
+    search_inspect_output_with_opts(
+        res,
+        pattern,
+        is_regex,
+        &SearchFilterOpts {
+            offset,
+            limit,
+            ..SearchFilterOpts::default()
+        },
+    )
 }
 
 pub fn search_inspect_output(
@@ -1316,6 +1420,19 @@ pub fn search_inspect_output(
     search_inspect_output_paged(res, pattern, is_regex, 0, limit)
 }
 
+pub fn search_file_rs_with_opts(
+    path: &str,
+    pattern: &str,
+    is_regex: bool,
+    layout: &str,
+    auto_rotate: bool,
+    filter: &SearchFilterOpts<'_>,
+) -> Result<SearchOutput, String> {
+    let res = inspect_impl(path, layout, auto_rotate)?;
+    search_inspect_output_with_opts(&res, pattern, is_regex, filter)
+}
+
+/// Compatibility wrapper for untouched CLI callers; delegates to [`search_file_rs_with_opts`].
 #[allow(clippy::too_many_arguments)]
 pub fn search_file_rs_filtered_paged(
     path: &str,
@@ -1329,8 +1446,20 @@ pub fn search_file_rs_filtered_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    let res = inspect_impl(path, layout, auto_rotate)?;
-    search_inspect_output_filtered_paged(&res, pattern, is_regex, bbox, layers, types, offset, limit)
+    search_file_rs_with_opts(
+        path,
+        pattern,
+        is_regex,
+        layout,
+        auto_rotate,
+        &SearchFilterOpts {
+            bbox,
+            layers,
+            types,
+            offset,
+            limit,
+        },
+    )
 }
 
 pub fn search_file_rs_paged(
@@ -1342,7 +1471,18 @@ pub fn search_file_rs_paged(
     offset: usize,
     limit: usize,
 ) -> Result<SearchOutput, String> {
-    search_file_rs_filtered_paged(path, pattern, is_regex, layout, auto_rotate, None, &[], &[], offset, limit)
+    search_file_rs_with_opts(
+        path,
+        pattern,
+        is_regex,
+        layout,
+        auto_rotate,
+        &SearchFilterOpts {
+            offset,
+            limit,
+            ..SearchFilterOpts::default()
+        },
+    )
 }
 
 pub fn search_file_rs(
@@ -1354,4 +1494,39 @@ pub fn search_file_rs(
     limit: usize,
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
+}
+
+#[cfg(test)]
+mod layer_rows_tests {
+    use super::*;
+
+    fn walls_layer() -> HashMap<String, LyAcc> {
+        HashMap::from([(
+            "Walls".to_owned(),
+            LyAcc { entity_count: 2, total_length: 10.0, types: BTreeMap::new() },
+        )])
+    }
+
+    /// Fast Web stats skip polygonization; per-layer rows must withhold area, never report 0.
+    #[test]
+    fn skipped_loops_withhold_layer_closed_area() {
+        let skipped = skipped_loop_summary();
+        let rows = layer_rows(walls_layer(), &skipped, 2.0, skipped.total_net_area.is_some());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].closed_area, None);
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Unavailable);
+        assert_eq!(rows[0].total_length, 20.0);
+    }
+
+    /// Reliable loops keep the per-layer net area, scaled by the squared length factor.
+    #[test]
+    fn reliable_loops_scale_layer_net_area() {
+        let mut loops = skipped_loop_summary();
+        loops.total_net_area = Some(3.0);
+        loops.area_certainty = scene_ir::AreaCertainty::Exact;
+        loops.by_layer_net_area.insert("walls".to_owned(), 3.0);
+        let rows = layer_rows(walls_layer(), &loops, 2.0, loops.total_net_area.is_some());
+        assert_eq!(rows[0].closed_area, Some(12.0));
+        assert_eq!(rows[0].area_certainty, scene_ir::AreaCertainty::Exact);
+    }
 }

@@ -1,27 +1,17 @@
-//! Dirty-CAD `TEXT == 0` exploded stroke-text spatial detector & JSON-RPC stdio OCR client.
+//! Dirty-CAD `TEXT == 0` exploded stroke-text spatial ROI detector.
 //!
 //! When a CAD drawing has been exported from PDF or run through anti-copy tools that explode
 //! every character into dozens of short `LINE`/`LWPOLYLINE`/`SPLINE` strokes, normal text
-//! extraction sees zero `TEXT` entities. This module:
-//! 1. Uses an [`rstar::RTree`] to spatially cluster short strokes into glyph components
-//!    (`aspect in [0.15..6.0]`, `stroke_count >= 3`) and groups them into horizontal/vertical
-//!    reading-line ROIs ([`ExplodedStrokeDiagnosis`]).
-//! 2. Provides [`StrokeOcrSidecarClient`] to dispatch ROIs over JSON-RPC stdio to an external
-//!    offline OCR sidecar subprocess with deterministic timeout and kill-on-timeout protection.
+//! extraction sees zero `TEXT` entities. This module uses an [`rstar::RTree`] to spatially
+//! cluster short strokes into glyph components (`aspect in [0.15..6.0]`, `stroke_count >= 3`)
+//! and groups them into horizontal/vertical reading-line ROIs ([`ExplodedStrokeDiagnosis`])
+//! for downstream VLM crop-and-read handoff.
 
-pub use crate::process_tree::with_cancellation;
-#[cfg(unix)]
-pub use crate::process_tree::InterruptiblePipe;
-use crate::process_tree::{run_bounded, Deadline};
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, RTreeObject, AABB};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fmt;
-use std::path::PathBuf;
-use std::process::Command;
-use std::time::Duration;
 
 /// Configuration thresholds for exploded stroke-text detection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,10 +53,6 @@ pub struct TextRoiBox {
     pub glyph_cluster_count: usize,
     pub orientation: String,
     pub estimated_text_height: f64,
-    /// Actual vector stroke segments `[[x0, y0], [x1, y1]]` inside this ROI so external OCR
-    /// sidecars can rasterize or directly classify strokes (capped at 256 segments per ROI).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub strokes: Vec<[[f64; 2]; 2]>,
 }
 
 /// Diagnosis returned by [`detect_exploded_stroke_text`].
@@ -78,57 +64,9 @@ pub struct ExplodedStrokeDiagnosis {
     pub candidate_text_rois: Vec<TextRoiBox>,
 }
 
-/// Virtual text recovered by an external OCR sidecar for a candidate ROI.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct RecoveredVirtualText {
-    pub roi_id: String,
-    pub text: String,
-    pub confidence: f64,
-    pub bbox: [f64; 4],
-}
-
-/// Errors produced by [`StrokeOcrSidecarClient`].
-#[derive(Debug)]
-pub enum StrokeOcrError {
-    NotConfigured(String),
-    Io(std::io::Error),
-    Timeout(Duration),
-    Protocol(String),
-    NonZeroExit { status: Option<i32>, stderr: String },
-}
-
-impl fmt::Display for StrokeOcrError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotConfigured(msg) => write!(f, "OCR sidecar not configured: {msg}"),
-            Self::Io(e) => write!(f, "OCR sidecar I/O error: {e}"),
-            Self::Timeout(d) => write!(f, "OCR sidecar timed out after {:?}", d),
-            Self::Protocol(msg) => write!(f, "OCR sidecar protocol error: {msg}"),
-            Self::NonZeroExit { status, stderr } => {
-                write!(
-                    f,
-                    "OCR sidecar exited with status {:?}: {}",
-                    status,
-                    stderr.trim()
-                )
-            }
-        }
-    }
-}
-
-impl std::error::Error for StrokeOcrError {}
-
-impl From<std::io::Error> for StrokeOcrError {
-    fn from(value: std::io::Error) -> Self {
-        Self::Io(value)
-    }
-}
-
 #[derive(Debug, Clone)]
 struct StrokeSegment {
     idx: usize,
-    a: [f64; 2],
-    b: [f64; 2],
     xmin: f64,
     ymin: f64,
     xmax: f64,
@@ -152,7 +90,6 @@ struct GlyphCluster {
     xmax: f64,
     ymax: f64,
     stroke_count: usize,
-    seg_indices: Vec<usize>,
 }
 
 impl RTreeObject for GlyphCluster {
@@ -189,10 +126,11 @@ pub fn detect_exploded_stroke_text(
                 }
             }
             other if cad_kernel::is_insert(other) => {
-                let ins = cad_kernel::as_insert(other).unwrap();
-                for a in &ins.attributes {
-                    if !a.value.trim().is_empty() {
-                        text_entity_count += 1;
+                if let Some(ins) = cad_kernel::as_insert(other) {
+                    for a in &ins.attributes {
+                        if !a.value.trim().is_empty() {
+                            text_entity_count += 1;
+                        }
                     }
                 }
             }
@@ -262,8 +200,6 @@ pub fn detect_exploded_stroke_text(
         .enumerate()
         .map(|(idx, (a, b, len))| StrokeSegment {
             idx,
-            a,
-            b,
             xmin: a[0].min(b[0]),
             ymin: a[1].min(b[1]),
             xmax: a[0].max(b[0]),
@@ -312,12 +248,10 @@ pub fn detect_exploded_stroke_text(
         let mut xmax = short_segments[i].xmax;
         let mut ymax = short_segments[i].ymax;
         let mut count = 0usize;
-        let mut seg_indices = Vec::new();
 
         while let Some(cur) = queue.pop_front() {
             let seg = &short_segments[cur];
             count += 1;
-            seg_indices.push(cur);
             xmin = xmin.min(seg.xmin);
             ymin = ymin.min(seg.ymin);
             xmax = xmax.max(seg.xmax);
@@ -349,7 +283,6 @@ pub fn detect_exploded_stroke_text(
                 xmax,
                 ymax,
                 stroke_count: count,
-                seg_indices,
             });
         }
     }
@@ -363,8 +296,7 @@ pub fn detect_exploded_stroke_text(
         };
     }
 
-    // Stage 2: Group glyph clusters into horizontal or vertical reading-line ROIs via lightweight RTree
-    // (avoids cloning each `GlyphCluster`'s heap-allocated `seg_indices: Vec<usize>`).
+    // Stage 2: Group glyph clusters into horizontal or vertical reading-line ROIs via lightweight RTree.
     let glyph_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = glyph_clusters
         .iter()
         .map(|g| {
@@ -415,7 +347,6 @@ pub fn detect_exploded_stroke_text(
         let mut ymax = f64::NEG_INFINITY;
         let mut stroke_sum = 0usize;
         let mut heights = Vec::with_capacity(members.len());
-        let mut roi_strokes: Vec<[[f64; 2]; 2]> = Vec::new();
         for &m in &members {
             let g = &glyph_clusters[m];
             xmin = xmin.min(g.xmin);
@@ -424,13 +355,6 @@ pub fn detect_exploded_stroke_text(
             ymax = ymax.max(g.ymax);
             stroke_sum += g.stroke_count;
             heights.push((g.ymax - g.ymin).max(short_median));
-            for &si in &g.seg_indices {
-                if roi_strokes.len() >= 256 {
-                    break;
-                }
-                let s = &short_segments[si];
-                roi_strokes.push([s.a, s.b]);
-            }
         }
         heights.sort_by(|a, b| a.total_cmp(b));
         let est_h = heights[heights.len() / 2];
@@ -449,7 +373,6 @@ pub fn detect_exploded_stroke_text(
             glyph_cluster_count: members.len(),
             orientation,
             estimated_text_height: est_h,
-            strokes: roi_strokes,
         });
     }
 
@@ -502,151 +425,4 @@ fn glyphs_on_same_reading_line(a: &GlyphCluster, b: &GlyphCluster, fallback_unit
     let vert_match = x_overlap >= min_w * 0.4 && max_w <= min_w * 2.5 && y_gap <= max_w * 2.2;
 
     horiz_match || vert_match
-}
-
-#[derive(Debug, Serialize)]
-struct OcrRpcRequest<'a> {
-    jsonrpc: &'static str,
-    id: u64,
-    method: &'static str,
-    rois: &'a [TextRoiBox],
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum OcrRpcResponse {
-    Envelope {
-        #[serde(default)]
-        results: Option<Vec<RecoveredVirtualText>>,
-        #[serde(default)]
-        result: Option<OcrRpcResultField>,
-        #[serde(default)]
-        error: Option<serde_json::Value>,
-    },
-    RawList(Vec<RecoveredVirtualText>),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum OcrRpcResultField {
-    List(Vec<RecoveredVirtualText>),
-    Wrapped { texts: Vec<RecoveredVirtualText> },
-}
-
-/// JSON-RPC stdio client for an external offline stroke-OCR sidecar process.
-#[derive(Debug, Clone)]
-pub struct StrokeOcrSidecarClient {
-    pub command: PathBuf,
-    pub args: Vec<String>,
-    pub timeout: Duration,
-}
-
-impl StrokeOcrSidecarClient {
-    /// Construct a client targeting an explicit sidecar executable and arguments.
-    pub fn new(command: impl Into<PathBuf>, args: Vec<String>, timeout: Duration) -> Self {
-        Self {
-            command: command.into(),
-            args,
-            timeout,
-        }
-    }
-
-    /// Construct a client from the `CADPEEK_OCR_SIDECAR` environment variable.
-    pub fn from_env(timeout: Duration) -> Result<Self, StrokeOcrError> {
-        let raw = std::env::var("CADPEEK_OCR_SIDECAR").map_err(|_| {
-            StrokeOcrError::NotConfigured(
-                "environment variable CADPEEK_OCR_SIDECAR is not set".to_string(),
-            )
-        })?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(StrokeOcrError::NotConfigured(
-                "CADPEEK_OCR_SIDECAR is empty".to_string(),
-            ));
-        }
-        Ok(Self::new(PathBuf::from(trimmed), Vec::new(), timeout))
-    }
-
-    /// Dispatch candidate ROIs over JSON-RPC stdio (`{"method":"ocr_rois","rois":[...]}`)
-    /// and parse [`RecoveredVirtualText`] results with deterministic timeout enforcement.
-    pub fn recognize_rois(
-        &self,
-        rois: &[TextRoiBox],
-    ) -> Result<Vec<RecoveredVirtualText>, StrokeOcrError> {
-        if rois.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        const MAX_SIDECAR_IO_BYTES: usize = 4 * 1024 * 1024;
-        let deadline = Deadline::new(self.timeout);
-        let io_error = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::TimedOut => StrokeOcrError::Timeout(self.timeout),
-            _ => StrokeOcrError::Io(e),
-        };
-        let req = OcrRpcRequest {
-            jsonrpc: "2.0",
-            id: 1,
-            method: "ocr_rois",
-            rois,
-        };
-        let mut payload = serde_json::to_vec(&req)
-            .map_err(|e| StrokeOcrError::Protocol(format!("serialize request failed: {e}")))?;
-        payload.push(b'\n');
-        let mut cmd = Command::new(&self.command);
-        let output = run_bounded(
-            cmd.args(&self.args),
-            Some(payload),
-            MAX_SIDECAR_IO_BYTES,
-            deadline,
-        )
-        .map_err(io_error)?;
-        if !output.status.success() {
-            return Err(StrokeOcrError::NonZeroExit {
-                status: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            });
-        }
-        let first = output
-            .stdout
-            .split(|&ch| ch == b'\n')
-            .next()
-            .unwrap_or_default();
-        let trimmed = std::str::from_utf8(first)
-            .map_err(|e| StrokeOcrError::Protocol(format!("OCR response is not UTF-8: {e}")))?
-            .trim();
-        if trimmed.is_empty() {
-            return Err(StrokeOcrError::Protocol(
-                "empty response line from OCR sidecar".to_string(),
-            ));
-        }
-
-        let parsed: OcrRpcResponse = serde_json::from_str(trimmed)
-            .map_err(|e| StrokeOcrError::Protocol(format!("invalid JSON from OCR sidecar: {e}")))?;
-
-        deadline.remaining().map_err(io_error)?;
-        match parsed {
-            OcrRpcResponse::RawList(list) => Ok(list),
-            OcrRpcResponse::Envelope {
-                results,
-                result,
-                error,
-            } => {
-                if let Some(err) = error {
-                    return Err(StrokeOcrError::Protocol(format!(
-                        "OCR sidecar returned error: {err}"
-                    )));
-                }
-                if let Some(list) = results {
-                    return Ok(list);
-                }
-                match result {
-                    Some(OcrRpcResultField::List(list)) => Ok(list),
-                    Some(OcrRpcResultField::Wrapped { texts }) => Ok(texts),
-                    None => Err(StrokeOcrError::Protocol(
-                        "OCR sidecar response missing `results` or `result` field".to_string(),
-                    )),
-                }
-            }
-        }
-    }
 }

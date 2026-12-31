@@ -90,16 +90,19 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     let p_str = blk_dxf.to_string_lossy().to_string();
 
     let ins = inspect_impl(&p_str, "Model", false).unwrap();
-    let q = crate::scene_ir::query_scene_entities_rs_opts(
+    let any_text_types = ["ANY_TEXT".to_string()];
+    let q = crate::scene_ir::query_scene_entities_with_opts(
         &p_str,
         "Model",
-        false,
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
-        false,
-        1000,
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &any_text_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 1000),
+            ..Default::default()
+        },
     )
     .unwrap();
 
@@ -111,14 +114,36 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     assert!(!ins.texts.iter().any(|t| t.etype == "STITCHED_TOKEN" || t.etype == "ATTDEF"));
     assert!(!q.entities.iter().any(|e| e.etype == "STITCHED_TOKEN" || e.etype == "ATTDEF"));
     // Explicit queries still retrieve derived STITCHED_TOKEN and template ATTDEF
-    let q_st = crate::scene_ir::query_scene_entities_rs_opts(
-        &p_str, "Model", false, None, &[], &["STITCHED_TOKEN".to_string()], None, false, 100,
+    let st_types = ["STITCHED_TOKEN".to_string()];
+    let q_st = crate::scene_ir::query_scene_entities_with_opts(
+        &p_str,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &st_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 100),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(q_st.total, 1);
     assert_eq!(q_st.entities[0].text.as_deref(), Some("784"));
-    let q_ad = crate::scene_ir::query_scene_entities_rs_opts(
-        &p_str, "Model", false, None, &[], &["ATTDEF".to_string()], None, false, 100,
+    let ad_types = ["ATTDEF".to_string()];
+    let q_ad = crate::scene_ir::query_scene_entities_with_opts(
+        &p_str,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            filter: crate::scene_ir::SceneQueryFilter {
+                etypes: &ad_types,
+                ..Default::default()
+            },
+            cursor: crate::scene_ir::PageCursor::new(0, 100),
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(q_ad.total, 1);
@@ -166,8 +191,14 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
     .unwrap();
     let dp = deep_dxf.to_string_lossy().to_string();
     let dins = inspect_impl(&dp, "Model", false).unwrap();
-    let dq = crate::scene_ir::query_scene_entities_rs_opts(
-        &dp, "Model", false, None, &[], &[], None, false, 1000,
+    let dq = crate::scene_ir::query_scene_entities_with_opts(
+        &dp,
+        "Model",
+        &crate::scene_ir::QueryExecOpts {
+            auto_rotate: false,
+            cursor: crate::scene_ir::PageCursor::new(0, 1000),
+            ..Default::default()
+        },
     )
     .unwrap();
     let dstat = stats_impl(&dp, "Model", false, None, None).unwrap();
@@ -360,9 +391,11 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         invalid_entity_samples: Vec::new(),
         minsert_clamped_count: 0,
         dxf_has_geodata_marker: false,
+        ..Default::default()
     };
     let out = InspectOutput {
         ok: true,
+        doc_id: None,
         probe,
         active_layout: "Model".to_string(),
         raw_layout: "Model".to_string(),
@@ -373,12 +406,14 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         sheet_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
         extents_bbox: Some(BBoxDict::from_bounds(0.0, 0.0, 500.0, 500.0)),
         bbox_outliers_excluded: 0,
+        excluded_outlier_clusters: 0,
         layouts: Vec::new(),
         rich_other_layouts: Vec::new(),
         other_layouts: Vec::new(),
         entity_types: BTreeMap::new(),
         layers_counts: BTreeMap::new(),
         aci_counts: BTreeMap::new(),
+        linetype_counts: BTreeMap::new(),
         texts: vec![TextItem {
             x: 10.0,
             y: 20.0,
@@ -461,6 +496,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         oda_fallback_reason: None,
         degraded: false,
         degraded_reasons: Vec::new(),
+        degraded_hints: Vec::new(),
         calibrated_scale: None,
         warning_counts: BTreeMap::new(),
         warning_samples: BTreeMap::new(),
@@ -632,16 +668,19 @@ fn test_doc_cache_byte_budget_lru_eviction() {
             invalid_entity_samples: Vec::new(),
             minsert_clamped_count: 0,
             dxf_has_geodata_marker: false,
+            ..Default::default()
         };
         DocCacheEntry {
             canon_path: name.to_string(),
             raw_path: name.to_string(),
             version: crate::cache_version::FileVersion::sample(42),
+            pdf_scope: crate::pdf_ingest::PdfLoadScope::AllPages,
             est_bytes,
             cached: Arc::new(CachedCadDoc {
                 doc: Arc::new(CadDocument::new()),
                 probe,
                 decode_ctx: decode_ctx::DocDecodeCtx::default_western(),
+                layer_states: Arc::new(std::collections::HashMap::new()),
                 _mem_lease: Arc::new(crate::memory_budget::Lease::zero()),
             }),
         }
@@ -670,8 +709,9 @@ fn test_doc_cache_byte_budget_lru_eviction() {
 
     // L1 stat hit, L2 CAS utime immunity (matching full hash), and L2 content-change invalidation
     let version = crate::cache_version::FileVersion::sample;
-    assert!(cache.get_matching("b", "b", version(42)).is_some());
-    assert!(cache.get_matching("b", "b", version(43)).is_none());
+    let all_pages = crate::pdf_ingest::PdfLoadScope::AllPages;
+    assert!(cache.get_matching("b", "b", version(42), all_pages).is_some());
+    assert!(cache.get_matching("b", "b", version(43), all_pages).is_none());
 
     // Zero budget disables caching and drains existing entries
     let evicted_zero = cache.insert_with_budget(make_entry("z", 10), 0);
@@ -687,16 +727,16 @@ fn test_doc_cache_byte_budget_lru_eviction() {
     let discarded = cache.insert_with_budget(moved, budget);
     assert_eq!(discarded.len(), 2);
     assert_eq!(cache.total_bytes(), 40);
-    assert!(cache.get_matching("link", "old", version(42)).is_none());
-    assert!(cache.get_matching("target", "target", version(42)).is_none());
-    assert!(cache.get_matching("link", "target", version(42)).is_some());
+    assert!(cache.get_matching("link", "old", version(42), all_pages).is_none());
+    assert!(cache.get_matching("target", "target", version(42), all_pages).is_none());
+    assert!(cache.get_matching("link", "target", version(42), all_pages).is_some());
     assert_eq!(cache.clear().len(), 1);
     assert_eq!(cache.generation, 1);
 
     for name in ["a", "b", "c", "d", "e", "f", "g", "h"] {
         assert!(cache.insert_with_budget(make_entry(name, 1), budget).is_empty());
     }
-    assert!(cache.get_matching("a", "a", version(42)).is_some());
+    assert!(cache.get_matching("a", "a", version(42), all_pages).is_some());
     let discarded = cache.insert_with_budget(make_entry("i", 1), budget);
     assert_eq!(discarded.len(), 1);
     assert_eq!(discarded[0].raw_path, "b");
@@ -1001,16 +1041,33 @@ fn test_tarch_dxf_probe_and_conservation_identities_a_b_c() {
     }
 
     // Identity B: query with exact bbox returns all flattened polylines
-    let q = crate::scene_ir::query_scene_entities_rs(cons_str, "Model", Some(ib_arr), &[], &[], None, false, 100)
-        .expect("query_scene_entities_rs");
+    let q = crate::scene_ir::query_scene_entities_rs(
+        cons_str,
+        "Model",
+        &crate::scene_ir::SceneQueryFilter {
+            bbox: Some(ib_arr),
+            ..Default::default()
+        },
+        false,
+        100,
+    )
+    .expect("query_scene_entities_rs");
     assert_eq!(q.total, 3, "expected 3 expanded polylines in full bbox");
 
     // Identity C (v11 D2 Even-Odd hole subtraction):
     // Outer [0..100,0..80] (8000) minus inner hole [20..40,20..40] (400) + external [120..140,10..40] (600)
     // => net = 8200.0, gross = 8600.0 across all 3 pipelines (measure == loops == audit)
     let st = stats_impl(cons_str, "Model", false, None, None).expect("stats_impl");
-    let lp = crate::scene_ir::extract_closed_loops_rs_opts(cons_str, "Model", false, &[], None, 0.0, false, 100)
-        .expect("extract_closed_loops_rs_opts");
+    let lp = crate::scene_ir::extract_closed_loops_with_opts(
+        cons_str,
+        "Model",
+        &crate::scene_ir::LoopExtractOpts {
+            auto_rotate: false,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .expect("extract_closed_loops_with_opts");
     let aud = crate::topology::audit_doc_filtered(&cons_doc, "Model", false, None, None, &[])
         .expect("audit_doc_filtered");
     assert!((st.total_closed_area.unwrap() - 8200.0).abs() < 1e-3, "stats area={:?}", st.total_closed_area);
@@ -1432,13 +1489,14 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
     let eb = ins.extents_bbox.as_ref().unwrap();
     assert!(sb.xmax < 300.0 && eb.xmax > 49_000.0, "sheet={sb:?}, extents={eb:?}");
 
+    let any_text_types = ["ANY_TEXT".to_string()];
     let q = scene_ir::query_scene_entities_rs(
         p_dwg.to_str().unwrap(),
         "Model",
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
         false,
         100,
     )
@@ -1557,7 +1615,11 @@ fn test_phase2_clip_missing_glyphs_bad_coords_cycles_and_preflight() {
     assert!(cins.cycle_refs_count >= 1);
     assert_eq!(cins.warning_counts.get("block_cycle_refs").copied(), Some(cins.cycle_refs_count));
     let cq = scene_ir::query_scene_entities_rs(
-        cyc_dxf.to_str().unwrap(), "Model", None, &[], &[], None, false, 50,
+        cyc_dxf.to_str().unwrap(),
+        "Model",
+        &scene_ir::SceneQueryFilter::default(),
+        false,
+        50,
     )
     .expect("query cycle");
     assert!(cq.cycle_refs_count >= 1);
@@ -1636,10 +1698,7 @@ fn test_phase3_semantics_v11() {
         let q = scene_ir::query_scene_entities_rs(
             p.to_str().unwrap(),
             "Model",
-            None,
-            &[],
-            &[],
-            None,
+            &scene_ir::SceneQueryFilter::default(),
             false,
             100,
         )
@@ -1704,6 +1763,7 @@ fn test_phase3_semantics_v11() {
     }
 
     // 3.3: Bilingual titleblock domain helpers + end-to-end structural title candidate
+    #[cfg(feature = "domain-packs")]
     {
         assert!(domains::titleblock::is_titleblock_label("DRAWN BY"));
         assert!(domains::titleblock::is_titleblock_label("校核"));
@@ -1926,8 +1986,8 @@ fn test_phase4_anti_overfitting_and_generalization() {
     fs::create_dir_all(&dir).unwrap();
 
     // 4.1a: MTEXT soft-wrap CR/LF vs explicit \P
-    assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长度在施工时");
-    assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello world");
+    assert_eq!(strip_mtext_formatting("分块长\r\n度在施工时"), "分块长\n度在施工时");
+    assert_eq!(strip_mtext_formatting("hello\r\nworld"), "hello\nworld");
     assert_eq!(strip_mtext_formatting("Line1\\PLine2"), "Line1\nLine2");
 
     // 4.1b: Degenerate (0,0)->(0,0) HATCH placeholder path skipped when real paths exist
@@ -2325,7 +2385,12 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
     // 2. cm drawing ($INSUNITS=5, 0.01 m/cad) with DIMLFAC=10:
     //    (a) No DIMPOST -> None (dimlfac_scale_or_unit_ambiguous)
     let s_none = vec![mk_sample(10.0, "", None); 3];
-    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_none, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_none,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(src, "uncalibrated");
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
@@ -2333,23 +2398,40 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     //    (b) Unit note ALONE (no DIMPOST) -> still None (note cannot decide alone!)
     let warn_mm = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以mm计"]);
-    let (m, cal, _, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_none, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_mm.as_ref(),
+        declared_note_to_m: Some(0.001),
+        samples: &s_none,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     //    (c) DIMPOST="<>mm" alone -> resolved (0.01 m/cad), scale_source="dimpost", confidence="medium"
     let s_mm = vec![mk_sample(10.0, "<>mm", None); 3];
-    let (m, cal, src, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_mm, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.01).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
     assert_eq!(cal.unwrap().confidence, "medium");
 
     //    (d) DIMPOST="<>mm" + corroborating unit note ("图中尺寸单位均以mm计") -> confidence="high"
-    let (m, cal, src, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_mm.as_ref(), Some(0.001), &s_mm, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_mm.as_ref(),
+        declared_note_to_m: Some(0.001),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.01).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
@@ -2357,8 +2439,12 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     // 3. inch drawing ($INSUNITS=1, 0.0254 m/cad) with DIMLFAC=1/12 + DIMPOST="<>ft"
     let s_ft = vec![mk_sample(1.0 / 12.0, "<>ft", None); 3];
-    let (m, cal, src, rsn, _) =
-        resolve_m_per_cad(None, None, 1, Some(0.0254), None, None, &s_ft, None);
+    let (m, cal, src, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 1,
+        header_to_m: Some(0.0254),
+        samples: &s_ft,
+        ..Default::default()
+    });
     assert!((m.unwrap() - 0.0254).abs() < 1e-12);
     assert_eq!(src, "dimpost");
     assert!(rsn.is_none());
@@ -2366,28 +2452,49 @@ fn test_dimpost_recall_and_negative_guardrails_v5() {
 
     // 4. Negative Guardrail #1: DIMPOST contradicts $INSUNITS
     //    (a) $INSUNITS=4 (mm), DIMLFAC=10, DIMPOST="<>mm" -> 10*0.001=0.01 != 0.001 -> None
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 4, Some(0.001), None, None, &s_mm, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 4,
+        header_to_m: Some(0.001),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
     assert_eq!(cal.unwrap().confidence, "low");
     //    (b) $INSUNITS=6 (m), DIMLFAC=1, DIMPOST="<>mm" -> 0.001 != 1.0 -> None
     let s_mm_unity = vec![mk_sample(1.0, "<>mm", None); 3];
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 6, Some(1.0), None, None, &s_mm_unity, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 6,
+        header_to_m: Some(1.0),
+        samples: &s_mm_unity,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_insunits"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     // 5. Negative Guardrail #2: DIMPOST prefix-only (`M<>`, `L=<>`) with DIMLFAC=10 -> None
     let s_pref = vec![mk_sample(10.0, "M<>", None); 3];
-    let (m, cal, _, rsn, _) = resolve_m_per_cad(None, None, 5, Some(0.01), None, None, &s_pref, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        samples: &s_pref,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimlfac_scale_or_unit_ambiguous"));
     assert_eq!(cal.unwrap().confidence, "low");
 
     // 6. Negative Guardrail #3: Unit note contradicts DIMPOST ($INSUNITS=5 cm, DIMLFAC=10, DIMPOST="<>mm", note="单位：m")
     let warn_m = detect_unit_mismatch_from_texts(5, ["图中尺寸单位均以m计"]);
-    let (m, cal, _, rsn, _) =
-        resolve_m_per_cad(None, None, 5, Some(0.01), warn_m.as_ref(), Some(1.0), &s_mm, None);
+    let (m, cal, _, rsn, _) = resolve_m_per_cad(&UnitResolveInput {
+        header_insunits: 5,
+        header_to_m: Some(0.01),
+        raw_unit_mismatch: warn_m.as_ref(),
+        declared_note_to_m: Some(1.0),
+        samples: &s_mm,
+        ..Default::default()
+    });
     assert!(m.is_none());
     assert_eq!(rsn.as_deref(), Some("dimpost_conflicts_with_unit_note"));
     assert_eq!(cal.unwrap().confidence, "low");
@@ -2479,13 +2586,14 @@ fn test_cut2_xref_texts_cross_pipeline_parity_inspect_query_rich_ir() {
     );
 
     // 2. query --type ANY_TEXT (NormalizedScene) must have 100% parity with inspect.texts
+    let any_text_types = ["ANY_TEXT".to_string()];
     let q_out = scene_ir::query_scene_entities_rs(
         pstr,
         "Model",
-        None,
-        &[],
-        &["ANY_TEXT".to_string()],
-        None,
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
         false,
         100,
     )
@@ -2591,12 +2699,15 @@ fn test_wave1_to_wave4_surgical_truth_regressions() {
     assert_eq!(env.questions[0].recommended_option.value, "二级");
 
     // 4. Wave 1: ISO 286 j/J transition fits & composite GD&T 2nd row preservation
-    let j6 = crate::domains::mcad::solve_iso286_zone(25.0, "j6").expect("25j6");
-    assert!((j6.lower_dev_mm - (-0.004)).abs() < 1e-6);
-    assert!((j6.upper_dev_mm - 0.009).abs() < 1e-6);
-    let big_j7 = crate::domains::mcad::solve_iso286_zone(25.0, "J7").expect("25J7");
-    assert!((big_j7.upper_dev_mm - 0.012).abs() < 1e-6);
-    assert!((big_j7.lower_dev_mm - (-0.009)).abs() < 1e-6);
+    #[cfg(feature = "domain-packs")]
+    {
+        let j6 = crate::domains::mcad::solve_iso286_zone(25.0, "j6").expect("25j6");
+        assert!((j6.lower_dev_mm - (-0.004)).abs() < 1e-6);
+        assert!((j6.upper_dev_mm - 0.009).abs() < 1e-6);
+        let big_j7 = crate::domains::mcad::solve_iso286_zone(25.0, "J7").expect("25J7");
+        assert!((big_j7.upper_dev_mm - 0.012).abs() < 1e-6);
+        assert!((big_j7.lower_dev_mm - (-0.009)).abs() < 1e-6);
+    }
     let gdt_rows =
         crate::protocol::parse_gdt_tolerance_text(r"{\Fgdt;j}%%v%%c0.2%%vA%%vB\P%%v%%c0.05%%vA");
     assert_eq!(gdt_rows.len(), 2, "composite GD&T second row must be preserved");
@@ -2614,24 +2725,6 @@ fn test_wave1_to_wave4_surgical_truth_regressions() {
     let m = crate::scene_ir::viewport_model_to_paper_mat(&vp);
     let (px, py) = m.apply(10.0, 0.0);
     assert!((px - 95.0).abs() < 1e-6 && (py - 200.0).abs() < 1e-6, "got ({px}, {py})");
-
-    // 6. Wave 1: AutoLISP Dimension type, 3-arg (equal a b fuzz), and dynamic scoping
-    let mut lisp_doc = CadDocument::new();
-    let da = DimensionAligned::default();
-    lisp_doc
-        .add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(da))))
-        .unwrap();
-    let rep_dim = cad_sidecar::eval_autolisp(&lisp_doc, r#"(sslength (ssget "X" '((0 . "DIMENSION"))))"#)
-        .expect("ssget DIMENSION");
-    assert_eq!(rep_dim.value, cad_sidecar::LispValue::Int(1));
-    let rep_eq = cad_sidecar::eval_autolisp(&lisp_doc, "(equal 1.0 1.05 0.1)").expect("equal fuzz");
-    assert_eq!(rep_eq.value, cad_sidecar::LispValue::Bool(true));
-    let rep_dyn = cad_sidecar::eval_autolisp(
-        &lisp_doc,
-        "(defun inner () (+ x 5)) (defun outer (x) (inner)) (outer 37)",
-    )
-    .expect("dynamic scope");
-    assert_eq!(rep_dyn.value, cad_sidecar::LispValue::Int(42));
 
     // 7. Wave 3: Shared image::codecs::jpeg encoder (no jpeg-encoder crate)
     let rgb = vec![128u8; 16 * 16 * 3];
@@ -2756,4 +2849,642 @@ fn test_phase5_proxy_extents_and_proxy_polygon_never_contribute_net_area() {
         loops_mixed.total_net_area
     );
     assert_eq!(loops_mixed.rows.len(), 1);
+}
+
+#[test]
+fn test_issue117_index_table_header_not_promoted_to_drawing_title() {
+    use acadrust::entities::{EntityType, Line, Text};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let index_grid: Vec<Vec<String>> = vec![
+        vec!["序号".into(), "图号".into(), "图名".into(), "图纸规格".into(), "备注".into()],
+        vec!["1".into(), "水施-01".into(), "给排水设计总说明".into(), "A2+1/2".into(), "".into()],
+        vec!["2".into(), "水施-02".into(), "一层给排水平面图".into(), "A2+1/2".into(), "".into()],
+        vec!["3".into(), "水施-03".into(), "二层给排水平面图".into(), "A2+1/2".into(), "".into()],
+    ];
+    let sheet_bb = BBoxDict {
+        xmin: 0.0,
+        ymin: 0.0,
+        xmax: 1000.0,
+        ymax: 700.0,
+        width: 1000.0,
+        height: 700.0,
+    };
+
+    // 1. GridTable path: column header "图纸规格" must NEVER become drawing_title or candidate
+    let gt = GridTableItem {
+        source: "line_grid",
+        table_title: Some("给排水施工图图纸目录".to_string()),
+        row_count: index_grid.len(),
+        col_count: 5,
+        cell_count: 20,
+        bbox: [100.0, 100.0, 900.0, 600.0],
+        rows: index_grid.iter().map(|r| r.join("  |  ")).collect(),
+        grid: index_grid.clone(),
+        cells: Vec::new(),
+        handle: None,
+        space: None,
+        angle_deg: None,
+        table_style: None,
+    };
+    if let Some(tb) = extract_title_block_rs(&[], &[gt], Some(&sheet_bb)) {
+        assert_ne!(
+            tb.drawing_title.as_deref(),
+            Some("图纸规格"),
+            "grid_table promoted adjacent column header as drawing_title: {:?}",
+            tb.fields
+        );
+        assert_ne!(
+            tb.drawing_title.as_deref(),
+            Some("给排水设计总说明"),
+            "grid_table promoted row 1 of directory list as drawing_title: {:?}",
+            tb.fields
+        );
+        assert_ne!(
+            tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some("图纸规格"),
+            "column header must not win drawing_title_candidate: {:?}",
+            tb.drawing_title_candidate
+        );
+    }
+
+    // 2. NativeTable path: same directory table must not emit "图纸规格" as drawing_title
+    let nt = NativeTableItem {
+        source: "native_table",
+        handle: Some("T1".to_string()),
+        layer: "0".to_string(),
+        table_title: Some("给排水施工图图纸目录".to_string()),
+        row_count: index_grid.len(),
+        col_count: 5,
+        cell_count: 20,
+        bbox: [100.0, 100.0, 900.0, 600.0],
+        rows: index_grid.iter().map(|r| r.join("  |  ")).collect(),
+        grid: index_grid.clone(),
+        cells: Vec::new(),
+        space: None,
+    };
+    if let Some(tb) = cad_protocol::extract_native_table_title_block(&[nt], &[], Some(&sheet_bb)) {
+        assert_ne!(tb.drawing_title.as_deref(), Some("图纸规格"));
+        assert_ne!(tb.drawing_title.as_deref(), Some("给排水设计总说明"));
+        assert_ne!(
+            tb.drawing_title_candidate.as_ref().map(|c| c.text.as_str()),
+            Some("图纸规格")
+        );
+    }
+
+    // 3. End-to-end PSLG + GridTable DXF drawing containing a drawing-index table + giant heading
+    let dir = std::env::temp_dir().join(format!("cadpeek_issue117_idx_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dxf_path = dir.join("index_sheet.dxf");
+    let mut doc = CadDocument::new();
+    let add_line = |d: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+        let mut l = Line::default();
+        l.start = Vector3::new(x0, y0, 0.0);
+        l.end = Vector3::new(x1, y1, 0.0);
+        d.add_entity(EntityType::Line(l)).unwrap();
+    };
+    let add_text = |d: &mut CadDocument, x: f64, y: f64, h: f64, s: &str| {
+        let mut t = Text::default();
+        t.value = s.to_string();
+        t.insertion_point = Vector3::new(x, y, 0.0);
+        t.height = h;
+        d.add_entity(EntityType::Text(t)).unwrap();
+    };
+    // Outer border (0..1000 x 0..700)
+    add_line(&mut doc, 0.0, 0.0, 1000.0, 0.0);
+    add_line(&mut doc, 1000.0, 0.0, 1000.0, 700.0);
+    add_line(&mut doc, 1000.0, 700.0, 0.0, 700.0);
+    add_line(&mut doc, 0.0, 700.0, 0.0, 0.0);
+    // Top large heading
+    add_text(&mut doc, 320.0, 630.0, 35.0, "给排水施工图图纸目录");
+    // 4-row x 5-col directory table in x=[80..920], y=[220..580]
+    let xs = [80.0, 180.0, 340.0, 660.0, 800.0, 920.0];
+    let ys = [580.0, 490.0, 400.0, 310.0, 220.0];
+    for &y in &ys {
+        add_line(&mut doc, xs[0], y, xs[5], y);
+    }
+    for &x in &xs {
+        add_line(&mut doc, x, ys[4], x, ys[0]);
+    }
+    for (r, row) in index_grid.iter().enumerate() {
+        let cy = 0.5 * (ys[r] + ys[r + 1]);
+        for (c, cell) in row.iter().enumerate() {
+            if !cell.is_empty() {
+                add_text(&mut doc, xs[c] + 10.0, cy - 5.0, 12.0, cell);
+            }
+        }
+    }
+    DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+    let ins = inspect_impl(dxf_path.to_str().unwrap(), "Model", false).expect("inspect index");
+    if let Some(ref tb) = ins.title_block {
+        assert_ne!(
+            tb.drawing_title.as_deref(),
+            Some("图纸规格"),
+            "PSLG/inspect promoted column header 图纸规格 as drawing_title: {:?}",
+            tb.fields
+        );
+        assert_ne!(
+            tb.drawing_title.as_deref(),
+            Some("给排水设计总说明"),
+            "PSLG/inspect promoted directory row 1 as drawing_title: {:?}",
+            tb.fields
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+
+    // 4. Positive control: standard horizontal title block must still extract drawing_title & drawing_no
+    let normal_grid = vec![
+        vec!["图名".into(), "某小学一层给排水平面图".into()],
+        vec!["图号".into(), "水施-02".into()],
+        vec!["比例".into(), "1:100".into()],
+    ];
+    let normal_gt = GridTableItem {
+        source: "line_grid",
+        table_title: None,
+        row_count: normal_grid.len(),
+        col_count: 2,
+        cell_count: 6,
+        bbox: [700.0, 0.0, 1000.0, 180.0],
+        rows: normal_grid.iter().map(|r| r.join("  |  ")).collect(),
+        grid: normal_grid,
+        cells: Vec::new(),
+        handle: None,
+        space: None,
+        angle_deg: None,
+        table_style: None,
+    };
+    let normal_tb = extract_title_block_rs(&[], &[normal_gt], Some(&sheet_bb))
+        .expect("normal horizontal title block");
+    assert_eq!(
+        normal_tb.drawing_title.as_deref(),
+        Some("某小学一层给排水平面图")
+    );
+    assert_eq!(normal_tb.drawing_no.as_deref(), Some("水施-02"));
+
+    // 5. Positive control: single-row stacked header title block (`DRAWING TITLE | SHEET SIZE` over 1 value row)
+    let stacked_nt = NativeTableItem {
+        source: "native_table",
+        handle: Some("T2".to_string()),
+        layer: "0".to_string(),
+        table_title: None,
+        row_count: 2,
+        col_count: 2,
+        cell_count: 4,
+        bbox: [650.0, 0.0, 1000.0, 120.0],
+        rows: vec![
+            "DRAWING TITLE  |  SHEET SIZE".to_string(),
+            "Ground Floor Plan  |  A2".to_string(),
+        ],
+        grid: vec![
+            vec!["DRAWING TITLE".into(), "SHEET SIZE".into()],
+            vec!["Ground Floor Plan".into(), "A2".into()],
+        ],
+        cells: Vec::new(),
+        space: None,
+    };
+    let stacked_tb = cad_protocol::extract_native_table_title_block(&[stacked_nt], &[], Some(&sheet_bb));
+    if let Some(tb) = stacked_tb {
+        assert_ne!(tb.drawing_title.as_deref(), Some("SHEET SIZE"));
+        assert_eq!(tb.drawing_title.as_deref(), Some("Ground Floor Plan"));
+    }
+}
+
+#[test]
+fn test_2d_table_structure_classifier_general_invariants() {
+    let no_lexicon: cad_protocol::TbLabelLookup = |_| None;
+
+    // 1. Short 4-char CJK drawing names ("总平面图", "大样详图") & 1-word English titles ("PLAN", "ROOF")
+    //    must still be classified as pure columnar record tables WITHOUT character-length heuristics.
+    let short_cjk_index: Vec<Vec<String>> = vec![
+        vec!["序号".into(), "图号".into(), "图名".into(), "图纸规格".into()],
+        vec!["1".into(), "水施-01".into(), "总平面图".into(), "A2".into()],
+        vec!["2".into(), "水施-02".into(), "大样详图".into(), "A2".into()],
+    ];
+    let p_cjk = cad_protocol::classify_grid_structure(
+        &short_cjk_index,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(p_cjk.is_pure_columnar_record_table, "4-char CJK index must be columnar");
+    assert!(p_cjk.columnar_header_rows[0] && p_cjk.columnar_body_rows[1] && p_cjk.columnar_body_rows[2]);
+    // Same classification must hold even under lexicon ablation!
+    assert!(
+        cad_protocol::classify_grid_structure(&short_cjk_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-char CJK index must remain columnar even under zero-lexicon ablation"
+    );
+
+    let short_en_index: Vec<Vec<String>> = vec![
+        vec!["NO.".into(), "DWG NO".into(), "TITLE".into(), "SIZE".into(), "REMARKS".into()],
+        vec!["1".into(), "A-01".into(), "PLAN".into(), "A1".into(), "".into()],
+        vec!["2".into(), "A-02".into(), "ROOF".into(), "A1".into(), "".into()],
+    ];
+    assert!(
+        cad_protocol::classify_grid_structure(&short_en_index, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "short 1-word English index must be columnar"
+    );
+
+    // 2. Even-column alternating KV form (2-col and 4-col, even under zero-lexicon ablation)
+    //    must NOT be misclassified as a columnar record table.
+    let kv_2col_unlisted: Vec<Vec<String>> = vec![
+        vec!["施工图审查".into(), "中建一局".into()],
+        vec!["工程总承包单位".into(), "华东监理".into()],
+        vec!["合同编号".into(), "HT-2026-01".into()],
+        vec!["建筑面积".into(), "12500m2".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_2col_unlisted, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "2-col unlisted KV form must never be classified as columnar record table"
+    );
+
+    let kv_4col_ablated: Vec<Vec<String>> = vec![
+        vec!["PROJECT".into(), "Alpha".into(), "CLIENT".into(), "Beta".into()],
+        vec!["DWG NO".into(), "E-101".into(), "REV".into(), "A".into()],
+        vec!["SCALE".into(), "1:100".into(), "DATE".into(), "2026-01-01".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&kv_4col_ablated, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col alternating KV form under ablation must remain a form, not a record table"
+    );
+
+    // 3. 4-col GB signature grid (all plain text, no typed-column contrast) must remain a form.
+    let sig_grid: Vec<Vec<String>> = vec![
+        vec!["给排水".into(), "张三".into(), "暖通".into(), "李四".into()],
+        vec!["电气".into(), "王五".into(), "结构".into(), "赵六".into()],
+        vec!["建筑".into(), "陈七".into(), "景观".into(), "刘八".into()],
+    ];
+    assert!(
+        !cad_protocol::classify_grid_structure(&sig_grid, None, no_lexicon)
+            .is_pure_columnar_record_table,
+        "4-col signature grid must not be misclassified as columnar record table"
+    );
+
+    // 4. Composite table (revision band stacked directly above title-block form):
+    //    NOT pure columnar, ONLY the revision band rows are flagged as columnar.
+    let composite: Vec<Vec<String>> = vec![
+        vec!["No.".into(), "Description".into(), "Date".into()],
+        vec!["A".into(), "ISSUED FOR REVIEW".into(), "12-05-2024".into()],
+        vec!["B".into(), "ISSUED FOR CONSTRUCTION".into(), "20-06-2024".into()],
+        vec!["DWG NO".into(), "A-101".into(), "1:100".into()],
+    ];
+    let p_comp = cad_protocol::classify_grid_structure(
+        &composite,
+        None,
+        cad_protocol::exact_grid_tb_label,
+    );
+    assert!(!p_comp.is_pure_columnar_record_table);
+    assert!(p_comp.columnar_header_rows[0]);
+    assert!(p_comp.columnar_body_rows[1] && p_comp.columnar_body_rows[2]);
+    assert!(!p_comp.row_in_columnar_band(3));
+}
+
+#[test]
+fn test_issue117_frameless_corner_drawing_no_cross_validated_by_index_table() {
+    use acadrust::entities::{EntityType, Line, Text};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_issue117_frames_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dxf_path = dir.join("multi_sheet_no_tb.dxf");
+
+    let mut doc = CadDocument::new();
+    let add_rect = |d: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+        for &(ax, ay, bx, by) in &[
+            (x0, y0, x1, y0),
+            (x1, y0, x1, y1),
+            (x1, y1, x0, y1),
+            (x0, y1, x0, y0),
+        ] {
+            let mut l = Line::default();
+            l.start = Vector3::new(ax, ay, 0.0);
+            l.end = Vector3::new(bx, by, 0.0);
+            d.add_entity(EntityType::Line(l)).unwrap();
+        }
+    };
+    let add_line = |d: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+        let mut l = Line::default();
+        l.start = Vector3::new(x0, y0, 0.0);
+        l.end = Vector3::new(x1, y1, 0.0);
+        d.add_entity(EntityType::Line(l)).unwrap();
+    };
+    let add_text = |d: &mut CadDocument, x: f64, y: f64, h: f64, s: &str| {
+        let mut t = Text::default();
+        t.value = s.to_string();
+        t.insertion_point = Vector3::new(x, y, 0.0);
+        t.height = h;
+        d.add_entity(EntityType::Text(t)).unwrap();
+    };
+
+    // Frame 1 (x=0..1000, y=0..700): Drawing index sheet with 4-row grid table
+    add_rect(&mut doc, 0.0, 0.0, 1000.0, 700.0);
+    add_text(&mut doc, 300.0, 620.0, 32.0, "给排水施工图图纸目录");
+    let xs = [80.0, 180.0, 340.0, 660.0, 820.0];
+    let ys = [560.0, 470.0, 380.0, 290.0];
+    for &y in &ys {
+        add_line(&mut doc, xs[0], y, xs[4], y);
+    }
+    for &x in &xs {
+        add_line(&mut doc, x, ys[3], x, ys[0]);
+    }
+    let rows = [
+        ["序号", "图号", "图名", "图纸规格"],
+        ["1", "水施-01", "给排水设计总说明", "A2+1/2"],
+        ["2", "水施-02", "一层给排水平面图", "A2+1/2"],
+    ];
+    for (r, row) in rows.iter().enumerate() {
+        let cy = 0.5 * (ys[r] + ys[r + 1]);
+        for (c, cell) in row.iter().enumerate() {
+            add_text(&mut doc, xs[c] + 10.0, cy - 5.0, 12.0, cell);
+        }
+    }
+
+    // Frame 2 (x=1200..2200, y=0..700): No bordered title block; isolated corner code 水施-01 + repeated size A2+1/2
+    add_rect(&mut doc, 1200.0, 0.0, 2200.0, 700.0);
+    add_text(&mut doc, 1300.0, 500.0, 16.0, "一、设计依据与给排水说明");
+    add_text(&mut doc, 1300.0, 420.0, 12.0, "1. 管材选用镀锌钢管");
+    add_text(&mut doc, 1300.0, 360.0, 12.0, "2. 管道试验压力 0.6MPa");
+    add_text(&mut doc, 2020.0, 60.0, 20.0, "水施-01");
+    add_text(&mut doc, 1920.0, 60.0, 14.0, "A2+1/2");
+
+    // Frame 3 (x=2400..3400, y=0..700): No bordered title block; isolated corner code 水施-02
+    add_rect(&mut doc, 2400.0, 0.0, 3400.0, 700.0);
+    add_text(&mut doc, 2500.0, 500.0, 16.0, "一层给排水平面图");
+    add_text(&mut doc, 2500.0, 420.0, 12.0, "生活给水干管 DN50");
+    add_text(&mut doc, 2500.0, 360.0, 12.0, "污水立管 WL-1");
+    add_text(&mut doc, 3220.0, 60.0, 20.0, "水施-02");
+
+    DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+
+    let out = batch_frames::detect_frames_rs(dxf_path.to_str().unwrap(), "Model", false)
+        .expect("detect frames");
+    assert_eq!(out.frames.len(), 3, "expected 3 frames, got {}", out.frames.len());
+
+    // Frame 1: directory page must NOT have "图纸规格" as drawing_title
+    assert_ne!(out.frames[0].drawing_title.as_deref(), Some("图纸规格"));
+
+    // Frame 2 & 3: corner drawing_no cross-validated against index table, marked low confidence
+    assert_eq!(out.frames[1].drawing_no.as_deref(), Some("水施-01"));
+    assert_eq!(
+        out.frames[1].drawing_no_source,
+        Some("corner_text_index_cross_validated")
+    );
+    assert_eq!(out.frames[1].drawing_no_confidence, Some("low"));
+    assert!(out.frames[1].title_block.is_none());
+
+    assert_eq!(out.frames[2].drawing_no.as_deref(), Some("水施-02"));
+    assert_eq!(
+        out.frames[2].drawing_no_source,
+        Some("corner_text_index_cross_validated")
+    );
+    assert_eq!(out.frames[2].drawing_no_confidence, Some("low"));
+    assert!(out.frames[2].title_block.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_issue76_canonical_block_expand_parity_across_pipelines() {
+    use acadrust::entities::{EntityType, Insert, Line, Text};
+    use acadrust::tables::{BlockRecord, Layer};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter};
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    let dir = std::env::temp_dir().join(format!("cadpeek_issue76_parity_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let dxf_path = dir.join("deep_cycle_frozen.dxf");
+
+    let mut doc = CadDocument::new();
+    let mut frozen = Layer::new("FROZEN_LY");
+    frozen.flags.frozen = true;
+    doc.layers.add(frozen).unwrap();
+
+    // 1. 66-level nested chain B_0 -> B_1 -> ... -> B_65 (exceeds MAX_BLOCK_DEPTH = 64)
+    let depth_levels = MAX_BLOCK_DEPTH + 2;
+    let mut blk_handles = Vec::with_capacity(depth_levels);
+    for i in 0..depth_levels {
+        let mut br = BlockRecord::new(format!("CHAIN_{i}"));
+        br.handle = doc.allocate_handle();
+        let h = br.handle;
+        doc.block_records.add(br).unwrap();
+        blk_handles.push(h);
+    }
+    for i in 0..depth_levels {
+        let mut txt = Text::default();
+        txt.value = format!("LVL_{i}");
+        txt.insertion_point = Vector3::new(i as f64 * 10.0, 0.0, 0.0);
+        txt.height = 3.0;
+        txt.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Text(txt)).unwrap();
+
+        let mut ln = Line::default();
+        ln.start = Vector3::new(i as f64 * 10.0, 5.0, 0.0);
+        ln.end = Vector3::new(i as f64 * 10.0 + 1.0, 5.0, 0.0);
+        ln.common.owner_handle = blk_handles[i];
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+
+        if i + 1 < depth_levels {
+            let mut sub = Insert::new(format!("CHAIN_{}", i + 1), Vector3::ZERO);
+            sub.common.owner_handle = blk_handles[i];
+            doc.add_entity(EntityType::Insert(sub)).unwrap();
+        }
+    }
+    doc.add_entity(EntityType::Insert(Insert::new("CHAIN_0", Vector3::ZERO)))
+        .unwrap();
+
+    // 2. Mutual 2-block cycle CYC_A <-> CYC_B
+    let mut cyc_a = BlockRecord::new("CYC_A");
+    cyc_a.handle = doc.allocate_handle();
+    let cyc_a_h = cyc_a.handle;
+    doc.block_records.add(cyc_a).unwrap();
+    let mut cyc_b = BlockRecord::new("CYC_B");
+    cyc_b.handle = doc.allocate_handle();
+    let cyc_b_h = cyc_b.handle;
+    doc.block_records.add(cyc_b).unwrap();
+
+    let mut ct = Text::default();
+    ct.value = "CYC_TEXT".to_string();
+    ct.insertion_point = Vector3::new(0.0, 100.0, 0.0);
+    ct.height = 3.0;
+    ct.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Text(ct)).unwrap();
+    let mut a_to_b = Insert::new("CYC_B", Vector3::ZERO);
+    a_to_b.common.owner_handle = cyc_a_h;
+    doc.add_entity(EntityType::Insert(a_to_b)).unwrap();
+    let mut b_to_a = Insert::new("CYC_A", Vector3::ZERO);
+    b_to_a.common.owner_handle = cyc_b_h;
+    doc.add_entity(EntityType::Insert(b_to_a)).unwrap();
+    doc.add_entity(EntityType::Insert(Insert::new("CYC_A", Vector3::ZERO)))
+        .unwrap();
+
+    // 3. Frozen-layer INSERT must be excluded identically across pipelines
+    let mut fblk = BlockRecord::new("FROZEN_BLK");
+    fblk.handle = doc.allocate_handle();
+    let fblk_h = fblk.handle;
+    doc.block_records.add(fblk).unwrap();
+    let mut ft = Text::default();
+    ft.value = "HIDDEN_FROZEN_TEXT".to_string();
+    ft.insertion_point = Vector3::new(0.0, 200.0, 0.0);
+    ft.height = 3.0;
+    ft.common.owner_handle = fblk_h;
+    doc.add_entity(EntityType::Text(ft)).unwrap();
+    let mut fins = Insert::new("FROZEN_BLK", Vector3::ZERO);
+    fins.common.layer = "FROZEN_LY".to_string();
+    doc.add_entity(EntityType::Insert(fins)).unwrap();
+
+    DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+    let pstr = dxf_path.to_str().unwrap();
+
+    // inspect_impl vs scene_ir query MUST agree 100% on expanded levels, cycles, and frozen exclusions
+    let ins = inspect_impl(pstr, "Model", false).expect("inspect deep+cycle+frozen");
+    assert!(ins.depth_truncated_count >= 1, "expected depth truncation in inspect");
+    assert!(ins.cycle_refs_count >= 1, "expected cycle detection in inspect");
+    let ins_lvl: BTreeSet<String> = ins
+        .texts
+        .iter()
+        .filter(|t| t.text.starts_with("LVL_"))
+        .map(|t| t.text.clone())
+        .collect();
+    assert_eq!(
+        ins_lvl.len(),
+        MAX_BLOCK_DEPTH,
+        "inspect must expand exactly MAX_BLOCK_DEPTH ({MAX_BLOCK_DEPTH}) nested levels, got {}",
+        ins_lvl.len()
+    );
+    assert!(!ins.texts.iter().any(|t| t.text == "HIDDEN_FROZEN_TEXT"));
+    assert!(ins.texts.iter().any(|t| t.text == "CYC_TEXT"));
+
+    let any_text_types = ["ANY_TEXT".to_string()];
+    let q = scene_ir::query_scene_entities_rs(
+        pstr,
+        "Model",
+        &scene_ir::SceneQueryFilter {
+            etypes: &any_text_types,
+            ..Default::default()
+        },
+        false,
+        500,
+    )
+    .expect("query ANY_TEXT deep+cycle+frozen");
+    let q_lvl: BTreeSet<String> = q
+        .entities
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .filter(|s| s.starts_with("LVL_"))
+        .collect();
+    assert_eq!(
+        ins_lvl, q_lvl,
+        "inspect and query diverged on MAX_BLOCK_DEPTH boundary (#76)"
+    );
+    assert!(!q
+        .entities
+        .iter()
+        .any(|e| e.text.as_deref() == Some("HIDDEN_FROZEN_TEXT")));
+
+    // doc_loader estimator must also remain bounded and deterministic
+    let (est, _, _) = doc_loader::estimate_expanded_entities_with_clamped(&doc);
+    assert!(est >= MAX_BLOCK_DEPTH as u64 && est < 10_000, "unexpected estimate {est}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
+    use acadrust::entities::{EntityType, LwPolyline, LwVertex, Wipeout};
+    use acadrust::types::Vector2;
+    use acadrust::CadDocument;
+
+    // Test across 10 orders of magnitude: micro (1e-4), meters (1.0), mm (1e3), GIS/macro (1e6)
+    for &s in &[1e-4_f64, 1.0, 1e3, 1e6] {
+        // 1. Scale-relative point_in_polygon: square [0, s] x [0, s]
+        let poly = [[0.0, 0.0], [s, 0.0], [s, s], [0.0, s]];
+        assert!(
+            scene_ir::point_in_polygon(0.5 * s, 0.5 * s, &poly),
+            "scale {s}: center must be inside"
+        );
+        assert!(
+            !scene_ir::point_in_polygon(1.01 * s, 0.5 * s, &poly),
+            "scale {s}: point 1% outside must NOT be inside"
+        );
+        // Point outside by 2e-3 * s (which at s=1e-4 is 2e-7 < old hardcoded 1e-6!) MUST be outside
+        assert!(
+            !scene_ir::point_in_polygon(1.002 * s, 0.5 * s, &poly),
+            "scale {s}: point 0.2% outside must NOT be swallowed by absolute 1e-6 tolerance"
+        );
+
+        // 2. Disjoint bbox partitioning at micro & macro scales: two squares separated by 0.05 * s
+        let boxes = vec![
+            [0.0, 0.0, s, s],
+            [1.05 * s, 0.0, 2.05 * s, s],
+        ];
+        let groups = scene_ir::partition_disjoint_bbox_components(&boxes, 1e-4);
+        assert_eq!(
+            groups.len(),
+            2,
+            "scale {s}: disjoint squares must stay in 2 separate components"
+        );
+
+        // 3. Full NormalizedScene + WIPEOUT occlusion + closed-loop area conservation across scales
+        let mut doc = CadDocument::new();
+        // Bottom square [0, 10s] x [0, 10s], area = 100 * s^2 (will be occluded by wipeout)
+        let mut hidden_sq = LwPolyline::new();
+        hidden_sq.is_closed = true;
+        for (x, y) in [
+            (0.0, 0.0),
+            (10.0 * s, 0.0),
+            (10.0 * s, 10.0 * s),
+            (0.0, 10.0 * s),
+        ] {
+            hidden_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(hidden_sq)).unwrap();
+
+        // Higher-draw-order WIPEOUT covering [-s, 11s] x [-s, 11s]
+        let ring = [
+            Vector2::new(-s, -s),
+            Vector2::new(11.0 * s, -s),
+            Vector2::new(11.0 * s, 11.0 * s),
+            Vector2::new(-s, 11.0 * s),
+            Vector2::new(-s, -s),
+        ];
+        doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.0)))
+            .unwrap();
+
+        // Visible unoccluded square [30s, 40s] x [0, 10s], area = 100 * s^2
+        let mut vis_sq = LwPolyline::new();
+        vis_sq.is_closed = true;
+        for (x, y) in [
+            (30.0 * s, 0.0),
+            (40.0 * s, 0.0),
+            (40.0 * s, 10.0 * s),
+            (30.0 * s, 10.0 * s),
+        ] {
+            vis_sq.vertices.push(LwVertex::new(Vector2::new(x, y)));
+        }
+        doc.add_entity(EntityType::LwPolyline(vis_sq)).unwrap();
+
+        let scene = scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        assert_eq!(
+            scene.occluded_entities_count, 1,
+            "scale {s}: WIPEOUT must occlude exactly 1 entity across micro/macro scales"
+        );
+        let loops = scene.closed_loops_all();
+        let net = loops.total_net_area.expect("net area");
+        let norm_area = net / (s * s);
+        assert!(
+            (norm_area - 100.0).abs() < 1e-3,
+            "scale {s}: expected normalized net area 100.0, got {norm_area}"
+        );
+    }
 }

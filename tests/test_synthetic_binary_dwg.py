@@ -8,7 +8,6 @@ verifies the full binary DWG -> ODA -> DXF -> SQLite R*Tree -> cadpeek pipeline.
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import shutil
@@ -22,18 +21,7 @@ ezdxf = pytest.importorskip("ezdxf")
 pytest.importorskip("PIL")
 from PIL import Image
 
-from cadpeek import (
-    annotate_drawing,
-    audit_drawing,
-    clear_doc_cache,
-    crop_cad,
-    diff_drawings,
-    export_pdf,
-    inspect_cad,
-    probe_drawing,
-    query_entities,
-    stats_drawing,
-)
+from cadpeek import annotate, audit, clear_doc_cache, render, diff, inspect, probe, query, measure
 
 
 def _find_oda_binary() -> Path | None:
@@ -140,27 +128,27 @@ def test_synthetic_binary_dwg_multiversion_ground_truth(tmp_path: Path, oda_ver:
     bin_dwg = compile_dxf_to_binary_dwg(src_dxf, tmp_path / f"gt_{oda_ver}.dwg", oda_version=oda_ver)
 
     # Probe real binary DWG header via pure-Rust probe
-    probe = probe_drawing(bin_dwg)
-    assert probe["version_code"] == expected_code
+    probe_info = probe(bin_dwg)
+    assert probe_info["version_code"] == expected_code
 
     clear_doc_cache()
-    info = inspect_cad(bin_dwg)
+    info = inspect(bin_dwg)
     assert info["active_layout"] == "Model"
     assert len(info["texts"]) >= 2
 
     prev_jpg = tmp_path / f"prev_{oda_ver}.jpg"
-    crop_cad(bin_dwg, prev_jpg)
+    render(bin_dwg, prev_jpg)
     assert prev_jpg.is_file() and prev_jpg.stat().st_size > 500
 
     # Search decoded Chinese + rebar Ø symbol
-    q_res = query_entities(bin_dwg, types=["TEXT", "MTEXT"])
+    q_res = query(bin_dwg, types=["TEXT", "MTEXT"])
     txt_vals = [e.get("text") or "" for e in q_res.get("entities", [])]
     matched = [t for t in txt_vals if "岩锚梁" in t]
     assert len(matched) >= 1
     assert "Ø25@200" in matched[0] or "Φ25@200" in matched[0]
 
     # Exact geometry & block counts from binary DWG
-    st = stats_drawing(bin_dwg)
+    st = measure(bin_dwg)
     blocks_by_name = {b["block"]: b["count"] for b in st["by_block"]}
     assert blocks_by_name.get("VALVE_SYM") == 3
     layers_by_name = {ly["layer"]: ly for ly in st["by_layer"]}
@@ -216,7 +204,7 @@ def test_synthetic_binary_dwg_audit_positive_and_negative(tmp_path: Path):
     doc.saveas(str(src_dxf))
     bin_dwg = compile_dxf_to_binary_dwg(src_dxf, tmp_path / "audit_gt.dwg", oda_version="ACAD2018")
 
-    res = audit_drawing(bin_dwg, gap_tol=0.5)
+    res = audit(bin_dwg, gap_tol=0.5)
 
     # 1. Dimension audit: exact 1 high-severity tamper ("150"), valid "100" NOT flagged
     dim_anoms = res["dim_anomalies"]
@@ -268,7 +256,7 @@ def test_synthetic_binary_dwg_diff_and_self_diff(tmp_path: Path):
     cdir = tmp_path / "cache"
 
     # Negative control (identical binary DWG self-diff): MUST report 0 changes
-    self_res = diff_drawings(v1_dwg, v1_dwg)
+    self_res = diff(v1_dwg, v1_dwg)
     assert self_res["added"] == 0
     assert self_res["removed"] == 0
     assert self_res["modified"] == 0
@@ -277,12 +265,12 @@ def test_synthetic_binary_dwg_diff_and_self_diff(tmp_path: Path):
     out_dxf = tmp_path / "bin_redline.dxf"
     out_pdf = tmp_path / "bin_redline.pdf"
     out_jpg = tmp_path / "bin_redline.jpg"
-    res = diff_drawings(v1_dwg, v2_dwg, redline_pdf=str(out_pdf), redline_jpg=str(out_jpg))
+    res = diff(v1_dwg, v2_dwg, redline_pdf=str(out_pdf), redline_jpg=str(out_jpg))
     assert res["added"] >= 1
     assert res["removed"] >= 1
     assert any("C30" in c.get("detail", "") and "C35" in c.get("detail", "") for c in res["changes"])
     assert out_pdf.is_file() and out_jpg.is_file()
-    annotate_drawing(v2_dwg, out_dxf, notes=[{"x": 140.0, "y": 40.0, "message": "CHK"}], layer_name="DIFF_REVCLOUD")
+    annotate(v2_dwg, out_dxf, notes=[{"x": 140.0, "y": 40.0, "message": "CHK"}], layer_name="DIFF_REVCLOUD")
     assert out_dxf.is_file()
     reloaded = ezdxf.readfile(str(out_dxf))
     assert any(e.dxf.layer == "DIFF_REVCLOUD" for e in reloaded.modelspace())
@@ -313,15 +301,15 @@ def test_synthetic_binary_dwg_xclip_light_dark_crop_pdf(tmp_path: Path):
     crop_jpg = tmp_path / "crop.jpg"
     out_pdf = tmp_path / "out.pdf"
 
-    info = inspect_cad(bin_dwg)
+    info = inspect(bin_dwg)
     # BBox must be clipped to ~200x100, NOT blown up to 10000x10000!
     bb = info["bbox"]
     assert bb is not None and bb["width"] < 300.0 and bb["height"] < 200.0
 
-    crop_cad(bin_dwg, light_jpg, theme="color")
-    crop_cad(bin_dwg, dark_jpg, theme="dark")
-    crop_cad(bin_dwg, crop_jpg, bbox=(20.0, 10.0, 180.0, 90.0))
-    export_pdf(bin_dwg, out_pdf, theme="color")
+    render(bin_dwg, light_jpg, theme="color")
+    render(bin_dwg, dark_jpg, theme="dark")
+    render(bin_dwg, crop_jpg, bbox=(20.0, 10.0, 180.0, 90.0))
+    render(bin_dwg, out_pdf, theme="color")
 
     assert light_jpg.is_file() and dark_jpg.is_file() and crop_jpg.is_file() and out_pdf.is_file()
     with Image.open(light_jpg) as im_l, Image.open(dark_jpg) as im_d:

@@ -500,7 +500,8 @@ fn load_standards_from_toml_file_inner(
     visited: &mut std::collections::HashSet<PathBuf>,
     depth: usize,
 ) -> Result<CadStandardsProfile, StandardsError> {
-    let content = std::fs::read_to_string(path)?;
+    let content = String::from_utf8(crate::read_side_file(path)?)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut profile =
         load_standards_from_toml_str_inner(&content, path.parent(), sandbox_root, visited, depth)?;
     profile.source_path = Some(path.to_string_lossy().into_owned());

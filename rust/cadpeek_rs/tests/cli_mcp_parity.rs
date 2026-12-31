@@ -1,70 +1,22 @@
 #![cfg(feature = "cli")]
-//! CLI 与原生 MCP 服务对拍、tools/list 各 profile 工具集、JSON-RPC 通知语义 —— CLI / MCP 黑盒测试
-//! MCP 会话只发纯 JSON 行（UTF-8、无 BOM、换行分隔），一次一个请求并按 id 匹配响应
-//! （已知缺陷：非 JSON 首行或 BOM 前缀会被当作 Content-Length 头块而挂起会话，单条非 UTF-8 消息会终止
-//! 整个会话，作业队列满时 reader 线程阻塞）；工具数以实测 tools/list 为准，
-//! 不断言帮助文本，也不断言 profile 对 tools/call 的限制（当前 profile 只影响 tools/list，帮助文本中的
-//! 工具数与实际不符）；
-//! 不使用 --context / --save-context（--save-context 在参数校验之前就写入 .maiyulao-context.toml，
-//! 失败的命令也会留下这一副作用）。
-//! 输出中嵌入的暂存绝对路径（如 audit 的 health.file）两侧都以 <tmp> 占位后再比较，不比较绝对路径本身。
+//! CLI measure unit-conflict and display-unit tests (legacy MCP parity tests were retired
+//! alongside legacy MCP profiles).
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::path::Path;
 
-const BIN: &str = env!("CARGO_BIN_EXE_maiyulao-cad");
+pub mod support;
+use support::{hermetic_cmd, hermetic_tempdir, path_str};
 
-/// 环境封闭：清除所有 CADPEEK_* / MAIYULAO_* 变量（如 CADPEEK_MCP_WORKERS / CADPEEK_XREF_ROOT）；
-/// CLI 与 MCP 子进程都经此创建
-fn hermetic_cmd() -> Command {
-    let mut cmd = Command::new(BIN);
-    for (key, _) in std::env::vars_os() {
-        let k = key.to_string_lossy();
-        if k.starts_with("CADPEEK_") || k.starts_with("MAIYULAO_") {
-            cmd.env_remove(&key);
-        }
-    }
-    cmd
-}
+const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n";
+const DXF_TAIL: &str = "0\nENDSEC\n0\nEOF\n";
 
-/// 测试临时目录：根部放一个空的 .git 目录。CLI 与 MCP 会从图纸所在目录逐级向上查找
-/// .maiyulao-context.toml，遇到含 .git 的目录即停止；没有这个边界时，系统临时目录的祖先
-/// 目录（如 /tmp）里的规则包会被加载，改写或打断测试结果。
-fn hermetic_tempdir() -> tempfile::TempDir {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    std::fs::create_dir(tmp.path().join(".git")).expect("create .git discovery boundary");
-    tmp
-}
-
-fn public_fixture(rel: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/public_dwgs")
-        .join(rel)
-}
-
-/// 先复制进 TempDir 再以绝对路径调用（输入保护：除 annotate 外，写文件的命令不检查输出路径是否就是
-/// 输入文件，误用时会静默覆盖源图纸）；CLI 与 MCP 两侧读同一副本路径
-fn stage(tmp: &Path, rel: &str) -> PathBuf {
-    let dst = tmp.join(rel);
-    std::fs::copy(public_fixture(rel), &dst).unwrap_or_else(|e| panic!("stage {rel}: {e}"));
-    dst
-}
-
-fn path_str(p: &Path) -> &str {
-    p.to_str().expect("utf-8 path")
-}
-
-/// 把 JSON 文本中嵌入的暂存目录绝对路径替换为 <tmp>（按 JSON 转义后的形式匹配）
 fn mask_tmp(json_text: &str, tmp: &Path) -> String {
     let quoted = serde_json::to_string(path_str(tmp)).expect("serialize tmp path");
     json_text.replace(&quoted[1..quoted.len() - 1], "<tmp>")
 }
 
-/// 运行 CLI 并断言成功退出，返回 <tmp> 占位后的 stdout 文本
 fn cli_stdout(args: &[&str], tmp: &Path) -> String {
     let out = hermetic_cmd()
         .args(args)
@@ -85,262 +37,52 @@ fn parse_json(tag: &str, text: &str) -> Value {
     serde_json::from_str(text).unwrap_or_else(|e| panic!("{tag}: output is not JSON: {e}"))
 }
 
-/// 默认 / core profile 的 7 个正交核心工具（tools/list 顺序）
-const CORE: [&str; 7] = [
-    "cad_inspect",
-    "cad_query",
-    "cad_measure",
-    "cad_render",
-    "cad_audit",
-    "cad_diff",
-    "cad_annotate",
-];
-/// full profile 在 CORE 之后追加的 legacy 工具
-const FULL_EXTRA: [&str; 10] = [
-    "cad_search",
-    "cad_stats",
-    "cad_loops",
-    "cad_crop",
-    "cad_svg",
-    "cad_pdf",
-    "cad_frames",
-    "cad_health",
-    "cad_tile",
-    "cad_batch",
-];
-/// aec profile 在 CORE 之后追加的领域工具
-const AEC_EXTRA: [&str; 3] = ["cad_axes", "cad_cross_check", "cad_overlay_check"];
-/// mcad profile 在 CORE 之后追加的领域工具
-const MCAD_EXTRA: [&str; 1] = ["cad_pmi"];
+#[test]
+fn area_scale_preserves_unit_conflicts_in_summary_and_loops() {
+    use acadrust::entities::{LwPolyline, Text};
+    use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
 
-/// MCP cad_audit 独有的 max_anomalies 截断元数据（默认上限 150，见 src/mcp_stdio.rs 的
-/// DEFAULT_AUDIT_MAX_ANOMALIES）；CLI 单布局 audit 不截断 dim_anomalies，也不输出这两个键。
-/// 对拍时先断言其取值（total == CLI dim_anomalies 长度、truncated == false），再从 MCP 一侧去掉
-const MCP_AUDIT_EXTRA: [&str; 2] = ["dim_anomalies_total", "dim_anomalies_truncated"];
-
-/// MCP 读取与退出等待的存活性上限（存活性检查，非性能断言）：
-/// 实测最慢 tools/call 0.504 s（map-of-uae cad_audit，debug 构建），120 s ≥ 100×
-const LIVENESS: Duration = Duration::from_secs(120);
-
-/// 唯一允许发送与期望的协议版本。当前服务端会原样回显任意 2024-/2025-/2026- 开头的版本串，
-/// 只有固定发送该值，断言响应 == 该值才对当前回显行为与修复后的版本协商都成立
-const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
-
-/// `maiyulao-cad mcp [--profile p]` 子进程：stdin 逐行写 JSON-RPC，stdout 由读线程逐行送入 mpsc
-struct McpSession {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    lines: Receiver<std::io::Result<String>>,
-    reader: Option<JoinHandle<()>>,
-}
-
-impl McpSession {
-    fn spawn(profile: Option<&str>) -> Self {
-        let mut cmd = hermetic_cmd();
-        cmd.arg("mcp");
-        if let Some(p) = profile {
-            cmd.args(["--profile", p]);
-        }
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn maiyulao-cad mcp");
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take().expect("piped stdout");
-        let (tx, lines) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
-                    break;
-                }
-            }
-        });
-        McpSession {
-            child,
-            stdin,
-            lines,
-            reader: Some(reader),
-        }
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("area_units.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 5; // centimetres
+    let mut square = LwPolyline::new();
+    for (x, y) in [(0., 0.), (1000., 0.), (1000., 1000.), (0., 1000.)] {
+        square.add_point(Vector2::new(x, y));
     }
+    square.close();
+    doc.add_entity(EntityType::LwPolyline(square)).unwrap();
+    let note = Text::with_value("ALL DIMENSIONS ARE IN MM", Vector3::new(0., 1200., 0.));
+    doc.add_entity(EntityType::Text(note.with_height(10.))).unwrap();
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
 
-    /// 写一行纯 JSON（UTF-8、无 BOM、换行分隔）
-    fn send(&mut self, msg: &Value) {
-        let stdin = self.stdin.as_mut().expect("MCP stdin is open");
-        writeln!(stdin, "{msg}").expect("write MCP request");
-        stdin.flush().expect("flush MCP request");
-    }
-
-    /// 读取下一行输出；recv_timeout 只作存活性守卫
-    fn recv(&self) -> Value {
-        let line = match self.lines.recv_timeout(LIVENESS) {
-            Ok(line) => line.expect("MCP stdout line is UTF-8"),
-            Err(RecvTimeoutError::Timeout) => {
-                panic!("MCP server sent no line within {LIVENESS:?} (存活性检查，非性能断言)")
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                panic!("MCP server closed stdout before responding")
-            }
+    for mode in [&[][..], &["--loops"][..]] {
+        let run = |flags: &[&str]| {
+            let base = ["measure", path_str(&path), "--layout", "Model", "--json"];
+            let args = [&base[..], mode, flags].concat();
+            parse_json("area", &cli_stdout(&args, tmp.path()))
         };
-        serde_json::from_str(&line)
-            .unwrap_or_else(|e| panic!("MCP output line is not JSON ({e}): {line}"))
-    }
-
-    /// 一次一个请求：发送后读取下一行，其 id 必须与请求一致
-    fn call(&mut self, req: Value) -> Value {
-        self.send(&req);
-        let resp = self.recv();
-        assert_eq!(
-            resp["id"], req["id"],
-            "MCP response id does not match {} request",
-            req["method"]
-        );
-        resp
-    }
-
-    /// 唯一的 initialize 入口（3 个测试函数都经此发送 initialize），固定发送 MCP_PROTOCOL_VERSION
-    fn initialize(&mut self, id: Value) -> Value {
-        self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "cli_mcp_parity", "version": "0"}
-            }
-        }))
-    }
-
-    /// tools/call：断言 isError == false 且 content[0].type == "text"，返回 content[0].text
-    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> String {
-        let resp = self.call(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        }));
-        let content = &resp["result"]["content"][0];
-        assert_eq!(
-            resp["result"]["isError"], false,
-            "{name} failed: text={} error={}",
-            content["text"], resp["error"]
-        );
-        assert_eq!(content["type"], "text", "{name}: content[0] is not text");
-        content["text"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{name}: content[0].text is not a string"))
-            .to_owned()
-    }
-
-    /// 关闭 stdin（EOF）→ try_wait 轮询等待退出（存活性上限 LIVENESS）→ 断言退出码 0 → 返回剩余输出行
-    fn finish(mut self) -> Vec<String> {
-        drop(self.stdin.take());
-        let deadline = Instant::now() + LIVENESS;
-        let status = loop {
-            if let Some(status) = self.child.try_wait().expect("try_wait maiyulao-cad mcp") {
-                break status;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "MCP server still running {LIVENESS:?} after stdin EOF (存活性检查，非性能断言)"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(status.success(), "MCP server exited with {status}");
-        let mut rest = Vec::new();
-        loop {
-            match self.lines.recv_timeout(LIVENESS) {
-                Ok(line) => rest.push(line.expect("MCP stdout line is UTF-8")),
-                Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    panic!("MCP stdout still open {LIVENESS:?} after exit (存活性检查，非性能断言)")
-                }
+        let plain = run(&[]);
+        assert_eq!(plain["area_m2_confidence"], "unavailable");
+        for factor in ["1", "2"] {
+            let scaled = run(&["--scale", factor]);
+            assert_eq!(scaled["scale_source"], plain["scale_source"]);
+            assert_eq!(scaled["area_m2_confidence"], "unavailable");
+            assert!(scaled["total_net_area_m2"].is_null());
+            assert!(scaled["header_insunits_area_m2"].is_null());
+            if !mode.is_empty() {
+                assert_eq!(scaled["loops"].as_array().unwrap().len(), 1);
+                assert!(scaled["loops"][0]["area_m2"].is_null());
             }
         }
-        self.reader
-            .take()
-            .expect("reader thread handle")
-            .join()
-            .expect("MCP reader thread panicked");
-        rest
+        let explicit = run(&["--scale", "2", "--unit", "mm"]);
+        assert_eq!(explicit["scale_source"], "explicit_override");
+        assert_eq!(explicit["total_net_area_m2"].as_f64(), Some(4.));
     }
 }
-
-/// 测试中途 panic 时也回收 MCP 子进程（不留僵尸 / 后台进程）。drop 中不能再 panic，故忽略结果；
-/// finish() 之后子进程已回收，此时 kill / wait 均为无操作
-impl Drop for McpSession {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// 按键序递归比较：对象先比较键的顺序与集合，数组先比较长度，再逐项递归；返回首个差异路径
-fn first_diff(path: &str, a: &Value, b: &Value) -> Option<String> {
-    match (a, b) {
-        (Value::Object(x), Value::Object(y)) => {
-            let kx: Vec<&String> = x.keys().collect();
-            let ky: Vec<&String> = y.keys().collect();
-            if kx != ky {
-                return Some(format!("{path}: key order/set differs: {kx:?} vs {ky:?}"));
-            }
-            x.iter()
-                .find_map(|(k, v)| first_diff(&format!("{path}.{k}"), v, &y[k]))
-        }
-        (Value::Array(x), Value::Array(y)) => {
-            if x.len() != y.len() {
-                return Some(format!("{path}: array length {} vs {}", x.len(), y.len()));
-            }
-            x.iter()
-                .zip(y)
-                .enumerate()
-                .find_map(|(i, (p, q))| first_diff(&format!("{path}[{i}]"), p, q))
-        }
-        _ => (a != b).then(|| format!("{path}: {a} != {b}")),
-    }
-}
-
-/// 去掉指定键并保持其余键的顺序（不用 Map::remove：preserve_order 下它等价 swap_remove，会打乱键序）
-fn without_keys(v: Value, keys: &[&str]) -> Value {
-    match v {
-        Value::Object(m) => Value::Object(
-            m.into_iter()
-                .filter(|(k, _)| !keys.contains(&k.as_str()))
-                .collect(),
-        ),
-        other => panic!("expected a JSON object, got {other}"),
-    }
-}
-
-/// audit 对拍：先断言 MCP 独有的截断键与 CLI 相符（total == CLI dim_anomalies 长度、未截断），再去掉它们
-fn without_audit_truncation_keys(tag: &str, cli: &Value, mcp: Value) -> Value {
-    let cli_len = cli["dim_anomalies"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{tag}: CLI dim_anomalies is not an array"))
-        .len();
-    assert_eq!(
-        mcp["dim_anomalies_total"].as_u64(),
-        Some(cli_len as u64),
-        "{tag}: MCP dim_anomalies_total vs CLI dim_anomalies length"
-    );
-    assert_eq!(
-        mcp["dim_anomalies_truncated"].as_bool(),
-        Some(false),
-        "{tag}: MCP dim_anomalies_truncated"
-    );
-    without_keys(mcp, &MCP_AUDIT_EXTRA)
-}
-
-const DXF_HEAD: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n\
-0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n1\n0\nLAYER\n2\n0\n70\n0\n62\n7\n6\nCONTINUOUS\n0\nENDTAB\n0\nENDSEC\n\
-0\nSECTION\n2\nENTITIES\n";
-const DXF_TAIL: &str = "0\nENDSEC\n0\nEOF\n";
 
 #[test]
-fn cli_and_mcp_measure_lengths_report_unit_conflict() {
+fn cli_measure_lengths_report_unit_conflict() {
     let tmp = hermetic_tempdir();
     let head = DXF_HEAD
         .replacen("$INSUNITS\n70\n4\n", "$INSUNITS\n70\n6\n", 1)
@@ -355,30 +97,18 @@ fn cli_and_mcp_measure_lengths_report_unit_conflict() {
     let path = tmp.path().join("length_units.dxf");
     std::fs::write(&path, format!("{head}{line}{note}{DXF_TAIL}")).expect("write length units DXF");
     let file = path_str(&path);
-    let mut mcp = McpSession::spawn(Some("core"));
-    mcp.initialize(json!(0));
 
-    for (id, flags, extra, length, to_m) in [
-        (1, &[][..], json!({}), 2_378_277.0, None),
-        (2, &["--scale", "2"][..], json!({"scale": 2.0}), 4_756_554.0, None),
-        (
-            3,
-            &["--scale", "2", "--unit", "mm"][..],
-            json!({"scale": 2.0, "unit": "mm"}),
-            4_756_554.0,
-            Some(0.001),
-        ),
+    for (flags, length, to_m) in [
+        (&[][..], 2_378_277.0, None),
+        (&["--scale", "2"][..], 4_756_554.0, None),
+        (&["--scale", "2", "--unit", "mm"][..], 4_756_554.0, Some(0.001)),
     ] {
         let args = [
             &["measure", file, "--layout", "Model", "--layer", "0", "--only", "lengths", "--json"][..],
             flags,
-        ].concat();
+        ]
+        .concat();
         let cli = parse_json("length units CLI", &cli_stdout(&args, tmp.path()));
-        let mut arguments = json!({"file": file, "layout": "Model", "layers": "0", "only": "lengths"});
-        arguments.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let response = mcp.call_tool(id, "cad_measure", arguments);
-        let other = parse_json("length units MCP", &mask_tmp(&response, tmp.path()));
-        assert_eq!(cli, other);
         assert_eq!(cli["total_linear_length"], json!(length));
         assert_eq!(cli["by_layer"][0]["total_length"], json!(length));
         assert_eq!(cli["units"]["insunits_code"], json!(6));
@@ -395,7 +125,6 @@ fn cli_and_mcp_measure_lengths_report_unit_conflict() {
             assert!(cli.get("length_unit_unavailable_reason").is_none());
         }
     }
-    assert!(mcp.finish().is_empty());
 
     let plain = tmp.path().join("header_only.dxf");
     std::fs::write(&plain, format!("{head}{line}{DXF_TAIL}")).expect("write header-only DXF");
@@ -457,235 +186,221 @@ fn measure_lengths_distinguishes_display_units_from_physical_units() {
     }
 }
 
-/// 水平线性尺寸（70=0、50=0°）：尺寸界线原点 (0, y)、(len, y)，测量值 = len；
-/// text 为 Some 时以组码 1 覆写尺寸文字（不含 "<>"，即显式覆写）
-fn linear_dim(y: f64, len: f64, text: Option<&str>) -> String {
-    let text = text.map_or(String::new(), |t| format!("1\n{t}\n"));
-    format!(
-        "0\nDIMENSION\n8\n0\n70\n0\n{text}10\n{len:.1}\n20\n{:.1}\n11\n{:.1}\n21\n{:.1}\n\
-13\n0.0\n23\n{y:.1}\n14\n{len:.1}\n24\n{y:.1}\n50\n0.0\n",
-        y + 10.0,
-        len / 2.0,
-        y + 12.0
-    )
-}
-
-/// 尺寸异常合成图：4 个未覆写的尺寸（测量值 100/200/300/400，推断比例 1:1）+ 3 个覆写文字与测量值不符的
-/// 尺寸（"200" 对 100、"75" 对 50 为数值比例不符，"XY" 对 80 为非数值文字）；实测 audit 给出 3 条
-/// dim_anomalies（debug 构建）
-fn write_dim_override_dxf(dir: &Path) -> PathBuf {
-    let mut ents: String = [100.0, 200.0, 300.0, 400.0]
-        .into_iter()
-        .enumerate()
-        .map(|(i, len)| linear_dim(50.0 * i as f64, len, None))
-        .collect();
-    for (i, (len, text)) in [(100.0, "200"), (50.0, "75"), (80.0, "XY")].into_iter().enumerate() {
-        ents.push_str(&linear_dim(200.0 + 50.0 * i as f64, len, Some(text)));
-    }
-    let p = dir.join("dim_overrides.dxf");
-    std::fs::write(&p, format!("{DXF_HEAD}{ents}{DXF_TAIL}")).expect("write dim_overrides.dxf");
-    p
-}
-
-/// 对拍样本：title_block-iso（Model）、lineweights（PaperSpace 'Letter Size'）、map-of-uae（Model）。
-/// 连跑 5 次 CLI 输出稳定（已知缺陷：smart bbox 主簇、sub_views 连通分量、标题栏线段簇与网格表格单元索引
-/// 在得分并列时依赖 HashMap 迭代顺序，输出可能跨进程变化；所选样本不触发）；
-/// 无 WIPEOUT 遮挡图框（已知缺陷：CLI 与 MCP 的 inspect 图框检测实现已分叉，遮挡图框时两侧结果不同）
-const PARITY_SAMPLES: [&str; 3] = ["title_block-iso.dwg", "lineweights.dwg", "map-of-uae.dwg"];
-
-/// 默认参数下 CLI `--json` 与 MCP tools/call 的 inspect / measure / loops / query / audit 输出
-/// 逐键一致（含键序；inspect 取 CLI 的 .inspect；audit 先断言 MCP 独有的两个截断键与 CLI 相符，再忽略它们）；
-/// 同一 CLI 命令连跑两次 stdout 字节一致（键序确定）。CLI 为 pretty JSON、MCP 为紧凑 JSON，故比较解析后的值。
-/// 公开样本都没有尺寸异常，另用 dim_anomalies 非空的合成图只对拍 audit，并以 max_anomalies = 1 验证 MCP 截断
 #[test]
-fn cli_and_mcp_core_tools_agree() {
-    // 键序比较的前提：serde_json 启用 preserve_order。本包 Cargo.toml 未显式声明该特性，目前由依赖开启：
-    // 本包启用 acadrust 的 export 特性，它以 preserve_order 引入 serde_json，经 Cargo 特性合并对整个构建生效
-    // （生产 CLI / MCP 输出中经 serde_json::Value 构造的对象键序同样取决于它）。未启用时对象按键名排序，
-    // first_diff 的键序检查会退化为键集合比较
-    let probe: Value = serde_json::from_str(r#"{"b":0,"a":0}"#).expect("probe JSON");
-    let probe_keys: Vec<&str> = probe
-        .as_object()
-        .expect("probe is a JSON object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        probe_keys,
-        ["b", "a"],
-        "serde_json preserve_order is not enabled: key-order comparison would be vacuous"
-    );
-    let tmp = hermetic_tempdir();
-    // (用例, CLI 子命令, CLI 额外参数, MCP 工具, MCP 额外参数)
-    let cases: [(&str, &str, &[&str], &str, Option<(&str, Value)>); 6] = [
-        ("inspect", "inspect", &[], "cad_inspect", None),
-        ("measure", "measure", &[], "cad_measure", None),
-        ("loops", "measure", &["--loops"], "cad_measure", Some(("loops", json!(true)))),
-        ("query", "query", &[], "cad_query", None),
-        ("query_text", "query", &["--text", "A"], "cad_query", Some(("text", json!("A")))),
-        ("audit", "audit", &[], "cad_audit", None),
-    ];
-    for sample in PARITY_SAMPLES {
-        let staged = stage(tmp.path(), sample);
-        let file = path_str(&staged);
-        let mut session = McpSession::spawn(Some("core"));
-        session.initialize(json!(0));
-        for (id, (case, sub, flags, tool, extra)) in (1u64..).zip(&cases) {
-            let tag = format!("{sample} {case}");
-            let args = [&[*sub, file][..], flags, &["--json"]].concat();
-            let first = cli_stdout(&args, tmp.path());
-            let second = cli_stdout(&args, tmp.path());
-            assert!(
-                first == second,
-                "{tag}: CLI stdout differs between two identical runs (first differing byte {:?})",
-                first.bytes().zip(second.bytes()).position(|(p, q)| p != q)
-            );
-            let parsed = parse_json(&tag, &first);
-            let cli = if *case == "inspect" {
-                parsed
-                    .get("inspect")
-                    .cloned()
-                    .unwrap_or_else(|| panic!("{tag}: CLI JSON has no .inspect"))
-            } else {
-                parsed
-            };
+fn xref_dimensions_remain_queryable_without_calibrating_the_host() {
+    use acadrust::{
+        entities::{Dimension, DimensionLinear, Insert, LwPolyline},
+        tables::{BlockRecord, DimStyle},
+        CadDocument, DxfWriter, EntityType, Vector2, Vector3,
+    };
 
-            let mut arguments = json!({"file": file});
-            if let Some((key, value)) = extra {
-                arguments[*key] = value.clone();
-            }
-            let text = session.call_tool(id, tool, arguments);
-            let mut mcp = parse_json(&tag, &mask_tmp(&text, tmp.path()));
-            if *case == "audit" {
-                mcp = without_audit_truncation_keys(&tag, &cli, mcp);
-            }
-            if let Some(diff) = first_diff("$", &cli, &mcp) {
-                panic!("CLI/MCP mismatch for {tag}: {diff}");
+    fn add_dimensions(doc: &mut CadDocument, factor: f64) {
+        let mut style = DimStyle::new("LocalScale");
+        style.dimlfac = factor;
+        doc.dim_styles.add(style).unwrap();
+        for (x, y) in [(10., -2.), (8., -4.), (6., -6.)] {
+            let mut dim = DimensionLinear::horizontal(Vector3::ZERO, Vector3::new(x, 0., 0.));
+            dim.definition_point = Vector3::new(x, y, 0.);
+            dim.base.text_middle_point = Vector3::new(x / 2., y, 0.);
+            dim.base.style_name = "LocalScale".into();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(dim))))
+                .unwrap();
+        }
+    }
+
+    let dir = hermetic_tempdir();
+    let mut child = CadDocument::new();
+    child.header.insertion_units = 6;
+    add_dimensions(&mut child, 50.);
+    let child_path = dir.path().join("child.dxf");
+    DxfWriter::new(&child).write_to_file(&child_path).unwrap();
+    let run = |verb: &str, path: &Path, flags: &[&str]| {
+        let args = [&[verb, path_str(path), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, dir.path()))
+    };
+    let mut host = CadDocument::new();
+    host.header.insertion_units = 6;
+    let mut square = LwPolyline::new();
+    for (x, y) in [(0., 0.), (10., 0.), (10., 10.), (0., 10.)] {
+        square.add_point(Vector2::new(x, y));
+    }
+    square.close();
+    host.add_entity(EntityType::LwPolyline(square)).unwrap();
+    let mut block = BlockRecord::new("CHILD");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("CHILD", Vector3::new(20., 20., 0.));
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+
+    for calibrated in [false, true] {
+        if calibrated {
+            add_dimensions(&mut host, 1.);
+        }
+        let path = dir.path().join(format!("host-{calibrated}.dxf"));
+        DxfWriter::new(&host).write_to_file(&path).unwrap();
+        let dims = run("query", &path, &["--type", "DIMENSION"]);
+        assert_eq!(
+            dims["entities"].as_array().unwrap().len(),
+            if calibrated { 6 } else { 3 }
+        );
+        for flags in [&[][..], &["--loops"], &["--only", "lengths"]] {
+            let r = run("measure", &path, flags);
+            assert_eq!(
+                r["meters_per_scaled_unit"],
+                json!(calibrated.then_some(1.0)),
+                "{flags:?}"
+            );
+            if !flags.contains(&"lengths") {
+                if calibrated {
+                    assert_eq!(r["total_net_area_m2"], 100.);
+                } else {
+                    assert!(r["total_net_area_m2"].is_null());
+                    assert_eq!(r["header_insunits_area_m2"], 100.);
+                    assert_eq!(r["area_m2_confidence"], "header_declared_unverified");
+                }
             }
         }
-        let rest = session.finish();
-        assert!(rest.is_empty(), "{sample}: {} unexpected extra MCP output lines", rest.len());
+        assert_eq!(
+            run("measure", &path, &["--unit", "m"])["total_net_area_m2"],
+            100.
+        );
     }
-
-    // 合成图：公开样本都没有尺寸异常，这里让 dim_anomalies 非空，只对拍 audit（不涉及 inspect 图框检测）
-    let dims = write_dim_override_dxf(tmp.path());
-    let file = path_str(&dims);
-    let tag = "dim_overrides.dxf audit";
-    let args = ["audit", file, "--json"];
-    let first = cli_stdout(&args, tmp.path());
-    let second = cli_stdout(&args, tmp.path());
-    assert!(
-        first == second,
-        "{tag}: CLI stdout differs between two identical runs (first differing byte {:?})",
-        first.bytes().zip(second.bytes()).position(|(p, q)| p != q)
-    );
-    let cli = parse_json(tag, &first);
-    let cli_dims = cli["dim_anomalies"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{tag}: CLI dim_anomalies is not an array"));
-    assert!(
-        cli_dims.len() >= 2,
-        "{tag}: need >= 2 dim_anomalies so that max_anomalies = 1 truncates, got {}",
-        cli_dims.len()
-    );
-    let mut session = McpSession::spawn(Some("core"));
-    session.initialize(json!(0));
-    let text = session.call_tool(1, "cad_audit", json!({"file": file}));
-    let mcp = without_audit_truncation_keys(tag, &cli, parse_json(tag, &mask_tmp(&text, tmp.path())));
-    if let Some(diff) = first_diff("$", &cli, &mcp) {
-        panic!("CLI/MCP mismatch for {tag}: {diff}");
-    }
-    // MCP 截断路径：max_anomalies = 1 只保留首项；total 仍为全量长度，truncated 为 true
-    let text = session.call_tool(2, "cad_audit", json!({"file": file, "max_anomalies": 1}));
-    let cut = parse_json(tag, &mask_tmp(&text, tmp.path()));
     assert_eq!(
-        cut["dim_anomalies_total"].as_u64(),
-        Some(cli_dims.len() as u64),
-        "{tag} max_anomalies=1: dim_anomalies_total"
+        run("measure", &child_path, &["--only", "lengths"])["meters_per_scaled_unit"],
+        50.
     );
-    assert_eq!(
-        cut["dim_anomalies_truncated"].as_bool(),
-        Some(true),
-        "{tag} max_anomalies=1: dim_anomalies_truncated"
-    );
-    let kept = cut["dim_anomalies"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{tag} max_anomalies=1: dim_anomalies is not an array"));
-    assert_eq!(kept.len(), 1, "{tag} max_anomalies=1: dim_anomalies length");
-    if let Some(diff) = first_diff("$.dim_anomalies[0]", &cli_dims[0], &kept[0]) {
-        panic!("{tag} max_anomalies=1: kept anomaly differs from the CLI's first: {diff}");
-    }
-    let rest = session.finish();
-    assert!(rest.is_empty(), "{tag}: {} unexpected extra MCP output lines", rest.len());
 }
 
-/// `mcp [--profile p]` 的 tools/list 以实测为准 —— 默认与 core 7、full 17、aec 10、mcad 8，
-/// 名称与顺序为 CORE + 各 profile 追加工具；initialize 回 MCP_PROTOCOL_VERSION 与 serverInfo.name；
-/// 关闭 stdin 后退出码 0 且无多余输出
 #[test]
-fn mcp_tools_list_counts_per_profile() {
-    let profiles: [(Option<&str>, usize, &[&str]); 5] = [
-        (None, 7, &[]),
-        (Some("core"), 7, &[]),
-        (Some("full"), 17, &FULL_EXTRA),
-        (Some("aec"), 10, &AEC_EXTRA),
-        (Some("mcad"), 8, &MCAD_EXTRA),
-    ];
-    for (profile, count, extra) in profiles {
-        let label = profile.unwrap_or("<default>");
-        let mut session = McpSession::spawn(profile);
-        let init = session.initialize(json!(1));
-        assert_eq!(
-            init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION,
-            "{label}: initialize protocolVersion"
-        );
-        assert_eq!(
-            init["result"]["serverInfo"]["name"], "maiyulao-cad",
-            "{label}: initialize serverInfo.name"
-        );
-        let list = session.call(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
-        let names: Vec<&str> = list["result"]["tools"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{label}: tools/list result.tools is not an array"))
-            .iter()
-            .map(|t| {
-                t["name"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("{label}: tool without string name: {t}"))
-            })
-            .collect();
-        assert_eq!(names.len(), count, "{label}: tools/list count");
-        let expected: Vec<&str> = CORE.iter().chain(extra).copied().collect();
-        assert_eq!(names, expected, "{label}: tools/list names");
-        let rest = session.finish();
-        assert!(rest.is_empty(), "{label}: unexpected extra MCP output: {rest:?}");
-    }
-}
-
-/// notifications/initialized 与无 id 的 tools/call 都不回响应、也不执行；
-/// 同参（仅输出路径不同）带 id 的 tools/call 为正对照：会执行并创建输出
-#[test]
-fn mcp_notification_not_answered_nor_executed() {
+fn a_masked_unit_note_cannot_rescale_model_or_viewport_areas() {
     let tmp = hermetic_tempdir();
-    let staged = stage(tmp.path(), "title_block-iso.dwg");
-    let file = path_str(&staged);
-    let notif = tmp.path().join("notif.jpg");
-    let withid = tmp.path().join("withid.jpg");
+    let mut spec = json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6},
+            {"type":"text", "at":[20,20], "height":1, "value":"ALL DIMENSIONS ARE IN MM"}
+        ],
+        "layouts": [{
+            "name":"Sheet", "paper_mm":[210,148],
+            "viewports":[{"center":[105,74], "size":[110,110], "view_center":[5,5], "view_height":16}]
+        }]
+    });
+    let run = |verb: &str, path: &Path, flags: &[&str]| {
+        let args = [&[verb, path_str(path), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, tmp.path()))
+    };
 
-    let mut session = McpSession::spawn(Some("core"));
-    session.initialize(json!(1));
-    session.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
-    session.send(&json!({
-        "jsonrpc": "2.0",
-        "method": "tools/call",
-        "params": {"name": "cad_render", "arguments": {"file": file, "out": path_str(&notif)}}
+    // An ordinary, visible global note must still be considered, even outside the viewport.
+    let visible = tmp.path().join("visible.dxf");
+    _rust_core::drawing::create(&spec, path_str(&visible)).unwrap();
+    let visible_report = run("measure", &visible, &[]);
+    assert_eq!(visible_report["scale_source"], "note");
+    assert_eq!(visible_report["total_net_area_m2"], 0.0001);
+
+    // Mask only the old note. The square and its three calibration dimensions stay visible.
+    spec["entities"].as_array_mut().unwrap().push(json!({
+        "type":"wipeout", "points":[[15,15],[200,15],[200,30],[15,30]]
     }));
-    // 两条通知都不回响应：下一行必须是 ping 的响应
-    let pong = session.call(json!({"jsonrpc": "2.0", "id": "p1", "method": "ping"}));
-    assert_eq!(pong, json!({"jsonrpc": "2.0", "id": "p1", "result": {}}));
-    session.call_tool(7, "cad_render", json!({"file": file, "out": path_str(&withid)}));
-    let rest = session.finish();
-    assert!(rest.is_empty(), "a notification was answered: {rest:?}");
-    assert!(!notif.exists(), "id-less tools/call was executed: notif.jpg exists");
-    assert!(withid.exists(), "positive control: tools/call id 7 did not create withid.jpg");
+    let masked = tmp.path().join("masked.dxf");
+    _rust_core::drawing::create(&spec, path_str(&masked)).unwrap();
+    for (flags, source, meters, area) in [
+        (&[][..], "insunits", 1.0, 100.0),
+        (&["--include-occluded"][..], "note", 0.001, 0.0001),
+    ] {
+        let lengths = run(
+            "measure",
+            &masked,
+            &[&["--only", "lengths"][..], flags].concat(),
+        );
+        assert_eq!(lengths["meters_per_scaled_unit"], meters, "{lengths}");
+        let full = run("measure", &masked, flags);
+        let loops = run("measure", &masked, &[&["--loops"][..], flags].concat());
+        let sheet = run(
+            "measure",
+            &masked,
+            &[&["--layout", "Sheet"][..], flags].concat(),
+        );
+        for report in [&full, &loops, &sheet["model_visible_union"]] {
+            assert_eq!(report["total_net_area"], 100.0, "{report}");
+            assert_eq!(report["scale_source"], source, "{report}");
+            assert_eq!(report["total_net_area_m2"], area, "{report}");
+        }
+        assert_eq!(loops["loops"][0]["area_m2"], area);
+    }
+    let audit = run("audit", &masked, &["--layout", "Model"]);
+    assert_eq!(audit["top_loops"][0]["area_m2"], 100.0, "{audit}");
+    let manual = run("measure", &masked, &["--include-occluded", "--unit", "m"]);
+    assert_eq!(manual["scale_source"], "explicit_override");
+    assert_eq!(manual["total_net_area_m2"], 100.0);
+}
+
+#[test]
+fn an_attached_unit_note_cannot_rescale_host_geometry() {
+    use acadrust::{
+        entities::{Insert, Text},
+        tables::BlockRecord,
+        CadDocument, DxfReader, DxfWriter, EntityType, Vector3,
+    };
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("plain.dxf");
+    let spec = json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6}
+        ]
+    });
+    _rust_core::drawing::create(&spec, path_str(&path)).unwrap();
+    let mut host = DxfReader::from_file(&path).unwrap().read().unwrap();
+    let mut child = CadDocument::new();
+    child.header.insertion_units = 4;
+    let note = "ALL DIMENSIONS ARE IN MM";
+    let text = Text::with_value(note.to_owned(), Vector3::ZERO).with_height(1.);
+    child.add_entity(EntityType::Text(text)).unwrap();
+    DxfWriter::new(&child)
+        .write_to_file(tmp.path().join("child.dxf"))
+        .unwrap();
+    let mut block = BlockRecord::new("NOTE");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).unwrap();
+    let insert = Insert::new("NOTE", Vector3::new(20., 20., 0.));
+    host.add_entity(EntityType::Insert(insert)).unwrap();
+    let attached = tmp.path().join("attached.dxf");
+    DxfWriter::new(&host).write_to_file(&attached).unwrap();
+    let run = |verb: &str, flags: &[&str]| {
+        let args = [&[verb, path_str(&attached), "--json"][..], flags].concat();
+        parse_json(verb, &cli_stdout(&args, tmp.path()))
+    };
+    // Prove the child was actually loaded. It remains available for queries.
+    let texts = run("query", &["--type", "TEXT"]);
+    assert!(texts["entities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["text"] == note));
+    for flags in [
+        &[][..],
+        &["--loops"],
+        &["--include-occluded"],
+        &["--only", "lengths"],
+    ] {
+        let report = run("measure", flags);
+        assert_eq!(report["meters_per_scaled_unit"], 1.0, "{flags:?}");
+        assert_eq!(report["scale_source"], "insunits");
+        if !flags.contains(&"lengths") {
+            assert_eq!(report["total_net_area_m2"], 100.0);
+        }
+    }
+    assert_eq!(
+        run("audit", &["--layout", "Model"])["top_loops"][0]["area_m2"],
+        100.0
+    );
 }

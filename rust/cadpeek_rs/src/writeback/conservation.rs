@@ -1,7 +1,10 @@
 //! Compare logical CAD fields across a DWG/DXF round trip. Storage caches,
 //! generated references and DWG-only flags cannot be compared byte-for-byte.
-use acadrust::entities::{hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, MText, Spline};
-use acadrust::{EntityType, Handle, Vector3};
+use acadrust::entities::{
+    hatch::BoundaryEdge, AcisData, AttributeEntity, EntityCommon, HorizontalAlignment, MText,
+    Spline, TextHorizontalAlignment, TextVerticalAlignment, VerticalAlignment,
+};
+use acadrust::{CadDocument, EntityType, Handle, Vector3};
 
 #[derive(Default)]
 pub(super) struct Changes {
@@ -22,10 +25,21 @@ impl Changes {
     }
 }
 
-pub(super) fn close(a: f64, b: f64) -> bool {
+pub(crate) fn close(a: f64, b: f64) -> bool {
     a.is_finite()
         && b.is_finite()
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+pub(super) fn close_tol(a: f64, b: f64, rel: f64) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= rel * a.abs().max(b.abs()).max(1.0)
+}
+
+fn same_angle(a: f64, b: f64) -> bool {
+    a.is_finite()
+        && b.is_finite()
+        && close_tol((a - b).sin(), 0.0, 1e-10)
+        && (a - b).cos() > 0.0
 }
 
 struct Readback(f64);
@@ -36,7 +50,7 @@ impl PartialEq for Readback {
     }
 }
 
-pub(super) fn near(a: Vector3, b: Vector3) -> bool {
+pub(crate) fn near(a: Vector3, b: Vector3) -> bool {
     close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z)
 }
 
@@ -48,6 +62,21 @@ fn paired<T>(a: &[T], b: &[T], same: impl Fn(&T, &T) -> bool) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same(x, y))
 }
 
+/// Relative bound for two Bézier nets of one curve that come from different
+/// linear solves. The fit side interpolates its points with the kernel's
+/// diagonally dominant tridiagonal solve, which stays within an ULP of the
+/// exact interpolant; a DXF writer that materializes the curve as a B-spline
+/// (acadrust's dense collocation elimination), or a transform applied before
+/// instead of after the solve, reaches the same net through another
+/// elimination. Their rounding grows with the magnitude of the absolute
+/// coordinates they solve in, not with the size of the curve, and with the
+/// count and spacing of the fit points: issue #1108 measured 66 to 137 ULP
+/// near 2.5e3, beyond the 64 ULP of [`close`], and ordinary fits of up to 40
+/// points reach about 6e-10 of that magnitude. A difference above 1e-9 of it
+/// is a net that really departs from the stored definition, so it stays a
+/// readback mismatch.
+const SPLINE_SOLVE_REL: f64 = 1e-9;
+
 /// A writer may materialize a fit-only curve as explicit control points.
 /// Matching fit vertices alone cannot establish the shape between them.
 pub(crate) fn same_spline_shape(
@@ -57,10 +86,56 @@ pub(crate) fn same_spline_shape(
 ) -> bool {
     let Ok(a) = crate::curves::spline_controls(before, place) else { return false };
     let Ok(b) = crate::curves::spline_controls(after, std::convert::identity) else { return false };
+    // Compare against the largest absolute coordinate of both nets: the
+    // solvers' rounding scales with it, also for a small curve far from the
+    // origin, while a curve near the origin keeps a purely relative bound.
+    let magnitude = a
+        .iter()
+        .chain(&b)
+        .flatten()
+        .flat_map(|p| &p[..3])
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tol = SPLINE_SOLVE_REL * magnitude;
+    let same = |p: &[f64; 4], q: &[f64; 4]| {
+        p[..3]
+            .iter()
+            .zip(&q[..3])
+            .all(|(&v, &w)| close(v, w) || (v - w).abs() <= tol)
+            && close_tol(p[3], q[3], SPLINE_SOLVE_REL)
+    };
     !a.is_empty()
+        && magnitude.is_finite()
         && crate::curves::spline_closed(before, a.len()) == crate::curves::spline_closed(after, b.len())
-        && paired(&a, &b, |x, y| {
-            paired(x, y, |p, q| p.iter().zip(q).all(|(&v, &w)| close(v, w)))
+        && paired(&a, &b, |x, y| paired(x, y, &same))
+}
+
+fn same_hatch(x: &acadrust::entities::Hatch, y: &acadrust::entities::Hatch) -> bool {
+    x.is_associative == y.is_associative
+        && x.is_solid == y.is_solid
+        && x.style == y.style
+        && x.is_double == y.is_double
+        && x.gradient_color.enabled == y.gradient_color.enabled
+        && (!x.gradient_color.enabled
+            || (x.gradient_color.name == y.gradient_color.name
+                && close(x.gradient_color.angle, y.gradient_color.angle)
+                && close(x.gradient_color.shift, y.gradient_color.shift)
+                && paired(&x.gradient_color.colors, &y.gradient_color.colors, |u, v| {
+                    close(u.value, v.value) && u.color == v.color
+                })))
+        && near(x.normal, y.normal)
+        && close(x.elevation, y.elevation)
+        && paired(
+            crate::presentation::pattern_lines(x),
+            crate::presentation::pattern_lines(y),
+            |u, v| {
+                crate::presentation::pattern_line(u, |_, n| Readback(n))
+                    == crate::presentation::pattern_line(v, |_, n| Readback(n))
+            },
+        )
+        && paired(&x.paths, &y.paths, |u, v| {
+            u.flags == v.flags
+                && u.boundary_handles == v.boundary_handles
+                && paired(&u.edges, &v.edges, same_edge)
         })
 }
 
@@ -130,32 +205,100 @@ pub(crate) fn same_review(a: &EntityType, b: &EntityType) -> bool {
                 && close(x.height, y.height)
         }
         (EntityType::Line(_), EntityType::Line(_))
+        | (EntityType::Polyline2D(_), EntityType::Polyline2D(_))
         | (EntityType::LwPolyline(_), EntityType::LwPolyline(_)) => same_payload(a, b),
         _ => false,
     }
 }
 
-/// `acadrust::EntityCommon::has_linetype` treats `""` and `"ByLayer"` as the
-/// exact two representations of the default ByLayer linetype, omitting DXF
-/// group code 6 and writing DWG `linetype_flags = 0b00` for both.
-fn canonical_linetype(s: &str) -> &str {
-    if s == "ByLayer" {
-        ""
-    } else {
-        s
+/// Linetype names are case-insensitive: DXF files write `BYBLOCK` or `CONTINUOUS` where a DWG
+/// returns the name of the table record. An omitted name is the default `ByLayer`.
+pub(super) fn same_linetype(a: &str, b: &str) -> bool {
+    fn canonical(s: &str) -> &str {
+        if s.eq_ignore_ascii_case("ByLayer") {
+            ""
+        } else {
+            s
+        }
+    }
+    canonical(a).eq_ignore_ascii_case(canonical(b))
+}
+
+/// The second alignment point of a text (DXF group 11) has a meaning only when the text is not
+/// aligned to the left of its baseline (group 72 or 73 is not 0). DXF files often repeat the
+/// insertion point there anyway; a DWG returns the point only where it is used.
+fn same_alignment_point(used: bool, a: Option<Vector3>, b: Option<Vector3>) -> bool {
+    match (a, b) {
+        (Some(p), Some(q)) => near(p, q),
+        (None, None) => true,
+        _ => !used,
     }
 }
 
+/// The same for attributes, which keep an absent point as the origin.
+fn same_attribute_alignment(
+    horizontal: HorizontalAlignment,
+    vertical: VerticalAlignment,
+    a: Vector3,
+    b: Vector3,
+) -> bool {
+    let used =
+        horizontal != HorizontalAlignment::Left || vertical != VerticalAlignment::Baseline;
+    let point = |p: Vector3| (p != Vector3::ZERO).then_some(p);
+    same_alignment_point(used, point(a), point(b))
+}
+
+pub(crate) fn is_table_roundtrip_xdict(doc: &CadDocument, dict_handle: Handle) -> bool {
+    use acadrust::objects::ObjectType;
+    let Some(ObjectType::Dictionary(dict)) = doc.objects.get(&dict_handle) else {
+        return false;
+    };
+    if dict.entries.len() != 1 {
+        return false;
+    }
+    let Some(rec_h) = dict.get("ACAD_XREC_ROUNDTRIP") else {
+        return false;
+    };
+    let Some(ObjectType::XRecord(rec)) = doc.objects.get(&rec_h) else {
+        return false;
+    };
+    rec.entries.iter().any(|entry| {
+        entry.code == 102 && entry.value.as_string() == Some("ACAD_ROUNDTRIP_2008_TABLE_ENTITY")
+    })
+}
+
+pub(crate) fn normalize_table_roundtrip_common<'a>(
+    actual_doc: &CadDocument,
+    expected: &EntityType,
+    actual: &'a EntityCommon,
+) -> std::borrow::Cow<'a, EntityCommon> {
+    if matches!(expected, EntityType::Table(_))
+        && expected.common().xdictionary_handle.is_none()
+        && actual
+            .xdictionary_handle
+            .is_some_and(|h| is_table_roundtrip_xdict(actual_doc, h))
+    {
+        let mut norm = actual.clone();
+        norm.xdictionary_handle = None;
+        return std::borrow::Cow::Owned(norm);
+    }
+    std::borrow::Cow::Borrowed(actual)
+}
+
 pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
+    same_owned(a, b, a.owner_handle)
+}
+
+pub(crate) fn same_owned(a: &EntityCommon, b: &EntityCommon, owner: Handle) -> bool {
     a.handle == b.handle
-        && a.owner_handle == b.owner_handle
+        && owner == b.owner_handle
         && a.layer == b.layer
         && a.color == b.color
         && a.color_name == b.color_name
         && a.line_weight == b.line_weight
         && a.invisible == b.invisible
         && a.transparency == b.transparency
-        && canonical_linetype(&a.linetype) == canonical_linetype(&b.linetype)
+        && same_linetype(&a.linetype, &b.linetype)
         && close(a.linetype_scale, b.linetype_scale)
         && a.material_handle == b.material_handle
         && a.xdictionary_handle == b.xdictionary_handle
@@ -163,13 +306,26 @@ pub(crate) fn same_common(a: &EntityCommon, b: &EntityCommon) -> bool {
 }
 
 fn same_mtext(a: &MText, b: &MText) -> bool {
-    a.value == b.value
+    // DXF group 90 selects explicit fill or the drawing background.
+    const COLOR_FILL: i32 = 1;
+    const WINDOW_FILL: i32 = 2;
+    let flags = a.background_fill_flags;
+    a.is_annotative == b.is_annotative
+        && a.column_data == b.column_data
+        && a.background_fill_flags == b.background_fill_flags
+        && (flags & (COLOR_FILL | WINDOW_FILL) == 0
+            || (close(a.background_scale, b.background_scale)
+                && a.background_transparency == b.background_transparency
+                && (flags & WINDOW_FILL != 0 || a.background_color == b.background_color)))
+        && a.value == b.value
         && a.style == b.style
         && a.attachment_point == b.attachment_point
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
-        && close(a.rotation, b.rotation)
+        // A DWG MTEXT keeps its direction only in the X axis (rotation stays 0),
+        // a DXF one may carry only group 50: compare the loaded baseline.
+        && same_angle(cad_kernel::mtext_rotation(a), cad_kernel::mtext_rotation(b))
         && close(a.rectangle_width, b.rectangle_width)
 }
 
@@ -186,12 +342,17 @@ fn same_attribute(a: &AttributeEntity, b: &AttributeEntity) -> bool {
         && a.tag == b.tag
         && a.value == b.value
         && a.flags == b.flags
-        && a.text_style == b.text_style
+        && a.text_style.eq_ignore_ascii_case(&b.text_style)
         && a.text_generation_flags == b.text_generation_flags
         && a.horizontal_alignment == b.horizontal_alignment
         && a.vertical_alignment == b.vertical_alignment
         && close(a.oblique_angle, b.oblique_angle)
-        && near(a.alignment_point, b.alignment_point)
+        && same_attribute_alignment(
+            a.horizontal_alignment,
+            a.vertical_alignment,
+            a.alignment_point,
+            b.alignment_point,
+        )
         && near(a.insertion_point, b.insertion_point)
         && near(a.normal, b.normal)
         && close(a.height, b.height)
@@ -235,7 +396,12 @@ pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
                 && x.horizontal_alignment == y.horizontal_alignment
                 && x.vertical_alignment == y.vertical_alignment
                 && close(x.oblique_angle, y.oblique_angle)
-                && near(x.alignment_point, y.alignment_point)
+                && same_attribute_alignment(
+                    x.horizontal_alignment,
+                    x.vertical_alignment,
+                    x.alignment_point,
+                    y.alignment_point,
+                )
                 && near(x.insertion_point, y.insertion_point)
                 && near(x.normal, y.normal)
                 && close(x.height, y.height)
@@ -246,6 +412,42 @@ pub(crate) fn same_attributes(a: &EntityType, b: &EntityType) -> bool {
         }
         _ => true,
     }
+}
+
+fn same_viewport_layers(a: &[Handle], b: &[Handle]) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    // The frozen layer list has no display order. Preserve multiplicity.
+    let mut left = a.to_vec();
+    let mut right = b.to_vec();
+    left.sort_unstable();
+    right.sort_unstable();
+    left == right
+}
+
+/// DWG readers derive viewport IDs from the layout order. Splitting can
+/// legitimately renumber a retained view without changing its projection.
+pub(crate) fn same_viewport_projection(
+    x: &acadrust::entities::Viewport,
+    y: &acadrust::entities::Viewport,
+) -> bool {
+    let pt = |p: Vector3, q: Vector3| {
+        close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
+    };
+    x.is_locked() == y.is_locked()
+        && same_angle(x.twist_angle, y.twist_angle)
+        && near(x.view_direction, y.view_direction)
+        && near(x.view_target, y.view_target)
+        && same_viewport_layers(&x.frozen_layers, &y.frozen_layers)
+        && pt(x.center, y.center)
+        && close_tol(x.width, y.width, 1e-10)
+        && close_tol(x.height, y.height, 1e-10)
+        && pt(x.view_center, y.view_center)
+        && close_tol(x.view_height, y.view_height, 1e-10)
 }
 
 /// The caller also checks identity and common fields for *all* entity types.
@@ -311,6 +513,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::LwPolyline(x), EntityType::LwPolyline(y)) => {
             x.is_closed == y.is_closed
+                && x.plinegen == y.plinegen
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && close(x.thickness, y.thickness)
@@ -325,6 +528,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
         }
         (EntityType::Polyline2D(x), EntityType::Polyline2D(y)) => {
             x.flags == y.flags
+                && x.seqend_line_weight == y.seqend_line_weight
                 && near(x.normal, y.normal)
                 && close(x.elevation, y.elevation)
                 && close(x.thickness, y.thickness)
@@ -332,6 +536,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && close(x.end_width, y.end_width)
                 && paired(&x.vertices, &y.vertices, |u, v| {
                     near(u.location, v.location)
+                        && u.line_weight == v.line_weight
                         && close(u.bulge, v.bulge)
                         && close(u.start_width, v.start_width)
                         && close(u.end_width, v.end_width)
@@ -353,15 +558,15 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 })
         }
         (EntityType::Text(x), EntityType::Text(y)) => {
+            let aligned = x.horizontal_alignment != TextHorizontalAlignment::Left
+                || x.vertical_alignment != TextVerticalAlignment::Baseline;
             same_review(a, b)
-                && match (x.alignment_point, y.alignment_point) {
-                    (Some(p), Some(q)) => near(p,q),
-                    (None, None) => true,
-                    _ => false,
-                }
+                && x.horizontal_alignment == y.horizontal_alignment
+                && x.vertical_alignment == y.vertical_alignment
+                && same_alignment_point(aligned, x.alignment_point, y.alignment_point)
                 && close(x.thickness, y.thickness)
                 && near(x.normal, y.normal)
-                && close(x.rotation, y.rotation)
+                && same_angle(x.rotation, y.rotation)
         }
         (EntityType::MText(x), EntityType::MText(y)) => same_mtext(x, y),
         (EntityType::Body(x), EntityType::Body(y)) => same_acis(&x.acis_data, &y.acis_data),
@@ -446,20 +651,7 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                 && (0..x.row_count())
                     .all(|i| (0..x.column_count()).all(|j| x.cell_text(i, j) == y.cell_text(i, j)))
         }
-        (EntityType::Hatch(x), EntityType::Hatch(y)) => {
-            x.is_associative == y.is_associative
-                && near(x.normal, y.normal)
-                && close(x.elevation, y.elevation)
-                && paired(crate::presentation::pattern_lines(x), crate::presentation::pattern_lines(y), |u, v| {
-                    crate::presentation::pattern_line(u, |_, n| Readback(n))
-                        == crate::presentation::pattern_line(v, |_, n| Readback(n))
-                })
-                && paired(&x.paths, &y.paths, |u, v| {
-                    u.flags == v.flags
-                        && u.boundary_handles == v.boundary_handles
-                        && paired(&u.edges, &v.edges, same_edge)
-                })
-        }
+        (EntityType::Hatch(x), EntityType::Hatch(y)) => same_hatch(x, y),
         (EntityType::Spline(x), EntityType::Spline(y)) => {
             x.degree == y.degree
                 && x.flags.closed == y.flags.closed
@@ -474,8 +666,122 @@ pub(super) fn same_payload(a: &EntityType, b: &EntityType) -> bool {
                     x.control_points == y.control_points && x.knots == y.knots
                 }
         }
+        (EntityType::Wipeout(x), EntityType::Wipeout(y)) => {
+            let pt = |p: Vector3, q: Vector3| {
+                close_tol(p.x, q.x, 1e-10) && close_tol(p.y, q.y, 1e-10)
+            };
+            let norm = |w: &acadrust::entities::Wipeout| {
+                let mut vs = w.world_boundary_vertices();
+                if let &[first, .., last] = vs.as_slice() {
+                    if pt(first, last) {
+                        vs.pop();
+                    }
+                }
+                vs
+            };
+            let vx = norm(x);
+            let vy = norm(y);
+            vx.len() == vy.len()
+                && x.clip_type == y.clip_type
+                && x.flags == y.flags
+                && vx.iter().zip(&vy).all(|(p, q)| pt(*p, *q))
+        }
+        (EntityType::Viewport(x), EntityType::Viewport(y)) => {
+            x.id == y.id && same_viewport_projection(x, y)
+        }
         _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
+}
+
+/// AutoCAD may reassign the numeric suffix of a flagged anonymous block.
+/// Matching only a prefix would also admit named records and layout blocks.
+pub(crate) fn same_block_identity(
+    before: &CadDocument,
+    after: &CadDocument,
+    a: &acadrust::tables::BlockRecord,
+    b: &acadrust::tables::BlockRecord,
+) -> bool {
+    fn family(name: &str) -> Option<u8> {
+        match name.as_bytes() {
+            [b'*', kind, digits @ ..] if kind.is_ascii_alphabetic()
+                && !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) => Some(*kind),
+            _ => None,
+        }
+    }
+    if a.handle != b.handle || a.flags.anonymous != b.flags.anonymous {
+        return false;
+    }
+    // R14 drawings call the layout blocks `*MODEL_SPACE`, DXF files call them `*Model_Space`.
+    if a.name.eq_ignore_ascii_case(&b.name) {
+        return true;
+    }
+    a.flags.anonymous && !a.handle.is_null()
+        && family(&a.name).is_some_and(|k| family(&b.name) == Some(k))
+        && a.entity_handles == b.entity_handles
+        && near(a.base_point, b.base_point)
+        && before.dynamic_block_definition(a.handle) == after.dynamic_block_definition(b.handle)
+}
+
+pub(super) fn same_insert(
+    expected: &CadDocument, actual: &CadDocument, a: &EntityType, b: &EntityType,
+) -> bool {
+    let (Some(x), Some(y)) = (cad_kernel::as_insert(a), cad_kernel::as_insert(b)) else { return false };
+    if x.block_name == y.block_name {
+        return same_payload(a, b);
+    }
+    let Some((left, right)) = expected.block_records.get(&x.block_name)
+        .zip(actual.block_records.get(&y.block_name)) else { return false };
+    if !same_block_identity(expected, actual, left, right)
+        || expected.dynamic_definition_for_insert(x.common.handle)
+            != actual.dynamic_definition_for_insert(y.common.handle)
+        || x.view_rep_handle != y.view_rep_handle
+    {
+        return false;
+    }
+    let mut normalized = a.clone();
+    let Some(insert) = cad_kernel::expander::as_insert_mut(&mut normalized) else { return false };
+    insert.block_name.clone_from(&y.block_name);
+    same_payload(&normalized, b)
+}
+
+/// Compare entity geometry and attributes across documents, allowing DWG writers to
+/// renumber anonymous `*D` dimension display blocks as long as their persistent block
+/// record handle matches.
+pub(crate) fn same_entity_geometry(
+    expected: &CadDocument,
+    actual: &CadDocument,
+    a: &EntityType,
+    b: &EntityType,
+) -> bool {
+    if !same_attributes(a, b) {
+        return false;
+    }
+    if cad_kernel::as_insert(a).is_some() {
+        return same_insert(expected, actual, a, b);
+    }
+    if let (EntityType::Dimension(x), EntityType::Dimension(y)) = (a, b) {
+        let same_block_handle = if x.base().block_name.is_empty() && y.base().block_name.is_empty() {
+            true
+        } else {
+            expected
+                .block_records
+                .get(&x.base().block_name)
+                .zip(actual.block_records.get(&y.base().block_name))
+                .is_some_and(|(br_a, br_b)| br_a.handle == br_b.handle)
+        };
+        if !same_block_handle {
+            return false;
+        }
+        if x.base().style_name != y.base().style_name {
+            return false;
+        }
+        if x.base().block_name != y.base().block_name {
+            let mut normalized = x.clone();
+            normalized.base_mut().block_name = y.base().block_name.clone();
+            return same_payload(&EntityType::Dimension(normalized), b);
+        }
+    }
+    same_payload(a, b)
 }
 
 #[cfg(test)]
@@ -494,6 +800,113 @@ mod tests {
             .add_entity(EntityType::Line(Line::from_coords(0., 1., 2., 3., 4., 5.)))
             .unwrap();
         (doc, h)
+    }
+
+    #[test]
+    fn viewport_checks_camera_and_frozen_layers_independently_of_the_frame() {
+        let mut view = acadrust::entities::Viewport::new();
+        view.frozen_layers = vec![Handle::new(7), Handle::new(8)];
+        let entity = |v| EntityType::Viewport(Box::new(v));
+        let before = entity(view.clone());
+        view.frozen_layers.reverse();
+        view.twist_angle = std::f64::consts::TAU;
+        assert!(same_payload(&before, &entity(view.clone())));
+        view.twist_angle = std::f64::consts::FRAC_PI_2;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.twist_angle = 0.0;
+        view.view_target = Vector3::UNIT_Z;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.view_target = Vector3::ZERO;
+        view.view_direction = Vector3::UNIT_X;
+        assert!(!same_payload(&before, &entity(view.clone())));
+        view.view_direction = Vector3::UNIT_Z;
+        view.frozen_layers[0] = Handle::new(9);
+        assert!(!same_payload(&before, &entity(view)));
+    }
+
+    #[test]
+    fn line_pattern_continuity_is_part_of_a_lightweight_polyline() {
+        let mut line = acadrust::entities::LwPolyline::from_points(vec![
+            acadrust::Vector2::new(0., 0.),
+            acadrust::Vector2::new(1., 0.),
+            acadrust::Vector2::new(1., 1.),
+        ]);
+        let before = EntityType::LwPolyline(line.clone());
+        assert!(same_payload(&before, &before));
+        line.plinegen = !line.plinegen;
+        assert!(!same_payload(&before, &EntityType::LwPolyline(line)));
+    }
+
+    #[test]
+    fn mtext_rejects_annotation_and_column_drift_independently() {
+        let mut text = MText::new();
+        text.background_fill_flags = 2;
+        text.column_data.column_type = 2;
+        text.column_data.column_count = 1;
+        text.column_data.width = 40.0;
+        text.column_data.heights = vec![30.0];
+        let original = EntityType::MText(Box::new(text.clone()));
+        let matches = |t| same_payload(&original, &EntityType::MText(Box::new(t)));
+        assert!(matches(text.clone()));
+        let mut annotated = text.clone();
+        annotated.is_annotative = !text.is_annotative;
+        assert!(!matches(annotated));
+        let mut resized = text.clone();
+        resized.column_data.heights[0] = 20.0;
+        assert!(!matches(resized));
+        text.column_data = MText::new().column_data;
+        assert!(!matches(text));
+    }
+
+    #[test]
+    fn mtext_compares_the_loaded_baseline_not_the_raw_angle() {
+        use std::f64::consts::{FRAC_PI_2, TAU};
+        let text = |rotation: f64, axis: Option<Vector3>| {
+            let mut t = MText::new();
+            t.rotation = rotation;
+            t.dwg_x_direction = axis;
+            EntityType::MText(Box::new(t))
+        };
+        let up = Some(Vector3::new(0., 1., 0.));
+        // DWG round trip: both sides load rotation 0, only the axis moved.
+        assert!(!same_payload(&text(0., up), &text(0., Some(Vector3::UNIT_X))));
+        assert!(!same_payload(&text(0., up), &text(0., Some(Vector3::new(0., -1., 0.)))));
+        assert!(!same_payload(&text(0., up), &text(0., None)));
+        // DWG against DXF: the same baseline as an axis or as group 50.
+        assert!(same_payload(&text(0., up), &text(FRAC_PI_2, None)));
+        assert!(!same_payload(&text(0., up), &text(0.1 + FRAC_PI_2, None)));
+        // The axis length and a stale angle beside it carry no direction.
+        assert!(same_payload(&text(0., up), &text(0., Some(Vector3::new(0., 7., 0.)))));
+        assert!(same_payload(&text(1., up), &text(0., up)));
+        // A zero axis falls back to the angle, which still wraps by a full turn.
+        assert!(same_payload(&text(0., Some(Vector3::ZERO)), &text(TAU, None)));
+        assert!(same_payload(&text(0., Some(Vector3::new(1., -1e-17, 0.))), &text(0., None)));
+    }
+
+    #[test]
+    fn mtext_checks_active_mask_properties_and_frame_visibility() {
+        let mut text = MText::new();
+        let entity = |t| EntityType::MText(Box::new(t));
+        let plain = entity(text.clone());
+        text.background_color = Color::Index(2);
+        assert!(same_payload(&plain, &entity(text.clone())));
+        text.background_fill_flags = 1;
+        let masked = entity(text.clone());
+        assert!(!same_payload(&plain, &masked));
+        text.background_color = Color::Index(3);
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_color = Color::Index(2);
+        text.background_scale += 1.;
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_scale -= 1.;
+        text.background_transparency = 1;
+        assert!(!same_payload(&masked, &entity(text.clone())));
+        text.background_fill_flags = 3;
+        let window = entity(text.clone());
+        text.background_color = Color::Index(5);
+        assert!(same_payload(&window, &entity(text.clone())));
+        text.background_fill_flags = 16;
+        assert!(!same_payload(&plain, &entity(text)));
     }
 
     #[test]
@@ -532,6 +945,237 @@ mod tests {
         let original = EntityType::Spline(fit);
         assert!(same_payload(&original, &original));
         assert!(!same_payload(&original, &EntityType::Spline(changed)));
+    }
+
+    fn fit_spline(points: &[Vector3], start: Vector3, end: Vector3) -> Spline {
+        let mut sp = Spline::from_fit_points(points.to_vec());
+        sp.begin_tangent = start;
+        sp.end_tangent = end;
+        sp
+    }
+
+    /// The control net another solver reaches for `fit`, as a clamped B-spline.
+    fn materialized(fit: &Spline) -> Spline {
+        let [start, end] = crate::curves::fit_end_tangents(fit);
+        let net = crate::curves::fit_cubic_to_clamped_nurbs(
+            &fit.fit_points, false, start, end, fit.knot_parameterization,
+        )
+        .unwrap();
+        let mut sp = Spline::from_control_points(3, net.control_points);
+        sp.knots = net.knots;
+        sp
+    }
+
+    fn magnitude(sp: &Spline) -> f64 {
+        sp.control_points
+            .iter()
+            .flat_map(|p| [p.x, p.y, p.z])
+            .fold(0.0, |m: f64, v| m.max(v.abs()))
+    }
+
+    // Issue #1108: AutoCAD-style DXF writers materialize a fit-only SPLINE with
+    // their own (dense) interpolation solve; the readback guard must accept the
+    // same shape instead of the last bits of a different solver.
+    #[test]
+    fn dxf_materialized_fit_splines_pass_the_readback_guard() {
+        let v = |x: f64, y: f64| Vector3::new(x, y, 0.);
+        let cases = [
+            fit_spline(
+                &[
+                    v(2521.1200961143654, 2606.422210490942),
+                    v(2531.1647787773345, 2519.892755516985),
+                    v(2554.677729053519, 2588.2333121173815),
+                    v(2576.3378591174483, 2518.731444464234),
+                    v(2582.1762576526985, 2538.1584857540374),
+                    v(2600.5319288882843, 2612.6122258730024),
+                    v(2604.686254354265, 2583.16273652143),
+                    v(2613.013216547401, 2573.717929211777),
+                    v(2617.486222968594, 2546.91580211228),
+                ],
+                Vector3::ZERO,
+                v(0.7753524557033948, 0.35001554240240473),
+            ),
+            fit_spline(
+                &[
+                    v(102643.66262152113, 104566.18434878846),
+                    v(102785.60784287045, 100051.69891179379),
+                    v(102879.11757496832, 101218.29085625241),
+                    v(103075.99623572173, 100348.90446110228),
+                    v(104650.42887649887, 102756.43123509496),
+                    v(104675.65568427183, 101136.693163725),
+                ],
+                v(0.36915470451754895, 0.1332689332093675),
+                v(0.027722315730673186, 0.398827240205502),
+            ),
+            fit_spline(
+                &[
+                    v(100077.87529340066, 104966.48570346135),
+                    v(100738.35310234429, 101160.51182048158),
+                    v(101002.83827024442, 103968.16630631332),
+                    v(104224.2893939894, 101583.23941513775),
+                    v(104770.01816746498, 104350.05167623352),
+                ],
+                v(0.6818824027528148, 0.675883843273954),
+                v(0.9001338087353326, -0.07550481311216273),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        for (i, fit) in cases.into_iter().enumerate() {
+            let mut doc = CadDocument::new();
+            doc.version = acadrust::DxfVersion::AC1015;
+            let h = doc.add_entity(EntityType::Spline(fit)).unwrap();
+            let path = temp.path().join(format!("fit{i}.dxf"));
+            DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+            let after = reread.get_entity(h).unwrap();
+            let EntityType::Spline(sp) = after else { panic!("{after:?}") };
+            assert!(!sp.control_points.is_empty(), "case {i}: writer kept the curve fit-only");
+            assert!(same_payload(doc.get_entity(h).unwrap(), after), "case {i}");
+        }
+    }
+
+    #[test]
+    fn dxf_writer_fit_materialization_stays_inside_the_solver_bound() {
+        // Deterministic sweep over evenly and unevenly spaced fits with every
+        // tangent combination at four magnitudes, through the real writer.
+        let mut seed = 0x1108_u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut doc = CadDocument::new();
+        doc.version = acadrust::DxfVersion::AC1015;
+        let mut handles = Vec::new();
+        for i in 0..96 {
+            let base = [12.5, 2.5e3, 1e5, 3e6][i % 4];
+            let n = [3, 5, 9, 40][(i / 4) % 4];
+            // Even spacing, then neighbouring chords that differ up to tenfold.
+            let spread = [0., 1.][(i / 16) % 2];
+            let (mut x, mut y) = (base, base);
+            let points: Vec<_> = (0..n)
+                .map(|_| {
+                    let step = base * 1e-3 * 10f64.powf(spread * rnd());
+                    let turn = std::f64::consts::TAU * rnd();
+                    x += step * turn.cos();
+                    y += step * turn.sin();
+                    Vector3::new(x, y, 0.)
+                })
+                .collect();
+            let tangent = |on: bool, a: f64| {
+                if on { Vector3::new(a.cos(), a.sin(), 0.) } else { Vector3::ZERO }
+            };
+            let mut fit = fit_spline(
+                &points,
+                tangent(i % 3 != 2, std::f64::consts::TAU * rnd()),
+                tangent(i % 3 != 1, std::f64::consts::TAU * rnd()),
+            );
+            if i % 8 == 7 && n > 3 {
+                // A closed fit without end tangents is periodic on both sides.
+                fit.flags.closed = true;
+                fit.begin_tangent = Vector3::ZERO;
+                fit.end_tangent = Vector3::ZERO;
+            }
+            handles.push(doc.add_entity(EntityType::Spline(fit)).unwrap());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sweep.dxf");
+        DxfWriter::new(&doc).write_to_file(&path).unwrap();
+        let reread = acadrust::DxfReader::from_file(&path).unwrap().read().unwrap();
+        let mut worst: f64 = 0.;
+        for h in handles {
+            let (EntityType::Spline(a), EntityType::Spline(b)) =
+                (doc.get_entity(h).unwrap(), reread.get_entity(h).unwrap())
+            else {
+                panic!()
+            };
+            assert!(!b.control_points.is_empty());
+            let ca = crate::curves::spline_controls(a, std::convert::identity).unwrap();
+            let cb = crate::curves::spline_controls(b, std::convert::identity).unwrap();
+            assert_eq!(ca.len(), cb.len());
+            let m = ca.iter().flatten().flat_map(|p| &p[..3]).fold(0f64, |m, v| m.max(v.abs()));
+            for (p, q) in ca.iter().flatten().zip(cb.iter().flatten()) {
+                for k in 0..3 {
+                    worst = worst.max((p[k] - q[k]).abs() / m);
+                }
+            }
+            assert!(same_payload(doc.get_entity(h).unwrap(), reread.get_entity(h).unwrap()));
+        }
+        eprintln!("worst relative solver difference: {worst:e} ({:.0} ULP)", worst / f64::EPSILON);
+        assert!(worst > 64. * f64::EPSILON, "the sweep must exceed the old ULP bound");
+        assert!(worst < SPLINE_SOLVE_REL, "{worst:e}");
+    }
+
+    #[test]
+    fn spline_shape_tolerates_solver_rounding_at_every_scale_but_not_a_changed_shape() {
+        let shape = [(0., 0.), (1., 3.), (3., 2.), (4., -1.), (6., 0.5)];
+        let mut refused = 0;
+        for scale in [1e-6, 1e-3, 1., 2.5e3, 1e6] {
+            for offset in [0., 1e3, 1e6] {
+                let points: Vec<_> = shape
+                    .iter()
+                    .map(|&(x, y)| Vector3::new(offset + x * scale, offset - y * scale, 0.))
+                    .collect();
+                let fit = fit_spline(&points, Vector3::new(0., 1., 0.), Vector3::new(-1., 0., 0.));
+                let exact = materialized(&fit);
+                assert!(same_spline_shape(&fit, &exact, std::convert::identity));
+                let m = magnitude(&exact);
+                // Independent solvers differ by hundreds of ULP of the
+                // coordinates' magnitude; 1e-13 is about 450 ULP of it.
+                let jitter = 1e-13 * m;
+                if m > 1. {
+                    assert!(!close(m, m + jitter), "jitter must exceed the 64-ULP bound");
+                }
+                let mut rounded = exact.clone();
+                for (k, p) in rounded.control_points.iter_mut().enumerate() {
+                    let sign = if k % 2 == 0 { 1. } else { -1. };
+                    p.x += sign * jitter;
+                    p.y -= sign * jitter;
+                }
+                assert!(
+                    same_spline_shape(&fit, &rounded, std::convert::identity),
+                    "scale {scale} offset {offset}"
+                );
+                // A one-millionth change of the curve's own size is a real edit,
+                // also for a micro curve and for a small curve far from origin.
+                // (A change below the coordinates' own resolution cannot be
+                // stored at all, so only representable edits are asserted.)
+                let edit = 1e-6 * 6. * scale;
+                if edit >= 10. * SPLINE_SOLVE_REL * m {
+                    let mut moved = exact.clone();
+                    moved.control_points[2].y += edit;
+                    assert!(
+                        !same_spline_shape(&fit, &moved, std::convert::identity),
+                        "scale {scale} offset {offset}"
+                    );
+                    refused += 1;
+                }
+                let mut nan = exact.clone();
+                nan.control_points[1].x = f64::NAN;
+                assert!(!same_spline_shape(&fit, &nan, std::convert::identity));
+            }
+        }
+        assert!(refused >= 9, "{refused}");
+    }
+
+    #[test]
+    fn transformed_fit_spline_compares_a_fresh_solve_by_shape() {
+        // MOVE/COPY: the guard solves the source and then places it, while the
+        // moved entity is solved at its new place. Both orders must agree.
+        let points: Vec<_> = [(0., 0.), (10., 30.), (40., 20.), (60., 50.), (80., 10.)]
+            .iter()
+            .map(|&(x, y)| Vector3::new(2500. + x, 2500. + y, 0.))
+            .collect();
+        let fit = fit_spline(&points, Vector3::new(0., 1., 0.), Vector3::new(-1., 0., 0.));
+        for delta in [Vector3::new(1e-7, -3e-7, 0.), Vector3::new(123456.789, -98765.4321, 0.)] {
+            let moved_fit = fit_spline(
+                &points.iter().map(|&p| p + delta).collect::<Vec<_>>(),
+                Vector3::new(0., 1., 0.),
+                Vector3::new(-1., 0., 0.),
+            );
+            assert!(same_spline_shape(&fit, &moved_fit, |p| p + delta));
+            assert!(same_spline_shape(&fit, &materialized(&moved_fit), |p| p + delta));
+            assert!(!same_spline_shape(&fit, &moved_fit, |p| p + delta + Vector3::new(1e-3, 0., 0.)));
+        }
     }
 
     fn check(doc: &CadDocument, actual: &CadDocument, name: &str) {
@@ -712,5 +1356,61 @@ mod tests {
         assert!(!same_common(&a, &b));
         b.linetype = "Continuous".into();
         assert!(!same_common(&a, &b));
+    }
+
+    #[test]
+    fn linetype_names_are_compared_without_letter_case() {
+        for (a, b) in [("BYBLOCK", "ByBlock"), ("CONTINUOUS", "Continuous"), ("BYLAYER", "")] {
+            assert!(same_linetype(a, b) && same_linetype(b, a), "{a} {b}");
+        }
+        for (a, b) in [("BYBLOCK", "BYLAYER"), ("CONTINUOUS", ""), ("DASHED", "DASHED2")] {
+            assert!(!same_linetype(a, b) && !same_linetype(b, a), "{a} {b}");
+        }
+        let (mut doc, _) = baseline();
+        let mut layer = acadrust::tables::Layer::new("WALL");
+        layer.line_type = "CONTINUOUS".into();
+        doc.layers.add(layer).unwrap();
+        let mut actual = doc.clone();
+        actual.layers.get_mut("WALL").unwrap().line_type = "Continuous".into();
+        assert_eq!(writeback_differences(&doc, &actual), Vec::<String>::new());
+        actual.layers.get_mut("WALL").unwrap().line_type = "DASHED".into();
+        assert_eq!(writeback_differences(&doc, &actual), ["layer_props(1)"]);
+    }
+
+    /// Only a text that is not aligned to the left of its baseline uses the second alignment point.
+    #[test]
+    fn an_alignment_point_may_be_lost_only_where_it_is_unused() {
+        let (p, q) = (Vector3::new(5., 50., 0.), Vector3::new(5., 51., 0.));
+        let text = |horizontal, vertical, point| {
+            let mut t = Text::with_value("A", p);
+            t.horizontal_alignment = horizontal;
+            t.vertical_alignment = vertical;
+            t.alignment_point = point;
+            EntityType::Text(t)
+        };
+        let (left, right) = (TextHorizontalAlignment::Left, TextHorizontalAlignment::Right);
+        let (baseline, top) = (TextVerticalAlignment::Baseline, TextVerticalAlignment::Top);
+        for (h, v, used) in [(left, baseline, false), (right, baseline, true), (left, top, true)] {
+            let (with, without) = (text(h, v, Some(p)), text(h, v, None));
+            assert_eq!(same_payload(&with, &without), !used, "{h:?} {v:?}");
+            assert_eq!(same_payload(&without, &with), !used, "{h:?} {v:?}");
+            assert!(!same_payload(&with, &text(h, v, Some(q))), "{h:?} {v:?}");
+        }
+
+        let attribute = |horizontal, vertical, point| {
+            let mut a = AttributeEntity::new("TAG".into(), "1".into());
+            a.horizontal_alignment = horizontal;
+            a.vertical_alignment = vertical;
+            a.alignment_point = point;
+            a
+        };
+        let (left, right) = (HorizontalAlignment::Left, HorizontalAlignment::Right);
+        let (baseline, top) = (VerticalAlignment::Baseline, VerticalAlignment::Top);
+        for (h, v, used) in [(left, baseline, false), (right, baseline, true), (left, top, true)] {
+            let (with, without) = (attribute(h, v, p), attribute(h, v, Vector3::ZERO));
+            assert_eq!(same_attribute(&with, &without), !used, "{h:?} {v:?}");
+            assert_eq!(same_attribute(&without, &with), !used, "{h:?} {v:?}");
+            assert!(!same_attribute(&with, &attribute(h, v, q)), "{h:?} {v:?}");
+        }
     }
 }
