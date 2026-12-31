@@ -213,7 +213,9 @@ fn append_placements(
             *at = cell.cell_origin;
             if mirrored {
                 *scale_x = -*scale_x;
-                *rotation_deg = (-*rotation_deg).rem_euclid(360.0);
+                // `rem_euclid` alone turns 0 into -0.0 and DWG noise such as
+                // 1e-14° into exactly 360.0; the row must stay in [0, 360).
+                *rotation_deg = cad_kernel::wrap_deg(-*rotation_deg);
             }
         }
         entities.push(row);
@@ -269,7 +271,7 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                     default_value: a.default_value.clone(),
                     at: [a.insertion_point.x, a.insertion_point.y],
                     height: a.height,
-                    rotation_deg: a.rotation.to_degrees().rem_euclid(360.0),
+                    rotation_deg: cad_kernel::wrap_deg(a.rotation.to_degrees()),
                     invisible: a.common.invisible || a.flags.invisible,
                 });
             }
@@ -333,8 +335,8 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                     layer,
                     center: [a.center.x, a.center.y],
                     radius: a.radius,
-                    start_deg: a.start_angle.to_degrees().rem_euclid(360.0),
-                    end_deg: a.end_angle.to_degrees().rem_euclid(360.0),
+                    start_deg: cad_kernel::wrap_deg(a.start_angle.to_degrees()),
+                    end_deg: cad_kernel::wrap_deg(a.end_angle.to_degrees()),
                 });
             }
             EntityType::Point(p) => {
@@ -351,7 +353,7 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                     at: [t.insertion_point.x, t.insertion_point.y],
                     value: t.value.clone(),
                     height: t.height,
-                    rotation_deg: t.rotation.to_degrees().rem_euclid(360.0),
+                    rotation_deg: cad_kernel::wrap_deg(t.rotation.to_degrees()),
                 });
             }
             EntityType::MText(m) => {
@@ -416,7 +418,7 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                         layer,
                         block: ins.block_name.clone(),
                         at: [ins.insert_point.x, ins.insert_point.y],
-                        rotation_deg: ins.rotation.to_degrees().rem_euclid(360.0),
+                        rotation_deg: cad_kernel::wrap_deg(ins.rotation.to_degrees()),
                         scale_x: ins.x_scale(),
                         scale_y: ins.y_scale(),
                         attributes,
@@ -651,6 +653,85 @@ mod tests {
         assert!((at[0] - 3.25).abs() < 1e-12 && (at[1] + 4.5).abs() < 1e-12, "{at:?}");
         assert!((rotation_deg - 30.0).abs() < 1e-9);
         assert_eq!((scale_x, scale_y), (1.5, 1.0));
+    }
+
+    /// The mirrored pose stays in `[0, 360)` with a positive zero: a -Z single INSERT at
+    /// rotation 0 (the usual mirrored copy) must not report `-0.0`, and DWG angle noise on
+    /// either side of 0 must not round up to a full turn of `360.0`.
+    #[test]
+    fn single_nested_insert_rotation_stays_in_one_half_open_turn() {
+        for sign in [1.0, -1.0] {
+            for rad in [0.0, -0.0, 1e-14_f64.to_radians(), -1e-17, -f64::MIN_POSITIVE] {
+                let mut ins = Insert::new("ARM", Vector3::new(3.0, 4.0, 0.0));
+                ins.normal = Vector3::new(0.0, 0.0, sign);
+                ins.rotation = rad;
+                let def = nested_grid(ins);
+                assert!(def.skipped_entity_types.is_empty());
+                let (at, rotation_deg, scale_x, _) = insert_pose(&def.entities[0]);
+                let what = format!("sign {sign}, {rad:e} rad -> {rotation_deg:e}");
+                assert!((0.0..360.0).contains(&rotation_deg) && rotation_deg.is_sign_positive(), "{what}");
+                if sign > 0.0 && rad > 0.0 {
+                    // A genuine positive hair on +Z is kept as is.
+                    assert!(rotation_deg > 0.0 && rotation_deg < 1e-12, "{what}");
+                } else {
+                    assert_eq!(rotation_deg.to_bits(), 0f64.to_bits(), "{what}");
+                }
+                assert_eq!(scale_x, sign);
+                assert!((at[0] - 3.0 * sign).abs() < 1e-9 && (at[1] - 4.0).abs() < 1e-9, "{at:?}");
+            }
+            // A real angle still mirrors to its WCS value.
+            let mut ins = Insert::new("ARM", Vector3::ZERO);
+            ins.normal = Vector3::new(0.0, 0.0, sign);
+            ins.rotation = 30_f64.to_radians();
+            let (_, rotation_deg, ..) = insert_pose(&nested_grid(ins).entities[0]);
+            let want = if sign > 0.0 { 30.0 } else { 330.0 };
+            assert!((rotation_deg - want).abs() < 1e-9, "sign {sign}: {rotation_deg}");
+        }
+    }
+
+    /// The other angles a block def exports share the same range: a tiny negative TEXT,
+    /// ATTDEF or ARC angle reads 0, never 360.
+    #[test]
+    fn block_def_angles_never_report_a_full_turn() {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("NOISY");
+        br.handle = doc.allocate_handle();
+        doc.block_records.add(br).unwrap();
+        let mut text = acadrust::Text::with_value("A".to_string(), Vector3::ZERO).with_height(2.0);
+        text.rotation = -1e-17;
+        let mut attdef = acadrust::entities::AttributeDefinition::new("TAG".into(), "TAG".into(), "A".into());
+        attdef.rotation = -1e-17;
+        let mut arc = acadrust::entities::Arc::new();
+        arc.radius = 5.0;
+        arc.start_angle = -1e-17;
+        arc.end_angle = std::f64::consts::FRAC_PI_2;
+        let mut handles = Vec::new();
+        for ent in [EntityType::Text(text), EntityType::AttributeDefinition(attdef), EntityType::Arc(arc)] {
+            handles.push(doc.add_entity(ent).unwrap());
+        }
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|h| !handles.contains(h));
+        }
+        doc.block_records.get_mut("NOISY").unwrap().entity_handles.extend(handles);
+        let def = extract_referenced_block_definitions(&doc, &["NOISY".into()]).pop().unwrap();
+        let zero = |deg: f64| deg.to_bits() == 0f64.to_bits();
+        assert!(zero(def.attdefs[0].rotation_deg), "{}", def.attdefs[0].rotation_deg);
+        let mut seen = 0;
+        for e in &def.entities {
+            match e {
+                BlockEntityOut::Text { rotation_deg, .. } => {
+                    assert!(zero(*rotation_deg), "text {rotation_deg}");
+                    seen += 1;
+                }
+                BlockEntityOut::Arc { start_deg, end_deg, .. } => {
+                    assert!(zero(*start_deg), "arc start {start_deg}");
+                    assert!((end_deg - 90.0).abs() < 1e-9, "arc end {end_deg}");
+                    seen += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(seen, 2);
     }
 
     /// A pose the planar replay cannot express is reported, not exported at the raw OCS

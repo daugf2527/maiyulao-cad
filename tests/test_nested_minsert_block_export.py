@@ -6,6 +6,7 @@ list. Replaying a distinct-tag grid rebuilds every cell; replaying a repeated-ta
 refused instead of silently collapsing the list into one value per tag.
 """
 import json
+import math
 import subprocess
 
 import common
@@ -96,12 +97,12 @@ def test_repeated_tag_minsert_cells_keep_every_attrib_and_replay_refuses_collaps
     assert not (tmp_path / "rep_rebuilt.dwg").exists()
 
 
-def extruded_drawing(path, extrusion, columns):
+def extruded_drawing(path, extrusion, columns, rotation=30):
     doc = ezdxf.new("R2018")
     doc.blocks.new("ARM").add_line((0, 0), (10, 0))
     pair = doc.blocks.new("PAIR")
     ref = pair.add_blockref("ARM", (50, 60), dxfattribs={
-        "extrusion": extrusion, "rotation": 30, "xscale": 2, "yscale": 3})
+        "extrusion": extrusion, "rotation": rotation, "xscale": 2, "yscale": 3})
     if columns > 1:
         ref.grid(size=(1, columns), spacing=(40, 50))
     doc.modelspace().add_blockref("PAIR", (0, 0))
@@ -122,6 +123,21 @@ def test_single_nested_insert_takes_the_same_wcs_pose_as_a_grid_cell(tmp_path, s
     assert single[0]["rotation_deg"] == pytest.approx((30 * sign) % 360)
     for key in ("at", "scale_x", "scale_y", "rotation_deg"):
         assert single[0][key] == pytest.approx(cells[0][key]), key
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("rotation", [0, -1e-15, 1e-14])
+def test_single_nested_insert_rotation_stays_in_one_half_open_turn(tmp_path, sign, rotation):
+    """A mirrored copy at rotation 0 must not report -0.0, nor DWG noise a full turn of 360."""
+    _, blocks = export(extruded_drawing(tmp_path / "r.dxf", (0, 0, sign), 1, rotation))
+    [row] = [e for e in blocks["PAIR"]["entities"] if e["type"] == "insert"]
+    deg = row["rotation_deg"]
+    assert 0.0 <= deg < 360.0 and math.copysign(1.0, deg) == 1.0, deg
+    if sign > 0 and rotation > 0:
+        assert 0.0 < deg < 1e-12, deg
+    else:
+        assert deg == 0.0, deg
+    assert row["scale_x"] == pytest.approx(2 * sign)
 
 
 def test_tilted_single_nested_insert_is_reported_not_exported_at_its_ocs_pose(tmp_path):
