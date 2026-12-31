@@ -217,7 +217,8 @@ fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVo
         let vote = if r.fragment {
             None
         } else if r.left == "1" {
-            preferred(&*r.right)
+            let right: &str = &r.right;
+            preferred(right)
         } else if allow_enlargement {
             preferred(r.left).map(f64::recip)
         } else {
