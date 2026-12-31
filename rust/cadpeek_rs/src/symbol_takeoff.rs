@@ -83,6 +83,7 @@ fn compute_bbox(segs: &[Seg2], circs: &[Circ2]) -> Option<[f64; 4]> {
 fn estimate_scene_diag_and_unit_to_mm(
     scene: &NormalizedScene,
     SymbolTakeoffContext { pack, units }: SymbolTakeoffContext<'_>,
+    degradation: &mut cad_kernel::DegradationMeta,
 ) -> (f64, f64, bool) {
     let mut x0 = f64::INFINITY;
     let mut y0 = f64::INFINITY;
@@ -124,10 +125,13 @@ fn estimate_scene_diag_and_unit_to_mm(
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
         scene.host_scale_evidence(None, false);
-    let (resolved_to_m, _cal, _src, reason, emit_conflict) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            units.to_m.or(context_to_m),
-            units.scale,
+    let (resolved, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+        units.to_m,
+        context_to_m,
+        units.scale,
+        |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            unit,
+            scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -135,8 +139,12 @@ fn estimate_scene_diag_and_unit_to_mm(
             &local_dim_samples,
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
-        );
-
+        ),
+    );
+    let (resolved_to_m, _, _, reason, emit_conflict) = resolved;
+    if context_conflict {
+        degradation.push(crate::scene_ir::UNIT_CONTEXT_CONFLICT);
+    }
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
         return (sheet_diag, m * 1000.0 * units.scale.unwrap_or(1.0), false);
     }
@@ -911,14 +919,14 @@ pub fn extract_exploded_symbols_from_scene(
         Some(layers.iter().map(|s| s.to_ascii_lowercase()).collect())
     };
     let index = SceneGeomIndex::from_scene(scene, layer_filter.as_ref());
-    let (sheet_diag, unit_to_mm, unit_inferred) = estimate_scene_diag_and_unit_to_mm(scene, ctx);
+    let mut degradation = cad_kernel::DegradationMeta::default();
+    let (sheet_diag, unit_to_mm, unit_inferred) =
+        estimate_scene_diag_and_unit_to_mm(scene, ctx, &mut degradation);
     let mm_to_unit = 1.0 / unit_to_mm.max(1e-9);
     let min_symbol_cad = (rules.min_symbol_mm * mm_to_unit).max(1e-3);
     let max_symbol_cad = (rules.max_symbol_mm * mm_to_unit)
         .min(sheet_diag * 0.25)
         .max(min_symbol_cad * 2.0);
-
-    let mut degradation = cad_kernel::DegradationMeta::default();
 
     // Pass 1: Extract graphic legend templates purely structurally (0 lexicons)
     let mut legend_templates: Vec<LegendTemplate> = Vec::new();

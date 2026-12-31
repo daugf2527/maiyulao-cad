@@ -1539,6 +1539,13 @@ pub(super) fn call_measure_in_process(
         .and_then(|o| o.get("include_occluded"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let decision = crate::command_dispatch::unit_prior::UnitScope {
+        file: path,
+        layout,
+        auto_rotate,
+        bounds: bbox,
+        include_occluded,
+    }.decide(eff_unit.as_deref(), unit_from_context, false).map_err(String::from)?;
     if loops_mode {
         let min_area = opts
             .and_then(|o| o.get("min_area"))
@@ -1557,16 +1564,14 @@ pub(super) fn call_measure_in_process(
             min_area,
             include_vertices,
             cursor.limit,
-            eff_unit.as_deref(),
+            decision.unit,
             eff_scale,
             include_nonplot,
             gap_tol,
             include_occluded,
         )?;
-        crate::command_dispatch::apply_measure_context_verified_to_loops(
-            &mut out,
-            unit_from_context,
-        );
+        decision.report(&mut out.degraded, &mut out.degraded_reasons);
+        crate::command_dispatch::apply_measure_context_verified_to_loops(&mut out, unit_from_context);
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -1576,12 +1581,13 @@ pub(super) fn call_measure_in_process(
         auto_rotate,
         layer_csv.as_deref(),
         bbox.map(|[a, b, c, d]| (a, b, c, d)),
-        eff_unit.as_deref(),
+        decision.unit,
         eff_scale,
         include_nonplot,
         gap_tol,
         include_occluded,
     )?;
+    decision.report(&mut out.degraded, &mut out.degraded_reasons);
     crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
     serde_json::to_value(out).map_err(|e| e.to_string())
 }

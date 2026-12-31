@@ -69,6 +69,7 @@ use crate::{
 
 pub mod query;
 pub mod measure;
+pub(crate) mod unit_prior;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
 pub trait JsonOutput: Sized {
@@ -852,31 +853,42 @@ pub struct MeasureFinalizeOpts<'a> {
     pub save_context: bool,
 }
 
-/// Mark a typed [`StatsOutput`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
-pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
-    if !unit_from_context {
+/// Only a unit actually used for the measurement can verify an area. Keep an
+/// unavailable area unavailable even when there is also a project-unit conflict.
+fn apply_unit_provenance(
+    from_context: bool,
+    reasons: &[String],
+    area: Option<f64>,
+    source: &mut String,
+    confidence: &mut String,
+) {
+    if !from_context {
         return;
     }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
+    let conflict = reasons.iter().any(|r| r == crate::scene_ir::UNIT_CONTEXT_CONFLICT);
+    if !conflict {
+        *source = "context_verified".into();
+    }
+    if area.is_some() {
+        *confidence = if conflict { "conflicted" } else { cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED }.into();
     }
 }
 
-/// Mark a typed [`ClosedLoopsResult`] with `units_source = "context_verified"` (and confidence)
-/// before serialization when physical units came from `ProjectContext`.
+pub fn apply_measure_context_verified_to_stats(res: &mut StatsOutput, unit_from_context: bool) {
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
+}
+
 pub fn apply_measure_context_verified_to_loops(
     res: &mut ClosedLoopsResult,
     unit_from_context: bool,
 ) {
-    if !unit_from_context {
-        return;
-    }
-    res.units_source = "context_verified".to_string();
-    if res.total_net_area_m2.is_some() {
-        res.area_m2_confidence = cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED.to_string();
-    }
+    apply_unit_provenance(
+        unit_from_context, &res.degraded_reasons, res.total_net_area_m2,
+        &mut res.units_source, &mut res.area_m2_confidence,
+    );
 }
 
 /// Build strongly-typed [`MeasureNativeEnrichments`] and [`ContextEnvelope`] for `measure`
@@ -1390,18 +1402,26 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     }
     let (eff_unit, eff_scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(opts.unit, opts.scale, &pack);
+    let decision = unit_prior::UnitScope {
+        file: opts.path,
+        layout: opts.layout,
+        auto_rotate: opts.auto_rotate,
+        bounds: opts.region_bbox.map(Into::into),
+        include_occluded: opts.include_occluded,
+    }.decide(eff_unit, unit_from_context, false)?;
     let mut res = stats_impl_with_all_opts(
         opts.path,
         opts.layout,
         opts.auto_rotate,
         opts.layer_filter,
         opts.region_bbox,
-        eff_unit,
+        decision.unit,
         eff_scale,
         opts.include_nonplot_layers,
         opts.gap_tol,
         opts.include_occluded,
     )?;
+    decision.report(&mut res.degraded, &mut res.degraded_reasons);
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
     let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
@@ -1410,7 +1430,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         unit_name: Some(&res.units.name),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
-        unit_from_context,
+        unit_from_context: decision.from_context,
         source_file: source_file.as_deref(),
         pack: &pack,
         save_context: false,
@@ -3138,6 +3158,23 @@ pub struct LayoutMeasureRequest<'a> {
     pub skip_closed_loops: bool,
 }
 
+impl<'a> LayoutMeasureRequest<'a> {
+    fn decide_unit(
+        &self,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+        lengths_only: bool,
+    ) -> Result<unit_prior::UnitDecision<'a>, CadError> {
+        unit_prior::UnitScope {
+            file: self.file,
+            layout,
+            auto_rotate: self.auto_rotate,
+            bounds: bbox.map(Into::into),
+            include_occluded: self.include_occluded,
+        }.decide(self.unit, self.unit_from_context, lengths_only)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 enum LayoutMeasurement {
@@ -3152,26 +3189,38 @@ impl MultiLayoutMeasureAggregator {
         layout: &str,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<impl Serialize + use<>, CadError> {
+        Ok(self.measure_layout_with_source(req, layout, bbox)?.0)
+    }
+
+    fn measure_layout_with_source(
+        &mut self,
+        req: &LayoutMeasureRequest<'_>,
+        layout: &str,
+        bbox: Option<(f64, f64, f64, f64)>,
+    ) -> Result<(impl Serialize + use<>, bool), CadError> {
+        let decision = req.decide_unit(layout, bbox, false)?;
         let result = if self.is_loops_mode {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
                 bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                req.min_area, req.include_vertices, req.limit, req.unit, req.scale,
+                req.min_area, req.include_vertices, req.limit, decision.unit, req.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_loops(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, None);
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
-                req.file, layout, req.auto_rotate, req.layer_csv, bbox, req.unit, req.scale,
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, decision.unit, req.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_stats(&mut res, req.unit_from_context);
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
             LayoutMeasurement::Stats(res)
         };
-        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
+        Ok((TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra), decision.from_context))
     }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {

@@ -36,6 +36,34 @@ pub fn loop_area_unavailable_reason(reasons: &[String], existing: Option<String>
     }
 }
 
+pub const UNIT_CONTEXT_CONFLICT: &str = "unit_context_conflicts_with_calibration";
+
+/// Compare linear conversions using the same 2% band as the unit-note checks.
+/// Only an independently resolved scale is evidence against a saved unit.
+pub fn context_unit_conflicts(saved: f64, calibrated: Option<f64>) -> bool {
+    const BAND: f64 = 0.02;
+    calibrated.is_some_and(|m| {
+        m.is_finite() && m > 0.0 && !(m * (1.0 - BAND)..=m * (1.0 + BAND)).contains(&saved)
+    })
+}
+
+/// Keep caller-specified units authoritative. A project default is only a prior:
+/// test the unscaled drawing first, before applying a manual scale guard.
+pub fn resolve_with_unit_context(
+    explicit: Option<f64>,
+    context: Option<f64>,
+    scale: Option<f64>,
+    resolve: impl Fn(Option<f64>, Option<f64>) -> crate::scale_metrics::ScaleResolution,
+) -> (crate::scale_metrics::ScaleResolution, bool) {
+    if let (None, Some(saved)) = (explicit, context) {
+        let baseline = resolve(None, None);
+        if context_unit_conflicts(saved, baseline.0) {
+            return (if scale.is_none() { baseline } else { resolve(None, scale) }, true);
+        }
+    }
+    (resolve(explicit.or(context), scale), false)
+}
+
 impl NormalizedScene {
     /// A drawing-wide unit note may be outside the selected layer or window.
     /// Only a note from the host can describe the host's insertion units.

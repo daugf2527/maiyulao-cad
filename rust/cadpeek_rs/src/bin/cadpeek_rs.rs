@@ -3062,11 +3062,15 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 print!("{}", body.human_summary);
             } else {
                 if loops {
-                    execute_loops_cmd(&request.loops(bb), false)?;
+                    let mut req = request.loops(bb);
+                    req.unit = request.unit_for_region(&region)?;
+                    execute_loops_cmd(&req, false)?;
                 } else if instances {
                     print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    execute_stats_cmd(&request.stats(bb), false)?;
+                    let mut req = request.stats(bb);
+                    req.unit = request.unit_for_region(&region)?;
+                    execute_stats_cmd(&req, false)?;
                 }
                 persist()?;
             }

@@ -64,6 +64,11 @@ impl<'a> MeasureRequest<'a> {
         })
     }
 
+    /// The text CLI shares the JSON path's unit policy before exporting or printing areas.
+    pub fn unit_for_region(&self, region: &MeasureRegion<'_>) -> Result<Option<&'a str>, CadError> {
+        Ok(self.options.decide_unit(region.layout, region.bbox, false)?.unit)
+    }
+
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
         let o = &self.options;
         LoopsRequest {
@@ -177,20 +182,27 @@ impl<'a> MeasureRequest<'a> {
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if let Some(mode) = self.only {
-            let result = crate::measure_only_typed(
+            // Block counts and raw layer areas have no physical conversion.
+            let decision = if mode == "lengths" {
+                o.decide_unit(region.layout, bbox, true)?
+            } else {
+                super::unit_prior::UnitDecision::unchanged(o.unit, o.unit_from_context)
+            };
+            let mut result = crate::measure_only_typed(
                 o.file,
                 self.flags.layout,
                 &crate::measure_search::MeasureOnlyOpts {
                     auto_rotate: o.auto_rotate,
                     layers: o.layers,
                     bbox,
-                    unit: o.unit,
+                    unit: decision.unit,
                     scale: o.scale,
                     include_nonplot_layers: o.include_nonplot_layers,
                     include_occluded: o.include_occluded,
                     only: mode,
                 },
             )?;
+            decision.report(&mut result.degraded, &mut result.degraded_reasons);
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
             let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths")?;
@@ -198,7 +210,7 @@ impl<'a> MeasureRequest<'a> {
             return output.write(
                 "measure_only result",
                 &TypedAgentEnvelope::with_doc_id(&value, doc_id.as_deref(), Chain2 { a, b })
-                    .with_context_verified(o.unit_from_context),
+                    .with_context_verified(decision.from_context),
             );
         }
         if self.flags.instances && !self.flags.loops {
@@ -215,8 +227,10 @@ impl<'a> MeasureRequest<'a> {
                 &ResponseEnvelope::with_snapshot(id(), result.snapshot_version.clone(), body, context),
             );
         }
+        let decision = o.decide_unit(region.layout, bbox, false)?;
         if self.flags.loops {
-            let mut res = execute_loops(&self.loops(bbox))?;
+            let mut res = execute_loops(&LoopsRequest { unit: decision.unit, ..self.loops(bbox) })?;
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
             let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
             let c = self.faces(&res.active_layout, face_bounds)?;
@@ -228,7 +242,8 @@ impl<'a> MeasureRequest<'a> {
                 !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
             );
         }
-        let mut res = execute_stats(&self.stats(bbox))?;
+        let mut res = execute_stats(&StatsRequest { unit: decision.unit, ..self.stats(bbox) })?;
+        decision.report(&mut res.degraded, &mut res.degraded_reasons);
         apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
         let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
         let c = self.faces(&res.active_layout, face_bounds)?;
@@ -260,8 +275,13 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
+        // Per-layout calls always see the original prior. The summary can only
+        // claim context verification if every layout actually used that prior.
+        let mut o = LayoutMeasureRequest { ..self.options };
         for layout in layouts {
-            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
+            let (row, from_context) = agg.measure_layout_with_source(&self.options, layout, bounds(layout)?)?;
+            o.unit_from_context &= from_context;
+            data.push(row);
         }
         let (native, context) = finalize_measure_enrichments(&self.finalize)?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));

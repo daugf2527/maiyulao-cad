@@ -361,7 +361,7 @@ fn collect_quantities<'a>(
 }
 
 /// Resolve the physical unit separately from the reported Model-space lengths.
-fn resolve_length_units(
+pub(crate) fn resolve_length_units(
     scene: &scene_ir::NormalizedScene,
     bounds: Option<[f64; 4]>,
     explicit_to_m: Option<f64>,
