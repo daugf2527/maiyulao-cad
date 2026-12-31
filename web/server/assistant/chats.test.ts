@@ -97,7 +97,7 @@ test('Claude Code starts sealed, and the question and the key are not in its arg
   assert.equal(after('--tools'), '')
   assert.equal(after('--setting-sources'), '')
   assert.equal(after('--permission-mode'), 'dontAsk')
-  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask,mcp__drawing__ask_person')
+  assert.equal(after('--allowedTools'), 'mcp__drawing__look,mcp__drawing__ask,mcp__drawing__show,mcp__drawing__ask_person')
   for (const flag of ['--strict-mcp-config', '--disable-slash-commands', '--no-chrome']) assert.ok(args.includes(flag), flag)
   assert.equal(attachments, '1')
   assert.ok(!env.includes('ANTHROPIC_API_KEY'))
@@ -222,6 +222,21 @@ const found = (count: number) => results().slice(-count).map(({ content }) => {
   return { drawing, files: files.length }
 })
 const GOOD = { drawing: '0\nEOF\n', files: 1 }
+
+test('show tells the page the place, in this version of the drawing, and the AI what was not found', async () => {
+  const doc = await openPlan()
+  const events = await ask(doc, randomUUID(), 'USE show `{"title":"The wall","handles":["A1","EE"]}` USE show `{"title":"Nothing","handles":["EE"]}`')
+  assert.deepEqual(events.filter(({ type }) => type.startsWith('step')), [
+    { type: 'step', step: { id: 1, tool: 'show', title: 'The wall' } },
+    { type: 'step-end', id: 1, failed: false, shown: { docId: doc, layout: 'Model', box: [0, 0, 5, 0], handles: ['A1'], count: 1, missing: 1 } },
+    { type: 'step', step: { id: 2, tool: 'show', title: 'Nothing' } },
+    { type: 'step-end', id: 2, failed: true },
+  ])
+  const [found, lost] = results().slice(-2)
+  assert.deepEqual(JSON.parse(found!.content[0]!.text), { area: [0, 0, 5, 0], objects: 1, notFound: ['EE'], notFoundCount: 1 })
+  assert.equal(lost!.isError, true)
+  assert.match(lost!.content[0]!.text, /None of these handles/)
+})
 
 test('every script gets the drawing as it is, whatever the one before did to it', async () => {
   for (const harm of ['OVERWRITE', 'DELETE', 'RENAME', 'LINK', 'FOLDER', 'EXTRA', 'OVERWRITE CRASH', 'DELETE CRASH']) {
