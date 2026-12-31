@@ -598,10 +598,33 @@ fn is_alternate_unit_segment(s: &str) -> bool {
         return true;
     }
     let s = s.strip_prefix(['+', '-']).unwrap_or(s);
-    let bare = s.replacen(',', ".", 1).parse::<f64>().is_ok_and(f64::is_finite);
-    bare
+    is_bare_alternate_number(s)
         || parse_metric_length_to_mm(s).is_some()
         || parse_imperial_feet_inches_to_inches(s).is_some()
+}
+
+/// A bare DIMALT number: a decimal with DIMDSEP `.` or `,`, or the same value
+/// written with digit grouping (`30,480.0`, `30.480,0`). Grouping is accepted
+/// only in strict three-digit groups so `1,2,3` or `30,48.0` stay notes.
+fn is_bare_alternate_number(s: &str) -> bool {
+    let finite = |t: &str| t.parse::<f64>().is_ok_and(f64::is_finite);
+    if finite(s) || finite(&s.replacen(',', ".", 1)) {
+        return true;
+    }
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    [(',', '.'), ('.', ',')].into_iter().any(|(group, decimal)| {
+        let (int, frac) = match s.split_once(decimal) {
+            Some((int, frac)) => (int, Some(frac)),
+            None => (s, None),
+        };
+        let mut groups = int.split(group);
+        let lead_ok = groups.next().is_some_and(|g| digits(g) && g.len() <= 3);
+        let rest: Vec<&str> = groups.collect();
+        lead_ok
+            && !rest.is_empty()
+            && rest.iter().all(|&g| g.len() == 3 && digits(g))
+            && frac.is_none_or(digits)
+    })
 }
 
 // DIMALT appends a conversion to the displayed measurement. Keep the
@@ -3671,6 +3694,12 @@ mod tests {
             (r#"9'-0" [2743,0]"#, 108.0),
             (r#"0'-6" [.15 m]"#, 6.0),
             (r#"8'-8"\X+2642mm"#, 104.0),
+            // DIMALT conversion written with digit grouping.
+            (r#"100'-0" [30,480.0]"#, 1200.0),
+            (r#"100'-0" [30.480,0]"#, 1200.0),
+            (r#"100'-0"\P30,480"#, 1200.0),
+            // DIMDSEP `,` with the leading zero suppressed (DIMZIN).
+            (r#"0'-6" [,152]"#, 6.0),
         ] {
             assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
         }
@@ -3689,6 +3718,10 @@ mod tests {
             r#"9'-0" [.]"#,
             r#"9'-0" [-]"#,
             r#"9'-0" [1/2]"#,
+            // Malformed grouping is not a conversion.
+            r#"9'-0" [1,2,3]"#,
+            r#"9'-0" [30,48.0]"#,
+            r#"9'-0" [30,480,0.5.1]"#,
         ] {
             assert_eq!(primary_dimension_text(note), note);
         }

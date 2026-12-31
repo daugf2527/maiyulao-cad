@@ -1490,7 +1490,11 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        let Some(cap) = crate::topology::parse_first_number(&d.shown) else {
+        // Same reader as the model-space calibration: imperial feet-inches and
+        // DIMALT dual-unit text resolve to the primary value, not its first digit.
+        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(&d.shown)
+            .or_else(|| crate::topology::parse_first_number(&d.shown))
+        else {
             continue;
         };
         if !cap.is_finite() || cap <= 0.0 {
@@ -6372,6 +6376,32 @@ mod tests {
         let symbol = [0.0, 0.0, 1e-7, 1e-7];
         let area = 1e-7 * 1e-7;
         assert_eq!(crate::symbol_match::bbox_iou(symbol, symbol), area / (2e-9 - area));
+    }
+
+    #[test]
+    fn subview_scale_reads_imperial_and_dual_unit_dimension_text() {
+        let dim = |shown: &str, measured: f64| DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..DimItem::default()
+        };
+        // 1:1 imperial details: the primary value, not the first digit or the
+        // DIMALT conversion, decides the scale.
+        let imperial = [
+            dim(r#"9'-0" [2743]"#, 108.0),
+            dim(r#"8'-8"\P[2642]"#, 104.0),
+            dim(r#"0'-4""#, 4.0),
+        ];
+        let refs: Vec<&DimItem> = imperial.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        // A 1:50 metric detail keeps reading the plain number.
+        let metric = [dim("2000", 40.0), dim("1500", 30.0), dim("%%c20", 0.4)];
+        let refs: Vec<&DimItem> = metric.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(50.0));
+        // A digit-led note is not split, so it still reads its leading number.
+        let note = [dim(r#"9'-0" [2 PLACES]"#, 108.0)];
+        let refs: Vec<&DimItem> = note.iter().collect();
+        assert_ne!(infer_subview_scale(&refs), Some(1.0));
     }
 
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {

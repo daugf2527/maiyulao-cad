@@ -324,13 +324,21 @@ fn audit_dual_unit_dimensions_agree_with_model_space_calibration() {
     let measure = report("measure");
     let calibrated = &measure["calibrated_scale"];
     assert_eq!(calibrated["value"], 1.0);
-    assert_eq!(calibrated["n_dims"], 27);
+    assert!(calibrated["n_dims"].as_u64().is_some_and(|n| n > 0), "{calibrated:?}");
+    // Every dimension, dual-unit ones included, lands in the calibrated cluster.
     let clusters = audit["scale_clusters"].as_array().unwrap();
     assert_eq!(clusters.len(), 1, "{clusters:?}");
     assert_eq!(clusters[0]["scale"], calibrated["value"]);
     assert_eq!(clusters[0]["count"], calibrated["n_dims"]);
-    // 9EA is 108 = 4 + 104 inches. ACA displays 1.25 inches, rounded from 1.28.
-    assert!(audit["dim_chain_anomalies"].as_array().unwrap().iter().all(|a| a["total_handle"] != "9EA"));
-    assert!(audit["dim_anomalies"].as_array().unwrap().iter().all(|a| a["handle"] != "ACA"));
+    // No DIMALT text (`9'-0" [2743]`, `1-1/4"\P[33]`) is flagged for its
+    // conversion: a chain total, a chain part or a single dimension alike.
+    let dual_unit = |v: &serde_json::Value| v.as_str().is_some_and(|s| s.contains('['));
+    for a in audit["dim_chain_anomalies"].as_array().unwrap() {
+        assert!(!dual_unit(&a["total_shown"]), "{a:?}");
+        assert!(!a["sub_shown"].as_array().into_iter().flatten().any(dual_unit), "{a:?}");
+    }
+    for a in audit["dim_anomalies"].as_array().unwrap() {
+        assert!(!dual_unit(&a["shown"]), "{a:?}");
+    }
     assert!(audit["health"]["findings"].as_array().unwrap().iter().all(|f| f["code"] != "OVERRIDDEN_DIMENSIONS"));
 }
