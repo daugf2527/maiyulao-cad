@@ -38,11 +38,22 @@ def measure(path, *args):
     return json.loads(proc.stdout)
 
 
+# Every measure entry that resolves a scale must feed it to the base_unit question.
+MODES = [
+    (),
+    ("--loops",),
+    ("--rooms",),
+    ("--only", "lengths"),
+    ("--symbols",),
+    ("--layout", "all"),
+]
+
+
 def question_ids(out):
     return [q["id"] for q in (out.get("elicitation") or {}).get("questions", [])]
 
 
-@pytest.mark.parametrize("mode", [(), ("--loops",), ("--rooms",), ("--layout", "all")])
+@pytest.mark.parametrize("mode", MODES)
 def test_calibrated_unitless_drawing_is_not_asked_for_base_unit(mode):
     out = measure(CALIBRATED, *mode)
     assert "base_unit" not in question_ids(out), out.get("elicitation")
@@ -55,7 +66,7 @@ def test_calibrated_unitless_area_stays_verified():
     assert out["total_net_area_m2"] == pytest.approx(24.0, rel=1e-9)
 
 
-@pytest.mark.parametrize("mode", [(), ("--loops",), ("--rooms",), ("--layout", "all")])
+@pytest.mark.parametrize("mode", MODES)
 def test_uncalibrated_unitless_drawing_is_still_asked_for_base_unit(mode):
     out = measure(UNCALIBRATED, *mode)
     assert "base_unit" in question_ids(out), out.get("elicitation")

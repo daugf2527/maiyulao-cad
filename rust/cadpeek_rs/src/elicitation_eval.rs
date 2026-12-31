@@ -222,7 +222,7 @@ fn calibrated_unit_label(m_per_unit: f64) -> Option<String> {
         return None;
     }
     let m = crate::round_sig12(m_per_unit);
-    let unit = ["mm", "cm", "m", "inch", "foot"].into_iter().find(|u| {
+    let unit = cad_plugin_api::CANONICAL_LENGTH_UNITS.into_iter().find(|u| {
         cad_plugin_api::unit_conversion_for(u, "")
             .is_some_and(|c| crate::round_sig12(c.len_to_m) == m)
     });

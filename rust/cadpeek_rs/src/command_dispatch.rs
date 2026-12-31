@@ -2821,6 +2821,9 @@ pub fn execute_measure_symbols(
         total_field_instances: rep.total_field_instances,
         total_legend_excluded: rep.total_legend_excluded,
         symbols: rep.symbols,
+        calibrated_m_per_unit: (!rep.unit_inferred)
+            .then_some(rep.unit_to_mm / 1000.0)
+            .filter(|m| m.is_finite() && *m > 0.0),
         degraded,
         degraded_reasons,
         degraded_hints,

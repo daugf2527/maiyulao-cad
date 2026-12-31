@@ -1164,6 +1164,9 @@ pub struct MeasureSymbolsBody {
     pub total_field_instances: usize,
     pub total_legend_excluded: usize,
     pub symbols: Vec<crate::symbol_takeoff::ExplodedSymbolGroup>,
+    /// Metres per CAD unit the symbol takeoff calibrated (`None` when it inferred the unit).
+    #[serde(skip)]
+    pub calibrated_m_per_unit: Option<f64>,
     pub degraded: bool,
     pub degraded_reasons: Vec<String>,
     pub degraded_hints: Vec<Value>,

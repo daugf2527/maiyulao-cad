@@ -167,7 +167,7 @@ impl<'a> MeasureRequest<'a> {
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, None, true)?;
+            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
@@ -194,7 +194,13 @@ impl<'a> MeasureRequest<'a> {
             )?;
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), None, mode == "lengths")?;
+            let m_per_unit = match &result.detail {
+                crate::measure_search::MeasureOnlyDetail::Lengths { meters_per_scaled_unit, .. } => {
+                    *meters_per_scaled_unit
+                }
+                _ => None,
+            };
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), m_per_unit, mode == "lengths")?;
             let doc_id = id();
             return output.write(
                 "measure_only result",
