@@ -917,7 +917,7 @@ pub fn extract_protocol_title_block(
         // 1. Relational join: INSERT.attributes JOIN BlockRecord.ATTDEF
         for att in &ins.attributes {
             let layer = cad_kernel::effective_child_layer(&att.common.layer, &ins.common.layer, 1);
-            if att.flags.invisible || att.common.invisible
+            if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility)
                 || layer_states.get(&layer.to_ascii_lowercase()).is_some_and(|s| !s.visible) {
                 continue;
             }
@@ -2348,7 +2348,7 @@ pub(crate) fn extract_pslg_title_block_with_aliases(
                             f64::NEG_INFINITY,
                             f64::NEG_INFINITY,
                         );
-                        for v in &p2.vertices {
+                        for v in cad_kernel::entity_geom::polyline::polyline2d_curve(p2).iter() {
                             let w = Mat4::IDENTITY.apply_ocs_xy(
                                 p2.normal,
                                 v.location.x,
