@@ -1470,12 +1470,16 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
+/// `text_only` (labels-json) pre-filter. It must admit every entity `emit_placed_entity` can turn
+/// into a label, or labels-json silently drops text a full render draws (#1286); whether an ATTDEF
+/// actually emits is still decided by `attdef_value` (constant / visible).
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
         EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_)
             | EntityType::Dimension(_)
             | EntityType::Table(_)
             | EntityType::MultiLeader(_)
@@ -8298,6 +8302,7 @@ mod tests {
     }
 
     mod proxy_labels;
+    mod attdef_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
