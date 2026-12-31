@@ -4743,28 +4743,55 @@ impl<'a> RichBuildCtx<'a> {
                             if mat.a * mat.d - mat.b * mat.c < 0.0 {
                                 align_y = 1.0 - align_y;
                             }
-                            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                                crate::rich_ir::PositionedTextData {
-                                    text: ex.text,
-                                    anchor_world,
-                                    height_world: ex.text_height,
-                                    width_factor: 0.78,
-                                    rotation_rad: turned,
-                                    align_x: align_x as f32,
-                                    align_y: align_y as f32,
-                                    underlined: false,
-                                    primary_font: String::new(),
-                                    big_font: String::new(),
-                                    etype: "MULTILEADER",
-                                    handle: handle_hex(),
-                                    is_label: true,
-                                    label_group: None,
-                                    group_full_text: None,
-                                    group_anchor_world: None,
-                                    style: style_id,
-                                    clip_id,
-                                },
-                            )));
+                            // Every backend draws a PositionedText as one line, so each line of
+                            // the note gets its own. They step down the text's up axis by the
+                            // pitch the query box counts, and the stored point keeps its place
+                            // on the whole block, as it does on a single line (#1353).
+                            let lines: Vec<&str> = ex.text.lines().collect();
+                            let offsets = cad_kernel::entity_geom::leader::leader_text_line_offsets(
+                                align_y,
+                                lines.len(),
+                            );
+                            let h = ex.text_height.abs();
+                            let (up_x, up_y) = (-turned.sin(), turned.cos());
+                            let drawn = lines.iter().filter(|l| !l.trim().is_empty()).count();
+                            let grp = (drawn > 1).then(|| {
+                                self.next_label_group = self.next_label_group.wrapping_add(1);
+                                self.next_label_group
+                            });
+                            let mut head = grp.is_some();
+                            for (line, off) in lines.iter().zip(offsets) {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let up = off * h;
+                                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                                    crate::rich_ir::PositionedTextData {
+                                        text: (*line).to_string(),
+                                        anchor_world: [
+                                            anchor_world[0] + up * up_x,
+                                            anchor_world[1] + up * up_y,
+                                        ],
+                                        height_world: ex.text_height,
+                                        width_factor: 0.78,
+                                        rotation_rad: turned,
+                                        align_x: align_x as f32,
+                                        align_y: align_y as f32,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "MULTILEADER",
+                                        handle: handle_hex(),
+                                        is_label: true,
+                                        label_group: grp,
+                                        group_full_text: head.then(|| ex.text.clone()),
+                                        group_anchor_world: head.then_some(anchor_world),
+                                        style: style_id,
+                                        clip_id,
+                                    },
+                                )));
+                                head = false;
+                            }
                         }
                     }
                 }

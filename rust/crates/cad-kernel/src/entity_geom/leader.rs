@@ -75,6 +75,22 @@ pub fn leader_text_align(ml: &MultiLeader) -> (f64, f64) {
     }
 }
 
+/// Line pitch of a `MULTILEADER`'s text, in text heights.
+///
+/// The text box below and the drawn lines step by the same pitch, so a query box and a
+/// rendered page agree on how tall a multi-line leader note is.
+pub const LEADER_TEXT_LINE_PITCH: f64 = 1.7;
+
+/// How far each line's anchor sits above the stored text point, in text heights.
+///
+/// Each line keeps the stored point's corner from [`leader_text_align`], and the stored point
+/// keeps its place on the whole block: a top corner holds the first line, a bottom corner the
+/// last, a middle one the block's middle. One line sits on the point itself.
+pub fn leader_text_line_offsets(align_y: f64, lines: usize) -> impl Iterator<Item = f64> {
+    let last = lines.saturating_sub(1) as f64;
+    (0..lines).map(move |i| ((1.0 - align_y) * last - i as f64) * LEADER_TEXT_LINE_PITCH)
+}
+
 /// Visual bounding corners of a `MULTILEADER`'s displayed text in the leader's local coordinate frame.
 ///
 /// The native multi-leader bounds only include control points; this includes displayed text
@@ -90,7 +106,7 @@ pub fn leader_text_box(ml: &MultiLeader, text: &str) -> Option<[(f64, f64); 4]> 
         .map(|s| crate::mtext::estimate_cad_text_width(s, h, 1.0))
         .fold(h, f64::max)
         .max(ml.context.text_width);
-    let tall = h * text.lines().count() as f64 * 1.7;
+    let tall = h * text.lines().count() as f64 * LEADER_TEXT_LINE_PITCH;
     let (ax, ay) = leader_text_align(ml);
     let (x0, y0) = (p.x - ax * w, p.y - ay * tall);
     // From the point itself, so that a point on the edge is not outside by rounding.
@@ -406,6 +422,51 @@ mod tests {
                 assert!(x0 <= p.x && p.x <= x1 && y0 <= p.y && p.y <= y1, "{corner:?} {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn leader_text_lines_stay_inside_the_text_box_for_every_corner() {
+        use TextAttachmentPointType as Corner;
+        let h = 4.0;
+        let mut ml = MultiLeader::new();
+        ml.context.text_height = h;
+        ml.context.text_location = Vector3::new(10.0, -20.0, 0.0);
+        let p = ml.context.text_location;
+        for text in ["ONE", "ONE\nTWO", "ONE\nTWO\nTHREE\nFOUR"] {
+            let n = text.lines().count();
+            for corner in [
+                Corner::TopLeft,
+                Corner::TopCenter,
+                Corner::MiddleLeft,
+                Corner::MiddleRight,
+                Corner::BottomLeft,
+                Corner::BottomRight,
+            ] {
+                ml.context.text_attachment_point = corner;
+                let (_, ay) = leader_text_align(&ml);
+                let [(_, y0), _, (_, y1), _] = leader_text_box(&ml, text).unwrap();
+                let offs: Vec<f64> = leader_text_line_offsets(ay, n).map(|o| o * h).collect();
+                assert_eq!(offs.len(), n);
+                for (i, o) in offs.iter().enumerate() {
+                    // A line drawn from this corner covers [y - ay*h, y + (1-ay)*h].
+                    let (lo, hi) = (p.y + o - ay * h, p.y + o + (1.0 - ay) * h);
+                    assert!(y0 <= lo + 1e-9 && hi <= y1 + 1e-9, "{corner:?} {text:?} line {i}");
+                    if i > 0 {
+                        let step = offs[i - 1] - o;
+                        assert!((step - LEADER_TEXT_LINE_PITCH * h).abs() < 1e-9, "{corner:?}");
+                    }
+                }
+                if n == 1 {
+                    assert!(offs[0].abs() < 1e-12, "one line stays on the stored point");
+                }
+            }
+        }
+        // The stored point holds the first line on top, the last line at the bottom.
+        let top: Vec<f64> = leader_text_line_offsets(1.0, 3).collect();
+        assert!(top[0].abs() < 1e-12 && top[2] < 0.0, "{top:?}");
+        let bottom: Vec<f64> = leader_text_line_offsets(0.0, 3).collect();
+        assert!(bottom[2].abs() < 1e-12 && bottom[0] > 0.0, "{bottom:?}");
+        assert!(leader_text_line_offsets(0.5, 0).next().is_none());
     }
 
     #[test]
