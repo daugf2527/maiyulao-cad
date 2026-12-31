@@ -214,6 +214,23 @@ pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Re
     Ok(())
 }
 
+/// The layer named by `layer` for an object a corner adds or merges into: it must exist and be
+/// unlocked, as the sources of the corner must be. Returns its name as stored and its handle.
+pub(super) fn writable_layer(
+    doc: &CadDocument,
+    name: &str,
+) -> Result<(String, Handle), crate::CadError> {
+    use crate::CadError;
+    let layer = doc
+        .layers
+        .get(name)
+        .ok_or_else(|| CadError::invalid_args(format!("unknown layer {name}")))?;
+    if layer.is_locked() {
+        return Err(CadError::invalid_args(format!("locked layer {name}")));
+    }
+    Ok((layer.name.clone(), layer.handle))
+}
+
 /// The part of `set` that changes how an object looks, not where it is or what it says.
 struct Appearance {
     layer: Option<String>,

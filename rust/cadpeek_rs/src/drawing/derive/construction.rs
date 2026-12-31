@@ -202,15 +202,7 @@ pub(super) fn connector_common(
     sources: [&EntityType; 2],
     layer: Option<&str>,
 ) -> Result<EntityCommon, CadError> {
-    let target_layer = if let Some(name) = layer {
-        let l = doc
-            .layers
-            .get(name)
-            .ok_or_else(|| CadError::invalid_args(format!("unknown layer {name}")))?;
-        Some(l.name.clone())
-    } else {
-        None
-    };
+    let target_layer = layer.map(|name| super::writable_layer(doc, name)).transpose()?;
     if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
         || sources
             .iter()
@@ -224,9 +216,9 @@ pub(super) fn connector_common(
         }));
     }
     let mut common = sources[0].common().clone();
-    if let Some(name) = target_layer {
+    if let Some((name, handle)) = target_layer {
         common.layer = name;
-        common.layer_handle = None;
+        common.layer_handle = Some(handle);
     }
     // A connector is not a copy of either source, so it does not take the data of one of them.
     common.extended_data = Default::default();

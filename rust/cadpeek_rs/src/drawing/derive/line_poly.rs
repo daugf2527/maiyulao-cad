@@ -215,15 +215,9 @@ fn merged_common(
         }
         return Ok(poly.clone());
     };
-    let layer = doc
-        .layers
-        .get(name)
-        .ok_or_else(|| CadError::invalid_args(format!("unknown layer {name}")))?;
-    if layer.is_locked() {
-        return Err(CadError::invalid_args(format!("locked layer {name}")));
-    }
-    common.layer.clone_from(&layer.name);
-    common.layer_handle = Some(layer.handle);
+    let (name, handle) = super::writable_layer(doc, name)?;
+    common.layer = name;
+    common.layer_handle = Some(handle);
     Ok(common)
 }
 

@@ -415,3 +415,40 @@ fn a_sharp_corner_between_two_objects_takes_no_layer() {
         assert_eq!(result["impact"]["added"], json!([]), "{result}");
     }
 }
+
+/// The ARC or LINE a corner adds between two objects goes on the layer `layer` names only when
+/// that layer is unlocked, as the objects themselves must be.
+#[test]
+fn the_new_object_never_goes_on_a_locked_layer() {
+    let cases = [
+        (json!([line([0., 0.], [10., 0.]), line([12., 2.], [12., 8.])]), json!({"op": "fillet", "radius": 1})),
+        (json!([line([0., 0.], [10., 0.]), line([12., 2.], [12., 8.])]), json!({"op": "chamfer", "distance": 1})),
+        (json!([line([0., 0.], [10., 0.]), arc([0., 0.], 10., 0., 90.)]), json!({"op": "fillet", "radius": 2, "picks": [[5, 0], [7, 7]]})),
+        (json!([arc([0., 0.], 10., 0., 90.), line([0., 0.], [10., 0.])]), json!({"op": "fillet", "radius": 2, "picks": [[7, 7], [5, 0]]})),
+        (json!([arc([0., 0.], 10., 10., 160.), arc([14., 3.], 8., 40., 200.)]), json!({"op": "fillet", "radius": 1.5, "picks": [[2., 9.8], [13., 10.9]]})),
+    ];
+    for (items, op) in cases {
+        for ext in ["dxf", "dwg"] {
+            let dir = hermetic_tempdir();
+            let (src, ids) = create(dir.path(), ext, items.clone());
+            let mut op = op.clone();
+            op["handles"] = json!(ids);
+            op["layer"] = json!("EDGE");
+            let what = format!("{ext} {op}");
+            let (out, result) = try_edit(&src, &op);
+            assert_eq!(result["ok"], true, "{what}: {result}");
+            let doc = read(&out);
+            let new = entity(&doc, result["changes"][0]["new_handle_hex"].as_str().unwrap()).common();
+            assert_eq!(new.layer, "EDGE", "{what}");
+            assert!(ids.iter().all(|h| entity(&doc, h).common().layer == "0"), "{what}");
+
+            let mut doc = read(&src);
+            doc.layers.get_mut("EDGE").unwrap().lock();
+            write(&src, &doc);
+            assert_refused(&src, &op, "locked layer EDGE");
+            op.as_object_mut().unwrap().remove("layer");
+            let (_, result) = try_edit(&src, &op);
+            assert_eq!(result["ok"], true, "{what} without layer: {result}");
+        }
+    }
+}
