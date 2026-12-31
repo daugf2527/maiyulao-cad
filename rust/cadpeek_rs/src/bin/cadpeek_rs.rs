@@ -557,7 +557,7 @@ struct RenderArgs {
     /// Target max JPEG size in KB (use <=100 for VLM context windows)
     #[arg(long, default_value_t = 100)]
     max_kb: usize,
-    /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames; not .svg or --tiles)
+    /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
     #[arg(long)]
     grid: bool,
     /// Optional explicit TTF/TTC/OTF CJK font file path
@@ -3191,10 +3191,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         .and_then(|e| e.to_str())
                         .map(|e| e.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
-                    let fmt_is_pdf = req
-                        .format
-                        .is_some_and(|f| f.eq_ignore_ascii_case("pdf"));
-                    let out_is_pdf = ext_is_pdf || fmt_is_pdf;
+                    let out_is_pdf = req.export_cad_writes_pdf();
                     let pdf_target = if out_is_pdf && !ext_is_pdf && out_path.is_dir() {
                         Some(out_path.join("frames.pdf").to_string_lossy().into_owned())
                     } else {

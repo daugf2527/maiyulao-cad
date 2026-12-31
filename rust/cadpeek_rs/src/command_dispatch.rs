@@ -1942,10 +1942,13 @@ pub fn validate_render_format_for_ext(
 ///
 /// Only the single-image raster route exports pixel-space labels (`render_scene`), and the SVG
 /// writer, the tile pyramid and the native preview thumbnail never draw the coordinate grid.
+/// `export_cad_dir` without `--split-frames` draws it only on the combined PDF it writes for a
+/// `.pdf` / `--format pdf` output; otherwise it writes CAD sheets alone and has nothing to draw on.
 fn refuse_unconsumed_overlays(
     route: RenderRoute,
     labels_json: Option<&str>,
     grid: bool,
+    export_cad_writes_pdf: bool,
 ) -> Result<(), CadError> {
     let mode = match route {
         RenderRoute::Raster => return Ok(()),
@@ -1962,13 +1965,19 @@ fn refuse_unconsumed_overlays(
             "{mode} does not write labels_json; labels are exported only for a single .png/.jpg render, so render to .png/.jpg or omit labels_json"
         )));
     }
-    let draws_grid = matches!(
-        route,
-        RenderRoute::Pdf | RenderRoute::SplitFrames { .. } | RenderRoute::ExportCad
-    );
+    let draws_grid = match route {
+        RenderRoute::Pdf | RenderRoute::SplitFrames { .. } => true,
+        RenderRoute::ExportCad => export_cad_writes_pdf,
+        _ => false,
+    };
     if grid && !draws_grid {
+        let hint = if route == RenderRoute::ExportCad {
+            " without a .pdf output (it writes CAD sheets only); add a .pdf output or --split-frames"
+        } else {
+            "; render a .png, .jpg or .pdf"
+        };
         return Err(CadError::invalid_args(format!(
-            "{mode} does not draw the grid; render a .png, .jpg or .pdf, or omit grid"
+            "{mode} does not draw the grid{hint}, or omit grid"
         )));
     }
     Ok(())
@@ -1980,8 +1989,23 @@ impl<'a> RenderRequest<'a> {
     /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         let route = self.resolve_route()?;
-        refuse_unconsumed_overlays(route, self.labels_json, self.grid)?;
+        refuse_unconsumed_overlays(
+            route,
+            self.labels_json,
+            self.grid,
+            self.export_cad_writes_pdf(),
+        )?;
         Ok(route)
+    }
+
+    /// Whether the `ExportCad` route also writes a combined frames PDF: a `.pdf` output path or
+    /// `--format pdf`. The CLI dispatch and the route-time `--grid` check share this one rule.
+    pub fn export_cad_writes_pdf(&self) -> bool {
+        let ext_is_pdf = Path::new(self.out)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        ext_is_pdf || self.format.is_some_and(|f| f.eq_ignore_ascii_case("pdf"))
     }
 
     fn resolve_route(&self) -> Result<RenderRoute, CadError> {
@@ -3638,6 +3662,23 @@ mod tests {
                     req.out = "frames.pdf";
                     req.export_cad_dir = Some(cad_s);
                 }
+                "export_cad_upper_pdf" => {
+                    req.out = "FRAMES.PDF";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_fmt_pdf" => {
+                    req.out = "frames";
+                    req.format = Some("PDF");
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_no_pdf" => {
+                    req.out = "frames";
+                    req.export_cad_dir = Some(cad_s);
+                }
+                "export_cad_png" => {
+                    req.out = "frames.png";
+                    req.export_cad_dir = Some(cad_s);
+                }
                 other => unreachable!("{other}"),
             }
             req
@@ -3650,21 +3691,26 @@ mod tests {
             req.grid = true;
             assert_eq!(req.validate_and_route().unwrap(), RenderRoute::Raster, "{kind}");
         }
-        // Positive: PDF, split frames and frame export keep drawing the grid.
-        for kind in ["pdf", "pdf_fmt", "split_jpg", "split_png", "split_pdf", "export_cad"] {
+        // Positive: PDF, split frames and frame export with a combined PDF keep drawing the grid.
+        for kind in [
+            "pdf", "pdf_fmt", "split_jpg", "split_png", "split_pdf", "export_cad",
+            "export_cad_upper_pdf", "export_cad_fmt_pdf",
+        ] {
             let mut req = route_req(kind);
             req.grid = true;
             assert!(req.validate_and_route().is_ok(), "{kind} grid must stay accepted");
         }
         // Positive: no overlay option changes nothing on any route.
-        for kind in ["svg", "svg_fmt", "tiles", "preview", "source"] {
+        for kind in [
+            "svg", "svg_fmt", "tiles", "preview", "source", "export_cad_no_pdf", "export_cad_png",
+        ] {
             assert!(route_req(kind).validate_and_route().is_ok(), "{kind}");
         }
 
         // Negative: every non-raster route refuses labels_json, with or without grid.
         for kind in [
             "pdf", "pdf_fmt", "svg", "svg_fmt", "split_jpg", "split_png", "split_pdf", "tiles",
-            "preview", "source", "export_cad",
+            "preview", "source", "export_cad", "export_cad_fmt_pdf", "export_cad_no_pdf",
         ] {
             for path in ["labels.json", ""] {
                 let mut req = route_req(kind);
@@ -3684,6 +3730,22 @@ mod tests {
             assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
             assert!(err.to_string().contains("grid"), "{kind}: {err}");
         }
+        // Negative: frame export without a combined PDF writes CAD sheets only, so grid is refused.
+        for kind in ["export_cad_no_pdf", "export_cad_png"] {
+            let mut req = route_req(kind);
+            req.grid = true;
+            let err = req.validate_and_route().unwrap_err();
+            assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{kind}: {err}");
+            assert_eq!(err.classify().exit_code, 2, "{kind}");
+            assert!(err.to_string().contains("grid"), "{kind}: {err}");
+            assert!(err.to_string().contains(".pdf"), "{kind}: {err}");
+        }
+        // The dispatch and the route check share one combined-PDF rule for frame export.
+        assert!(route_req("export_cad").export_cad_writes_pdf());
+        assert!(route_req("export_cad_upper_pdf").export_cad_writes_pdf());
+        assert!(route_req("export_cad_fmt_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_no_pdf").export_cad_writes_pdf());
+        assert!(!route_req("export_cad_png").export_cad_writes_pdf());
 
         // Route errors keep precedence over the overlay refusal.
         let mut glb = route_req("png");

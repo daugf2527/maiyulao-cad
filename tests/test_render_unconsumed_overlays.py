@@ -1,7 +1,9 @@
 """#1341: `render --labels-json` / `--grid` on a route that never consumes them is refused.
 
 Only the single-image raster route writes the labels sidecar; SVG, tiles and preview never draw
-the coordinate grid. Those combinations used to exit 0 with the option silently dropped and a
+the coordinate grid, and `--export-cad-dir` without a `.pdf` output writes CAD sheets only. The
+combined frame PDFs (`frames_all.pdf`, the `--export-cad-dir` `.pdf`) now draw `--grid` like the
+per-frame outputs of the same run instead of hard-coding it off. Those combinations used to exit 0 with the option silently dropped and a
 stale labels file from an earlier render left untouched; they must now fail with InvalidArgs
 (exit 2) before anything is written, while the routes that do consume them keep working.
 """
@@ -10,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -126,3 +129,71 @@ def test_consuming_routes_keep_accepting_labels_and_grid(drawing: Path, tmp_path
 
     svg = _run(str(drawing), "-o", str(tmp_path / "x.svg"))
     assert svg.returncode == 0, svg.stderr
+
+
+# --- combined frame PDFs and CAD-only frame export (#1341 follow-up) -------------------------
+
+FRAMED_DWG = ROOT / "tests" / "fixtures" / "public_dwgs" / "title_block-iso.dwg"
+
+
+def _pdf_text(path: Path) -> str:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext (poppler-utils) not installed")
+    cp = subprocess.run(["pdftotext", str(path), "-"], capture_output=True, text=True, timeout=60)
+    assert cp.returncode == 0, cp.stderr
+    return cp.stdout
+
+
+@pytest.fixture()
+def framed_dwg() -> Path:
+    if not FRAMED_DWG.is_file():
+        pytest.skip(f"fixture missing: {FRAMED_DWG}")
+    return FRAMED_DWG
+
+
+def _combined_pdf(route: str, dwg: Path, root: Path, grid: bool) -> Path:
+    extra = ["--grid"] if grid else []
+    if route == "split_frames_pdf":
+        out = root / "frames"
+        cp = _run(str(dwg), "-o", str(out), "--split-frames", "--format", "pdf", *extra)
+        pdf = out / "frames_all.pdf"
+    else:
+        pdf = root / "frames.pdf"
+        cp = _run(str(dwg), "-o", str(pdf), "--export-cad-dir", str(root / "cad"), *extra)
+    assert cp.returncode == 0, (cp.stdout, cp.stderr)
+    assert pdf.is_file(), cp.stdout
+    return pdf
+
+
+@pytest.mark.parametrize("route", ["split_frames_pdf", "export_cad_pdf"])
+def test_combined_frame_pdf_draws_grid(framed_dwg: Path, tmp_path: Path, route: str) -> None:
+    """`--grid` used to reach only the per-frame JPG/PDF; the combined PDF hard-coded it off."""
+    plain = _pdf_text(_combined_pdf(route, framed_dwg, tmp_path / "plain", grid=False))
+    gridded = _pdf_text(_combined_pdf(route, framed_dwg, tmp_path / "grid", grid=True))
+    assert gridded != plain, f"{route}: --grid left the combined PDF unchanged"
+    # The grid only adds ruler text; every word of the plain sheet is still there.
+    assert set(plain.split()) <= set(gridded.split())
+
+
+def test_split_frames_combined_pdf_matches_per_frame_grid(framed_dwg: Path, tmp_path: Path) -> None:
+    pdf = _combined_pdf("split_frames_pdf", framed_dwg, tmp_path, grid=True)
+    per_frame = sorted(p for p in pdf.parent.glob("*.pdf") if p.name != "frames_all.pdf")
+    assert per_frame, list(pdf.parent.iterdir())
+    combined_words = set(_pdf_text(pdf).split())
+    for frame_pdf in per_frame:
+        assert set(_pdf_text(frame_pdf).split()) <= combined_words, frame_pdf.name
+
+
+@pytest.mark.parametrize("out_name", ["frames", "frames.png"])
+def test_grid_refused_on_cad_only_frame_export(drawing: Path, tmp_path: Path, out_name: str) -> None:
+    cad_dir = tmp_path / "cad"
+    cp = _run(str(drawing), "-o", str(tmp_path / out_name), "--export-cad-dir", str(cad_dir), "--grid")
+    _assert_refused(cp, "grid")
+    assert not cad_dir.exists() or not any(cad_dir.iterdir())
+
+
+def test_cad_only_frame_export_without_grid_still_runs(framed_dwg: Path, tmp_path: Path) -> None:
+    cad_dir = tmp_path / "cad"
+    cp = _run(str(framed_dwg), "-o", str(tmp_path / "frames"), "--export-cad-dir", str(cad_dir))
+    assert cp.returncode == 0, (cp.stdout, cp.stderr)
+    assert any(p.suffix in {".dwg", ".dxf"} for p in cad_dir.iterdir())
