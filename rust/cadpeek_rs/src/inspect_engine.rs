@@ -686,7 +686,7 @@ fn inspect_with_rows_inner(
         accum.visible_entities,
         &mut accum.boxes,
         &mut accum.box_is_text,
-    );
+    )?;
     let sheet_bbox =
         bbox_details.map(|r| BBoxDict::from_bounds(r.sheet.0, r.sheet.1, r.sheet.2, r.sheet.3));
     let extents_bbox = bbox_details

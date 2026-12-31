@@ -385,7 +385,7 @@ impl<'a> PreparedLayout<'a> {
                                 rot,
                             },
                             ins, &ins.common.layer, anno.embedded(), &[], 0, &mut xboxes,
-                        );
+                        )?;
                         if !xboxes.is_empty() {
                             box_is_text.resize(box_is_text.len() + xboxes.len(), false);
                             boxes.extend(xboxes);
@@ -894,7 +894,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
     is_ps: bool,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
-) -> Vec<&'a acadrust::entities::Viewport> {
+) -> Result<Vec<&'a acadrust::entities::Viewport>, crate::CadError> {
     let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
     for &e in ents {
         if is_ps {
@@ -962,7 +962,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 &[],
                 0,
                 &mut xboxes,
-            );
+            )?;
             if !xboxes.is_empty() {
                 box_is_text.resize(box_is_text.len() + xboxes.len(), false);
                 boxes.extend(xboxes);
@@ -983,7 +983,7 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             }
         }
     }
-    ps_viewports
+    Ok(ps_viewports)
 }
 
 /// Fast smart-bbox finalizer for `inspect_doc_rs` reusing already-collected entity `boxes`
@@ -1003,7 +1003,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     visible_entities: usize,
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
-) -> Option<SmartBBoxResult> {
+) -> Result<Option<SmartBBoxResult>, crate::CadError> {
     let resolved_xrefs = resolve_xrefs_rs(doc, path, 4);
     let underlay_pages = underlay::load_bounds(doc, path, layer_states, &resolved_xrefs);
     let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
@@ -1051,7 +1051,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             is_ps,
             boxes,
             box_is_text,
-        )
+        )?
     } else {
         Vec::new()
     };
@@ -1093,7 +1093,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
             });
         }
     }
-    res_opt
+    Ok(res_opt)
 }
 
 fn xref_insert_attrib_only_bbox(
@@ -1320,7 +1320,7 @@ fn collect_prepared_xref_insert_boxes(
     clips: &[crate::scene_ir::ActiveClip],
     depth: usize,
     out: &mut Vec<(f64, f64, f64, f64)>,
-) {
+) -> Result<(), crate::CadError> {
     let XrefBoxWalk {
         parent_doc,
         parent_xclip_index,
@@ -1331,10 +1331,10 @@ fn collect_prepared_xref_insert_boxes(
     // Resolved XREFs already have a canonical file cycle guard.
     // Each level uses a different document's block names.
     if crate::check_block_expand(depth, &ins.block_name, &[]) != crate::BlockExpandGuard::Allow {
-        return;
+        return Ok(());
     }
     let Some(node) = xref_map.get(&ins.block_name.to_ascii_lowercase()) else {
-        return;
+        return Ok(());
     };
     let base_pt = cad_kernel::block_base_point(parent_doc, &ins.block_name);
     let owned_single_clip = if parent_xclip_index.is_none() && ins.common.xdictionary_handle.is_some() {
@@ -1406,8 +1406,9 @@ fn collect_prepared_xref_insert_boxes(
                 let walk = hidden_bounds.get_or_insert_with(|| {
                     crate::drawing::session::OffInsertBounds::new(&node.xref.doc, &node.xref.decode_ctx, &node.eff_layer_states)
                 });
-                let placed = walk.placed_bounds(e, &rx_mat.mul(&anno), depth + 1, inherited_hidden, &next_clips);
-                out.extend(placed.ok().flatten().filter(|&wb| is_finite_box(wb)));
+                // It fails only when the run is cancelled; an unboundable reference adds no box.
+                let placed = walk.placed_bounds(e, &rx_mat.mul(&anno), depth + 1, inherited_hidden, &next_clips)?;
+                out.extend(placed.filter(|&wb| is_finite_box(wb)));
                 if !matches!(entry, XrefModelBboxEntry::ChildXref(_)) {
                     continue;
                 }
@@ -1438,7 +1439,7 @@ fn collect_prepared_xref_insert_boxes(
                         &next_clips,
                         depth + 1,
                         out,
-                    );
+                    )?;
                 }
                 XrefModelBboxEntry::LocalInsert {
                     ins: sub_ins,
@@ -1501,6 +1502,7 @@ fn collect_prepared_xref_insert_boxes(
             }
         }
     }
+    Ok(())
 }
 
 /// The box around `b` after its corners are placed by `m`.

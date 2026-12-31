@@ -81,6 +81,9 @@ struct BlockExtent {
     max_subdepth: usize,
     any_entity: bool,
     any_non_point: bool,
+    /// A reference in the subtree was skipped at a cycle or the depth limit. What is skipped
+    /// depends on the references above the subtree, so the extent is never shared through the memo.
+    pruned: bool,
 }
 
 struct ExtentsCtx<'a> {
@@ -149,6 +152,7 @@ fn layer_effect_for_extents(raw_ly: &str, ctx: &ExtentsCtx<'_>, depth: usize) ->
 }
 
 fn merge_block_extent(dst: &mut BlockExtent, src: BlockExtent, world: &Mat4) {
+    dst.pruned |= src.pruned;
     dst.any_entity |= src.any_entity;
     dst.any_non_point |= src.any_non_point;
     if let Some(bbox) = src.bbox {
@@ -183,7 +187,11 @@ fn get_or_compute_block_extent(
 ) -> Result<BlockExtent, String> {
     let variant = usize::from(ctx.zero_hidden);
     if let Some(&cached) = ctx.memo[variant].get(b_low) {
-        return Ok(cached);
+        // A cached subtree is whole, so it reaches as deep below every placement. When skipping,
+        // one that would pass the depth limit from here is walked again to cut only what is past it.
+        if !ctx.skip_unexpandable || !exceeds_block_depth(depth, &cached) {
+            return Ok(cached);
+        }
     }
     let mut local = BlockExtent::default();
     ctx.stack.push(b_low.to_owned());
@@ -193,10 +201,16 @@ fn get_or_compute_block_extent(
     ctx.clips = outer_clips;
     ctx.stack.pop();
     res?;
-    if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
+    if !local.pruned && ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
         ctx.memo[variant].insert(b_low.to_owned(), local);
     }
     Ok(local)
+}
+
+/// Whether placing a block whose extent is `local` at nesting `depth` enters a reference past
+/// the depth limit.
+fn exceeds_block_depth(depth: usize, local: &BlockExtent) -> bool {
+    depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH
 }
 
 fn expand_insert_extents(
@@ -212,6 +226,7 @@ fn expand_insert_extents(
         cad_kernel::BlockExpandGuard::DepthExceeded
         | cad_kernel::BlockExpandGuard::CycleDetected => {
             if ctx.skip_unexpandable {
+                acc.pruned = true;
                 return Ok(());
             }
             return Err("nested block exceeds geometry budget or depth".into());
@@ -232,9 +247,10 @@ fn expand_insert_extents(
     let outer_clips = ctx.clips.len();
     if !sample_m.projects_z() {
         let local = get_or_compute_block_extent(br, &b_low, ctx, depth)?;
-        if depth.saturating_add(1).saturating_add(local.max_subdepth) > cad_kernel::MAX_BLOCK_DEPTH {
+        if exceeds_block_depth(depth, &local) {
             return Err("nested block exceeds geometry budget or depth".into());
         }
+        acc.pruned |= local.pruned;
         acc.max_subdepth = acc.max_subdepth.max(local.max_subdepth.saturating_add(1));
         acc.visited = acc.visited.saturating_add(local.visited.saturating_mul(cell_count));
         if acc.visited > EXTENTS_MAX_EXPANDED {
@@ -1898,5 +1914,99 @@ mod tests {
         assert_eq!(clipped(false, [5.0, 5.0]), [0.0, 0.0, 125.5, 55.0]);
         assert_eq!(clipped(true, [5.0, 5.0]), [0.0, 0.0, 5.0, 0.0]);
         assert_eq!(clipped(true, [110.0, 52.0]), [0.0, 0.0, 110.0, 52.0]);
+    }
+
+    /// A drawing with `blocks` and the Model references in `top`. Each `(index, block)` of `nest`
+    /// moves the reference at that index of `top` into `block`, which the builder refuses when it
+    /// makes a cycle or passes the depth limit. The references left in Model are put on a layer
+    /// that is off and returned in order.
+    fn off_reference_doc(blocks: Vec<Value>, top: Vec<Value>, nest: &[(usize, &str)]) -> (CadDocument, Vec<Handle>) {
+        let mut b = NativeDrawingBuilder::new(&Map::new()).unwrap();
+        for block in blocks {
+            b.define_block(&block).unwrap();
+        }
+        b.push_chunk(top).unwrap();
+        let mut doc = b.doc;
+        let mut off = Layer::new("OFF_REFS");
+        off.flags.off = true;
+        doc.layers.add(off).unwrap();
+        let handles = doc.block_records.get("*Model_Space").unwrap().entity_handles.clone();
+        let moved: Vec<Handle> = nest.iter().map(|&(i, _)| handles[i]).collect();
+        for &(i, block) in nest {
+            doc.block_records.get_mut(block).unwrap().entity_handles.push(handles[i]);
+        }
+        doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.retain(|h| !moved.contains(h));
+        let kept: Vec<Handle> = handles.into_iter().filter(|h| !moved.contains(h)).collect();
+        for &h in &kept {
+            match doc.get_entity_mut(h) {
+                Some(EntityType::Insert(ins)) => ins.common.layer = "OFF_REFS".into(),
+                other => panic!("no block reference: {other:?}"),
+            }
+        }
+        (doc, kept)
+    }
+
+    /// Bounds of the OFF references `refs`, framed in order by one walk that shares its cache.
+    fn off_reference_bounds(doc: &CadDocument, refs: &[Handle]) -> Vec<Option<(f64, f64, f64, f64)>> {
+        let decode = DocDecodeCtx::from_doc(doc, None);
+        let layers = cad_kernel::expander::build_layer_states(doc);
+        let mut off = OffInsertBounds::new(doc, &decode, &layers);
+        refs.iter()
+            .map(|&h| {
+                let ent = doc.get_entity(h).unwrap();
+                off.bounds(ent, crate::scene_ir::SceneMat2D::identity(), None).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn off_reference_bounds_do_not_reuse_a_subtree_cut_at_a_cycle() {
+        // A holds a far line and a reference to B; B holds a near line and a reference to A.
+        let far = json!({"type": "line", "layer": "SHOWN", "from": [1000.0, 1000.0], "to": [1001.0, 1001.0]});
+        let near = json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [1.0, 1.0]});
+        let (doc, refs) = off_reference_doc(
+            vec![
+                json!({"name": "A", "entities": [far]}),
+                json!({"name": "B", "entities": [near, {"type": "insert", "block": "A", "at": [0.0, 0.0]}]}),
+            ],
+            vec![
+                json!({"type": "insert", "block": "B", "at": [0.0, 0.0]}),
+                json!({"type": "insert", "block": "A", "at": [0.0, 0.0]}),
+                json!({"type": "insert", "block": "B", "at": [0.0, 0.0]}),
+            ],
+            &[(0, "A")],
+        );
+        // Each reference draws both lines and skips only the reference back into itself, so B
+        // must not reuse the B walked inside A, which had A cut away.
+        let whole = Some((0.0, 0.0, 1001.0, 1001.0));
+        assert_eq!(off_reference_bounds(&doc, &refs), [whole, whole]);
+        assert_eq!(off_reference_bounds(&doc, &refs[1..]), [whole]);
+        assert_eq!(off_reference_bounds(&doc, &[refs[1], refs[1], refs[0]]), [whole, whole, whole]);
+    }
+
+    #[test]
+    fn off_reference_bounds_cut_a_cached_subtree_at_the_depth_limit() {
+        // P holds a line and a chain C10 -> ... -> C0 down to another line; F60 -> ... -> F1 holds
+        // a line, and F1 refers to P, so the chain passes the depth limit below F60.
+        let line = |[x, y]: [f64; 2]| json!({"type": "line", "layer": "SHOWN", "from": [x, y], "to": [x + 1.0, y + 1.0]});
+        let insert = |block: String| json!({"type": "insert", "block": block, "at": [0.0, 0.0]});
+        let mut blocks = vec![json!({"name": "C0", "entities": [line([-50.0, -50.0])]})];
+        blocks.extend((1..=10).map(|i| json!({"name": format!("C{i}"), "entities": [insert(format!("C{}", i - 1))]})));
+        blocks.push(json!({"name": "P", "entities": [line([5.0, 5.0]), insert("C10".into())]}));
+        blocks.push(json!({"name": "F1", "entities": [line([100.0, 0.0])]}));
+        blocks.extend((2..=60).map(|i| json!({"name": format!("F{i}"), "entities": [insert(format!("F{}", i - 1))]})));
+        let (doc, refs) = off_reference_doc(
+            blocks,
+            vec![insert("P".into()), insert("P".into()), insert("F60".into())],
+            &[(0, "F1")],
+        );
+        // P enters level 60 below F60, so of P only its own line and C10..C8 stay within the limit.
+        let shallow = Some((-50.0, -50.0, 6.0, 6.0));
+        let deep = Some((5.0, 0.0, 101.0, 6.0));
+        assert_eq!(off_reference_bounds(&doc, &refs[1..]), [deep]);
+        // P walked whole at the top must not fail or drop F60 when reached past the limit.
+        assert_eq!(off_reference_bounds(&doc, &refs), [shallow, deep]);
+        // A cut P is not cached either, so P at the top stays whole after it.
+        assert_eq!(off_reference_bounds(&doc, &[refs[1], refs[0]]), [deep, shallow]);
     }
 }

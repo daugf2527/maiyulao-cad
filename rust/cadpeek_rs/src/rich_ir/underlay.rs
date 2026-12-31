@@ -810,7 +810,8 @@ mod tests {
             1,
             &mut boxes,
             &mut is_text,
-        );
+        )
+        .unwrap();
         assert_eq!(inspect.map(|r| r.sheet), render_bounds);
     }
 
