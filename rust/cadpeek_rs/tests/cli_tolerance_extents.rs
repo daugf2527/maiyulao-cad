@@ -84,3 +84,67 @@ fn rotated_continuation_row_extends_to_the_right_of_the_anchor() {
     assert!((bbox[2].as_f64().unwrap() - 3.0 * half).abs() < 0.01);
     assert!(bbox[3].as_f64().unwrap() > 15.0);
 }
+
+#[test]
+fn rotated_composite_frame_decodes_each_cell_once_with_the_drawing_code_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let mut doc = CadDocument::new();
+    doc.header.dim_text_height = 2.5;
+    doc.header.dim_scale = 1.0;
+    doc.header.code_page = "ANSI_1251".into();
+    let mut tol = Tolerance::default();
+    tol.direction = Vector3::UNIT_Y;
+    tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05{\Fgdt;m}%%v%%192^J%%v%%c0.01/100{\Fgdt;l}%%v%%192%%vB%%vC"
+        .to_string();
+    doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+    DxfWriter::new(&doc)
+        .write_to_file(root.join("frames.dxf"))
+        .unwrap();
+
+    let query = cli(root, &["query", "frames.dxf", "--type", "TOLERANCE"]);
+    let entity = &query["entities"][0];
+    let text = entity["text"].as_str().unwrap();
+    assert!(text.contains('А') && !text.contains('À'), "{text}");
+    let bbox = &entity["bbox"];
+    let render = cli(
+        root,
+        &[
+            "render",
+            "frames.dxf",
+            "-o",
+            "turned.png",
+            "--max-px",
+            "900",
+            "--labels-json",
+            "labels.json",
+        ],
+    );
+    for index in [0, 2] {
+        let x = render["bbox"][index].as_f64().unwrap();
+        assert!((x - bbox[index].as_f64().unwrap()).abs() < 0.01);
+    }
+    // The continuation row is stacked along +X next to the first row at 90 degrees.
+    let half = 2.5 * 1.95 / 2.0;
+    assert!((bbox[0].as_f64().unwrap() + half).abs() < 0.01);
+    assert!((bbox[2].as_f64().unwrap() - 3.0 * half).abs() < 0.01);
+
+    let labels: Value =
+        serde_json::from_slice(&fs::read(root.join("labels.json")).unwrap()).unwrap();
+    let cells: Vec<&str> = labels["labels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|cell| cell["text"].as_str())
+        .collect();
+    for value in ["⌀0.05Ⓜ", "⌀0.01/100Ⓛ", "B", "C"] {
+        assert_eq!(cells.iter().filter(|c| **c == value).count(), 1, "{value}: {cells:?}");
+    }
+    assert_eq!(cells.iter().filter(|c| **c == "А").count(), 2, "{cells:?}");
+    for cell in &cells {
+        for doubled in ["⌀⌀", "ⓂⓂ", "ⓁⓁ", "%%", "À"] {
+            assert!(!cell.contains(doubled), "{cell}");
+        }
+    }
+}
