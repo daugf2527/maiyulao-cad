@@ -417,6 +417,10 @@ const second = doc.measure({...opts, layout:"Model", offset:1});
 const missing = doc.measure({instances:true, block:"ABSENT"});
 const window = cad.measure("plan.dxf", {instances:true, bbox:[4900,-100,6000,1000]});
 return [
+  [first.ok, second.ok, missing.ok],
+  [typeof first.doc_id, first.doc_id === second.doc_id, missing.doc_id === first.doc_id],
+  [typeof first.snapshot_version, first.snapshot_version === doc.query({instances:true}).snapshot_version,
+   second.snapshot_version === first.snapshot_version, missing.snapshot_version === first.snapshot_version],
   [first.active_layout, first.total, first.returned, first.truncated, first.next_offset],
   [first.layout_selection_reason, first.overlapping_block_duplicates_count],
   [second.total, second.offset, second.returned, second.truncated, second.instances[0].x],
@@ -430,6 +434,9 @@ return [
     assert_eq!(
         got,
         json!([
+            [true, true, true],
+            ["string", true, true],
+            ["string", true, true, true],
             ["Model", 2, 1, true, 1],
             ["measure_defaults_to_model_space", 0],
             [2, 1, 1, false, 5000],

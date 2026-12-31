@@ -1563,7 +1563,13 @@ pub(super) fn call_measure_in_process(
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));
-            serde_json::to_value(body)
+            let response = crate::response_envelope::ResponseEnvelope::with_snapshot(
+                crate::request_doc_id_or_derive(path),
+                result.snapshot_version.clone(),
+                body,
+                Default::default(),
+            );
+            serde_json::to_value(response)
                 .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
         };
         // A caller that already projected a region may have pinned this file version.
