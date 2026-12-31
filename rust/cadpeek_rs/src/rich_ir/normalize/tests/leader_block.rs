@@ -550,8 +550,17 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     ml.context.leader_roots = vec![root];
     assert!(block_content_placement(&doc, &ml).is_ok());
 
-    let mut flat = ml.clone();
-    flat.context.block_content_normal = Vector3::ZERO;
+    // A zero normal is legal input: the OCS falls back to +Z, so the block is placed
+    // exactly as with an explicit +Z. Only a non-finite normal cannot define an OCS.
+    let mut zero = ml.clone();
+    zero.context.block_content_normal = Vector3::ZERO;
+    let mut unit_z = ml.clone();
+    unit_z.context.block_content_normal = Vector3::new(0., 0., 1.);
+    let (zero_name, zero_placement) = block_content_placement(&doc, &zero).expect("zero normal");
+    let (z_name, z_placement) = block_content_placement(&doc, &unit_z).expect("+Z normal");
+    assert_eq!((zero_name, zero_placement.0), (z_name, z_placement.0));
+    let mut undefined = ml.clone();
+    undefined.context.block_content_normal = Vector3::new(f64::NAN, 0., 1.);
     let mut missing = ml.clone();
     missing.context.block_content_handle = Some(doc.allocate_handle());
     missing.block_content_handle = None;
@@ -560,7 +569,7 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
     for (variant, issue, reason) in [
-        (&flat, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
+        (&undefined, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
         (&missing, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
         (&far, BlockContentIssue::NonFinitePlacement, "nonfinite_projection"),
         (&text, BlockContentIssue::NotBlock, "not_block_content"),
@@ -572,7 +581,7 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     // Only the block is left out: every leader stroke of the placed draw remains.
     let (labels, placed) = labels_and_lines(&draw(&doc, ml, false));
     assert_eq!(labels.len(), 1, "{labels:?}");
-    for variant in [flat, missing] {
+    for variant in [undefined, missing] {
         let (labels, lines) = labels_and_lines(&draw(&doc, variant, false));
         assert!(labels.is_empty(), "{labels:?}");
         assert!(!lines.is_empty());
