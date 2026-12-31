@@ -348,16 +348,14 @@ impl EmitCtx {
         opt
     }
 
-    // Check the original system layer before safe_layer rewrites its leading '*'.
-    // Like scene_ir::explode, recognize numbered variants of both constraint layers.
+    // Check the original system layer before safe_layer rewrites its leading '*',
+    // or the replay would plot the constraint as an ordinary dimension.
     fn skip_constraint_dimension(&mut self, entity: &EntityType) -> bool {
-        let EntityType::Dimension(dim) = entity else { return false };
-        let layer = dim.base().common.layer.trim().to_ascii_lowercase();
-        if layer.starts_with("*layernamefordynamicconstraint") || layer.starts_with("*adsk_constraints") {
-            self.skip("Dimension(dynamic_constraint)");
-            return true;
+        if !cad_scene_ir::explode::is_constraint_dimension(entity) {
+            return false;
         }
-        false
+        self.skip("Dimension(dynamic_constraint)");
+        true
     }
 
     fn skip(&mut self, reason: &str) {

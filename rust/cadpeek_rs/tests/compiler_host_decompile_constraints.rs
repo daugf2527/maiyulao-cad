@@ -15,6 +15,24 @@ fn dimension(layer: &str) -> EntityType {
     EntityType::Dimension(Box::new(Dimension::Linear(dim)))
 }
 
+/// A dimension whose own graphics block exists and is populated.
+fn dimension_with_block(doc: &mut CadDocument, layer: &str, block_name: &str) -> EntityType {
+    let mut block = BlockRecord::new(block_name);
+    block.handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).expect("dimension block");
+    let mut line = EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.));
+    line.common_mut().owner_handle = owner;
+    doc.add_entity(line).expect("dimension graphics");
+    let mut dim = dimension(layer);
+    if let EntityType::Dimension(d) = &mut dim {
+        if let Dimension::Linear(linear) = d.as_mut() {
+            linear.base.block_name = block_name.to_owned();
+        }
+    }
+    dim
+}
+
 fn decompile(doc: &CadDocument, ws: &tempfile::TempDir) -> (CompilerEvalOpts, Value) {
     std::fs::create_dir(ws.path().join(".git")).expect("workspace root");
     DxfWriter::new(doc)
@@ -39,12 +57,23 @@ fn decompile(doc: &CadDocument, ws: &tempfile::TempDir) -> (CompilerEvalOpts, Va
 #[test]
 fn replay_drops_constraints_before_sanitizing_their_layer_names() {
     let mut doc = CadDocument::new();
-    // Measure the ordinary dimension separately. A style loss on that entity
-    // is independent of the two skipped constraints.
-    let ordinary = "ADSK_CONSTRAINTS";
-    doc.layers.add(Layer::new(ordinary)).expect("layer");
-    doc.add_entity(dimension(ordinary))
-        .expect("ordinary dimension");
+    // Measure the ordinary dimensions separately. A style loss on those entities
+    // is independent of the two skipped constraints. The look-alike layers are
+    // ordinary: no leading '*', a different suffix, or no constraint name at all.
+    let ordinary = [
+        ("ADSK_CONSTRAINTS", "ADSK_CONSTRAINTS"),
+        ("*ADSK_CONSTRAINT", "_ADSK_CONSTRAINT"),
+        ("LayerNameForDynamicConstraint", "LayerNameForDynamicConstraint"),
+        ("0", "0"),
+    ];
+    for (layer, _) in ordinary {
+        if layer != "0" {
+            doc.layers.add(Layer::new(layer)).expect("layer");
+        }
+        doc.add_entity(dimension(layer)).expect("ordinary dimension");
+    }
+    let mut replayed: Vec<&str> = ordinary.iter().map(|(_, safe)| *safe).collect();
+    replayed.sort_unstable();
     let control = tempfile::tempdir().expect("control workspace");
     let (_, baseline) = decompile(&doc, &control);
     let mut expected = baseline["loss_report"]["skipped_by_type"].clone();
@@ -59,9 +88,56 @@ fn replay_drops_constraints_before_sanitizing_their_layer_names() {
     let report = &dec["loss_report"];
     assert_eq!(report["skipped_by_type"], expected);
     assert_eq!(report["lossy"], true);
-    assert_eq!(report["emitted_entity_count"], 1);
-    assert_eq!(dec["entities"].as_array().expect("entities").len(), 1);
-    assert_eq!(dec["entities"][0]["layer"], "ADSK_CONSTRAINTS");
+    assert_eq!(report["emitted_entity_count"], ordinary.len());
+    assert_eq!(report["emitted_entity_count"], baseline["loss_report"]["emitted_entity_count"]);
+    let mut layers: Vec<&str> = dec["entities"]
+        .as_array()
+        .expect("entities")
+        .iter()
+        .map(|e| e["layer"].as_str().expect("layer"))
+        .collect();
+    layers.sort_unstable();
+    assert_eq!(layers, replayed);
+    let replay = format!(
+        r#"{}
+        d.save("out.dxf");
+        return cad.open("out.dxf").rawEntities({{type:"DIMENSION", limit:0}}).map(e => e.layer).sort();
+    "#,
+        dec["code"].as_str().expect("code")
+    );
+    assert_eq!(
+        eval_cad_script(&replay, &opts).expect("replay")["result"],
+        json!(replayed)
+    );
+}
+
+#[test]
+fn a_constraint_is_skipped_even_with_its_own_graphics_block() {
+    // The control is an ordinary dimension that also owns a populated block.
+    let mut doc = CadDocument::new();
+    let ordinary = dimension_with_block(&mut doc, "0", "*D1");
+    doc.add_entity(ordinary).expect("ordinary dimension");
+    let control = tempfile::tempdir().expect("control workspace");
+    let (_, baseline) = decompile(&doc, &control);
+    let base_report = &baseline["loss_report"];
+    assert_eq!(base_report["emitted_entity_count"], 1);
+    assert!(base_report["skipped_by_type"].get("Dimension(dynamic_constraint)").is_none());
+
+    doc.layers.add(Layer::new("*ADSK_CONSTRAINTS")).expect("layer");
+    let constraint = dimension_with_block(&mut doc, "*ADSK_CONSTRAINTS", "*D2");
+    doc.add_entity(constraint).expect("constraint");
+    let ws = tempfile::tempdir().expect("workspace");
+    let (opts, dec) = decompile(&doc, &ws);
+    let report = &dec["loss_report"];
+    let mut expected = base_report["skipped_by_type"].clone();
+    expected["Dimension(dynamic_constraint)"] = json!(1);
+    assert_eq!(report["skipped_by_type"], expected);
+    assert_eq!(report["lossy"], true);
+    assert_eq!(report["emitted_entity_count"], base_report["emitted_entity_count"]);
+    assert_eq!(report["emitted_block_count"], base_report["emitted_block_count"]);
+    let entities = dec["entities"].as_array().expect("entities");
+    assert_eq!(entities.len(), 1);
+    assert_eq!(entities[0]["layer"], "0");
     let replay = format!(
         r#"{}
         d.save("out.dxf");
@@ -69,10 +145,7 @@ fn replay_drops_constraints_before_sanitizing_their_layer_names() {
     "#,
         dec["code"].as_str().expect("code")
     );
-    assert_eq!(
-        eval_cad_script(&replay, &opts).expect("replay")["result"],
-        json!(["ADSK_CONSTRAINTS"])
-    );
+    assert_eq!(eval_cad_script(&replay, &opts).expect("replay")["result"], json!(["0"]));
 }
 
 #[test]

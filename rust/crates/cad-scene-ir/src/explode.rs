@@ -47,16 +47,25 @@ pub fn dimension_graphics_block<'a>(
     })
 }
 
+/// A parametric (dynamic) constraint stored as a `DIMENSION` on one of AutoCAD's
+/// system constraint layers, including numbered variants. The layer alone decides:
+/// a graphics block does not turn a constraint into an ordinary dimension.
+pub fn is_constraint_dimension(dim_ent: &EntityType) -> bool {
+    let EntityType::Dimension(dim) = dim_ent else {
+        return false;
+    };
+    let layer_low = dim.base().common.layer.trim().to_ascii_lowercase();
+    layer_low.starts_with("*layernamefordynamicconstraint")
+        || layer_low.starts_with("*adsk_constraints")
+}
+
 /// A constraint without a block can still display its original label.
 /// Only ordinary dimensions are eligible for geometry synthesis.
 pub fn is_blockless_dimension(doc: &CadDocument, dim_ent: &EntityType) -> bool {
     let EntityType::Dimension(dim) = dim_ent else {
         return false;
     };
-    let layer_low = dim.base().common.layer.trim().to_ascii_lowercase();
-    if layer_low.starts_with("*layernamefordynamicconstraint")
-        || layer_low.starts_with("*adsk_constraints")
-    {
+    if is_constraint_dimension(dim_ent) {
         return false;
     }
     dimension_graphics_block(doc, &dim.base().block_name).is_none()
@@ -780,6 +789,59 @@ mod tests {
         let dim_with_blk_ent = EntityType::Dimension(Box::new(Dimension::Linear(dim_with_blk)));
         assert!(!is_blockless_dimension(&doc, &dim_with_blk_ent));
         assert!(explode_blockless_dimension(&doc, &dim_with_blk_ent).is_empty());
+    }
+
+    #[test]
+    fn constraint_dimensions_are_recognized_by_system_layer_alone() {
+        let mut doc = CadDocument::new();
+        let line_h = doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+            .unwrap();
+        let mut br = BlockRecord::new("*D_GRAPHICS");
+        br.entity_handles.push(line_h);
+        doc.block_records.add(br).unwrap();
+        let dim_on = |layer: &str, block: &str| {
+            let mut dim = DimensionLinear::new(Vector3::ZERO, Vector3::new(10.0, 0.0, 0.0));
+            dim.definition_point = Vector3::new(10.0, 5.0, 0.0);
+            dim.base.common.layer = layer.to_string();
+            dim.base.block_name = block.to_string();
+            EntityType::Dimension(Box::new(Dimension::Linear(dim)))
+        };
+
+        for layer in [
+            "*LayerNameForDynamicConstraint",
+            "*ADSK_CONSTRAINTS",
+            " *aDsK_Constraints_1 ",
+            "*layernamefordynamicconstraint2",
+        ] {
+            for block in ["", "*D_MISSING", "*D_GRAPHICS"] {
+                let dim = dim_on(layer, block);
+                assert!(is_constraint_dimension(&dim), "{layer:?} with {block:?}");
+                assert!(!is_blockless_dimension(&doc, &dim), "{layer:?} with {block:?}");
+                assert!(explode_blockless_dimension(&doc, &dim).is_empty());
+            }
+        }
+
+        // Look-alike ordinary layers, including the name a decompile replay writes.
+        for layer in [
+            "0",
+            "ADSK_CONSTRAINTS",
+            "DIM*ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINT",
+            "_LayerNameForDynamicConstraint",
+            "LayerNameForDynamicConstraint",
+        ] {
+            let blockless = dim_on(layer, "*D_MISSING");
+            assert!(!is_constraint_dimension(&blockless), "{layer:?}");
+            assert!(is_blockless_dimension(&doc, &blockless), "{layer:?}");
+            let with_block = dim_on(layer, "*D_GRAPHICS");
+            assert!(!is_constraint_dimension(&with_block), "{layer:?}");
+            assert!(!is_blockless_dimension(&doc, &with_block), "{layer:?}");
+        }
+
+        let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        line.common.layer = "*ADSK_CONSTRAINTS".to_string();
+        assert!(!is_constraint_dimension(&EntityType::Line(line)));
     }
 
     #[test]
