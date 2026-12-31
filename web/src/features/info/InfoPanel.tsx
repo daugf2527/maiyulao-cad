@@ -7,6 +7,7 @@ import type { Inspect } from '../../lib/types'
 import { Fact } from '../../ui/Fact'
 import { ScrollArea } from '../../ui/ScrollArea'
 import { Caution, Loaded } from '../../ui/Status'
+import { placedObjects } from './objects'
 
 const RELEASES: Record<string, string> = {
   AC1012: 'R13', AC1014: 'R14', AC1015: '2000', AC1018: '2004', AC1021: '2007', AC1024: '2010', AC1027: '2013', AC1032: '2018',
@@ -36,11 +37,12 @@ function FileSection({ data }: { data: Inspect['inspect'] }) {
   const { info } = useI18n().t
   const release = RELEASES[data.probe.version_code]
   const fonts = data.missing_shx_fonts ?? []
+  const objects = placedObjects(data)
   return (
     <Section title={info.file}>
       <Fact name={info.format} value={release ? `AutoCAD ${release}` : data.probe.version_code} />
       <Fact name={info.size} value={fileSize(data.probe.file_size_bytes)} />
-      <Fact name={info.objects} value={count(data.visible_entities)} />
+      {objects !== undefined && <Fact name={info.objects} value={count(objects)} />}
       {(data.xrefs?.length ?? 0) > 0 && <Fact name={info.linked} value={count(data.xrefs!.length)} />}
       {fonts.length > 0 && <Caution>{info.missingFonts(fonts.join(', '))}</Caution>}
       {data.needs_oda_fallback && <Caution>{info.needsAutocad}</Caution>}

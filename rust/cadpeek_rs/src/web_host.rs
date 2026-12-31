@@ -366,10 +366,10 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
                 // inspection reservation) against the budget left in this process. A budget
                 // refusal degrades to the deferred summary; every other error still fails.
                 let err = CadError::from(raw);
-                if err.code() != crate::CadErrorCode::ResourceLimit {
+                let Some(reason) = budget_refusal_reason(&err) else {
                     return Err(err);
-                }
-                deferred_reason = Some("resource_limit");
+                };
+                deferred_reason = Some(reason);
                 deferred_detail = Some(err.to_string());
             }
         }
@@ -433,6 +433,18 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
     }
     opening_limits(&mut summary, texts_total, depth_truncated_count, cycle_refs_count);
     Ok(json!({ "doc_id": doc_id, "snapshot_version": doc_id, "inspect": summary }))
+}
+
+/// Why the shared walker's refusal still opens the deferred summary, or `None` when the error
+/// must fail the opening. `memory_budget`: the walker's working set did not fit the budget left
+/// in this process. `resource_limit`: any other hard cap on the walk (expansion estimate,
+/// amplification, entity ceilings); the sheet can still open from its top-level objects.
+fn budget_refusal_reason(err: &CadError) -> Option<&'static str> {
+    match err {
+        CadError::ResourceLimit { memory_budget: true, .. } => Some("memory_budget"),
+        CadError::ResourceLimit { memory_budget: false, .. } => Some("resource_limit"),
+        _ => None,
+    }
 }
 
 /// Opening summary from the shared inspect walker, the same placement the detail view reads.
@@ -1670,4 +1682,41 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
         done.store(true, Ordering::Release);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_set_refusal_is_reported_as_memory_budget() {
+        let typed = CadError::resource_memory_limit("expanded scene workspace needs ~22 MB");
+        assert_eq!(budget_refusal_reason(&typed), Some("memory_budget"));
+        // The walker hands its refusal back as text; the reclassified error keeps the flag.
+        let text = "ResourceLimitExceeded: expanded scene workspace needs ~22119168 bytes, \
+                    0 reserved, 20971520 available budget";
+        assert_eq!(budget_refusal_reason(&CadError::from(text.to_owned())), Some("memory_budget"));
+    }
+
+    #[test]
+    fn other_hard_caps_degrade_with_their_own_reason() {
+        for err in [
+            CadError::expansion_budget_exceeded("expansion would produce ~300000000 entities"),
+            CadError::from("ExpansionBudgetExceeded: amplification too high".to_owned()),
+            CadError::resource_limit("too many entities"),
+        ] {
+            assert_eq!(budget_refusal_reason(&err), Some("resource_limit"), "{err}");
+        }
+    }
+
+    #[test]
+    fn non_budget_errors_are_not_degradable() {
+        for err in [
+            CadError::invalid_args("unknown layout"),
+            CadError::parse_error("bad DXF group code"),
+            CadError::from("FileNotFound: missing.dwg".to_owned()),
+        ] {
+            assert_eq!(budget_refusal_reason(&err), None, "{err}");
+        }
+    }
 }
