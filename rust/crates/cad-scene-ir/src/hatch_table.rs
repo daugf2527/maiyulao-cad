@@ -1339,7 +1339,7 @@ mod tests {
             HatchPatternOutput::SolidCoverage(cov) => cov,
             other => panic!("1 px spacing must fold into coverage: {other:?}"),
         };
-        let cov_k = 0.1 * 0.95;
+        let cov_k: f64 = 0.1 * 0.95;
         let expected = 1.0 - (1.0 - cov_k).powi(n as i32);
         let first_64 = 1.0 - (1.0 - cov_k).powi(64);
         assert!(
