@@ -100,6 +100,29 @@ fn the_stored_corner_is_beside_the_lines() {
     }
 }
 
+/// More than one line: the lines end at the middle of the first line, which is the corner the
+/// file stores minus half a line. At the middle of the whole text, AutoCAD would move the text
+/// down, and `set` with `value` refuses such a leader (#1338).
+#[test]
+fn a_multi_line_text_is_attached_at_its_first_line() {
+    for ext in ["dwg", "dxf"] {
+        for (tips, on_left) in cases() {
+            let dir = hermetic_tempdir();
+            let out = create(dir.path(), &format!("new.{ext}"), json!([callout(&tips, "FIRST\nSECOND")]));
+            let [m] = &multileaders(&read(&out))[..] else { panic!("{tips}") };
+            let c = &m.context;
+            assert_eq!(c.text_string, r"FIRST\PSECOND", "{ext} {tips}");
+            let corner = if on_left { Corner::TopRight } else { Corner::TopLeft };
+            assert_eq!((c.text_attachment_point, m.text_attachment_point), (corner, corner), "{ext} {tips}");
+            let top = At::MiddleOfTopLine;
+            assert_eq!((c.text_left_attachment, c.text_right_attachment), (top, top), "{ext} {tips}");
+            assert_eq!((m.text_left_attachment, m.text_right_attachment), (top, top), "{ext} {tips}");
+            let side = if on_left { -1. } else { 1. };
+            assert_eq!((c.text_location.x, c.text_location.y), (AT[0] + side * GAP, AT[1] + HEIGHT / 2.));
+        }
+    }
+}
+
 const WINDOW: [f64; 4] = [0., 0., 200., 100.];
 
 fn picture(src: &Path, name: &str) -> (image::GrayImage, Value) {

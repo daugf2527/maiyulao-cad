@@ -4774,6 +4774,10 @@ return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
                 ])
                 .build();
             ml.context.leader_roots[0].connection_point = acadrust::Vector3::new(100.0, 50.0, 0.0);
+            // As AutoCAD stores a leader with more than one line: at the middle of the first.
+            let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+            (ml.text_left_attachment, ml.text_right_attachment) = (top, top);
+            (ml.context.text_left_attachment, ml.context.text_right_attachment) = (top, top);
             doc.add_entity(acadrust::EntityType::MultiLeader(Box::new(ml)))
                 .expect("add multileader");
 
@@ -4830,14 +4834,20 @@ return d.save("mleader_spline_replay.dxf");"#
             .expect("open replay")
             .read()
             .expect("read replay");
-        let texts: Vec<String> = replayed
+        let texts: Vec<_> = replayed
             .entities()
             .filter_map(|e| match e {
-                acadrust::EntityType::MultiLeader(ml) => Some(ml.context.text_string.clone()),
+                acadrust::EntityType::MultiLeader(ml) => Some((
+                    ml.context.text_string.clone(),
+                    [ml.text_left_attachment, ml.text_right_attachment],
+                    [ml.context.text_left_attachment, ml.context.text_right_attachment],
+                )),
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, vec![r"MULTILEADER\PTEST\P123".to_owned()]);
+        // The replay keeps the lines and where the leader lines meet them, so "not lossy" holds.
+        let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+        assert_eq!(texts, vec![(r"MULTILEADER\PTEST\P123".to_owned(), [top, top], [top, top])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

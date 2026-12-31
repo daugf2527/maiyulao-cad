@@ -3,6 +3,10 @@
 `d.multileader` takes the same plain text as `d.mtext`: a line break is stored as `\\P`, and
 `\\`, `{`, `}` are escaped. `decompile` reads the text back the same way, so the replayed
 leader has the lines of the source instead of one long line.
+
+A leader with more than one line is attached at the middle of its first line (1, AutoCAD's
+"Middle of top line"), not at the middle of the whole text (2): the stored corner is the top of
+the text, so only that keeps the lines at the text, and `set` with `value` can still change it.
 """
 
 import json
@@ -56,6 +60,41 @@ def _mleader_texts(binary, drawing):
     return [e.get("text") or "" for e in json.loads(out)["entities"]]
 
 
+MIDDLE_OF_TOP_LINE, MIDDLE_OF_TEXT = 1, 2
+
+
+def _attachments(ml):
+    """The left and right attachment of the entity and of its context, as stored."""
+    return (ml.dxf.text_left_attachment_type, ml.dxf.text_right_attachment_type,
+            ml.context.left_attachment, ml.context.right_attachment)
+
+
+def _mleader_handles(binary, drawing):
+    out = subprocess.check_output(
+        [binary, "query", str(drawing), "--layout", "Model", "--no-rotate", "--type", "MULTILEADER",
+         "--json", "--limit", "100000"],
+        timeout=120,
+    )
+    return {e["handle_hex"]: e.get("text") or "" for e in json.loads(out)["entities"]}
+
+
+def _set_value(binary, src, handle_hex, value):
+    snapshot = json.loads(subprocess.check_output(
+        [binary, "query", str(src), "--instances", "--limit", "1", "--json"], timeout=120,
+    ))["snapshot_version"]
+    spec = Path(src).with_name("edit.json")
+    spec.write_text(json.dumps({"snapshot_version": snapshot, "operations": [
+        {"op": "set", "handle_hex": handle_hex, "value": value}]}), encoding="utf-8")
+    out = Path(src).with_name("edited" + Path(src).suffix)
+    if out.exists():
+        out.unlink()
+    run = subprocess.run(
+        [binary, "annotate", str(src), "--edit", str(spec), "-o", str(out), "--json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    return json.loads(run.stdout), out
+
+
 def _decompile(name):
     return (
         f'const doc = cad.open("{name}", {{ layout: "Model", auto_rotate: false }});'
@@ -78,6 +117,7 @@ def test_multileader_writes_line_breaks_and_escapes_like_mtext(tmp_path):
     assert ml.context.mtext.default_content == r"Line 1\PLine 2 \{x\} C:\\tmp"
     assert ml.context.mtext.default_content == mt.text
     assert _mleader_texts(binary, tmp_path / "ml.dxf") == ["Line 1\nLine 2 {x} C:\\tmp"]
+    assert _attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4
 
     dec = _ok(_eval(binary, tmp_path, _decompile("ml.dxf")))
     assert f"d.multileader([[0, 0]], [20, 10], {json.dumps(value)}, " in dec["code"], dec["code"]
@@ -85,6 +125,25 @@ def test_multileader_writes_line_breaks_and_escapes_like_mtext(tmp_path):
     replay = _ok(_eval(binary, tmp_path, dec["code"] + '\nd.save("replay.dxf"); '
                        + _decompile("replay.dxf").replace("return dec;", "return dec.code;")))
     assert replay == dec["code"], "the round trip must give the same code"
+    (replayed,) = ezdxf.readfile(tmp_path / "replay.dxf").modelspace().query("MULTILEADER")
+    assert _attachments(replayed) == (MIDDLE_OF_TOP_LINE,) * 4
+
+
+@pytest.mark.parametrize("value", ["ONE", "A MUCH LONGER FIRST LINE\nTWO\nTHREE"])
+def test_set_value_works_on_a_new_multi_line_multileader(tmp_path, value):
+    binary = _binary()
+    for tips, side in (([[0, 0]], "right"), ([[60, 0]], "left")):
+        _ok(_eval(binary, tmp_path, (
+            'const d = new cad.Drawing({ units: "mm" });'
+            f'd.multileader({json.dumps(tips)}, [20, 10], "FIRST\\nSECOND", {{ height: 2.5 }});'
+            'return d.save("ml.dxf");'
+        )))
+        (ml,) = ezdxf.readfile(tmp_path / "ml.dxf").modelspace().query("MULTILEADER")
+        assert _attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4, side
+        (handle,) = _mleader_handles(binary, tmp_path / "ml.dxf")
+        result, out = _set_value(binary, tmp_path / "ml.dxf", handle, value)
+        assert result.get("ok") is True, (side, result)
+        assert _mleader_texts(binary, out) == [value], side
 
 
 @pytest.mark.parametrize(
@@ -120,6 +179,8 @@ def test_single_line_multileader_is_unchanged(tmp_path):
     )))
     (ml,) = ezdxf.readfile(tmp_path / "one.dxf").modelspace().query("MULTILEADER")
     assert ml.context.mtext.default_content == "NOTE"
+    # One line: its middle is the middle of the text, as before.
+    assert _attachments(ml) == (MIDDLE_OF_TEXT,) * 4
     dec = _ok(_eval(binary, tmp_path, _decompile("one.dxf")))
     assert 'd.multileader([[0, 0]], [20, 10], "NOTE", ' in dec["code"], dec["code"]
 
@@ -145,3 +206,18 @@ def test_real_multi_line_multileaders_keep_their_lines_after_replay(tmp_path):
         assert text.splitlines() in lines, (text, [t for t in replayed if "\n" in t])
     epdm = [t for t in replayed if t.startswith("EPDM ROOF CONSTRUCTION")]
     assert epdm and all(t.count("\n") >= 6 for t in epdm), epdm
+
+    # Every replayed leader with more than one line is attached at its first line, so a new
+    # text keeps the lines at it.
+    leaders = ezdxf.readfile(tmp_path / "replay.dxf").modelspace().query("MULTILEADER")
+    multi = [ml for ml in leaders if "\\P" in ml.context.mtext.default_content]
+    assert len(multi) >= 10
+    assert all(_attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4 for ml in multi), [
+        (_attachments(ml), ml.context.mtext.default_content) for ml in multi
+        if _attachments(ml) != (MIDDLE_OF_TOP_LINE,) * 4]
+    handles = _mleader_handles(binary, tmp_path / "replay.dxf")
+    handle = next(h for h, t in handles.items() if t.startswith("EPDM ROOF CONSTRUCTION"))
+    result, out = _set_value(binary, tmp_path / "replay.dxf", handle, "EPDM ROOF\nREVISED")
+    assert result.get("ok") is True, result
+    assert "EPDM ROOF\nREVISED" in _mleader_texts(binary, out)
+

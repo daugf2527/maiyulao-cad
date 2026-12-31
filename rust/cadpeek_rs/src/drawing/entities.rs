@@ -3,7 +3,7 @@ use super::{
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
-    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType, TextAttachmentType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -40,10 +40,19 @@ fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
     };
     // AutoCAD draws the text from this corner. The builder leaves it at the center.
     (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    // The builder attaches the lines to the middle of the whole text. With more than one line,
+    // AutoCAD would put that middle at the lines and move the text down, and `set` with `value`
+    // could not keep the lines at it. The middle of the first line is where they end below.
+    if super::leaders::first_line(&ml.context.text_string).1 {
+        let at = TextAttachmentType::MiddleOfTopLine;
+        (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
+        (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
+    }
     let c = &mut ml.context;
     (c.text_attachment_point, c.text_alignment) = (corner, align);
     c.landing_gap = c.text_height * TEXT_GAP;
-    // Attached at its middle, so the top of the text is half its height above the lines.
+    // Attached at the middle of its first line, so the top of the text is half the height of a
+    // line above the lines.
     let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
     c.text_location = c.content_base_point + by;
     for root in &mut c.leader_roots {

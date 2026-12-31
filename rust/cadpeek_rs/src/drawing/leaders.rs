@@ -88,7 +88,7 @@ fn content_blocker(m: &MultiLeader) -> Option<String> {
 
 /// The first line of MTEXT content: whether it has the height of the object, and whether more
 /// lines follow.
-fn first_line(text: &str) -> (bool, bool) {
+pub(super) fn first_line(text: &str) -> (bool, bool) {
     let mut plain = true;
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
