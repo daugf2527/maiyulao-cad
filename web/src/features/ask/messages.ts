@@ -1,4 +1,4 @@
-import { MAX_FILE_BYTES, type ChatEvent, type Question, type Reply, type Request, type Step } from '../../../shared/chat.ts'
+import { MAX_FILE_BYTES, type ChatEvent, type Question, type Reply, type Request, type Shown, type Step } from '../../../shared/chat.ts'
 import type { Mention } from './mentions.ts'
 import type { Attached } from './readFile.ts'
 
@@ -8,11 +8,11 @@ export const MAX_KEPT_FILE_BYTES = MAX_FILE_BYTES * 2
 /** An answer is words, steps and requests to the person, in the order they came. */
 export type Part =
   | { type: 'text'; text: string }
-  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed' }
+  | { type: 'step'; step: Step; state: 'running' | 'done' | 'failed'; shown?: Shown }
   | { type: 'request'; request: Request; reply?: Reply; /** The AI does not wait for a reply any more. */ ended?: true }
 
 /** What the question is about, at the moment it is sent. */
-export type About = { docId: string; layout: string; selected: string[] }
+export type About = { docId: string; layout: string; selected: string[]; /** The objects are what an answer showed, and not the choice of the person. */ isPointed?: boolean }
 
 /** What the person made, to send it or to change it later. `question` is `text` with the mentions in front. */
 export type Written = { question: string; text: string; mentions: Mention[]; files: Attached[] }
@@ -51,7 +51,7 @@ export function withEvent(parts: Part[], event: Exclude<ChatEvent, { type: 'end'
     return parts.map((part) => (part.type === 'request' && part.request.id === event.id ? { ...part, ended: true, reply: event.reply } : part))
   }
   if (event.type === 'step-end') {
-    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done' } : part))
+    return parts.map((part) => (part.type === 'step' && part.step.id === event.id ? { ...part, state: event.failed ? 'failed' : 'done', ...(event.shown && { shown: event.shown }) } : part))
   }
   const last = parts.at(-1)
   if (last?.type === 'text') return [...parts.slice(0, -1), { type: 'text', text: last.text + event.text }]
