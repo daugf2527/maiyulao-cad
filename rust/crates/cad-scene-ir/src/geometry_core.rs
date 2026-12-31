@@ -1226,6 +1226,12 @@ pub fn leaf_entity_bbox_mat4_scaled(
         EntityType::Unknown(_) | EntityType::Extended(_) => {
             leaf_custom_or_proxy_bbox(e, decode_ctx, dim_scale).and_then(transform_raw_box)
         }
+        // Block content is drawn wherever the leader is, nested or not, so frame it by its
+        // block here too. The block walk handles leaders nested in that block itself, with
+        // its own cycle stack, so this arm is never re-entered for the same chain.
+        _ if crate::entity_geom::leader::placed_block_leader(source.doc, e).is_some() => {
+            multileader_block_leaf_bbox(e, world, source)?
+        }
         // Its own bounds leave out the text. Without text, the text point can be an unused zero.
         EntityType::MultiLeader(ml) if ml.text().is_some_and(|text| !text.is_empty()) => {
             crate::entity_geom::leader::extract_multileader(ml, decode_ctx, 1.0, |x, y| world.apply_xy(x, y))
@@ -1244,6 +1250,42 @@ pub fn leaf_entity_bbox_mat4_scaled(
             transform_raw_box((bb.min.x, bb.min.y, bb.max.x, bb.max.y))
         }
     })
+}
+
+/// A block MULTILEADER measured on its own, outside a block walk: its content block is
+/// walked from its definition, as an INSERT of that block at the top level would be.
+fn multileader_block_leaf_bbox(
+    e: &EntityType,
+    world: &crate::transform::Mat4,
+    source: TextSource<'_>,
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    let Some((ml, content)) = crate::entity_geom::leader::placed_block_leader(source.doc, e) else {
+        return Ok(None);
+    };
+    let leaf = BlockLeafBounds { decode: source.decode, shown: None };
+    let layer_states = build_layer_states(source.doc);
+    let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    let mut steps = BLOCK_BBOX_STEPS;
+    let (content_box, _, _) = compute_block_bbox_rec(
+        source.doc,
+        &leaf,
+        content,
+        &layer_states,
+        None,
+        0,
+        &mut stack,
+        &mut HashMap::new(),
+        &mut steps,
+    )?;
+    Ok(crate::entity_geom::leader::multileader_bounds(
+        source,
+        ml,
+        |_| content_box,
+        Some(&layer_states),
+        world,
+        |x, y| world.apply_xy(x, y),
+    )
+    .map(Into::into))
 }
 
 #[cfg(any(test, feature = "test-probes"))]
@@ -1740,7 +1782,35 @@ pub fn compute_block_bbox_rec(
                     }
                 }
                 EntityType::AttributeDefinition(_) => None,
-                _ => leaf.leaf(doc, e)?,
+                // Block content is placed like an INSERT, so its block joins this walk: the
+                // shared stack stops a cycle and the memo serves every other instance.
+                other => match crate::entity_geom::leader::placed_block_leader(doc, other) {
+                    Some((ml, content)) => {
+                        let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
+                            doc,
+                            leaf,
+                            content,
+                            layer_states,
+                            xclip_index,
+                            depth + 1,
+                            stack,
+                            memo,
+                            step_budget,
+                        )?;
+                        max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
+                        incomplete |= sub_inc;
+                        crate::entity_geom::leader::multileader_bounds(
+                            TextSource { doc, decode: leaf.decode },
+                            ml,
+                            |_| sub_blk_box,
+                            Some(layer_states),
+                            &crate::transform::Mat4::IDENTITY,
+                            |x, y| (x, y),
+                        )
+                        .map(Into::into)
+                    }
+                    None => leaf.leaf(doc, other)?,
+                },
             };
             if let Some((x0, y0, x1, y1)) = bb_opt {
                 xmin = xmin.min(x0);
@@ -2150,7 +2220,8 @@ pub fn entity_bbox_rotated_indexed_with_layers(
     match e {
         EntityType::MultiLeader(ml) => {
             let source = TextSource { doc, decode: &decode_ctx };
-            crate::entity_geom::leader::multileader_bounds(source, ml, blk_bboxes, &rot_mat, apply_r)
+            let block_box = |name: &str| blk_bboxes.get(name).copied();
+            crate::entity_geom::leader::multileader_bounds(source, ml, block_box, layer_states, &rot_mat, apply_r)
                 .map(Into::into)
         }
         EntityType::Dimension(d) => estimated_bounds(dimension_bounds_2d(doc, e, d, apply_r)),

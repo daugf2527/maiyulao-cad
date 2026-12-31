@@ -2,24 +2,36 @@
 //! only to ATTDEFs directly inside that block, never to nested INSERTs.
 use super::{resolve_entity_color, EmitCtx, RichBuildCtx, WalkCtx};
 pub(super) use crate::entity_geom::leader::block_attribute_value as attribute_value;
+use crate::entity_geom::leader::BlockContentIssue;
 use acadrust::entities::MultiLeader;
 
 impl RichBuildCtx<'_> {
+    /// Draws the content block. When it cannot be placed, only the block is left out:
+    /// the leader lines are still drawn, so this is a block skip, never an entity skip.
     pub(super) fn emit_leader_block(
         &mut self,
         ml: &MultiLeader,
         ctx: &EmitCtx<'_>,
         stack: &mut Vec<String>,
     ) {
-        let Some((name, placement)) =
-            crate::entity_geom::leader::block_content_placement(self.doc, ml)
-        else {
-            return self.skip_entity(ctx.e, "unresolved_block");
+        let placed = crate::entity_geom::leader::block_content_placement(self.doc, ml)
+            .map(|(name, placement)| (name, ctx.world.mul(&placement)))
+            .and_then(|(name, world)| {
+                if world.0.iter().all(|v| v.is_finite()) {
+                    Ok((name, world))
+                } else {
+                    Err(BlockContentIssue::NonFinitePlacement)
+                }
+            });
+        let (name, world) = match placed {
+            Ok(placed) => placed,
+            Err(issue) => {
+                crate::cad_trace!("render.block_skip", "path"=>self.trace_path,
+                    "handle"=>format!("{:X}", ctx.e.common().handle.value()),
+                    "reason"=>issue.reason());
+                return;
+            }
         };
-        let world = ctx.world.mul(&placement);
-        if !world.0.iter().all(|v| v.is_finite()) {
-            return self.skip_entity(ctx.e, "nonfinite_projection");
-        }
         let values = crate::entity_geom::leader::block_attribute_values(ml);
         let parent_color = resolve_entity_color(
             ml.context.block_content_color,

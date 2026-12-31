@@ -409,3 +409,174 @@ fn multileader_block_keeps_an_overlong_instance_value_whole() {
     let (labels, _) = labels_and_lines(&draw(&doc, ml, false));
     assert_eq!(labels, [(value, [110., 220.])]);
 }
+
+/// TAG draws a symbol from (2, 2) to (4, 4) and one instance value beyond it.
+fn valued_leader(doc: &mut CadDocument, value_layer: &str) -> MultiLeader {
+    let mut tag = BlockRecord::new("TAG");
+    tag.handle = doc.allocate_handle();
+    tag.entity_handles.push(
+        doc.add_entity(EntityType::Line(Line::from_coords(2., 2., 0., 4., 4., 0.)))
+            .expect("add symbol"),
+    );
+    let mut def = AttributeDefinition::simple("ID");
+    def.insertion_point = Vector3::new(21., 4., 0.);
+    def.height = 1.5;
+    def.common.layer = value_layer.to_string();
+    let h = doc
+        .add_entity(EntityType::AttributeDefinition(def))
+        .expect("add ATTDEF");
+    tag.entity_handles.push(h);
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(tag.handle, Vector3::new(10., 20., 0.));
+    let mut attr = BlockAttribute::new("T42");
+    attr.attribute_definition_handle = Some(h);
+    ml.block_attributes.push(attr);
+    doc.block_records.add(tag).expect("add block");
+    ml
+}
+
+#[test]
+fn multileader_block_frame_is_the_same_inside_an_insert() {
+    let mut doc = CadDocument::new();
+    let ml = valued_leader(&mut doc, "0");
+    let mut host = BlockRecord::new("HOST");
+    host.handle = doc.allocate_handle();
+    host.entity_handles.push(
+        doc.add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+            .expect("add leader"),
+    );
+    doc.block_records.add(host).expect("add host");
+    let boxes = crate::geometry_core::compute_block_bboxes(&doc, &HashMap::new());
+
+    // At the top level the frame is the symbol plus its value (y 24..25.5), never the
+    // anchor (10, 20).
+    let wf = AttributeDefinition::simple("ID").width_factor;
+    let w = cad_kernel::mtext::estimate_cad_text_width("T42", 1.5, wf).max(1.5 * 0.25);
+    let top = frame(&doc, &ml, &boxes).expect("top-level frame");
+    assert_box(Some(top), (12., 22., 31. + w, 25.5));
+
+    // A leader measured on its own walks its block exactly like the cached frame.
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let alone = crate::geometry_core::entity_raw_bbox_2d_in_doc(
+        &EntityType::MultiLeader(Box::new(ml.clone())),
+        crate::geometry_core::TextSource { doc: &doc, decode: &decode },
+    )
+    .expect("complete");
+    assert_box(alone, top);
+
+    // Placed again by an INSERT, the drawn block and its value stay inside the frame,
+    // and the bare anchor still stays out of it.
+    let ins = acadrust::entities::Insert::new("HOST", Vector3::new(100., 0., 0.));
+    let nested = crate::geometry_core::entity_bbox_rotated_indexed(
+        &doc,
+        &EntityType::Insert(ins),
+        &boxes,
+        None,
+        1.,
+        0.,
+        false,
+    );
+    assert_box(nested, (top.0 + 100., top.1, top.2 + 100., top.3));
+}
+
+#[test]
+fn multileader_block_values_read_the_viewport_layer_states() {
+    let mut doc = CadDocument::new();
+    let mut notes = acadrust::tables::Layer::new("NOTES");
+    notes.handle = doc.allocate_handle();
+    doc.layers.add(notes).expect("add layer");
+    let ml = valued_leader(&mut doc, "NOTES");
+    let boxes = HashMap::from([("TAG".to_owned(), (2., 2., 4., 4.))]);
+    let e = EntityType::MultiLeader(Box::new(ml));
+    let measure = |states: Option<&HashMap<String, crate::LayerState>>| {
+        crate::geometry_core::entity_bbox_rotated_indexed_with_layers(
+            &doc, &e, &boxes, states, None, 1., 0., false,
+        )
+    };
+    let mut states = crate::build_layer_states(&doc);
+    // The document shows NOTES, so the value is framed.
+    assert!(measure(Some(&states)).expect("frame").2 > 31.);
+    assert!(measure(None).expect("frame").2 > 31.);
+    // A viewport that freezes NOTES hides the value from the render walk; the frame follows.
+    for state in states.values_mut() {
+        if state.canonical_name.eq_ignore_ascii_case("NOTES") {
+            state.visible = false;
+        }
+    }
+    assert_box(measure(Some(&states)), (12., 22., 14., 24.));
+}
+
+#[test]
+fn multileader_block_in_its_own_block_stops_at_the_cycle() {
+    let mut doc = CadDocument::new();
+    let mut looped = BlockRecord::new("LOOP");
+    looped.handle = doc.allocate_handle();
+    looped.entity_handles.push(
+        doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 1., 0.)))
+            .expect("add line"),
+    );
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(looped.handle, Vector3::ZERO);
+    looped.entity_handles.push(
+        doc.add_entity(EntityType::MultiLeader(Box::new(ml.clone())))
+            .expect("add leader"),
+    );
+    doc.block_records.add(looped).expect("add block");
+
+    let boxes = crate::geometry_core::compute_block_bboxes(&doc, &HashMap::new());
+    assert_eq!(boxes.get("LOOP"), Some(&(0., 0., 1., 1.)));
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let alone = crate::geometry_core::entity_raw_bbox_2d_in_doc(
+        &EntityType::MultiLeader(Box::new(ml)),
+        crate::geometry_core::TextSource { doc: &doc, decode: &decode },
+    )
+    .expect("complete");
+    assert_box(alone, (0., 0., 1., 1.));
+}
+
+#[test]
+fn multileader_block_issues_leave_the_leader_drawn() {
+    use crate::entity_geom::leader::{block_content_placement, BlockContentIssue};
+    use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
+    let mut doc = CadDocument::new();
+    let mut ml = valued_leader(&mut doc, "0");
+    let mut line = LeaderLine::new(0);
+    line.points = vec![Vector3::new(-5., 1., 0.)];
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(8., 21., 0.);
+    root.direction = Vector3::new(1., 0., 0.);
+    root.landing_distance = 2.;
+    root.lines = vec![line];
+    ml.context.leader_roots = vec![root];
+    assert!(block_content_placement(&doc, &ml).is_ok());
+
+    let mut flat = ml.clone();
+    flat.context.block_content_normal = Vector3::ZERO;
+    let mut missing = ml.clone();
+    missing.context.block_content_handle = Some(doc.allocate_handle());
+    missing.block_content_handle = None;
+    let mut far = ml.clone();
+    far.context.block_content_location = Vector3::new(f64::INFINITY, 0., 0.);
+    let mut text = ml.clone();
+    text.content_type = acadrust::entities::LeaderContentType::MText;
+    for (variant, issue, reason) in [
+        (&flat, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
+        (&missing, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
+        (&far, BlockContentIssue::NonFinitePlacement, "nonfinite_projection"),
+        (&text, BlockContentIssue::NotBlock, "not_block_content"),
+    ] {
+        assert_eq!(block_content_placement(&doc, variant).err(), Some(issue));
+        assert_eq!(issue.reason(), reason);
+    }
+
+    // Only the block is left out: every leader stroke of the placed draw remains.
+    let (labels, placed) = labels_and_lines(&draw(&doc, ml, false));
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    for variant in [flat, missing] {
+        let (labels, lines) = labels_and_lines(&draw(&doc, variant, false));
+        assert!(labels.is_empty(), "{labels:?}");
+        assert!(!lines.is_empty());
+        assert_eq!(lines.len() + 1, placed.len(), "{lines:?} vs {placed:?}");
+        assert!(lines.iter().all(|l| placed.contains(l)), "{lines:?}");
+    }
+}

@@ -1,7 +1,7 @@
 //! Bind the document decoder to the kernel's multi-leader projection.
 
 use crate::decode_ctx::DocDecodeCtx;
-use crate::geometry_core::{attribute_corners_2d, TextSource};
+use crate::geometry_core::{attribute_corners_2d, child_visible_with_layers, TextSource};
 use acadrust::entities::{AttributeEntity, MultiLeader};
 use acadrust::{EntityType, Handle};
 pub use cad_kernel::entity_geom::leader::ExtractedMultiLeader;
@@ -23,32 +23,58 @@ pub fn extract_multileader(
     )
 }
 
+/// Why block content has no placement. The reason doubles as the trace reason code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockContentIssue {
+    /// The content type is not a block.
+    NotBlock,
+    /// Neither block handle names a block definition.
+    UnresolvedBlock,
+    /// Group 11 (the block normal) cannot define an OCS.
+    InvalidNormal,
+    /// Location, rotation or scale overflow the placement.
+    NonFinitePlacement,
+}
+
+impl BlockContentIssue {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::NotBlock => "not_block_content",
+            Self::UnresolvedBlock => "unresolved_block",
+            Self::InvalidNormal => "invalid_block_normal",
+            Self::NonFinitePlacement => "nonfinite_projection",
+        }
+    }
+}
+
 /// Placement of the leader's content block, before subtracting its definition base point.
 /// Group 15 is the WCS anchor. Group 47 can still be identity, or hold a stale translation.
 pub fn block_content_placement<'a>(
     doc: &'a acadrust::CadDocument,
     ml: &MultiLeader,
-) -> Option<(&'a str, crate::transform::Mat4)> {
+) -> Result<(&'a str, crate::transform::Mat4), BlockContentIssue> {
     use crate::transform::Mat4;
 
     if !matches!(
         ml.content_type,
         acadrust::entities::LeaderContentType::Block
     ) {
-        return None;
+        return Err(BlockContentIssue::NotBlock);
     }
     let content = &ml.context;
-    let handle = content
+    let record = content
         .block_content_handle
         .filter(|h| !h.is_null())
         .or(ml.block_content_handle)
-        .filter(|h| !h.is_null())?;
-    let record = doc
-        .block_records
-        .iter()
-        .find(|br| br.handle == handle && !br.is_layout())?;
+        .filter(|h| !h.is_null())
+        .and_then(|handle| {
+            doc.block_records
+                .iter()
+                .find(|br| br.handle == handle && !br.is_layout())
+        })
+        .ok_or(BlockContentIssue::UnresolvedBlock)?;
     if !cad_kernel::transform::ocs_normal_is_defined(&content.block_content_normal) {
-        return None;
+        return Err(BlockContentIssue::InvalidNormal);
     }
     let p = content.block_content_location;
     let s = content.block_content_scale;
@@ -56,10 +82,25 @@ pub fn block_content_placement<'a>(
         .mul(&Mat4::from_ocs_arbitrary_axis(content.block_content_normal))
         .mul(&Mat4::rotation_z(content.block_rotation))
         .mul(&Mat4::scale(s.x, s.y, s.z));
-    mat.0
-        .iter()
-        .all(|v| v.is_finite())
-        .then_some((record.name.as_str(), mat))
+    if mat.0.iter().all(|v| v.is_finite()) {
+        Ok((record.name.as_str(), mat))
+    } else {
+        Err(BlockContentIssue::NonFinitePlacement)
+    }
+}
+
+/// A MULTILEADER whose content block resolves, with that block's name: the leaders
+/// that frame like an INSERT of their block.
+pub fn placed_block_leader<'a, 'e>(
+    doc: &'a acadrust::CadDocument,
+    e: &'e EntityType,
+) -> Option<(&'e MultiLeader, &'a str)> {
+    let EntityType::MultiLeader(ml) = e else {
+        return None;
+    };
+    let ml: &'e MultiLeader = ml;
+    let (name, _) = block_content_placement(doc, ml).ok()?;
+    Some((ml, name))
 }
 
 /// Resolve instance values the same way for framing and rendering. The last
@@ -93,19 +134,25 @@ pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<Enti
 /// drawn geometry, so once the block resolves its own bounds replace the anchor,
 /// as an INSERT's extents leave out its insertion point. An unresolved block keeps
 /// the anchor as its stand-in.
+///
+/// `block_box` gives the content block's geometry bounds in definition coordinates,
+/// the same box an INSERT of that block reads, so a leader framed at the top level and
+/// one nested in an INSERT measure the same block. `layer_states` carries viewport
+/// overrides for the instance values, as the render walk applies them.
 pub(crate) fn multileader_bounds(
     source: TextSource<'_>,
     ml: &MultiLeader,
-    blocks: &HashMap<String, (f64, f64, f64, f64)>,
+    block_box: impl FnOnce(&str) -> Option<(f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, crate::LayerState>>,
     parent: &crate::transform::Mat4,
     apply: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<[f64; 4]> {
     let ex = extract_multileader(ml, source.decode, 1.0, apply);
-    if block_content_placement(source.doc, ml).is_none() {
+    if block_content_placement(source.doc, ml).is_err() {
         return ex.map(|ex| ex.bbox);
     }
     let lines = ex.as_ref().and_then(leader_bounds);
-    match (lines, block_content_bounds(source, ml, blocks, parent)) {
+    match (lines, block_content_bounds(source, ml, block_box, layer_states, parent)) {
         (Some(a), Some(b)) => Some(cad_kernel::geom2d::union_box(a, b)),
         (a, b) => a.or(b),
     }
@@ -126,11 +173,12 @@ fn leader_bounds(ex: &ExtractedMultiLeader) -> Option<[f64; 4]> {
 pub(crate) fn block_content_bounds(
     source: TextSource<'_>,
     ml: &MultiLeader,
-    blocks: &HashMap<String, (f64, f64, f64, f64)>,
+    block_box: impl FnOnce(&str) -> Option<(f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, crate::LayerState>>,
     parent: &crate::transform::Mat4,
 ) -> Option<[f64; 4]> {
     let doc = source.doc;
-    let (name, placement) = block_content_placement(doc, ml)?;
+    let (name, placement) = block_content_placement(doc, ml).ok()?;
     let base = cad_kernel::block_base_point(doc, name);
     let world = parent
         .mul(&placement)
@@ -141,9 +189,7 @@ pub(crate) fn block_content_bounds(
         let corners = pts.map(|(x, y)| world.apply_xy(x, y).into());
         cad_kernel::geom2d::bbox_from_points(&corners)
     };
-    let mut bbox = blocks
-        .get(name)
-        .and_then(|&(l, b, r, t)| bounds([(l, b), (l, t), (r, t), (r, b)]));
+    let mut bbox = block_box(name).and_then(|(l, b, r, t)| bounds([(l, b), (l, t), (r, t), (r, b)]));
     if ml.block_attributes.is_empty() {
         return bbox;
     }
@@ -168,13 +214,11 @@ pub(crate) fn block_content_bounds(
             continue;
         };
         // Measurement ignores attribute flags (#1482), so apply the display policy here,
-        // the same one the render path applies to the instantiated value.
-        let layer = cad_kernel::effective_child_layer(&att.common.layer, &ml.common.layer, 1);
+        // the same one the render path applies to the instantiated value. Layer 0 follows
+        // the leader, which the caller has already found visible; any other layer reads
+        // the same viewport-aware states as the INSERT attributes beside it.
         if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility)
-            || doc
-                .layers
-                .get(layer)
-                .is_some_and(|l| l.is_off() || l.is_frozen() || !l.is_visible())
+            || !child_visible_with_layers(doc, &att.common, layer_states)
         {
             continue;
         }
