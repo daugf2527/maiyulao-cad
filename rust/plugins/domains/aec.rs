@@ -239,7 +239,15 @@ pub struct AxisGrid {
 }
 
 fn r2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    // Past ~1.8e306 `v * 100` overflows to ±inf although `v` is finite. Such a value is already
+    // far coarser than 0.01 (its ulp is astronomically larger), so it is its own rounding:
+    // finite in -> finite out, and NaN/±inf pass through unchanged as before.
+    let scaled = v * 100.0;
+    if scaled.is_finite() {
+        scaled.round() / 100.0
+    } else {
+        v
+    }
 }
 
 /// Normalize circled numbers (`①`..`⑳`) and whitespace into canonical uppercase axis tokens.
@@ -641,6 +649,10 @@ fn cluster_axis_lines(
     orientation: &'static str,
     merge_tol: f64,
 ) -> Vec<AxisLine> {
+    // An axis is a constant-X/Y line: a non-finite coordinate is not a position, and letting it in
+    // would break the "sorted, finite `coord`" invariant `AxisGrid::locate_1d`'s binary search and
+    // side/interval comparisons rely on (NaN compares false everywhere).
+    raw.retain(|r| r.0.is_finite());
     if raw.is_empty() {
         return Vec::new();
     }
@@ -1203,9 +1215,13 @@ impl AxisGrid {
                 r2(val - last.coord),
             ));
         }
+        // With a finite `val` and finite coords, reaching here means `axes[0] < val < last`, so two
+        // neighbours exist. `get` keeps the function total (no `axes[i + 1]` panic) even when the
+        // axis data itself is non-finite and every comparison above was false.
         let i = pos.saturating_sub(1).min(axes.len().saturating_sub(2));
-        let lo = &axes[i];
-        let hi = &axes[i + 1];
+        let (Some(lo), Some(hi)) = (axes.get(i), axes.get(i + 1)) else {
+            return None;
+        };
         Some((
             format!("{}-{}", lo.label, hi.label),
             lo.label.clone(),
@@ -2967,5 +2983,80 @@ mod tests {
         let y_only = locator_grid(vec![], vec![locator_axis("A", "horizontal", 0.0)]);
         assert_eq!(y_only.locate_unresolved_reason(-1e9, 1e9), None);
         assert!(y_only.locate_point(-1e9, 1e9).is_some());
+    }
+
+    /// PR #1109 review (same root cause as the NaN query panic): non-finite values must not
+    /// reach `locate_1d`'s comparisons from the *axis* side either. A NaN-coord axis made every
+    /// snap/side comparison false and fell into the interval branch on a single-axis grid.
+    #[test]
+    fn test_locate_1d_is_total_on_non_finite_axis_coords() {
+        for bad in [f64::NAN, -f64::NAN] {
+            let single = locator_grid(vec![locator_axis("1", "vertical", bad)], vec![]);
+            for v in [0.0, -1.0, 1.0, 1e9] {
+                assert!(single.locate_point(v, 0.0).is_none(), "coord={bad} x={v}");
+            }
+            // The other (finite) direction still locates; only the broken one is dropped.
+            let mixed = locator_grid(
+                vec![locator_axis("1", "vertical", bad)],
+                vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
+            );
+            assert_eq!(located_desc(&mixed, 5.0, 1000.0).as_deref(), Some("A-B轴 (距A轴 +1000)"));
+        }
+    }
+
+    /// The axis builder is the source of that invariant: non-finite coordinates never become
+    /// axes, while finite ones (including extreme magnitudes) are kept, sorted and still finite.
+    #[test]
+    fn test_cluster_axis_lines_drops_non_finite_coords_only() {
+        let raw = |c: f64, l: &str| (c, 0.0, 5000.0, l.to_string(), "AXIS".to_string(), vec![]);
+        let axes = cluster_axis_lines(
+            vec![
+                raw(f64::NAN, "X"),
+                raw(6000.0, "2"),
+                raw(f64::INFINITY, "Y"),
+                raw(0.0, "1"),
+                raw(f64::NEG_INFINITY, "Z"),
+                raw(-f64::NAN, "W"),
+                raw(1e307, "9"),
+            ],
+            "vertical",
+            10.0,
+        );
+        let got: Vec<(&str, f64)> = axes.iter().map(|a| (a.label.as_str(), a.coord)).collect();
+        assert_eq!(got, vec![("1", 0.0), ("2", 6000.0), ("9", 1e307)]);
+        assert!(axes.iter().all(|a| a.coord.is_finite()));
+        assert!(cluster_axis_lines(vec![raw(f64::NAN, "X")], "vertical", 10.0).is_empty());
+    }
+
+    /// `r2` must map finite to finite: `v * 100` overflows past ~1.8e306, which used to turn an
+    /// extreme-but-finite offset (or axis coord) into ±inf ("+inf" text, `null` in JSON).
+    #[test]
+    fn test_r2_keeps_finite_values_finite() {
+        assert_eq!(r2(1.234), 1.23);
+        assert_eq!(r2(-1.236), -1.24);
+        assert_eq!(r2(4150.0), 4150.0);
+        for v in [f64::MAX, f64::MIN, 1e307, -1e307, 1.8e306] {
+            assert_eq!(r2(v), v, "{v}");
+        }
+        assert!(r2(f64::NAN).is_nan());
+        assert_eq!(r2(f64::INFINITY), f64::INFINITY);
+        assert_eq!(r2(f64::NEG_INFINITY), f64::NEG_INFINITY);
+    }
+
+    #[test]
+    fn test_locate_point_extreme_finite_query_reports_finite_offset() {
+        let x_only = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![],
+        );
+        for (x, side) in [(f64::MAX, ">2"), (1e307, ">2"), (-1e307, "<1"), (f64::MIN, "<1")] {
+            let loc = x_only.locate_point(x, 0.0).unwrap_or_else(|| panic!("x={x}"));
+            assert_eq!(loc.x_interval, side, "x={x}");
+            assert!(loc.x_offset.is_finite(), "x={x} offset={}", loc.x_offset);
+            assert_eq!(loc.x_offset.signum(), x.signum(), "x={x}");
+            assert!(!loc.description.contains("inf"), "{}", loc.description);
+            let json = serde_json::to_value(&loc).expect("serialize location");
+            assert!(json["x_offset"].is_f64(), "{json}");
+        }
     }
 }
