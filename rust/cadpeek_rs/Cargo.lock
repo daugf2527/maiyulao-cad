@@ -2187,6 +2187,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "skrifa 0.50.0",
+ "syn 2.0.119",
  "tempfile",
  "tiny-skia",
  "vello_cpu",

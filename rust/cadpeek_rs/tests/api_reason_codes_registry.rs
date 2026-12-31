@@ -12,12 +12,15 @@
 //! 被同时改名、重排或删改时由它发现；另以冻结快照列表 SNAPSHOTS 强制版本规则：REASON_CODES_VERSION 等于快照数，
 //! 每个快照是下一个快照的前缀，ALL 等于最后一个快照（每次追加码都要新增 FROZEN_V{n} 并递增版本）。
 //! rust/crates/cad-plugin-api/tests/plugin_api_suite.rs 不覆盖 reason_codes，两者没有重叠。
+//! 房间原因码（`virtual_rooms_*`）的双向登记用 `syn` 语法树扫描全部发射点语料：跳过注释、`#[test]`、蕴含 `test` 的 cfg
+//! 条目与 `#[cfg(test)]` 外置模块文件，展开宏 token 流，并拒绝动态拼接的码。
 
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
     FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
+use syn::visit::Visit;
 use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
@@ -423,8 +426,8 @@ fn classify_unknown_is_unclassified() {
     }
 }
 
-#[test]
-fn every_non_reserved_code_has_an_emitter() {
+/// 发射点语料：本包 src/、各兄弟 crate 的 src/ 与 plugins/domains 下全部 .rs（排除注册表 reason_codes.rs 本身）。
+fn emitter_sources() -> Vec<PathBuf> {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     rust_sources(&manifest.join("src"), &mut files);
@@ -442,9 +445,15 @@ fn every_non_reserved_code_has_an_emitter() {
     if plugins.is_dir() {
         rust_sources(&plugins, &mut files);
     }
+    files.retain(|p| p.file_name().is_none_or(|name| name != "reason_codes.rs"));
+    files
+}
+
+#[test]
+fn every_non_reserved_code_has_an_emitter() {
+    let files = emitter_sources();
     let corpus: String = files
         .iter()
-        .filter(|p| p.file_name().is_none_or(|name| name != "reason_codes.rs"))
         .map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())))
         .collect::<Vec<_>>()
         .join("\n");
@@ -472,27 +481,395 @@ fn every_non_reserved_code_has_an_emitter() {
     }
 }
 
+/// 房间原因码前缀：发射点字面量必须以它开头（classify 同样按去空白后的开头取码干）。
+const ROOM_PREFIX: &str = "virtual_rooms_";
+
+/// 用 `syn` 语法树（而非文本切分）从生产代码中收集房间原因字面量。
+#[derive(Default, Debug)]
+struct RoomLiterals {
+    /// (码干, 字面量原文)，码干按 classify 的分隔规则（`(` `:` `=` 空白）截取。
+    emitted: Vec<(String, String)>,
+    /// 以前缀开头、但码干被插值（`{..}`）或截断成前缀片段（`concat!`/`+` 拼接）的字面量。
+    dynamic: Vec<String>,
+    /// 被测试门控的模块对应的文件或目录（`#[cfg(test)] mod x;` 外置文件及其子模块目录）。
+    test_modules: Vec<PathBuf>,
+}
+
+impl RoomLiterals {
+    fn record(&mut self, value: &str) {
+        let text = value.trim();
+        if !text.starts_with(ROOM_PREFIX) {
+            return;
+        }
+        let stem = text
+            .split(|c: char| matches!(c, '(' | ':' | '=') || c.is_whitespace())
+            .next()
+            .unwrap_or_default();
+        if stem.contains(['{', '}']) || stem.ends_with('_') {
+            self.dynamic.push(text.to_owned());
+        } else {
+            self.emitted.push((stem.to_owned(), text.to_owned()));
+        }
+    }
+}
+
+/// 条目是否只在测试构建中存在：`#[test]` / `#[<runtime>::test]`，或 cfg 谓词蕴含 `test`。
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        let path = attr.path();
+        if path.segments.last().is_some_and(|segment| segment.ident == "test") {
+            return true;
+        }
+        path.is_ident("cfg") && attr.parse_args::<syn::Meta>().is_ok_and(|meta| cfg_requires_test(&meta))
+    })
+}
+
+/// cfg 谓词在非测试构建中恒假：`test`、含 `test` 的 `all(..)`、每个分支都要求 `test` 的 `any(..)`。
+/// `not(..)` 与其它谓词保守地视为生产代码。
+fn cfg_requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) => {
+            let parser = syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated;
+            let Ok(args) = list.parse_args_with(parser) else {
+                return false;
+            };
+            if list.path.is_ident("all") {
+                args.iter().any(cfg_requires_test)
+            } else if list.path.is_ident("any") {
+                !args.is_empty() && args.iter().all(cfg_requires_test)
+            } else {
+                false
+            }
+        }
+        syn::Meta::NameValue(_) => false,
+    }
+}
+
+fn item_attrs(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Const(i) => &i.attrs,
+        syn::Item::Enum(i) => &i.attrs,
+        syn::Item::ExternCrate(i) => &i.attrs,
+        syn::Item::Fn(i) => &i.attrs,
+        syn::Item::ForeignMod(i) => &i.attrs,
+        syn::Item::Impl(i) => &i.attrs,
+        syn::Item::Macro(i) => &i.attrs,
+        syn::Item::Mod(i) => &i.attrs,
+        syn::Item::Static(i) => &i.attrs,
+        syn::Item::Struct(i) => &i.attrs,
+        syn::Item::Trait(i) => &i.attrs,
+        syn::Item::TraitAlias(i) => &i.attrs,
+        syn::Item::Type(i) => &i.attrs,
+        syn::Item::Union(i) => &i.attrs,
+        syn::Item::Use(i) => &i.attrs,
+        _ => &[],
+    }
+}
+
+/// 宏调用体是未解析的 token 流：递归遍历其中的字符串字面量（`format!`、`vec![format!(..)]` 等）。
+fn scan_macro_tokens(found: &mut RoomLiterals, mut cursor: syn::buffer::Cursor<'_>) {
+    while !cursor.eof() {
+        if let Some((literal, next)) = cursor.literal() {
+            if let syn::Lit::Str(text) = syn::Lit::new(literal) {
+                found.record(&text.value());
+            }
+            cursor = next;
+        } else if let Some((inner, _, _, next)) = cursor.any_group() {
+            scan_macro_tokens(found, inner);
+            cursor = next;
+        } else if let Some((_, next)) = cursor.token_tree() {
+            cursor = next;
+        } else {
+            break;
+        }
+    }
+}
+
+struct RoomScanner<'a> {
+    file: &'a Path,
+    /// 当前所在的内联模块路径（决定其外置子模块的目录）。
+    inline: Vec<String>,
+    found: &'a mut RoomLiterals,
+}
+
+impl RoomScanner<'_> {
+    /// 当前位置声明的外置子模块所在目录（`mod.rs`/`lib.rs`/`main.rs` 用所在目录，其它文件用同名目录）。
+    fn module_dir(&self) -> PathBuf {
+        let parent = self.file.parent().unwrap_or(Path::new(""));
+        let owns_dir = matches!(self.file.file_name().and_then(|n| n.to_str()), Some("mod.rs" | "lib.rs" | "main.rs"));
+        let mut dir = if owns_dir { parent.to_path_buf() } else { parent.join(self.file.file_stem().unwrap_or_default()) };
+        dir.extend(&self.inline);
+        dir
+    }
+
+    fn exclude_module(&mut self, module: &syn::ItemMod) {
+        let explicit = module.attrs.iter().find(|a| a.path().is_ident("path")).and_then(|a| match &a.meta {
+            syn::Meta::NameValue(syn::MetaNameValue {
+                value: syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(path), .. }),
+                ..
+            }) => Some(path.value()),
+            _ => None,
+        });
+        let dir = self.module_dir();
+        match explicit {
+            Some(path) if self.inline.is_empty() => {
+                self.found.test_modules.push(self.file.parent().unwrap_or(Path::new("")).join(path));
+            }
+            Some(path) => self.found.test_modules.push(dir.join(path)),
+            None => {
+                let name = module.ident.to_string();
+                self.found.test_modules.push(dir.join(format!("{name}.rs")));
+                self.found.test_modules.push(dir.join(name));
+            }
+        }
+    }
+}
+
+impl<'ast> syn::visit::Visit<'ast> for RoomScanner<'_> {
+    // 文档注释与属性参数不是发射点。
+    fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
+
+    fn visit_item(&mut self, item: &'ast syn::Item) {
+        if is_test_only(item_attrs(item)) {
+            if let syn::Item::Mod(module) = item {
+                self.exclude_module(module);
+            }
+            return;
+        }
+        if let syn::Item::Mod(module) = item {
+            if let Some((_, items)) = &module.content {
+                self.inline.push(module.ident.to_string());
+                for inner in items {
+                    self.visit_item(inner);
+                }
+                self.inline.pop();
+            }
+            return;
+        }
+        syn::visit::visit_item(self, item);
+    }
+
+    fn visit_impl_item(&mut self, item: &'ast syn::ImplItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::ImplItem::Const(i) => &i.attrs,
+            syn::ImplItem::Fn(i) => &i.attrs,
+            syn::ImplItem::Type(i) => &i.attrs,
+            syn::ImplItem::Macro(i) => &i.attrs,
+            _ => &[],
+        };
+        if !is_test_only(attrs) {
+            syn::visit::visit_impl_item(self, item);
+        }
+    }
+
+    fn visit_trait_item(&mut self, item: &'ast syn::TraitItem) {
+        let attrs: &[syn::Attribute] = match item {
+            syn::TraitItem::Const(i) => &i.attrs,
+            syn::TraitItem::Fn(i) => &i.attrs,
+            syn::TraitItem::Type(i) => &i.attrs,
+            syn::TraitItem::Macro(i) => &i.attrs,
+            _ => &[],
+        };
+        if !is_test_only(attrs) {
+            syn::visit::visit_trait_item(self, item);
+        }
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if !is_test_only(&local.attrs) {
+            syn::visit::visit_local(self, local);
+        }
+    }
+
+    fn visit_stmt_macro(&mut self, stmt: &'ast syn::StmtMacro) {
+        if !is_test_only(&stmt.attrs) {
+            syn::visit::visit_stmt_macro(self, stmt);
+        }
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        if !is_test_only(&arm.attrs) {
+            syn::visit::visit_arm(self, arm);
+        }
+    }
+
+    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+        self.found.record(&lit.value());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let buffer = syn::buffer::TokenBuffer::new2(mac.tokens.clone());
+        scan_macro_tokens(self.found, buffer.begin());
+    }
+}
+
+fn scan_room_source(file: &Path, source: &str) -> syn::Result<RoomLiterals> {
+    let ast = syn::parse_file(source)?;
+    let mut found = RoomLiterals::default();
+    if !is_test_only(&ast.attrs) {
+        let mut scanner = RoomScanner { file, inline: Vec::new(), found: &mut found };
+        scanner.visit_file(&ast);
+    }
+    Ok(found)
+}
+
+/// 扫描一组文件：剔除被 `#[cfg(test)]` 外置模块声明覆盖的文件，合并其余生产代码中的房间原因字面量。
+/// `include!` 片段等非完整文件解析失败时，只要不含以前缀开头的字面量就与房间码无关；含则必须可解析。
+fn scan_room_literals(files: &[PathBuf]) -> RoomLiterals {
+    let quoted_prefix = format!("\"{ROOM_PREFIX}");
+    let mut scanned = Vec::new();
+    for file in files {
+        let file = std::fs::canonicalize(file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let source = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        match scan_room_source(&file, &source) {
+            Ok(found) => scanned.push((file, found)),
+            Err(e) => assert!(
+                !source.contains(&quoted_prefix),
+                "{}: cannot parse room reason emitter: {e}",
+                file.display()
+            ),
+        }
+    }
+    let excluded: Vec<PathBuf> = scanned
+        .iter()
+        .flat_map(|(_, found)| found.test_modules.iter())
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut merged = RoomLiterals::default();
+    for (file, found) in scanned {
+        if excluded.iter().any(|ex| file.starts_with(ex)) {
+            continue;
+        }
+        merged.emitted.extend(found.emitted);
+        merged.dynamic.extend(found.dynamic);
+    }
+    merged
+}
+
+#[test]
+fn room_literal_scan_follows_rust_syntax_not_text() {
+    let source = r####"
+//! "virtual_rooms_inner_doc(x)" in docs is not an emitter
+/// "virtual_rooms_outer_doc(x)"
+fn emit(out: &mut Vec<String>, n: usize, kind: &str) {
+    out.push(format!("virtual_rooms_alpha(count={n})"));
+    out.push("virtual_rooms_beta".to_owned());
+    out.push(r#"  virtual_rooms_gamma: detail"#.to_owned());
+    out.extend(vec![format!("virtual_rooms_delta(n={})", n)]);
+    // "virtual_rooms_line_comment(x)"
+    /* "virtual_rooms_block_comment(x)" */
+    out.push(format!("virtual_rooms_{kind}(n={n})"));
+    out.push(concat!("virtual_rooms_", "suffix").to_owned());
+    out.push("layout Model: virtual_rooms_not_leading(1)".to_owned());
+    #[cfg(test)]
+    let _probe = "virtual_rooms_cfg_test_local(1)";
+}
+#[cfg(test)]
+fn helper() -> &'static str { "virtual_rooms_cfg_test_fn(1)" }
+#[test]
+fn case() { let _ = "virtual_rooms_test_fn(1)"; }
+#[tokio::test]
+async fn async_case() { let _ = "virtual_rooms_tokio_test_fn(1)"; }
+#[cfg(all(test, feature = "cli"))]
+const GATED: &str = "virtual_rooms_cfg_all_test(1)";
+#[cfg(any(test, feature = "cli"))]
+const EITHER: &str = "virtual_rooms_cfg_any(1)";
+#[cfg(not(test))]
+const NOT_TEST: &str = "virtual_rooms_cfg_not_test(1)";
+#[cfg(test)]
+mod tests{
+    const T: &str = "virtual_rooms_mod_tests_no_space(1)";
+}
+mod tests_but_production {
+    pub const P: &str = "virtual_rooms_after_tests_module(1)";
+}
+struct S;
+impl S {
+    #[cfg(test)]
+    fn probe(&self) -> &str { "virtual_rooms_cfg_test_method(1)" }
+    fn live(&self) -> &str { "virtual_rooms_live_method(1)" }
+}
+"####;
+    let found = scan_room_source(Path::new("src/sample.rs"), source).expect("sample parses");
+    let stems: Vec<&str> = found.emitted.iter().map(|(stem, _)| stem.as_str()).collect();
+    assert_eq!(
+        stems,
+        [
+            "virtual_rooms_alpha",
+            "virtual_rooms_beta",
+            "virtual_rooms_gamma",
+            "virtual_rooms_delta",
+            "virtual_rooms_cfg_any",
+            "virtual_rooms_cfg_not_test",
+            "virtual_rooms_after_tests_module",
+            "virtual_rooms_live_method",
+        ]
+    );
+    assert_eq!(found.emitted[2].1, "virtual_rooms_gamma: detail");
+    assert_eq!(found.dynamic, ["virtual_rooms_{kind}(n={n})", "virtual_rooms_"]);
+    let mod_tests = Path::new("src/sample/tests");
+    assert!(found.test_modules.iter().any(|p| p == mod_tests), "{:?}", found.test_modules);
+}
+
+#[test]
+fn room_literal_scan_drops_test_only_module_files() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let write = |rel: &str, body: &str| {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, body).expect("write");
+    };
+    write(
+        "lib.rs",
+        "#[cfg(test)] mod probes;\nmod live;\n#[cfg(test)] mod inline { mod nested; }\n\
+         #[cfg(test)] #[path = \"elsewhere/odd.rs\"] mod odd;\n",
+    );
+    write("probes.rs", "mod deep;\nconst A: &str = \"virtual_rooms_probe_file(1)\";\n");
+    write("probes/deep.rs", "const B: &str = \"virtual_rooms_probe_child(1)\";\n");
+    write("inline/nested.rs", "const C: &str = \"virtual_rooms_inline_child(1)\";\n");
+    write("elsewhere/odd.rs", "const D: &str = \"virtual_rooms_path_attr(1)\";\n");
+    write("live.rs", "#[cfg(test)]\nmod tests;\nmod gated;\npub const E: &str = \"virtual_rooms_live_file(1)\";\n");
+    write("live/tests.rs", "const F: &str = \"virtual_rooms_live_tests_file(1)\";\n");
+    write("live/gated.rs", "#![cfg(test)]\nconst G: &str = \"virtual_rooms_inner_cfg_file(1)\";\n");
+    write("parts/fragment.inc.rs", "fn broken(&self, x: u8 -> { }\n");
+    let mut files = Vec::new();
+    rust_sources(root.path(), &mut files);
+    let found = scan_room_literals(&files);
+    let stems: Vec<&str> = found.emitted.iter().map(|(stem, _)| stem.as_str()).collect();
+    assert_eq!(stems, ["virtual_rooms_live_file"]);
+    assert!(found.dynamic.is_empty());
+}
+
+#[test]
+#[should_panic(expected = "cannot parse room reason emitter")]
+fn room_literal_scan_refuses_unparseable_emitter() {
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("broken.rs"), "fn emit( { \"virtual_rooms_alpha(1)\" }\n").expect("write");
+    let mut files = Vec::new();
+    rust_sources(root.path(), &mut files);
+    let _ = scan_room_literals(&files);
+}
+
 #[test]
 fn virtual_room_diagnostics_are_registered_in_both_directions() {
-    let domains = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/domains");
-    let mut files = Vec::new();
-    rust_sources(&domains, &mut files);
+    let found = scan_room_literals(&emitter_sources());
+    assert!(found.dynamic.is_empty(), "room reasons must be whole static literals: {:?}", found.dynamic);
     let mut emitted = HashSet::new();
-    let literal = regex::Regex::new(r#""(virtual_rooms_[a-z0-9_]+)(?:\(|")"#).unwrap();
-    for file in files {
-        let source = std::fs::read_to_string(&file).expect("read domain source");
-        // Only the production prefix can provide evidence of an emitter.
-        let production = source.split_once("mod tests {").map_or(source.as_str(), |(code, _)| code);
-        for captures in literal.captures_iter(production) {
-            let stem = captures.get(1).unwrap().as_str();
-            let code = from_str(stem).unwrap_or_else(|| panic!("unregistered room reason: {stem}"));
-            assert_eq!(classify(stem), code);
-            assert_eq!(classify(&format!("{stem}(count=3)")), code);
-            emitted.insert(stem.to_owned());
-        }
+    for (stem, text) in &found.emitted {
+        let code = from_str(stem).unwrap_or_else(|| panic!("unregistered room reason: {text:?}"));
+        assert_eq!(classify(text), code, "{text:?}");
+        assert_eq!(classify(&format!("{stem}(count=3)")), code);
+        emitted.insert(stem.as_str());
     }
     for &code in &FROZEN_V12[FROZEN_V11.len()..] {
         assert!(emitted.contains(code), "missing room diagnostic: {code}");
+    }
+    for code in ALL {
+        let s = code.as_str();
+        if s.starts_with(ROOM_PREFIX) && *code != ReasonCode::VirtualRoomsDoorOpeningsTruncated {
+            assert!(emitted.contains(s), "registered room reason without production emitter: {s}");
+        }
     }
     assert_eq!(classify("virtual_rooms_new_unknown(limit=1)"), ReasonCode::Unclassified);
 }
