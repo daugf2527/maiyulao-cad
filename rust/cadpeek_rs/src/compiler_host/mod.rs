@@ -1482,7 +1482,9 @@ fn measure_all_layouts_in_process(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
         );
     }
-    serde_json::to_value(agg.into_body(layouts_data))
+    // Same summary provenance as the CLI: only claim the saved unit if every layout used it.
+    let from_context = priors.2 && agg.layouts_used_context;
+    serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, None))
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 

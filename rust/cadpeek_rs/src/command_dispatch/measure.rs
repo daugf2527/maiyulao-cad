@@ -1,12 +1,14 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols_at, execute_stats, finalize_measure_enrichments,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats_annotated, finalize_measure_enrichments,
     JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
+use crate::dimensions_scale::StatsOutput;
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
+use crate::scene_ir::ClosedLoopsResult;
 use crate::response_envelope::{
     BlockInstancesPageBody, Chain2, Chain3, MeasureFacesExtra, MeasureRoomsBody, MeasureSymbolsBody,
     ResponseEnvelope, TypedAgentEnvelope,
@@ -94,9 +96,26 @@ impl<'a> MeasureRequest<'a> {
         execute_measure_symbols_at(&request, self.offset)
     }
 
-    /// The text CLI shares the JSON path's unit policy before exporting or printing areas.
-    pub fn unit_for_region(&self, region: &MeasureRegion<'_>) -> Result<Option<&'a str>, CadError> {
-        Ok(self.options.decide_unit(region.layout, region.bbox, false)?.unit)
+    /// Closed loops for one region under the saved-unit policy, with its provenance reported.
+    /// Shared by the JSON and text CLI so a region never loses the conflict hint.
+    pub fn region_loops(&self, region: &MeasureRegion<'_>) -> Result<ClosedLoopsResult, CadError> {
+        let o = &self.options;
+        let decision = o.decide_unit(region.layout, region.bbox, false)?;
+        let mut res = execute_loops(&LoopsRequest { unit: decision.unit, ..self.loops(region.bbox) })?;
+        decision.report(&mut res.degraded, &mut res.degraded_reasons);
+        apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
+        Ok(res)
+    }
+
+    /// Region stats under the saved-unit policy. Provenance is reported before any
+    /// CSV/XLSX export, so the files carry the same status as the printed result.
+    pub fn region_stats(&self, region: &MeasureRegion<'_>) -> Result<StatsOutput, CadError> {
+        let o = &self.options;
+        let decision = o.decide_unit(region.layout, region.bbox, false)?;
+        execute_stats_annotated(&StatsRequest { unit: decision.unit, ..self.stats(region.bbox) }, |res| {
+            decision.report(&mut res.degraded, &mut res.degraded_reasons);
+            apply_measure_context_verified_to_stats(res, o.unit_from_context);
+        })
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
@@ -257,11 +276,8 @@ impl<'a> MeasureRequest<'a> {
                 &ResponseEnvelope::with_snapshot(id(), result.snapshot_version.clone(), body, context),
             );
         }
-        let decision = o.decide_unit(region.layout, bbox, false)?;
         if self.flags.loops {
-            let mut res = execute_loops(&LoopsRequest { unit: decision.unit, ..self.loops(bbox) })?;
-            decision.report(&mut res.degraded, &mut res.degraded_reasons);
-            apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
+            let res = self.region_loops(region)?;
             let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
@@ -272,9 +288,7 @@ impl<'a> MeasureRequest<'a> {
                 !res.degraded && !res.loops_incomplete && res.total_net_area.is_some_and(f64::is_finite),
             );
         }
-        let mut res = execute_stats(&StatsRequest { unit: decision.unit, ..self.stats(bbox) })?;
-        decision.report(&mut res.degraded, &mut res.degraded_reasons);
-        apply_measure_context_verified_to_stats(&mut res, o.unit_from_context);
+        let res = self.region_stats(region)?;
         let (a, b) = finish(&res.active_layout, Some(&res.units.name), self.finalize.skip_block_enrichments)?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
@@ -305,16 +319,13 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
-        // Per-layout calls always see the original prior. The summary can only
-        // claim context verification if every layout actually used that prior.
-        let mut o = LayoutMeasureRequest { ..self.options };
         for layout in layouts {
-            let (row, from_context) = agg.measure_layout_with_source(&self.options, layout, bounds(layout)?)?;
-            o.unit_from_context &= from_context;
-            data.push(row);
+            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
+        // The summary claims the saved unit only if every layout actually used it.
+        let from_context = o.unit_from_context && agg.layouts_used_context;
         let (native, context) = finalize_measure_enrichments(&self.finalize)?;
-        let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
+        let body = agg.into_body(data).with_measure_finalize(from_context, Some(native));
         output.write(
             "multi-layout measure",
             &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context),

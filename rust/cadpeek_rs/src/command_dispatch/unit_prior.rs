@@ -95,6 +95,11 @@ impl<'a> UnitDecision<'a> {
         }
     }
 
+    /// Whether the saved unit was set aside for the drawing's own calibration.
+    pub fn conflicts(self) -> bool {
+        self.conflict
+    }
+
     pub fn report(self, degraded: &mut bool, reasons: &mut Vec<String>) {
         if self.conflict {
             *degraded = true;

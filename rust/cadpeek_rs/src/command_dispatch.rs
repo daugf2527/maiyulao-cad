@@ -2885,8 +2885,17 @@ impl<'a> StatsRequest<'a> {
 }
 
 pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
+    execute_stats_annotated(req, |_| {})
+}
+
+/// Like [`execute_stats`], but `annotate` runs before CSV/XLSX export so exported
+/// status and provenance match the returned result.
+pub fn execute_stats_annotated(
+    req: &StatsRequest<'_>,
+    annotate: impl FnOnce(&mut StatsOutput),
+) -> Result<StatsOutput, CadError> {
     req.validate()?;
-    let res = crate::measure_search::stats_impl_with_opts(
+    let mut res = crate::measure_search::stats_impl_with_opts(
         req.file,
         req.layout,
         &crate::measure_search::MeasureStatsOpts {
@@ -2901,6 +2910,7 @@ pub fn execute_stats(req: &StatsRequest<'_>) -> Result<StatsOutput, CadError> {
             skip_closed_loops: req.skip_closed_loops,
         },
     )?;
+    annotate(&mut res);
     if let Some(dir) = req.csv_dir {
         crate::batch_frames::write_stats_csv(Path::new(dir), &res)?;
     }
@@ -3128,6 +3138,10 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
+    /// Some layout set the saved project unit aside for its own calibration.
+    pub context_conflict: bool,
+    /// Every measured layout converted with the saved project unit.
+    pub layouts_used_context: bool,
 }
 
 impl MeasureFinalizeOpts<'_> {
@@ -3192,16 +3206,11 @@ impl MultiLayoutMeasureAggregator {
         layout: &str,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<impl Serialize + use<>, CadError> {
-        Ok(self.measure_layout_with_source(req, layout, bbox)?.0)
-    }
-
-    fn measure_layout_with_source(
-        &mut self,
-        req: &LayoutMeasureRequest<'_>,
-        layout: &str,
-        bbox: Option<(f64, f64, f64, f64)>,
-    ) -> Result<(impl Serialize + use<>, bool), CadError> {
         let decision = req.decide_unit(layout, bbox, false)?;
+        // Every transport builds its summary from these, so a per-layout conflict
+        // can never be hidden behind a summary that claims the saved unit.
+        self.context_conflict |= decision.conflicts();
+        self.layouts_used_context &= decision.from_context;
         let result = if self.is_loops_mode {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
@@ -3223,7 +3232,7 @@ impl MultiLayoutMeasureAggregator {
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
             LayoutMeasurement::Stats(res)
         };
-        Ok((TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra), decision.from_context))
+        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
     }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {
@@ -3233,6 +3242,8 @@ impl MultiLayoutMeasureAggregator {
             has_paper: false,
             net_area_acc: Some(0.0),
             linear_length_acc: 0.0,
+            context_conflict: false,
+            layouts_used_context: true,
         }
     }
 
@@ -3293,6 +3304,11 @@ impl MultiLayoutMeasureAggregator {
         let (total_net_area, total_net_area_unavailable_reason) = self.resolved_net_area();
         let (total_linear_length, total_linear_length_unavailable_reason) =
             self.resolved_linear_length();
+        let degraded_reasons: Vec<Value> = self
+            .context_conflict
+            .then(|| Value::from(crate::scene_ir::UNIT_CONTEXT_CONFLICT))
+            .into_iter()
+            .collect();
         MultiLayoutMeasureBody {
             multi_layout: true,
             active_layout: "all",
@@ -3302,6 +3318,8 @@ impl MultiLayoutMeasureAggregator {
             layouts_data,
             total_net_area_unavailable_reason,
             total_linear_length_unavailable_reason,
+            degraded_hints: crate::agent_hints::degraded_hints(&degraded_reasons),
+            degraded_reasons,
             units_source: None,
             native: None,
         }
