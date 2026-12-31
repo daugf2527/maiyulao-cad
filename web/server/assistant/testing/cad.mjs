@@ -18,7 +18,7 @@ if (process.env.STAND_IN_NO_FILE === '1' && verb !== 'mcp') {
 } else if (verb === 'measure') {
   console.log(JSON.stringify({ ok: true, units: { name: 'Millimeters', to_meters: 0.001 }, by_block: [{ block: 'DOOR', count: 12, layers: ['door'] }] }))
 } else if (verb === 'query') {
-  const line = (handle_hex) => ({ handle_hex, etype: 'LINE', layer: 'Wall', bbox: { min_x: 0, min_y: 0, max_x: 5, max_y: 0 }, points: [[0, 0], [5, 0]], closed: false, text: null, length: 5, area: 0 })
+  const line = (handle_hex) => ({ handle_hex, etype: 'LINE', layer: 'Wall', bbox: [0, 0, 5, 0], points: [[0, 0], [5, 0]], closed: false, text: null, length: 5, area: 0 })
   console.log(JSON.stringify(process.argv.includes('--type=INSERT') ? { ok: true, instances: [] } : { ok: true, entities: [line('A1'), line('A2')] }))
 } else if (verb === 'mcp') {
   appendFileSync(process.env.STAND_IN_LOG, `${JSON.stringify({ cad: process.pid })}\n`)

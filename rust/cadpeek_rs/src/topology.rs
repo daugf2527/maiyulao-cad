@@ -1443,6 +1443,11 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod hidden_frame;
+use hidden_frame::{note_frame_change, HiddenFrame};
+mod space_polyline;
+use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
+
 // ===========================================================================
 // 3. PURE-RUST 3-TIER REVISION DIFF (`diff` + Redline PDF/JPG)
 // ===========================================================================
@@ -1544,7 +1549,8 @@ pub struct DiffOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_changes: Option<DocumentChanges>,
     /// Entities whose geometric segment multiset is identical across revisions despite
-    /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE).
+    /// representation differences (e.g. exploded LINEs vs closed LWPOLYLINE, or a hidden
+    /// spline control frame).
     #[serde(default)]
     pub representation_only_changes: Vec<DiffItem>,
     /// Distinct B-side entities proved equivalent before applying the listing cap.
@@ -1573,6 +1579,11 @@ enum DiffGeom {
         closed: bool,
     },
     Polygon(Vec<[f64; 2]>),
+    /// The visible points of a 3D polyline.
+    SpacePolyline {
+        pts: Vec<[f64; 3]>,
+        closed: bool,
+    },
     MultiLeader {
         content_type: &'static str,
         content_at: Option<[f64; 2]>,
@@ -1779,6 +1790,9 @@ fn diff_geom_within_tol(ea: &DiffEnt, eb: &DiffEnt, tol: f64, check_attributes: 
             }
             false
         }
+        (DiffGeom::SpacePolyline { pts: a, closed: ca }, DiffGeom::SpacePolyline { pts: b, closed: cb }) => {
+            ca == cb && space_within_tol(a, b, *ca, tol)
+        }
         (DiffGeom::Polygon(pa), DiffGeom::Polygon(pb)) => {
             if pa.len() != pb.len() || pa.is_empty() {
                 return false;
@@ -1912,6 +1926,7 @@ struct DiffEnt {
     thickness: f64,
     elevation: f64,
     geom: DiffGeom,
+    hidden_frame: HiddenFrame,
 }
 
 impl DiffEnt {
@@ -1956,14 +1971,15 @@ impl DiffEnt {
 /// tolerance is not transitive: even a self-diff can otherwise consume the
 /// middle member of a chain and leave its two extremes as a false edit.
 /// An unrounded box only narrows the search. Verify geometry and attributes
-/// inside each bucket, consuming one occurrence at a time.
+/// inside each bucket, consuming one occurrence at a time. Of several that look alike, the one
+/// that also hides the same spline frame goes first. Returns the `(a, b)` pairs.
 fn match_diff_signatures(
     a: &[DiffEnt],
     b: &[DiffEnt],
-    matched_a: &mut [bool],
-    matched_b: &mut [bool],
+    [matched_a, matched_b]: [&mut [bool]; 2],
     tolerance: Option<f64>,
-) -> usize {
+    frame_tol: f64,
+) -> Vec<(usize, usize)> {
     let key = |e: &DiffEnt| {
         tolerance.is_none().then(|| {
             let (x0, y0, x1, y1) = e.bbox;
@@ -1977,24 +1993,31 @@ fn match_diff_signatures(
             buckets.entry((e.exact_sig.as_str(), key(e))).or_insert_with(Vec::new).push(i);
         }
     }
-    let mut count = 0;
-    for (bi, eb) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
-            continue;
-        };
-        if let Some(pos) = list.iter().rposition(|&ai| {
-            (matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
-                || diff_geom_within_tol(&a[ai], eb, tol, true)
-        }) {
-            matched_a[list.swap_remove(pos)] = true;
+    let mut pairs = Vec::new();
+    // Every pair with the same frame first, so that the order of the objects decides nothing.
+    for same_frame_only in [true, false] {
+        for (bi, eb) in b.iter().enumerate() {
+            if matched_b[bi] {
+                continue;
+            }
+            let Some(list) = buckets.get_mut(&(eb.exact_sig.as_str(), key(eb))) else {
+                continue;
+            };
+            // The frame goes first: it is the cheaper test to fail.
+            let Some(pos) = list.iter().rposition(|&ai| {
+                (!same_frame_only || a[ai].hidden_frame.same(&eb.hidden_frame, frame_tol))
+                    && ((matches!(eb.geom, DiffGeom::Other) && a[ai].attribute_change(eb, tol).is_none())
+                        || diff_geom_within_tol(&a[ai], eb, tol, true))
+            }) else {
+                continue;
+            };
+            let ai = list.swap_remove(pos);
+            matched_a[ai] = true;
             matched_b[bi] = true;
-            count += 1;
+            pairs.push((ai, bi));
         }
     }
-    count
+    pairs
 }
 
 /// 2D orientation-preserving similarity transform:
@@ -2215,21 +2238,24 @@ fn entities_overall_bbox(ents: &[DiffEnt]) -> Option<(f64, f64, f64, f64)> {
 /// Each entity can supply evidence for at most one counterpart, including duplicate geometry.
 /// Coincident pairs are reserved before tolerance neighbors (`match_diff_signatures`), so the
 /// auto-align evidence count and the final diff share one non-transitive-safe pairing.
-/// Returns `(matched_a, matched_b, coincident, nearby)`.
+/// Returns `(matched_a, matched_b, pairs, coincident)`: the coincident pairs come first.
 fn match_exact_diff_entities(
     ents_a: &[DiffEnt],
     ents_b: &[DiffEnt],
     eff_unchanged_tol: f64,
-) -> (Vec<bool>, Vec<bool>, usize, usize) {
+) -> (Vec<bool>, Vec<bool>, Vec<(usize, usize)>, usize) {
     let mut matched_a = vec![false; ents_a.len()];
     let mut matched_b = vec![false; ents_b.len()];
-    let coincident = match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, None);
-    let nearby = if coincident < ents_a.len().min(ents_b.len()) {
-        match_diff_signatures(ents_a, ents_b, &mut matched_a, &mut matched_b, Some(eff_unchanged_tol))
-    } else {
-        0
+    let mut pair = |tolerance| {
+        let matched = [matched_a.as_mut_slice(), matched_b.as_mut_slice()];
+        match_diff_signatures(ents_a, ents_b, matched, tolerance, eff_unchanged_tol)
     };
-    (matched_a, matched_b, coincident, nearby)
+    let mut pairs = pair(None);
+    let coincident = pairs.len();
+    if coincident < ents_a.len().min(ents_b.len()) {
+        pairs.extend(pair(Some(eff_unchanged_tol)));
+    }
+    (matched_a, matched_b, pairs, coincident)
 }
 
 /// L-inf Hausdorff distance between two axis-aligned bounding boxes.
@@ -2271,18 +2297,32 @@ fn diff_ent_canonical_cmp(a: &DiffEnt, b: &DiffEnt) -> std::cmp::Ordering {
 /// with cost-ordered roots, not an exact minimum-weight LSAP (e.g. Jonker-Volgenant) when
 /// edge costs cross globally. Returns the pairs as `(b, a)`.
 fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
+    // Compressed adjacency: the A of `b` are `adj[start[b]..start[b + 1]]`, in edge order. One
+    // flat list sized exactly to `edges`, with no per-B `Vec` header or growth slack: stacked
+    // copies within tolerance can bring O(n²) edges.
+    let mut start = vec![0usize; n_b + 1];
+    for &(b, _) in edges {
+        start[b + 1] += 1;
+    }
+    for b in 0..n_b {
+        start[b + 1] += start[b];
+    }
+    let mut adj = vec![0usize; edges.len()];
     let mut mate_a: Vec<Option<usize>> = vec![None; n_a];
     let mut mate_b: Vec<Option<usize>> = vec![None; n_b];
     let mut root_order: Vec<usize> = Vec::new();
-    for &(b, a) in edges {
-        if adj[b].is_empty() {
-            root_order.push(b);
-        }
-        adj[b].push(a);
-        if mate_b[b].is_none() && mate_a[a].is_none() {
-            mate_b[b] = Some(a);
-            mate_a[a] = Some(b);
+    {
+        let mut fill = start[..n_b].to_vec();
+        for &(b, a) in edges {
+            if fill[b] == start[b] {
+                root_order.push(b);
+            }
+            adj[fill[b]] = a;
+            fill[b] += 1;
+            if mate_b[b].is_none() && mate_a[a].is_none() {
+                mate_b[b] = Some(a);
+                mate_a[a] = Some(b);
+            }
         }
     }
     // Explicit stack: a chain of concentric shapes can make the path as long as the drawing.
@@ -2297,24 +2337,25 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
         if mate_b[root].is_some() {
             continue;
         }
-        let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+        // Each frame is `(b, next position in adj)`.
+        let mut stack: Vec<(usize, usize)> = vec![(root, start[root])];
         let mut path: Vec<usize> = Vec::new();
         while let Some(top) = stack.len().checked_sub(1) {
             let (b, pos) = stack[top];
-            if pos == adj[b].len() {
+            if pos == start[b + 1] {
                 stack.pop();
                 path.pop();
                 continue;
             }
             stack[top].1 += 1;
-            let a = adj[b][pos];
+            let a = adj[pos];
             if seen[a] == epoch {
                 continue;
             }
             seen[a] = epoch;
             path.push(a);
             match mate_a[a] {
-                Some(next) => stack.push((next, 0)),
+                Some(next) => stack.push((next, start[next])),
                 None => {
                     for (&(b, _), &a) in stack.iter().zip(&path) {
                         mate_b[b] = Some(a);
@@ -2327,6 +2368,42 @@ fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> V
         }
     }
     mate_b.iter().enumerate().filter_map(|(b, a)| a.map(|a| (b, a))).collect()
+}
+
+/// A Tier 2 candidate: (bounds distance, center distance, layer differs, text differs, b, a,
+/// unchanged within tolerance).
+type DiffCandidate = (f64, f64, bool, bool, usize, usize, bool);
+
+/// Lock as many candidate pairs unchanged within `tol` as possible (`max_bipartite_matching`).
+/// Among those, a pair that also hides the same spline frame goes first, as in
+/// `match_diff_signatures`, so the order of the objects never decides which pair is named under
+/// `representation_only_changes`; every pair locked here is accounted there (#987). Returns
+/// `[pairs locked, pairs whose hidden frame differs]`.
+///
+/// One exactly sized edge list, filled in two passes (a stable partition of `cand`, which is in
+/// rank order): a cluster of stacked copies can bring O(n²) candidates, so no second copy of the
+/// edges is kept.
+fn lock_diff_pairs_within_tol(
+    [ents_a, ents_b]: [&[DiffEnt]; 2],
+    cand: &[DiffCandidate],
+    tol: f64,
+    [matched_a, matched_b]: [&mut [bool]; 2],
+    listed: &mut Vec<DiffItem>,
+) -> [usize; 2] {
+    let same_frame =
+        |c: &&DiffCandidate| ents_a[c.5].hidden_frame.same(&ents_b[c.4].hidden_frame, tol);
+    let within = || cand.iter().filter(|c| c.6);
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(within().count());
+    edges.extend(within().filter(same_frame).map(|c| (c.4, c.5)));
+    edges.extend(within().filter(|c| !same_frame(c)).map(|c| (c.4, c.5)));
+    let mut counts = [0, 0];
+    for (bi, ai) in max_bipartite_matching(ents_b.len(), ents_a.len(), &edges) {
+        matched_a[ai] = true;
+        matched_b[bi] = true;
+        counts[0] += 1;
+        counts[1] += note_frame_change(listed, &ents_a[ai], &ents_b[bi], tol);
+    }
+    counts
 }
 
 fn unmatched_diff_index(
@@ -2427,8 +2504,8 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
 fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
-    let (mut used, mut matched_b, coincident, nearby) = match_exact_diff_entities(a, b, tol);
-    let mut count = coincident + nearby;
+    let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
+    let mut count = pairs.len();
     if count == a.len().min(b.len()) {
         return count;
     }
@@ -2754,14 +2831,11 @@ fn hash_insert_attributes(
     layer_states: &HashMap<String, crate::LayerState>,
     q: impl Fn(f64) -> i64,
 ) -> (String, u64) {
-    if ins.attributes.is_empty() {
-        return (String::new(), 0);
-    }
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
         .filter_map(|a| {
-            if a.flags.invisible || a.common.invisible {
+            if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
                 return None;
             }
             let raw_ly = cad_kernel::effective_child_layer(&a.common.layer, ins_eff_layer, 1);
@@ -2779,6 +2853,10 @@ fn hash_insert_attributes(
             Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
         })
         .collect();
+    // No attributes and no visible attributes describe the same placement.
+    if rows.is_empty() {
+        return (String::new(), 0);
+    }
     rows.sort();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut parts: Vec<String> = Vec::new();
@@ -2858,7 +2936,7 @@ fn diff_widths(e: &EntityType, scale: f64) -> Vec<[f64; 2]> {
             };
             w.map(|value| value * scale)
         }).collect(),
-        EntityType::Polyline2D(p) => p.vertices.iter().map(|v| {
+        EntityType::Polyline2D(p) => cad_kernel::entity_geom::polyline::polyline2d_curve(p).iter().map(|v| {
             let width = |w: f64, default| (if w == 0. { default } else { w }) * scale;
             [width(v.start_width, p.start_width), width(v.end_width, p.end_width)]
         }).collect(),
@@ -3117,6 +3195,8 @@ fn hash_curve_samples_canonical(
 struct CachedBlockDigest {
     digest: u64,
     subtree_inserts: usize,
+    /// The hidden spline frames in the block, apart from what it shows; 0 for none.
+    frames: u64,
 }
 
 struct BlockDigests {
@@ -3259,6 +3339,10 @@ fn hash_entity_local_content(
                 let ph = poly_hash(&qpts, spec.closed);
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
+        }
+        EntityType::Polyline3D(p) => {
+            let pts = space_points(p, |v| [v.x, v.y, v.z]);
+            hash_bytes(&mut h, &space_digest(&pts, p.flags.closed, &q).to_le_bytes());
         }
         EntityType::Spline(sp) => {
             if let Ok(controls) = crate::curves::spline_controls(sp, std::convert::identity) {
@@ -3437,6 +3521,7 @@ fn compute_block_hash_rec(
     stack.push(block_name.to_string());
     let child_depth = stack.len();
     let mut item_hashes: Vec<u64> = Vec::with_capacity(br.entity_handles.len());
+    let mut frames = Vec::new();
     let mut max_sub_inserts = 0usize;
     let mut incomplete = false;
     for &bh in &br.entity_handles {
@@ -3464,6 +3549,7 @@ fn compute_block_hash_rec(
                     &mut max_sub_inserts,
                     &mut incomplete,
                 ));
+                frames.extend(hidden_frame::block_child_frame(be, eff_ly, cache, q_step));
             }
         }
     }
@@ -3485,6 +3571,7 @@ fn compute_block_hash_rec(
             CachedBlockDigest {
                 digest,
                 subtree_inserts: max_sub_inserts,
+                frames: hidden_frame::combine_frames(frames),
             },
         );
     }
@@ -3744,6 +3831,14 @@ fn extract_diff_entities_aligned(
                     format!("B:{},{},{},{}", q(bb.0), q(bb.1), q(bb.2), q(bb.3))
                 }
             }
+            EntityType::Polyline3D(p) => {
+                let (geom, fp) = diff_space_polyline(p, |v| {
+                    let (x, y) = apply_r(v.x, v.y);
+                    [x, y, v.z * align_scale]
+                }, &q);
+                cont_geom = geom;
+                fp
+            }
             EntityType::Spline(sp) => {
                 let controls = crate::curves::spline_controls(sp, |p| {
                     let (x, y) = apply_r(p.x, p.y);
@@ -3888,6 +3983,7 @@ fn extract_diff_entities_aligned(
         };
         let sig = format!("{}|{}|{}|{}", dt, ly, geom_fp, txt);
         let own = OwnProperties::of(doc, e.common());
+        let hidden_frame = HiddenFrame::of(e, &ly, &world_mat, &blk_hashes);
         out.push(DiffEnt {
             presentation,
             handle: h_hex,
@@ -3903,6 +3999,7 @@ fn extract_diff_entities_aligned(
             thickness: crate::geometry_core::extrusion_thickness(e) * align_scale,
             elevation: diff_elevation(e) * align_scale,
             geom: cont_geom,
+            hidden_frame,
         });
     }
     Ok((decode_ctx.decode_text(&raw_layout, ""), out, scale_ctx, unresolved))
@@ -4143,10 +4240,18 @@ pub fn diff_impl_opts_with_theme(
     let total_b = ents_b.len();
 
     // Signatures only narrow candidates. Verify geometry below quantization resolution.
-    let (mut matched_a, mut matched_b, coincident, nearby) =
+    let (mut matched_a, mut matched_b, pairs, coincident) =
         match_exact_diff_entities(&ents_a, &ents_b, eff_unchanged_tol);
+    let nearby = pairs.len() - coincident;
     crate::cad_trace!("diff.signature_pairs", "coincident" => coincident, "nearby" => nearby);
-    let mut unchanged = coincident + nearby;
+    let mut unchanged = pairs.len();
+    // Pairs that show the same but are stored differently.
+    let mut representation_only_changes: Vec<DiffItem> = Vec::new();
+    let mut representation_only_total = 0;
+    for (ai, bi) in pairs {
+        let (ea, eb) = (&ents_a[ai], &ents_b[bi]);
+        representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
+    }
     let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
@@ -4165,8 +4270,7 @@ pub fn diff_impl_opts_with_theme(
         let bcy = 0.5 * (b.1 + b.3);
         (acx - bcx).hypot(acy - bcy)
     };
-    // (bounds distance, center distance, layer differs, text differs, bi, ai, unchanged within tol)
-    let mut cand_pairs: Vec<(f64, f64, bool, bool, usize, usize, bool)> = Vec::new();
+    let mut cand_pairs: Vec<DiffCandidate> = Vec::new();
     for (bi, eb) in ents_b.iter().enumerate() {
         if matched_b[bi]
             || !(eb.bbox.0.is_finite()
@@ -4232,14 +4336,16 @@ pub fn diff_impl_opts_with_theme(
     // Tolerance is judged before a pair is locked, never after: first as many pairs as possible
     // that are unchanged within tolerance, then the nearest remaining shapes. A greedy lock on
     // distance alone lets the entity order decide which of two in-tolerance partners wins (#1239).
-    let within_edges: Vec<(usize, usize)> =
-        cand_pairs.iter().filter(|c| c.6).map(|c| (c.4, c.5)).collect();
-    for (bi, ai) in max_bipartite_matching(ents_b.len(), ents_a.len(), &within_edges) {
-        matched_a[ai] = true;
-        matched_b[bi] = true;
-        unchanged += 1;
-    }
-    // A maximum-cardinality matching over `within_edges` leaves no free in-tolerance pair, so the
+    let [locked, frames_changed] = lock_diff_pairs_within_tol(
+        [&ents_a, &ents_b],
+        &cand_pairs,
+        eff_unchanged_tol,
+        [&mut matched_a, &mut matched_b],
+        &mut representation_only_changes,
+    );
+    unchanged += locked;
+    representation_only_total += frames_changed;
+    // A maximum-cardinality matching over the in-tolerance pairs leaves no free one, so the
     // second pass only considers pairs outside tolerance (`!c.6`).
     for (_, _, _, _, bi, ai, _) in cand_pairs.into_iter().filter(|c| !c.6) {
         if matched_a[ai] || matched_b[bi] {
@@ -4277,8 +4383,6 @@ pub fn diff_impl_opts_with_theme(
     // Entities on the same layer whose COMPLETE set of straight edges matches 1:1 with the opposite
     // side within `eff_unchanged_tol` are classified as `representation_only_changes` (zero real
     // geometric edits reported in `changes`).
-    let mut representation_only_changes: Vec<DiffItem> = Vec::new();
-    let mut representation_only_total = 0;
     let mut segment_budget = DiffSegmentBudget::default();
     {
         let extract_straight_segs = |g: &DiffGeom| -> Option<Vec<([f64; 2], [f64; 2])>> {
@@ -5203,6 +5307,18 @@ mod tests {
         assert_eq!(max_bipartite_matching(2, 2, &[(1, 1), (0, 0), (0, 1)]), vec![(0, 0), (1, 1)]);
         assert_eq!(max_bipartite_matching(2, 1, &[(0, 0), (1, 0)]), vec![(0, 0)]);
         assert!(max_bipartite_matching(3, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn max_bipartite_matching_keeps_the_first_listed_pairs_at_equal_cardinality() {
+        // Same graph, two edge orders: the matching follows the order, which is how a pair that
+        // hides the same spline frame is preferred (#987).
+        let edges = [(0, 1), (1, 0), (0, 0), (1, 1)];
+        assert_eq!(max_bipartite_matching(2, 2, &edges), vec![(0, 1), (1, 0)]);
+        let edges = [(1, 1), (0, 0), (0, 1), (1, 0)];
+        assert_eq!(max_bipartite_matching(2, 2, &edges), vec![(0, 0), (1, 1)]);
+        // A repeated edge and a B with no edge at all are harmless.
+        assert_eq!(max_bipartite_matching(3, 3, &[(2, 0), (2, 0), (0, 0), (1, 0)]).len(), 1);
     }
 
     #[test]
