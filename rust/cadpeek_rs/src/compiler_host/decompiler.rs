@@ -164,7 +164,17 @@ fn record_transparency(rec: &mut Value, t: Transparency) {
 struct EmitCtx {
     layer_map: HashMap<String, String>,
     block_map: HashMap<String, String>,
-    block_attdefs: HashMap<String, HashSet<String>>,
+    /// Lower-cased block key -> upper-cased tag -> the ATTDEF as the emitted
+    /// `b.attdef(...)` rebuilds it, which replay derives each ATTRIB from.
+    block_attdefs: HashMap<String, BTreeMap<String, acadrust::entities::AttributeDefinition>>,
+    /// Lower-cased block key -> the base point the emitted `d.block` carries.
+    block_bases: HashMap<String, acadrust::types::Vector3>,
+    /// MIRRTEXT of the document replay creates, which `attach` places the
+    /// ATTRIBs of a mirrored INSERT under.
+    replay_mirror_text: bool,
+    /// The text styles and decoder of the document replay creates: a readable
+    /// reflection moves each ATTRIB by its value's measured advance (#1331).
+    replay_text: crate::drawing::CreatedText,
     bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
@@ -1648,7 +1658,7 @@ fn emit_attdef_in_block(
     if ctx
         .block_attdefs
         .get(block_key)
-        .is_some_and(|set| set.contains(&tag_upper))
+        .is_some_and(|defs| defs.contains_key(&tag_upper))
     {
         ctx.bad_attdef_blocks.insert(block_key.to_owned());
         return false;
@@ -1692,10 +1702,16 @@ fn emit_attdef_in_block(
         js_str(&prompt_clean),
         fmt_num(rot),
     );
+    // Mirror what `b.attdef` builds from exactly the options written above.
+    let mut replayed = acadrust::entities::AttributeDefinition::new(ad.tag.clone(), String::new(), String::new())
+        .with_position(acadrust::types::Vector3::new(x, y, 0.0))
+        .with_height(h)
+        .with_rotation_degrees(rot.rem_euclid(360.0));
+    replayed.alignment_point = acadrust::types::Vector3::ZERO;
     ctx.block_attdefs
         .entry(block_key.to_owned())
         .or_default()
-        .insert(tag_upper);
+        .insert(tag_upper, replayed);
     true
 }
 
@@ -1835,10 +1851,11 @@ fn emit_referenced_blocks(
             continue;
         }
         let safe = sanitize_cad_name(&br.name, &mut used_lower, "BLK");
+        let bp = cad_kernel::block_base_point(doc, &br.name);
+        ctx.block_bases.insert(key.clone(), acadrust::types::Vector3::new(bp.x, bp.y, 0.0));
         ctx.block_map.insert(key, safe.clone());
         ctx.emitted_blocks.insert(safe.clone());
         if let Some(code_out) = out.code.as_deref_mut() {
-            let bp = cad_kernel::block_base_point(doc, &br.name);
             let (bx, by) = (fmt_num(bp.x), fmt_num(bp.y));
             let base_opt = if bx == "0" && by == "0" { String::new() } else { format!(", {{ base_point: [{bx}, {by}] }}") };
             let _ = writeln!(code_out, "d.block({}, (b) => {{\n{body}}}{base_opt});", js_str(&safe));
@@ -1980,6 +1997,160 @@ fn emit_single_entity(
     }
 }
 
+/// Relative rounding budget between a source ATTRIB and its replayed
+/// derivation (IEEE-754 epsilon × 1024 ≈ 2.27e-13): far above deg/rad and
+/// affine transform round-trip noise (~1e-15), tight enough at geodetic
+/// coordinates (1e7 → ~2.3e-6) to catch small grip edits (#1013).
+const ATTRIB_LAYOUT_REL_TOL: f64 = 1024.0 * f64::EPSILON;
+
+/// What replaying `d.insert(..., { attrs })` does with the ATTRIBs of `ins`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttribReplay {
+    /// Every ATTRIB comes back where the source has it.
+    InPlace,
+    /// The values replay, but some ATTRIB comes back at its derived placement.
+    Misplaced,
+    /// `attach` refuses the transformed text frame, so emitting `attrs` would
+    /// fail the whole replay.
+    Refused,
+}
+
+/// Replays `attach` for `ins` as the emitted call writes it. `attrs` carries
+/// values only, so replay re-derives every ATTRIB from each emitted ATTDEF,
+/// the INSERT transform and the emitted value (`drawing::derived_attribute`);
+/// an instance moved by grips, mirrored under another MIRRTEXT or restyled
+/// apart from its definition comes back reset (#1013). The value is part of
+/// the derivation: a reflection that keeps text readable shifts the start
+/// point by the text's own advance width. `attach` derives one ATTRIB per
+/// ATTDEF, so a frame any ATTDEF cannot take refuses the whole INSERT.
+fn attributes_replay(
+    ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
+    block_key: &str,
+    at: [f64; 2],
+    rot_deg: f64,
+    scale: [f64; 2],
+    ctx: &EmitCtx,
+) -> AttribReplay {
+    let (Some(defs), Some(&base)) = (ctx.block_attdefs.get(block_key), ctx.block_bases.get(block_key)) else {
+        return AttribReplay::Misplaced;
+    };
+    let replayed = acadrust::entities::Insert::new(
+        ins.block_name.clone(),
+        acadrust::types::Vector3::new(at[0], at[1], 0.0),
+    )
+    .with_scale(scale[0], scale[1], 1.0)
+    .with_rotation(rot_deg.rem_euclid(360.0).to_radians());
+    // `attach` takes each ATTDEF's value from `attrs` by tag, case-blind, and
+    // falls back to the definition's default for a tag `attrs` leaves out.
+    let values: HashMap<String, &str> =
+        attrs.iter().map(|(tag, value)| (tag.to_ascii_uppercase(), value.as_str())).collect();
+    let mut derived = BTreeMap::new();
+    for (tag, d) in defs {
+        let value = values.get(tag.as_str()).map(|v| (*v).to_owned());
+        let mirror = ctx.replay_mirror_text;
+        match crate::drawing::derived_attribute(d, value, base, &replayed, mirror, ctx.replay_text.source()) {
+            Ok(attr) => {
+                derived.insert(tag.as_str(), attr);
+            }
+            Err(_) => return AttribReplay::Refused,
+        }
+    }
+    let in_place = ins.attributes.iter().all(|a| {
+        derived
+            .get(a.tag.to_ascii_uppercase().as_str())
+            .is_some_and(|want| same_attribute_layout(a, want))
+    });
+    if in_place {
+        AttribReplay::InPlace
+    } else {
+        AttribReplay::Misplaced
+    }
+}
+
+/// Compares what a reader sees of an ATTRIB's placement: position, alignment,
+/// rotation, height, width, obliquing, mirror flags and extrusion. The length
+/// tolerance scales with the coordinates and text height involved.
+fn same_attribute_layout(
+    src: &acadrust::entities::AttributeEntity,
+    want: &acadrust::entities::AttributeEntity,
+) -> bool {
+    use std::f64::consts::TAU;
+    let (p, q) = (src.insertion_point, want.insertion_point);
+    // Use each point's own coordinate magnitude (never height) for IEEE-754
+    // rotation round-trip slack on x and y separately from alignment_point.
+    let pt_near = |a: acadrust::types::Vector3, b: acadrust::types::Vector3| {
+        let mag = [a.x, a.y, b.x, b.y]
+            .iter()
+            .fold(1.0_f64, |m, v| m.max(v.abs()));
+        let tol = ATTRIB_LAYOUT_REL_TOL * mag;
+        (a.x - b.x).abs() <= tol && (a.y - b.y).abs() <= tol
+    };
+    let ratio = |a: f64, b: f64| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL * a.abs().max(b.abs());
+    let angle = |a: f64, b: f64| {
+        let d = (a - b).rem_euclid(TAU);
+        d.min(TAU - d) <= ATTRIB_LAYOUT_REL_TOL
+    };
+    let aligned = |e: &acadrust::entities::AttributeEntity| {
+        e.horizontal_alignment.to_value() != 0 || e.vertical_alignment.to_value() != 0
+    };
+    let (sa, wa) = (src.alignment_point, want.alignment_point);
+    let (sn, wn) = (src.normal, want.normal);
+    pt_near(p, q)
+        && src.horizontal_alignment.to_value() == want.horizontal_alignment.to_value()
+        && src.vertical_alignment.to_value() == want.vertical_alignment.to_value()
+        && (!(aligned(src) || aligned(want)) || pt_near(sa, wa))
+        && angle(src.rotation, want.rotation)
+        && ratio(src.height, want.height)
+        && ratio(src.width_factor, want.width_factor)
+        && angle(src.oblique_angle, want.oblique_angle)
+        && src.text_generation_flags & 6 == want.text_generation_flags & 6
+        && [(sn.x, wn.x), (sn.y, wn.y), (sn.z, wn.z)]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= ATTRIB_LAYOUT_REL_TOL)
+}
+
+/// The `attrs` option `emit_insert_or_skip` writes for `ins`, the loss replay
+/// of it reports, if any, and whether replay also adds default ATTRIBs. The
+/// losses are counted only once the INSERT is actually emitted.
+fn insert_attrs_option(
+    ins: &acadrust::entities::Insert,
+    attrs: &BTreeMap<String, String>,
+    attr_upper: &HashSet<String>,
+    attrs_valid: bool,
+    block_key: &str,
+    (at, rot_deg, scale): ([f64; 2], f64, [f64; 2]),
+    ctx: &EmitCtx,
+) -> (String, Option<&'static str>, bool) {
+    let attdefs = ctx.block_attdefs.get(block_key);
+    let (attrs_opt, attr_loss) = if attrs.is_empty() {
+        (String::new(), None)
+    } else if attrs_valid
+        && !ctx.bad_attdef_blocks.contains(block_key)
+        && attdefs.is_some_and(|defs| attr_upper.iter().all(|t| defs.contains_key(t)))
+    {
+        // `attrs` carries values only; replay re-derives each ATTRIB from its
+        // ATTDEF, so one the source placed elsewhere comes back moved (#1013).
+        match attributes_replay(ins, attrs, block_key, at, rot_deg, scale, ctx) {
+            AttribReplay::InPlace => (format!(", attrs: {}", json!(attrs)), None),
+            AttribReplay::Misplaced => (
+                format!(", attrs: {}", json!(attrs)),
+                Some("Insert(attribute_placement)"),
+            ),
+            AttribReplay::Refused => (String::new(), Some("Insert(attributes)")),
+        }
+    } else {
+        (String::new(), Some("Insert(attributes)"))
+    };
+    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
+    // without an attrs option. Accepted tags are a unique subset, so a
+    // shorter set means replay adds defaults. Dropped attrs are already a
+    // loss; misplaced ones still replay, so added defaults are a second one.
+    let set_loss = attr_loss != Some("Insert(attributes)")
+        && attdefs.is_some_and(|defs| defs.len() > attr_upper.len());
+    (attrs_opt, attr_loss, set_loss)
+}
+
 fn emit_insert_or_skip(
     e: &EntityType,
     meta: &EntityMeta<'_>,
@@ -2071,25 +2242,15 @@ fn emit_insert_or_skip(
         ctx.skip("entity_cap_exceeded");
         return 0;
     }
-    let attdefs = ctx.block_attdefs.get(&block_key);
-    let (attrs_opt, attr_loss) = if attrs.is_empty() {
-        (String::new(), None)
-    } else if attrs_valid
-        && !ctx.bad_attdef_blocks.contains(&block_key)
-        && attdefs.is_some_and(|tags| attr_upper.iter().all(|t| tags.contains(t)))
-    {
-        (format!(", attrs: {}", json!(attrs)), None)
-    } else {
-        (String::new(), Some("Insert(attributes)"))
-    };
-    // Replay attaches one ATTRIB per emitted non-constant ATTDEF, even
-    // without an attrs option. Accepted tags are a unique subset, so a
-    // shorter set means replay adds defaults. Rejected attrs are already a loss.
-    let attr_loss = attr_loss.or_else(|| {
-        attdefs
-            .is_some_and(|defs| defs.len() > attr_upper.len())
-            .then_some("Insert(attribute_set)")
-    });
+    let (attrs_opt, attr_loss, set_loss) = insert_attrs_option(
+        ins,
+        &attrs,
+        &attr_upper,
+        attrs_valid,
+        &block_key,
+        ([x, y], rot_deg, [sx, sy]),
+        ctx,
+    );
     let block = js_str(&safe_blk);
     let opts = format!(
         "{{ layer: {}, rotation_deg: {}, scale_x: {}, scale_y: {}{attrs_opt}{color_opt} }}",
@@ -2125,6 +2286,9 @@ fn emit_insert_or_skip(
     // a grid dropped above keeps its single invalid_transform reason.
     if let Some(reason) = attr_loss {
         ctx.skip(reason);
+    }
+    if set_loss {
+        ctx.skip("Insert(attribute_set)");
     }
     count
 }
@@ -2378,6 +2542,9 @@ pub(super) fn decompile_document_with_opts(
         layer_map,
         block_map: HashMap::new(),
         block_attdefs: HashMap::new(),
+        block_bases: HashMap::new(),
+        replay_mirror_text: crate::drawing::created_mirror_text(),
+        replay_text: crate::drawing::created_text(),
         bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),

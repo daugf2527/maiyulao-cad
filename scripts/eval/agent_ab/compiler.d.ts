@@ -306,7 +306,7 @@ declare namespace cad {
     render(out: string, opts?: Opts): Result;
     /** A PDF that decoded to nothing throws EMPTY_DRAWING unless allowEmptyPage is true. */
     saveAs(out: string, opts?: { allowPartialHybrid?: boolean; allowEmptyPage?: boolean; reencode?: true }): Result;
-    note(out: string, notes: object[], opts?: Opts): Result;
+    annotate(out: string, notes: object[], opts?: Opts): Result;
     close(): Result;
     dispose(): Result;
   }
@@ -652,13 +652,11 @@ declare namespace cad {
 
   class CoachError extends Error { code: string; detail?: any; }
 
-  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/note take their own `layout` / `no_rotate` to override it. */
+  /** `layout` / `auto_rotate` set the view every DrawingDoc method reads; inspect/query/measure/audit/render/annotate take their own `layout` / `no_rotate` to override it. */
   function open(path: string, opts?: { layout?: string; auto_rotate?: boolean; include_hidden?: boolean; include_hidden_layers?: boolean; max_file_bytes?: number }): DrawingDoc;
   function createHistory(targetPath: string, opts?: { journalDir?: string; reset?: boolean; label?: string }): EditHistory;
   function openHistory(targetPath: string, opts?: { journalDir?: string }): EditHistory;
-  function sketch(opts?: { maxIterations?: number; tolerance?: number; stepTolerance?: number }): Sketch;
   function solveSketch(spec: object): SolveSketchResult;
-  function ir(opts?: { units?: string }): ConstructionIR;
   function loadIR(json: object | string): ConstructionIR;
   /** Inspect a drawing file, `.dst` sheet set, or list `.dxf`/`.dwg` files in a directory (read-only). */
   function inspect(fileOrDir: string, opts?: Opts): Result;
@@ -682,8 +680,8 @@ declare namespace cad {
    * For an unchanged Model export with trusted drawing units, pass the matching render result's
    * pages[page - 1].model_mm_per_paper_mm as scale when present. This restores lengths in mm,
    * subject to PDF precision. It cannot recover the original origin, shared block definitions or constraints.
-   * useSourceIdentity trusts V1 marks from a known layered export in both modes.
-   * mode defaults to "visual" (CLI `render in.pdf -o out.dwg` defaults to mode "recover" with useSourceIdentity: true).
+   * useSourceIdentity trusts V1 marks from a known layered export in both modes (defaults to true, matching CLI `import-pdf`).
+   * mode defaults to "recover" (matching CLI `import-pdf`); pass "visual" for raw unrecovered strokes.
    * In recover mode the placement table groups visible Model members into nested INSERTs.
    * recover_report.source_inserts_recovered and source_inserts_skipped count top-level instances.
    * source_blocks_recovered includes nested definitions. Old exports use geometric recovery.
@@ -693,7 +691,7 @@ declare namespace cad {
    * A page whose only paint is unsupported throws PDF_CONTENT_UNMATERIALIZED and has no opt-in. */
   function importPdf(pdfPath: string, outPath: string, opts?: { page?: number; scale?: "auto" | "paper" | number; mode?: "visual" | "recover"; curveMode?: "native" | "biarc"; images?: "sidecar" | "skip"; separateDimensions?: boolean; preserveCoincidentLines?: boolean; useSourceIdentity?: boolean; allowPartialHybrid?: boolean; allowEmptyPage?: boolean }): Result;
   function edit(path: string, transaction: object, out: string, opts?: Opts): Result;
-  function note(path: string, out: string, notes: object[], opts?: Opts): Result;
+  function annotate(path: string, out: string, notes: object[], opts?: Opts): Result;
   function assert(condition: boolean, message: string, detail?: object): void;
   function checkAll(checks: Array<() => void>): { ok: true; passed: number };
   function assertProtected(beforePath: string, afterPath: string, opts: { layers?: string[]; handles?: string[]; tol?: number }): Result;
@@ -703,8 +701,6 @@ declare namespace cad {
   function offsetPolygon(points: Pt[], delta: number, opts?: OffsetPolygonOpts): OffsetPolygonResult;
   /** Native i_overlay 9.4 2D polygon Boolean operation (union, difference, intersection, xor). */
   function booleanPolygons(op: BooleanOp, subject: PolygonInput, clip: PolygonInput): BooleanPolygonsResult;
-  /** Single-contour exact path builder (line, bulge, arc, quad/cubic Bezier). */
-  function path(startPt: PtLike): Path;
   /** Deterministic pure-Rust 2D non-overlapping label layout engine (`interior` rstar+SA or `boundary` Bekos+PAVA zero-crossing leaders). */
   function layoutLabels(labels: LabelLayoutInput[], obstacles?: BBox4[], opts?: LabelLayoutOpts): LabelLayoutResult;
   type PlaceRegion = BBox4 | Pt[] | { exterior: Pt[]; holes?: Pt[][] };
@@ -808,6 +804,6 @@ declare namespace cad {
   function exportXlsx(outPath: string, spec: XlsxExportSpec): XlsxExportResult;
   /** Return this full built-in TypeScript API declaration string at runtime. */
   function dts(): string;
-  /** Alias for `cad.dts()`. */
-  function help(): string;
+  /** Return a compact (<= 2 KiB) 4-module directory when called with no topic, or slice `compiler.d.ts` by module (`'view' | 'draw' | 'pdf' | 'qa'`), symbol (`'importPdf'`), or member (`'Drawing.circle'`). */
+  function help(topic?: string): string;
 }
