@@ -24,7 +24,7 @@ const NEEDS: Record<(typeof TYPES)[number], string> = {
   text: 'at, a height above 0 and value on one line of at most 255 characters',
   mtext: 'at, a height above 0, a width of 0 or more and value of at most 16384 characters',
   dimension: 'from, to and line_at. With an axis, the two points must be apart along it, and line_at beside them',
-  hatch: `points around an area, at least three and none twice in a row, and a pattern: ${HATCH_PATTERNS.join(', ')}`,
+  hatch: `points around an area, at least three and none twice in a row, and a pattern: ${HATCH_PATTERNS.join(', ')}. Each hole is an area in the same way`,
 }
 
 const isSame = (a: Vec, b: Vec) => a[0] === b[0] && a[1] === b[1]
@@ -33,14 +33,21 @@ const FARTHEST = 1e15
 const isNear = (value: unknown): boolean =>
   typeof value === 'number' ? Math.abs(value) <= FARTHEST : typeof value !== 'object' || value === null || Object.values(value).every(isNear)
 
+/** A ring without its first point again at the end, and its bends. The same ring when it does not come back. */
+function opened(points: unknown, bulges: unknown): [unknown, unknown] {
+  if (!isList(points, isVec) || points.length < 4 || !isSame(points[0]!, points.at(-1)!)) return [points, bulges]
+  return [points.slice(0, -1), Array.isArray(bulges) && bulges.length === points.length ? bulges.slice(0, -1) : bulges]
+}
 /** Many write the first point again at the end, and the CLI wants `closed` instead. */
 function withoutRepeat({ points, bulges, ...rest }: Json): Json {
-  if (!isList(points, isVec) || points.length < 4 || !isSame(points[0]!, points.at(-1)!)) return { ...rest, points, bulges }
-  return { ...rest, closed: true, points: points.slice(0, -1), bulges: Array.isArray(bulges) && bulges.length === points.length ? bulges.slice(0, -1) : bulges }
+  const [ring, bends] = opened(points, bulges)
+  return ring === points ? { ...rest, points, bulges } : { ...rest, closed: true, points: ring, bulges: bends }
 }
 /** The CLI refuses the same point twice in a row. The last one is also beside the first when the line is closed. */
 const isMoving = (points: Vec[], isClosed: boolean) => points.every((point, i) => (i === 0 ? !isClosed || !isSame(point, points.at(-1)!) : !isSame(point, points[i - 1]!)))
 const areaOf = (points: Vec[]) => points.reduce((sum, [x, y], i) => sum + points.at(i - 1)![0] * y - x * points.at(i - 1)![1], 0)
+/** A ring of a fill, around something: the outline, or a hole in it. */
+const isArea = (points: Vec[], bulges: number[]) => isMoving(points, true) && (areaOf(points) !== 0 || bulges.some((bulge) => bulge !== 0))
 
 /** The AI may leave out how the lines bend. */
 const bends = (points: unknown, bulges: unknown) => bulges ?? (Array.isArray(points) ? points.map(() => 0) : undefined)
@@ -70,10 +77,14 @@ function shapeOf(given: Json): Shape | null {
     }
     case 'hatch': {
       if (!Array.isArray(points) || points.length < 3 || !Array.isArray(holes)) return null
-      const filled = { ...raw, bulges: bends(points, bulges), holes, hole_bulges: raw.hole_bulges ?? holes.map((hole) => bends(hole, undefined)) }
+      // Holes are written like the outline, often with the first point again at the end.
+      const given = Array.isArray(raw.hole_bulges) && raw.hole_bulges.length === holes.length ? raw.hole_bulges : undefined
+      const rings = holes.map((hole, i) => opened(hole, given?.[i]))
+      const inside = rings.map(([hole]) => hole)
+      const filled = { ...raw, bulges: bends(points, bulges), holes: inside, hole_bulges: given ? rings.map(([, bent]) => bent) : (raw.hole_bulges ?? inside.map((hole) => bends(hole, undefined))) }
       const shape = parseShape(raw.pattern === 'SOLID' ? filled : { pattern_scale: 1, pattern_angle: 0, ...filled })
-      const isArea = shape?.type === 'hatch' && isMoving(shape.points, true) && (areaOf(shape.points) !== 0 || shape.bulges.some((bulge) => bulge !== 0))
-      return isArea ? shape : null
+      const isFill = shape?.type === 'hatch' && isArea(shape.points, shape.bulges) && shape.holes.every((hole, i) => isArea(hole, shape.hole_bulges[i]!))
+      return isFill ? shape : null
     }
     default:
       return parseShape(raw)

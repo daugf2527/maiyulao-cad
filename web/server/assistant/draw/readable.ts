@@ -32,8 +32,8 @@ export function readable(wanted: DimStyle, size: number, { dimStyles, textHeight
   const taken = new Set(dimStyles.map(({ name }) => name.toUpperCase()))
   let name = plain
   for (let i = 2; taken.has(name.toUpperCase()); i++) name = `${plain}-${i}`
-  // The CLI makes it from "Standard" (`styles` in drawing/dimensions.rs).
-  const { comma = false, isLevel } = dimStyles.find((style) => style.name === 'Standard') ?? {}
+  // The CLI makes it from "Standard" (`styles` in drawing/dimensions.rs), and names of styles are the same in any case.
+  const { comma = false, isLevel } = dimStyles.find((style) => style.name.toUpperCase() === 'STANDARD') ?? {}
   return { style: { name, height, decimals, comma, ...(isLevel && { isLevel }) }, isNew: true }
 }
 

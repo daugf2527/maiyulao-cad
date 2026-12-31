@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import type { DimStyle } from '../../../shared/types.ts'
+import type { DimStyle, Vec } from '../../../shared/types.ts'
 import { readStep, type Known } from './steps.ts'
 
 const style = { name: 'Plan', height: 250 } as DimStyle
@@ -31,6 +31,25 @@ test('a line that comes back to its first point is a closed one, as the CLI want
   assert.deepEqual(back, { type: 'polyline', points: [[0, 0], [5, 0], [5, 5]], bulges: [1, 0, 0], closed: true })
   const fill = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9], [0, 0]], pattern: 'SOLID' })
   assert.equal(fill.type === 'hatch' && fill.points.length, 3)
+})
+
+test('a hole that comes back to its first point is read like the outline, and keeps its bends', () => {
+  const bent = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], holes: [[[1, 1], [3, 1], [3, 3], [1, 1]]], hole_bulges: [[1, 0, 0, 0]], pattern: 'SOLID' })
+  assert.deepEqual(bent.type === 'hatch' && [bent.holes, bent.hole_bulges], [[[[1, 1], [3, 1], [3, 3]]], [[1, 0, 0]]])
+  const plain = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9], [0, 0]], holes: [[[1, 1], [3, 1], [3, 3], [1, 1]], [[5, 1], [6, 1], [6, 2]]], pattern: 'ANSI31' })
+  assert.deepEqual(plain.type === 'hatch' && [plain.holes, plain.hole_bulges], [[[[1, 1], [3, 1], [3, 3]], [[5, 1], [6, 1], [6, 2]]], [[0, 0, 0], [0, 0, 0]]])
+  // A hole of two points is an area only with a bend, as for the outline.
+  const lens = shape({ type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], holes: [[[1, 1], [3, 1]]], hole_bulges: [[1, 1]], pattern: 'SOLID' })
+  assert.deepEqual(lens.type === 'hatch' && lens.holes, [[[1, 1], [3, 1]]])
+})
+
+test('a hole that is not around anything is refused in words, before the CLI runs', () => {
+  const outline = { type: 'hatch', points: [[0, 0], [9, 0], [9, 9]], pattern: 'SOLID' }
+  const holes: Vec[][] = [[[1, 1], [3, 1], [1, 1]], [[1, 1], [3, 1], [3, 1], [3, 3]], [[1, 1], [2, 1], [3, 1]], [[1, 1], [3, 1]], [[1, 1], [3, 1], [3, 3], [1, 1], [1, 1]]]
+  for (const hole of holes) assert.match(String(read({ ...outline, holes: [[[5, 1], [6, 1], [6, 2]], hole] })), /^A hatch needs .*Each hole is an area/, JSON.stringify(hole))
+  // Bends that fit neither the hole nor its points without the last are still refused.
+  assert.match(String(read({ ...outline, holes: [[[1, 1], [3, 1], [3, 3], [1, 1]]], hole_bulges: [[0, 0]] })), /^A hatch needs/)
+  assert.match(String(read({ ...outline, holes: [[[1, 1], [3, 1], [3, 3]]], hole_bulges: [[0, 0, 0], [0, 0, 0]] })), /^A hatch needs/)
 })
 
 test('an ellipse and a long text can be drawn, and the bends of holes stay', () => {

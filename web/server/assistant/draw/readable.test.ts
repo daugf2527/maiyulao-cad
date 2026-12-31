@@ -31,6 +31,15 @@ test('a new style never takes the name of one that is there', () => {
   assert.deepEqual(styleFor(4000, 300, style('Standard', 2.5), style('dim_300', 20)), ['DIM_300-2', 300, 0, true])
 })
 
+test('a new style takes the look of "Standard" in whatever case the drawing writes its name', () => {
+  const upper: DimStyle = { ...style('STANDARD', 2.5), comma: true, isLevel: true }
+  assert.deepEqual(readable(upper, 4000, { dimStyles: [upper], textHeight: 300 }), { style: { name: 'DIM_300', height: 300, decimals: 0, comma: true, isLevel: true }, isNew: true })
+  const paper = style('Paper', 2.5)
+  assert.deepEqual(readable(paper, 4000, { dimStyles: [paper, upper], textHeight: 300 }).style, { name: 'DIM_300', height: 300, decimals: 0, comma: true, isLevel: true })
+  // Without any "Standard" the CLI's own plain one is used.
+  assert.deepEqual(readable(paper, 4000, { dimStyles: [paper, { ...upper, name: 'Standard 2' }], textHeight: 300 }).style, { name: 'DIM_300', height: 300, decimals: 0, comma: false })
+})
+
 test('the AI hears of level numbers for the style that a size really gets', () => {
   const level = (one: DimStyle): DimStyle => ({ ...one, isLevel: true })
   const isLevel = (textHeight: number, ...dimStyles: DimStyle[]) => hasLevelNumbers({ dimStyles, dimStyle: dimStyles[0]?.name ?? '' }, textHeight)
