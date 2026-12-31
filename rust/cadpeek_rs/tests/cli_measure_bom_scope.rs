@@ -5,7 +5,7 @@ use acadrust::{
     entities::{Insert, Line},
     tables::BlockRecord,
     xdata::{ExtendedDataRecord, XDataValue},
-    CadDocument, DxfWriter, EntityType, Handle, Vector3,
+    CadDocument, DxfReader, DxfWriter, EntityType, Handle, Vector3,
 };
 use serde_json::{json, Value};
 mod support;
@@ -18,6 +18,11 @@ fn hex(handle: Handle) -> String {
 /// the handle of that single source INSERT, which every placement of `ASSEMBLY` re-expands.
 fn nested_valve() -> (CadDocument, String) {
     let mut doc = CadDocument::new();
+    let id = add_nested_valve(&mut doc);
+    (doc, id)
+}
+
+fn add_nested_valve(doc: &mut CadDocument) -> String {
     let mut leaf = BlockRecord::new("VALVE");
     leaf.handle = doc.allocate_handle();
     let mut line = Line::from_coords(0., 0., 0., 2., 0., 0.);
@@ -34,7 +39,26 @@ fn nested_valve() -> (CadDocument, String) {
     });
     doc.block_records.add(assembly).unwrap();
     let handle = doc.add_entity(EntityType::Insert(part)).unwrap();
-    (doc, hex(handle))
+    hex(handle)
+}
+
+/// Sheet `A` with two viewports on the same Model window around (11, 1), built by the CLI's own
+/// `annotate --create`, so the views are what the scene expands rather than a hand-made VIEWPORT.
+fn sheet_with_two_views() -> CadDocument {
+    let ws = support::hermetic_tempdir();
+    let view =
+        |x: u32| json!({"center": [x, 150], "size": [80, 80], "view_center": [11, 1], "scale": 1});
+    let spec = json!({"units": "mm",
+        "layouts": [{"name": "A", "paper_mm": [420, 297], "viewports": [view(100), view(300)]}],
+        "entities": [{"type": "line", "from": [900, 900], "to": [901, 900]}]});
+    let (input, out) = (ws.path().join("create.json"), ws.path().join("sheet.dxf"));
+    std::fs::write(&input, spec.to_string()).unwrap();
+    let created = support::hermetic_cmd()
+        .args(["annotate", "--create", support::path_str(&input), "-o", support::path_str(&out)])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+    DxfReader::from_file(&out).unwrap().read().unwrap()
 }
 
 fn measure(doc: &CadDocument) -> impl Fn(&[&str]) -> Value {
@@ -59,18 +83,34 @@ fn measure(doc: &CadDocument) -> impl Fn(&[&str]) -> Value {
     }
 }
 
-/// Every counted placement carries exactly one handle and one path, index-aligned, and the
-/// path ends in that handle. Returns the paths in the order they were reported.
-fn placement_paths(variant: &Value) -> Vec<Value> {
+/// Every counted placement carries exactly one handle, one path and one space, index-aligned,
+/// and the path ends in that handle. Returns the `(space, path)` pairs in reported order, after
+/// checking that no two entries name the same placement.
+fn placements(variant: &Value) -> Vec<(Value, Value)> {
     let handles = variant["insert_handles"].as_array().unwrap();
     let paths = variant["insert_handle_paths"].as_array().unwrap();
+    let spaces = variant["insert_spaces"].as_array().unwrap();
     let count = usize::try_from(variant["count"].as_u64().unwrap()).unwrap();
     assert_eq!(handles.len(), count, "{variant}");
     assert_eq!(paths.len(), count, "{variant}");
+    assert_eq!(spaces.len(), count, "{variant}");
     for (handle, path) in handles.iter().zip(paths) {
         assert_eq!(path.as_array().unwrap().last(), Some(handle), "{variant}");
     }
-    paths.clone()
+    let pairs: Vec<_> = spaces.iter().cloned().zip(paths.iter().cloned()).collect();
+    for (i, pair) in pairs.iter().enumerate() {
+        assert!(!pairs[..i].contains(pair), "placement reported twice: {variant}");
+    }
+    pairs
+}
+
+fn placement_paths(variant: &Value) -> Vec<Value> {
+    placements(variant).into_iter().map(|(_, path)| path).collect()
+}
+
+fn row_placements(page: &Value) -> Vec<(Value, Value)> {
+    let rows = page["instances"].as_array().unwrap();
+    rows.iter().map(|r| (r["space"].clone(), r["insert_handle_path"].clone())).collect()
 }
 
 #[test]
@@ -104,6 +144,7 @@ fn variants_count_the_filtered_placements_of_a_nested_dynamic_insert() {
     let paths = placement_paths(v);
     assert_eq!(paths, vec![json!([outer[0], id]), json!([outer[1], id])]);
     assert_eq!(rows[0]["insert_handle_path"], paths[1]);
+    assert_eq!(placements(v)[1], row_placements(&page)[0]);
     let one = run(&["--bbox", "9,0,14,3", "--only", "blocks"]);
     let v = &one["dynamic_bom_variants"][0];
     assert_eq!(v["count"], 1);
@@ -140,4 +181,40 @@ fn variants_tell_minsert_cells_of_a_nested_dynamic_insert_apart() {
     let v = &cell["dynamic_bom_variants"][0];
     assert_eq!(v["count"], 1);
     assert_eq!(placement_paths(v), vec![json!([format!("{grid}[0,1]"), id])]);
+}
+
+#[test]
+fn variants_tell_viewport_placements_of_one_model_insert_apart() {
+    let mut doc = sheet_with_two_views();
+    let id = add_nested_valve(&mut doc);
+    // One placement inside the window both viewports show, one outside it.
+    let mut outer = Vec::new();
+    for x in [10., 500.] {
+        let placed = Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.));
+        outer.push(hex(doc.add_entity(EntityType::Insert(placed)).unwrap()));
+    }
+    let run = measure(&doc);
+    let sheet = run(&["--layout", "A", "--instances", "--block", "valv"]);
+    let v = &sheet["dynamic_bom_variants"][0];
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["insert_handles"], json!([id, id]));
+    // The same Model placement through both views: the path repeats, the space does not.
+    assert_eq!(placement_paths(v), vec![json!([outer[0], id]), json!([outer[0], id])]);
+    let seen = placements(v);
+    assert!(seen.iter().all(|(s, _)| s.as_str().unwrap().starts_with("A:VP")), "{v}");
+    assert_eq!(seen, row_placements(&sheet));
+    // --layout all lists the Model placements too, the one outside the views included.
+    let all = run(&["--layout", "all", "--instances", "--block", "valv"]);
+    let v = &all["dynamic_bom_variants"][0];
+    assert_eq!(v["count"], 4);
+    let mut expected = vec![
+        (json!("Model"), json!([outer[0], id])),
+        (json!("Model"), json!([outer[1], id])),
+    ];
+    expected.extend(seen);
+    assert_eq!(placements(v), expected);
+    assert_eq!(expected, row_placements(&all));
+    // Without --instances, sheet statistics count only what is drawn on the paper itself.
+    let stats = run(&["--layout", "A", "--only", "blocks"]);
+    assert!(stats.get("dynamic_bom_variants").is_none(), "{stats}");
 }

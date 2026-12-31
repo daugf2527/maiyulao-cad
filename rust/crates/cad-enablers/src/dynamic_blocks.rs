@@ -339,6 +339,7 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
                 count: 0,
                 insert_handles: Vec::new(),
                 insert_handle_paths: Vec::new(),
+                insert_spaces: Vec::new(),
             });
         entry.count += 1;
         entry.insert_handles.push(info.insert_handle);

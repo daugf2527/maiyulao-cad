@@ -36,6 +36,7 @@ impl PlacementScope<'_> {
         let mut by_handle = HashMap::new();
         for (index, variant) in variants.iter_mut().enumerate() {
             variant.insert_handle_paths.clear();
+            variant.insert_spaces.clear();
             for handle in variant.insert_handles.drain(..) {
                 by_handle.insert(handle, index);
             }
@@ -65,11 +66,13 @@ impl PlacementScope<'_> {
                         return;
                     }
                     if let Some(&index) = by_handle.get(&row.handle_hex) {
-                        // One source INSERT expands to many placements (nested blocks,
-                        // MINSERT cells); keep the path so each handle stays attributable.
+                        // One source INSERT expands to many placements: nested blocks and
+                        // MINSERT cells differ by path, viewports (and Model under --layout
+                        // all) by space. Keep both so each entry joins one --instances row.
                         let variant = &mut variants[index];
                         variant.insert_handles.push(row.handle_hex.clone());
                         variant.insert_handle_paths.push(row.insert_handle_path.to_vec());
+                        variant.insert_spaces.push(row.space.clone());
                     }
                 },
                 |_| (),
