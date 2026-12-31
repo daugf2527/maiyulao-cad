@@ -44,6 +44,6 @@ fn check(path: &Path, doc: &CadDocument, source: bool) -> Result<(), CadError> {
         raw::verify(input, doc, removed, source)
     }))
     .map_err(|_| loss("record decoding failed".into()))?
-    .map_err(loss)?;
+    .map_err(|e| loss(e.message().to_owned()))?;
     crate::cache_version::check_cancelled_typed()
 }
