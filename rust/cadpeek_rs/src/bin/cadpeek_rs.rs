@@ -509,7 +509,7 @@ struct MeasureArgs {
     /// Zero-based offset for instances or LINE face details (does not page ordinary loops)
     #[arg(long, default_value_t = 0)]
     offset: usize,
-    /// Maximum number of loops or instances to return (0 = unlimited)
+    /// Maximum results per list (0 = unlimited). With --rooms, cap rooms and door openings separately
     #[arg(long, default_value_t = 200)]
     limit: usize,
     /// Inline ProjectContext JSON or path to .toml/.json rule pack (auto-discovers .maiyulao-context.toml when omitted)

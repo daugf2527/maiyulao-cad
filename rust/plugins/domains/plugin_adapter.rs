@@ -186,6 +186,21 @@ fn format_rooms_human_summary(
     out
 }
 
+/// Limit serialized openings after window selection. Collection stays complete
+/// for audit and a window can still select an opening beyond this prefix.
+fn limit_door_openings(report: &mut aec_rooms::VirtualRoomsReport, limit: usize) -> usize {
+    let total = report.door_openings.len();
+    if limit > 0 && total > limit {
+        report.door_openings.truncate(limit);
+        report.door_openings_truncated = true;
+        report.degradation.push(format!(
+            "{}(kept={limit},total={total})",
+            cad_plugin_api::ReasonCode::VirtualRoomsDoorOpeningsTruncated.as_str()
+        ));
+    }
+    total
+}
+
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
     let units = crate::rule_pack_ctx::MeasureUnits::new(args.unit, args.scale)?;
     let cached = crate::load_cad_doc_cached(args.file)?;
@@ -279,6 +294,7 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         }
     }
     let returned = vr.virtual_rooms.len();
+    let door_openings_total = limit_door_openings(&mut vr, args.limit);
     let meta = VirtualRoomsMeta::from_report(&vr);
     let human_summary = format_rooms_human_summary(
         &active_layout,
@@ -321,6 +337,9 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         rooms_total_area_m2: vr.virtual_rooms_total_area_m2,
         rooms_meta,
         rooms,
+        door_openings_total,
+        door_openings_returned: door_openings.len(),
+        door_openings_truncated: vr.door_openings_truncated,
         door_openings,
         room_reconciliation,
         human_summary,

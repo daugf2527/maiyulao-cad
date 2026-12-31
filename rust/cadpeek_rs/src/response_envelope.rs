@@ -1136,6 +1136,10 @@ pub struct MeasureRoomsBody {
     pub rooms_total_area_m2: Option<f64>,
     pub rooms_meta: Value,
     pub rooms: Vec<Value>,
+    /// Counts for the selected window, independent of the room list.
+    pub door_openings_total: usize,
+    pub door_openings_returned: usize,
+    pub door_openings_truncated: bool,
     pub door_openings: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_reconciliation: Option<Value>,
