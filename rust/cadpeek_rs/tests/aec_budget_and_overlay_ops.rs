@@ -251,19 +251,35 @@ fn door_window_sees_wide_opening_beyond_the_old_prefix() {
     assert_eq!(all["door_openings_truncated"], false);
 
     let default_page = area_cli(dir, &["measure", "doors.dxf", "--rooms"], true);
+    assert_eq!(default_page["door_openings"].as_array().unwrap(), &openings[..200]);
+    assert_eq!(default_page["door_openings_total"], 257);
     assert_eq!(default_page["door_openings_returned"], 200);
+    assert_eq!(default_page["door_openings_truncated"], true);
     let page = area_cli(dir, &["measure", "doors.dxf", "--rooms", "--limit", "5"], true);
     assert_eq!(page["door_openings"].as_array().unwrap(), &openings[..5]);
     assert_eq!(page["door_openings_total"], 257);
     assert_eq!(page["door_openings_returned"], 5);
     assert_eq!(page["door_openings_truncated"], true);
-    assert_eq!(page["rooms_meta"]["door_openings_truncated"], true);
     assert_eq!(page["truncated"], false);
     assert_eq!(page["rooms"], all["rooms"]);
-    let reason = serde_json::json!("virtual_rooms_door_openings_truncated(kept=5,total=257)");
-    for body in [&page, &page["rooms_meta"]] {
-        assert_eq!(body["degraded"], true);
-        assert!(body["degraded_reasons"].as_array().unwrap().contains(&reason));
+    // A page is pagination, not loss: collection metadata and degradation stay exactly
+    // as for the unlimited request, and the retired truncation code is never emitted.
+    for body in [&default_page, &page] {
+        assert_eq!(body["rooms_meta"], all["rooms_meta"]);
+        assert_eq!(body["rooms_meta"]["door_openings_truncated"], false);
+        for key in ["degraded", "degraded_reasons", "degraded_hints"] {
+            assert_eq!(body[key], all[key], "{key}");
+        }
+        for reasons in [&body["degraded_reasons"], &body["rooms_meta"]["degraded_reasons"]] {
+            assert!(
+                reasons
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| !r.as_str().unwrap().contains("door_openings_truncated")),
+                "{reasons}"
+            );
+        }
     }
 
     let local = area_cli(

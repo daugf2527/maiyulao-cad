@@ -186,19 +186,20 @@ fn format_rooms_human_summary(
     out
 }
 
-/// Limit serialized openings after window selection. Collection stays complete
-/// for audit and a window can still select an opening beyond this prefix.
-fn limit_door_openings(report: &mut aec_rooms::VirtualRoomsReport, limit: usize) -> usize {
-    let total = report.door_openings.len();
-    if limit > 0 && total > limit {
-        report.door_openings.truncate(limit);
-        report.door_openings_truncated = true;
-        report.degradation.push(format!(
-            "{}(kept={limit},total={total})",
-            cad_plugin_api::ReasonCode::VirtualRoomsDoorOpeningsTruncated.as_str()
-        ));
+/// Serve one `--limit` page of an already complete, already window-selected list and
+/// return `(total, truncated)`.
+///
+/// This is ordinary pagination: nothing was lost upstream, so a page never marks the
+/// report degraded, never sets the collection-level `door_openings_truncated` flag and
+/// never emits a reason code. Budget caps that drop inputs report their own codes, and
+/// collection loss stays in `rooms_meta`.
+fn page_after_window<T>(items: &mut Vec<T>, limit: usize) -> (usize, bool) {
+    let total = items.len();
+    let truncated = limit > 0 && total > limit;
+    if truncated {
+        items.truncate(limit);
     }
-    total
+    (total, truncated)
 }
 
 fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRoomsBody, CadError> {
@@ -280,11 +281,7 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         ),
     };
     let room_reconciliation = (rec.schedule_tables_found > 0).then_some(rec);
-    let total = vr.virtual_rooms.len();
-    let truncated = args.limit > 0 && total > args.limit;
-    if truncated {
-        vr.virtual_rooms.truncate(args.limit);
-    }
+    let (total, truncated) = page_after_window(&mut vr.virtual_rooms, args.limit);
     if !args.include_vertices {
         for r in &mut vr.virtual_rooms {
             r.vertices.clear();
@@ -294,7 +291,8 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         }
     }
     let returned = vr.virtual_rooms.len();
-    let door_openings_total = limit_door_openings(&mut vr, args.limit);
+    let (door_openings_total, door_openings_truncated) =
+        page_after_window(&mut vr.door_openings, args.limit);
     let meta = VirtualRoomsMeta::from_report(&vr);
     let human_summary = format_rooms_human_summary(
         &active_layout,
@@ -339,7 +337,7 @@ fn execute_measure_rooms_plugin(args: &MeasureRoomsArgs<'_>) -> Result<MeasureRo
         rooms,
         door_openings_total,
         door_openings_returned: door_openings.len(),
-        door_openings_truncated: vr.door_openings_truncated,
+        door_openings_truncated,
         door_openings,
         room_reconciliation,
         human_summary,
@@ -495,4 +493,27 @@ pub fn install_plugin_host() {
         new_project_facts: new_project_facts_plugin,
         collect_member_facts: collect_member_facts_plugin,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_after_window;
+
+    #[test]
+    fn a_page_reports_its_window_total_without_losing_order() {
+        let mut items: Vec<u32> = (0..7).collect();
+        assert_eq!(page_after_window(&mut items, 3), (7, true));
+        assert_eq!(items, [0, 1, 2]);
+
+        let mut exact: Vec<u32> = (0..3).collect();
+        assert_eq!(page_after_window(&mut exact, 3), (3, false));
+        assert_eq!(exact, [0, 1, 2]);
+
+        let mut unlimited: Vec<u32> = (0..7).collect();
+        assert_eq!(page_after_window(&mut unlimited, 0), (7, false));
+        assert_eq!(unlimited.len(), 7);
+
+        let mut empty: Vec<u32> = Vec::new();
+        assert_eq!(page_after_window(&mut empty, 1), (0, false));
+    }
 }
