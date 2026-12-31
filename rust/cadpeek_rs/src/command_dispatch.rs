@@ -818,7 +818,7 @@ pub fn finalize_query_context_and_enrich(
     }
     if let Ok(cached) = load_cad_doc_cached(opts.file) {
         let dyn_blocks = if opts.instances {
-            let db = cad_enablers::extract_all_dynamic_blocks(&cached.doc);
+            let db = query_layout_dynamic_blocks(&cached.doc, opts)?;
             (!db.is_empty()).then_some(db)
         } else {
             None
@@ -838,6 +838,25 @@ pub fn finalize_query_context_and_enrich(
     Ok((None, envelope))
 }
 
+/// Dynamic-block info for the INSERTs the queried layout scene(s) place, matching the
+/// `instances` rows (paper-sheet and nested placements included) for one layout or `all`.
+fn query_layout_dynamic_blocks(
+    doc: &acadrust::CadDocument,
+    opts: &QueryFinalizeOpts<'_>,
+) -> Result<Vec<DynamicBlockInstanceInfo>, CadError> {
+    let layouts = if opts.layout.eq_ignore_ascii_case("all") {
+        crate::list_target_layouts_for_all_file(opts.file)?
+    } else {
+        vec![opts.layout.to_owned()]
+    };
+    let mut handles = Vec::new();
+    for layout in &layouts {
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(opts.file, layout, opts.auto_rotate)?;
+        handles.extend(elicitation_eval::scene_host_insert_handles(&scene));
+    }
+    Ok(native_enablers_bridge::dynamic_blocks_for_handles(doc, handles))
+}
+
 /// Parameters for [`finalize_measure_enrichments`] and [`finalize_measure_value`].
 #[derive(Debug, Clone, Copy)]
 pub struct MeasureFinalizeOpts<'a> {
@@ -846,6 +865,10 @@ pub struct MeasureFinalizeOpts<'a> {
     pub unit_name: Option<&'a str>,
     pub region_bbox: Option<[f64; 4]>,
     pub skip_block_enrichments: bool,
+    /// Host INSERT placements the response counted (see
+    /// [`crate::measure_search::measure_insert_handles`]); `dynamic_bom_variants` is grouped
+    /// over exactly these.
+    pub insert_handles: Option<&'a [u64]>,
     pub unit_from_context: bool,
     pub source_file: Option<&'a Path>,
     pub pack: &'a RulePack,
@@ -889,6 +912,7 @@ pub fn finalize_measure_enrichments(
         &cached.doc,
         opts.region_bbox,
         opts.skip_block_enrichments,
+        opts.insert_handles,
     );
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
@@ -1404,12 +1428,25 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     )?;
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
+    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
+    let inserts = crate::measure_search::measure_insert_handles(
+        opts.path,
+        &crate::measure_search::MeasureInsertScope {
+            layout: &res.active_layout,
+            auto_rotate: opts.auto_rotate,
+            layers: &layers,
+            bbox: opts.region_bbox,
+            instances: false,
+            block: None,
+        },
+    )?;
     let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
         region_bbox: opts.region_bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
         skip_block_enrichments: false,
+        insert_handles: Some(&inserts),
         unit_from_context,
         source_file: source_file.as_deref(),
         pack: &pack,
@@ -3114,9 +3151,10 @@ impl MeasureFinalizeOpts<'_> {
         unit_name: Option<&str>,
         region_bbox: Option<[f64; 4]>,
         skip_block_enrichments: bool,
+        insert_handles: Option<&[u64]>,
     ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
         finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
+            active_layout, unit_name, region_bbox, skip_block_enrichments, insert_handles, ..*self
         })
     }
 }

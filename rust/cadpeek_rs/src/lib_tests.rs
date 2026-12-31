@@ -3488,3 +3488,71 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
         );
     }
 }
+
+/// `measure`'s `dynamic_bom_variants` groups exactly the placements `by_block` counts
+/// (#1423): the shared scope follows layers, the region, nesting and the `--instances` filter.
+#[test]
+fn measure_insert_handles_follow_the_counted_block_scope() {
+    let line = "0\nLINE\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n10\n31\n0\n";
+    let insert = |layer: &str, name: &str, x: f64| {
+        format!("0\nINSERT\n8\n{layer}\n2\n{name}\n10\n{x}\n20\n0\n30\n0\n")
+    };
+    let block = |name: &str, body: &str| {
+        format!(
+            "0\nBLOCK\n8\n0\n2\n{name}\n70\n0\n10\n0\n20\n0\n30\n0\n3\n{name}\n1\n\n{body}0\nENDBLK\n8\n0\n"
+        )
+    };
+    let blocks = block("DOOR", line) + &block("ROOM", &insert("0", "DOOR", 0.0));
+    let entities =
+        insert("A", "DOOR", 0.0) + &insert("B", "DOOR", 100.0) + &insert("A", "ROOM", 200.0);
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n{blocks}0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n"
+    );
+    let dir = std::env::temp_dir().join(format!("cadpeek_1423_scope_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("doors.dxf");
+    fs::write(&path, dxf).unwrap();
+    let p = path.to_str().unwrap();
+
+    let handles = |layers: &[&str],
+                   bbox: Option<(f64, f64, f64, f64)>,
+                   instances: bool,
+                   block: Option<&str>| {
+        let layers: Vec<String> = layers.iter().map(|s| (*s).to_string()).collect();
+        crate::measure_search::measure_insert_handles(
+            p,
+            &crate::measure_search::MeasureInsertScope {
+                layout: "Model",
+                auto_rotate: false,
+                layers: &layers,
+                bbox,
+                instances,
+                block,
+            },
+        )
+        .expect("insert scope")
+    };
+    let counted = |layer: Option<&str>, bbox: Option<(f64, f64, f64, f64)>| {
+        stats_impl(p, "Model", false, layer, bbox).expect("stats").total_inserts
+    };
+
+    // Whole drawing: three top-level placements plus the DOOR nested in ROOM.
+    let all = handles(&[], None, false, None);
+    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), counted(None, None));
+    // Positive: one layer (case-insensitive) and one region select what `by_block` counts.
+    assert_eq!(handles(&["b"], None, false, None).len(), 1);
+    assert_eq!(counted(Some("B"), None), 1);
+    let window = Some((95.0, -5.0, 115.0, 15.0));
+    assert_eq!(handles(&[], window, false, None).len(), 1);
+    assert_eq!(counted(None, window), 1);
+    // Negative: an unused layer or an empty region selects nothing, never the whole drawing.
+    assert!(handles(&["NO_SUCH_LAYER"], None, false, None).is_empty());
+    assert_eq!(counted(Some("NO_SUCH_LAYER"), None), 0);
+    assert!(handles(&[], Some((5000.0, 5000.0, 6000.0, 6000.0)), false, None).is_empty());
+    // `--instances` pages keep their own block filter (nested DOOR included).
+    assert_eq!(handles(&[], None, true, Some("door")).len(), 3);
+    assert!(handles(&[], None, true, Some("NO_SUCH_BLOCK")).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

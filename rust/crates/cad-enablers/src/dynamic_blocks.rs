@@ -293,9 +293,26 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_placements(
+        extract_dynamic_blocks_from_entities(doc, entities)
+            .into_iter()
+            .map(|info| (info, 1)),
+    )
+}
+
+/// Group already-extracted dynamic instances, each paired with how many placements it
+/// stands for. A nested or MINSERT placement repeats one INSERT handle, so callers that
+/// count placements (e.g. `measure`'s `by_block`) pass that multiplicity instead of
+/// re-evaluating the same INSERT for every placement.
+pub fn group_dynamic_bom_variants_from_placements(
+    placements: impl IntoIterator<Item = (DynamicBlockInstanceInfo, usize)>,
+) -> Vec<DynamicBomVariant> {
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    for info in extract_dynamic_blocks_from_entities(doc, entities) {
+    for (info, placements) in placements {
+        if placements == 0 || !info.is_dynamic {
+            continue;
+        }
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
             // Skip visibility parameter itself (represented in visibility_state) and None.
@@ -339,7 +356,7 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
                 count: 0,
                 insert_handles: Vec::new(),
             });
-        entry.count += 1;
+        entry.count += placements;
         entry.insert_handles.push(info.insert_handle);
     }
 

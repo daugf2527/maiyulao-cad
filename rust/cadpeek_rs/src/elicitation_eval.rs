@@ -365,7 +365,12 @@ impl CachedQueryEnrich {
         );
         let query_summary =
             build_scene_summary_from_scene(Some(doc), scene, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
+        // The layout's own placements (paper-sheet and nested INSERTs included), the same
+        // rows `query --instances` lists, never the Model top level alone.
+        let dynamic_blocks = crate::native_enablers_bridge::dynamic_blocks_for_handles(
+            doc,
+            scene_host_insert_handles(scene),
+        );
         Self {
             query_summary,
             dynamic_blocks,
@@ -389,6 +394,16 @@ impl CachedQueryEnrich {
         diagnose_scene_ambiguities_with_pack(VerbKind::Query, &summary, pack)
             .filter(|env| !env.questions.is_empty())
     }
+}
+
+/// Host-document INSERT handles a layout scene places, one per placement (nested and MINSERT
+/// placements included; external-reference placements live in another drawing).
+pub(crate) fn scene_host_insert_handles(scene: &NormalizedScene) -> impl Iterator<Item = u64> + '_ {
+    scene
+        .block_instances
+        .iter()
+        .filter(|bi| bi.source_document_id == 0)
+        .map(|bi| bi.handle)
 }
 
 /// Non-building lookup of [`CachedQueryEnrich`] from `SCENE_CACHE` (delegating to the
