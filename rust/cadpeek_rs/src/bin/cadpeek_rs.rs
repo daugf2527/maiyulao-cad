@@ -2392,7 +2392,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 InspectTarget::FileSingleLayout => {
                 let (cached, _) = load_cad_doc_cached_with_hit(&file)?;
                 let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(&pack);
-                let (res, frames_out) = inspect_for_output_with_aliases(
+                let (res, mut frames_out) = inspect_for_output_with_aliases(
                     &file,
                     &cached,
                     InspectOutputOpts {
@@ -2464,6 +2464,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 maybe_trim_heap(100_000);
                 if json {
                     let doc_id = inspect_doc_id(&res, &file);
+                    if let Some(fr) = &mut frames_out {
+                        fr.limit_inspect_notes(full, max_texts);
+                    }
                     let fmt_opts = InspectFormatOpts {
                         frames_out: frames_out.as_ref(),
                         fields: fields.as_deref(),

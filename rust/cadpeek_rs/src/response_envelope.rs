@@ -148,6 +148,19 @@ impl<T: Serialize> ResponseEnvelope<T> {
     }
 }
 
+impl FramesOutput {
+    /// Apply the output cap after frame detection and semantic analysis. Frame notes
+    /// are extracted locally, but the indices refer to the sheet-wide note array.
+    pub fn limit_inspect_notes(&mut self, full: bool, max_texts: usize) {
+        if !full {
+            for frame in &mut self.frames {
+                frame.design_notes.truncate(max_texts);
+                frame.design_note_indices.retain(|&idx| idx < max_texts);
+            }
+        }
+    }
+}
+
 /// Strongly-typed `frames` sub-object attached to `inspect` responses.
 #[derive(Serialize)]
 pub struct InspectFramesSection<'a> {
@@ -278,6 +291,8 @@ pub struct InspectBody<'a> {
     pub dims_truncated: bool,
     pub callout_clusters_total: usize,
     pub callout_clusters_truncated: bool,
+    pub design_notes_total: usize,
+    pub design_notes_truncated: bool,
     pub entity_rows_total: usize,
     pub entity_rows_omitted: bool,
     #[serde(flatten)]
@@ -310,16 +325,25 @@ impl<'a> InspectBody<'a> {
         let dims_truncated = !full && dims_total > cap;
         let callout_clusters_total = res.callout_clusters.len();
         let callout_clusters_truncated = !full && callout_clusters_total > cap;
+        let design_notes_total = res.design_notes.len();
+        let design_notes_truncated = design_notes_total > cap;
 
         let (hint, trailing_hint) = if full {
             (None, TrailingHint::default())
-        } else if texts_truncated {
-            let msg = format!(
-                "Text summary capped at {max_texts} of {texts_total} texts. \
-                 Use --max-texts / max_texts or --full / full to lift the summary cap. \
-                 For paged text retrieval, query ANY_TEXT in the same layout from offset=0 \
-                 and follow next_offset. {INSPECT_QUERY_HINT}"
-            );
+        } else if texts_truncated || design_notes_truncated {
+            let mut msg = if texts_truncated {
+                format!(
+                    "Text summary capped at {max_texts} of {texts_total} texts. \
+                     Use --max-texts / max_texts or --full / full to lift the summary cap. \
+                     For paged text retrieval, query ANY_TEXT in the same layout from offset=0 \
+                     and follow next_offset. {INSPECT_QUERY_HINT}"
+                )
+            } else {
+                INSPECT_QUERY_HINT.to_owned()
+            };
+            if design_notes_truncated {
+                msg.push_str(" Use --full to retrieve all design notes.");
+            }
             (Some(msg), TrailingHint::default())
         } else {
             (
@@ -373,7 +397,7 @@ impl<'a> InspectBody<'a> {
             grid_tables_total: res.grid_tables_total,
             grid_tables_truncated: res.grid_tables_truncated,
             grid_tables_skipped_reason: res.grid_tables_skipped_reason.as_deref(),
-            design_notes: res.design_notes.as_slice(),
+            design_notes: &res.design_notes[..design_notes_total.min(cap)],
             title_block: res.title_block.as_ref(),
             xrefs: res.xrefs.as_slice(),
             has_3d: &res.has_3d,
@@ -408,6 +432,8 @@ impl<'a> InspectBody<'a> {
             dims_truncated,
             callout_clusters_total,
             callout_clusters_truncated,
+            design_notes_total,
+            design_notes_truncated,
             entity_rows_total: res.entity_rows_total,
             entity_rows_omitted: !include_entities,
             trailing_hint,
@@ -431,6 +457,10 @@ pub struct InspectProjectedBody<'a> {
     pub dims_truncated: bool,
     pub callout_clusters_total: usize,
     pub callout_clusters_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design_notes_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design_notes_truncated: Option<bool>,
     pub entity_rows_total: usize,
     pub grid_tables_total: usize,
     pub grid_tables_truncated: bool,
@@ -493,6 +523,8 @@ impl<'a> InspectProjectedBody<'a> {
                     | "title_block"
                     | "grid_tables"
                     | "design_notes"
+                    | "design_notes_total"
+                    | "design_notes_truncated"
                     | "native_tables"
                     | "callout_clusters"
             )
@@ -510,6 +542,7 @@ impl<'a> InspectProjectedBody<'a> {
         let cap = if full { usize::MAX } else { max_texts };
         let wants = |k: &str| wanted.contains(k);
         let fr = frames_out.filter(|_| wants("frames"));
+        let note_counts = crate::json_projection::wants_design_notes(wanted);
         let (degraded, degraded_reasons, degraded_hints) = match fr {
             Some(f) if f.degradation.degraded => (
                 Some(true),
@@ -525,6 +558,8 @@ impl<'a> InspectProjectedBody<'a> {
             dims_truncated: res.dims.len() > cap,
             callout_clusters_total: res.callout_clusters.len(),
             callout_clusters_truncated: res.callout_clusters.len() > cap,
+            design_notes_total: note_counts.then_some(res.design_notes.len()),
+            design_notes_truncated: note_counts.then_some(res.design_notes.len() > cap),
             entity_rows_total: res.entity_rows_total,
             grid_tables_total: res.grid_tables_total,
             grid_tables_truncated: res.grid_tables_truncated,
@@ -549,7 +584,8 @@ impl<'a> InspectProjectedBody<'a> {
             title_block: wants("title_block").then_some(&res.title_block),
             grid_tables: wants("grid_tables").then_some(res.grid_tables.as_slice()),
             native_tables: wants("native_tables").then_some(res.native_tables.as_slice()),
-            design_notes: wants("design_notes").then_some(res.design_notes.as_slice()),
+            design_notes: wants("design_notes")
+                .then(|| &res.design_notes[..res.design_notes.len().min(cap)]),
             entity_rows: (include_entities && wants("entity_rows"))
                 .then_some(res.entity_rows.as_slice()),
             multi_frame: fr.map(|f| f.frame_count > 1),

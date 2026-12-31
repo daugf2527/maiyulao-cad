@@ -436,7 +436,7 @@ pub fn inspect_single_layout_enriched(
     pack: &RulePack,
 ) -> Result<Value, CadError> {
     let tb_aliases = rule_pack_ctx::compile_titleblock_aliases_arc(pack);
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -474,6 +474,9 @@ pub fn inspect_single_layout_enriched(
         },
     )?;
 
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let mut val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),
@@ -499,7 +502,7 @@ fn inspect_single_layout_raw(
     lay: &str,
     tb_aliases: Option<std::sync::Arc<crate::cad_protocol::TitleBlockAliasMap>>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Box<serde_json::value::RawValue>), CadError> {
-    let (res, frames) = inspect_for_output_with_aliases(
+    let (res, mut frames) = inspect_for_output_with_aliases(
         req.file,
         cached,
         InspectOutputOpts {
@@ -512,6 +515,9 @@ fn inspect_single_layout_raw(
             tb_aliases,
         },
     )?;
+    if let Some(fr) = &mut frames {
+        fr.limit_inspect_notes(req.full, req.max_texts);
+    }
     let obj_val = format_inspect_typed_value(
         &res,
         res.doc_id.clone(),

@@ -65,6 +65,14 @@ pub fn truncate_json_array(val: Option<&mut Value>, cap: usize) -> (usize, bool)
     }
 }
 
+/// Narrow projections can skip note extraction entirely. Only include its
+/// counts when the caller asks for the notes or their summary.
+pub fn wants_design_notes(fields: &HashSet<String>) -> bool {
+    fields.contains("design_notes")
+        || fields.contains("design_notes_total")
+        || fields.contains("design_notes_truncated")
+}
+
 /// Project a serialized JSON object to the explicit comma-separated `fields_csv` allowlist
 /// while always retaining mandatory envelope/pagination keys (`ok`, `doc_id`, `*_total`,
 /// `*_truncated`) and keeping `degraded_reasons` + `degraded_hints` paired.
@@ -76,7 +84,11 @@ pub fn project_fields(val: &mut Value, fields_csv: &str) {
         return;
     };
     let keep_degraded = wanted.contains("degraded_reasons") || wanted.contains("degraded_hints");
+    let keep_note_counts = wants_design_notes(&wanted);
     obj.retain(|k, _| {
+        if matches!(k.as_str(), "design_notes_total" | "design_notes_truncated") {
+            return keep_note_counts;
+        }
         k == "ok"
             || k == "doc_id"
             || k.ends_with("_truncated")
@@ -230,7 +242,7 @@ pub fn apply_inspect_token_budget_map(
         ),
         (
             "design_notes",
-            "",
+            "design_notes_truncated",
             Some("inspect \"{file}\" --fields design_notes --full --json"),
         ),
     ];
