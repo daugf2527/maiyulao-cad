@@ -517,8 +517,8 @@ fn unitless_sheet_picks_its_printed_alternative_by_the_layout_paper() {
         .collect();
     assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{lines:?}");
     // The 1:200 an A3 sheet carries, or paper the line does not list, cannot vouch for the view.
-    for (name, paper) in [("alt-a3", (420., 297.)), ("alt-a4", (210., 297.)), ("alt-none", (0., 0.))]
-    {
+    let others = [("alt-a3", (420., 297.)), ("alt-a4", (210., 297.)), ("alt-none", (0., 0.))];
+    for (name, paper) in others {
         let (pdf, page, info) =
             export_whole(&tmp, name, &sheet_with_alternatives(paper), "Layout1");
         assert!(info.ambiguous_frame_scale, "{name}");
