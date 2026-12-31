@@ -97,9 +97,25 @@ fn compute_typed(
     py: Python<'_>,
     run: impl FnOnce() -> Result<String, CadError> + Send,
 ) -> Result<String, CadError> {
+    compute_typed_scoped(py, None, run)
+}
+
+/// Like [`compute_typed`], but scopes an explicit external-XREF policy to this one call.
+///
+/// Order is fork-safety critical: check the process first, then install the policy,
+/// then capture the request context. Installing it takes a `ScopedThreadSlot` `RwLock`
+/// that a forked child may inherit locked, so `check_process()` must refuse that child
+/// before any such lock is touched.
+fn compute_typed_scoped(
+    py: Python<'_>,
+    allow_external_xrefs: Option<bool>,
+    run: impl FnOnce() -> Result<String, CadError> + Send,
+) -> Result<String, CadError> {
     py.detach(move || {
         check_process().map_err(CadError::runtime)?;
         let _pool = python_pool().map_err(CadError::runtime)?;
+        // Dropped after `context.run`, restoring the caller's policy on errors and unwinds.
+        let _xrefs = allow_external_xrefs.map(crate::fidelity_ext::enter_allow_external_xrefs);
         let context = cad_kernel::request_ctx::RequestContext::capture();
         context.run(move || {
             let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", "call");
@@ -490,10 +506,8 @@ fn eval_cad_json(
     allow_external_xrefs: bool,
     max_instructions: Option<usize>,
 ) -> PyResult<String> {
-    // Install both true and false before compute captures the request context.
-    // Dropping this guard restores the caller's policy, including on errors.
-    let _xrefs = crate::fidelity_ext::enter_allow_external_xrefs(allow_external_xrefs);
-    let out = compute(py, move || {
+    // Both true and false override the process default for this call only.
+    let out = compute_typed_scoped(py, Some(allow_external_xrefs), move || {
         let mut opts = crate::compiler_host::CompilerEvalOpts {
             workspace: workspace.map(std::path::PathBuf::from),
             filename: "<python-eval>.js".to_owned(),
@@ -505,9 +519,9 @@ fn eval_cad_json(
         let val = match crate::compiler_host::eval_cad_script(&code, &opts) {
             Ok(v) | Err(v) => v,
         };
-        serde_json::to_string(&val).map_err(|e| e.to_string())
+        serde_json::to_string(&val).map_err(|e| CadError::runtime(e.to_string()))
     });
-    out.map_err(map_err)
+    out.map_err(map_cad_err)
 }
 
 #[pyfunction]

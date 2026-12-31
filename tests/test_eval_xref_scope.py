@@ -1,4 +1,7 @@
 """Python cad_eval must scope its XREF override to one call (#1439)."""
+import os
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -45,3 +48,64 @@ def test_eval_external_xrefs_are_request_local(tmp_path, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(count, flags)) == [2, 1] * 4
     assert default_count() == 1
+
+
+FORK_WORKLOAD = r"""
+import os, sys, threading, time
+import cadpeek
+
+# Initialize the extension in this (parent) process first.
+assert cadpeek.cad_eval("return 1;")["result"] == 1
+stop = threading.Event()
+
+def churn(allow):
+    # Keep other threads installing and restoring the per-call XREF policy while we fork.
+    while not stop.is_set():
+        assert cadpeek.cad_eval("return 2;", allow_external_xrefs=allow)["result"] == 2
+
+workers = [threading.Thread(target=churn, args=(flag,)) for flag in (True, False, True)]
+for worker in workers:
+    worker.start()
+
+failures = []
+for allow in [True, False] * 10:
+    pid = os.fork()
+    if pid == 0:
+        try:
+            cadpeek.cad_eval("return 3;", allow_external_xrefs=allow)
+        except RuntimeError as exc:
+            os._exit(0 if "spawn" in str(exc) else 2)
+        os._exit(3)
+    deadline = time.monotonic() + 5
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            break
+        if time.monotonic() > deadline:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+            status = "hung"
+            break
+        time.sleep(0.01)
+    if status != 0:
+        failures.append((allow, status))
+
+stop.set()
+for worker in workers:
+    worker.join(timeout=10)
+assert failures == [], failures
+# The parent keeps evaluating normally after its children were refused.
+assert cadpeek.cad_eval("return 4;")["result"] == 4
+print("ok", flush=True)
+"""
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_forked_child_refuses_cad_eval_before_touching_xref_policy():
+    """A forked child must hit check_process() before any ScopedThreadSlot lock (#1440 review)."""
+    result = subprocess.run(
+        [sys.executable, "-W", "ignore::DeprecationWarning", "-c", FORK_WORKLOAD],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
