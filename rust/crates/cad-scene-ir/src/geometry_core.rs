@@ -1,10 +1,13 @@
 use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::attrib_display_visible;
 use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
+use cad_kernel::entity_geom::polyline::polyline3d_curve;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
@@ -497,7 +500,7 @@ pub fn detect_ucs_deg(
             EntityType::MText(m) => {
                 push_world_text_rot(&parent_mat, acadrust::Vector3::UNIT_Z, mtext_rotation(m), vis_rots);
             }
-            EntityType::AttributeEntity(a) if !a.flags.invisible => {
+            EntityType::AttributeEntity(a) if attrib_display_visible(a, doc.header.attribute_visibility) => {
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
@@ -505,7 +508,7 @@ pub fn detect_ucs_deg(
                     return;
                 };
                 for att in &ins.attributes {
-                    if !att.flags.invisible && !att.common.invisible {
+                    if attrib_display_visible(att, doc.header.attribute_visibility) {
                         let att_ly = cad_kernel::effective_child_layer(
                             &att.common.layer,
                             eff_layer,
@@ -833,7 +836,7 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
-/// Visual corners of a visible attribute, its text decoded with the font of its text style.
+/// Visual corners of an attribute, its text decoded with the font of its text style.
 pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     source: TextSource<'_>,
@@ -842,13 +845,14 @@ pub fn attribute_corners_2d(
     attrib_visual_corners_2d_with_font(att, source.decode, font)
 }
 
-/// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
+/// Estimate glyph bounds after the caller has applied display policy. Editing also
+/// measures hidden values, so this calculation must not consult attribute flags.
 pub fn attrib_visual_corners_2d_with_font(
     att: &acadrust::entities::AttributeEntity,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
-    if att.flags.invisible || att.value.is_empty() {
+    if att.value.is_empty() {
         return None;
     }
     let txt = crate::decode_ctx::decode_cad_text_with_registry(
@@ -871,16 +875,17 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(span) if span > h * 0.05 => span,
         _ => est_w,
     };
-    let align_x = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Center
-        | acadrust::entities::HorizontalAlignment::Middle => 0.5,
-        acadrust::entities::HorizontalAlignment::Right => 1.0,
-        _ => 0.0,
-    };
-    let align_y = match att.vertical_alignment {
+    let vertical = match att.vertical_alignment {
         acadrust::entities::VerticalAlignment::Top => 1.0,
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
+    };
+    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
+    let (align_x, align_y) = match att.horizontal_alignment {
+        acadrust::entities::HorizontalAlignment::Middle => (0.5, 0.5),
+        acadrust::entities::HorizontalAlignment::Center => (0.5, vertical),
+        acadrust::entities::HorizontalAlignment::Right => (1.0, vertical),
+        _ => (0.0, vertical),
     };
     let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
     Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
@@ -904,6 +909,7 @@ fn exact_insert_leaf_bbox_mat4(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
                 .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
@@ -1081,29 +1087,24 @@ pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadE
     }
 }
 
+/// The four vertices of the Scene IR anchor, before any bounding rectangle
+/// is taken. Keep elevation until the parent INSERT has transformed the shape.
+pub(crate) fn shape_placeholder_points(
+    shp: &acadrust::entities::Shape,
+    world: &crate::transform::Mat4,
+) -> [[f64; 2]; 4] {
+    let r = (shp.size.abs() * 0.5).max(1e-12);
+    let p = shp.insertion_point;
+    [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]].map(|[dx, dy]| {
+        world.apply_ocs_xy(shp.normal, p.x + dx, p.y + dy, p.z).into()
+    })
+}
+
 fn shape_leaf_bbox_mat4(
     shp: &acadrust::entities::Shape,
     world: &crate::transform::Mat4,
 ) -> Option<(f64, f64, f64, f64)> {
-    let r = (shp.size.abs() * 0.5).max(1e-4);
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for (dx, dy) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
-        let (wx, wy) = world.apply_ocs_xy(
-            shp.normal,
-            shp.insertion_point.x + dx,
-            shp.insertion_point.y + dy,
-            shp.insertion_point.z,
-        );
-        x0 = x0.min(wx);
-        y0 = y0.min(wy);
-        x1 = x1.max(wx);
-        y1 = y1.max(wy);
-    }
-    let b = (x0, y0, x1, y1);
-    is_finite_box(b).then_some(b)
+    cad_kernel::geom2d::bbox_from_points(&shape_placeholder_points(shp, world)).map(Into::into)
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1158,6 +1159,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
             mtext_visual_corners_2d(m, source)?.and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
+            if !attrib_display_visible(att, source.doc.header.attribute_visibility) {
+                return Ok(None);
+            }
             attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
         }
         other if cad_kernel::is_insert(other) => {
@@ -1171,7 +1175,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
             let b = (x, y, x, y);
             is_finite_box(b).then_some(b)
         }
-        EntityType::Shape(shp) => shape_leaf_bbox_mat4(shp, world),
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
             if verts.len() >= 3 {
@@ -1206,10 +1209,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
                     .map(|[x, y]| (x, y)),
             )
         }
-        EntityType::Polyline3D(p) if !is_identity_world => point_bounds(
-            p.vertices
-                .iter()
-                .map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
+        // `bounding_box()` below counts a spline frame, so such a polyline is read here too.
+        EntityType::Polyline3D(p) if !is_identity_world || matches!(polyline3d_curve(p), Cow::Owned(_)) => point_bounds(
+            polyline3d_curve(p).iter().map(|v| world.apply_xyz_xy(v.position.x, v.position.y, v.position.z)),
         ),
         EntityType::Polyline(p) if !is_identity_world => point_bounds(
             p.vertices
@@ -1602,7 +1604,9 @@ pub fn transform_insert_local_box_rotated_with_layers(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if !attrib_display_visible(att, doc.header.attribute_visibility)
+                || !child_visible_with_layers(doc, &att.common, layer_states)
+            {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(
@@ -1985,7 +1989,7 @@ pub fn expand_insert_boxes_rec(
     }
     // Include visible attached ATTRIB entities (in parent_mat coordinate space, matching scene_ir)
     for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
+        if !attrib_display_visible(att, doc.header.attribute_visibility) {
             continue;
         }
         let att_ly =
@@ -2947,7 +2951,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if !attrib_display_visible(att, doc.header.attribute_visibility)
+                || !child_visible_with_layers(doc, &att.common, layer_states)
+            {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(
@@ -3948,20 +3954,37 @@ mod attrib_fit_tests {
     }
 
     #[test]
+    fn middle_centers_the_height_but_center_keeps_the_baseline() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let ins = Vector3::new(10.0, 5.0, 0.0);
+        let ap = Vector3::new(3000.0, 1000.0, 0.0);
+        for (align, expected) in [(H::Middle, (950.0, 1050.0)), (H::Center, (1000.0, 1100.0))] {
+            let mut att = attrib(align, ins, ap, 1.0);
+            att.height = 100.0;
+            let [(_, bottom), _, (_, top), _] = attrib_visual_corners_2d(&att, &decode).expect("box");
+            assert!(close((bottom, top), expected), "{align:?}: {bottom}..{top}");
+        }
+    }
+
+    #[test]
     fn every_alignment_matches_text_under_a_mirrored_ocs() {
         let decode = crate::decode_ctx::DocDecodeCtx::default_western();
         let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
         let pairs = [
             (H::Left, TH::Left),
             (H::Center, TH::Center),
+            (H::Middle, TH::Middle),
             (H::Right, TH::Right),
             (H::Fit, TH::Fit),
             (H::Aligned, TH::Aligned),
         ];
+        let turn = std::f64::consts::FRAC_PI_3;
         for (i, (h, th)) in pairs.into_iter().enumerate() {
-            for nz in [1.0, -1.0] {
-                let att = attrib(h, ins, ap, nz);
+            for (nz, rotation) in [(1.0, 0.0), (-1.0, 0.0), (1.0, turn), (-1.0, turn)] {
+                let mut att = attrib(h, ins, ap, nz);
+                att.rotation = rotation;
                 let mut t = Text::new();
+                t.rotation = rotation;
                 t.value = att.value.clone();
                 t.height = att.height;
                 t.width_factor = 1.0;

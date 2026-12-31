@@ -163,3 +163,215 @@ fn multileader_frame_includes_instance_values_outside_the_symbol() {
         }
     }
 }
+
+/// Labels and strokes of one draw, so variants can be compared exactly.
+fn labels_and_lines(primitives: &[RichPrimitive]) -> (Vec<(String, [f64; 2])>, Vec<Vec<[f64; 2]>>) {
+    let mut labels = Vec::new();
+    let mut lines = Vec::new();
+    for primitive in primitives {
+        match primitive {
+            RichPrimitive::PositionedText(label) => {
+                labels.push((label.text.clone(), label.anchor_world))
+            }
+            RichPrimitive::StrokePolyline { pts, .. } => lines.push(pts.clone()),
+            _ => {}
+        }
+    }
+    (labels, lines)
+}
+
+fn frame(doc: &CadDocument, ml: &MultiLeader, boxes: &HashMap<String, (f64, f64, f64, f64)>) -> Option<(f64, f64, f64, f64)> {
+    crate::geometry_core::entity_bbox_rotated_indexed(
+        doc,
+        &EntityType::MultiLeader(Box::new(ml.clone())),
+        boxes,
+        None,
+        1.,
+        0.,
+        false,
+    )
+}
+
+fn assert_box(actual: Option<(f64, f64, f64, f64)>, expected: (f64, f64, f64, f64)) {
+    let a = actual.expect("frame");
+    let close = |x: f64, y: f64| (x - y).abs() <= 1e-9 * y.abs().max(1.);
+    assert!(
+        close(a.0, expected.0) && close(a.1, expected.1) && close(a.2, expected.2) && close(a.3, expected.3),
+        "{a:?} != {expected:?}"
+    );
+}
+
+/// One shown and one hidden instance value, both outside the symbol's cached box.
+fn tagged_leader(doc: &mut CadDocument, hidden_value: &str) -> MultiLeader {
+    let mut block = BlockRecord::new("TAG");
+    block.handle = doc.allocate_handle();
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(block.handle, Vector3::new(10., 20., 0.));
+    for (mut def, x, value) in [
+        (AttributeDefinition::simple("ID"), 21., "T42"),
+        (AttributeDefinition::invisible("HIDDEN", "IGNORE"), 1000., hidden_value),
+    ] {
+        def.insertion_point = Vector3::new(x, 4., 0.);
+        def.height = 1.5;
+        let h = doc
+            .add_entity(EntityType::AttributeDefinition(def))
+            .expect("add ATTDEF");
+        block.entity_handles.push(h);
+        let mut attr = BlockAttribute::new(value);
+        attr.attribute_definition_handle = Some(h);
+        ml.block_attributes.push(attr);
+    }
+    doc.block_records.add(block).expect("add block");
+    ml
+}
+
+#[test]
+fn multileader_block_values_follow_attmode_in_frame_and_render() {
+    let wf = AttributeDefinition::simple("ID").width_factor;
+    let w = |s: &str| cad_kernel::mtext::estimate_cad_text_width(s, 1.5, wf).max(1.5 * 0.25);
+    let boxes = HashMap::from([("TAG".to_owned(), (0., 0., 6., 8.))]);
+    for (mode, shown, right) in [
+        // ATTMODE 0 hides every value, 1 honors the definition flag, 2 shows hidden ones too.
+        (0, &[][..], 16.),
+        (1, &["T42"][..], 31. + w("T42")),
+        (2, &["T42", "HIDE"][..], 1010. + w("HIDE")),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.header.attribute_visibility = mode;
+        let ml = tagged_leader(&mut doc, "HIDE");
+        // Values sit at y 24..25.5, inside the symbol box (world y 20..28).
+        assert_box(frame(&doc, &ml, &boxes), (10., 20., right, 28.));
+        if shown.is_empty() {
+            // No cached symbol box and nothing shown: nothing to frame.
+            assert_eq!(frame(&doc, &ml, &HashMap::new()), None, "ATTMODE {mode}");
+        }
+        let (labels, _) = labels_and_lines(&draw(&doc, ml, false));
+        let texts: Vec<&str> = labels.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(texts, shown, "ATTMODE {mode}");
+    }
+}
+
+#[test]
+fn multileader_block_placement_ignores_every_valid_group_47_matrix() {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("BUBBLE");
+    block.handle = doc.allocate_handle();
+    block.base_point = Vector3::new(3., 4., 0.);
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(block.handle, Vector3::new(10., 20., 0.));
+    ml.context.block_content_scale = Vector3::new(2., 3., 1.);
+    ml.context.block_rotation = std::f64::consts::FRAC_PI_2;
+    block.entity_handles.push(
+        doc.add_entity(EntityType::Line(Line::from_coords(3., 4., 0., 6., 4., 0.)))
+            .unwrap(),
+    );
+    let mut def = AttributeDefinition::simple("NUMBER");
+    def.insertion_point = Vector3::new(4., 6., 0.);
+    let h = doc
+        .add_entity(EntityType::AttributeDefinition(def))
+        .unwrap();
+    block.entity_handles.push(h);
+    let mut attr = BlockAttribute::new("T42");
+    attr.attribute_definition_handle = Some(h);
+    ml.block_attributes.push(attr);
+    doc.block_records.add(block).unwrap();
+    let boxes = HashMap::from([("BUBBLE".to_owned(), (3., 4., 6., 4.))]);
+
+    // Group 47 per the MLEADER DXF reference: identity, the full block transform that
+    // groups 15, 16 and 46 describe (in both storage orders), and a matrix
+    // carrying only a translation that a producer left behind. Those groups and the
+    // block scale are authoritative; none of these may move or scale the block a second time.
+    let p = ml.context.block_content_location;
+    let full = Mat4::translation(p.x, p.y, p.z)
+        .mul(&Mat4::rotation_z(ml.context.block_rotation))
+        .mul(&Mat4::scale(2., 3., 1.))
+        .mul(&Mat4::translation(-3., -4., 0.))
+        .0;
+    let transposed: [f64; 16] = std::array::from_fn(|i| full[(i % 4) * 4 + i / 4]);
+    let identity: [f64; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1. } else { 0. });
+    let mut stale = identity;
+    stale[3] = 999.;
+    stale[7] = -999.;
+    stale[12] = 999.;
+    stale[13] = -999.;
+
+    let mut baseline = ml.clone();
+    baseline.context.transform_matrix = identity;
+    let expected_frame = frame(&doc, &baseline, &boxes);
+    let expected_draw = labels_and_lines(&draw(&doc, baseline, false));
+    // (3, 4) is the base point: the line starts at the WCS anchor and runs along +Y.
+    assert_eq!(expected_draw.1, [vec![[110., 220.], [110., 226.]]]);
+    assert_eq!(expected_draw.0, [("T42".to_owned(), [104., 222.])]);
+    for matrix in [full, transposed, stale] {
+        let mut variant = ml.clone();
+        variant.context.transform_matrix = matrix;
+        assert_eq!(frame(&doc, &variant, &boxes), expected_frame, "{matrix:?}");
+        assert_eq!(labels_and_lines(&draw(&doc, variant, false)), expected_draw, "{matrix:?}");
+    }
+}
+
+#[test]
+fn multileader_block_values_never_reach_a_nested_insert() {
+    let mut doc = CadDocument::new();
+    let mut inner = BlockRecord::new("INNER");
+    inner.handle = doc.allocate_handle();
+    let mut inner_def = AttributeDefinition::simple("INNER");
+    inner_def.insertion_point = Vector3::new(1000., 0., 0.);
+    inner_def.height = 1.;
+    let inner_h = doc
+        .add_entity(EntityType::AttributeDefinition(inner_def))
+        .unwrap();
+    inner.entity_handles.push(inner_h);
+    doc.block_records.add(inner).unwrap();
+
+    let mut outer = BlockRecord::new("OUTER");
+    outer.handle = doc.allocate_handle();
+    let mut ins = acadrust::entities::Insert::new("INNER", Vector3::ZERO);
+    let mut own = acadrust::entities::AttributeEntity::new("INNER".into(), "OWN".into());
+    own.insertion_point = Vector3::new(2., 0., 0.);
+    own.height = 1.;
+    ins.attributes.push(own);
+    outer
+        .entity_handles
+        .push(doc.add_entity(EntityType::Insert(ins)).unwrap());
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(outer.handle, Vector3::new(10., 20., 0.));
+    doc.block_records.add(outer).unwrap();
+    // An override that names the nested definition is not an override of this block.
+    let mut attr = BlockAttribute::new("WRONG");
+    attr.attribute_definition_handle = Some(inner_h);
+    ml.block_attributes.push(attr);
+
+    let (labels, _) = labels_and_lines(&draw(&doc, ml.clone(), false));
+    assert_eq!(labels, [("OWN".to_owned(), [112., 220.])]);
+    let boxes = HashMap::from([("OUTER".to_owned(), (2., 0., 4., 1.))]);
+    assert_box(frame(&doc, &ml, &boxes), (12., 20., 14., 21.));
+}
+
+#[test]
+fn multileader_block_keeps_an_overlong_instance_value_whole() {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("TAG");
+    block.handle = doc.allocate_handle();
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(block.handle, Vector3::new(10., 20., 0.));
+    let mut def = AttributeDefinition::simple("ID");
+    def.height = 2.;
+    let width_factor = def.width_factor;
+    let h = doc
+        .add_entity(EntityType::AttributeDefinition(def))
+        .unwrap();
+    block.entity_handles.push(h);
+    doc.block_records.add(block).unwrap();
+    // Far beyond the 255-byte DXF string chunk and any symbol it is drawn on.
+    let value = "8".repeat(5000);
+    let mut attr = BlockAttribute::new(&value);
+    attr.attribute_definition_handle = Some(h);
+    ml.block_attributes.push(attr);
+
+    let width = cad_kernel::mtext::estimate_cad_text_width(&value, 2., width_factor);
+    assert!(width > 1000.);
+    assert_box(frame(&doc, &ml, &HashMap::new()), (10., 20., 10. + width, 22.));
+    let (labels, _) = labels_and_lines(&draw(&doc, ml, false));
+    assert_eq!(labels, [(value, [110., 220.])]);
+}

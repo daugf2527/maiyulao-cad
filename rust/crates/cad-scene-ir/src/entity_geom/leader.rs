@@ -133,8 +133,10 @@ pub(crate) fn block_content_bounds(
         let EntityType::AttributeEntity(att) = entity.as_ref() else {
             continue;
         };
+        // Measurement ignores attribute flags (#1482), so apply the display policy here,
+        // the same one the render path applies to the instantiated value.
         let layer = cad_kernel::effective_child_layer(&att.common.layer, &ml.common.layer, 1);
-        if att.common.invisible
+        if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility)
             || doc
                 .layers
                 .get(layer)
