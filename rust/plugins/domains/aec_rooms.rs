@@ -20,9 +20,9 @@ use crate::domains::aec_rooms_bridges::{
     door_piers, has_opening_hint_near, quant_dir, single_line_door_bridges, OpeningHint, RawSeg, WallStrip,
 };
 use crate::domains::takeoff_defaults::{
-    classify_entity_role, effective_room_closure_rules, is_opening_name_lexicon,
-    is_segment_in_excluded_box, is_segment_on_axis_grid, opening_name_kind, EntityRole,
-    OpeningNameKind,
+    classify_entity_role, effective_room_closure_rules, is_segment_in_excluded_box,
+    is_segment_on_axis_grid, opening_name_kind, read_insert_opening, read_opening_name,
+    EntityRole, OpeningNameKind,
 };
 use crate::domains::tarch::{decode_tarch_entities, TarchDecodedEntity, TarchEntityKind};
 use crate::doc_loader::load_cached_doc;
@@ -2165,17 +2165,21 @@ fn extract_rooms_on_layers_with_budget(
             Some(eff_bname),
             false,
         );
-        let is_open_blk = bi_role == EntityRole::OpeningHint
-            || is_opening_name_lexicon(&bi.block_name)
-            || bi.canonical_block.as_deref().is_some_and(is_opening_name_lexicon);
-        if is_open_blk {
+        // Each name is read once, and the insert counts at most one opening-name hit beyond
+        // the one its role already counted (#1359 review).
+        let reading = read_insert_opening(
+            bi_role == EntityRole::OpeningHint,
+            &bi.block_name,
+            bi.canonical_block.as_deref(),
+            &bi.layer,
+        );
+        if let Some(rule) = reading.rule {
+            crate::rule_telemetry::record_hit(rule);
+        }
+        if reading.is_opening {
             opening_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
             // The block name says door or window; the insert layer decides only a generic name.
-            let kind = [eff_bname, bi.block_name.as_str(), bi.layer.as_str()]
-                .into_iter()
-                .filter_map(opening_name_kind)
-                .find(|k| *k != OpeningNameKind::Generic);
-            if kind == Some(OpeningNameKind::Window) {
+            if reading.kind == Some(OpeningNameKind::Window) {
                 window_insert_paths.insert(Arc::clone(&bi.insert_handle_path));
                 if bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0 {
                     window_spans.push(bi.bbox);
@@ -2355,10 +2359,11 @@ fn extract_rooms_on_layers_with_budget(
         let is_wall_ly = role == EntityRole::ExplicitWall;
         let is_col = role == EntityRole::ColumnObstacle;
         let is_open_ly = role == EntityRole::OpeningHint;
-        // An exploded window frame on a window layer marks its hole as a window (#1342).
+        // An exploded window frame on a window layer marks its hole as a window (#1342). The
+        // role above already counted this layer's hit, so re-read it without counting.
         let loose_window_frame = is_open_ly
             && !in_opening_block
-            && opening_name_kind(&e.layer) == Some(OpeningNameKind::Window);
+            && read_opening_name(&e.layer).map(|(k, _)| k) == Some(OpeningNameKind::Window);
 
         if is_line {
             if e.points.len() < 2 {

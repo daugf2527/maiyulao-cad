@@ -292,7 +292,17 @@ pub fn is_opening_name_lexicon(name: &str) -> bool {
 
 /// Tier-4 ablatable opening-name classifier that also keeps the door/window reading (#1342):
 /// `门`/DOOR/MEN/GATE/M·/FM·/LM· codes are doors, `窗`/WIN/WINDOW/CHUANG/C·/TC· codes are windows.
+/// Counts one `opening_name_*` telemetry hit per call that matches.
 pub fn opening_name_kind(name: &str) -> Option<OpeningNameKind> {
+    let (kind, rule) = read_opening_name(name)?;
+    crate::rule_telemetry::record_hit(rule);
+    Some(kind)
+}
+
+/// [`opening_name_kind`] without the telemetry hit: the kind and the rule that matched.
+/// For re-reading a name whose opening decision was already counted, so the Tier-4 ablation
+/// counts each decision once.
+pub fn read_opening_name(name: &str) -> Option<(OpeningNameKind, &'static str)> {
     if crate::domain_lexicons_disabled() {
         return None;
     }
@@ -332,12 +342,57 @@ pub fn opening_name_kind(name: &str) -> Option<OpeningNameKind> {
             }
         }
     }
-    crate::rule_telemetry::record_hit(hit?);
-    Some(match (door, window) {
+    let kind = match (door, window) {
         (true, false) => OpeningNameKind::Door,
         (false, true) => OpeningNameKind::Window,
         _ => OpeningNameKind::Generic,
-    })
+    };
+    Some((kind, hit?))
+}
+
+/// How the opening-name lexicon reads one block insert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsertOpeningReading {
+    /// The insert is an opening block.
+    pub is_opening: bool,
+    /// Door or window when a name says which: the block name first, the insert layer only
+    /// when every block name is generic. `Generic` when no name says which.
+    pub kind: Option<OpeningNameKind>,
+    /// The one telemetry hit this insert still owes: the block-name rule that made it an
+    /// opening, `None` when the entity role already decided (and counted) it.
+    pub rule: Option<&'static str>,
+}
+
+/// Reads an insert's block names and layer once each (#1342, #1359 review). `role_is_opening`
+/// is the role `classify_entity_role` gave the insert from its layer and effective block name;
+/// the raw and canonical block names make an opening only when that role did not.
+pub fn read_insert_opening(
+    role_is_opening: bool,
+    block_name: &str,
+    canonical_block: Option<&str>,
+    layer: &str,
+) -> InsertOpeningReading {
+    let raw = read_opening_name(block_name);
+    let canon = canonical_block.and_then(read_opening_name);
+    let rule = if role_is_opening {
+        None
+    } else {
+        raw.or(canon).map(|(_, r)| r)
+    };
+    let is_opening = role_is_opening || rule.is_some();
+    if !is_opening {
+        return InsertOpeningReading { is_opening, kind: None, rule };
+    }
+    // The effective (canonical) name speaks first, then the raw name, then the insert layer.
+    let eff = if canonical_block.is_some() { canon } else { raw };
+    let says = |r: Option<(OpeningNameKind, &'static str)>| {
+        r.map(|(k, _)| k).filter(|k| *k != OpeningNameKind::Generic)
+    };
+    let kind = says(eff)
+        .or_else(|| says(raw))
+        .or_else(|| says(read_opening_name(layer)))
+        .unwrap_or(OpeningNameKind::Generic);
+    InsertOpeningReading { is_opening, kind: Some(kind), rule }
 }
 
 /// Door/window schedule codes (`M0921`, `C1515`, `FM1021`, `LM2430`, `TC1518`).
@@ -597,6 +652,80 @@ block_regex = "^TUR_.*"
         ] {
             assert_eq!(opening_name_kind(name), want, "{name}");
             assert_eq!(is_opening_name_lexicon(name), want.is_some(), "{name}");
+            assert_eq!(read_opening_name(name).map(|(k, _)| k), want, "{name}");
         }
+    }
+
+    #[test]
+    fn read_opening_name_reports_the_rule_it_matched() {
+        use OpeningNameKind::{Door, Generic, Window};
+        let cjk = "takeoff_defaults.opening_name_cjk";
+        let en = "takeoff_defaults.opening_name_en";
+        let code = "takeoff_defaults.opening_name_code";
+        assert_eq!(read_opening_name("M0921"), Some((Door, code)));
+        assert_eq!(read_opening_name("A-DOOR-M0921"), Some((Door, en)));
+        assert_eq!(read_opening_name("推拉窗"), Some((Window, cjk)));
+        assert_eq!(read_opening_name("OPENING"), Some((Generic, en)));
+        assert_eq!(read_opening_name("APARTMENT_PLAN"), None);
+        assert_eq!(read_opening_name(""), None);
+    }
+
+    #[test]
+    fn insert_opening_reading_owes_at_most_one_hit() {
+        use OpeningNameKind::{Door, Generic, Window};
+        let reading = |is_opening, kind, rule| InsertOpeningReading { is_opening, kind, rule };
+        let code = Some("takeoff_defaults.opening_name_code");
+        let en = Some("takeoff_defaults.opening_name_en");
+
+        // The role already counted the insert: no further hit, the names still give the kind.
+        assert_eq!(
+            read_insert_opening(true, "C1515", None, "A-DOOR"),
+            reading(true, Some(Window), None)
+        );
+        assert_eq!(
+            read_insert_opening(true, "M0921", Some("M0921"), "A-DOOR"),
+            reading(true, Some(Door), None)
+        );
+        // The role did not decide it: exactly one hit, the raw block name's rule first.
+        assert_eq!(
+            read_insert_opening(false, "M0921", Some("DOOR_A"), "A-WALL"),
+            reading(true, Some(Door), code)
+        );
+        assert_eq!(
+            read_insert_opening(false, "BLK1", Some("C0615"), "0"),
+            reading(true, Some(Window), code)
+        );
+        assert_eq!(
+            read_insert_opening(false, "DOOR_OPENING", None, "A-WALL"),
+            reading(true, Some(Door), en)
+        );
+        // The canonical name speaks before the raw one; the layer only after generic names.
+        assert_eq!(
+            read_insert_opening(true, "M0921", Some("TC1518"), "0"),
+            reading(true, Some(Window), None)
+        );
+        assert_eq!(
+            read_insert_opening(true, "OPENING", None, "A-WINDOW"),
+            reading(true, Some(Window), None)
+        );
+        assert_eq!(
+            read_insert_opening(true, "门窗", None, "OPENING"),
+            reading(true, Some(Generic), None)
+        );
+        // An opening by role alone (RulePack) with no name to read stays generic.
+        assert_eq!(
+            read_insert_opening(true, "TUR_900", None, "0"),
+            reading(true, Some(Generic), None)
+        );
+        // Block names that name no opening: not an opening and nothing counted, whatever the
+        // layer says (the role already read the layer).
+        assert_eq!(
+            read_insert_opening(false, "CHAIR", Some("SOFA"), "A-DOOR"),
+            reading(false, None, None)
+        );
+        assert_eq!(
+            read_insert_opening(false, "APARTMENT_PLAN", None, "0"),
+            reading(false, None, None)
+        );
     }
 }
