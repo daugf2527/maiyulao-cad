@@ -904,6 +904,7 @@ fn exact_insert_leaf_bbox_mat4(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
                 .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
@@ -1081,29 +1082,24 @@ pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadE
     }
 }
 
+/// The four vertices of the Scene IR anchor, before any bounding rectangle
+/// is taken. Keep elevation until the parent INSERT has transformed the shape.
+pub(crate) fn shape_placeholder_points(
+    shp: &acadrust::entities::Shape,
+    world: &crate::transform::Mat4,
+) -> [[f64; 2]; 4] {
+    let r = (shp.size.abs() * 0.5).max(1e-12);
+    let p = shp.insertion_point;
+    [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]].map(|[dx, dy]| {
+        world.apply_ocs_xy(shp.normal, p.x + dx, p.y + dy, p.z).into()
+    })
+}
+
 fn shape_leaf_bbox_mat4(
     shp: &acadrust::entities::Shape,
     world: &crate::transform::Mat4,
 ) -> Option<(f64, f64, f64, f64)> {
-    let r = (shp.size.abs() * 0.5).max(1e-4);
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for (dx, dy) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
-        let (wx, wy) = world.apply_ocs_xy(
-            shp.normal,
-            shp.insertion_point.x + dx,
-            shp.insertion_point.y + dy,
-            shp.insertion_point.z,
-        );
-        x0 = x0.min(wx);
-        y0 = y0.min(wy);
-        x1 = x1.max(wx);
-        y1 = y1.max(wy);
-    }
-    let b = (x0, y0, x1, y1);
-    is_finite_box(b).then_some(b)
+    cad_kernel::geom2d::bbox_from_points(&shape_placeholder_points(shp, world)).map(Into::into)
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1171,7 +1167,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
             let b = (x, y, x, y);
             is_finite_box(b).then_some(b)
         }
-        EntityType::Shape(shp) => shape_leaf_bbox_mat4(shp, world),
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
             if verts.len() >= 3 {
