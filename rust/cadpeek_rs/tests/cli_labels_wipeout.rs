@@ -145,3 +145,50 @@ fn only_visible_runs_count_toward_multiline_label_occlusion() {
         }
     }
 }
+
+fn rect_mask(x0: f64, y0: f64, x1: f64, y1: f64) -> EntityType {
+    let ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| Vector2::new(x, y));
+    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+}
+
+#[test]
+fn a_seam_between_masks_keeps_the_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("seam.dxf");
+    let output = dir.path().join("labels.json");
+    for (masks, expected) in [
+        // A 0.1 px vertical seam through the glyphs.
+        ([(-10., -8., 1., 8.), (1.01, -8., 20., 8.)], 1),
+        // A 0.1 px horizontal seam through the glyphs.
+        ([(-10., -8., 20., 1.), (-10., 1.01, 20., 8.)], 1),
+        // The same masks overlapping instead leave nothing visible.
+        ([(-10., -8., 1.01, 8.), (1., -8., 20., 8.)], 0),
+        ([(-10., -8., 20., 1.01), (-10., 1., 20., 8.)], 0),
+    ] {
+        let mut doc = CadDocument::new();
+        let note = Text::with_value("OLD", Vector3::ZERO).with_height(2.);
+        doc.add_entity(EntityType::Text(note)).unwrap();
+        for (x0, y0, x1, y1) in masks {
+            doc.add_entity(rect_mask(x0, y0, x1, y1)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&input).unwrap();
+        let result = export_labels_json(&SvgLabelOpts {
+            path: input.to_str().unwrap(),
+            out_json_path: output.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some((-15., -15., 70., 15.)),
+            rendered_width: 850,
+            rendered_height: 300,
+            rendered_bbox: [-15., -15., 70., 15.],
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(result.labels.len(), expected, "masks {masks:?}");
+        if expected == 1 {
+            assert_eq!(result.labels[0].text, "OLD");
+        }
+    }
+}

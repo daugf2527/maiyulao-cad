@@ -883,7 +883,8 @@ pub(crate) fn export_labels_from_scene_opts(
                     },
                     &clipper,
                 ) {
-                    out.push(item, g.clip_id, &g.visible_runs);
+                    let whole = || measurer.clipped_screen_box(g.box_acc, g.clip_id, &clipper);
+                    out.push(item, g.clip_id, &g.visible_runs, whole);
                 }
             }
         }
@@ -975,7 +976,8 @@ pub(crate) fn export_labels_from_scene_opts(
             },
             &clipper,
         ) {
-            raw_items.push(item, *clip_id, &[]);
+            let whole = || measurer.clipped_screen_box(sb, *clip_id, &clipper);
+            raw_items.push(item, *clip_id, &[], whole);
         }
     }
     flush_group(active_group.take(), &measurer, &mut raw_items);
