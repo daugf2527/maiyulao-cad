@@ -876,8 +876,13 @@ fn set_value_on_a_new_multileader() {
                 m.context.text_string = value.into();
                 assert_same(after.get_entity(e.common().handle).unwrap(), &expected, value);
             }
-            let request = json!({"operations": [set(&hex(e.common().handle), json!({"value": "ONE\nTWO"}))]});
-            assert_refused(&src, request, &["leader lines"]);
+            // Attached at the middle of its first line, like a new leader with more lines, so more
+            // lines hang down from it instead of being refused (#1338).
+            let (after, _) = edit(&src, json!([set(&hex(e.common().handle), json!({"value": "ONE\nTWO"}))]));
+            let mut expected = e.clone();
+            let EntityType::MultiLeader(m) = &mut expected else { unreachable!() };
+            m.context.text_string = r"ONE\PTWO".into();
+            assert_same(after.get_entity(e.common().handle).unwrap(), &expected, &format!("{ext} {tips} ONE\\nTWO"));
         }
     }
 }

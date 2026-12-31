@@ -41,13 +41,13 @@ fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
     // AutoCAD draws the text from this corner. The builder leaves it at the center.
     (ml.text_attachment_point, ml.text_alignment) = (corner, align);
     // The builder attaches the lines to the middle of the whole text. With more than one line,
-    // AutoCAD would put that middle at the lines and move the text down, and `set` with `value`
-    // could not keep the lines at it. The middle of the first line is where they end below.
-    if super::leaders::first_line(&ml.context.text_string).1 {
-        let at = TextAttachmentType::MiddleOfTopLine;
-        (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
-        (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
-    }
+    // AutoCAD would put that middle at the lines and move the text down. The middle of the first
+    // line is where they end below, for one line as well, where both are the same place, as in
+    // AutoCAD's Standard style. So the place never depends on the first words, and `set` with
+    // `value` can give any new leader more lines or fewer.
+    let at = TextAttachmentType::MiddleOfTopLine;
+    (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
+    (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
     let c = &mut ml.context;
     (c.text_attachment_point, c.text_alignment) = (corner, align);
     c.landing_gap = c.text_height * TEXT_GAP;

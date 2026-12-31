@@ -4,9 +4,10 @@
 `\\`, `{`, `}` are escaped. `decompile` reads the text back the same way, so the replayed
 leader has the lines of the source instead of one long line.
 
-A leader with more than one line is attached at the middle of its first line (1, AutoCAD's
-"Middle of top line"), not at the middle of the whole text (2): the stored corner is the top of
-the text, so only that keeps the lines at the text, and `set` with `value` can still change it.
+Every new leader is attached at the middle of its first line (1, AutoCAD's "Middle of top
+line", as in its Standard style), not at the middle of the whole text (2): the stored corner is
+the top of the text, so only that keeps the lines at the text, and `set` with `value` can change
+it to more lines or fewer. For one line both are the same place.
 """
 
 import json
@@ -171,7 +172,7 @@ def test_multileader_still_refuses_a_tip_on_the_text_point(tmp_path):
     assert payload.get("ok") is False, payload
 
 
-def test_single_line_multileader_is_unchanged(tmp_path):
+def test_single_line_multileader_keeps_its_place(tmp_path):
     binary = _binary()
     _ok(_eval(binary, tmp_path, (
         'const d = new cad.Drawing({ units: "mm" });'
@@ -180,10 +181,42 @@ def test_single_line_multileader_is_unchanged(tmp_path):
     )))
     (ml,) = ezdxf.readfile(tmp_path / "one.dxf").modelspace().query("MULTILEADER")
     assert ml.context.mtext.default_content == "NOTE"
-    # One line: its middle is the middle of the text, as before.
-    assert _attachments(ml) == (MIDDLE_OF_TEXT,) * 4
+    # One line: the middle of the first line is the middle of the text, so it sits where it did.
+    assert _attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4
     dec = _ok(_eval(binary, tmp_path, _decompile("one.dxf")))
     assert 'd.multileader([[0, 0]], [20, 10], "NOTE", ' in dec["code"], dec["code"]
+
+
+# The attachment does not depend on the first text: a one-line leader takes more lines, and a
+# leader stored at the middle of its whole text (as `add` did before) still refuses them.
+@pytest.mark.parametrize("tips", [[[0, 0]], [[60, 0]]], ids=["text-right", "text-left"])
+def test_set_value_adds_lines_to_a_new_single_line_multileader(tmp_path, tips):
+    binary = _binary()
+    _ok(_eval(binary, tmp_path, (
+        'const d = new cad.Drawing({ units: "mm" });'
+        f'd.multileader({json.dumps(tips)}, [20, 10], "NOTE", {{ height: 2.5 }});'
+        'return d.save("ml.dxf");'
+    )))
+    (handle,) = _mleader_handles(binary, tmp_path / "ml.dxf")
+    result, out = _set_value(binary, tmp_path / "ml.dxf", handle, "FIRST\nSECOND\nTHIRD")
+    assert result.get("ok") is True, result
+    assert _mleader_texts(binary, out) == ["FIRST\nSECOND\nTHIRD"]
+    (edited,) = ezdxf.readfile(out).modelspace().query("MULTILEADER")
+    assert edited.context.mtext.default_content == r"FIRST\PSECOND\PTHIRD"
+    assert _attachments(edited) == (MIDDLE_OF_TOP_LINE,) * 4
+
+    old = ezdxf.readfile(tmp_path / "ml.dxf")
+    (ml,) = old.modelspace().query("MULTILEADER")
+    ml.dxf.text_left_attachment_type = ml.dxf.text_right_attachment_type = MIDDLE_OF_TEXT
+    ml.context.left_attachment = ml.context.right_attachment = MIDDLE_OF_TEXT
+    middle = tmp_path / "middle" / "ml.dxf"
+    middle.parent.mkdir()
+    old.saveas(middle)
+    (handle,) = _mleader_handles(binary, middle)
+    result, out = _set_value(binary, middle, handle, "FIRST\nSECOND")
+    assert result.get("ok") is False, result
+    assert "leader lines" in result.get("message", ""), result
+    assert not out.exists()
 
 
 @pytest.mark.skipif(not SAMPLE.is_file(), reason="annotation sample not checked out")

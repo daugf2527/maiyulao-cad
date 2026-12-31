@@ -92,8 +92,12 @@ fn the_stored_corner_is_beside_the_lines() {
             assert_eq!((root.direction.x, root.direction.y), (side, 0.), "{ext} {tips}");
             assert_eq!((root.connection_point.x, root.connection_point.y), (AT[0], AT[1]));
             assert_eq!(root.lines.len(), tips.as_array().unwrap().len());
-            // Attached at its middle: the first line reaches as far above the lines as below.
-            assert_eq!((c.text_left_attachment, c.text_right_attachment), (At::MiddleOfText, At::MiddleOfText));
+            // Attached at the middle of its first line, which for one line is the middle of the
+            // text: it reaches as far above the lines as below. Not at the middle of the whole
+            // text, so `set` with `value` can add lines (#1338).
+            let top = At::MiddleOfTopLine;
+            assert_eq!((c.text_left_attachment, c.text_right_attachment), (top, top), "{ext} {tips}");
+            assert_eq!((m.text_left_attachment, m.text_right_attachment), (top, top), "{ext} {tips}");
             assert_eq!((c.text_location.x, c.text_location.y), (AT[0] + side * GAP, AT[1] + HEIGHT / 2.));
             assert_eq!(c.landing_gap, GAP, "{ext} {tips}");
         }
@@ -101,8 +105,9 @@ fn the_stored_corner_is_beside_the_lines() {
 }
 
 /// More than one line: the lines end at the middle of the first line, which is the corner the
-/// file stores minus half a line. At the middle of the whole text, AutoCAD would move the text
-/// down, and `set` with `value` refuses such a leader (#1338).
+/// file stores minus half a line, the same place and attachment as for one line. At the middle of
+/// the whole text, AutoCAD would move the text down, and `set` with `value` refuses such a leader
+/// (#1338).
 #[test]
 fn a_multi_line_text_is_attached_at_its_first_line() {
     for ext in ["dwg", "dxf"] {
