@@ -1657,6 +1657,15 @@ fn placed_xy(world: &Mat4, points: &[Vector3]) -> Vec<[f64; 2]> {
     points.iter().map(|p| world.apply_xyz_xy(p.x, p.y, p.z).into()).collect()
 }
 
+/// Budget walks already made, by document address: each document's own layer table (what the
+/// bounds walk with) and, per DIMENSION handle, whether its graphics fit. A dimension seen
+/// through several viewports is walked once.
+#[derive(Default)]
+struct DimensionBudget {
+    layers: HashMap<usize, HashMap<String, LayerState>>,
+    fits: HashMap<(usize, u64), bool>,
+}
+
 struct RichBuildCtx<'a> {
     curves: crate::curve_cache::CurveCache,
     doc: &'a CadDocument,
@@ -1716,6 +1725,7 @@ struct RichBuildCtx<'a> {
     // Only vector backends with geometric (butt/miter) pen support opt in.
     pdf: Option<PdfPrimitives>,
     in_dimension_graphics: bool,
+    dimension_budget: DimensionBudget,
     origin_path: OriginPath,
     trace_path: Vec<String>,
     next_label_group: u32,
@@ -3438,6 +3448,32 @@ impl<'a> RichBuildCtx<'a> {
         self.in_xref = old_in_xref;
     }
 
+    /// Whether the graphics of `d` expand within the budget `dimension_bbox_points_2d` enforces,
+    /// asked on the same layer table so both refuse the same dimensions.
+    fn dimension_graphics_fit(
+        &mut self,
+        e: &EntityType,
+        d: &acadrust::entities::Dimension,
+    ) -> bool {
+        let doc = self.doc;
+        let doc_key = std::ptr::from_ref(doc) as usize;
+        let handle = e.common().handle.value();
+        let key = (handle != 0).then_some((doc_key, handle));
+        if let Some(fits) = key.and_then(|key| self.dimension_budget.fits.get(&key)) {
+            return *fits;
+        }
+        let layers = self
+            .dimension_budget
+            .layers
+            .entry(doc_key)
+            .or_insert_with(|| build_layer_states(doc));
+        let fits = cad_scene_ir::dimension_graphics_budget(doc, layers, e, d).is_ok();
+        if let Some(key) = key {
+            self.dimension_budget.fits.insert(key, fits);
+        }
+        fits
+    }
+
     fn visit_entity(
         &mut self,
         e: &EntityType,
@@ -3478,7 +3514,11 @@ impl<'a> RichBuildCtx<'a> {
                 .layer_states
                 .get(&eff_layer_lower)
                 .map(|ls| {
-                    if self.in_dimension_graphics && !self.in_xref && cad_kernel::is_insert(e) {
+                    // SceneWalker's rule for every INSERT: only FROZEN blocks the container; an
+                    // OFF one still expands and hides just the children that inherit its layer.
+                    // Inside an XREF, INSERTs keep the leaf rule until its bounds (still
+                    // `entity_is_visible`) move with them (#1462).
+                    if !self.in_xref && cad_kernel::is_insert(e) {
                         !cad_kernel::expander::layer_blocks_container(ls)
                     } else {
                         ls.visible
@@ -4794,11 +4834,10 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
-                    // The bounds refuse graphics that exceed their walk budget. Never draw a
-                    // prefix in place of the whole dimension: `check_text_layout` fails the render.
-                    if !self.in_xref
-                        && cad_scene_ir::dimension_graphics_budget(self.doc, e, d).is_err()
-                    {
+                    // The bounds refuse graphics that exceed their walk budget, inside an XREF
+                    // too (`self.doc` is the XREF's there). Never draw a prefix in place of the
+                    // whole dimension: `check_publish_limits` fails the render.
+                    if !self.dimension_graphics_fit(e, d) {
                         self.note_unsupported("DIMENSION_EXPANSION_LIMIT");
                         return self.skip_entity(e, "dimension_expansion_limit");
                     }
@@ -6433,6 +6472,7 @@ fn normalize_layout<'a>(
         origins: Default::default(),
         pdf,
         in_dimension_graphics: false,
+        dimension_budget: DimensionBudget::default(),
         origin_path,
         sources,
         trace_path: Vec::new(),
@@ -8076,6 +8116,66 @@ mod tests {
         assert_eq!(render(rings(2049), Some(Vec::new()), "1", true), (0, warning));
     }
 
+    /// One INSERT rule in and out of dimension graphics, as SceneWalker applies it: FROZEN blocks
+    /// the container, OFF expands it and hides only the children that inherit its layer.
+    #[test]
+    fn insert_layer_rule_is_the_same_inside_and_outside_dimension_graphics() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::{BlockRecord, Layer};
+
+        let mut doc = CadDocument::new();
+        for name in ["ON", "OFF", "FROZEN"] {
+            let mut entry = Layer::new(name);
+            entry.flags.off = name == "OFF";
+            entry.flags.frozen = name == "FROZEN";
+            doc.layers.add(entry).unwrap();
+        }
+        let mut arrow = BlockRecord::new("ARROW");
+        arrow.handle = doc.allocate_handle();
+        arrow.block_entity_handle = doc.allocate_handle();
+        arrow.block_end_handle = doc.allocate_handle();
+        let owner = arrow.handle;
+        doc.block_records.add(arrow).unwrap();
+        for (layer, x) in [("ON", 300.), ("0", 950.)] {
+            let mut line = Line::from_coords(0., 0., 0., x, 10., 0.);
+            line.common.owner_handle = owner;
+            line.common.layer = layer.to_owned();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let walk = || WalkCtx {
+            mat: &Mat4::IDENTITY,
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let drawn = |entity: EntityType, in_dimension: bool, in_xref: bool| {
+            let mut ctx = test_context(&doc);
+            ctx.in_dimension_graphics = in_dimension;
+            ctx.in_xref = in_xref;
+            ctx.visit_entity(&entity, walk(), &mut Vec::new());
+            ctx.primitives.len()
+        };
+        let insert = |layer: &str| {
+            let mut insert = Insert::new("ARROW", Vector3::ZERO);
+            insert.common.layer = layer.to_owned();
+            EntityType::Insert(insert)
+        };
+        let line = Line::from_coords(0., 0., 0., 300., 10., 0.);
+        let child = drawn(EntityType::Line(line), false, false);
+        assert!(child > 0);
+        for (layer, children) in [("ON", 2), ("OFF", 1), ("FROZEN", 0)] {
+            for in_dimension in [true, false] {
+                let case = format!("{layer} INSERT, in dimension graphics: {in_dimension}");
+                assert_eq!(drawn(insert(layer), in_dimension, false), children * child, "{case}");
+            }
+        }
+        // Inside an XREF the container keeps the leaf rule until its bounds move too (#1462).
+        assert_eq!(drawn(insert("OFF"), false, true), 0);
+        assert_eq!(drawn(insert("ON"), false, true), 2 * child);
+    }
+
     #[test]
     fn a_closed_spline_with_open_ends_gets_a_closing_line() {
         let points = [(0., 0.), (4., 6.), (9., 5.), (12., 0.), (15., 3.)].map(|(x, y)| Vector3::new(x, y, 0.));
@@ -8145,6 +8245,7 @@ mod tests {
             origins: Default::default(),
             pdf: None,
             in_dimension_graphics: false,
+            dimension_budget: DimensionBudget::default(),
             origin_path: OriginPath::Off,
             sources: Sources::default(),
             trace_path: Vec::new(),

@@ -752,7 +752,7 @@ pub struct RichSceneIR {
 impl RichSceneIR {
     /// Never publish a partial drawing after a single MTEXT exceeded the layout budget,
     /// or after a DIMENSION's graphics exceeded the expansion budget its bounds enforce.
-    pub(crate) fn check_text_layout(&self) -> Result<(), String> {
+    pub(crate) fn check_publish_limits(&self) -> Result<(), String> {
         if self.unsupported_kinds.contains(&"MTEXT_RUN_LIMIT") {
             return Err("ResourceLimit: MTEXT exceeds the styled text run limit".to_owned());
         }

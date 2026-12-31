@@ -211,37 +211,56 @@ fn dimension_symbols_follow_insert_layer_rules_in_both_bounds_and_strokes() {
 #[test]
 fn dimension_expansion_budget_refuses_bounds_and_every_render_alike() {
     let dir = hermetic_tempdir();
-    let dxf = dir.path().join("budget.dxf");
     DxfWriter::new(&dimension_layers("ON", false))
-        .write_to_file(&dxf)
+        .write_to_file(dir.path().join("budget.dxf"))
         .expect("DXF");
+    // The same dimension reached through an XREF: the renderer walks the XREF's own document.
+    let mut host = CadDocument::new();
+    let mut child = BlockRecord::new("CHILD");
+    child.flags.is_xref = true;
+    child.xref_path = "budget.dxf".into();
+    host.block_records.add(child).expect("xref");
+    host.add_entity(EntityType::Insert(Insert::new("CHILD", Vector3::new(20., 0., 0.))))
+        .expect("xref insert");
+    DxfWriter::new(&host)
+        .write_to_file(dir.path().join("host.dxf"))
+        .expect("host DXF");
     // The *D1 walk visits its LINE, the INSERT and two visible LINEs per array cell.
     for (cap, fits) in [("64", true), ("4", false)] {
-        for (case, extra) in [
-            ("inspect", &[][..]),
-            ("svg", &["-o", "out.svg"][..]),
-            ("svg-window", &["-o", "window.svg", "--bbox", "-10,-10,2000,400"][..]),
-            ("png", &["-o", "out.png"][..]),
-            ("pdf", &["-o", "out.pdf"][..]),
-        ] {
-            let verb = if case == "inspect" { "inspect" } else { "render" };
-            let mut cmd = hermetic_cmd();
-            cmd.current_dir(dir.path())
-                .env("MAIYULAO_CAD_MAX_EXPANDED", cap)
-                .arg(verb)
-                .arg(&dxf)
-                .args(extra)
-                .arg("--json");
-            let output = cmd.output().expect(case);
-            if fits {
-                assert!(output.status.success(), "{case} cap {cap}: {output:?}");
-                continue;
+        for dxf in ["budget.dxf", "host.dxf"] {
+            let labels = dir.path().join(format!("labels-{cap}-{dxf}.json"));
+            let labels_arg = labels.to_str().expect("labels path");
+            for (case, extra) in [
+                ("inspect", &[][..]),
+                ("svg", &["-o", "out.svg"][..]),
+                ("svg-window", &["-o", "window.svg", "--bbox", "-10,-10,2000,400"][..]),
+                ("png", &["-o", "out.png"][..]),
+                ("png-labels", &["-o", "labels.png", "--labels-json", labels_arg][..]),
+                ("pdf", &["-o", "out.pdf"][..]),
+            ] {
+                let case = format!("{dxf} {case} cap {cap}");
+                let verb = if case.contains("inspect") { "inspect" } else { "render" };
+                let mut cmd = hermetic_cmd();
+                cmd.current_dir(dir.path())
+                    .env("MAIYULAO_CAD_MAX_EXPANDED", cap)
+                    .arg(verb)
+                    .arg(dir.path().join(dxf))
+                    .args(extra)
+                    .arg("--json");
+                let output = cmd.output().expect(&case);
+                if fits {
+                    assert!(output.status.success(), "{case}: {output:?}");
+                    continue;
+                }
+                assert!(!output.status.success(), "{case} drew or framed a prefix");
+                let data: Value = serde_json::from_slice(&output.stdout).expect("error JSON");
+                assert_eq!(data["error_code"], "RESOURCE_LIMIT", "{case}: {data}");
+                let message = data["message"].as_str().unwrap_or_default();
+                assert!(message.contains("DIMENSION"), "{case}: {message}");
             }
-            assert!(!output.status.success(), "{case} drew or framed a prefix");
-            let data: Value = serde_json::from_slice(&output.stdout).expect("error JSON");
-            assert_eq!(data["error_code"], "RESOURCE_LIMIT", "{case}: {data}");
-            let message = data["message"].as_str().unwrap_or_default();
-            assert!(message.contains("DIMENSION"), "{case}: {message}");
+            if !fits {
+                assert!(!labels.exists(), "{dxf} cap {cap}: labels of a refused drawing");
+            }
         }
     }
 }

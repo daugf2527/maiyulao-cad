@@ -1873,7 +1873,7 @@ fn render_prepared_into_pdf_doc(
     let (ir, mut pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(parent_path),

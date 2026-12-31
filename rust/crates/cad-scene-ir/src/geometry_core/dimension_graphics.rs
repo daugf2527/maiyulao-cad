@@ -14,6 +14,8 @@ use cad_kernel::expander::{
     AttribVisit, DefaultWalkHooks, EntityVisit, SceneSink, SceneWalker, WalkControl, WalkOptions,
 };
 use cad_kernel::transform::Mat4;
+use crate::LayerState;
+use std::collections::HashMap;
 
 /// Why a dimension whose graphics cannot be expanded within the walk budget is refused.
 pub const DIMENSION_EXPANSION_LIMIT: &str = "DIMENSION block expansion budget exceeded";
@@ -39,15 +41,17 @@ pub(super) fn collect(
         push,
         status: Ok(()),
     };
-    let expanded = walk(doc, dim_entity, dim, placement, &mut sink);
+    let expanded = walk(doc, &build_layer_states(doc), dim_entity, dim, placement, &mut sink);
     sink.status?;
     expanded
 }
 
 /// Whether the graphics of `dim` expand completely within the walk budget the bounds use.
 /// Only blocks with INSERTs are walked; a flat block has no expansion to exhaust.
+/// `layers` is `build_layer_states(doc)`, which a caller asking for many dimensions builds once.
 pub fn dimension_graphics_budget(
     doc: &CadDocument,
+    layers: &HashMap<String, LayerState>,
     dim_entity: &EntityType,
     dim: &Dimension,
 ) -> Result<(), CadError> {
@@ -59,7 +63,7 @@ pub fn dimension_graphics_budget(
         return Ok(());
     }
     let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, dim);
-    walk(doc, dim_entity, dim, placement, &mut Expansion)
+    walk(doc, layers, dim_entity, dim, placement, &mut Expansion)
 }
 
 fn has_insert(doc: &CadDocument, children: &[Handle]) -> bool {
@@ -72,12 +76,12 @@ fn has_insert(doc: &CadDocument, children: &[Handle]) -> bool {
 /// The one budget for dimension graphics: a prefix cannot stand for the whole dimension.
 fn walk<'a>(
     doc: &'a CadDocument,
+    layers: &HashMap<String, LayerState>,
     dim_entity: &EntityType,
     dim: &Dimension,
     placement: Mat4,
     sink: &mut dyn SceneSink<'a>,
 ) -> Result<(), CadError> {
-    let layers = build_layer_states(doc);
     let cap = crate::doc_loader::walk_entity_cap();
     let mut walker = SceneWalker::new(WalkOptions {
         max_entities: cap,
@@ -88,7 +92,7 @@ fn walk<'a>(
     let outcome = walker.walk_block(
         doc,
         dim.base().block_name.trim(),
-        &layers,
+        layers,
         None,
         placement,
         &dim_entity.common().layer,
