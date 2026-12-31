@@ -289,6 +289,7 @@ impl SpatialOrderIndex {
 /// Built once per PaperSpace layout in O(N) arithmetic (zero `i_overlay`, zero font decoding)
 /// and shared read-only across all viewports in both `scene_ir` and `rich_ir`.
 pub struct ModelBBoxIndex {
+    attribute_visibility: i16,
     block_bounds: HashMap<String, BlockBoundsEntry>,
 }
 
@@ -319,7 +320,10 @@ impl ModelBBoxIndex {
                 );
             }
         }
-        Self { block_bounds: memo }
+        Self {
+            block_bounds: memo,
+            attribute_visibility: doc.header.attribute_visibility,
+        }
     }
 
     /// Return conservative bounds, sub-pixel safety, and leaf count for a named block definition.
@@ -338,7 +342,7 @@ impl ModelBBoxIndex {
             let has_visible_attr = ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, self.attribute_visibility));
             if has_visible_attr {
                 return false;
             }
@@ -551,7 +555,7 @@ fn compute_block_bounds_rec(
             let has_visible_attr = sub_ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility));
             if has_visible_attr {
                 subpixel_safe = false;
             }
@@ -701,7 +705,7 @@ fn transform_insert_conservative(
     }
     // Attached ATTRIB entities live in parent coordinates and may lie outside the block body.
     for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
+        if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility) {
             continue;
         }
         if att.common.xdictionary_handle.is_some() {
@@ -2140,7 +2144,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 EntityType::AttributeDefinition(a) => {
                     attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
                 }
-                EntityType::AttributeEntity(a) if a.flags.invisible => "attribute_hidden",
+                EntityType::AttributeEntity(a)
+                    if !cad_kernel::attrib_display_visible(a, self.ctx.doc.header.attribute_visibility) =>
+                {
+                    "attribute_hidden"
+                }
                 EntityType::Text(_) | EntityType::MText(_) | EntityType::AttributeEntity(_) => {
                     "empty_text_or_invalid_anchor"
                 }

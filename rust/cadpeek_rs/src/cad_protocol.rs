@@ -893,7 +893,7 @@ pub fn extract_protocol_title_block(
         // 1. Relational join: INSERT.attributes JOIN BlockRecord.ATTDEF
         for att in &ins.attributes {
             let layer = cad_kernel::effective_child_layer(&att.common.layer, &ins.common.layer, 1);
-            if att.flags.invisible || att.common.invisible
+            if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility)
                 || layer_states.get(&layer.to_ascii_lowercase()).is_some_and(|s| !s.visible) {
                 continue;
             }

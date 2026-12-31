@@ -5092,7 +5092,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_mtext_entity(m, ctx);
             }
             EntityType::AttributeEntity(att) => {
-                if att.flags.invisible {
+                if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                     return self.skip_entity(e, "attribute_hidden");
                 }
                 if let Some(label) = self.attribute_label(att) {
@@ -5745,7 +5745,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let previous = std::mem::replace(&mut self.origin_path, attr_path);
                 for att in &ins.attributes {
-                    if att.flags.invisible || att.common.invisible {
+                    if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
@@ -7481,7 +7481,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             || ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible)
+                .any(|a| cad_kernel::attrib_display_visible(a, visit.doc.header.attribute_visibility))
         {
             return false;
         }

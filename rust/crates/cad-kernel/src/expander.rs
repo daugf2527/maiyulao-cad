@@ -149,6 +149,20 @@ pub fn check_block_expand(
     BlockExpandGuard::Allow
 }
 
+/// $ATTMODE overrides the ATTRIB flag (group 70 bit 0), not entity suppression
+/// (group 60). Layer and viewport visibility are checked separately by the caller.
+#[inline]
+pub fn attrib_display_visible(att: &acadrust::entities::AttributeEntity, mode: i16) -> bool {
+    if att.common.invisible {
+        return false;
+    }
+    match mode {
+        0 => false,
+        2 => true,
+        _ => !att.flags.invisible,
+    }
+}
+
 /// Unified AutoCAD Layer `"0"` inheritance rule for entities inside blocks (`depth > 0`).
 #[inline]
 pub fn effective_child_layer<'a>(raw_layer: &'a str, parent_layer: &'a str, depth: usize) -> &'a str {
@@ -1844,7 +1858,7 @@ impl<'a> SceneWalker<'a> {
         }
         let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
         for att in &ins.attributes {
-            if att.flags.invisible || att.common.invisible {
+            if !attrib_display_visible(att, env.doc.header.attribute_visibility) {
                 sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::AttributeHidden);
                 continue;
             }

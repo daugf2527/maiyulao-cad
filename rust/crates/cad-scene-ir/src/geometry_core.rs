@@ -1,6 +1,7 @@
 use acadrust::entities::{Entity, TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Handle};
+use cad_kernel::attrib_display_visible;
 use cad_kernel::entity_geom::dimension::MAX_DIMENSION_GRAPHICS_CHILDREN;
 use cad_kernel::geom2d::coord_is_valid;
 use cad_kernel::mtext::estimate_cad_text_width;
@@ -497,7 +498,7 @@ pub fn detect_ucs_deg(
             EntityType::MText(m) => {
                 push_world_text_rot(&parent_mat, acadrust::Vector3::UNIT_Z, mtext_rotation(m), vis_rots);
             }
-            EntityType::AttributeEntity(a) if !a.flags.invisible => {
+            EntityType::AttributeEntity(a) if attrib_display_visible(a, doc.header.attribute_visibility) => {
                 push_world_text_rot(&parent_mat, a.normal, a.rotation, vis_rots);
             }
             other if cad_kernel::is_insert(other) => {
@@ -505,7 +506,7 @@ pub fn detect_ucs_deg(
                     return;
                 };
                 for att in &ins.attributes {
-                    if !att.flags.invisible && !att.common.invisible {
+                    if attrib_display_visible(att, doc.header.attribute_visibility) {
                         let att_ly = cad_kernel::effective_child_layer(
                             &att.common.layer,
                             eff_layer,
@@ -833,7 +834,7 @@ pub fn attrib_visual_corners_2d(
     attrib_visual_corners_2d_with_font(att, decode_ctx, "")
 }
 
-/// Visual corners of a visible attribute, its text decoded with the font of its text style.
+/// Visual corners of an attribute, its text decoded with the font of its text style.
 pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     source: TextSource<'_>,
@@ -842,13 +843,14 @@ pub fn attribute_corners_2d(
     attrib_visual_corners_2d_with_font(att, source.decode, font)
 }
 
-/// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
+/// Estimate glyph bounds after the caller has applied display policy. Editing also
+/// measures hidden values, so this calculation must not consult attribute flags.
 pub fn attrib_visual_corners_2d_with_font(
     att: &acadrust::entities::AttributeEntity,
     decode_ctx: &crate::decode_ctx::DocDecodeCtx,
     font_name: &str,
 ) -> Option<[(f64, f64); 4]> {
-    if att.flags.invisible || att.value.is_empty() {
+    if att.value.is_empty() {
         return None;
     }
     let txt = crate::decode_ctx::decode_cad_text_with_registry(
@@ -1158,6 +1160,9 @@ pub fn leaf_entity_bbox_mat4_scaled(
             mtext_visual_corners_2d(m, source)?.and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
+            if !attrib_display_visible(att, source.doc.header.attribute_visibility) {
+                return Ok(None);
+            }
             attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
         }
         other if cad_kernel::is_insert(other) => {
@@ -1602,7 +1607,9 @@ pub fn transform_insert_local_box_rotated_with_layers(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if !attrib_display_visible(att, doc.header.attribute_visibility)
+                || !child_visible_with_layers(doc, &att.common, layer_states)
+            {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(
@@ -1985,7 +1992,7 @@ pub fn expand_insert_boxes_rec(
     }
     // Include visible attached ATTRIB entities (in parent_mat coordinate space, matching scene_ir)
     for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
+        if !attrib_display_visible(att, doc.header.attribute_visibility) {
             continue;
         }
         let att_ly =
@@ -2941,7 +2948,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if !attrib_display_visible(att, doc.header.attribute_visibility)
+                || !child_visible_with_layers(doc, &att.common, layer_states)
+            {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(

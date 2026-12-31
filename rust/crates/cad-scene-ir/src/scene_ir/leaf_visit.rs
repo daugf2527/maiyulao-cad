@@ -518,7 +518,7 @@ impl<'a> BuildCtx<'a> {
         att: &AttributeEntity,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        if att.flags.invisible {
+        if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
             return None;
         }
         let font = resolve_style_font(self.style_fonts, &att.text_style);

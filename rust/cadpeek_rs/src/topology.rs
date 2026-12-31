@@ -2664,7 +2664,7 @@ fn hash_insert_attributes(
         .attributes
         .iter()
         .filter_map(|a| {
-            if a.flags.invisible || a.common.invisible {
+            if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
                 return None;
             }
             let raw_ly = cad_kernel::effective_child_layer(&a.common.layer, ins_eff_layer, 1);
