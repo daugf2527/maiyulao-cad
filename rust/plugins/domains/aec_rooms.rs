@@ -4923,6 +4923,98 @@ mod tests {
         assert!((r.area_m2.unwrap() - 48.0).abs() < 0.05, "room={:?}", r);
     }
 
+    /// #1433: a 0-layer overhanging gridline copied in place (same, reversed, longer, 1 mm off)
+    /// is still one gridline, so the 10m x 8m hall stays one 80 m² room. A partition drawn twice
+    /// that ends at the outer walls still splits the hall.
+    #[test]
+    fn test_single_line_duplicated_overhanging_gridline_stays_filtered() {
+        type L = ((f64, f64), (f64, f64));
+        let axis: L = ((5000.0, -1000.0), (5000.0, 9000.0));
+        let part: L = ((5000.0, 0.0), (5000.0, 8000.0));
+        let cases: [(&str, Vec<L>, &[(&str, f64)]); 8] = [
+            ("axis-once", vec![axis], &[("大厅", 80.0)]),
+            ("axis-twice", vec![axis, axis], &[("大厅", 80.0)]),
+            ("axis-reversed", vec![axis, (axis.1, axis.0)], &[("大厅", 80.0)]),
+            ("axis-thrice", vec![axis, axis, axis], &[("大厅", 80.0)]),
+            ("axis-longer", vec![axis, ((5000.0, -1500.0), (5000.0, 9500.0))], &[("大厅", 80.0)]),
+            ("axis-1mm-off", vec![axis, ((5001.0, -1000.0), (5001.0, 9000.0))], &[("大厅", 80.0)]),
+            ("partition-twice", vec![part, part], &[("大厅", 40.0), ("小厅", 40.0)]),
+            ("partition-reversed", vec![part, (part.1, part.0)], &[("大厅", 40.0), ("小厅", 40.0)]),
+        ];
+        for (tag, extra, want) in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            let outer = [(0.0, 0.0), (10000.0, 0.0), (10000.0, 8000.0), (0.0, 8000.0), (0.0, 0.0)];
+            let lines = outer.windows(2).map(|w| (w[0], w[1])).chain(extra.iter().copied());
+            for ((x0, y0), (x1, y1)) in lines.collect::<Vec<_>>() {
+                doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0))).unwrap();
+            }
+            let labels = [("大厅", 2100.0), ("小厅", 7100.0)];
+            for &(name, x) in &labels[..want.len()] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 3000.0, 0.0)).with_height(250.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "axis.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut want: Vec<(Option<String>, f64)> = want.iter().map(|&(n, a)| (Some(n.to_string()), a)).collect();
+            want.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), want.len(), "{tag}: rooms={got:?}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.0, w.0, "{tag}: rooms={got:?}");
+                assert!((g.1 - w.1).abs() < 0.05, "{tag}: rooms={got:?}");
+            }
+            assert_eq!(rep.virtual_bridges_inserted, 0, "{tag}");
+        }
+    }
+
+    /// #1433 at the filter itself, under rigid motions far from the origin: every in-place copy of
+    /// an overhanging gridline is dropped, while a duplicated wall-to-wall partition, a gridline
+    /// whose end meets another collinear stroke end to end, and a one-sided overhang are kept.
+    #[test]
+    fn overhanging_gridline_filter_treats_in_place_copies_as_one_line() {
+        const SNAP: f64 = 10.0;
+        const OVERHANG: f64 = 300.0;
+        for (deg, off) in [(0.0, [0.0, 0.0]), (33.3, [-2.5e6, 4.0e6]), (137.0, [1.0e7, -1.0e7])] {
+            let (sn, cs) = f64::to_radians(deg).sin_cos();
+            let m = |p: [f64; 2]| [p[0] * cs - p[1] * sn + off[0], p[0] * sn + p[1] * cs + off[1]];
+            let seg = |a: [f64; 2], b: [f64; 2]| wall_line(m(a), m(b));
+            let run = |extra: Vec<([f64; 2], [f64; 2])>| {
+                let mut segs = vec![
+                    seg([0.0, 0.0], [10000.0, 0.0]),
+                    seg([10000.0, 0.0], [10000.0, 8000.0]),
+                    seg([10000.0, 8000.0], [0.0, 8000.0]),
+                    seg([0.0, 8000.0], [0.0, 0.0]),
+                ];
+                segs.extend(extra.into_iter().map(|(a, b)| seg(a, b)));
+                let idx: Vec<usize> = (0..segs.len()).collect();
+                filter_overhanging_gridlines(&segs, &idx, SNAP, OVERHANG)
+            };
+            let axis = ([5000.0, -1000.0], [5000.0, 9000.0]);
+            for extra in [
+                vec![axis],
+                vec![axis, axis],
+                vec![axis, (axis.1, axis.0)],
+                vec![axis, ([5000.0, -1200.0], [5000.0, 8800.0])],
+            ] {
+                let kept = run(extra.clone());
+                assert_eq!(kept, vec![0, 1, 2, 3], "deg={deg} extra={extra:?}");
+            }
+            // Kept: a partition drawn twice that ends on the outer walls.
+            let part = ([5000.0, 0.0], [5000.0, 8000.0]);
+            assert_eq!(run(vec![part, part]).len(), 6, "deg={deg}");
+            // Kept: the gridline end meets a collinear stroke end to end (no overlap).
+            let tail = ([5000.0, 9000.0], [5000.0, 9500.0]);
+            assert_eq!(run(vec![axis, tail]).len(), 6, "deg={deg}");
+            // Kept: a copy only 100 mm past the wall leaves a one-sided overhang.
+            let short = ([5000.0, -100.0], [5000.0, 9000.0]);
+            assert_eq!(run(vec![short, short]).len(), 6, "deg={deg}");
+        }
+    }
+
     #[test]
     fn nested_room_with_five_doors_keeps_short_wall_piers() {
         // The 200 mm square piers are too short for the primary wall-pair pass.
