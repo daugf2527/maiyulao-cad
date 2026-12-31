@@ -586,6 +586,24 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
     false
 }
 
+/// Whether `s` is, in full, one DIMALT conversion: a bare number (DIMDSEP `.`
+/// or `,`), or a length the shared metric/imperial parsers consume whole
+/// (DIMAPOST unit suffix such as `2743 mm`). Anything left over (`2 PLACES`,
+/// `2026 REV`, `3 TYP`) makes it a note, not a conversion, so the label must
+/// not be split.
+fn is_alternate_unit_segment(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() {
+        // `[]`: DIMAPOST brackets with the conversion suppressed.
+        return true;
+    }
+    let s = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let bare = s.replacen(',', ".", 1).parse::<f64>().is_ok_and(f64::is_finite);
+    bare
+        || parse_metric_length_to_mm(s).is_some()
+        || parse_imperial_feet_inches_to_inches(s).is_some()
+}
+
 // DIMALT appends a conversion to the displayed measurement. Keep the
 // shared imperial parser strict for callers outside dimension auditing.
 fn primary_dimension_text(text: &str) -> &str {
@@ -597,10 +615,7 @@ fn primary_dimension_text(text: &str) -> &str {
     else {
         return text;
     };
-    let alternate = alternate.trim();
-    if !alternate.is_empty()
-        && !alternate.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.'))
-    {
+    if !is_alternate_unit_segment(alternate) {
         return text;
     }
     // A bracketed alternate may itself be on a separate line.
@@ -3652,11 +3667,33 @@ mod tests {
             (r#"3@3'-0"=9'-0" [2743]"#, 108.0),
             (r#"2743 [9'-0"]"#, 2743.0),
             (r#"9'-0""#, 108.0),
+            (r#"9'-0" [2743 MM]"#, 108.0),
+            (r#"9'-0" [2743,0]"#, 108.0),
+            (r#"0'-6" [.15 m]"#, 6.0),
+            (r#"8'-8"\X+2642mm"#, 104.0),
         ] {
             assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
         }
-        for note in [r#"9'-0" [TYP]"#, r#"9'-0"\PSEE PLAN"#, "2743 [108]"] {
+        // Notes that merely start with a digit are not a DIMALT conversion:
+        // the whole segment must be consumed by number + unit.
+        for note in [
+            r#"9'-0" [TYP]"#,
+            r#"9'-0"\PSEE PLAN"#,
+            "2743 [108]",
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" [2026 REV]"#,
+            r#"9'-0"\P3 TYP"#,
+            r#"9'-0"\X2 EQ"#,
+            "9'-0\"\n4 SPACES",
+            r#"9'-0" [2743 mm TYP]"#,
+            r#"9'-0" [.]"#,
+            r#"9'-0" [-]"#,
+            r#"9'-0" [1/2]"#,
+        ] {
             assert_eq!(primary_dimension_text(note), note);
+        }
+        for note in [r#"9'-0" [2 PLACES]"#, r#"9'-0" [2026 REV]"#, r#"9'-0"\P3 TYP"#] {
+            assert_ne!(parse_dim_physical_value(note), Some(108.0), "{note}");
         }
     }
 
