@@ -369,18 +369,20 @@ fn frames_file(
 }
 
 #[pyfunction]
-#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=None))]
+#[pyo3(signature = (path, layout="auto", auto_rotate=true, gap_tol=None, *, spec=false))]
 fn audit_file(
-    py: Python<'_>,
-    path: String,
+    path: &Bound<'_, PyAny>,
     layout: &str,
     auto_rotate: bool,
     gap_tol: Option<f64>,
+    spec: bool,
 ) -> PyResult<String> {
+    let py = path.py();
+    let path = path.extract::<String>()?;
     let layout_owned = layout.to_string();
     let out = compute_typed(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            command_dispatch::pyo3_audit_json(&path, &layout_owned, auto_rotate, gap_tol)
+            command_dispatch::pyo3_audit_json_with_spec(&path, &layout_owned, auto_rotate, gap_tol, spec)
         }));
         match res {
             Err(_) => Err(CadError::runtime(

@@ -2075,6 +2075,17 @@ fn execute_tile_cmd(
     Ok(())
 }
 
+fn print_audit_spec(path: &Path) -> Result<(), CadError> {
+    let report = _rust_core::audit_dxf_spec_path(path)?;
+    println!(
+        "DXF Spec    : {} errors, {} warnings{}",
+        report.error_count,
+        report.warning_count,
+        if report.truncated { " (truncated)" } else { "" }
+    );
+    Ok(())
+}
+
 fn print_audit_native(native: &native_enablers_bridge::AuditNativeEnrichments) {
     if let Some(ref sa) = native.standards_audit {
         if let Ok(v) = serde_json::to_value(sa) {
@@ -3353,6 +3364,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             let (source_file, pack) =
                 rule_pack_ctx::resolve_rule_pack_readonly(Path::new(&file), context.as_deref())?;
             if Path::new(&file).is_dir() || project_audit::is_dst_path(Path::new(&file)) {
+                if spec {
+                    return Err(CadError::invalid_args("audit: --spec requires a single drawing"));
+                }
                 project_audit::validate_project_audit_region(bbox.is_some(), norm.is_some())?;
                 let opts = ProjectAuditOptions { recursive: recursive && !no_recursive, max_files };
                 let val = project_audit::audit_project_graph_path(Path::new(&file), &opts)?;
@@ -3414,7 +3428,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         multi_body.native = Some(&native);
                         let env = ResponseEnvelope::with_context(
                             doc_id,
-                            multi_body,
+                            command_dispatch::with_drawing_spec(multi_body, Path::new(&file), spec)?,
                             envelope.unwrap_or_default(),
                         );
                         print_json_pretty(&env)?;
@@ -3429,6 +3443,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             multi_body.dim_chain_anomalies_total
                         );
                         print_audit_native(&native);
+                        if spec {
+                            print_audit_spec(Path::new(&file))?;
+                        }
                     }
                 } else {
                     let norm_layout = if norm.is_some() && layout.eq_ignore_ascii_case("auto") {
@@ -3545,13 +3562,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             );
                             print_audit_native(&native);
                             if spec {
-                                let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                                println!(
-                                    "DXF Spec    : {} errors, {} warnings{}",
-                                    report.error_count,
-                                    report.warning_count,
-                                    if report.truncated { " (truncated)" } else { "" }
-                                );
+                                print_audit_spec(Path::new(&file))?;
                             }
                         }
                     } else {
@@ -3578,13 +3589,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             res.total_net_area_cad
                         );
                         if spec {
-                            let report = _rust_core::audit_dxf_spec_path(Path::new(&file))?;
-                            println!(
-                                "DXF Spec    : {} errors, {} warnings{}",
-                                report.error_count,
-                                report.warning_count,
-                                if report.truncated { " (truncated)" } else { "" }
-                            );
+                            print_audit_spec(Path::new(&file))?;
                         }
                         for a in res.dim_anomalies.iter().take(15) {
                             println!(

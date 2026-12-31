@@ -964,6 +964,25 @@ pub fn finalize_render_envelope(
     }
 }
 
+/// The specification applies to the drawing, not to each sheet. Attach one report
+/// to the outer result while the caller still holds its request snapshot.
+#[derive(Serialize)]
+pub struct DrawingAudit<T> {
+    #[serde(flatten)]
+    body: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spec_audit: Option<crate::SpecAuditReport>,
+}
+
+pub fn with_drawing_spec<T: Serialize>(
+    body: T,
+    path: &Path,
+    requested: bool,
+) -> Result<DrawingAudit<T>, CadError> {
+    let spec_audit = requested.then(|| crate::audit_dxf_spec_path(path)).transpose()?;
+    Ok(DrawingAudit { body, spec_audit })
+}
+
 /// Options for [`prepare_audit_layout`] and [`build_audit_layout_value`].
 #[derive(Debug, Clone, Copy)]
 pub struct AuditLayoutBuildOpts<'a> {
@@ -1667,6 +1686,16 @@ pub fn pyo3_audit_json(
     auto_rotate: bool,
     gap_tol: Option<f64>,
 ) -> Result<String, CadError> {
+    pyo3_audit_json_with_spec(path, layout, auto_rotate, gap_tol, false)
+}
+
+pub fn pyo3_audit_json_with_spec(
+    path: &str,
+    layout: &str,
+    auto_rotate: bool,
+    gap_tol: Option<f64>,
+    spec: bool,
+) -> Result<String, CadError> {
     crate::with_request_layout_snapshot(path, layout, || -> Result<String, CadError> {
         let file_path = Path::new(path);
         let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(file_path, None)?;
@@ -1729,9 +1758,10 @@ pub fn pyo3_audit_json(
             line_faces: None,
             spec_audit: None,
         });
+        let checked = with_drawing_spec(body, file_path, spec)?;
         serde_json::to_string(&ResponseEnvelope::new(
             crate::request_doc_id_or_derive(path),
-            body,
+            checked,
         ))
         .map_err(|e| CadError::runtime(e.to_string()))
     })

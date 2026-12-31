@@ -51,4 +51,35 @@ fn audit_spec_flag_is_opt_in_and_reports_dxf_violations() {
         "expected ellipse_invalid_ratio in {codes:?}"
     );
     assert!(sa["error_count"].as_u64().unwrap_or(0) >= 2, "{sa}");
+
+    let all = run_audit(&["audit", path, "--layout", "all", "--spec", "--json"]);
+    assert_eq!(&all["spec_audit"], sa);
+    let sheets = all["layouts_data"].as_array().expect("sheets");
+    assert!(!sheets.is_empty());
+    assert!(sheets.iter().all(|sheet| sheet.get("spec_audit").is_none()));
+
+    let js = run_audit(&[
+        "eval", "--workspace", dir.path().to_str().expect("workspace"), "--code",
+        r#"const p = "bad_spec.dxf";
+           return [cad.audit(p, {spec: true}), cad.open(p).audit({spec: true}),
+                   cad.audit(p, {spec: false}), cad.audit(p)];"#,
+    ]);
+    let calls = js["result"].as_array().expect("JS audit results");
+    assert_eq!(calls.len(), 4);
+    assert_eq!(&calls[0]["spec_audit"], sa);
+    assert_eq!(&calls[1]["spec_audit"], sa);
+    assert!(calls[2].get("spec_audit").is_none());
+    assert!(calls[3].get("spec_audit").is_none());
+
+    let py = _rust_core::command_dispatch::pyo3_audit_json_with_spec(path, "auto", true, None, true)
+        .expect("Python dispatch");
+    assert_eq!(&serde_json::from_str::<Value>(&py).expect("JSON")["spec_audit"], sa);
+    use cad_web::WebCadBackend;
+    let backend = _rust_core::web_host::NativeWebBackend::new_shared();
+    for layout in ["auto", "all"] {
+        let checked = backend.audit_with_spec(&dxf, layout, true).expect("Web audit");
+        assert_eq!(&checked["spec_audit"], sa);
+        let plain = backend.audit(&dxf, layout).expect("plain Web audit");
+        assert!(plain.get("spec_audit").is_none());
+    }
 }
