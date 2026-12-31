@@ -1434,7 +1434,7 @@ fn measure_all_layouts_in_process(
         let block = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
             .and_then(Value::as_str);
-        return crate::scene_ir::query_layouts_paged(
+        let page = crate::scene_ir::query_layouts_paged(
             path,
             &layout_names,
             auto_rotate,
@@ -1449,7 +1449,10 @@ fn measure_all_layouts_in_process(
             limit,
             |_| Ok(bbox),
         )
-        .map_err(crate::CadError::from);
+        .map_err(crate::CadError::from)?;
+        // Same document-wide native block fields as CLI `measure --layout all --instances`.
+        let body = crate::command_dispatch::with_measure_blocks(path, None, page)?;
+        return serde_json::to_value(body).map_err(|e| crate::CadError::runtime(e.to_string()));
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
     let include_vertices = !opts

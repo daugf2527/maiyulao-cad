@@ -16,9 +16,9 @@ def test_hostile_processes():
     assert libprobes.validate_crafted(rows) == 0
 
 
-def _cli(verb, path, *args):
+def _cli(verb, path, *args, layout="Model"):
     output = subprocess.check_output(
-        [common.cad_bin(), verb, path, "--layout", "Model", *args, "--json"], timeout=90, text=True
+        [common.cad_bin(), verb, path, "--layout", layout, *args, "--json"], timeout=90, text=True
     )
     value = json.loads(output)
     assert common.valid_payload(verb, value)
@@ -129,6 +129,57 @@ def test_native_blocks_match_across_interfaces(tmp_path):
     assert _mcp("query", path, instances=True)["dynamic_blocks"] == blocks
     assert cadpeek.query(path, layout="Model", instances=True)["dynamic_blocks"] == blocks
     assert "dynamic_blocks" not in _mcp("query", path, limit=1)
+
+
+def _eval_all_instances(path, **options):
+    """`measure` with layout=all + instances through cad_eval: MCP subprocess, then PyO3."""
+    from pathlib import Path
+
+    import cadpeek
+
+    target = Path(path).resolve()
+    args = {"layout": "all", "instances": True, **options}
+    code = f"return cad.measure({json.dumps(target.name)}, {json.dumps(args)});"
+    return (
+        _mcp("measure", path, **args),
+        cadpeek.cad_eval(code, workspace=str(target.parent))["result"],
+    )
+
+
+def test_native_blocks_all_layout_instances_match_cli(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    import ezdxf
+
+    # Dynamic block variants: CLI is the reference for cad_eval (MCP) and Python.
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    cli = _cli("measure", title, "--instances", layout="all")
+    assert cli["multi_layout"] is True and cli["dynamic_bom_variants"]
+    for result in _eval_all_instances(title):
+        assert result["multi_layout"] is True
+        assert result["dynamic_bom_variants"] == cli["dynamic_bom_variants"]
+        assert result["overlapping_block_duplicates_count"] == cli["overlapping_block_duplicates_count"]
+        assert result["instances"] == cli["instances"]
+        assert (result["total"], result["returned"]) == (cli["total"], cli["returned"])
+
+    # Overlapping duplicates are counted once for the whole document, as in the CLI,
+    # even when the instance page itself is narrowed by bbox; no variants are invented.
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    marks = tmp_path / "marks.dxf"
+    doc.saveas(marks)
+    for bbox, total in [(None, 3), ((480, 180, 520, 220), 1)]:
+        flags = ["--bbox", ",".join(map(str, bbox))] if bbox else []
+        opts = {"bbox": list(bbox)} if bbox else {}
+        cli = _cli("measure", marks, "--instances", *flags, layout="all")
+        for result in (cli, *_eval_all_instances(marks, **opts)):
+            assert result["total"] == total
+            assert result["overlapping_block_duplicates_count"] == 1
+            assert "dynamic_bom_variants" not in result
 
 
 def test_source_identity_three_interfaces(tmp_path):
