@@ -3092,7 +3092,7 @@ fn hash_entity_local_content(
     max_sub_inserts: &mut usize,
     incomplete: &mut bool,
 ) -> u64 {
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize_coord(v, q_step);
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     hash_str(&mut h, dxftype_name(e));
     hash_str(&mut h, eff_layer);
@@ -3391,7 +3391,7 @@ fn compute_block_hash_rec(
     item_hashes.sort_unstable();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let bp = cad_kernel::block_base_point(doc, block_name);
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize_coord(v, q_step);
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
@@ -3456,6 +3456,13 @@ fn probe_diff_scale_ctx(
     ))
 }
 
+/// The one quantisation rule for diff hash coordinates: `v` snapped to the `1 / q_step` grid.
+/// Point and offset quantisers share it so a change of strategy cannot reach only one of them.
+#[inline]
+fn quantize_coord(v: f64, q_step: f64) -> i64 {
+    (v * q_step).round() as i64
+}
+
 /// Quantised ATTRIB offsets in the diff comparison frame: the linear part of the UCS de-rotation
 /// followed by the alignment similarity (the same frame `apply_r` maps points into), without
 /// their translation, so an offset is unaffected by where the drawing sits.
@@ -3470,7 +3477,7 @@ fn att_offset_quantizer(
             None => (dx, dy),
         };
         let (x, y) = align.map_or((rx, ry), |sim| sim.apply_vec(rx, ry));
-        ((x * q_step).round() as i64, (y * q_step).round() as i64)
+        (quantize_coord(x, q_step), quantize_coord(y, q_step))
     }
 }
 
@@ -3524,7 +3531,7 @@ fn extract_diff_entities_aligned(
         }
     };
 
-    let q = |v: f64| (v * q_step).round() as i64;
+    let q = |v: f64| quantize_coord(v, q_step);
     let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
     for &e in &ents {
         if !entity_is_visible(e, &layer_states) {
@@ -5816,6 +5823,62 @@ mod tests {
             out.unchanged
         );
         assert_eq!(out.unchanged, 0);
+    }
+
+    /// Issue #1502: ATTRIB offsets must land in the same frame as the points `apply_r` maps,
+    /// minus the translation, for every UCS / alignment combination.
+    #[test]
+    fn att_offset_quantizer_matches_point_differences_in_the_comparison_frame() {
+        let (sin_u, cos_u) = (-30.0_f64).to_radians().sin_cos();
+        let (sin_r, cos_r) = 20.0_f64.to_radians().sin_cos();
+        let rotate_scale =
+            Similarity2D::from_ab_t(2.0 * cos_r, 2.0 * sin_r, 8500.0, -12_345_678.9)
+                .expect("valid similarity");
+        let shrink = Similarity2D::from_ab_t(0.5 * cos_r, -0.5 * sin_r, -3.25, 7.5)
+            .expect("valid similarity");
+        let q_step = 1000.0;
+        // (insert point, attribute anchor): near the origin and at survey-sized coordinates.
+        let samples = [
+            ((100.0, 100.0), (110.0, 120.0)),
+            ((-40.5, 7.25), (-70.5, -12.75)),
+            ((12_345_678.9, -9_876_543.2), (12_345_712.3, -9_876_498.7)),
+        ];
+        for ucs in [None, Some((cos_u, sin_u))] {
+            for align in [None, Some(rotate_scale), Some(shrink)] {
+                let frame = |x: f64, y: f64| {
+                    let (rx, ry) = ucs.map_or((x, y), |(c, s)| rot_xy(x, y, c, s));
+                    align.map_or((rx, ry), |sim| sim.apply_pt(rx, ry))
+                };
+                let q_att = att_offset_quantizer(ucs, align, q_step);
+                for (o, p) in samples {
+                    let label = format!("ucs={ucs:?} align={align:?} o={o:?} p={p:?}");
+                    let (d0, d1) = (p.0 - o.0, p.1 - o.1);
+                    if let Some(sim) = align {
+                        let (pa, pb) = sim.apply_pt(p.0, p.1);
+                        let (oa, ob) = sim.apply_pt(o.0, o.1);
+                        let (va, vb) = sim.apply_vec(d0, d1);
+                        assert!(
+                            (pa - oa - va).abs() < 1e-6 && (pb - ob - vb).abs() < 1e-6,
+                            "apply_pt(p) - apply_pt(o) != apply_vec(p - o): {label}"
+                        );
+                    }
+                    let (fp, fo) = (frame(p.0, p.1), frame(o.0, o.1));
+                    let want = ((fp.0 - fo.0) * q_step, (fp.1 - fo.1) * q_step);
+                    let (qx, qy) = q_att(d0, d1);
+                    // Rounding is the only allowed difference: at most half a grid step.
+                    assert!(
+                        (qx as f64 - want.0).abs() <= 0.5 + 1e-6
+                            && (qy as f64 - want.1).abs() <= 0.5 + 1e-6,
+                        "offset ({qx}, {qy}) vs frame difference {want:?}: {label}"
+                    );
+                }
+            }
+        }
+        // Without UCS or alignment the offset quantiser is the plain point quantiser.
+        let plain = att_offset_quantizer(None, None, q_step);
+        let expected = (quantize_coord(10.0004, q_step), quantize_coord(-20.0006, q_step));
+        assert_eq!(expected, (10_000, -20_001));
+        assert_eq!(plain(10.0004, -20.0006), expected);
     }
 
     #[test]
