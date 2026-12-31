@@ -2604,6 +2604,58 @@ mod bounds_3d_tests {
         ));
     }
 
+    /// Paper-space viewport culling keeps a nested insert on an off layer whose children sit on
+    /// visible layers (#1452), while a frozen layer still hides the whole reference.
+    #[test]
+    fn viewport_cull_keeps_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Line;
+        use acadrust::tables::Layer;
+        for frozen in [false, true] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && !frozen;
+                layer.flags.frozen = name == "INNER" && frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 300.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let mut mark = BlockRecord::new("MARK");
+            mark.entity_handles.push(doc.add_entity(EntityType::Line(line)).expect("add line"));
+            doc.block_records.add(mark).expect("add MARK");
+            let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+            inner.common.layer = "INNER".to_owned();
+            let mut parent = BlockRecord::new("PARENT");
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            doc.block_records.add(parent).expect("add PARENT");
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let top = EntityType::Insert(top);
+
+            let layer_states = cad_kernel::expander::build_layer_states(&doc);
+            let idx = ModelBBoxIndex::build(&doc, &layer_states, "");
+            let label = format!("frozen={frozen}");
+            let parent_bounds = idx.block_info("PARENT").map(|info| info.0);
+            if frozen {
+                assert!(matches!(parent_bounds, Some(ConservativeBounds::Empty)), "{label}");
+            } else {
+                assert!(
+                    matches!(parent_bounds, Some(ConservativeBounds::Finite([x0, y0, x1, y1]))
+                        if x0 <= 2000.0 && y0 <= 0.0 && x1 >= 2900.0 && y1 >= 300.0),
+                    "{label}: {parent_bounds:?}"
+                );
+            }
+            let visit = |cull: &PaperSpaceCullBoxes| {
+                idx.should_visit_under(&doc, &top, &Mat4::IDENTITY, "", cull)
+            };
+            // A viewport over the grandchild line only, and one away from the whole reference.
+            let over_line = PaperSpaceCullBoxes::single([2500.0, 100.0, 2600.0, 200.0]);
+            let elsewhere = PaperSpaceCullBoxes::single([-500.0, -500.0, -100.0, -100.0]);
+            assert_eq!(visit(&over_line), !frozen, "{label}");
+            assert!(!visit(&elsewhere), "{label}");
+        }
+    }
+
     #[test]
     fn wide_polyline2d_default_width_expands_conservative_bounds_for_visit() {
         let mut doc = CadDocument::new();

@@ -1498,16 +1498,6 @@ pub fn effective_xref_layer_states(
     merged
 }
 
-// Layer zero / empty layer inherits the already-visible INSERT layer inside a block definition
-// via canonical `cad_kernel::effective_child_layer`.
-pub fn child_visible_with_layers(
-    doc: &CadDocument,
-    common: &acadrust::entities::EntityCommon,
-    layer_states: Option<&HashMap<String, LayerState>>,
-) -> bool {
-    block_child_layer_effect(doc, common, false, layer_states, false).is_some()
-}
-
 /// What its layer does to a child of a block under the AutoCAD rule that
 /// `drawing::session::layer_effect_for_extents` also applies: `None` when nothing of it shows (it
 /// is invisible, an insert on a frozen layer, or a leaf on a hidden layer), else whether layer
@@ -3384,8 +3374,43 @@ mod leaf_bbox_tests {
         // Without a layer table the document's own layer flags decide the same way.
         assert_eq!(block_child_layer_effect(&doc, &common("INNER"), true, None, false), Some(true));
         assert_eq!(block_child_layer_effect(&frozen, &common("INNER"), true, None, false), None);
-        assert!(!child_visible_with_layers(&doc, &common("INNER"), Some(&ls)));
-        assert!(child_visible_with_layers(&doc, &common("0"), Some(&ls)));
+    }
+
+    /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
+    /// visible layer votes, its layer-0 text inherits the off layer and does not, and a frozen
+    /// layer hides the whole reference.
+    #[test]
+    fn detect_ucs_counts_visible_text_inside_inserts_on_off_layers_1452() {
+        use acadrust::entities::{Insert, Text};
+        use acadrust::tables::Layer;
+        let ucs = |inner_off: bool, inner_frozen: bool| {
+            let mut doc = CadDocument::new();
+            let a = 30_f64.to_radians();
+            doc.header.model_space_ucs_x_axis = Vector3::new(a.cos(), a.sin(), 0.0);
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && inner_off;
+                layer.flags.frozen = name == "INNER" && inner_frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            // Three ON texts along the UCS, outvoted by four layer-0 texts at 0 deg when shown.
+            let texts = [("ON", a), ("ON", a), ("ON", a), ("0", 0.0), ("0", 0.0), ("0", 0.0), ("0", 0.0)];
+            let mut notes = BlockRecord::new("NOTES");
+            for (i, (layer, rotation)) in texts.into_iter().enumerate() {
+                let mut t = Text::with_value("A", Vector3::new(i as f64 * 10.0, 0.0, 0.0)).with_height(1.0);
+                t.rotation = rotation;
+                t.common.layer = layer.to_owned();
+                notes.entity_handles.push(doc.add_entity(EntityType::Text(t)).expect("add text"));
+            }
+            doc.block_records.add(notes).expect("add NOTES");
+            let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));
+            ins.common.layer = "INNER".to_owned();
+            let ins = EntityType::Insert(ins);
+            detect_ucs_deg(&doc, "Model", &[&ins], &build_layer_states(&doc))
+        };
+        assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");
+        assert_eq!(ucs(false, false), 0.0, "visible: the layer-0 texts outvote the UCS");
+        assert_eq!(ucs(false, true), 0.0, "frozen: no text votes");
     }
 
     #[test]
