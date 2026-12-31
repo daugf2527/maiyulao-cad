@@ -548,10 +548,22 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     root.landing_distance = 2.;
     root.lines = vec![line];
     ml.context.leader_roots = vec![root];
-    assert!(block_content_placement(&doc, &ml).is_ok());
+    let placed_at = block_content_placement(&doc, &ml).expect("placed");
 
+    // A zero-length group 11 is not an issue: like every OCS entity it takes the DXF
+    // default extrusion +Z (cad_kernel::transform::ocs_normal_is_defined), so the block
+    // is placed and drawn exactly as with an explicit +Z normal.
+    let mut zero = ml.clone();
+    zero.context.block_content_normal = Vector3::ZERO;
+    assert_eq!(block_content_placement(&doc, &zero), Ok(placed_at));
+    assert_eq!(
+        labels_and_lines(&draw(&doc, zero, false)),
+        labels_and_lines(&draw(&doc, ml.clone(), false))
+    );
+
+    // A non-finite group 11 names no direction at all: the block has no placement.
     let mut flat = ml.clone();
-    flat.context.block_content_normal = Vector3::ZERO;
+    flat.context.block_content_normal = Vector3::new(f64::NAN, 0., 1.);
     let mut missing = ml.clone();
     missing.context.block_content_handle = Some(doc.allocate_handle());
     missing.block_content_handle = None;
