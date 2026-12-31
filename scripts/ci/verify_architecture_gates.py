@@ -44,6 +44,7 @@ and `#[cfg(test)]` modules), compiled release binary size, and Python shim limit
    14. `[P2-WASM-PORTABLE-VM]` (#783): `cad-vm` and its browser probe use no std API that
        compiles for wasm32-unknown-unknown but panics or returns Unsupported at run time
        (`std::time::{Instant,SystemTime}`, `std::thread`, `std::fs`, `std::process`, `std::net`, `rayon`).
+   15. `[P2-SHADOW-PARSER-FULL]` (#1370): direct CAD/PDF parser dependencies are restricted to existing consumers.
 """
 from __future__ import annotations
 
@@ -51,6 +52,7 @@ import argparse
 import os
 import re
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -530,8 +532,75 @@ def check_area_paths(source: Path, scene_source: Path = SCENE_IR_SRC_ROOT) -> li
     return errors
 
 
+# Keep exceptions bound to the existing consumers, not a package name a new crate can reuse.
+_ACADRUST_CONSUMERS = {
+    f"rust/crates/{name}/Cargo.toml"
+    for name in (
+        "cad-enablers", "cad-kernel", "cad-render-assets", "cad-runtime", "cad-scene-ir",
+        "cad-shx", "cad-sidecar", "cad-standards", "cad-vm",
+    )
+}
+
+
+def _direct_dependencies(manifest: dict, workspace_deps: dict) -> Iterator[tuple[str, str]]:
+    scopes = [("", manifest)]
+    scopes.extend((f"target.{cfg}.", table) for cfg, table in manifest.get("target", {}).items())
+    for prefix, scope in scopes:
+        for section, deps in scope.items():
+            if section.replace("_", "-") not in {"dependencies", "build-dependencies", "dev-dependencies"}:
+                continue
+            for alias, spec in deps.items():
+                if isinstance(spec, dict) and spec.get("workspace") is True:
+                    spec = workspace_deps.get(alias)
+                package = spec.get("package", alias) if isinstance(spec, dict) else alias
+                yield f"{prefix}{section}.{alias}", package
+
+
+def check_shadow_parser_dependencies(repo_root: Path = REPO) -> list[str]:
+    """Check direct Cargo declarations without resolving the graph or running build scripts."""
+    tag = "[P2-SHADOW-PARSER-FULL]"
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError:
+            return [f"{tag} run P2 with Python 3.11+ or install tomli on Python 3.10"]
+
+    main = "rust/cadpeek_rs/Cargo.toml"
+    errors = []
+    manifests = {}
+    for directory, dirs, files in os.walk(repo_root / "rust"):
+        dirs[:] = sorted(d for d in dirs if d not in {"target", ".git"})
+        if "Cargo.toml" not in files:
+            continue
+        path = Path(directory) / "Cargo.toml"
+        rel = path.relative_to(repo_root).as_posix()
+        try:
+            manifests[rel] = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, tomllib.TOMLDecodeError) as exc:
+            errors.append(f"{tag} {rel}: {exc}")
+
+    # A workspace entry is a shared definition, not a dependency until a member opts in.
+    workspace_deps = manifests.get(main, {}).get("workspace", {}).get("dependencies", {})
+    for rel, manifest in manifests.items():
+        if rel == main:
+            continue  # The main crate owns PDF import and the native CAD entry points.
+        for location, package in _direct_dependencies(manifest, workspace_deps):
+            name = package.replace("_", "-")
+            if name == "acadrust" and rel in _ACADRUST_CONSUMERS:
+                continue
+            if name in {"acadrust", "hayro", "lopdf"} or name.startswith("hayro-"):
+                errors.append(
+                    f"{tag} {rel} [{location}] must not depend directly on `{package}`; "
+                    "use the shared CAD/PDF entry points"
+                )
+    return errors
+
+
 def check_p2(notices: list[str] | None = None) -> list[str]:
     errors = check_area_paths(SRC_ROOT, SCENE_IR_SRC_ROOT)
+    errors.extend(check_shadow_parser_dependencies())
     kernel_toml = KERNEL_CRATE_ROOT / "Cargo.toml"
     if not kernel_toml.is_file():
         errors.append("[P2-KERNEL] rust/crates/cad-kernel/Cargo.toml does not exist")
