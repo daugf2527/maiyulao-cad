@@ -679,6 +679,25 @@ pub(crate) fn filter_overhanging_gridlines(
     kept
 }
 
+/// Whether `os` is a collinear backing stroke of the wall end at `pt` (outward unit direction
+/// `out_dir`): both of its endpoints lie on that wall's carrier line and none runs past `pt`.
+///
+/// Such a stroke is the same wall drawn twice (an un-OVERKILLed copy, a PDF double stroke) and
+/// adds no junction at `pt`. A stroke that continues past `pt`, meets it at an angle, or is too
+/// short to carry a direction (`<= 2 * tol`) is a real junction and is not exempt.
+fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) -> bool {
+    if (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]) <= tol * 2.0 {
+        return false;
+    }
+    [os.a, os.b].iter().all(|q| {
+        let rx = q[0] - pt[0];
+        let ry = q[1] - pt[1];
+        let along = rx * out_dir[0] + ry * out_dir[1];
+        let across = (rx * out_dir[1] - ry * out_dir[0]).abs();
+        across <= tol && along <= tol
+    })
+}
+
 /// Insert doorway bridges across free endpoints of single-line architectural walls
 /// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
 pub(crate) fn single_line_door_bridges(
@@ -711,6 +730,8 @@ pub(crate) fn single_line_door_bridges(
     );
 
     // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
+    // Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
+    // junction, so a doorway jamb drawn twice keeps its free end (#1374).
     let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
@@ -734,6 +755,7 @@ pub(crate) fn single_line_door_bridges(
                 }
                 let os = &cand_segs[oi];
                 dist_pt_seg(pt, os.a, os.b) <= sl_snap
+                    && !is_collinear_backing(pt, out_dir, os, sl_snap)
             });
             if !touches_other {
                 free_ends.push((si, pt, out_dir));
@@ -742,6 +764,37 @@ pub(crate) fn single_line_door_bridges(
     }
     if free_ends.is_empty() {
         return;
+    }
+    // The copies of one doubled wall now all report the same free end: keep the first one, so a
+    // jamb yields one free end and the extra copy cannot pair or ray-cast a second bridge.
+    if free_ends.len() > 1 {
+        let fe_tree = RTree::bulk_load(
+            free_ends
+                .iter()
+                .enumerate()
+                .map(|(k, &(_, pt, _))| GeomWithData::new(pt, k))
+                .collect::<Vec<_>>(),
+        );
+        let mut keep = vec![true; free_ends.len()];
+        for (k, &(sk, pk, _)) in free_ends.iter().enumerate() {
+            let env = AABB::from_corners(
+                [pk[0] - sl_snap, pk[1] - sl_snap],
+                [pk[0] + sl_snap, pk[1] + sl_snap],
+            );
+            let shadowed = fe_tree.locate_in_envelope_intersecting(env).any(|nb| {
+                let j = nb.data;
+                let (sj, pj, dj) = free_ends[j];
+                j < k
+                    && keep[j]
+                    && sj != sk
+                    && is_collinear_backing(pj, dj, &cand_segs[sk], sl_snap)
+            });
+            if shadowed {
+                keep[k] = false;
+            }
+        }
+        let mut keep_it = keep.into_iter();
+        free_ends.retain(|_| keep_it.next().unwrap_or(true));
     }
 
     free_ends.sort_by(|a, b| {
