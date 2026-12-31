@@ -233,7 +233,9 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
         }
         EntityType::Polyline2D(pl) => {
             crate::curves::viewport_bulge_poly(
-                pl.vertices.iter().map(|v| ([v.location.x, v.location.y], v.bulge)),
+                cad_kernel::entity_geom::polyline::polyline2d_curve(pl)
+                    .iter()
+                    .map(|v| ([v.location.x, v.location.y], v.bulge)),
                 pl.flags.is_closed(), pl.elevation, pl.normal,
             )
         }
@@ -277,8 +279,7 @@ pub fn extract_viewport_clip_polygon(doc: &CadDocument, vp: &Viewport) -> Option
             .filter(|v| v.location.x.is_finite() && v.location.y.is_finite())
             .map(|v| [v.location.x, v.location.y])
             .collect(),
-        EntityType::Polyline3D(pl) => pl
-            .vertices
+        EntityType::Polyline3D(pl) => cad_kernel::entity_geom::polyline::polyline3d_curve(pl)
             .iter()
             .filter(|v| v.position.x.is_finite() && v.position.y.is_finite())
             .map(|v| [v.position.x, v.position.y])
