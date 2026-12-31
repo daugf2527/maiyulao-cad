@@ -64,6 +64,53 @@ mod tests {
     }
 
     #[test]
+    fn room_label_lines_keep_abbreviated_and_wrapped_names() {
+        use super::super::room_label_candidate;
+        for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
+            for (label, name) in [
+                ("CONFERENCE\nROOM", "CONFERENCE\nROOM"),
+                ("MECHANICAL\nROOM\nHRWD FLOOR", "MECHANICAL\nROOM"),
+                ("UTILITY\nROOM\nVCT FLOOR", "UTILITY\nROOM"),
+                ("BATH\nROOMS", "BATH\nROOMS"),
+                ("ELEVATOR\nHRWD FLOOR", "ELEVATOR"),
+                ("CONF.\nHRWD FLOOR", "CONF."),
+                ("STAIRS\nHRWD FLOOR", "STAIRS"),
+                ("MASTER\nBEDROOM\nHRWD FLOOR", "BEDROOM"),
+                ("ROOM\n101", "ROOM"),
+            ] {
+                assert_eq!(room_label_candidate(label, usage), (name, 100), "{label}");
+            }
+            for note in [
+                "NORTH ELEVATION\nSCALE 1:100",
+                "CONFIDENTIAL\nSPECIFICATION CODE 1234",
+                "MECHANISM\nSPECIFICATION CODE 1234",
+                "SEE A-501\nROOM",
+            ] {
+                assert!(room_label_candidate(note, usage).1 < 0, "{note}");
+            }
+        }
+    }
+
+    #[test]
+    fn long_single_line_references_are_not_room_names_or_wall_evidence() {
+        use super::super::room_label_candidate;
+        for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
+            for note in [
+                "SEE ENLARGED PLAN FOR TOILET",
+                "Refer to enlarged plan for toilet",
+                "FOR FINISHES, SEE TYP. TOILET",
+                "REFER ENLARGED PLANS FOR STAIRS",
+            ] {
+                assert!(note.chars().count() > 24, "{note}");
+                assert!(room_label_candidate(note, usage).1 < 0, "{note}");
+            }
+            for label in ["MECHANICAL EQUIPMENT ROOM", "MECHANICAL EQUIPMENT ROOMS"] {
+                assert_eq!(room_label_candidate(label, usage), (label, 100));
+            }
+        }
+    }
+
+    #[test]
     fn room_name_distinguishes_annotations_from_similar_names() -> Result<(), String> {
         let pack = RulePack::from_toml_str(include_str!("../../../../examples/room-labels.toml"))?;
         let rules = pack
