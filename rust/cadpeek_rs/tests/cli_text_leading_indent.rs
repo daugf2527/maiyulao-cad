@@ -15,6 +15,10 @@ const CJK_PLAIN: &str = "1.本工程设计标高±0.000";
 const ASCII_INDENTED: &str = "    2.Concrete grade C30";
 const ASCII_PLAIN: &str = "2.Concrete grade C30";
 const RIGHT_INDENTED: &str = "\u{3000}\u{3000}R";
+/// `annotate` refuses to author whitespace-only text (it would draw nothing), but a drawing from
+/// another CAD can still carry one, so the fixture writes a placeholder and swaps the stored value.
+const WHITESPACE_ONLY: &str = "\u{3000} \u{3000}";
+const WHITESPACE_PLACEHOLDER: &str = "WhitespaceOnlyPlaceholder";
 
 fn run(args: &[&str]) -> Vec<u8> {
     let out = hermetic_cmd().args(args).output().expect("run CLI");
@@ -33,12 +37,28 @@ fn drawing(dir: &std::path::Path) -> std::path::PathBuf {
         text([0.0, 30.0], ASCII_PLAIN),
         right(RIGHT_INDENTED),
         right("R"),
-        text([0.0, 60.0], "\u{3000} \u{3000}"),
+        text([0.0, 60.0], WHITESPACE_PLACEHOLDER),
         text([0.0, 70.0], "Tail\u{3000} "),
     ]);
     std::fs::write(&spec, json!({"units": "mm", "entities": entities}).to_string()).unwrap();
     run(&["annotate", "--create", path_str(&spec), "-o", path_str(&cad)]);
+    let dxf = std::fs::read_to_string(&cad).unwrap();
+    let stored = format!("\n{WHITESPACE_PLACEHOLDER}\n");
+    assert_eq!(dxf.matches(&stored).count(), 1, "the placeholder is stored once as a TEXT value");
+    std::fs::write(&cad, dxf.replace(&stored, &format!("\n{WHITESPACE_ONLY}\n"))).unwrap();
     cad
+}
+
+#[test]
+fn annotate_refuses_to_author_whitespace_only_text() {
+    let dir = hermetic_tempdir();
+    let (spec, cad) = (dir.path().join("in.json"), dir.path().join("blank.dxf"));
+    let entities = json!([{"type": "text", "at": [0.0, 0.0], "value": WHITESPACE_ONLY, "height": H}]);
+    std::fs::write(&spec, json!({"units": "mm", "entities": entities}).to_string()).unwrap();
+    let out = hermetic_cmd().args(["annotate", "--create", path_str(&spec), "-o", path_str(&cad)]).output().unwrap();
+    assert!(!out.status.success(), "whitespace-only text is refused");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("text requires 1..255 printable"));
+    assert!(!cad.exists());
 }
 
 fn bbox_of<'a>(entities: &'a [Value], text: &str) -> [f64; 4] {
