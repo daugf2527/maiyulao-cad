@@ -199,8 +199,15 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_line: Option<Box<str>>,
     name_score: i32,
     xy: [f64; 2],
+}
+
+impl RoomText {
+    fn name(&self) -> &str {
+        self.name_line.as_deref().unwrap_or(&self.text)
+    }
 }
 
 fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
@@ -272,17 +279,86 @@ fn is_room_name_candidate(s: &str) -> i32 {
     room_label_score(s, LabelUse::Name(None))
 }
 
+#[derive(Clone, Copy)]
 enum LabelUse<'a> {
     Name(Option<&'a cad_plugin_api::RoomLabelRules>),
     PlanEvidence,
 }
 
+const EN_ROOM_WORDS: &[&str] = &[
+    "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
+    "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
+    "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
+];
+
+fn is_room_word(token: &str) -> bool {
+    EN_ROOM_WORDS.iter().any(|word| token.eq_ignore_ascii_case(word))
+}
+
+// Keep the decoded entity in labels. A strong line can name the room without
+// admitting arbitrary fragments of a long note via the short-label fallback.
+fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
+    let text = s.trim();
+    if text.contains('\n') {
+        if let LabelUse::Name(Some(rules)) = usage {
+            match rules.name_preference(text) {
+                Some(false) => return (text, -5),
+                Some(true) if text.chars().count() <= 24 => return (text, 100),
+                _ => {}
+            }
+        }
+        // First match wins ties. Project choices take precedence over built-in words.
+        let mut first = None;
+        let mut excluded = false;
+        for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            let preference = match usage {
+                LabelUse::Name(Some(rules)) => rules.name_preference(line),
+                _ => None,
+            };
+            if preference == Some(false) {
+                excluded = true;
+                continue;
+            }
+            // Splitting a long note must not promote embedded words like ROOM in MUSHROOM.
+            if preference.is_none() && line.is_ascii()
+                && !line.split(|c: char| !c.is_ascii_alphanumeric()).any(is_room_word)
+            {
+                continue;
+            }
+            let score = room_label_score(line, usage);
+            if score == 100 {
+                if preference == Some(true) {
+                    return (line, score);
+                }
+                first.get_or_insert((line, score));
+            }
+        }
+        if let Some(candidate) = first {
+            return candidate;
+        }
+        if excluded {
+            return (text, -5);
+        }
+    }
+    (text, room_label_score(text, usage))
+}
+
 // A level or finish can support single-line room detection without
-// becoming the name of the room. Keep the original geometric gate.
+// becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     let t = s.trim();
-    if t.is_empty() || t.chars().count() > 24 {
+    if t.is_empty() {
         return -10;
+    }
+    if t.chars().count() > 24 {
+        // Long labels need a complete terminal room word, not a substring
+        // such as ROOM in MUSHROOM or a keyword inside a sentence.
+        let terminal = t.split_whitespace().next_back().unwrap_or_default();
+        if t.contains('\n') || crate::domain_lexicons_disabled()
+            || !is_room_word(terminal)
+        {
+            return -10;
+        }
     }
     // Project rules are explicit, so they run before the built-in shape heuristics
     // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
@@ -343,12 +419,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
-        let en_keys = [
-            "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
-            "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
-            "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
-        ];
-        if en_keys.iter().any(|k| up.contains(k)) {
+        if EN_ROOM_WORDS.iter().any(|k| up.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
@@ -1391,7 +1462,7 @@ fn bind_room_texts_in_poly(
         inside.push((rt, sc, dist));
     }
     inside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
-    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.text.clone());
+    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.name().to_owned());
     let mut labels = Vec::new();
     let mut seen = HashSet::new();
     for (rt, _, _) in &inside {
@@ -2138,8 +2209,9 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    let name_score = room_label_score(txt, LabelUse::Name(rules));
-                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
+                    let (name, name_score) = room_label_candidate(txt, LabelUse::Name(rules));
+                    let name_line = (name != txt).then(|| Box::from(name));
+                    room_texts.push(RoomText { text: txt.to_string(), name_line, name_score, xy });
                 }
             }
             continue;
@@ -2985,7 +3057,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
+                    .any(|rt| room_label_candidate(&rt.text, LabelUse::PlanEvidence).1 > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -4493,14 +4565,14 @@ fn extract_rooms_on_layers_with_budget(
         // Distance to a single component cannot resolve competing names for a compound face.
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
             if canonical_polygons.len() > 1 && inside_texts.iter()
-                .any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
+                .any(|other| other.1 == best.1 && other.0.name() != best.0.name())
             {
                 ambiguous_groups += 1;
                 crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
                     "components" => kr.net.polygons.len(), "area" => kr.net_area);
                 None
             } else {
-                Some(best.0.text.clone())
+                Some(best.0.name().to_owned())
             }
         });
         let mut labels: Vec<String> = Vec::new();
@@ -5499,6 +5571,27 @@ mod tests {
             let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
             assert_eq!(room.name, None, "{note}");
         }
+    }
+
+    #[test]
+    fn room_label_lines_keep_the_original_annotation_and_area() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        let note = MText::with_value(
+            r"MASTER\PBEDROOM\PHRWD FLOOR", Vector3::new(2000., 3000., 0.),
+        ).with_height(250.);
+        doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "labels.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name.as_deref(), Some("BEDROOM"));
+        assert_eq!(rooms[0].labels, ["MASTER\nBEDROOM\nHRWD FLOOR"]);
+        assert_eq!(rooms[0].area_m2, Some(30.));
     }
 
     #[test]
