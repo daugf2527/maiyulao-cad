@@ -481,13 +481,15 @@ return [
     let got = eval_cad_script(script, &opts)
         .map(|out| out["result"].clone())
         .expect("measure with saved unit");
+    // Script results cross the JS boundary, which has a single number type: an
+    // integral area comes back as a JSON integer, so the exact value is `24`.
     assert_eq!(
         got,
         json!([
-            [24.0, "conflicted", false, true, true],
-            [24.0, "conflicted", false, true],
+            [24, "conflicted", false, true, true],
+            [24, "conflicted", false, true],
             [true, true, "number", "context_verified", false],
-            [24.0, "context_verified", false]
+            [24, "context_verified", false]
         ])
     );
 }
