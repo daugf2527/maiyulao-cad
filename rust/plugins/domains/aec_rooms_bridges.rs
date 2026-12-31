@@ -743,23 +743,40 @@ pub(crate) fn single_line_door_bridges(
         }
         let ux = dx / len;
         let uy = dy / len;
+        let first_end = free_ends.len();
+        let mut backed = false;
         for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
             let env = AABB::from_corners(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
                 [pt[0] + sl_snap, pt[1] + sl_snap],
             );
-            let touches_other = sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
+            let mut touches_other = false;
+            for nb in sl_tree.locate_in_envelope_intersecting(env) {
                 let oi = nb.data;
                 if oi == si {
-                    return false;
+                    continue;
                 }
                 let os = &cand_segs[oi];
-                dist_pt_seg(pt, os.a, os.b) <= sl_snap
-                    && !is_collinear_backing(pt, out_dir, os, sl_snap)
-            });
+                if dist_pt_seg(pt, os.a, os.b) > sl_snap {
+                    continue;
+                }
+                if is_collinear_backing(pt, out_dir, os, sl_snap) {
+                    backed = true;
+                } else {
+                    touches_other = true;
+                    break;
+                }
+            }
             if !touches_other {
                 free_ends.push((si, pt, out_dir));
             }
+        }
+        // The exemption above only frees ends that a copy used to block. A copied stroke left
+        // dangling at both ends and shorter than the narrowest doorway is a floating mark (a
+        // symbol cross drawn twice), not a wall: as on `main`, where its copies blocked each
+        // other, it contributes no free end, so its tips cannot ray-cast corner bridges.
+        if backed && len < g_min && free_ends.len() == first_end + 2 {
+            free_ends.truncate(first_end);
         }
     }
     if free_ends.is_empty() {
@@ -948,6 +965,203 @@ pub(crate) fn single_line_door_bridges(
                 used[idx] = true;
                 out_bridges.push((pa, hit));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SNAP: f64 = 10.0;
+    const G_MIN: f64 = 500.0;
+    const G_MAX: f64 = 2000.0;
+    const COS_FACE: f64 = 0.98;
+
+    fn seg(a: [f64; 2], b: [f64; 2]) -> RawSeg {
+        RawSeg {
+            scene_row: None,
+            a,
+            b,
+            layer: "WALL".into(),
+            handle_hex: "L".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        }
+    }
+
+    /// Rigid motion: rotate by `deg` about the origin, then move far from it.
+    fn rigid(deg: f64, off: [f64; 2]) -> impl Fn([f64; 2]) -> [f64; 2] {
+        let (s, c) = deg.to_radians().sin_cos();
+        move |p: [f64; 2]| [p[0] * c - p[1] * s + off[0], p[0] * s + p[1] * c + off[1]]
+    }
+
+    const MOTIONS: [(f64, [f64; 2]); 4] = [
+        (0.0, [0.0, 0.0]),
+        (33.3, [-2.5e6, 4.0e6]),
+        (137.0, [1.0e7, -1.0e7]),
+        (271.3, [3.0e6, 3.0e6]),
+    ];
+
+    type Line = ([f64; 2], [f64; 2]);
+
+    fn bridges(lines: &[Line], deg: f64, off: [f64; 2]) -> Vec<Line> {
+        let t = rigid(deg, off);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        let mut out = Vec::new();
+        single_line_door_bridges(&segs, &idx, SNAP, G_MIN, G_MAX, COS_FACE, &mut out);
+        out
+    }
+
+    const HALL: [([f64; 2], [f64; 2]); 4] = [
+        ([0.0, 0.0], [10000.0, 0.0]),
+        ([10000.0, 0.0], [10000.0, 8000.0]),
+        ([10000.0, 8000.0], [0.0, 8000.0]),
+        ([0.0, 8000.0], [0.0, 0.0]),
+    ];
+
+    fn hall_with_cross(half: f64, copies: usize) -> Vec<([f64; 2], [f64; 2])> {
+        let mut lines = HALL.to_vec();
+        for _ in 0..copies {
+            lines.push(([2000.0 - half, 2000.0], [2000.0 + half, 2000.0]));
+            lines.push(([2000.0, 2000.0 - half], [2000.0, 2000.0 + half]));
+        }
+        lines
+    }
+
+    #[test]
+    fn repeated_floating_cross_shorter_than_a_doorway_casts_no_bridge() {
+        // A 300 mm symbol cross drawn 2 or 3 times in place: each stroke dangles at both ends and
+        // is shorter than `g_min`, so its copies are no wall evidence and must not ray-cast the
+        // corner bridges that would carve a 2 m x 2 m phantom room out of the hall.
+        for (deg, off) in MOTIONS {
+            for copies in [2, 3] {
+                let out = bridges(&hall_with_cross(150.0, copies), deg, off);
+                assert!(out.is_empty(), "deg={deg} copies={copies} bridges={out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn repeating_a_doorway_long_free_stroke_changes_nothing() {
+        // Strokes at least a doorway long stay walls: two or three copies bridge exactly like one.
+        for (deg, off) in MOTIONS {
+            for half in [300.0, 1000.0] {
+                let single = bridges(&hall_with_cross(half, 1), deg, off).len();
+                for copies in [2, 3] {
+                    let n = bridges(&hall_with_cross(half, copies), deg, off).len();
+                    assert_eq!(n, single, "deg={deg} half={half} copies={copies}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_short_jamb_stub_tied_to_a_wall_keeps_its_doorway() {
+        // A 400 mm (< `g_min`) jamb stub hanging from a cross wall, drawn twice: one end is tied to
+        // the wall, so it is a real jamb and the 900 mm doorway below it is still bridged once.
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let base = vec![
+                ([0.0, 0.0], [0.0, 2000.0]),
+                ([-1000.0, 3300.0], [1000.0, 3300.0]),
+                ([0.0, 2900.0], [0.0, 3300.0]),
+            ];
+            for copies in [1, 2, 3] {
+                let mut lines = base.clone();
+                for _ in 1..copies {
+                    lines.push(([0.0, 3300.0], [0.0, 2900.0]));
+                }
+                let out = bridges(&lines, deg, off);
+                assert_eq!(out.len(), 1, "deg={deg} copies={copies} bridges={out:?}");
+                let (p, q) = out[0];
+                let (lo, hi) = (t([0.0, 2000.0]), t([0.0, 2900.0]));
+                let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-6;
+                assert!(
+                    (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
+                    "deg={deg} copies={copies} bridges={out:?}"
+                );
+            }
+        }
+    }
+
+    fn two_rooms(extra: &[([f64; 2], [f64; 2])]) -> Vec<([f64; 2], [f64; 2])> {
+        let mut lines = vec![
+            ([0.0, 0.0], [10000.0, 0.0]),
+            ([10000.0, 0.0], [10000.0, 5000.0]),
+            ([10000.0, 5000.0], [0.0, 5000.0]),
+            ([0.0, 5000.0], [0.0, 0.0]),
+            ([5000.0, 0.0], [5000.0, 2000.0]),
+            ([5000.0, 2900.0], [5000.0, 5000.0]),
+        ];
+        lines.extend_from_slice(extra);
+        lines
+    }
+
+    #[test]
+    fn repeated_jamb_copies_bridge_the_doorway_once_under_rigid_motion() {
+        let cases: [&[([f64; 2], [f64; 2])]; 6] = [
+            &[],
+            &[([5000.0, 2000.0], [5000.0, 1000.0])],
+            &[([5000.0, 0.0], [5000.0, 2000.0])],
+            // Short-and-full: a 50 mm copy at the jamb plus a full copy.
+            &[([5000.0, 1950.0], [5000.0, 2000.0]), ([5000.0, 0.0], [5000.0, 2000.0])],
+            &[([5000.0, 1000.0], [5000.0, 2000.0]), ([5000.0, 2900.0], [5000.0, 4000.0])],
+            // Many: both jambs, one of them copied twice in opposite directions.
+            &[
+                ([5000.0, 5000.0], [5000.0, 2900.0]),
+                ([5000.0, 0.0], [5000.0, 2000.0]),
+                ([5000.0, 2000.0], [5000.0, 0.0]),
+            ],
+        ];
+        for (deg, off) in MOTIONS {
+            for extra in cases {
+                let out = bridges(&two_rooms(extra), deg, off);
+                assert_eq!(out.len(), 1, "deg={deg} extra={extra:?} bridges={out:?}");
+                let (p, q) = out[0];
+                let w = (q[0] - p[0]).hypot(q[1] - p[1]);
+                assert!((w - 900.0).abs() < 1e-6, "deg={deg} extra={extra:?} width={w}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stroke_that_is_not_a_backing_copy_still_closes_or_blocks_the_jamb() {
+        for (deg, off) in MOTIONS {
+            // Closing the doorway, running past the jamb, or branching off it down to the outer
+            // wall: each is a real junction at the jamb, so no doorway is left to bridge.
+            for extra in [
+                ([5000.0, 2000.0], [5000.0, 2900.0]),
+                ([5000.0, 1000.0], [5000.0, 2500.0]),
+                ([5000.0, 2000.0], [4000.0, 0.0]),
+            ] {
+                let out = bridges(&two_rooms(&[extra]), deg, off);
+                assert!(out.is_empty(), "deg={deg} extra={extra:?} bridges={out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn collinear_backing_is_rigid_motion_invariant_far_from_the_origin() {
+        for (deg, off) in MOTIONS {
+            let t = rigid(deg, off);
+            let (foot, jamb) = (t([5000.0, 0.0]), t([5000.0, 2000.0]));
+            let (dx, dy) = (jamb[0] - foot[0], jamb[1] - foot[1]);
+            let len = dx.hypot(dy);
+            let out = [dx / len, dy / len];
+            let backs =
+                |a: [f64; 2], b: [f64; 2]| is_collinear_backing(jamb, out, &seg(t(a), t(b)), SNAP);
+            assert!(backs([5000.0, 1000.0], [5000.0, 2000.0]), "{deg}");
+            assert!(backs([5000.0, 2000.0], [5000.0, 0.0]), "{deg}");
+            assert!(backs([5000.0, -500.0], [5000.0, 1950.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [5000.0, 2900.0]), "{deg}");
+            assert!(!backs([5000.0, 1000.0], [5000.0, 2500.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [4000.0, 2000.0]), "{deg}");
+            assert!(!backs([5000.0, 2000.0], [4500.0, 1000.0]), "{deg}");
         }
     }
 }
