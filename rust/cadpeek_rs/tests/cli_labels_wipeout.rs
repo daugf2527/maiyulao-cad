@@ -2,7 +2,7 @@
 
 use _rust_core::svg_labels::{export_labels_json, SvgLabelOpts};
 use acadrust::{
-    entities::{Insert, Text, Wipeout},
+    entities::{Insert, MText, Text, Viewport, Wipeout},
     tables::BlockRecord,
     CadDocument, DxfWriter, EntityType, Vector2, Vector3,
 };
@@ -80,5 +80,68 @@ fn wipeout_filters_individual_occurrences_in_both_label_exports() {
         assert_eq!(only.labels[i].text, "OLD");
         assert_eq!(only.labels[i].world_xy, [x, 0.]);
         assert_eq!(png["labels"][i]["world_xy"][0], x);
+    }
+}
+
+#[test]
+fn only_visible_runs_count_toward_multiline_label_occlusion() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("lines.dxf");
+    let output = dir.path().join("labels.json");
+    for (y, masks, expected) in [
+        // Only the first line intersects the viewport.
+        (12., vec![(3., 20.)], 0),
+        // The second and third lines remain visible.
+        (100., vec![(86., 110.)], 1),
+        // Each line is covered, with unmasked gaps between lines.
+        (100., vec![(88., 107.), (54., 74.), (21., 41.)], 0),
+    ] {
+        let mut doc = CadDocument::new();
+        doc.add_layout("Sheet").unwrap();
+        let mut vp = Viewport::new();
+        vp.id = 2;
+        vp.dxf_status = Some(2);
+        vp.center = Vector3::new(120., 200., 0.);
+        vp.width = 150.;
+        vp.height = 180.;
+        vp.view_center = Vector3::ZERO;
+        vp.view_target = Vector3::new(75., 90., 0.);
+        vp.view_direction = Vector3::UNIT_Z;
+        vp.view_height = 180.;
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Sheet")
+            .unwrap();
+
+        let mut note = MText::new();
+        note.value = r"FIRST\PSECOND\PTHIRD".into();
+        note.insertion_point = Vector3::new(30., y, 0.);
+        note.height = 5.;
+        note.rectangle_width = 100.;
+        note.line_spacing_factor = 4.;
+        doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        for (lo, hi) in masks {
+            let ring =
+                [(15., lo), (130., lo), (130., hi), (15., hi)].map(|(x, y)| Vector2::new(x, y));
+            doc.add_entity(EntityType::Wipeout(Wipeout::polygonal(&ring, 0.)))
+                .unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&input).unwrap();
+        let result = export_labels_json(&SvgLabelOpts {
+            path: input.to_str().unwrap(),
+            out_json_path: output.to_str().unwrap(),
+            layout: "Sheet",
+            auto_rotate: false,
+            bbox_override: Some((0., 0., 400., 400.)),
+            rendered_width: 1200,
+            rendered_height: 1200,
+            rendered_bbox: [0., 0., 400., 400.],
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(result.labels.len(), expected, "anchor y={y}");
+        if expected == 1 {
+            assert_eq!(result.labels[0].text, "FIRST\nSECOND\nTHIRD");
+        }
     }
 }

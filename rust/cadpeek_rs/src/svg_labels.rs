@@ -546,24 +546,12 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
-    fn build_item(
+    fn clipped_screen_box(
         &self,
-        cand: LabelCandidate<'_>,
+        screen_box: (f64, f64, f64, f64),
+        clip_id: Option<u32>,
         clipper: &LabelClipper<'_>,
-    ) -> Option<PixelLabelItem> {
-        let LabelCandidate {
-            text,
-            etype,
-            layer,
-            handle,
-            anchor_world,
-            screen_box,
-            height_world,
-            clip_id,
-        } = cand;
-        if text.is_empty() {
-            return None;
-        }
+    ) -> Option<[f64; 4]> {
         let (raw_x0, raw_y0, raw_x1, raw_y1) = screen_box;
         if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
             return None;
@@ -585,6 +573,30 @@ impl<'a> LabelMeasurer<'a> {
         if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
             return None;
         }
+        Some([px0, py0, px1, py1])
+    }
+
+    fn build_item(
+        &self,
+        cand: LabelCandidate<'_>,
+        clipper: &LabelClipper<'_>,
+    ) -> Option<PixelLabelItem> {
+        let LabelCandidate {
+            text,
+            etype,
+            layer,
+            handle,
+            anchor_world,
+            screen_box,
+            height_world,
+            clip_id,
+        } = cand;
+        if text.is_empty() {
+            return None;
+        }
+        let [px0, py0, px1, py1] = self.clipped_screen_box(screen_box, clip_id, clipper)?;
+        let wf = self.vp.width as f64;
+        let hf = self.vp.height as f64;
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
         let h_px = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT).clamp(3.0, 112.0);
@@ -817,6 +829,18 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
     })
 }
 
+struct PendingGroup {
+    text: String,
+    etype: &'static str,
+    layer: String,
+    handle: Option<String>,
+    anchor_world: [f64; 2],
+    height_world: f64,
+    clip_id: Option<u32>,
+    visible_runs: Vec<[f64; 4]>,
+    box_acc: (f64, f64, f64, f64),
+}
+
 pub(crate) fn export_labels_from_scene_opts(
     opts: LabelSceneExportOpts<'_>,
 ) -> Result<LabelsExportOutcome, String> {
@@ -836,17 +860,6 @@ pub(crate) fn export_labels_from_scene_opts(
         font,
         glyph_metrics_cache: HashMap::with_capacity(256),
     };
-
-    struct PendingGroup {
-        text: String,
-        etype: &'static str,
-        layer: String,
-        handle: Option<String>,
-        anchor_world: [f64; 2],
-        height_world: f64,
-        clip_id: Option<u32>,
-        box_acc: (f64, f64, f64, f64),
-    }
 
     let clipper = LabelClipper::new(&vp, &ir.clips);
     let mut raw_items = wipeout::DrawnLabels::new(ir);
@@ -870,7 +883,7 @@ pub(crate) fn export_labels_from_scene_opts(
                     },
                     &clipper,
                 ) {
-                    out.push(item, g.clip_id);
+                    out.push(item, g.clip_id, &g.visible_runs);
                 }
             }
         }
@@ -903,7 +916,7 @@ pub(crate) fn export_labels_from_scene_opts(
             continue;
         }
 
-        if active_group.as_ref().map(|(gid, _)| *gid) != *label_group {
+        if active_group.as_ref().is_some_and(|(gid, g)| Some(*gid) != *label_group || g.clip_id != *clip_id) {
             flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
@@ -936,8 +949,18 @@ pub(crate) fn export_labels_from_scene_opts(
                         height_world: *height_world,
                         clip_id: *clip_id,
                         box_acc: sb,
+                        visible_runs: Vec::new(),
                     },
                 ));
+            }
+            // Inter-line whitespace and runs outside the viewport aren't visible ink.
+            if raw_items.needs_coverage(*clip_id) {
+                if let (Some((_, g)), Some(bbox)) = (
+                    active_group.as_mut(),
+                    measurer.clipped_screen_box(sb, *clip_id, &clipper),
+                ) {
+                    g.visible_runs.push(bbox);
+                }
             }
         } else if let Some(item) = measurer.build_item(
             LabelCandidate {
@@ -952,7 +975,7 @@ pub(crate) fn export_labels_from_scene_opts(
             },
             &clipper,
         ) {
-            raw_items.push(item, *clip_id);
+            raw_items.push(item, *clip_id, &[]);
         }
     }
     flush_group(active_group.take(), &measurer, &mut raw_items);

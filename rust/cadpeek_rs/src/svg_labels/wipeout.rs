@@ -8,7 +8,7 @@ use std::collections::HashMap;
 struct Scope {
     remaining: usize,
     events: Vec<SceneEntity>,
-    indices: Vec<usize>,
+    labels: Vec<(usize, std::ops::Range<usize>)>,
 }
 
 pub(super) struct DrawnLabels {
@@ -32,16 +32,33 @@ impl DrawnLabels {
         }
     }
 
-    pub(super) fn push(&mut self, item: PixelLabelItem, clip_id: Option<u32>) {
+    pub(super) fn needs_coverage(&self, clip_id: Option<u32>) -> bool {
+        self.scopes.get(&clip_id).is_some_and(|s| s.remaining > 0)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        item: PixelLabelItem,
+        clip_id: Option<u32>,
+        visible_runs: &[[f64; 4]],
+    ) {
         // No secondary scene for ordinary drawings or labels above the last mask.
         if let Some(scope) = self.scopes.get_mut(&clip_id).filter(|s| s.remaining > 0) {
-            scope.indices.push(self.items.len());
-            scope.events.push(SceneEntity {
-                bbox: item.pixel_bbox,
+            let boxes = if visible_runs.is_empty() {
+                std::slice::from_ref(&item.pixel_bbox)
+            } else {
+                visible_runs
+            };
+            let start = scope.events.len();
+            scope.events.extend(boxes.iter().map(|&bbox| SceneEntity {
+                bbox,
                 // Only the presence of text is needed by the scene coverage test.
                 text: Some(String::new()),
                 ..Default::default()
-            });
+            }));
+            scope
+                .labels
+                .push((self.items.len(), start..scope.events.len()));
         }
         self.items.push(item);
     }
@@ -51,7 +68,7 @@ impl DrawnLabels {
             return;
         };
         scope.remaining = scope.remaining.saturating_sub(1);
-        if scope.indices.is_empty() {
+        if scope.labels.is_empty() {
             return;
         }
         let points: Vec<[f64; 2]> = polygon
@@ -77,9 +94,9 @@ impl DrawnLabels {
             if apply_wipeout_occlusion(&mut scope.events) == 0 {
                 continue;
             }
-            let labels = scope.events.iter().filter(|e| e.text.is_some());
-            for (index, label) in scope.indices.into_iter().zip(labels) {
-                hidden[index] = label.occluded_by_wipeout;
+            // A partially visible group still exports its complete text and original bounds.
+            for (index, runs) in scope.labels {
+                hidden[index] = scope.events[runs].iter().all(|run| run.occluded_by_wipeout);
             }
         }
         let mut flags = hidden.into_iter();
