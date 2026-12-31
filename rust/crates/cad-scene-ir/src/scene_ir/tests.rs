@@ -662,6 +662,12 @@ fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
     let page = list_block_instances_in_scene(&scene, None, None, None, 0);
     assert!(page.degraded);
     assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    // Every raw reason must reach a registered code, or degraded_hints reports it as unclassified.
+    use cad_plugin_api::reason_codes::{classify, ReasonCode};
+    for reason in &page.degraded_reasons {
+        assert_ne!(classify(reason), ReasonCode::Unclassified, "{reason}");
+    }
+    assert_eq!(classify("duplicate_attrib_tags(1)"), ReasonCode::DuplicateAttribTags);
     let wire = serde_json::to_value(&page).unwrap();
     let inst = &wire["instances"][0];
     assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
