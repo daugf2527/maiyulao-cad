@@ -1930,14 +1930,15 @@ pub fn expand_insert_boxes_rec(
             }
             let be_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
-            if !crate::doc_loader::get_ascii_ci(layer_states, be_ly)
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-            {
-                continue;
-            }
+            let be_ls = crate::doc_loader::get_ascii_ci(layer_states, be_ly);
             match be {
                 other if cad_kernel::is_insert(other) => {
+                    // Only a frozen layer hides a nested reference whole. On a layer that is off it
+                    // still draws its contents on their own visible layers, as the scene walker does;
+                    // its layer-0 content inherits the OFF layer and is dropped leaf by leaf below.
+                    if be_ls.is_some_and(cad_kernel::expander::layer_blocks_container) {
+                        continue;
+                    }
                     let Some(sub) = cad_kernel::as_insert(other) else {
                         continue;
                     };
@@ -1957,6 +1958,7 @@ pub fn expand_insert_boxes_rec(
                     );
                 }
                 EntityType::AttributeDefinition(_) => {}
+                _ if !be_ls.map(|ls| ls.visible).unwrap_or(true) => {}
                 _ => {
                     if let Some((bx0, by0, bx1, by1)) = estimated_bounds(leaf.leaf(doc, be)) {
                         let corners = [(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)];

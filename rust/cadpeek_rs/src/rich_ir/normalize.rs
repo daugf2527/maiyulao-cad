@@ -420,11 +420,10 @@ impl<'a> PreparedLayout<'a> {
                         xref_names_lower: &xref_names_lower,
                         rot: Rotation2D { do_rot, cos_a, sin_a },
                         shown: Some(&shown),
+                        decode: &decode_ctx,
                     },
-                    &ordered_ents,
-                    &mut boxes,
-                    &mut box_is_text,
-                );
+                    &ordered_ents, &mut boxes, &mut box_is_text,
+                )?;
             }
         }
 
@@ -636,6 +635,9 @@ struct BboxScanCtx<'a> {
     rot: Rotation2D,
     /// Measures the leaves whose extent the drawing does not store, such as attached PDF pages.
     shown: Option<crate::geometry_core::ShownBounds<'a>>,
+    /// The decoding the layout walk framed the drawing with, so a box measured again here is the
+    /// box the walk produced.
+    decode: &'a crate::decode_ctx::DocDecodeCtx,
 }
 
 #[derive(Clone, Copy)]
@@ -651,7 +653,7 @@ fn expand_sparse_inserts_into_boxes(
     ents: &[&EntityType],
     boxes: &mut Vec<(f64, f64, f64, f64)>,
     box_is_text: &mut Vec<bool>,
-) {
+) -> Result<(), crate::CadError> {
     let BboxScanCtx {
         doc,
         layer_states,
@@ -660,26 +662,38 @@ fn expand_sparse_inserts_into_boxes(
         xref_names_lower,
         rot: Rotation2D { do_rot, cos_a, sin_a },
         shown,
+        decode,
     } = *ctx;
-    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
+    let leaf = crate::geometry_core::BlockLeafBounds { decode, shown };
+    let mut off = crate::drawing::session::OffInsertBounds::new(doc, decode, layer_states);
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
-        // OFF references already have a leaf-filtered box, never a definition box to replace.
-        if !entity_is_visible(e, layer_states) {
+        // A frozen or invisible reference draws nothing. One on an OFF layer still draws its
+        // contents on their own visible layers, so it is split into leaves like a visible one.
+        if crate::doc_loader::entity_blocks_container(e, layer_states) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
             if xref_names_lower.contains(&ins.block_name.to_ascii_lowercase()) {
                 continue;
             }
-            if !crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
-                .is_some_and(|mat| mat.is_identity()) {
+            let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &scale)
+                .filter(|mat| mat.is_identity()) else {
                 continue;
-            }
+            };
             if xclip_index.get(ins).is_none() {
+                // The layout walk framed an OFF reference by its drawn contents and counted it
+                // only when they have a box; that box is the one its leaves replace.
+                let off_box = if entity_is_visible(e, layer_states) {
+                    None
+                } else {
+                    let Some(b) = off.bounds(e, anno, do_rot.then_some((cos_a, sin_a)))? else {
+                        continue;
+                    };
+                    Some(b)
+                };
                 let before = expanded.len();
                 crate::geometry_core::expand_insert_boxes_rec(
                     doc,
@@ -696,9 +710,9 @@ fn expand_sparse_inserts_into_boxes(
                     &mut expanded,
                 );
                 if expanded.len() > before {
-                    replaced.extend(entity_bbox_rotated_indexed(
+                    replaced.extend(off_box.or_else(|| entity_bbox_rotated_indexed(
                         doc, e, blk_bboxes, Some(xclip_index), cos_a, sin_a, do_rot,
-                    ));
+                    )));
                 }
             }
         }
@@ -716,6 +730,7 @@ fn expand_sparse_inserts_into_boxes(
         box_is_text.resize(box_is_text.len() + expanded.len(), false);
         boxes.extend(expanded);
     }
+    Ok(())
 }
 
 /// Maximum absolute width (world/local units) if this `LWPOLYLINE` uses the filled
@@ -1057,6 +1072,8 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     };
     append_ps_viewport_boxes(is_ps, &ps_viewports, boxes, box_is_text);
     if visible_entities <= 4 {
+        // The layout walk framed the drawing with the decoding of its own folder.
+        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
         expand_sparse_inserts_into_boxes(
             &BboxScanCtx {
                 doc,
@@ -1066,11 +1083,12 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
                 xref_names_lower: &xref_names_lower,
                 rot,
                 shown: (!underlay_pages.is_empty()).then_some(&shown),
+                decode: &decode,
             },
             ents,
             boxes,
             box_is_text,
-        );
+        )?;
     }
 
     let mut res_opt = compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text));

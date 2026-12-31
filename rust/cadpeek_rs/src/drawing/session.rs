@@ -624,6 +624,33 @@ impl<'a> OffInsertBounds<'a> {
     }
 }
 
+/// Box of a top-level entity `e` of a layout in the frame turned by `rotation` (its cosine and
+/// sine), as the layout walk frames it: placed by its annotative matrix, and a block reference on
+/// an OFF layer by the contents it still draws. `None` when it draws nothing or has no box. Every
+/// frame turned upright for a rotated layout takes its boxes from here, so all hold the same rows.
+pub(crate) fn rotated_layout_entity_bbox(
+    off: &mut OffInsertBounds<'_>,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    xclip_index: &XClipIndex,
+    anno_scale: &str,
+    (cos_a, sin_a): (f64, f64),
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    let hidden = !crate::doc_loader::entity_is_visible(e, off.layers);
+    if hidden && !cad_kernel::is_insert(e) {
+        return Ok(None);
+    }
+    let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(off.doc, e, anno_scale) else {
+        return Ok(None);
+    };
+    if hidden {
+        return off.bounds(e, anno, Some((cos_a, sin_a)));
+    }
+    Ok(cad_scene_ir::geometry_core::annotated_entity_bbox(
+        off.doc, e, blk_bboxes, xclip_index, &anno, cos_a, sin_a, true,
+    )?)
+}
+
 fn paper_viewport_bounds(doc: &CadDocument, vp: &acadrust::entities::Viewport) -> Option<[f64; 4]> {
     if let Some(clip) = cad_scene_ir::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
         return cad_kernel::geom2d::bbox_from_points(&clip);
@@ -2113,5 +2140,39 @@ mod tests {
         // every path; a budget above the real walk frames it.
         assert_eq!(off_reference_bounds_within(&doc, &[refs[0], refs[0]], 1_000), [None, None]);
         assert_eq!(off_reference_bounds_within(&doc, &refs, 100_000), [line]);
+    }
+
+    /// The box `rotated_layout_entity_bbox` gives the reference `h` on `layer`, a quarter turn.
+    fn quarter_turned_box(doc: &mut CadDocument, h: Handle, layer: &str) -> Option<(f64, f64, f64, f64)> {
+        match doc.get_entity_mut(h) {
+            Some(EntityType::Insert(ins)) => ins.common.layer = layer.into(),
+            other => panic!("no block reference: {other:?}"),
+        }
+        let doc = &*doc;
+        let decode = DocDecodeCtx::from_doc(doc, None);
+        let layers = cad_kernel::expander::build_layer_states(doc);
+        let blk_bboxes = crate::compute_block_bboxes(doc, &layers);
+        let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let mut off = OffInsertBounds::new(doc, &decode, &layers);
+        let e = doc.get_entity(h).unwrap();
+        rotated_layout_entity_bbox(&mut off, e, &blk_bboxes, &build_xclip_index(doc), &anno_scale, (0.0, 1.0)).unwrap()
+    }
+
+    #[test]
+    fn rotated_layout_boxes_frame_an_off_reference_by_what_it_draws() {
+        // B holds a short line on a visible layer and a long one on layer 0, which takes the
+        // layer of the reference.
+        let shown = json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [10.0, 5.0]});
+        let zero = json!({"type": "line", "layer": "0", "from": [0.0, 0.0], "to": [1000.0, 0.0]});
+        let (mut doc, refs) = off_reference_doc(vec![json!({"name": "B", "entities": [shown, zero]})], vec![insert_of("B")], &[]);
+        let mut frozen = Layer::new("FROZEN_REFS");
+        frozen.flags.frozen = true;
+        doc.layers.add(frozen).unwrap();
+        // A quarter turn takes (x, y) to (-y, x).
+        assert_eq!(quarter_turned_box(&mut doc, refs[0], "0"), Some((-5.0, 0.0, 0.0, 1000.0)));
+        // On an OFF layer the reference still draws the short line, and only that.
+        assert_eq!(quarter_turned_box(&mut doc, refs[0], "OFF_REFS"), Some((-5.0, 0.0, 0.0, 10.0)));
+        // On a frozen layer it draws nothing.
+        assert_eq!(quarter_turned_box(&mut doc, refs[0], "FROZEN_REFS"), None);
     }
 }

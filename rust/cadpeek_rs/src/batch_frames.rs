@@ -2340,19 +2340,20 @@ pub fn detect_frames_from_loaded(
             }
         }
         let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
+        // The rows of the frame `inspect` turned upright, boxed by the same rule.
+        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(path_str)));
+        let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let mut off = crate::drawing::session::OffInsertBounds::new(doc, &decode, &layer_states);
         for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
-                continue;
-            }
-            if let Some(eb) = crate::entity_bbox_rotated_indexed(
-                doc,
+            let bounds = crate::drawing::session::rotated_layout_entity_bbox(
+                &mut off,
                 e,
                 &blk_bboxes,
-                Some(&xclip_index),
-                cos_a,
-                sin_a,
-                true,
-            ) {
+                &xclip_index,
+                &anno_scale,
+                (cos_a, sin_a),
+            )?;
+            if let Some(eb) = bounds {
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();

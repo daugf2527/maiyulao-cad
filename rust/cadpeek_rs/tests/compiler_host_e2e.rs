@@ -355,6 +355,86 @@ fn inspect_and_render_self_referencing_block_on_off_layer() {
     }
 }
 
+/// A block CLUSTER of fourteen short lines and one far line, all on the visible layer ON. It is
+/// referenced from Model on the layer `top`, or with `nested` from a block OUTER, in which it
+/// sits on the layer `nested` and OUTER on `top`. With `with_line`, a short visible line joins it
+/// in Model. Layers OFF and FROZEN are off and frozen.
+fn write_sparse_cluster(path: &Path, top: &str, nested: Option<&str>, with_line: bool) {
+    use acadrust::{
+        entities::{Insert, Line},
+        tables::BlockRecord,
+        Handle,
+    };
+    fn add_block(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        block.block_entity_handle = doc.allocate_handle();
+        block.block_end_handle = doc.allocate_handle();
+        let handle = block.handle;
+        doc.block_records.add(block).expect("add block");
+        handle
+    }
+    let mut doc = CadDocument::new();
+    for name in ["ON", "OFF", "FROZEN"] {
+        let mut layer = Layer::new(name);
+        layer.flags.off = name == "OFF";
+        layer.flags.frozen = name == "FROZEN";
+        doc.layers.add(layer).expect("add layer");
+    }
+    let cluster = add_block(&mut doc, "CLUSTER");
+    let near = (0..14).map(|i| (2. * f64::from(i), 0.));
+    for (x, y) in near.chain([(10_000., 10_000.)]) {
+        let mut line = Line::from_points(Vector3::new(x, y, 0.), Vector3::new(x + 1., y + 1., 0.));
+        line.common.layer = "ON".to_owned();
+        line.common.owner_handle = cluster;
+        doc.add_entity(EntityType::Line(line)).expect("add cluster line");
+    }
+    let mut top_insert = Insert::new("CLUSTER", Vector3::new(0., 0., 0.));
+    if let Some(layer) = nested {
+        let outer = add_block(&mut doc, "OUTER");
+        let mut inner = Insert::new("CLUSTER", Vector3::new(0., 0., 0.));
+        inner.common.layer = layer.to_owned();
+        inner.common.owner_handle = outer;
+        doc.add_entity(EntityType::Insert(inner)).expect("add nested insert");
+        top_insert = Insert::new("OUTER", Vector3::new(0., 0., 0.));
+    }
+    top_insert.common.layer = top.to_owned();
+    doc.add_entity(EntityType::Insert(top_insert)).expect("add insert");
+    if with_line {
+        doc.add_entity(origin_line((10., 10.), "ON")).expect("add line");
+    }
+    acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
+}
+
+/// A drawing of one block reference is framed by the leaves of the block, so the far line is an
+/// outlier. That holds the same when the reference, or a reference nested in it, is on a layer
+/// that is off but still draws the lines on ON: the frame never stretches to the far line, and
+/// inspect and render agree. Only a frozen nested reference draws nothing.
+#[test]
+fn sparse_reference_frames_by_its_leaves_on_off_layers() {
+    let ws = temp_ws();
+    let cases = [
+        ("on", "ON", None),
+        ("off", "OFF", None),
+        ("nest_on", "ON", Some("ON")),
+        ("nest_off", "ON", Some("OFF")),
+        ("off_nest_off", "OFF", Some("OFF")),
+    ];
+    for (name, top, nested) in cases {
+        let file = format!("{name}.dxf");
+        write_sparse_cluster(&ws.path().join(&file), top, nested, false);
+        let (count, frame, _) = framed_strokes(ws.path(), &file);
+        assert_eq!(count, 1, "{name}");
+        assert_eq!(frame, [0., 0., 27., 1.], "{name}");
+        let extents = &run_framed(ws.path(), &["inspect", &file])["inspect"]["extents_bbox"];
+        assert_eq!(extents["xmax"].as_f64(), Some(10_001.), "{name}: the far line is still drawn");
+    }
+    write_sparse_cluster(&ws.path().join("nest_frozen.dxf"), "ON", Some("FROZEN"), true);
+    let (_, frame, strokes) = framed_strokes(ws.path(), "nest_frozen.dxf");
+    assert_eq!(frame, [0., 0., 10., 10.]);
+    assert_eq!(strokes.len(), 1, "{strokes:?}");
+}
+
 /// A line from the origin to `to` on `layer`.
 fn origin_line(to: (f64, f64), layer: &str) -> EntityType {
     let mut l = acadrust::entities::Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(to.0, to.1, 0.));

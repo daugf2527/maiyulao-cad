@@ -13,11 +13,8 @@ use crate::dimensions_scale::{
     rotate_text_item_copy, CalloutClusterItem, DesignNoteBlock, GridTableItem, NativeTableItem,
     TextRowItem, TitleBlockInfo, VerticalLabelItem,
 };
-use crate::doc_loader::entity_is_visible;
 use crate::fidelity_ext;
-use crate::geometry_core::{
-    annotated_entity_bbox, compute_smart_bbox_rs, is_finite_box, BBoxDict, TextItem,
-};
+use crate::geometry_core::{compute_smart_bbox_rs, is_finite_box, BBoxDict, TextItem};
 use crate::rot_xy;
 use crate::scene_ir;
 use crate::titleblock_tables::{
@@ -621,30 +618,14 @@ pub(crate) fn analyze_layout_semantics(
             Vec::with_capacity(input.visible_entities.min(65536));
         let mut off = crate::drawing::session::OffInsertBounds::new(ctx.doc, &ctx.decode_ctx, &ctx.layer_states);
         for &e in input.ents {
-            let hidden = !entity_is_visible(e, &ctx.layer_states);
-            if hidden && !cad_kernel::is_insert(e) {
-                continue;
-            }
-            // Every box is placed by its annotative matrix, as the layout walk places it.
-            let Some(anno) = super::eval_inspect_annotative_mat2d(ctx, e) else {
-                continue;
-            };
-            if hidden {
-                canon_boxes.extend(off.bounds(e, anno, Some((comb_rot.cos_a, comb_rot.sin_a)))?);
-                continue;
-            }
-            if let Some(eb) = annotated_entity_bbox(
-                ctx.doc,
+            canon_boxes.extend(crate::drawing::session::rotated_layout_entity_bbox(
+                &mut off,
                 e,
                 &ctx.blk_bboxes,
                 &ctx.xclip_index,
-                &anno,
-                comb_rot.cos_a,
-                comb_rot.sin_a,
-                true,
-            )? {
-                canon_boxes.push(eb);
-            }
+                &ctx.anno_active_scale_name,
+                (comb_rot.cos_a, comb_rot.sin_a),
+            )?);
         }
         let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
 
