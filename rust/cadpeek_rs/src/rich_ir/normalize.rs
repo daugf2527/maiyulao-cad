@@ -5334,79 +5334,29 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
-                let base_rot = tol.direction.y.atan2(tol.direction.x);
-                let cr = base_rot.cos();
-                let sr = base_rot.sin();
-                let rot =
-                    effective_text_rot_wcs(base_rot, acadrust::types::Vector3::UNIT_Z, &mat);
-                // Scale-adaptive FCF text height from $DIMTXT * $DIMSCALE (zero hardcoded mm clamp)
-                let text_h = crate::tolerance_text_height_world(self.doc);
-                if !gdt_rows.is_empty() {
-                    let box_h = text_h * 1.95;
-                    let ix = tol.insertion_point.x;
-                    let iy = tol.insertion_point.y;
+                let frame = crate::geometry_core::tolerance::Layout::new(
+                    tol, crate::geometry_core::TextSource { doc: self.doc, decode: &self.decode_ctx },
+                );
+                let rot = effective_text_rot_wcs(frame.rotation, acadrust::types::Vector3::UNIT_Z, &mat);
+                let text_h = frame.text_h;
+                if !frame.rows.is_empty() {
                     let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
-                        let gx = ix + lx * cr - ly * sr;
-                        let gy = iy + lx * sr + ly * cr;
+                        let (gx, gy) = frame.to_owner(lx, ly);
                         let (wx, wy) = mat.apply(gx, gy);
                         [wx, wy]
                     };
-                    for (ri, row) in gdt_rows.iter().enumerate() {
-                        let y_top = -(ri as f64) * box_h + 0.5 * box_h;
-                        let y_bot = y_top - box_h;
+                    for (ri, row) in frame.rows.iter().enumerate() {
+                        let layout = frame.row(ri, row);
+                        let (y_top, y_bot) = (layout.y_top, layout.y_bot);
                         let y_mid = 0.5 * (y_top + y_bot);
-
-                        let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
-                        cells.push(row.symbol.clone());
-                        let mut tol_str = String::new();
-                        if row.diameter_zone {
-                            tol_str.push('⌀');
-                        }
-                        if let Some(v) = row.tolerance_value {
-                            let s = format!("{v:.4}");
-                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                        } else if !row.raw_tolerance.is_empty() {
-                            tol_str.push_str(&row.raw_tolerance);
-                        }
-                        if let Some(ref mmod) = row.material_modifier {
-                            match mmod.as_str() {
-                                "MMC" => tol_str.push('Ⓜ'),
-                                "LMC" => tol_str.push('Ⓛ'),
-                                "RFS" => tol_str.push('Ⓢ'),
-                                "P" => tol_str.push('Ⓟ'),
-                                _ => {}
-                            }
-                        }
-                        cells.push(tol_str);
-                        for d in &row.datums {
-                            cells.push(d.clone());
-                        }
-
-                        // Compute cell widths: symbol box is square (~box_h), others sized to content
-                        let mut xs = Vec::with_capacity(cells.len() + 1);
-                        xs.push(0.0f64);
-                        for (ci, cell) in cells.iter().enumerate() {
-                            let w = if ci == 0 {
-                                box_h * 1.05
-                            } else {
-                                let cw = crate::estimate_cad_text_width(cell, text_h, 0.85)
-                                    .max(text_h * 0.5);
-                                (cw + text_h * 0.85).max(box_h * 0.95)
-                            };
-                            let prev = *xs.last().unwrap_or(&0.0);
-                            xs.push(prev + w);
-                        }
-                        let total_w = *xs.last().unwrap_or(&box_h);
+                        let cells = &layout.cells;
+                        let xs = &layout.xs;
 
                         // Outer rectangle + vertical compartment dividers
                         if !self.text_only {
-                            let p0 = local_to_world(0.0, y_bot);
-                            let p1 = local_to_world(total_w, y_bot);
-                            let p2 = local_to_world(total_w, y_top);
-                            let p3 = local_to_world(0.0, y_top);
+                            let corners = layout.corners().map(|(x, y)| local_to_world(x, y));
                             self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts: vec![p0, p1, p2, p3],
+                                pts: corners.to_vec(),
                                 closed: true,
                                 style: style_id,
                                 width_mul: 0.95,
@@ -5627,11 +5577,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
-                    let txt = self
-                        .decode_ctx
-                        .strip_tolerance(&tol.text)
-                        .replace("%%v", " | ")
-                        .replace("%%V", " | ");
+                    let txt = &frame.fallback;
                     if !txt.trim().is_empty() {
                         let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {

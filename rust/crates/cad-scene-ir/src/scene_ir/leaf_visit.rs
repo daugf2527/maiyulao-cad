@@ -684,14 +684,16 @@ impl<'a> BuildCtx<'a> {
         if !wx.is_finite() || !wy.is_finite() {
             return None;
         }
-        let h = (crate::tolerance_text_height_world(self.doc) * leaf.mat.scale_est()).max(1e-12);
-        let est_w = cad_kernel::estimate_cad_text_width(&txt, h, 0.85).max(h);
+        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let frame = crate::geometry_core::tolerance::Layout::new(tol, source);
+        let h = (frame.text_h * leaf.mat.scale_est()).max(1e-12);
         let rot_rad = effective_text_rotation_wcs_rad(
             &leaf.mat,
             acadrust::types::Vector3::UNIT_Z,
-            tol.direction.y.atan2(tol.direction.x),
+            frame.rotation,
         );
-        let bbox = [wx, wy - 0.5 * h, wx + est_w, wy + 0.5 * h];
+        let (x0, y0, x1, y1) = frame.bounds(|x, y| leaf.mat.apply(x, y))?;
+        let bbox = [x0, y0, x1, y1];
         let raw_text = (!tol.text.is_empty()).then(|| tol.text.as_str().into());
         self.push_entity(
             SceneEntity {
