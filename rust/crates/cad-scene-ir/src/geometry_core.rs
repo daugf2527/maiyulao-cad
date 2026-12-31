@@ -1273,6 +1273,7 @@ pub fn dimension_bounds_2d(
 }
 
 mod dimension_graphics;
+pub use dimension_graphics::{dimension_graphics_budget, DIMENSION_EXPANSION_LIMIT};
 
 /// A prefix cannot certify the extent of the whole dimension.
 fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::CadError> {

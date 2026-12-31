@@ -1,16 +1,22 @@
 //! Bounds for anonymous dimension graphics. Simple blocks retain the direct path.
 //! A block with INSERTs needs placement, inherited layers and array handling from SceneWalker.
+//! The renderer draws the same block with its own walker, so it asks
+//! [`dimension_graphics_budget`] first: both refuse the same drawings, neither truncates.
 use super::{
-    attrib_visual_corners_2d, build_layer_states, doc_style_primary_font,
+    attribute_corners_2d, build_layer_states, doc_style_primary_font,
     leaf_entity_bbox_mat4_scaled, mtext_visual_corners_2d_with_font, projected_line_endpoints,
     text_visual_corners_2d_with_font, EntityType, Handle, TextSource,
 };
 use crate::CadError;
 use acadrust::entities::Dimension;
+use acadrust::CadDocument;
 use cad_kernel::expander::{
     AttribVisit, DefaultWalkHooks, EntityVisit, SceneSink, SceneWalker, WalkControl, WalkOptions,
 };
 use cad_kernel::transform::Mat4;
+
+/// Why a dimension whose graphics cannot be expanded within the walk budget is refused.
+pub const DIMENSION_EXPANSION_LIMIT: &str = "DIMENSION block expansion budget exceeded";
 
 pub(super) fn collect(
     source: TextSource<'_>,
@@ -21,14 +27,56 @@ pub(super) fn collect(
 ) -> Result<(), CadError> {
     let doc = source.doc;
     let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, dim);
-    let entities = children.iter().filter_map(|&h| doc.get_entity(h));
-    if !entities.clone().any(cad_kernel::is_insert) {
+    if !has_insert(doc, children) {
+        let entities = children.iter().filter_map(|&h| doc.get_entity(h));
         for child in entities.filter(|e| !e.common().invisible) {
             collect_leaf(source, child, placement, push)?;
         }
         return Ok(());
     }
+    let mut sink = Bounds {
+        source,
+        push,
+        status: Ok(()),
+    };
+    let expanded = walk(doc, dim_entity, dim, placement, &mut sink);
+    sink.status?;
+    expanded
+}
 
+/// Whether the graphics of `dim` expand completely within the walk budget the bounds use.
+/// Only blocks with INSERTs are walked; a flat block has no expansion to exhaust.
+pub fn dimension_graphics_budget(
+    doc: &CadDocument,
+    dim_entity: &EntityType,
+    dim: &Dimension,
+) -> Result<(), CadError> {
+    let Some(block) = crate::explode::dimension_graphics_block(doc, dim.base().block_name.trim())
+    else {
+        return Ok(());
+    };
+    if !has_insert(doc, &block.entity_handles) {
+        return Ok(());
+    }
+    let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, dim);
+    walk(doc, dim_entity, dim, placement, &mut Expansion)
+}
+
+fn has_insert(doc: &CadDocument, children: &[Handle]) -> bool {
+    children
+        .iter()
+        .filter_map(|&h| doc.get_entity(h))
+        .any(cad_kernel::is_insert)
+}
+
+/// The one budget for dimension graphics: a prefix cannot stand for the whole dimension.
+fn walk<'a>(
+    doc: &'a CadDocument,
+    dim_entity: &EntityType,
+    dim: &Dimension,
+    placement: Mat4,
+    sink: &mut dyn SceneSink<'a>,
+) -> Result<(), CadError> {
     let layers = build_layer_states(doc);
     let cap = crate::doc_loader::walk_entity_cap();
     let mut walker = SceneWalker::new(WalkOptions {
@@ -37,11 +85,6 @@ pub(super) fn collect(
         ..WalkOptions::default()
     })
     .with_block_visit_budget(cap);
-    let mut sink = Bounds {
-        source,
-        push,
-        status: Ok(()),
-    };
     let outcome = walker.walk_block(
         doc,
         dim.base().block_name.trim(),
@@ -53,15 +96,21 @@ pub(super) fn collect(
         1,
         "DIMENSION",
         &mut DefaultWalkHooks,
-        &mut sink,
+        sink,
     );
-    sink.status?;
     if outcome.budget_exhausted {
-        return Err(CadError::resource_limit(
-            "DIMENSION block expansion budget exceeded",
-        ));
+        return Err(CadError::resource_limit(DIMENSION_EXPANSION_LIMIT));
     }
     Ok(())
+}
+
+/// Expansion only: the renderer measures nothing here.
+struct Expansion;
+
+impl<'a> SceneSink<'a> for Expansion {
+    fn on_entity(&mut self, _visit: &EntityVisit<'a, '_>) -> WalkControl {
+        WalkControl::Continue
+    }
 }
 
 struct Bounds<'doc, 'out> {
@@ -79,8 +128,10 @@ impl<'a> SceneSink<'a> for Bounds<'_, '_> {
         WalkControl::Continue
     }
 
+    /// Measured like every other placed ATTRIB (style font, then the shared layout), never by
+    /// a private estimate: the walker has already applied `$ATTMODE` and layer visibility.
     fn on_insert_attrib(&mut self, visit: &AttribVisit<'a, '_>) {
-        if let Some(corners) = attrib_visual_corners_2d(visit.attrib, self.source.decode) {
+        if let Some(corners) = attribute_corners_2d(visit.attrib, self.source) {
             for (cx, cy) in corners {
                 let (x, y) = visit.world_mat.apply_xy(cx, cy);
                 (self.push)(x, y);

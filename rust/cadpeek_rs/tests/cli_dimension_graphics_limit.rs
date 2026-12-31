@@ -205,3 +205,107 @@ fn dimension_symbols_follow_insert_layer_rules_in_both_bounds_and_strokes() {
         assert_eq!(actual, expected, "{layer}");
     }
 }
+
+/// One budget, one outcome: when the arrow array overruns the expansion budget, the
+/// bounds and every renderer refuse the drawing instead of framing or drawing a prefix.
+#[test]
+fn dimension_expansion_budget_refuses_bounds_and_every_render_alike() {
+    let dir = hermetic_tempdir();
+    let dxf = dir.path().join("budget.dxf");
+    DxfWriter::new(&dimension_layers("ON", false))
+        .write_to_file(&dxf)
+        .expect("DXF");
+    // The *D1 walk visits its LINE, the INSERT and two visible LINEs per array cell.
+    for (cap, fits) in [("64", true), ("4", false)] {
+        for (case, extra) in [
+            ("inspect", &[][..]),
+            ("svg", &["-o", "out.svg"][..]),
+            ("svg-window", &["-o", "window.svg", "--bbox", "-10,-10,2000,400"][..]),
+            ("png", &["-o", "out.png"][..]),
+            ("pdf", &["-o", "out.pdf"][..]),
+        ] {
+            let verb = if case == "inspect" { "inspect" } else { "render" };
+            let mut cmd = hermetic_cmd();
+            cmd.current_dir(dir.path())
+                .env("MAIYULAO_CAD_MAX_EXPANDED", cap)
+                .arg(verb)
+                .arg(&dxf)
+                .args(extra)
+                .arg("--json");
+            let output = cmd.output().expect(case);
+            if fits {
+                assert!(output.status.success(), "{case} cap {cap}: {output:?}");
+                continue;
+            }
+            assert!(!output.status.success(), "{case} drew or framed a prefix");
+            let data: Value = serde_json::from_slice(&output.stdout).expect("error JSON");
+            assert_eq!(data["error_code"], "RESOURCE_LIMIT", "{case}: {data}");
+            let message = data["message"].as_str().unwrap_or_default();
+            assert!(message.contains("DIMENSION"), "{case}: {message}");
+        }
+    }
+}
+
+fn tagged(in_dimension: bool, mode: i16) -> CadDocument {
+    use acadrust::entities::AttributeEntity;
+    let mut doc = drawing(1, false, true);
+    doc.header.attribute_visibility = mode;
+    let graphics = doc.block_records.get("*D1").expect("graphics").handle;
+    let mut tag = BlockRecord::new("TAG");
+    tag.handle = doc.allocate_handle();
+    tag.block_entity_handle = doc.allocate_handle();
+    tag.block_end_handle = doc.allocate_handle();
+    let owner = tag.handle;
+    doc.block_records.add(tag).expect("tag");
+    let mut mark = Line::from_coords(0., 0., 0., 5., 5., 0.);
+    mark.common.owner_handle = owner;
+    doc.add_entity(EntityType::Line(mark)).expect("mark");
+    let mut insert = Insert::new("TAG", Vector3::new(200., 0., 0.));
+    insert.common.handle = doc.allocate_handle();
+    if in_dimension {
+        insert.common.owner_handle = graphics;
+    }
+    let mut note = AttributeEntity::new("NOTE".into(), "A LONG DIMENSION NOTE".into());
+    note.common.handle = doc.allocate_handle();
+    note.common.owner_handle = insert.common.handle;
+    note.insertion_point = Vector3::new(200., 40., 0.);
+    note.height = 20.;
+    // Hidden by its flag: only `$ATTMODE` 2 shows it.
+    note.flags.invisible = true;
+    insert.attributes.push(note);
+    insert.seqend_handle = Some(doc.allocate_handle());
+    doc.add_entity(EntityType::Insert(insert)).expect("insert");
+    doc
+}
+
+/// An ATTRIB inside dimension graphics is measured like the same ATTRIB on a placed
+/// INSERT, and `$ATTMODE` decides in both places whether it frames the drawing.
+#[test]
+fn dimension_attributes_frame_like_placed_attributes_under_every_attmode() {
+    let dir = hermetic_tempdir();
+    for mode in 0..=2i16 {
+        let mut extents = Vec::new();
+        for in_dimension in [true, false] {
+            let dxf = dir.path().join(format!("tag-{mode}-{in_dimension}.dxf"));
+            DxfWriter::new(&tagged(in_dimension, mode))
+                .write_to_file(&dxf)
+                .expect("DXF");
+            let inspect = hermetic_cmd()
+                .arg("inspect")
+                .arg(&dxf)
+                .arg("--json")
+                .output()
+                .expect("inspect");
+            assert!(inspect.status.success(), "{inspect:?}");
+            let data: Value = serde_json::from_slice(&inspect.stdout).expect("inspect JSON");
+            extents.push(data["inspect"]["extents_bbox"].clone());
+        }
+        assert_eq!(extents[0], extents[1], "ATTMODE {mode}");
+        let xmax = extents[0]["xmax"].as_f64().expect("xmax");
+        if mode == 2 {
+            assert!(xmax > 300., "ATTMODE 2 must frame the note: {xmax}");
+        } else {
+            assert_eq!(xmax, 205., "ATTMODE {mode} framed a hidden note");
+        }
+    }
+}
