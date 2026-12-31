@@ -138,6 +138,9 @@ fn drawings_without_an_unwritten_link_are_not_copied() {
     // A value handle that names no FIELD links nothing.
     let (mut dangling, table_d, field_d) = legacy(DxfVersion::AC1021, true);
     dangling.objects.remove(&field_d);
+    let dangling_cell = &table_of(&dangling, table_d).rows[CELL.0].cells[CELL.1];
+    assert_eq!(dangling_cell.value_handle, Some(field_d), "the cell still names the lost FIELD");
+    assert_eq!(linked(&dangling, table_d), None, "a handle that names no FIELD links nothing");
     let (mut entity, table_e, _) = legacy(DxfVersion::AC1021, true);
     cell_mut(&mut entity, table_e).value_handle = Some(table_e);
     crate::memory_budget::with_test_limit(1, || {
