@@ -2137,7 +2137,16 @@ fn run_cli() -> Result<(), CadError> {
         cli.command,
         Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. }
     ) {
-        configure_global_rayon_pool()?;
+        // A Web server outlives requests. Close its initialization scope before serving.
+        let _startup = if matches!(cli.command, Commands::Web(_)) {
+            _rust_core::cad_trace::IdentityTrace::begin("web", "startup")
+        } else {
+            None
+        };
+        if let Err(err) = configure_global_rayon_pool() {
+            _rust_core::cad_trace::mark_outcome(false, "RUNTIME_ERROR");
+            return Err(err.into());
+        }
     }
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
@@ -2154,7 +2163,7 @@ fn run_cli() -> Result<(), CadError> {
         .map_err(|e| CadError::runtime(format!("Cannot open trace output: {e}")))?;
     // One identity.summary per CLI command (MCP emits per tools/call); re-parse only when tracing.
     let _identity_trace = if _rust_core::cad_trace::is_enabled()
-        && !matches!(cli.command, Commands::Mcp { .. })
+        && !matches!(cli.command, Commands::Mcp { .. } | Commands::Web(_))
     {
         let verb = <Cli as clap::CommandFactory>::command()
             .try_get_matches_from(&raw_args)

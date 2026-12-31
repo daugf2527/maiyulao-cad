@@ -283,7 +283,7 @@ fn serve_connection(
 }
 
 fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpResponse {
-    let (path, raw_query) = head.path_and_query();
+    let (path, _) = head.path_and_query();
     let is_api = is_api_path(path);
     let caller = CallerMeta {
         peer_ip: ctx.peer_addr.ip(),
@@ -305,6 +305,20 @@ fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpRespo
         );
     }
 
+    let trace = if is_api && cad_runtime::cad_trace::is_enabled() {
+        cad_runtime::cad_trace::IdentityTrace::begin("web", routes::trace_verb(path))
+    } else {
+        None
+    };
+    let response = dispatch_authorized(ctx, head, is_api);
+    if trace.is_some() && response.status >= 400 {
+        cad_runtime::cad_trace::mark_outcome(false, "HTTP_ERROR");
+    }
+    response
+}
+
+fn dispatch_authorized(ctx: &mut ConnCtx<'_>, head: &ParsedHead, is_api: bool) -> HttpResponse {
+    let (path, raw_query) = head.path_and_query();
     if is_api && head.method.eq_ignore_ascii_case("POST") && path == "/api/docs" {
         return handle_streaming_upload(ctx, head, raw_query);
     }
