@@ -104,7 +104,7 @@ def _query_deps(route: str, file_path: Path, handle_hex: str) -> dict:
         return _cli_json("query", file_path, "--dependencies", handle_hex, "--json")
     if route == "mcp":
         return _mcp_call("cad_query", file=str(file_path), dependencies=handle_hex)
-    return cadpeek.query_entities(file_path, dependencies=handle_hex)
+    return cadpeek.query(file_path, dependencies=handle_hex)
 
 
 def _submit_edit(
@@ -121,9 +121,9 @@ def _submit_edit(
     if route == "python":
         if reject:
             with pytest.raises((ValueError, RuntimeError), match=reject):
-                cadpeek.edit_drawing(src, payload, out)
+                cadpeek.edit(src, payload, out)
             return None
-        return cadpeek.edit_drawing(src, payload, out)
+        return cadpeek.edit(src, payload, out)
     if route == "mcp":
         res = _mcp_call(
             "cad_annotate",

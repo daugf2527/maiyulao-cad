@@ -17,7 +17,7 @@ first.save("plan.dxf");
 const opened = cad.open("plan.dxf");
 for (let i = 0; i < 8; i++) cad.open("plan.dxf"); // more handles of the old version
 const before = opened.snapshotVersion();
-cad.note("base.dxf", "plan.dxf", [{ x: 50, y: 0, message: "CHECK WIDTH" }]);
+cad.annotate("base.dxf", "plan.dxf", [{ x: 50, y: 0, message: "CHECK WIDTH" }]);
 const attempt = (tx, out) => {
   try { tx.line(0, 10, 100, 10).commit(out); return "saved"; } catch (e) { return String(e.message || e); }
 };

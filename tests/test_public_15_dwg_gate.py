@@ -16,18 +16,7 @@ from pathlib import Path
 import pytest
 import common
 
-from cadpeek import (
-    annotate_drawing,
-    audit_drawing,
-    crop_cad,
-    diff_drawings,
-    export_pdf,
-    export_svg,
-    extract_loops,
-    inspect_cad,
-    query_entities,
-    stats_drawing,
-)
+from cadpeek import annotate, audit, render, diff, measure, inspect, query
 
 PUBLIC_DIR = Path(__file__).resolve().parent / "fixtures" / "public_dwgs"
 SNAPSHOT_JSON = PUBLIC_DIR / "public_snapshot.json"
@@ -71,7 +60,7 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         dwg = PUBLIC_DIR / rel
         assert dwg.is_file(), f"Missing public DWG: {dwg}"
 
-        ins = inspect_cad(dwg)
+        ins = inspect(dwg)
         assert (ins.get("probe") or {}).get("version_code") == exp["version_code"], rel
         assert ins.get("active_layout") == exp["active_layout"], rel
         assert ins.get("visible_entities") == exp["visible_entities"], rel
@@ -87,9 +76,9 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
                 for p in pls
             ), f"Expected ISO A3 title block isolated in paper_layouts_summary: {pls}"
 
-        st = stats_drawing(dwg)
-        lp = extract_loops(dwg, include_vertices=False, limit=50)
-        aud = audit_drawing(dwg)
+        st = measure(dwg)
+        lp = measure(dwg, include_vertices=False, limit=50, loops=True)
+        aud = audit(dwg)
         net_stats = common.quantity(st, "total_net_area")
         net_loops = common.quantity(lp, "total_net_area")
         net_audit = common.quantity(aud, "total_net_area_cad")
@@ -111,7 +100,7 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         # 3.1 invariant: extents_bbox == union(query finite physical entities) within <= 1% of diagonal
         eb = ins.get("extents_bbox")
         if eb is not None:
-            q_all = query_entities(dwg, limit=200000)
+            q_all = query(dwg, limit=200000)
             phys = [
                 e
                 for e in (q_all.get("entities") or [])
@@ -137,16 +126,16 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
             assert tb.get("drawing_title_candidate") is None, f"{rel} fabricated candidate: {tb}"
 
         # Self-diff stability
-        self_diff = diff_drawings(dwg, dwg)
+        self_diff = diff(dwg, dwg)
         assert self_diff.get("changes") == [], f"{rel} self-diff non-empty"
 
         if exp["has_bbox"]:
             out_jpg = tmp_path / f"{dwg.stem}.jpg"
             out_pdf = tmp_path / f"{dwg.stem}.pdf"
             out_svg = tmp_path / f"{dwg.stem}.svg"
-            jpg_res = crop_cad(dwg, out_jpg, max_px=800, max_kb=100)
-            pdf_res = export_pdf(dwg, out_pdf)
-            svg_res = export_svg(dwg, out_svg, max_px=800)
+            jpg_res = render(dwg, out_jpg, max_px=800, max_kb=100)
+            pdf_res = render(dwg, out_pdf)
+            svg_res = render(dwg, out_svg, max_px=800)
 
             assert out_jpg.is_file() and 0 < out_jpg.stat().st_size <= 102_400, f"{rel} exceeded max_kb"
             assert out_pdf.is_file() and out_pdf.read_bytes().startswith(b"%PDF-"), f"{rel} invalid PDF"
@@ -166,7 +155,7 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
             assert bb_jpg[2] >= ibb["xmax"] - 1e-3 and bb_jpg[3] >= ibb["ymax"] - 1e-3, rel
 
             # Query unbounded == --norm 0,0,1,1 invariance + bbox query returns entities
-            q_py = query_entities(dwg, bbox=(ibb["xmin"], ibb["ymin"], ibb["xmax"], ibb["ymax"]), limit=50)
+            q_py = query(dwg, bbox=(ibb["xmin"], ibb["ymin"], ibb["xmax"], ibb["ymax"]), limit=50)
             assert q_py.get("total", 0) >= 1, f"{rel} query_entities returned 0"
             if RUST_BIN.is_file():
                 q_all = _run_cli("query", str(dwg), "--json")
@@ -180,34 +169,34 @@ def test_public_15_dwgs_match_regression_snapshot(tmp_path: Path):
         assert by_name["sample_AC1015.dwg"][metric] == by_name["sample_AC1018.dwg"][metric]
     assert by_name["sample_AC1014.dwg"]["total_linear_length"] == by_name["sample_AC1015.dwg"]["total_linear_length"]
 
-    d14_18 = diff_drawings(PUBLIC_DIR / "sample_AC1014.dwg", PUBLIC_DIR / "sample_AC1018.dwg")
+    d14_18 = diff(PUBLIC_DIR / "sample_AC1014.dwg", PUBLIC_DIR / "sample_AC1018.dwg")
     assert d14_18.get("ok") is True and isinstance(d14_18.get("changes"), list)
 
 
 def test_public_native_dwg_annotate_and_xref_bbox(tmp_path: Path):
     src = PUBLIC_DIR / "lineweights.dwg"
     out_dwg = tmp_path / "annotated_lineweights.dwg"
-    before = inspect_cad(src)
-    res = annotate_drawing(
+    before = inspect(src)
+    res = annotate(
         src,
         out_dwg,
         notes=[{"x": 100.0, "y": 100.0, "message": "PUBLIC_GATE_NOTE"}],
     )
     assert res.get("ok") is True and out_dwg.is_file()
-    after = inspect_cad(out_dwg)
+    after = inspect(out_dwg)
     assert after["visible_entities"] > before["visible_entities"]
     assert any("PUBLIC_GATE_NOTE" in (t.get("text") or "") for t in after.get("texts") or [])
 
     # Ensure sparse title-block DWG does NOT clip left 85% (~420.25 x 296.09 A3 sheet)
     tb_dwg = PUBLIC_DIR / "xref_office" / "title-block.dwg"
-    tb_ins = inspect_cad(tb_dwg, auto_rotate=False)
+    tb_ins = inspect(tb_dwg, auto_rotate=False)
     assert tb_ins["bbox"]["width"] >= 400.0, f"title-block.dwg clipped: {tb_ins['bbox']}"
 
 
 def test_public_dwg_bbox_and_any_text_parity_regressions():
     """Lock in fixes for HATCH arc bbox inflation, empty-REGION block bbox pull,
     sheet_bbox/extents_bbox fields, ACAD_TABLE_CELL ANY_TEXT parity, and non-zero TEXT bboxes."""
-    ins_uae = inspect_cad(PUBLIC_DIR / "map-of-uae.dwg", layout="Model", auto_rotate=False)
+    ins_uae = inspect(PUBLIC_DIR / "map-of-uae.dwg", layout="Model", auto_rotate=False)
     bb_uae = ins_uae["bbox"]
     assert 5000.0 <= bb_uae["xmin"] <= 5500.0
     assert 13500.0 <= bb_uae["xmax"] <= 14600.0
@@ -216,13 +205,13 @@ def test_public_dwg_bbox_and_any_text_parity_regressions():
     assert ins_uae["sheet_bbox"] == ins_uae["bbox"]
     assert ins_uae["extents_bbox"] is not None
 
-    ins_can = inspect_cad(PUBLIC_DIR / "canteen.dwg", layout="Model", auto_rotate=False)
+    ins_can = inspect(PUBLIC_DIR / "canteen.dwg", layout="Model", auto_rotate=False)
     bb_can = ins_can["bbox"]
     assert 2000.0 <= bb_can["xmin"] <= 2300.0
     assert 93000.0 <= bb_can["xmax"] <= 94000.0
 
-    ins_18 = inspect_cad(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", auto_rotate=False)
-    q_18 = query_entities(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", types=["ANY_TEXT"], limit=500)
+    ins_18 = inspect(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", auto_rotate=False)
+    q_18 = query(PUBLIC_DIR / "sample_AC1018.dwg", layout="Model", types=["ANY_TEXT"], limit=500)
     assert len(ins_18["texts"]) == 75
     assert q_18["total"] == 75
     text_ents = [e for e in q_18["entities"] if e["etype"] in ("TEXT", "MTEXT")]

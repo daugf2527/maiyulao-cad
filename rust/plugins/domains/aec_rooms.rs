@@ -210,6 +210,54 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
     pts
 }
 
+/// Net area of the largest connected part of a `polygon_difference_components` result.
+///
+/// That producer ranks its parts by `cad_kernel::geom2d::shape_net_area` in its local frame
+/// (`origin` subtracted), largest first, and `net_sample` and the published `vertices` take
+/// `polygons[0]` as the room's primary part. The gate takes that same `polygons[0]` without
+/// re-ranking, and measures it with the same function on the world-coordinate rings the
+/// producer returns. The shoelace sum there is anchored at each ring's first vertex, so the
+/// value agrees with the producer's local-frame score to roundoff at any world offset.
+///
+/// A room is a connected region, so the minimum room area is a per-part gate: disjoint parts
+/// that each fall short of it (the t x t wall flesh left at trimmed double-line wall junctions
+/// and outside corners, #1276) are not a room however many of them one face carries.
+fn largest_part_area(result: &BooleanPolygonsResult) -> f64 {
+    match result.polygons.as_slice() {
+        [] => 0.0,
+        [_] => result.area,
+        [part, ..] => {
+            let rings: Vec<Vec<[f64; 2]>> = std::iter::once(part.exterior.clone())
+                .chain(part.holes.iter().cloned())
+                .collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
+        }
+    }
+}
+
+/// Whether a face dropped by the per-part area gate carries a room-name text in one of its
+/// parts (inside the part's exterior, outside its holes). Dropping such a face loses a name
+/// the drawing gave it, so the caller reports it in `degradation` instead of only tracing it.
+/// Texts that could not name a room (dimensions, numbers, column tags: `name_score <= 0`)
+/// are left out, the same bar a kept room's `name` uses.
+fn parts_carry_room_name(
+    result: &BooleanPolygonsResult,
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+) -> bool {
+    result.polygons.iter().any(|part| {
+        let bb = poly_bbox(&part.exterior);
+        text_tree
+            .locate_in_envelope_intersecting(AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]))
+            .map(|nb| &room_texts[nb.data])
+            .any(|rt| {
+                rt.name_score > 0
+                    && point_in_poly(rt.xy, &part.exterior)
+                    && !part.holes.iter().any(|hole| point_in_poly(rt.xy, hole))
+            })
+    })
+}
+
 fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
     let shape = result.polygons.first()?;
     let local = |ring: &Vec<[f64; 2]>| geo::LineString::from_iter(
@@ -414,16 +462,17 @@ fn island_outside_net_room(
 /// exact source ring (see `RoomAreaEvidence::verify_island_inputs`), so a clipped copy would
 /// detach the hole from its provenance.
 ///
-/// `false` when the mean thickness `2A/P` of the in-face part does not exceed `snap_tol` (a
-/// column merely flush with, or overlapping the wall face by drafting noise), or that part lies
-/// wholly inside a direct child face that is already subtracted.
+/// Returns the area of the in-face part when the island obstructs the room, and `None` when the
+/// mean thickness `2A/P` of that part does not exceed `snap_tol` (a column merely flush with, or
+/// overlapping the wall face by drafting noise), or that part lies wholly inside a direct child
+/// face that is already subtracted.
 fn island_obstructs_room(
     ipoly: &[[f64; 2]],
     face: &[[f64; 2]],
     origin: [f64; 2],
     snap_tol: f64,
     child_polys: &[&[[f64; 2]]],
-) -> bool {
+) -> Option<f64> {
     let inside = polygon_intersection_shapes(ipoly, face, origin);
     let inside_perim: f64 = inside
         .shapes
@@ -432,13 +481,33 @@ fn island_obstructs_room(
         .map(|ring| polyline_perimeter(ring, true))
         .sum();
     if !(inside.net_area > 0.0 && 2.0 * inside.net_area > snap_tol * inside_perim) {
-        return false;
+        return None;
     }
-    child_polys.is_empty()
+    let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
             child_polys.iter().any(|cp| point_in_poly(pc, cp))
-        })
+        });
+    obstructs.then_some(inside.net_area)
+}
+
+/// Whether an island's in-room part (`in_room_area`) covers the whole room face up to a boundary
+/// band no thicker than `snap_tol`, i.e. `area(face \ island) <= snap_tol * perimeter(face)`.
+///
+/// Such an island is the room's own outline rather than an obstacle inside it: a closed
+/// wall-layer ring drawn on (or around) a small room, a fill of the whole room, or an
+/// unconfirmed-wall face of the same cell. Subtracting it would erase the room. This is a
+/// coincidence test at the drawing's snap tolerance, not a size cap: every other island already
+/// admitted by `[min_island_area_m2, max_island_area_m2]` is subtracted by its in-room part
+/// whatever its share of the room, so the net area never jumps back to the gross area as an
+/// obstacle grows (#1249).
+fn island_coincides_with_room(
+    gross_area: f64,
+    in_room_area: f64,
+    room_perim: f64,
+    snap_tol: f64,
+) -> bool {
+    gross_area - in_room_area <= snap_tol * room_perim
 }
 
 const ISLAND_DEDUP_REL_AREA_TOL: f64 = 1e-3;
@@ -4151,6 +4220,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut remaining = budget.max_overlay_work;
     let mut faces_skipped_clip_cap = 0usize;
     let mut max_clips_seen = 0usize;
+    let mut named_faces_below_min_part = 0usize;
     'faces: for f in 0..nf {
         crate::cache_version::check_cancelled()?;
         let cf = &cand_faces[f];
@@ -4227,10 +4297,6 @@ fn extract_rooms_on_layers_with_budget(
         island_cands.sort_unstable();
         for ii in island_cands {
             let isl = &precomp_islands[ii];
-            let iarea = isl.area;
-            if iarea >= cf.gross_area * 0.35 {
-                continue;
-            }
             let ibb = isl.bb;
             if ibb[2] <= bb[0] || ibb[0] >= bb[2] || ibb[3] <= bb[1] || ibb[1] >= bb[3] {
                 continue;
@@ -4248,10 +4314,11 @@ fn extract_rooms_on_layers_with_budget(
                 && !cf.pts.iter().any(|q| {
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
-            if wholly_inside {
+            let in_room_area = if wholly_inside {
                 if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
                     continue;
                 }
+                isl.area
             } else {
                 // Reject islands strictly outside the room or inside an already-subtracted child
                 // face before charging the overlay budget (#1069).
@@ -4269,9 +4336,17 @@ fn extract_rooms_on_layers_with_budget(
                     break 'faces;
                 };
                 remaining = left;
-                if !island_obstructs_room(ipoly, &cf.pts, [bb[0], bb[1]], snap_tol, &child_polys) {
+                let Some(in_room) =
+                    island_obstructs_room(ipoly, &cf.pts, [bb[0], bb[1]], snap_tol, &child_polys)
+                else {
                     continue;
-                }
+                };
+                in_room
+            };
+            if island_coincides_with_room(cf.gross_area, in_room_area, cf.perim, snap_tol) {
+                crate::cad_trace!("rooms.island_is_room_outline", "face" => f, "island" => ii,
+                    "gross" => cf.gross_area, "in_room" => in_room_area);
+                continue;
             }
             let Some(sources) = isl.sources else { continue };
             enclosed_islands.push(ipoly);
@@ -4321,7 +4396,18 @@ fn extract_rooms_on_layers_with_budget(
             "islands" => enclosed_islands.len(), "used" => budget.max_overlay_work - remaining);
 
         let net_area_cad = net.area;
+        // Gate on the largest connected part, not on the sum: a face whose remainder is only
+        // sub-minimum fragments (junction wall flesh of the outer-skin face) is not a room.
+        // Faces that are kept publish their full canonical difference, so replay is unchanged.
         if net_area_cad < min_room_area_cad {
+            continue;
+        }
+        if largest_part_area(&net) < min_room_area_cad {
+            let named = parts_carry_room_name(&net, &room_texts, &text_tree);
+            crate::cad_trace!("rooms.fragments_below_min_area", "face" => f,
+                "parts" => net.polygons.len(), "net" => net_area_cad, "min_area" => min_room_area_cad,
+                "named" => named);
+            named_faces_below_min_part += usize::from(named);
             continue;
         }
 
@@ -4348,6 +4434,12 @@ fn extract_rooms_on_layers_with_budget(
             enclosed_islands,
             subtracted_count,
         });
+    }
+    if named_faces_below_min_part > 0 {
+        degradation.push(format!(
+            "virtual_rooms_named_faces_below_min_part_area(count={named_faces_below_min_part},min_room_area_m2={})",
+            rules.min_room_area_m2
+        ));
     }
     if faces_skipped_clip_cap > 0 {
         degradation.push(format!(
@@ -4576,7 +4668,9 @@ mod tests {
         }
         assert_eq!(overlay_remaining(&[&a[..]; 200], AecRoomsBudget::default().max_overlay_work), None);
     }
-    use acadrust::entities::{Arc, Line, LwPolyline, LwVertex, Text};
+    use acadrust::entities::{
+        Arc, Line, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment,
+    };
     use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 
     fn add_poly(doc: &mut CadDocument, pts: &[(f64, f64)], closed: bool, layer: &str) {
@@ -4605,6 +4699,138 @@ mod tests {
             assert!(x > 0. && x < 10. && y > 0. && y < 10.);
             assert!(x < 3. || x > 7. || y < 3. || y > 7.);
         }
+    }
+
+    #[test]
+    fn largest_part_area_measures_each_part_net_of_its_own_holes() {
+        let empty = BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
+        assert_eq!(largest_part_area(&empty), 0.);
+        let part_area = |p: &OverlayPolygon| {
+            let rings: Vec<Vec<[f64; 2]>> =
+                std::iter::once(p.exterior.clone()).chain(p.holes.iter().cloned()).collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
+        };
+        // A 10 x 10 face cut by a vertical strip (x 2..3) and a horizontal strip (y 8..8.5,
+        // x 3..10), with a 1 x 1 shaft in the lower right part: three disjoint parts of
+        // 20, 7 * 8 - 1 = 55 and 7 * 1.5 = 10.5. The largest part is not the first drawn,
+        // carries a hole, and the gate must read it net of that hole at any world offset.
+        let face = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let v_strip = [[2., -1.], [3., -1.], [3., 11.], [2., 11.]];
+        let h_strip = [[2.5, 8.], [11., 8.], [11., 8.5], [2.5, 8.5]];
+        let shaft = [[5., 4.], [6., 4.], [6., 5.], [5., 5.]];
+        for offset in [0., 1e7, 1e9] {
+            let shift = |pts: [[f64; 2]; 4]| pts.map(|[x, y]| [x + offset, y + offset]);
+            let (face, v, h, s) = (shift(face), shift(v_strip), shift(h_strip), shift(shaft));
+            let net = polygon_difference_components(&face, &[&v, &h, &s], [offset, offset]);
+            assert_eq!(net.polygons.len(), 3, "offset={offset}: {:?}", net.polygons);
+            let largest = largest_part_area(&net);
+            assert!((largest - 55.).abs() < 1e-6, "offset={offset}: largest={largest}");
+            assert_eq!(net.polygons[0].holes.len(), 1, "offset={offset}");
+            for part in &net.polygons {
+                assert!(part_area(part) <= largest + 1e-9, "offset={offset}: {part:?}");
+            }
+            assert!((net.area - (20. + 55. + 10.5)).abs() < 1e-6, "offset={offset}: {}", net.area);
+            // One part: the gate is exactly the canonical net area, holes included.
+            let shell = shift([[0., 0.], [2., 0.], [2., 10.], [0., 10.]]);
+            let single = polygon_difference_components(&shell, &[&s], [offset, offset]);
+            assert_eq!(single.polygons.len(), 1);
+            assert_eq!(largest_part_area(&single), single.area);
+            assert!((single.area - 20.).abs() < 1e-6);
+        }
+    }
+
+    /// `rows` x `cols` bays with trimmed 240 mm double-line walls: one outer-skin ring and one
+    /// inner-face ring per room, all drawn as separate LINEs, one name per room (#1276).
+    fn trimmed_wall_grid(rows: usize, cols: usize, bay: f64) -> CadDocument {
+        let t = 240.0;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        let rect = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+            for i in 0..4 {
+                let (a, b) = (c[i], c[(i + 1) % 4]);
+                let mut line = Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0);
+                line.common.layer = "WALL".to_string();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        };
+        rect(&mut doc, -t / 2., -t / 2., cols as f64 * bay + t / 2., rows as f64 * bay + t / 2.);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (x, y) = (c as f64 * bay, r as f64 * bay);
+                rect(&mut doc, x + t / 2., y + t / 2., x + bay - t / 2., y + bay - t / 2.);
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(format!("ROOM{r}{c}"), Vector3::new(x + bay / 2., y + bay / 2., 0.0))
+                        .with_height(300.0),
+                ))
+                .unwrap();
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn trimmed_wall_junction_squares_are_not_an_unnamed_room() {
+        // 2x3: ten 0.0576 m2 junction/corner squares sum to 0.576 m2 > 0.45 m2 (#1276).
+        for (rows, cols) in [(1, 2), (2, 2), (2, 3), (3, 4)] {
+            let doc = trimmed_wall_grid(rows, cols, 3600.0);
+            let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), rows * cols, "{rows}x{cols}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.is_empty()), "{:?}", rep.virtual_rooms);
+            let want = (rows * cols) as f64 * 3.36 * 3.36;
+            let total = rep.virtual_rooms_total_area_m2.unwrap();
+            assert!((total - want).abs() < 0.01, "{rows}x{cols}: total={total} want={want}");
+        }
+    }
+
+    #[test]
+    fn named_face_dropped_as_fragments_is_reported_in_degradation() {
+        // A room name drawn inside a 240 x 240 mm junction square: that face's parts are all
+        // below `min_room_area_m2`, so it is dropped, and the lost name must surface as a
+        // degradation reason rather than only a trace. A dimension-like text in the same
+        // square cannot name a room and must leave the report undegraded.
+        //
+        // The square is the T junction on the outer skin's bottom edge, one of the ten parts
+        // of the dropped outer-skin face; an interior cross junction is not one of them. The
+        // text is middle-centred on it, since a room text binds by its extent's centre and a
+        // left-aligned insert would put that centre on the neighbouring wall strip.
+        const REASON: &str = "virtual_rooms_named_faces_below_min_part_area(";
+        let junction = Vector3::new(3600.0, 0.0, 0.0);
+        for (text, named) in [("卫生间", true), ("1200", false)] {
+            let mut doc = trimmed_wall_grid(2, 3, 3600.0);
+            let mut label = Text::with_value(text.to_string(), junction).with_height(100.0);
+            label.horizontal_alignment = TextHorizontalAlignment::Center;
+            label.vertical_alignment = TextVerticalAlignment::Middle;
+            label.alignment_point = Some(junction);
+            doc.add_entity(EntityType::Text(label)).unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");
+            let reasons = &rep.degradation.degraded_reasons;
+            let hits: Vec<_> = reasons.iter().filter(|r| r.starts_with(REASON)).collect();
+            if named {
+                assert!(rep.degradation.degraded, "{text}: {reasons:?}");
+                assert_eq!(hits.len(), 1, "{text}: {reasons:?}");
+                assert!(hits[0].contains("count=1,"), "{text}: {reasons:?}");
+            } else {
+                assert!(hits.is_empty(), "{text}: {reasons:?}");
+                assert!(!rep.degradation.degraded, "{text}: {reasons:?}");
+            }
+        }
+        // The plain grid (names only in the rooms) drops its junction squares silently.
+        let plain = trimmed_wall_grid(2, 3, 3600.0);
+        let rep = extract_virtual_rooms_from_doc(&plain, "plain.dxf", "Model", false, None).unwrap();
+        assert!(!rep.degradation.degraded, "{:?}", rep.degradation);
+    }
+
+    #[test]
+    fn small_connected_room_above_the_minimum_is_still_a_room() {
+        // One 700 x 700 mm room (0.49 m2) in the same trimmed wall: a single connected part
+        // above `min_room_area_m2` must survive the per-part gate.
+        let doc = trimmed_wall_grid(1, 1, 700.0 + 240.0);
+        let rep = extract_virtual_rooms_from_doc(&doc, "small.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
+        assert!((rep.virtual_rooms[0].area_m2.unwrap() - 0.49).abs() < 0.005);
     }
 
     #[test]
@@ -5995,6 +6221,115 @@ mod tests {
         assert_holes_conserve_area(r);
         // The duplicate shares one ring and keeps both source rows as verified owners.
         assert_island_evidence(r, 2, 3, 360_000.0);
+    }
+
+    /// Small double-line-wall room `w x h` mm (200 mm wall) at `u` units/mm shifted by `off`,
+    /// with closed obstacle rings given in mm on `layer` (issue #1249).
+    fn small_room_with_islands(
+        u: f64,
+        insunits: i16,
+        off: f64,
+        (w, h): (f64, f64),
+        islands: &[(&str, [f64; 4])],
+    ) -> VirtualRoomsReport {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = insunits;
+        let p = |x: f64, y: f64| (x * u + off, y * u + off);
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| [p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+        add_poly(&mut doc, &rect(0.0, 0.0, w, h), true, "WALL");
+        add_poly(&mut doc, &rect(-200.0, -200.0, w + 200.0, h + 200.0), true, "WALL");
+        for &(layer, [x0, y0, x1, y1]) in islands {
+            add_poly(&mut doc, &rect(x0, y0, x1, y1), true, layer);
+        }
+        let (tx, ty) = p(w - 300.0, h - 100.0);
+        doc.add_entity(EntityType::Text(
+            Text::with_value("厨房".to_string(), Vector3::new(tx, ty, 0.0)).with_height(80.0 * u),
+        ))
+        .unwrap();
+        extract_virtual_rooms_from_doc(&doc, "small_room_islands.dxf", "Model", false, None).unwrap()
+    }
+
+    #[test]
+    fn large_island_share_of_small_room_is_subtracted_monotonically() {
+        // A shaft covering >= 35% of a 5 m2 room used to be skipped silently: net jumped from
+        // 3.275 m2 (1150 mm wide) back to the 5.0 m2 gross at 1170 mm, with degraded=false.
+        for (u, insunits, off) in [(1.0, 4, 0.0), (0.001, 6, 0.0), (1.0, 4, 1.0e7)] {
+            let mut prev = f64::INFINITY;
+            for sw in [1000.0, 1150.0, 1170.0, 1200.0, 1400.0, 1600.0] {
+                let rep = small_room_with_islands(
+                    u, insunits, off, (2500.0, 2000.0),
+                    &[("S-COLUMN", [300.0, 300.0, 300.0 + sw, 1800.0])],
+                );
+                let ctx = format!("u={u} off={off} shaft={sw}");
+                assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+                assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+                let r = &rep.virtual_rooms[0];
+                let got = r.area_m2.unwrap();
+                let want = 5.0 - sw * 1500.0 * 1e-6;
+                assert!((got - want).abs() < 0.005, "{ctx}: {r:?}");
+                assert!(got <= prev + 1e-9, "{ctx}: net area must not grow with the obstacle");
+                prev = got;
+                assert_eq!(r.subtracted_islands, 1, "{ctx}: {r:?}");
+                assert_holes_conserve_area(r);
+                assert_island_evidence(r, 1, 1, sw * 1500.0 * u * u);
+            }
+        }
+        // A large wall-embedded column is judged by its in-room part (0.146 m2 here), not by its
+        // whole 2.13 m2 footprint against the 6 m2 room.
+        let mut prev = f64::INFINITY;
+        for s in [1400.0, 1440.0, 1460.0, 1490.0] {
+            let rep = small_room_with_islands(
+                1.0, 4, 0.0, (3000.0, 2000.0),
+                &[("S-COLUMN", [100.0 - s, 500.0, 100.0, 500.0 + s])],
+            );
+            assert!(!rep.degradation.degraded, "s={s}: {:?}", rep.degradation);
+            assert_eq!(rep.virtual_rooms.len(), 1, "s={s}");
+            let r = &rep.virtual_rooms[0];
+            let got = r.area_m2.unwrap();
+            assert!((got - (6.0 - 100.0 * s * 1e-6)).abs() < 0.005, "s={s}: {r:?}");
+            assert!(got <= prev + 1e-9, "s={s}: non-monotone");
+            prev = got;
+            assert_eq!(r.subtracted_islands, 1, "s={s}: {r:?}");
+            assert_holes_conserve_area(r);
+            assert_island_evidence(r, 1, 1, s * s);
+        }
+    }
+
+    #[test]
+    fn room_outline_rings_admitted_as_islands_are_not_subtracted() {
+        // In a 2.25 m2 room both closed wall rings (2.25 and 3.61 m2) pass the island area range,
+        // and a column-layer copy of the room ring does too. They are the room's own outline:
+        // subtracting any of them would erase the room.
+        for (u, insunits, off) in [(1.0, 4, 0.0), (0.001, 6, 0.0), (1.0, 4, 1.0e7)] {
+            for extra in [&[][..], &[("S-COLUMN", [0.0, 0.0, 1500.0, 1500.0])][..]] {
+                let rep = small_room_with_islands(u, insunits, off, (1500.0, 1500.0), extra);
+                let ctx = format!("u={u} off={off} extra={}", extra.len());
+                assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
+                assert_eq!(rep.virtual_rooms.len(), 1, "{ctx}: {:?}", rep.virtual_rooms);
+                let r = &rep.virtual_rooms[0];
+                assert!((r.area_m2.unwrap() - 2.25).abs() < 0.005, "{ctx}: {r:?}");
+                assert_eq!(r.subtracted_islands, 0, "{ctx}: {r:?}");
+            }
+            // A real column inside the same room is still subtracted even when it covers 54%.
+            let rep = small_room_with_islands(
+                u, insunits, off, (1500.0, 1500.0),
+                &[("S-COLUMN", [200.0, 200.0, 1300.0, 1300.0])],
+            );
+            let r = &rep.virtual_rooms[0];
+            assert!((r.area_m2.unwrap() - (2.25 - 1.21)).abs() < 0.005, "u={u} off={off}: {r:?}");
+            assert_eq!(r.subtracted_islands, 1, "u={u} off={off}: {r:?}");
+            assert_island_evidence(r, 1, 1, 1100.0 * 1100.0 * u * u);
+        }
+    }
+
+    #[test]
+    fn island_coincidence_is_a_snap_band_test_not_a_share_cap() {
+        let (gross, perim, snap) = (2_250_000.0, 6000.0, 9.0);
+        assert!(island_coincides_with_room(gross, gross, perim, snap));
+        assert!(island_coincides_with_room(gross, gross - snap * perim, perim, snap));
+        assert!(!island_coincides_with_room(gross, gross - snap * perim - 1.0, perim, snap));
+        assert!(!island_coincides_with_room(gross, 0.95 * gross, perim, snap));
+        assert!(!island_coincides_with_room(gross, 0.35 * gross, perim, snap));
     }
 
     #[test]
