@@ -96,6 +96,40 @@ def test_repeated_tag_minsert_cells_keep_every_attrib_and_replay_refuses_collaps
     assert not (tmp_path / "rep_rebuilt.dwg").exists()
 
 
+def extruded_drawing(path, extrusion, columns):
+    doc = ezdxf.new("R2018")
+    doc.blocks.new("ARM").add_line((0, 0), (10, 0))
+    pair = doc.blocks.new("PAIR")
+    ref = pair.add_blockref("ARM", (50, 60), dxfattribs={
+        "extrusion": extrusion, "rotation": 30, "xscale": 2, "yscale": 3})
+    if columns > 1:
+        ref.grid(size=(1, columns), spacing=(40, 50))
+    doc.modelspace().add_blockref("PAIR", (0, 0))
+    doc.saveas(path)
+    return path
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_single_nested_insert_takes_the_same_wcs_pose_as_a_grid_cell(tmp_path, sign):
+    _, one = export(extruded_drawing(tmp_path / "one.dxf", (0, 0, sign), 1))
+    _, two = export(extruded_drawing(tmp_path / "two.dxf", (0, 0, sign), 2))
+    single = [e for e in one["PAIR"]["entities"] if e["type"] == "insert"]
+    cells = [e for e in two["PAIR"]["entities"] if e["type"] == "insert"]
+    assert one["PAIR"]["skipped_entity_types"] == []
+    assert (len(single), len(cells)) == (1, 2)
+    assert single[0]["at"] == pytest.approx([50 * sign, 60])
+    assert single[0]["scale_x"] == pytest.approx(2 * sign)
+    assert single[0]["rotation_deg"] == pytest.approx((30 * sign) % 360)
+    for key in ("at", "scale_x", "scale_y", "rotation_deg"):
+        assert single[0][key] == pytest.approx(cells[0][key]), key
+
+
+def test_tilted_single_nested_insert_is_reported_not_exported_at_its_ocs_pose(tmp_path):
+    _, blocks = export(extruded_drawing(tmp_path / "tilt.dxf", (0, 0.8, 0.6), 1))
+    assert [e for e in blocks["PAIR"]["entities"] if e["type"] == "insert"] == []
+    assert blocks["PAIR"]["skipped_entity_types"] == ["INSERT"]
+
+
 def test_distinct_tag_minsert_cells_replay_every_cell(tmp_path):
     res, blocks = export(drawing(tmp_path / "plain.dxf", DISTINCT))
     points, rows = cell_points(blocks["PAIR"])

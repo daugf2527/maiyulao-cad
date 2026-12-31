@@ -150,9 +150,12 @@ struct BlockExport {
     grid_bytes_left: Option<usize>,
 }
 
-/// The replay schema has ordinary INSERTs only. Keep the source handle on
-/// each placement, and either export the whole grid or report one loss.
-fn append_grid(
+/// The replay schema has planar INSERTs only, with no OCS normal. Every nested
+/// INSERT, a single cell included, takes its pose here: a -Z extrusion becomes
+/// the WCS mirror, and a tilted one cannot be replayed, so it is reported rather
+/// than exported at its raw OCS pose. Keep the source handle on each placement,
+/// and either export the whole grid or report one loss.
+fn append_placements(
     ins: &acadrust::entities::Insert,
     template: &BlockEntityOut,
     entities: &mut Vec<BlockEntityOut>,
@@ -193,7 +196,9 @@ fn append_grid(
             )?;
         }
     }
-    let remaining = left.checked_sub(bytes.checked_mul(cells.len())?)?;
+    // A plain INSERT stays one row as before; only a grid's copies are charged.
+    let copies = if cells.len() > 1 { cells.len() } else { 0 };
+    let remaining = left.checked_sub(bytes.checked_mul(copies)?)?;
     let start = entities.len();
     for cell in cells {
         if !cell.cell_origin.into_iter().all(cad_kernel::coord_is_valid) {
@@ -419,12 +424,17 @@ fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut B
                     };
                     // Every cell is the same INSERT, so each one carries the same folded
                     // map and the full repeated-tag list (#1360).
-                    if cad_kernel::expander::minsert_raw_cell_count(ins) == 1 {
-                        entities.push(row);
-                    } else if append_grid(ins, &row, &mut entities, &mut export.grid_bytes_left)
+                    // A single cell takes the same OCS pose as a grid cell: the replay
+                    // row has no normal, so the raw OCS point would be wrong for -Z.
+                    if append_placements(ins, &row, &mut entities, &mut export.grid_bytes_left)
                         .is_none()
                     {
-                        skipped_types.insert("MINSERT".to_owned(), 1);
+                        let kind = if cad_kernel::expander::minsert_raw_cell_count(ins) == 1 {
+                            "INSERT"
+                        } else {
+                            "MINSERT"
+                        };
+                        *skipped_types.entry(kind.to_owned()).or_insert(0) += 1;
                     }
                 } else {
                     let name = other.as_entity().entity_type().to_string();
@@ -598,6 +608,83 @@ mod tests {
         let def = crate::memory_budget::with_test_limit(1, || nested_grid(array_insert()));
         assert!(def.entities.is_empty());
         assert_eq!(def.skipped_entity_types, ["MINSERT"]);
+    }
+
+    fn insert_pose(row: &BlockEntityOut) -> ([f64; 2], f64, f64, f64) {
+        let BlockEntityOut::Insert { at, rotation_deg, scale_x, scale_y, .. } = row else {
+            panic!("expected an INSERT");
+        };
+        (*at, *rotation_deg, *scale_x, *scale_y)
+    }
+
+    /// A single nested INSERT takes the same WCS pose as the first cell of a grid with the
+    /// same extrusion: -Z mirrors X, flips `scale_x` and negates the rotation.
+    #[test]
+    fn single_nested_insert_takes_the_grid_cell_pose_for_each_extrusion() {
+        for sign in [1.0, -1.0] {
+            let cells = |columns| {
+                let mut ins = array_insert();
+                ins.row_count = 1;
+                ins.column_count = columns;
+                ins.normal = Vector3::new(0.0, 0.0, sign);
+                nested_grid(ins)
+            };
+            let (one, two) = (cells(1), cells(2));
+            assert!(one.skipped_entity_types.is_empty() && two.skipped_entity_types.is_empty());
+            assert_eq!((one.entities.len(), two.entities.len()), (1, 2));
+            let (at, rotation_deg, scale_x, scale_y) = insert_pose(&one.entities[0]);
+            assert!((at[0] - sign * 50.0).abs() < 1e-9 && (at[1] - 60.0).abs() < 1e-9, "{at:?}");
+            assert_eq!((scale_x, scale_y), (-2.0 * sign, 3.0));
+            assert_eq!(rotation_deg, (90.0 * sign).rem_euclid(360.0));
+            assert_eq!(insert_pose(&one.entities[0]), insert_pose(&two.entities[0]));
+        }
+    }
+
+    #[test]
+    fn single_nested_insert_with_a_standard_normal_keeps_its_raw_pose() {
+        let mut ins = Insert::new("ARM", Vector3::new(3.25, -4.5, 0.0));
+        ins.rotation = 30_f64.to_radians();
+        ins.set_x_scale(1.5);
+        let def = nested_grid(ins);
+        assert!(def.skipped_entity_types.is_empty());
+        let (at, rotation_deg, scale_x, scale_y) = insert_pose(&def.entities[0]);
+        assert!((at[0] - 3.25).abs() < 1e-12 && (at[1] + 4.5).abs() < 1e-12, "{at:?}");
+        assert!((rotation_deg - 30.0).abs() < 1e-9);
+        assert_eq!((scale_x, scale_y), (1.5, 1.0));
+    }
+
+    /// A pose the planar replay cannot express is reported, not exported at the raw OCS
+    /// point; it is labelled INSERT so it is not mistaken for a dropped array.
+    #[test]
+    fn single_nested_insert_with_an_unreplayable_pose_is_reported() {
+        let single = || {
+            let mut ins = array_insert();
+            ins.row_count = 1;
+            ins.column_count = 1;
+            ins
+        };
+        let mut tilted = single();
+        tilted.normal = Vector3::new(0.0, 0.8, 0.6);
+        let mut overflow = single();
+        overflow.rotation = f64::MAX;
+        let mut far = single();
+        far.insert_point = Vector3::new(cad_kernel::geom2d::MAX_SAFE_COORD * 2.0, 0.0, 0.0);
+        for ins in [tilted, overflow, far] {
+            let def = nested_grid(ins);
+            assert!(def.entities.is_empty());
+            assert_eq!(def.skipped_entity_types, ["INSERT"]);
+        }
+    }
+
+    /// The grid budget charges array copies only; a plain INSERT still exports at any limit.
+    #[test]
+    fn single_nested_insert_is_not_charged_against_the_grid_budget() {
+        let mut ins = array_insert();
+        ins.row_count = 1;
+        ins.column_count = 1;
+        let def = crate::memory_budget::with_test_limit(1, || nested_grid(ins));
+        assert!(def.skipped_entity_types.is_empty());
+        assert_eq!(def.entities.len(), 1);
     }
 
     /// #1360 x MINSERT: each replayed cell is the same INSERT, so it keeps the first-wins
