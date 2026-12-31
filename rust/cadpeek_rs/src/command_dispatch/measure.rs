@@ -1,9 +1,9 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols, execute_stats, finalize_measure_enrichments, JsonOutput,
-    LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec, MeasureRoomsRequest,
-    MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats, finalize_measure_enrichments,
+    JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
+    MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
@@ -32,6 +32,35 @@ pub struct MeasureRegion<'a> {
     pub bbox: Bounds,
 }
 
+/// Page field instances in report order, retaining their original indices and counts.
+/// Unmatched legends have no instances. Give each a trailing summary slot so they
+/// remain reachable without displacing any match or bypassing the output limit.
+pub(super) fn retain_symbol_page(
+    report: &mut crate::symbol_takeoff::SymbolTakeoffReport,
+    offset: usize,
+    limit: usize,
+) -> Option<usize> {
+    let end = if limit == 0 {
+        usize::MAX
+    } else {
+        offset.saturating_add(limit)
+    };
+    // Stable partition keeps legend order within each part, including on a mixed page.
+    report.symbols.sort_by_key(|group| group.instances.is_empty());
+    let mut position = 0;
+    report.symbols.retain_mut(|group| {
+        let start = position;
+        position += group.instances.len().max(1);
+        if position <= offset || start >= end {
+            return false;
+        }
+        group.instances.truncate(end - start);
+        group.instances.drain(..offset.saturating_sub(start));
+        true
+    });
+    (end < position).then_some(end)
+}
+
 impl<'a> MeasureRequest<'a> {
     pub fn rooms(&self, bbox: Bounds) -> Result<MeasureRoomsBody, CadError> {
         let o = &self.options;
@@ -51,7 +80,7 @@ impl<'a> MeasureRequest<'a> {
 
     pub fn symbols(&self, bbox: Bounds) -> Result<MeasureSymbolsBody, CadError> {
         let o = &self.options;
-        execute_measure_symbols(&MeasureSymbolsRequest {
+        let request = MeasureSymbolsRequest {
             file: o.file,
             layout: self.flags.layout,
             auto_rotate: o.auto_rotate,
@@ -61,12 +90,18 @@ impl<'a> MeasureRequest<'a> {
             unit: self.flags.unit,
             scale: o.scale,
             pack: self.finalize.pack,
-        })
+        };
+        execute_measure_symbols_at(&request, self.offset)
     }
 
-    /// The text CLI shares the JSON path's unit policy before exporting or printing areas.
-    pub fn unit_for_region(&self, region: &MeasureRegion<'_>) -> Result<Option<&'a str>, CadError> {
-        Ok(self.options.decide_unit(region.layout, region.bbox, false)?.unit)
+    /// The text CLI shares the JSON path's unit policy before exporting or printing areas,
+    /// and gets the same conflict reason so it can warn about the unit source.
+    pub fn unit_for_region(
+        &self,
+        region: &MeasureRegion<'_>,
+    ) -> Result<(Option<&'a str>, Option<&'static str>), CadError> {
+        let decision = self.options.decide_unit(region.layout, region.bbox, false)?;
+        Ok((decision.unit, decision.conflict_reason()))
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
@@ -275,19 +310,22 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
-        // Per-layout calls always see the original prior. The summary can only
-        // claim context verification if every layout actually used that prior.
-        let mut o = LayoutMeasureRequest { ..self.options };
         for layout in layouts {
-            let (row, from_context) = agg.measure_layout_with_source(&self.options, layout, bounds(layout)?)?;
-            o.unit_from_context &= from_context;
-            data.push(row);
+            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
+        // Each row reports its own source. The summary can only claim context
+        // verification if no layout replaced that prior, and otherwise repeats
+        // the conflict so the summed totals carry the same warning as the rows.
+        let conflict = agg.unit_conflict_reason();
+        let hints = conflict.map(|r| crate::response_envelope::degraded_hints_from_strings(&[r.to_owned()]));
         let (native, context) = finalize_measure_enrichments(&self.finalize)?;
-        let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
+        let body = agg
+            .into_body(data)
+            .with_measure_finalize(o.unit_from_context && conflict.is_none(), Some(native));
         output.write(
             "multi-layout measure",
-            &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context),
+            &ResponseEnvelope::with_context(request_doc_id_or_derive(o.file), body, context)
+                .with_degraded_hints(hints),
         )
     }
 

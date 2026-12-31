@@ -462,7 +462,8 @@ struct MeasureArgs {
     /// Include the original boundaries, deductions and instance history in a new PDF.
     #[arg(long, requires = "replay_areas")]
     evidence_pdf: Option<String>,
-    /// Count exploded vector symbols via structural legend-table matching and 0-layer unsupervised clustering
+    /// Count exploded vector symbols via legend matching and 0-layer clustering.
+    /// Page field instances across groups, then unmatched legend summaries (one slot each).
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
@@ -1712,6 +1713,14 @@ fn execute_stats_cmd(req: &StatsRequest<'_>, json: bool) -> Result<(), CadError>
         }
     }
     Ok(())
+}
+
+/// Text output has no `degraded_hints`; print the registered message on stderr instead.
+fn warn_reason(code: Option<&str>) {
+    if let Some(code) = code {
+        let message = cad_plugin_api::reason_codes::from_str(code).map_or("", |c| c.message());
+        eprintln!("warning: {code}: {message}");
+    }
 }
 
 fn execute_loops_cmd(req: &LoopsRequest<'_>, json: bool) -> Result<(), CadError> {
@@ -3001,6 +3010,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         "Measure Layout: all ({} layouts) | total_linear_length={:?} | total_net_area={:?}",
                         layouts.len(), agg.resolved_linear_length().0, agg.resolved_net_area().0
                     );
+                    warn_reason(agg.unit_conflict_reason());
                 }
                 return Ok(());
             }
@@ -3056,21 +3066,26 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         s.source, s.label, s.field_count, s.legend_excluded_count
                     );
                 }
+                if let Some(next) = body.next_offset {
+                    println!("  More symbol results available with --offset {next}");
+                }
             } else if rooms {
                 let body = request.rooms(bb)?;
                 persist()?;
                 print!("{}", body.human_summary);
             } else {
                 if loops {
-                    let mut req = request.loops(bb);
-                    req.unit = request.unit_for_region(&region)?;
+                    let (unit, conflict) = request.unit_for_region(&region)?;
+                    let req = LoopsRequest { unit, ..request.loops(bb) };
                     execute_loops_cmd(&req, false)?;
+                    warn_reason(conflict);
                 } else if instances {
                     print_instances_page(&request.instances(&region)?, false)?;
                 } else {
-                    let mut req = request.stats(bb);
-                    req.unit = request.unit_for_region(&region)?;
+                    let (unit, conflict) = request.unit_for_region(&region)?;
+                    let req = StatsRequest { unit, ..request.stats(bb) };
                     execute_stats_cmd(&req, false)?;
+                    warn_reason(conflict);
                 }
                 persist()?;
             }

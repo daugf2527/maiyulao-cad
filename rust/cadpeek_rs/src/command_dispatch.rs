@@ -2761,7 +2761,7 @@ pub fn execute_measure_rooms(
     })
 }
 
-/// Strongly-typed request for `measure --symbols` / `cad_measure(symbols=true)`.
+/// Strongly-typed request for `measure --symbols`.
 #[derive(Debug, Clone)]
 pub struct MeasureSymbolsRequest<'a> {
     pub file: &'a str,
@@ -2776,10 +2776,16 @@ pub struct MeasureSymbolsRequest<'a> {
     pub pack: &'a RulePack,
 }
 
-/// Execute legend-guided and unsupervised 0-layer exploded-symbol takeoff, shared identically
-/// by CLI `measure --symbols` and MCP `cad_measure(symbols=true)`.
+/// Return the first page of exploded-symbol evidence.
 pub fn execute_measure_symbols(
     req: &MeasureSymbolsRequest<'_>,
+) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    execute_measure_symbols_at(req, 0)
+}
+
+fn execute_measure_symbols_at(
+    req: &MeasureSymbolsRequest<'_>,
+    offset: usize,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
     let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
@@ -2808,12 +2814,7 @@ pub fn execute_measure_symbols(
     )
     .map_err(CadError::runtime)?;
 
-    let total = rep.symbols.len();
-    let truncated = req.limit > 0 && total > req.limit;
-    if truncated {
-        rep.symbols.truncate(req.limit);
-    }
-    let returned = rep.symbols.len();
+    let next_offset = measure::retain_symbol_page(&mut rep, offset, req.limit);
     let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
     // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
     crate::dimensions_scale::append_pdf_degraded_reasons(
@@ -2826,9 +2827,11 @@ pub fn execute_measure_symbols(
 
     Ok(crate::response_envelope::MeasureSymbolsBody {
         active_layout: rep.active_layout,
-        total,
-        returned,
-        truncated,
+        total: rep.total_symbol_groups,
+        returned: rep.symbols.len(),
+        returned_field_instances: rep.symbols.iter().map(|group| group.instances.len()).sum(),
+        truncated: next_offset.is_some(),
+        next_offset,
         legend_tables_found: rep.legend_tables_found,
         legend_templates_count: rep.legend_templates_count,
         unlabeled_clusters_count: rep.unlabeled_clusters_count,
@@ -3125,6 +3128,8 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
+    /// A layout replaced the saved project unit with its own calibration.
+    unit_conflict: bool,
 }
 
 impl MeasureFinalizeOpts<'_> {
@@ -3189,16 +3194,8 @@ impl MultiLayoutMeasureAggregator {
         layout: &str,
         bbox: Option<(f64, f64, f64, f64)>,
     ) -> Result<impl Serialize + use<>, CadError> {
-        Ok(self.measure_layout_with_source(req, layout, bbox)?.0)
-    }
-
-    fn measure_layout_with_source(
-        &mut self,
-        req: &LayoutMeasureRequest<'_>,
-        layout: &str,
-        bbox: Option<(f64, f64, f64, f64)>,
-    ) -> Result<(impl Serialize + use<>, bool), CadError> {
         let decision = req.decide_unit(layout, bbox, false)?;
+        self.unit_conflict |= decision.conflict_reason().is_some();
         let result = if self.is_loops_mode {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
@@ -3220,7 +3217,7 @@ impl MultiLayoutMeasureAggregator {
             self.push_space(res.paper.is_none(), res.total_net_area, Some(res.total_linear_length));
             LayoutMeasurement::Stats(res)
         };
-        Ok((TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra), decision.from_context))
+        Ok(TypedAgentEnvelope::hints_only(result, crate::response_envelope::EmptyExtra))
     }
     pub fn new(is_loops_mode: bool) -> Self {
         Self {
@@ -3230,7 +3227,14 @@ impl MultiLayoutMeasureAggregator {
             has_paper: false,
             net_area_acc: Some(0.0),
             linear_length_acc: 0.0,
+            unit_conflict: false,
         }
+    }
+
+    /// The reason to repeat on a multi-layout summary when any row did not use
+    /// the saved project unit, so the summed totals are not read as verified.
+    pub fn unit_conflict_reason(&self) -> Option<&'static str> {
+        self.unit_conflict.then_some(crate::scene_ir::UNIT_CONTEXT_CONFLICT)
     }
 
     /// Compatibility entry point for callers with canonical space labels only.

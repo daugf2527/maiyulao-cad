@@ -8,7 +8,9 @@ use std::process::Command;
 
 const CONFLICT: &str = "unit_context_conflicts_with_calibration";
 
-fn measure(path: &Path, args: &[&str]) -> Value {
+const REGION: &str = "--bbox=-100000,-100000,100000,100000";
+
+fn run(path: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CADPEEK_")
@@ -21,7 +23,6 @@ fn measure(path: &Path, args: &[&str]) -> Value {
         .current_dir(path.parent().unwrap())
         .arg("measure")
         .arg(path)
-        .arg("--json")
         .args(args)
         .output()
         .unwrap();
@@ -30,7 +31,26 @@ fn measure(path: &Path, args: &[&str]) -> Value {
         "{args:?} {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    serde_json::from_slice(&out.stdout).unwrap()
+    out
+}
+
+fn measure(path: &Path, args: &[&str]) -> Value {
+    serde_json::from_slice(&run(path, &[&["--json"][..], args].concat()).stdout).unwrap()
+}
+
+/// Text output: (stdout, whether stderr carries the conflict warning).
+fn measure_text(path: &Path, args: &[&str]) -> (String, bool) {
+    let out = run(path, args);
+    let warned = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .any(|l| l.starts_with(&format!("warning: {CONFLICT}: ")));
+    (String::from_utf8_lossy(&out.stdout).into_owned(), warned)
+}
+
+fn hints_conflict(hints: &Value) -> bool {
+    hints
+        .as_array()
+        .is_some_and(|hints| hints.iter().any(|h| h["reason_code"] == CONFLICT))
 }
 
 fn project() -> tempfile::TempDir {
@@ -74,6 +94,8 @@ fn saved_inches_do_not_replace_corroborated_centimeters() {
         let out = measure(&path, mode);
         assert_ne!(out["units_source"], "context_verified", "{mode:?}");
         let row = if mode.contains(&"all") {
+            // The summed summary repeats the row's warning instead of looking verified.
+            assert!(hints_conflict(&out["degraded_hints"]), "{mode:?}");
             &out["layouts_data"][0]
         } else {
             &out
@@ -84,11 +106,7 @@ fn saved_inches_do_not_replace_corroborated_centimeters() {
         assert_eq!(row["scale_source"], "dimlfac\u{d7}area_label_corroborated");
         assert_eq!(row["degraded"], true);
         assert!(has_conflict(row));
-        assert!(row["degraded_hints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|h| h["reason_code"] == CONFLICT));
+        assert!(hints_conflict(&row["degraded_hints"]));
         if mode.contains(&"--loops") {
             assert_eq!(row["loops"][0]["area_m2"], 24.0);
         }
@@ -169,4 +187,41 @@ fn uncalibrated_model_still_uses_project_units() {
     assert_eq!(out["total_net_area_m2"], 6.4516);
     assert_eq!(out["units_source"], "context_verified");
     assert!(!has_conflict(&out));
+}
+
+#[test]
+fn region_and_multi_layout_report_the_unit_source() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    for mode in [&[REGION][..], &[REGION, "--loops"]] {
+        let out = measure(&path, mode);
+        assert_eq!(out["total_net_area_m2"], 24.0, "{mode:?}");
+        assert_eq!(out["area_m2_confidence"], "conflicted", "{mode:?}");
+        assert_ne!(out["units_source"], "context_verified", "{mode:?}");
+        assert!(has_conflict(&out) && hints_conflict(&out["degraded_hints"]), "{mode:?}");
+    }
+    // Text output has no JSON hints, so the same reason goes to stderr.
+    let (stdout, warned) = measure_text(&path, &[REGION, "--loops"]);
+    assert!(stdout.contains("(Some(24.0) m2)"), "{stdout}");
+    assert!(warned);
+    assert!(measure_text(&path, &[REGION]).1);
+    assert!(measure_text(&path, &["--layout", "all"]).1);
+    assert!(measure_text(&path, &["--layout", "all", "--loops"]).1);
+}
+
+#[test]
+fn region_and_multi_layout_stay_quiet_without_a_conflict() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    let matched = ["--context", r#"{"base_unit":"cm"}"#];
+    for extra in [&[REGION][..], &["--layout", "all"]] {
+        let args = [&matched[..], extra].concat();
+        let out = measure(&path, &args);
+        assert_eq!(out["units_source"], "context_verified", "{extra:?}");
+        assert!(!hints_conflict(&out["degraded_hints"]), "{extra:?}");
+        assert!(!measure_text(&path, &args).1, "{extra:?}");
+        let forced = [&["--unit", "inch"][..], extra].concat();
+        assert!(!hints_conflict(&measure(&path, &forced)["degraded_hints"]), "{extra:?}");
+        assert!(!measure_text(&path, &forced).1, "{extra:?}");
+    }
 }

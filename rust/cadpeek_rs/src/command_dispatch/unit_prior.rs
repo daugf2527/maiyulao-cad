@@ -95,6 +95,10 @@ impl<'a> UnitDecision<'a> {
         }
     }
 
+    pub fn conflict_reason(self) -> Option<&'static str> {
+        self.conflict.then_some(UNIT_CONTEXT_CONFLICT)
+    }
+
     pub fn report(self, degraded: &mut bool, reasons: &mut Vec<String>) {
         if self.conflict {
             *degraded = true;
