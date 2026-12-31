@@ -396,14 +396,33 @@ impl DocDecodeCtx {
         let mut m = if let Some(embedded) = att.embedded_mtext.as_deref() {
             embedded.clone()
         } else {
+            // A flag-only record keeps the layout of the single-line ATTRIB it
+            // stands for: no wrapping box (`MText::new` defaults to a 10-unit
+            // one), its horizontal justification, and its first baseline where
+            // the single-line text puts it.
+            use acadrust::entities::AttachmentPoint as A;
             let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
+            let (align_x, align_y) = crate::geometry_core::attrib_align_fractions(att);
             let mut m = acadrust::entities::MText::new();
-            m.insertion_point = acadrust::Vector3::new(x, y, 0.);
+            m.rectangle_width = 0.0;
+            m.attachment_point = if align_x >= 1.0 {
+                A::TopRight
+            } else if align_x > 0.0 {
+                A::TopCenter
+            } else {
+                A::TopLeft
+            };
             m.style.clone_from(&att.text_style);
             m.height = att.height;
             m.rotation = cad_kernel::effective_text_rotation_wcs_rad(
                 &cad_kernel::KernelMat2D::identity(), att.normal, att.rotation,
             );
+            // `Top*` hangs the first baseline one line height below the
+            // insertion point (single spacing); the single-line anchor already
+            // sits `align_y` of that height above its baseline.
+            let lift = (1.0 - align_y) * att.height.abs();
+            let (s, c) = cad_kernel::mtext_rotation(&m).sin_cos();
+            m.insertion_point = acadrust::Vector3::new(x - lift * s, y + lift * c, 0.);
             m
         };
         // Keep the raw field for layout: reparsing the decoded text would turn

@@ -815,6 +815,24 @@ pub fn attrib_fit_span(
     Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
+/// Where the [`attrib_anchor_xy`] point sits in a single-line ATTRIB/ATTDEF glyph box, as
+/// fractions of its width (from the baseline start) and height (from the baseline).
+pub fn attrib_align_fractions(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+    let vertical = match att.vertical_alignment {
+        V::Top => 1.0,
+        V::Middle => 0.5,
+        _ => 0.0,
+    };
+    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
+    match att.horizontal_alignment {
+        H::Middle => (0.5, 0.5),
+        H::Center => (0.5, vertical),
+        H::Right => (1.0, vertical),
+        _ => (0.0, vertical),
+    }
+}
+
 pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
     let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
     let use_align = fit.is_none()
@@ -892,18 +910,7 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(span) if span > h * 0.05 => span,
         _ => est_w,
     };
-    let vertical = match att.vertical_alignment {
-        acadrust::entities::VerticalAlignment::Top => 1.0,
-        acadrust::entities::VerticalAlignment::Middle => 0.5,
-        _ => 0.0,
-    };
-    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
-    let (align_x, align_y) = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Middle => (0.5, 0.5),
-        acadrust::entities::HorizontalAlignment::Center => (0.5, vertical),
-        acadrust::entities::HorizontalAlignment::Right => (1.0, vertical),
-        _ => (0.0, vertical),
-    };
+    let (align_x, align_y) = attrib_align_fractions(att);
     let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
     Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
 }
@@ -3714,6 +3721,60 @@ mod leaf_bbox_tests {
                     let expected = shown.then(|| aabb_of_4(&corners).expect("finite label"));
                     assert_eq!(bounds.expect(&case), expected, "{case}");
                 }
+            }
+        }
+    }
+
+    /// A flag-only multiline ATTRIB (no embedded MTEXT) keeps the box of the
+    /// single-line ATTRIB it stands for: one line, the same baseline and height
+    /// band, and the anchor at the same fraction of its width, rotated or not.
+    #[test]
+    fn flag_only_multiline_attrib_measures_like_its_single_line_text() {
+        use acadrust::entities::{HorizontalAlignment as H, VerticalAlignment as V};
+        use acadrust::types::Vector3;
+        let doc = CadDocument::new();
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+        // Positions along and across the baseline, relative to the anchor.
+        let frame = |corners: [(f64, f64); 4], (ax, ay): (f64, f64), angle: f64| {
+            let (s, c) = angle.sin_cos();
+            let along = corners.map(|(x, y)| (x - ax) * c + (y - ay) * s);
+            let across = corners.map(|(x, y)| (y - ay) * c - (x - ax) * s);
+            let span = |v: [f64; 4]| (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            (span(along), span(across))
+        };
+        for angle in [0., std::f64::consts::FRAC_PI_6] {
+            for (h, v) in [
+                (H::Left, V::Baseline),
+                (H::Center, V::Baseline),
+                (H::Right, V::Baseline),
+                (H::Middle, V::Baseline),
+                (H::Center, V::Top),
+                (H::Right, V::Middle),
+                (H::Left, V::Top),
+            ] {
+                let mut att = acadrust::entities::AttributeEntity::simple("NOTE", "A LONG ATTRIBUTE VALUE WIDER THAN TEN UNITS");
+                att.height = 2.5;
+                att.rotation = angle;
+                att.insertion_point = Vector3::new(3., 4., 0.);
+                att.alignment_point = Vector3::new(40., 9., 0.);
+                att.horizontal_alignment = h;
+                att.vertical_alignment = v;
+                let anchor = attrib_anchor_xy(&att);
+                let (fx, _) = attrib_align_fractions(&att);
+                let single = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                att.is_multiline = true;
+                let multi = checked_attribute_corners_2d(&att, source).unwrap().unwrap();
+                let case = format!("{h:?}/{v:?} at {angle}");
+                let ((s0, s1), s_across) = frame(single, anchor, angle);
+                let ((m0, m1), m_across) = frame(multi, anchor, angle);
+                let tol = 1e-9 * (1. + s1.abs().max(m1.abs()));
+                assert!((s_across.0 - m_across.0).abs() < tol, "{case}: baseline {s_across:?} vs {m_across:?}");
+                assert!((s_across.1 - m_across.1).abs() < tol, "{case}: top {s_across:?} vs {m_across:?}");
+                assert!((s0 + fx * (s1 - s0)).abs() < tol, "{case}: single {s0}..{s1}");
+                assert!((m0 + fx * (m1 - m0)).abs() < tol, "{case}: multi {m0}..{m1}");
+                // Far wider than the 10-unit box `MText::new` starts with.
+                assert!(m1 - m0 > 10., "{case}: wrapped to {}", m1 - m0);
             }
         }
     }
