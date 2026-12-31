@@ -1,5 +1,5 @@
 //! Minimum-cost one-to-one assignment. Rows are sources, columns are targets.
-use bnum::BInt;
+use bnum::{cast::As, Int};
 use pathfinding::{kuhn_munkres::kuhn_munkres, matrix::Matrix};
 use serde::Serialize;
 use std::fmt;
@@ -46,10 +46,14 @@ impl fmt::Display for MatchError {
 impl std::error::Error for MatchError {}
 
 // A finite binary64 cost is an integer times 2^-1074. It takes at most
-// 2098 bits in those units. 34 limbs leave 77 more magnitude bits for
+// 2098 bits in those units. 2176 bits leave 77 more magnitude bits for
 // labels, slack and sums. Using integer weights avoids rounding away a
 // deciding edge and keeps even the largest cost below the solver's sentinel.
-type Exact = BInt<34>;
+// bnum sizes `Int<N>` in bytes (it used u64 limbs before 0.14), so state the
+// width in bits and check it at compile time.
+const EXACT_BITS: u32 = 2176;
+type Exact = Int<{ EXACT_BITS as usize / 8 }>;
+const _: () = assert!(Exact::BITS == EXACT_BITS);
 const FRACTION: u32 = f64::MANTISSA_DIGITS - 1;
 const HIDDEN: u64 = 1 << FRACTION;
 
@@ -62,7 +66,7 @@ fn parts(cost: f64) -> (u64, u32) {
 
 fn exact(cost: f64) -> Exact {
     let (mantissa, shift) = parts(cost);
-    Exact::from(mantissa) << shift
+    mantissa.as_::<Exact>() << shift
 }
 
 // Round the sum once to binary64 (nearest, ties to even). The leading bit
@@ -72,8 +76,11 @@ fn rounded_total(total: Exact) -> Result<f64, MatchError> {
     if total > exact(f64::MAX) {
         return Err(MatchError::TotalOverflow);
     }
-    let shift = total.bits().saturating_sub(f64::MANTISSA_DIGITS);
-    let mut leading = (total >> shift).unsigned_abs().digits()[0];
+    // A sum of non-negative costs: its magnitude is the value itself.
+    let total = total.unsigned_abs();
+    let shift = total.bit_width().saturating_sub(f64::MANTISSA_DIGITS);
+    // At most 53 significant bits remain, so the cast to u64 is exact.
+    let mut leading: u64 = (total >> shift).as_();
     if shift > 0 && total.bit(shift - 1) && (leading & 1 != 0 || total.trailing_zeros() < shift - 1)
     {
         leading += 1;
@@ -139,7 +146,7 @@ pub fn minimum_cost_matching(costs: &[Vec<f64>]) -> Result<Matching, MatchError>
         kuhn_munkres(&weights).1
     };
     let mut pairs = Vec::with_capacity(small);
-    let mut total = Exact::ZERO;
+    let mut total = Exact::default();
     for ij in assignment.into_iter().enumerate() {
         let (source_index, target_index) = original(ij);
         let cost = costs[source_index][target_index];
@@ -300,5 +307,25 @@ mod tests {
         let got = minimum_cost_matching(&[vec![1., 1.], vec![0., tiny]]).unwrap();
         assert_eq!(got.pairs[0].target_index, 1);
         assert_eq!(got.total_cost, 1.);
+    }
+
+    #[test]
+    fn exact_width_is_counted_in_bits_and_keeps_headroom() {
+        // bnum 0.14 sizes Int<N> in bytes; reading N as u64 limbs would leave
+        // only 272 bits and silently wrap the largest costs.
+        assert_eq!(Exact::BITS, 34 * u64::BITS);
+        let big = exact(f64::MAX);
+        assert_eq!(big.unsigned_abs().bit_width(), 2098);
+        assert_eq!(exact(f64::from_bits(1)).unsigned_abs().bit_width(), 1);
+        // A full 256-row assignment of maximal costs still fits, with sign room
+        // for the solver's negated weights.
+        let mut sum = Exact::default();
+        for _ in 0..256 {
+            sum += big;
+        }
+        assert_eq!(sum, big << 8_u32);
+        assert!(-sum < -big);
+        assert!(sum.unsigned_abs().bit_width() < Exact::BITS - 1);
+        assert_eq!(rounded_total(sum), Err(MatchError::TotalOverflow));
     }
 }
