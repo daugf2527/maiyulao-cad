@@ -53,6 +53,10 @@ use crate::{
 
 const MAX_WEB_SHEET_CACHE: usize = 8;
 const MAX_PINNED_SCENE_ENTITIES: usize = 250_000;
+/// Every answer the page reads is in WCS, never turned upright by the drawing's UCS: the page
+/// sends the coordinates it was given back as edits and notes, and both are written in WCS.
+/// Same rule as `--no-rotate` in the Node server's `sheetArgs`. Finished exports do not use it.
+const PAGE_AUTO_ROTATE: bool = false;
 const WEB_INFO_INSPECT_FIELDS: &str = "doc_id,active_layout,layouts,other_layouts,visible_entities,bbox,probe,texts,title_block,design_notes,native_tables,missing_shx_fonts,xrefs,needs_oda_fallback,oda_fallback_reason";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -217,7 +221,7 @@ impl NativeWebBackend {
             return Ok(hit);
         }
         ensure_not_cancelled()?;
-        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, &resolved, true)
+        let scene = crate::scene_ir::load_or_build_scene_with_rotate(file, &resolved, PAGE_AUTO_ROTATE)
             .map_err(CadError::from)?;
         let index = build_web_sheet_index(&scene)?;
         let release_mega = scene.entities.len() > MAX_PINNED_SCENE_ENTITIES;
@@ -436,7 +440,7 @@ fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> 
     let req = InspectRequest {
         file,
         layout,
-        auto_rotate: true,
+        auto_rotate: PAGE_AUTO_ROTATE,
         fields: if layout.eq_ignore_ascii_case("all") {
             None
         } else {
@@ -502,7 +506,7 @@ fn layers_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         file,
         layout,
         &QueryCountsOpts {
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             filter: SceneQueryFilter {
                 bbox: None,
                 layers: &[],
@@ -574,7 +578,7 @@ fn measure_in_request(
         },
         options: LayoutMeasureRequest {
             file,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             layers: &[],
             layer_csv: None,
             min_area: 0.0,
@@ -641,7 +645,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
             AuditLayoutBuildOpts {
                 file,
                 layout: "all",
-                auto_rotate: true,
+                auto_rotate: PAGE_AUTO_ROTATE,
                 domain: &eff_domain,
                 bbox_filter: None,
                 layers: &[],
@@ -670,7 +674,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         ))
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
     }
-    let (res, health) = audit_with_health(file, layout, true, None, &[], None)
+    let (res, health) = audit_with_health(file, layout, PAGE_AUTO_ROTATE, None, &[], None)
         .map_err(CadError::from)?;
     let eff_layout = res.active_layout.clone();
     let prepared = command_dispatch::prepare_audit_layout(
@@ -678,7 +682,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         &AuditLayoutBuildOpts {
             file,
             layout: &eff_layout,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             domain: &eff_domain,
             bbox_filter: None,
             layers: &[],
@@ -729,7 +733,7 @@ fn search_in_request(doc_path: &Path, layout: &str, raw_text: &str) -> Result<Va
         finalize: QueryFinalizeOpts {
             file,
             layout,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             instances: false,
             source_file: source_file.as_deref(),
             pack: &pack,
@@ -740,7 +744,7 @@ fn search_in_request(doc_path: &Path, layout: &str, raw_text: &str) -> Result<Va
         include_blocks: false,
     };
     let opts = QueryExecOpts {
-        auto_rotate: true,
+        auto_rotate: PAGE_AUTO_ROTATE,
         filter: SceneQueryFilter {
             bbox: None,
             layers: &[],
@@ -1090,7 +1094,7 @@ impl WebCadBackend for NativeWebBackend {
         match export_svg_to_vec(&SvgExportMemOpts {
             path: file,
             layout,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             theme,
             bbox_override: None,
             max_px: DEFAULT_SVG_MAX_PX,
@@ -1125,7 +1129,7 @@ impl WebCadBackend for NativeWebBackend {
         match crate::draw_binary::export_draw_binary_to_vec(&SvgExportMemOpts {
             path: file,
             layout,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             theme,
             bbox_override: None,
             max_px: DEFAULT_SVG_MAX_PX,
@@ -1161,7 +1165,7 @@ impl WebCadBackend for NativeWebBackend {
             file_a: before_str,
             file_b: after_str,
             layout,
-            auto_rotate: true,
+            auto_rotate: PAGE_AUTO_ROTATE,
             tol: None,
             auto_align: false,
             with_axes: false,
