@@ -538,25 +538,35 @@ fn xclip_per_cell_and_insert_attribs_unclipped_autocad_protocol_parity() {
         "scene_ir must also clip OUTSIDE_CLIP"
     );
 
-    let attr_item = inspect
-        .texts
-        .iter()
-        .find(|t| t.text == "OUTER_ATTR_UNCLIPPED")
-        .expect("AutoCAD protocol: INSERT.attributes must NOT be clipped by block XCLIP");
-    assert!(
-        (attr_item.x - 500.0).abs() < 1e-6 && (attr_item.y - 500.0).abs() < 1e-6,
-        "ATTRIB must stay in parent WCS (500, 500)"
-    );
-    // #1371: each of the 4 cells shows the unclipped ATTRIB at its (100 c, 100 r) offset, and
-    // inspect agrees with scene_ir on count and placement.
-    let mut inspect_attr: Vec<(i64, i64)> = inspect
+    // #1371: each of the 4 cells shows the unclipped ATTRIB at its (100 c, 100 r) offset; cell
+    // (0, 0) keeps the stored parent WCS (500, 500). inspect lists texts in reading order (top
+    // row first), so match the whole set instead of taking the first hit.
+    let inspect_attr: Vec<(f64, f64)> = inspect
         .texts
         .iter()
         .filter(|t| t.text == "OUTER_ATTR_UNCLIPPED")
-        .map(|t| (t.x.round() as i64, t.y.round() as i64))
+        .map(|t| (t.x, t.y))
         .collect();
-    inspect_attr.sort_unstable();
-    assert_eq!(inspect_attr, vec![(500, 500), (500, 600), (600, 500), (600, 600)]);
+    assert!(
+        !inspect_attr.is_empty(),
+        "AutoCAD protocol: INSERT.attributes must NOT be clipped by block XCLIP"
+    );
+    assert!(
+        inspect_attr
+            .iter()
+            .any(|&(x, y)| (x - 500.0).abs() < 1e-6 && (y - 500.0).abs() < 1e-6),
+        "cell (0, 0) ATTRIB must stay in parent WCS (500, 500)"
+    );
+    let expected = [(500.0, 500.0), (500.0, 600.0), (600.0, 500.0), (600.0, 600.0)];
+    assert_eq!(inspect_attr.len(), expected.len(), "one ATTRIB per MINSERT cell: {inspect_attr:?}");
+    for (ex, ey) in expected {
+        assert!(
+            inspect_attr
+                .iter()
+                .any(|&(x, y)| (x - ex).abs() < 1e-6 && (y - ey).abs() < 1e-6),
+            "missing ATTRIB at ({ex}, {ey}): {inspect_attr:?}"
+        );
+    }
     let scene_attr = scene
         .entities
         .iter()

@@ -910,17 +910,19 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
-        let points = if parent_mat == Mat4::IDENTITY {
-            probe_ctx.grid_points(ins, br)
+        // `grid_points` refuses INSERTs with attached ATTRIBs, so it never has any to bound.
+        let (points, attrib_points) = if parent_mat == Mat4::IDENTITY {
+            probe_ctx.grid_points(ins, br).map(|points| (points, Vec::new()))
         } else {
             None
         }
         .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
         let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-        let cells = cad_kernel::expander::placed_window_cells(
+        let cells = cad_kernel::expander::placed_window_cells_with_attribs(
             ins,
             base_pt,
             &points,
+            &attrib_points,
             bounds,
             crate::MAX_SAFE_COORD,
             parent_mat,

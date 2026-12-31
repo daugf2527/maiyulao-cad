@@ -104,10 +104,25 @@ def test_offsets_follow_rotation_but_not_scale(tmp_path):
     # R(90) * (30 c, 20 r) = (-20 r, 30 c) from the cell (0, 0) ATTRIB at (100, 60); scale 2 must not stretch it.
     want = sorted((round(100.0 - 20.0 * r, 6), round(60.0 + 30.0 * c, 6)) for r in range(ROWS) for c in range(COLS))
     assert sorted(expected) == want
-    got = [(e["bbox"][0], e["bbox"][1]) for e in attrib_rows(path)]
-    assert len(got) == ROWS * COLS
-    for g in got:
-        assert any(math.isclose(g[0], w[0], abs_tol=1e-6) and math.isclose(g[1], w[1], abs_tol=1e-6) for w in want), g
+    # inspect reports each text by its insertion point: exactly where ezdxf puts every cell's copy.
+    ins = json.loads(run("inspect", path, "--json"))["inspect"]
+    anchors_seen = sorted((round(t["x"], 6), round(t["y"], 6)) for t in ins["texts"] if t["text"] == "L-01")
+    assert anchors_seen == want
+    # query reports boxes: the 90 degree text grows by its scaled height (2.5 * 2) towards -x from
+    # the anchor, and cell (r, c) is cell (0, 0) moved by exactly the rotated, unscaled offset.
+    rows = attrib_rows(path)
+    assert len(rows) == ROWS * COLS
+    by_cell = {e["insert_handle_path"][-1].rsplit("[", 1)[1].rstrip("]"): e["bbox"] for e in rows}
+    assert sorted(by_cell) == sorted(f"{r},{c}" for r in range(ROWS) for c in range(COLS))
+    first = by_cell["0,0"]
+    assert math.isclose(first[2], 100.0, abs_tol=1e-6) and math.isclose(first[1], 60.0, abs_tol=1e-6)
+    assert math.isclose(first[2] - first[0], 5.0, abs_tol=1e-6)
+    for r in range(ROWS):
+        for c in range(COLS):
+            box = by_cell[f"{r},{c}"]
+            dx, dy = -ROW_SP * r, COL_SP * c
+            for k, d in enumerate((dx, dy, dx, dy)):
+                assert math.isclose(box[k], first[k] + d, abs_tol=1e-6), (r, c, box, first)
 
 
 def test_plain_insert_keeps_a_single_attrib(tmp_path):

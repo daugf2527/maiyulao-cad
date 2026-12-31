@@ -366,70 +366,113 @@ pub fn placed_window_cells(
     max_coord: f64,
     parent: Mat4,
 ) -> Option<Vec<InsertCellSe3>> {
+    placed_window_cells_with_attribs(ins, base, points, &[], window, max_coord, parent)
+}
+
+/// [`placed_window_cells`] for an `INSERT` whose attached `ATTRIB`s every cell shows at its
+/// MINSERT offset (#1371). `attrib_points` are those attributes in the block frame of cell
+/// `(0, 0)` (so any cell matrix places them where that cell shows them). They get their own
+/// envelope instead of joining `points`: one box spanning both the block content and a far
+/// attribute would admit almost every cell into any window. A cell is a candidate when either
+/// envelope reaches the window; the result is row-major without duplicates.
+pub fn placed_window_cells_with_attribs(
+    ins: &Insert,
+    base: Vector3,
+    points: &[Vector3],
+    attrib_points: &[Vector3],
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+) -> Option<Vec<InsertCellSe3>> {
     let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
     if truncated || !crate::transform::is_ocs_normal_standard_z(ins.normal) || points.is_empty()
         || parent.0[2] != 0. || parent.0[6] != 0. || !parent.0.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let mut pending = vec![(0, rows - 1, 0, cols - 1)];
-    let mut out = Vec::new();
-    while let Some((r, end_r, c, end_c)) = pending.pop() {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        let mut magnitude = 0.0_f64;
-        for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
-            let m = Mat4::from_insert_cell(ins, base, i, j, None);
-            if !m.0.iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            for p in points.iter().chain([&base]) {
-                let q = m.transform_point(*p);
-                if parent != Mat4::IDENTITY {
-                    for j in [0, 4] {
-                        magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
-                            + m.0[j+3].abs());
-                    }
-                }
-                for (axis, v) in [q.x, q.y].into_iter().enumerate() {
-                    if !v.is_finite() || v.abs() > max_coord {
-                        return None;
-                    }
-                    lo[axis] = lo[axis].min(v);
-                    hi[axis] = hi[axis].max(v);
-                }
-            }
-        }
-        if parent != Mat4::IDENTITY {
-            let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
-            for (axis, j) in [0,4].into_iter().enumerate() {
-                let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
-                let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
-                lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
-                hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
-                if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
-            }
-        }
-        if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
-            continue;
-        }
-        if (end_r - r).max(end_c - c) <= 3
-            || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
-        {
-            for row in r..=end_r {
-                for col in c..=end_c {
-                    out.push(InsertCellSe3::new(ins, base, None, row, col));
-                }
-            }
-        } else if end_r - r > end_c - c {
-            let mid = r + (end_r - r) / 2;
-            pending.extend([(r, mid, c, end_c), (mid + 1, end_r, c, end_c)]);
-        } else {
-            let mid = c + (end_c - c) / 2;
-            pending.extend([(r, end_r, c, mid), (r, end_r, mid + 1, end_c)]);
-        }
+    let search = GridWindowSearch { ins, base, rows, cols, window, max_coord, parent };
+    let mut out = search.cells(points, Some(&base))?;
+    if !attrib_points.is_empty() {
+        out.extend(search.cells(attrib_points, None)?);
+        out.sort_unstable();
+        out.dedup();
     }
-    out.sort_unstable_by_key(|cell| (cell.row, cell.col));
-    Some(out)
+    Some(out.into_iter().map(|(row, col)| InsertCellSe3::new(ins, base, None, row, col)).collect())
+}
+
+/// One windowed cell search over a planar `rows x cols` grid placed below `parent`.
+struct GridWindowSearch<'a> {
+    ins: &'a Insert,
+    base: Vector3,
+    rows: u16,
+    cols: u16,
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+}
+
+impl GridWindowSearch<'_> {
+    /// Row-major `(row, col)` of the cells whose placed `points` (plus `anchor`) may reach the
+    /// window.
+    fn cells(&self, points: &[Vector3], anchor: Option<&Vector3>) -> Option<Vec<(u16, u16)>> {
+        let &Self { ins, base, rows, cols, window, max_coord, parent } = self;
+        let mut pending = vec![(0, rows - 1, 0, cols - 1)];
+        let mut out = Vec::new();
+        while let Some((r, end_r, c, end_c)) = pending.pop() {
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            let mut magnitude = 0.0_f64;
+            for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
+                let m = Mat4::from_insert_cell(ins, base, i, j, None);
+                if !m.0.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                for p in points.iter().chain(anchor) {
+                    let q = m.transform_point(*p);
+                    if parent != Mat4::IDENTITY {
+                        for j in [0, 4] {
+                            magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
+                                + m.0[j+3].abs());
+                        }
+                    }
+                    for (axis, v) in [q.x, q.y].into_iter().enumerate() {
+                        if !v.is_finite() || v.abs() > max_coord {
+                            return None;
+                        }
+                        lo[axis] = lo[axis].min(v);
+                        hi[axis] = hi[axis].max(v);
+                    }
+                }
+            }
+            if parent != Mat4::IDENTITY {
+                let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
+                for (axis, j) in [0,4].into_iter().enumerate() {
+                    let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
+                    let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
+                    lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
+                    hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
+                    if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
+                }
+            }
+            if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
+                continue;
+            }
+            if (end_r - r).max(end_c - c) <= 3
+                || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
+            {
+                for row in r..=end_r {
+                    out.extend((c..=end_c).map(|col| (row, col)));
+                }
+            } else if end_r - r > end_c - c {
+                let mid = r + (end_r - r) / 2;
+                pending.extend([(r, mid, c, end_c), (mid + 1, end_r, c, end_c)]);
+            } else {
+                let mid = c + (end_c - c) / 2;
+                pending.extend([(r, end_r, c, mid), (r, end_r, mid + 1, end_c)]);
+            }
+        }
+        out.sort_unstable();
+        Some(out)
+    }
 }
 
 /// Single expanded 2D cell of an `INSERT` / `MINSERT` grid (projected from [`InsertCellSe3`]).
@@ -1994,6 +2037,83 @@ mod tests {
         let p = cells[0].mat4.apply_xy(5.0, 3.0);
         assert!((p.0 - (-15.0)).abs() < 1e-9);
         assert!((p.1 - 23.0).abs() < 1e-9);
+    }
+
+    /// #1371: attached ATTRIBs get their own window envelope. A window on any cell's ATTRIB copy
+    /// still finds that cell and every cell either envelope places in it, while a far ATTRIB no
+    /// longer stretches one merged envelope over most of the grid, also below a mirrored parent.
+    #[test]
+    fn window_cells_bound_attached_attribs_in_their_own_envelope() {
+        let mut ins = Insert::new("GRID", Vector3::new(11.0, 23.0, 0.0));
+        ins.row_count = 10;
+        ins.column_count = 10;
+        ins.row_spacing = 20.0;
+        ins.column_spacing = 30.0;
+        ins.rotation = 0.3;
+        let base = Vector3::ZERO;
+        let content = [Vector3::new(-1.0, -1.0, 0.0), Vector3::new(1.0, 1.0, 0.0)];
+        let attrib = [Vector3::new(500.0, 0.0, 0.0), Vector3::new(507.0, 2.5, 0.0)];
+        let mut outer = Insert::new("OUTER", Vector3::new(-900.0, 700.0, 0.0));
+        outer.rotation = 1.0;
+        outer.set_x_scale(-1.25);
+        outer.set_y_scale(1.25);
+        let nested = Mat4::from_insert_cell(&outer, Vector3::ZERO, 0, 0, None);
+        let placed_box = |m: &Mat4, pts: &[Vector3]| {
+            let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in pts {
+                let (x, y) = m.apply_xy(p.x, p.y);
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
+            b
+        };
+        let hits = |b: [f64; 4], w: [f64; 4]| b[0] <= w[2] && b[2] >= w[0] && b[1] <= w[3] && b[3] >= w[1];
+        let mut with_base = content.to_vec();
+        with_base.push(base);
+        let merged_points: Vec<Vector3> = content.iter().chain(&attrib).copied().collect();
+        for parent in [Mat4::IDENTITY, nested] {
+            for (r, c) in [(9u16, 9u16), (4, 7), (0, 0)] {
+                let at = parent.mul(&Mat4::from_insert_cell(&ins, base, r, c, None));
+                let window = placed_box(&at, &attrib);
+                let got: Vec<(u16, u16)> = placed_window_cells_with_attribs(
+                    &ins, base, &content, &attrib, window, 1e12, parent,
+                )
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+                let label = format!("parent={:?} cell=({r},{c})", parent != Mat4::IDENTITY);
+                assert!(got.windows(2).all(|w| w[0] < w[1]), "{label}: row-major, no duplicates");
+                assert!(got.contains(&(r, c)), "{label}: the cell whose ATTRIB is in the window");
+                for row in 0..10u16 {
+                    for col in 0..10u16 {
+                        let m = parent.mul(&Mat4::from_insert_cell(&ins, base, row, col, None));
+                        if hits(placed_box(&m, &with_base), window) || hits(placed_box(&m, &attrib), window) {
+                            assert!(got.contains(&(row, col)), "{label}: lost ({row},{col})");
+                        }
+                    }
+                }
+                assert!(got.len() <= 16, "{label}: {} candidates", got.len());
+                let merged = placed_window_cells(&ins, base, &merged_points, window, 1e12, parent)
+                    .expect("planar grid");
+                if (r, c) != (9, 9) {
+                    assert!(got.len() < merged.len(), "{label}: {} vs merged {}", got.len(), merged.len());
+                }
+            }
+            // No ATTRIBs: identical to the plain content-only search.
+            let window = [0.0, 0.0, 60.0, 60.0];
+            let plain: Vec<(u16, u16)> = placed_window_cells(&ins, base, &content, window, 1e12, parent)
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+            let none: Vec<(u16, u16)> =
+                placed_window_cells_with_attribs(&ins, base, &content, &[], window, 1e12, parent)
+                    .expect("planar grid")
+                    .iter()
+                    .map(|cell| (cell.row, cell.col))
+                    .collect();
+            assert_eq!(plain, none);
+        }
     }
 
     #[test]

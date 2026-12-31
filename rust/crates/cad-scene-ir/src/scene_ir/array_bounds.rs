@@ -229,12 +229,15 @@ impl Envelope {
     }
 }
 
+/// Block-frame points bounding what each cell draws, and separately the attached ATTRIBs every
+/// cell shows at its offset (#1371): a far attribute must get its own envelope rather than
+/// stretch the block's, or a window would admit nearly every cell.
 pub(super) fn points(
     ctx: &BuildCtx<'_>,
     ins: &Insert,
     br: &BlockRecord,
     parent: Mat4,
-) -> Option<Vec<Vector3>> {
+) -> Option<(Vec<Vector3>, Vec<Vector3>)> {
     if ctx.xclip.get(ins).is_some() || !cad_kernel::is_ocs_normal_standard_z(ins.normal) {
         return None;
     }
@@ -259,9 +262,7 @@ pub(super) fn points(
     if prod.is_nan() || prod >= crate::MAX_SAFE_COORD / 32768. {
         return None;
     }
-    let mut out = env.corners().to_vec();
-    out.extend(attrib_points(ctx.doc, &ctx.decode_ctx, ins)?);
-    Some(out)
+    Some((env.corners().to_vec(), attrib_points(ctx.doc, &ctx.decode_ctx, ins)?))
 }
 
 /// Attached ATTRIBs of `ins` mapped into its block frame. The DXF stores them once in parent
