@@ -4,9 +4,9 @@
 use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
 use acadrust::{
     entities::{Insert, Line},
-    tables::{BlockRecord, Layer, LineType, LineTypeElement},
+    tables::{BlockRecord, Layer, LineType, LineTypeElement, TextStyle},
     types::Vector3,
-    CadDocument, DxfReader, DxfWriter, EntityType,
+    CadDocument, DwgReader, DwgWriter, DxfReader, DxfWriter, EntityType,
 };
 use serde_json::Value;
 use std::path::Path;
@@ -155,4 +155,124 @@ fn decompiled_names_replay_into_a_drawing_with_no_symbol_name_findings() {
         assert!(copy.block_records.contains(name), "block {name}\ncode={code}");
     }
     assert!(!copy.line_types.contains("Dash's"), "code={code}");
+}
+
+fn cli(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+        .args(args)
+        .output()
+        .expect("run maiyulao-cad")
+}
+
+fn read_cad(path: &Path) -> CadDocument {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")) {
+        DwgReader::from_file(path).unwrap().read().unwrap()
+    } else {
+        DxfReader::from_file(path).unwrap().read().unwrap()
+    }
+}
+
+/// A legacy source whose text style name carries an apostrophe.
+fn write_owner_style_source(path: &Path) {
+    let mut doc = CadDocument::new();
+    let mut style = TextStyle::new("Owner's");
+    style.handle = doc.allocate_handle();
+    style.font_file = "txt.shx".into();
+    doc.text_styles.add(style).unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 1., 0.)))
+        .unwrap();
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dwg")) {
+        DwgWriter::write_to_file(path, &doc).unwrap();
+    } else {
+        DxfWriter::new(&doc).write_to_file(path).unwrap();
+    }
+}
+
+/// `edit` keeps updating a text style the source already has under a name the
+/// spec_audit charset would refuse for a new record, while a new style with such
+/// a name is still refused (review of #1387 on #1300).
+#[test]
+fn edit_updates_an_existing_apostrophe_text_style_but_refuses_a_new_one() {
+    for ext in ["dxf", "dwg"] {
+        let ws = workspace();
+        let src = ws.path().join(format!("source.{ext}"));
+        write_owner_style_source(&src);
+
+        // Transaction path (`tx.textStyle` -> transaction.rs).
+        eval(
+            ws.path(),
+            &format!(
+                "const tx = cad.open(\"source.{ext}\").beginEdit();\n\
+                 tx.textStyle(\"Owner's\", {{ font_file: \"romans.shx\", width_factor: 0.8 }});\n\
+                 const r = tx.commit(\"tx.{ext}\");\n\
+                 cad.assert(r.published, \"commit\");\n\
+                 return true;"
+            ),
+        );
+        let doc = read_cad(&ws.path().join(format!("tx.{ext}")));
+        let style = doc.text_styles.get("Owner's").expect("Owner's kept");
+        assert_eq!(style.font_file, "romans.shx", "{ext}");
+        assert!((style.width_factor - 0.8).abs() < 1e-9, "{ext}");
+        assert!(doc.text_styles.get("Owner_s").is_none(), "{ext}: no renamed copy");
+
+        // JSON edit path (`annotate --edit` -> edit_lossy.rs).
+        let q = cli(&["query", src.to_str().unwrap(), "--limit", "1", "--json"]);
+        assert!(q.status.success(), "{}", String::from_utf8_lossy(&q.stderr));
+        let qv: Value = serde_json::from_slice(&q.stdout).unwrap();
+        let spec = |name: &str| {
+            serde_json::json!({
+                "snapshot_version": qv["snapshot_version"],
+                "text_styles": [{ "name": name, "font_file": "isocp.shx" }],
+                "operations": []
+            })
+            .to_string()
+        };
+        let edit_json = ws.path().join("edit.json");
+        std::fs::write(&edit_json, spec("Owner's")).unwrap();
+        let out = ws.path().join(format!("edit.{ext}"));
+        let res = cli(&[
+            "annotate",
+            src.to_str().unwrap(),
+            "--edit",
+            edit_json.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(res.status.success(), "{ext}: {}", String::from_utf8_lossy(&res.stdout));
+        let doc = read_cad(&out);
+        assert_eq!(doc.text_styles.get("Owner's").expect("Owner's").font_file, "isocp.shx");
+
+        // A new style still has to pass the symbol-record charset on both paths.
+        std::fs::write(&edit_json, spec("Bob's")).unwrap();
+        let bad = ws.path().join(format!("bad.{ext}"));
+        let res = cli(&[
+            "annotate",
+            src.to_str().unwrap(),
+            "--edit",
+            edit_json.to_str().unwrap(),
+            "-o",
+            bad.to_str().unwrap(),
+            "--json",
+        ]);
+        assert!(!res.status.success(), "{ext}: new Bob's must be refused");
+        assert!(
+            String::from_utf8_lossy(&res.stdout).contains("invalid text style name"),
+            "{ext}: {}",
+            String::from_utf8_lossy(&res.stdout)
+        );
+        assert!(!bad.exists(), "{ext}");
+        let err = run(
+            ws.path(),
+            &format!(
+                "const tx = cad.open(\"source.{ext}\").beginEdit();\n\
+                 tx.textStyle(\"Bob's\", {{ font_file: \"romans.shx\" }});\n\
+                 tx.commit(\"bad_tx.{ext}\");\n\
+                 return true;"
+            ),
+        )
+        .expect_err("new Bob's via transaction");
+        assert!(err.contains("invalid text style name"), "{ext}: {err}");
+        assert!(!ws.path().join(format!("bad_tx.{ext}")).exists(), "{ext}");
+    }
 }
