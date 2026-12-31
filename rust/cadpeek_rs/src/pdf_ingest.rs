@@ -5251,12 +5251,20 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
                 .map(|f| f.message)
                 .collect()
         };
+        // Entities per layer, leaving out the overall viewport (ID 1) that
+        // `add_layout` puts on layer 0 of every `Page N` layout; the second
+        // value counts those viewports so a stray one still fails the test.
         let layer_counts = |doc: &CadDocument| {
             let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            let mut overall_viewports = 0usize;
             for e in doc.entities() {
+                if matches!(e, EntityType::Viewport(vp) if vp.id == 1 && vp.common.layer == "0") {
+                    overall_viewports += 1;
+                    continue;
+                }
                 *counts.entry(e.common().layer.clone()).or_default() += 1;
             }
-            counts
+            (counts, overall_viewports)
         };
         let want = |pairs: &[(&str, usize)]| {
             pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<std::collections::BTreeMap<_, _>>()
@@ -5266,7 +5274,7 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         let page = export_page(build_ocg_book_pdf(&[&["A,B", "A_B", "Wall", "WALL"]]), 1);
         assert_eq!(
             layer_counts(&page.doc),
-            want(&[("A_B", 1), ("A_B_2", 1), ("WALL_2", 1), ("Wall", 1)])
+            (want(&[("A_B", 1), ("A_B_2", 1), ("WALL_2", 1), ("Wall", 1)]), 0)
         );
         for name in ["A_B", "A_B_2", "Wall", "WALL_2"] {
             assert!(page.doc.layers.iter().any(|l| l.name == name), "{name}");
@@ -5285,7 +5293,8 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
         let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
         assert_eq!(
             layer_counts(&all.doc),
-            want(&[("A_B", 1), ("A_B_2", 2), ("A_B_3", 1), ("WALL_2", 1), ("Wall", 2)])
+            // Page 2 is a paper layout with its own overall viewport.
+            (want(&[("A_B", 1), ("A_B_2", 2), ("A_B_3", 1), ("WALL_2", 1), ("Wall", 2)]), 1)
         );
         for name in ["A_B", "A_B_2", "A_B_3", "Wall", "WALL_2"] {
             assert!(all.doc.layers.iter().any(|l| l.name == name), "{name}");
