@@ -1,7 +1,7 @@
 //! Bound a whole nested definition once, without creating any placed rows.
 //! Instance queries prune only outer grids to keep each public bbox complete.
 use super::{BuildCtx, CadDocument, EntityType, Insert, Mat4};
-use crate::decode_ctx::DocDecodeCtx;
+use crate::decode_ctx::{DocDecodeCtx, HostTextSyntax};
 use acadrust::entities::BoundaryEdge;
 use acadrust::tables::BlockRecord;
 use acadrust::Vector3;
@@ -20,10 +20,13 @@ pub(super) fn independent(doc: &CadDocument) -> bool {
                 || t.common.xdictionary_handle.is_some()
         }
         EntityType::AttributeDefinition(t) => t.flags.constant,
-        EntityType::AttributeEntity(t) => crate::is_single_numeric_token_char(t.value.trim()),
+        EntityType::AttributeEntity(t) => {
+            HostTextSyntax::of_attrib(t) == HostTextSyntax::MText
+                || crate::is_single_numeric_token_char(t.value.trim())
+        }
         _ => cad_kernel::as_insert(e).is_some_and(|i| {
             i.attributes.iter().any(|a| {
-                a.is_multiline
+                HostTextSyntax::of_attrib(a) == HostTextSyntax::MText
                     || a.common.xdictionary_handle.is_some()
                     || crate::is_single_numeric_token_char(a.value.trim())
             })
@@ -137,7 +140,9 @@ impl Envelope {
                     }
                 }
                 for a in &ins.attributes {
-                    if a.common.xdictionary_handle.is_some() || a.is_multiline {
+                    if a.common.xdictionary_handle.is_some()
+                        || HostTextSyntax::of_attrib(a) == HostTextSyntax::MText
+                    {
                         return None;
                     }
                     self.text(crate::attrib_visual_corners_2d(a, decode)?)?;

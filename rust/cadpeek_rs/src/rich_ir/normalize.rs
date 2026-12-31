@@ -3795,16 +3795,16 @@ impl<'a> RichBuildCtx<'a> {
         )
     }
 
-    fn attribute_label<'b>(&self, att: &'b AttributeEntity) -> Option<AttributeLabel<'b>> {
-        let text = self.decode_ctx.extract_attrib_text(
-            self.doc,
-            att,
-            self.style_font_name(&att.text_style),
-        );
+    fn attribute_label<'b>(&self, att: &'b AttributeEntity) -> Option<AttributeContent<'b>> {
+        let font = self.style_font_name(&att.text_style);
+        if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, att, font) {
+            return Some(AttributeContent::Multiline(Box::new(m)));
+        }
+        let text = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if text.is_empty() {
             return None;
         }
-        Some(AttributeLabel {
+        Some(AttributeContent::Single(AttributeLabel {
             text,
             underlined: cad_text_has_underline(&att.value),
             text_style: &att.text_style,
@@ -3818,17 +3818,39 @@ impl<'a> RichBuildCtx<'a> {
             rotation: att.rotation,
             handle: att.common.handle,
             etype: "ATTRIB",
-        })
+        }))
     }
 
     fn emit_attribute_label(
         &mut self,
-        label: AttributeLabel<'_>,
+        content: AttributeContent<'_>,
         mat: SceneMat2D,
         mat_scale: f64,
         style: StyleId,
         clip_id: Option<u32>,
     ) {
+        let label = match content {
+            AttributeContent::Single(label) => label,
+            AttributeContent::Multiline(m) => {
+                let Some(base) = self.styles.get(style) else {
+                    return self.skipped(m.common.handle.value(), "ATTRIB", "missing_style");
+                };
+                let layer = base.layer_name.clone();
+                let paint = MTextPaint {
+                    mat,
+                    mat_scale,
+                    eff_layer: &layer,
+                    eff_layer_lower: &layer.to_ascii_lowercase(),
+                    parent_color: base.color,
+                    lw_mm_x100: base.lineweight_mm_x100,
+                    alpha_u8: base.alpha,
+                    style_id: style,
+                    clip_id,
+                    etype: "ATTRIB",
+                };
+                return self.emit_mtext_entity(&m, &paint);
+            }
+        };
         let (width_factor, height) = resolve_style_wf_h(
             &self.text_styles,
             label.text_style,
@@ -5089,7 +5111,18 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MText(m) => {
-                self.emit_mtext_entity(m, ctx);
+                self.emit_mtext_entity(m, &MTextPaint {
+                    mat,
+                    mat_scale,
+                    eff_layer: ctx.eff_layer,
+                    eff_layer_lower: &ctx.eff_layer_lower,
+                    parent_color: ctx.parent_color,
+                    lw_mm_x100: ctx.lw_mm_x100,
+                    alpha_u8: ctx.alpha_u8,
+                    style_id,
+                    clip_id,
+                    etype: "MTEXT",
+                });
             }
             EntityType::AttributeEntity(att) => {
                 if att.flags.invisible {
@@ -5139,15 +5172,14 @@ impl<'a> RichBuildCtx<'a> {
                     handle: attdef.common.handle,
                     etype: "ATTDEF",
                 };
-                self.emit_attribute_label(label, mat, mat_scale, style_id, clip_id);
+                self.emit_attribute_label(AttributeContent::Single(label), mat, mat_scale, style_id, clip_id);
             }
             _ => {}
         }
     }
 
-    fn emit_mtext_entity(&mut self, m: &acadrust::entities::MText, ctx: &EmitCtx<'_>) {
-        let &EmitCtx {
-            e,
+    fn emit_mtext_entity(&mut self, m: &acadrust::entities::MText, ctx: &MTextPaint<'_>) {
+        let &MTextPaint {
             mat,
             mat_scale,
             eff_layer,
@@ -5158,8 +5190,8 @@ impl<'a> RichBuildCtx<'a> {
             clip_id,
             ..
         } = ctx;
-        let eff_layer_lower = ctx.eff_layer_lower.as_str();
-        let handle_hex = || ctx.handle_hex();
+        let eff_layer_lower = ctx.eff_layer_lower;
+        let handle = m.common.handle;
         let sfont = self.style_font_name(&m.style).to_string();
         let field_txt = self.decode_ctx.resolve_entity_field_text(
             self.doc,
@@ -5183,7 +5215,7 @@ impl<'a> RichBuildCtx<'a> {
         let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
         if layout.incomplete {
             self.note_unsupported("MTEXT_RUN_LIMIT");
-            return self.skip_entity(e, "mtext_run_limit");
+            return self.skipped(handle.value(), ctx.etype, "mtext_run_limit");
         }
         let rotation = super::text_layout::mtext_rotation(m);
         let (sr, cr) = rotation.sin_cos();
@@ -5236,8 +5268,8 @@ impl<'a> RichBuildCtx<'a> {
                     underlined: run.properties.underline(),
                     primary_font,
                     big_font: bf.clone(),
-                    etype: "MTEXT",
-                    handle: handle_hex(),
+                    etype: ctx.etype,
+                    handle: (!handle.is_null()).then(|| format!("{:X}", handle.value())),
                     is_label: true,
                     label_group: grp,
                     group_full_text: full_text.take(),
@@ -5257,9 +5289,9 @@ impl<'a> RichBuildCtx<'a> {
         &mut self,
         bars: Vec<cad_scene_ir::mtext_layout::StackBar<'_>>,
         local_to_world: impl Fn(f64, f64) -> [f64; 2],
-        ctx: &EmitCtx<'_>,
+        ctx: &MTextPaint<'_>,
     ) {
-        let &EmitCtx {
+        let &MTextPaint {
             mat_scale,
             eff_layer,
             parent_color,
@@ -5268,7 +5300,7 @@ impl<'a> RichBuildCtx<'a> {
             clip_id,
             ..
         } = ctx;
-        let eff_layer_lower = ctx.eff_layer_lower.as_str();
+        let eff_layer_lower = ctx.eff_layer_lower;
         let base_color = self
             .styles
             .get(style_id)
@@ -6194,6 +6226,25 @@ fn fit_span_metrics(text: &str, span: f64, aligned: bool, base_wf: f64, eff_h: f
     } else {
         (ratio.clamp(0.25, 1.40), eff_h)
     }
+}
+
+enum AttributeContent<'a> {
+    Single(AttributeLabel<'a>),
+    Multiline(Box<acadrust::entities::MText>),
+}
+
+/// Style and parent transform shared by MTEXT and embedded ATTRIB runs.
+struct MTextPaint<'a> {
+    mat: SceneMat2D,
+    mat_scale: f64,
+    eff_layer: &'a str,
+    eff_layer_lower: &'a str,
+    parent_color: ResolvedColor,
+    lw_mm_x100: Option<u16>,
+    alpha_u8: u8,
+    style_id: StyleId,
+    clip_id: Option<u32>,
+    etype: &'static str,
 }
 
 /// Decoded ATTRIB or ATTDEF with its original anchor and identity.
@@ -8305,6 +8356,7 @@ mod tests {
         assert!(!off.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
     }
 
+    mod multiline_attrib;
     mod proxy_labels;
 
     #[test]

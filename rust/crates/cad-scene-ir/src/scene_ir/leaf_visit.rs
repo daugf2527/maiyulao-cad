@@ -522,6 +522,9 @@ impl<'a> BuildCtx<'a> {
             return None;
         }
         let font = resolve_style_font(self.style_fonts, &att.text_style);
+        if let Some(m) = self.decode_ctx.attrib_mtext(self.doc, att, font) {
+            return self.visit_mtext(&m, leaf);
+        }
         let txt = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if txt.is_empty() {
             return None;

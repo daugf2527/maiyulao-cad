@@ -20,6 +20,7 @@
 //!    `VPCLIP` and Jacobian rescaling.
 
 use super::*;
+use crate::decode_ctx::HostTextSyntax;
 use acadrust::entities::BoundaryEdge;
 use cad_kernel::expander::{
     as_insert, block_base_point, check_block_expand, expand_insert_corner_cells_se3,
@@ -811,6 +812,10 @@ fn conservative_attrib_bounds(
     att: &acadrust::entities::AttributeEntity,
     mat: &Mat4,
 ) -> ConservativeBounds {
+    // An embedded label can be anywhere relative to the single-line OCS anchor.
+    if HostTextSyntax::of_attrib(att) == HostTextSyntax::MText {
+        return ConservativeBounds::Unbounded;
+    }
     if !att.height.is_finite() || !att.width_factor.is_finite() {
         return ConservativeBounds::Unbounded;
     }

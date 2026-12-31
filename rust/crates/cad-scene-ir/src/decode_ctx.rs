@@ -341,6 +341,13 @@ impl DocDecodeCtx {
         font_name: &str,
         syntax: HostTextSyntax,
     ) -> Option<String> {
+        let raw = Self::entity_field_value(doc, xdict)?;
+        let cleaned = self.decode_host_text(&raw, font_name, syntax);
+        let trimmed = cleaned.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }
+
+    fn entity_field_value(doc: &CadDocument, xdict: Option<Handle>) -> Option<String> {
         let xd_h = xdict.filter(|h| !h.is_null())?;
         let ObjectType::Dictionary(xd) = doc.objects.get(&xd_h)? else {
             return None;
@@ -362,9 +369,48 @@ impl DocDecodeCtx {
         if raw.trim().is_empty() {
             return None;
         }
-        let cleaned = self.decode_host_text(&raw, font_name, syntax);
-        let trimmed = cleaned.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        Some(raw)
+    }
+
+    /// The embedded MTEXT already lives in the INSERT's parent coordinates. Only
+    /// legacy flag-only records need an anchor and baseline reconstructed from OCS.
+    pub fn attrib_mtext(
+        &self,
+        doc: &CadDocument,
+        att: &AttributeEntity,
+        font_name: &str,
+    ) -> Option<acadrust::entities::MText> {
+        if HostTextSyntax::of_attrib(att) != HostTextSyntax::MText {
+            return None;
+        }
+        let mut m = if let Some(embedded) = att.embedded_mtext.as_deref() {
+            embedded.clone()
+        } else {
+            let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
+            let mut m = acadrust::entities::MText::new();
+            m.insertion_point = acadrust::Vector3::new(x, y, 0.);
+            m.style.clone_from(&att.text_style);
+            m.height = att.height;
+            m.rotation = cad_kernel::effective_text_rotation_wcs_rad(
+                &cad_kernel::KernelMat2D::identity(), att.normal, att.rotation,
+            );
+            m
+        };
+        // Keep the raw field for layout: reparsing the decoded text would turn
+        // escaped literals back into MTEXT controls. A stale cache must not win.
+        m.common.handle = att.common.handle;
+        m.common.xdictionary_handle = None;
+        if let Some(raw) = Self::entity_field_value(doc, att.common.xdictionary_handle) {
+            let plain = self.strip_mtext(&raw, font_name);
+            if !matches!(plain.trim(), "" | "####") {
+                m.value = raw;
+                return Some(m);
+            }
+        }
+        if m.value.trim().is_empty() {
+            m.value.clone_from(&att.value);
+        }
+        Some(m)
     }
 
     /// Authoritative `AttributeEntity` text extractor (`V6-17`):
@@ -590,6 +636,24 @@ mod host_text_syntax_tests {
         let ad = AttributeDefinition::new("PATH".into(), String::new(), PATH.into());
         assert_eq!(HostTextSyntax::of_attdef(&ad), HostTextSyntax::SingleLine);
         assert_eq!(c.extract_attdef_text(&doc, &ad, "", &ad.default_value), PATH);
+    }
+
+    #[test]
+    fn multiline_attrib_keeps_field_precedence_and_embedded_formatting() {
+        let mut doc = CadDocument::new();
+        let good = field_xdict(&mut doc, r"A\PB");
+        let stale = field_xdict(&mut doc, "####");
+        let mut att = AttributeEntity::simple("NOTE", "first");
+        let mut m = acadrust::entities::MText::new();
+        m.value = r"first\P{\C1;second}".into();
+        att.embedded_mtext = Some(Box::new(m));
+        let c = ctx(&doc);
+        for (dict, expected) in [(good, r"A\PB"), (stale, r"first\P{\C1;second}")] {
+            att.common.xdictionary_handle = Some(dict);
+            let note = c.attrib_mtext(&doc, &att, "").unwrap();
+            assert_eq!(note.value, expected);
+            assert_eq!(c.strip_mtext(&note.value, ""), c.extract_attrib_text(&doc, &att, ""));
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
+    checked_attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -336,14 +336,14 @@ fn add_attribute_extents(
     ctx: &ExtentsCtx<'_>,
     acc: &mut BlockExtent,
     depth: usize,
-) {
+) -> Result<(), CadError> {
     for att in &ins.attributes {
         let hidden = ctx.layer_states.is_some() && att.common.invisible;
         if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
             continue;
         }
         let source = TextSource { doc: ctx.doc, decode: ctx.decode };
-        let Some(corners) = attribute_corners_2d(att, source) else {
+        let Some(corners) = checked_attribute_corners_2d(att, source)? else {
             continue;
         };
         acc.any_entity = true;
@@ -354,6 +354,7 @@ fn add_attribute_extents(
             union_bbox(&mut acc.bbox, b);
         }
     }
+    Ok(())
 }
 
 fn visit_extent_entity(
@@ -362,7 +363,7 @@ fn visit_extent_entity(
     ctx: &mut ExtentsCtx<'_>,
     acc: &mut BlockExtent,
     depth: usize,
-) -> Result<(), String> {
+) -> Result<(), CadError> {
     if ctx.layer_states.is_some() && ent.common().invisible {
         return Ok(());
     }
@@ -372,8 +373,9 @@ fn visit_extent_entity(
             return Ok(());
         }
         let outer = std::mem::replace(&mut ctx.zero_hidden, hides_leaf);
-        let res = expand_insert_extents(ins, world, ctx, acc, depth);
-        add_attribute_extents(ins, world, ctx, acc, depth);
+        let res = expand_insert_extents(ins, world, ctx, acc, depth)
+            .map_err(CadError::from)
+            .and_then(|()| add_attribute_extents(ins, world, ctx, acc, depth));
         ctx.zero_hidden = outer;
         return res;
     }
@@ -389,7 +391,7 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
-    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
+    if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx)? {
         union_bbox(&mut acc.bbox, b);
     }
     Ok(())
@@ -1747,6 +1749,31 @@ mod tests {
             ins.attributes[0].common.layer = "ON".into();
         });
         assert_eq!(own_layer.unwrap(), note);
+    }
+
+    #[test]
+    fn multiline_attrib_extents_use_the_embedded_label_and_propagate_limits() {
+        use acadrust::entities::MText;
+        use cad_scene_ir::mtext_layout::MAX_RUNS;
+
+        let shown = |value: &str, hidden: bool| {
+            attribute_extents(|doc, h| {
+                let Some(EntityType::Insert(ins)) = doc.get_entity_mut(h) else {
+                    panic!("missing nested insert");
+                };
+                let att = &mut ins.attributes[0];
+                att.flags.invisible = hidden;
+                let m = MText::with_value(value, acadrust::Vector3::new(-60., 80., 0.)).with_height(4.);
+                att.embedded_mtext = Some(Box::new(m));
+            })
+        };
+        let [left, bottom, right, top] = shown(r"A\PB", false).unwrap();
+        assert!(left < 0. && top > 55.);
+        assert_eq!([bottom, right], [0., 10.]);
+
+        let over = r"{\C1;A}{\C2;A}".repeat(MAX_RUNS / 2 + 1);
+        assert!(shown(&over, false).unwrap_err().contains("MTEXT"));
+        assert_eq!(shown(&over, true).unwrap(), [0., 0., 10., 0.]);
     }
 
     #[test]

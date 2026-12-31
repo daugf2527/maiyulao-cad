@@ -7,6 +7,7 @@ use cad_kernel::mtext::estimate_cad_text_width;
 use serde::Serialize;
 use std::collections::HashMap;
 
+use crate::decode_ctx::HostTextSyntax;
 use crate::doc_loader::{entity_is_visible, load_cad_doc_cached, rot_xy};
 use crate::mtext_layout::{layout_mtext, mtext_rotation, LayoutOpts, MTEXT_DEFAULT_WIDTH};
 use crate::text_decode::{entity_text_style_name, iter_objects_deterministic, resolve_wf_h, text_style_wf_h};
@@ -838,8 +839,24 @@ pub fn attribute_corners_2d(
     att: &acadrust::entities::AttributeEntity,
     source: TextSource<'_>,
 ) -> Option<[(f64, f64); 4]> {
+    optional_estimate(checked_attribute_corners_2d(att, source)).flatten()
+}
+
+/// An embedded MTEXT has its own style, attachment and WCS insertion point.
+/// Its host's single-line value and OCS anchor cannot bound the laid-out rows.
+pub fn checked_attribute_corners_2d(
+    att: &acadrust::entities::AttributeEntity,
+    source: TextSource<'_>,
+) -> Result<Option<[(f64, f64); 4]>, crate::CadError> {
+    if att.flags.invisible {
+        return Ok(None);
+    }
     let font = doc_style_primary_font(source.doc, &att.text_style);
-    attrib_visual_corners_2d_with_font(att, source.decode, font)
+    if let Some(m) = source.decode.attrib_mtext(source.doc, att, font) {
+        let mfont = doc_style_primary_font(source.doc, &m.style);
+        return mtext_visual_corners_2d_with_font(&m, source, mfont);
+    }
+    Ok(attrib_visual_corners_2d_with_font(att, source.decode, font))
 }
 
 /// Non-mutating ATTRIB visual corner estimator using the resolved style font name.
@@ -1072,8 +1089,12 @@ pub fn leaf_entity_bbox_mat4(
 /// Optional rendering estimates have no error channel. Never use a partial
 /// rectangle for culling. The visible leaf walk reports the layout failure.
 pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadError>) -> Option<(f64, f64, f64, f64)> {
+    optional_estimate(bounds).flatten()
+}
+
+fn optional_estimate<T>(bounds: Result<T, crate::CadError>) -> Option<T> {
     match bounds {
-        Ok(bounds) => bounds,
+        Ok(bounds) => Some(bounds),
         Err(error) => {
             crate::cad_trace::emit("bounds.unavailable", serde_json::json!({"reason": error.to_string()}));
             None
@@ -1158,7 +1179,12 @@ pub fn leaf_entity_bbox_mat4_scaled(
             mtext_visual_corners_2d(m, source)?.and_then(|pts| box_of_4(pts))
         }
         EntityType::AttributeEntity(att) => {
-            attrib_visual_corners_2d(att, decode_ctx).and_then(|pts| box_of_4(pts))
+            let corners = if HostTextSyntax::of_attrib(att) == HostTextSyntax::MText {
+                checked_attribute_corners_2d(att, source)?
+            } else {
+                attrib_visual_corners_2d(att, decode_ctx)
+            };
+            corners.and_then(box_of_4)
         }
         other if cad_kernel::is_insert(other) => {
             let Some(ins) = cad_kernel::as_insert(other) else { return Ok(None) };
@@ -1605,11 +1631,8 @@ pub fn transform_insert_local_box_rotated_with_layers(
             if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
+            let source = TextSource { doc, decode: &decode_ctx };
+            if let Some(pts) = optional_estimate(checked_attribute_corners_2d(att, source))? {
                 for (ax, ay) in pts {
                     let (rx, ry) = apply_rot(ax, ay);
                     if rx.is_finite() && ry.is_finite() {
@@ -1996,11 +2019,7 @@ pub fn expand_insert_boxes_rec(
         {
             continue;
         }
-        if let Some(corners) = attrib_visual_corners_2d_with_font(
-            att,
-            leaf.decode,
-            doc_style_primary_font(doc, &att.text_style),
-        ) {
+        if let Some(corners) = attribute_corners_2d(att, TextSource { doc, decode: leaf.decode }) {
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
             let mut xmax = f64::NEG_INFINITY;
@@ -2944,11 +2963,11 @@ pub fn exact_insert_bbox_mat4_with_clips(
             if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
             }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
+            let source = TextSource { doc, decode: &decode_ctx };
+            let Some(corners) = optional_estimate(checked_attribute_corners_2d(att, source)) else {
+                return ExactInsertBbox::Fallback;
+            };
+            if let Some(pts) = corners {
                 let mut ax0 = f64::INFINITY;
                 let mut ay0 = f64::INFINITY;
                 let mut ax1 = f64::NEG_INFINITY;

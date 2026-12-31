@@ -107,17 +107,27 @@ pub(crate) fn extract_text_entity(
     });
 }
 
+pub(crate) enum MTextHost<'a> {
+    Standalone(&'a acadrust::entities::MText),
+    Attribute(&'a acadrust::entities::MText),
+}
+
 pub(crate) fn extract_mtext_entity(
     ctx: &DocViewContext<'_>,
-    m: &acadrust::entities::MText,
+    host: MTextHost<'_>,
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
-    target: &mut TextExtractTarget<'_>,
+    texts: &mut Vec<TextItem>,
 ) -> Result<(), crate::CadError> {
+    let (m, etype, xdict) = match host {
+        MTextHost::Standalone(m) => (m, "MTEXT", m.common.xdictionary_handle),
+        // attrib_mtext already resolved the field on the owning ATTRIB.
+        MTextHost::Attribute(m) => (m, "ATTRIB", None),
+    };
     let sfont = ctx.primary_decode_font(&m.style);
     let field = ctx.decode_ctx.resolve_entity_field_text(
         ctx.doc,
-        m.common.xdictionary_handle,
+        xdict,
         sfont,
         crate::decode_ctx::HostTextSyntax::MText,
     );
@@ -144,13 +154,13 @@ pub(crate) fn extract_mtext_entity(
         placement.rotation.cos_a,
         placement.rotation.sin_a,
     );
-    target.texts.push(TextItem {
+    texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
         cx: norm_coord(rcx),
         cy: norm_coord(rcy),
         text: txt,
-        etype: "MTEXT".to_string(),
+        etype: etype.to_string(),
         layer: meta.layer,
         aci: meta.aci,
         rgb: meta.rgb,
@@ -172,20 +182,23 @@ pub(crate) fn extract_attrib_entity(
     att: &acadrust::entities::AttributeEntity,
     meta: EntityStyleMeta,
     placement: &EntityPlacement<'_>,
-    target: &mut TextExtractTarget<'_>,
-) {
+    texts: &mut Vec<TextItem>,
+) -> Result<(), crate::CadError> {
     if att.flags.invisible || att.common.invisible {
-        return;
+        return Ok(());
     }
     let sfont = ctx.primary_decode_font(&att.text_style);
+    if let Some(m) = ctx.decode_ctx.attrib_mtext(ctx.doc, att, sfont) {
+        return extract_mtext_entity(ctx, MTextHost::Attribute(&m), meta, placement, texts);
+    }
     let txt = ctx.decode_ctx.extract_attrib_text(ctx.doc, att, sfont);
     if txt.is_empty() {
-        return;
+        return Ok(());
     }
     let (ox, oy) = attrib_anchor_xy(att);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {
-        return;
+        return Ok(());
     }
     let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
     let vb = visual_corners_aabb_xf(
@@ -195,12 +208,7 @@ pub(crate) fn extract_attrib_entity(
         placement.rotation.cos_a,
         placement.rotation.sin_a,
     );
-    let att_h = if !att.common.handle.is_null() {
-        Some(format!("{:X}", att.common.handle.value()))
-    } else {
-        meta.handle
-    };
-    target.texts.push(TextItem {
+    texts.push(TextItem {
         x: norm_coord(rx),
         y: norm_coord(ry),
         cx: norm_coord(rx),
@@ -216,9 +224,10 @@ pub(crate) fn extract_attrib_entity(
             att.rotation,
             att.height,
         )),
-        handle: att_h,
+        handle: meta.handle,
         visual_bbox: vb,
     });
+    Ok(())
 }
 
 pub(crate) fn extract_block_const_attdef(

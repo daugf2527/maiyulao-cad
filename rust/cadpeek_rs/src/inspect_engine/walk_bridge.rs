@@ -13,7 +13,7 @@ use super::entity_extract::{
     extract_attrib_entity, extract_block_const_attdef, extract_block_proxy_or_tarch,
     extract_mtext_entity, extract_multileader_text, extract_text_entity, extract_tolerance_text,
     extract_top_proxy_or_tarch, record_positioned_warning, record_raster_image_warning,
-    EntityPlacement, EntityStyleMeta, TextExtractTarget,
+    EntityPlacement, EntityStyleMeta, MTextHost, TextExtractTarget,
 };
 use super::table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
 use crate::dimensions_scale::{build_dim_item_rs, push_geom_anchors_for_entity, DimItem, NativeTableItem};
@@ -126,6 +126,30 @@ impl<'doc> WalkHooks<'doc> for InspectWalkHooks<'_, 'doc> {
             clips,
         })
     }
+}
+
+// Attached attributes are visited in the parent frame. The callback has no
+// WalkControl, so each sink retains its first error until the walk returns.
+fn extract_insert_attrib(
+    ctx: &DocViewContext<'_>,
+    visit: &AttribVisit<'_, '_>,
+    rotation: Rotation2D,
+    clips: &[ActiveClip],
+    texts: &mut Vec<TextItem>,
+) -> Result<(), crate::CadError> {
+    let handle = if visit.attrib.common.handle.is_null() {
+        visit.insert_entity.common().handle
+    } else {
+        visit.attrib.common.handle
+    };
+    let meta = EntityStyleMeta {
+        layer: visit.effective_layer.to_string(),
+        aci: visit.color.0,
+        rgb: visit.color.1,
+        handle: Some(format!("{:X}", handle.value())),
+    };
+    let placement = EntityPlacement { mat: visit.mat2d, rotation, clips, depth: visit.depth };
+    extract_attrib_entity(ctx, visit.attrib, meta, &placement, texts)
 }
 
 /// Active-layout + nested-block + PaperSpace-viewport sink driven by [`SceneWalker`].
@@ -266,6 +290,9 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     }
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
+        }
         if visit.depth == 0 && !self.in_viewport() && !visit.layer_hidden {
             let h_hex_str = format!("{:X}", visit.entity.common().handle.value());
             self.layout_status = self.record_top_level_stats(
@@ -283,27 +310,17 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     }
 
     fn on_insert_attrib(&mut self, visit: &AttribVisit<'doc, '_>) {
-        let ins_handle = Some(format!("{:X}", visit.insert_entity.common().handle.value()));
-        let meta = EntityStyleMeta {
-            layer: visit.effective_layer.to_string(),
-            aci: visit.color.0,
-            rgb: visit.color.1,
-            handle: ins_handle,
-        };
-        let placement = EntityPlacement {
-            mat: visit.mat2d,
-            rotation: self.ctx.rotation,
-            clips: &self.clips,
-            depth: visit.depth,
-        };
-        let mut target = TextExtractTarget {
-            texts: &mut self.accum.texts,
-            proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
-        };
-        extract_attrib_entity(self.ctx, visit.attrib, meta, &placement, &mut target);
+        if self.layout_status.is_ok() {
+            self.layout_status = extract_insert_attrib(
+                self.ctx, visit, self.ctx.rotation, &self.clips, &mut self.accum.texts,
+            );
+        }
     }
 
     fn on_entity(&mut self, visit: &EntityVisit<'doc, '_>) -> WalkControl {
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
+        }
         let e = visit.entity;
         let is_top_level = visit.depth == 0 && !self.in_viewport();
         let mat = visit.mat2d;
@@ -344,21 +361,20 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                 extract_text_entity(self.ctx, t, meta, &placement, &mut target);
             }
             EntityType::MText(m) => {
-                let mut target = TextExtractTarget {
-                    texts: &mut self.accum.texts,
-                    proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
-                };
-                if let Err(error) = extract_mtext_entity(self.ctx, m, meta, &placement, &mut target) {
+                if let Err(error) = extract_mtext_entity(
+                    self.ctx, MTextHost::Standalone(m), meta, &placement, &mut self.accum.texts,
+                ) {
                     self.layout_status = Err(error);
                     return WalkControl::Stop;
                 }
             }
             EntityType::AttributeEntity(att) if !is_top_level => {
-                let mut target = TextExtractTarget {
-                    texts: &mut self.accum.texts,
-                    proxy_banners_filtered: &mut self.accum.proxy_banners_filtered,
-                };
-                extract_attrib_entity(self.ctx, att, meta, &placement, &mut target);
+                if let Err(error) = extract_attrib_entity(
+                    self.ctx, att, meta, &placement, &mut self.accum.texts,
+                ) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             // Uninstantiated top-level ATTDEF templates are NOT physical drawing text
             // (still queryable via `query --type ATTDEF`).
@@ -541,6 +557,9 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
     }
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
+        }
         if visit.depth == 0 {
             self.layout_status = self.record_top_box(visit.entity, visit.anno_mat);
             if self.layout_status.is_err() {
@@ -551,27 +570,17 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
     }
 
     fn on_insert_attrib(&mut self, visit: &AttribVisit<'doc, '_>) {
-        let ins_handle = Some(format!("{:X}", visit.insert_entity.common().handle.value()));
-        let meta = EntityStyleMeta {
-            layer: visit.effective_layer.to_string(),
-            aci: visit.color.0,
-            rgb: visit.color.1,
-            handle: ins_handle,
-        };
-        let placement = EntityPlacement {
-            mat: visit.mat2d,
-            rotation: Rotation2D::identity(),
-            clips: &self.clips,
-            depth: visit.depth,
-        };
-        let mut target = TextExtractTarget {
-            texts: &mut self.ps.texts,
-            proxy_banners_filtered: &mut self.ps.banners_filtered,
-        };
-        extract_attrib_entity(self.ctx, visit.attrib, meta, &placement, &mut target);
+        if self.layout_status.is_ok() {
+            self.layout_status = extract_insert_attrib(
+                self.ctx, visit, Rotation2D::identity(), &self.clips, &mut self.ps.texts,
+            );
+        }
     }
 
     fn on_entity(&mut self, visit: &EntityVisit<'doc, '_>) -> WalkControl {
+        if self.layout_status.is_err() {
+            return WalkControl::Stop;
+        }
         let e = visit.entity;
         let is_top = visit.depth == 0;
         let mat = visit.mat2d;
@@ -612,11 +621,9 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                 extract_text_entity(self.ctx, t, meta, &placement, &mut target);
             }
             EntityType::MText(m) => {
-                let mut target = TextExtractTarget {
-                    texts: &mut self.ps.texts,
-                    proxy_banners_filtered: &mut self.ps.banners_filtered,
-                };
-                if let Err(error) = extract_mtext_entity(self.ctx, m, meta, &placement, &mut target) {
+                if let Err(error) = extract_mtext_entity(
+                    self.ctx, MTextHost::Standalone(m), meta, &placement, &mut self.ps.texts,
+                ) {
                     self.layout_status = Err(error);
                     return WalkControl::Stop;
                 }
@@ -638,11 +645,12 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                 extract_table_entity(self.ctx, e, tb, &tbl_place, &mut tsink);
             }
             EntityType::AttributeEntity(att) if !is_top => {
-                let mut target = TextExtractTarget {
-                    texts: &mut self.ps.texts,
-                    proxy_banners_filtered: &mut self.ps.banners_filtered,
-                };
-                extract_attrib_entity(self.ctx, att, meta, &placement, &mut target);
+                if let Err(error) = extract_attrib_entity(
+                    self.ctx, att, meta, &placement, &mut self.ps.texts,
+                ) {
+                    self.layout_status = Err(error);
+                    return WalkControl::Stop;
+                }
             }
             EntityType::AttributeDefinition(attdef) if !is_top => {
                 let mut target = TextExtractTarget {
