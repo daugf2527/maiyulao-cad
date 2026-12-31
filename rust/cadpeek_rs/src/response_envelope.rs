@@ -2506,15 +2506,45 @@ mod tests {
             layouts_data: vec![],
             total_net_area_unavailable_reason: Some("mixed_layout_coordinate_systems"),
             total_linear_length_unavailable_reason: Some("not_computed_in_loops_mode"),
+            degraded_reasons: vec![],
+            degraded_hints: vec![],
             units_source: None,
             native: None,
         };
         let env = ResponseEnvelope::new(Some("doc-42".to_string()), body);
         let mut val = serde_json::to_value(&env).expect("serialize measure body");
+        assert!(val.get("degraded_reasons").is_none(), "empty summary reasons must be omitted");
+        assert!(val.get("degraded_hints").is_none(), "empty summary hints must be omitted");
         let before = serde_json::to_string(&val).unwrap();
         crate::doc_identity::attach_agent_fields(&mut val, Some("doc-42"));
         let after = serde_json::to_string(&val).unwrap();
         assert_eq!(before, after, "ResponseEnvelope must be attach_agent_fields fixed point");
+    }
+
+    #[test]
+    fn multi_layout_measure_summary_carries_unit_context_conflict_inline() {
+        use crate::command_dispatch::MultiLayoutMeasureAggregator;
+
+        let mut agg = MultiLayoutMeasureAggregator::new(false);
+        agg.context_conflict = true;
+        let env = ResponseEnvelope::new(None, agg.into_body::<Value>(vec![]));
+        let val = serde_json::to_value(&env).expect("serialize conflicting summary");
+        assert_eq!(
+            val["degraded_reasons"],
+            json!([crate::scene_ir::UNIT_CONTEXT_CONFLICT]),
+            "a layout that set the saved unit aside must surface on the summary"
+        );
+        let hints = val["degraded_hints"].as_array().expect("inline hints");
+        assert_eq!(hints.len(), 1, "hints mirror reasons one-to-one");
+        let keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+        let at = keys.iter().position(|k| *k == "degraded_reasons").unwrap();
+        assert_eq!(keys.get(at + 1).copied(), Some("degraded_hints"));
+
+        let clean = MultiLayoutMeasureAggregator::new(false);
+        let env = ResponseEnvelope::new(None, clean.into_body::<Value>(vec![]));
+        let val = serde_json::to_value(&env).expect("serialize clean summary");
+        assert!(val.get("degraded_reasons").is_none());
+        assert!(val.get("degraded_hints").is_none());
     }
 
     #[test]
