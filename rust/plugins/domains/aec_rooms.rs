@@ -285,6 +285,12 @@ enum LabelUse<'a> {
     PlanEvidence,
 }
 
+const ROOM_ATTRIBUTE_SUFFIXES: &[&str] = &[
+    "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
+    "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
+    "等级", "系数", "限值", "指标",
+];
+
 const EN_ROOM_WORDS: &[&str] = &[
     "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
     "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
@@ -319,19 +325,20 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
                 excluded = true;
                 continue;
             }
-            // Splitting a long note must not promote embedded words like ROOM in MUSHROOM.
-            if preference.is_none() && line.is_ascii()
-                && !line.split(|c: char| !c.is_ascii_alphanumeric()).any(is_room_word)
-            {
-                continue;
-            }
-            let score = room_label_score(line, usage);
+            let score = score_room_text(line, usage, true);
             if score == 100 {
                 if preference == Some(true) {
                     return (line, score);
                 }
                 first.get_or_insert((line, score));
             }
+        }
+        // Wrapping a column header must not turn its first line into a room name.
+        // A numeric area or a finish description is not a standalone attribute.
+        if !crate::domain_lexicons_disabled()
+            && text.lines().next_back().is_some_and(|last| ROOM_ATTRIBUTE_SUFFIXES.contains(&last.trim()))
+        {
+            return (text, -5);
         }
         if let Some(candidate) = first {
             return candidate;
@@ -346,6 +353,10 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
 // A level or finish can support single-line room detection without
 // becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
+    score_room_text(s, usage, false)
+}
+
+fn score_room_text(s: &str, usage: LabelUse<'_>, split_line: bool) -> i32 {
     let t = s.trim();
     if t.is_empty() {
         return -10;
@@ -383,12 +394,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        let attr_suffixes = [
-            "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
-            "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
-            "等级", "系数", "限值", "指标",
-        ];
-        if attr_suffixes.iter().any(|sf| t.ends_with(sf)) {
+        if ROOM_ATTRIBUTE_SUFFIXES.iter().any(|sf| t.ends_with(sf)) {
             return -5;
         }
         let cn_specific = [
@@ -419,7 +425,14 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
-        if EN_ROOM_WORDS.iter().any(|k| up.contains(k)) {
+        // For a line extracted from a longer annotation, require a whole English
+        // word even when the surrounding note contains non-ASCII punctuation.
+        let english_match = if split_line {
+            t.split(|c: char| !c.is_alphanumeric()).any(is_room_word)
+        } else {
+            EN_ROOM_WORDS.iter().any(|k| up.contains(k))
+        };
+        if english_match {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
             return 100;
         }
