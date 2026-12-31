@@ -50,20 +50,51 @@ fn previous(root: &Path) -> io::Result<Option<Previous>> {
     // The CAD directory can contain a copy of another directory's manifest.
     if old.items.len() > super::MAX_KEPT_FRAMES
         || old.frames_json_path != old.out_dir.join("frames.json")
-        || std::path::absolute(&old.out_dir)? != std::path::absolute(root)?
+        || !crate::writeback::same_target_path(&old.out_dir, root)
     {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(Some(old))
 }
 
-fn remove_regular(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => fs::remove_file(path),
-        Ok(_) => Err(io::ErrorKind::InvalidData.into()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+fn remove_regular(path: &Path, current: &HashSet<&Path>) -> io::Result<()> {
+    if current.contains(path) {
+        return Ok(());
     }
+    let old = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if !old.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // A case-only rename can mean either two distinct files or one current output.
+    // Retire the old spelling only when we can prove that the files differ.
+    if let Some(other) = current
+        .iter()
+        .find(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+    {
+        let new = fs::symlink_metadata(other)?;
+        if !new.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (old.dev(), old.ino()) == (new.dev(), new.ino()) {
+                return Ok(());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if path.canonicalize()? == other.canonicalize()? {
+                return Ok(());
+            }
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    fs::remove_file(path)
 }
 
 fn cleanup(root: &Path, old: Previous, new: &SplitFramesOutcome) -> bool {
@@ -81,19 +112,7 @@ fn cleanup(root: &Path, old: Previous, new: &SplitFramesOutcome) -> bool {
             complete = false;
             return;
         }
-        let target = root.join(name);
-        if current.contains(target.as_path()) {
-            return;
-        }
-        // A case-only change can address the file just written on a case-insensitive volume.
-        if current
-            .iter()
-            .any(|p| p.as_os_str().eq_ignore_ascii_case(target.as_os_str()))
-        {
-            complete = false;
-            return;
-        }
-        complete &= remove_regular(&target).is_ok();
+        complete &= remove_regular(&root.join(name), &current).is_ok();
     };
     for item in old.items {
         let stem = frame_stem(

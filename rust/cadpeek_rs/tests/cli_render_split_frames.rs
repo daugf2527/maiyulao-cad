@@ -358,6 +358,55 @@ fn split_frames_reexport_removes_only_superseded_outputs() {
 }
 
 #[test]
+fn split_frames_reexport_recognizes_the_same_directory_through_dot_dot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    std::fs::create_dir(root.join("parent")).unwrap();
+    let input = root.join("sheet.dxf");
+    build_sheet_row_fixture(&input, &[3]);
+    let out = root.join("sheets");
+    let first = split_into(&input, &root.join("parent/../sheets"), "pdf");
+    let stale = Path::new(first["items"][0]["pdf_path"].as_str().unwrap());
+    assert!(stale.is_file());
+    let next = split_into(&input, &out, "jpg");
+    assert!(!stale.exists() && !out.join("frames_all.pdf").exists());
+    assert!(Path::new(next["items"][0]["jpg_path"].as_str().unwrap()).is_file());
+    assert!(next.get("degraded_reasons").is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn split_frames_reexport_distinguishes_case_only_names_by_file_identity() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("sheet.dxf");
+    build_sheet_row_fixture(&input, &[3]);
+    let out = root.join("sheets");
+    let first = split_into(&input, &out, "jpg");
+    let current = Path::new(first["items"][0]["jpg_path"].as_str().unwrap());
+    let upper = out.join("frame_01_SHEET.jpg");
+    assert_eq!(current, out.join("frame_01_sheet.jpg"));
+    let case_sensitive = !upper.exists();
+    // Model an earlier sheet numbered SHEET, then export the unnumbered sheet again.
+    if case_sensitive {
+        fs::rename(current, &upper).unwrap();
+    }
+    let manifest = out.join("frames.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    old["items"][0]["drawing_no"] = "SHEET".into();
+    old["items"][0]["jpg_path"] = serde_json::json!(upper);
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+    let next = split_into(&input, &out, "jpg");
+    assert!(current.is_file());
+    assert_eq!(upper.exists(), !case_sensitive);
+    assert!(next.get("degraded_reasons").is_none());
+}
+
+#[test]
 fn split_frames_reexport_preserves_foreign_paths_and_reports_blocked_cleanup() {
     use std::fs;
 
