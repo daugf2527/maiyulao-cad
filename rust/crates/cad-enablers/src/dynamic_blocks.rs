@@ -287,6 +287,32 @@ pub fn extract_all_dynamic_blocks(doc: &CadDocument) -> Vec<DynamicBlockInstance
     extract_dynamic_blocks_from_entities(doc, doc.model_space_entities())
 }
 
+// The definition fixes the property names and their source handles. INSERT caches
+// only supply values. Ask acadrust once per definition for this metadata rather
+// than guessing from localized labels or dropping real XY dimensions as well.
+fn point_property_names(doc: &CadDocument, definition: Handle) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Ok(properties) = doc.dynamic_block_properties(definition, None) else {
+        // If the source cannot be established, keep every existing BOM key.
+        return names;
+    };
+    for prop in properties {
+        if matches!(
+            doc.objects.get(&prop.parameter_handle),
+            Some(ObjectType::DynamicBlock(DynamicBlockObject {
+                data: DynamicBlockData::PointParameter(_),
+                ..
+            }))
+        ) {
+            names.insert(prop.name);
+        } else {
+            // The last property wins in the instance parameter map.
+            names.remove(&prop.name);
+        }
+    }
+    names
+}
+
 /// Group `INSERT` entities from an arbitrary entity iterator (ModelSpace or PaperSpace layout)
 /// into distinct BOM variants keyed by `(canonical_block_name, visibility_state, key_dimensional_params)`.
 pub fn group_dynamic_bom_variants_from_entities<'a>(
@@ -295,9 +321,22 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
 ) -> Vec<DynamicBomVariant> {
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
+    let mut point_names = HashMap::new();
     for info in extract_dynamic_blocks_from_entities(doc, entities) {
+        let grips = info
+            .definition_handle
+            .as_deref()
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .map(Handle::new)
+            .map(|h| point_names.entry(h).or_insert_with(|| point_property_names(doc, h)));
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
+            // A lookup or properties table can replace a grip with a same-named text value.
+            if matches!(v, DynamicParamValue::Real(_))
+                && grips.as_ref().is_some_and(|names| names.contains(k))
+            {
+                continue;
+            }
             // Skip visibility parameter itself (represented in visibility_state) and None.
             if matches!(v, DynamicParamValue::None) {
                 continue;
