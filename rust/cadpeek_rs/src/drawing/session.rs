@@ -20,7 +20,7 @@ use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, Color, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
-    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
+    attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled_with, LeaderContentCache, TextSource,
 };
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
@@ -97,6 +97,8 @@ struct ExtentsCtx<'a> {
     clip_index: XClipIndex,
     /// Boundaries of the clipped inserts being walked, in the coordinates of the walk.
     clips: Vec<ActiveClip>,
+    /// Shared by every block MULTILEADER this walk measures.
+    leaders: LeaderContentCache<'a>,
 }
 
 impl<'a> ExtentsCtx<'a> {
@@ -116,6 +118,7 @@ impl<'a> ExtentsCtx<'a> {
             memo: Default::default(),
             clip_index: if clipped { build_xclip_index(doc) } else { XClipIndex::default() },
             clips: Vec::new(),
+            leaders: LeaderContentCache::default(),
         }
     }
 
@@ -296,16 +299,17 @@ fn expand_insert_extents(
     res
 }
 
-fn leaf_extent(
-    doc: &CadDocument,
+fn leaf_extent<'a>(
+    doc: &'a CadDocument,
     ent: &EntityType,
     world: &Mat4,
     is_identity: bool,
-    decode: &DocDecodeCtx,
+    decode: &'a DocDecodeCtx,
+    leaders: &mut LeaderContentCache<'a>,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match ent {
         EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
-        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, TextSource { doc, decode }, 1.0),
+        _ => leaf_entity_bbox_mat4_scaled_with(ent, world, is_identity, TextSource { doc, decode }, 1.0, leaders),
     }
 }
 
@@ -314,9 +318,9 @@ fn clipped_leaf_extent(
     ent: &EntityType,
     world: &Mat4,
     is_identity: bool,
-    ctx: &ExtentsCtx<'_>,
+    ctx: &mut ExtentsCtx<'_>,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-    let Some(bounds) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)? else {
+    let Some(bounds) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode, &mut ctx.leaders)? else {
         return Ok(None);
     };
     Ok(match ent {
@@ -1074,7 +1078,7 @@ impl NativeDrawingBuilder {
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
                     if let Ok(Some((x0, y0, x1, y1))) =
-                        leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
+                        leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx, &mut LeaderContentCache::default())
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
                     }

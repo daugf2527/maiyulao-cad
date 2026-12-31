@@ -536,7 +536,9 @@ fn multileader_block_in_its_own_block_stops_at_the_cycle() {
 
 #[test]
 fn multileader_block_issues_leave_the_leader_drawn() {
-    use crate::entity_geom::leader::{block_content_placement, BlockContentIssue};
+    use crate::entity_geom::leader::{
+        block_content_placement, block_content_placement_in, BlockContentIssue, BlockHandles,
+    };
     use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
     let mut doc = CadDocument::new();
     let mut ml = valued_leader(&mut doc, "0");
@@ -568,13 +570,29 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     far.context.block_content_location = Vector3::new(f64::INFINITY, 0., 0.);
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
+    // A layout's own block record is never content, whichever handle names it.
+    let mut sheet = BlockRecord::new("*Paper_Space9");
+    sheet.handle = doc.allocate_handle();
+    sheet.layout = doc.allocate_handle();
+    let mut layout = ml.clone();
+    layout.context.block_content_handle = Some(sheet.handle);
+    doc.block_records.add(sheet).expect("add layout block");
+    // The index a walk shares resolves exactly what the per-leader scan resolves.
+    let blocks = BlockHandles::new(&doc);
+    for placed in [&ml, &zero] {
+        let (name, mat) = block_content_placement_in(&blocks, placed).expect("indexed placement");
+        let (scan_name, scan_mat) = block_content_placement(&doc, placed).expect("scanned placement");
+        assert_eq!((name, mat.0), (scan_name, scan_mat.0));
+    }
     for (variant, issue, reason) in [
         (&undefined, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
         (&missing, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
+        (&layout, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
         (&far, BlockContentIssue::NonFinitePlacement, "nonfinite_projection"),
         (&text, BlockContentIssue::NotBlock, "not_block_content"),
     ] {
         assert_eq!(block_content_placement(&doc, variant).err(), Some(issue));
+        assert_eq!(block_content_placement_in(&blocks, variant).err(), Some(issue));
         assert_eq!(issue.reason(), reason);
     }
 
@@ -590,4 +608,98 @@ fn multileader_block_issues_leave_the_leader_drawn() {
         assert_eq!(lines.len() + 1, placed.len(), "{lines:?} vs {placed:?}");
         assert!(lines.iter().all(|l| placed.contains(l)), "{lines:?}");
     }
+}
+
+#[test]
+fn multileader_block_frames_share_one_cache_across_a_walk() {
+    use crate::geometry_core::{entity_raw_bbox_2d_in_doc, leaf_entity_bbox_mat4_scaled_with, LeaderContentCache, TextSource};
+    let mut doc = CadDocument::new();
+    let ml = valued_leader(&mut doc, "0");
+    let mut moved = ml.clone();
+    moved.context.block_content_location = Vector3::new(-40., 7., 0.);
+    let mut scaled = ml.clone();
+    scaled.context.block_content_scale = Vector3::new(3., 3., 1.);
+    let mut text = MultiLeader::new();
+    text.content_type = acadrust::entities::LeaderContentType::MText;
+    let leaders: Vec<EntityType> = [ml, moved, scaled, text]
+        .into_iter()
+        .map(|ml| EntityType::MultiLeader(Box::new(ml)))
+        .collect();
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let source = TextSource { doc: &doc, decode: &decode };
+    // Measured one by one, each with its own lookups and its own block walk.
+    let alone: Vec<_> = leaders
+        .iter()
+        .map(|e| entity_raw_bbox_2d_in_doc(e, source).expect("complete"))
+        .collect();
+    assert!(alone[..3].iter().all(Option::is_some), "{alone:?}");
+    assert_ne!(alone[0], alone[1]);
+    assert_ne!(alone[0], alone[2]);
+    // One walk measures every leader through one cache, twice over: the second pass reads
+    // the cached content block, and every box stays exactly the one measured alone.
+    let mut cache = LeaderContentCache::default();
+    for _ in 0..2 {
+        let shared: Vec<_> = leaders
+            .iter()
+            .map(|e| {
+                leaf_entity_bbox_mat4_scaled_with(e, &Mat4::IDENTITY, true, source, doc.header.dim_scale, &mut cache)
+                    .expect("complete")
+            })
+            .collect();
+        assert_eq!(shared, alone);
+    }
+}
+
+/// `count` blocks `C0..`, each holding a unit diagonal and `fanout` INSERTs of the next.
+fn block_chain(doc: &mut CadDocument, count: usize, fanout: usize) -> MultiLeader {
+    let mut handle = None;
+    for i in (0..count).rev() {
+        let mut block = BlockRecord::new(format!("C{i}"));
+        block.handle = doc.allocate_handle();
+        handle = Some(block.handle);
+        block.entity_handles.push(
+            doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 1., 1., 0.)))
+                .expect("add line"),
+        );
+        if i + 1 < count {
+            for _ in 0..fanout {
+                let ins = acadrust::entities::Insert::new(format!("C{}", i + 1), Vector3::ZERO);
+                block
+                    .entity_handles
+                    .push(doc.add_entity(EntityType::Insert(ins)).expect("add insert"));
+            }
+        }
+        doc.block_records.add(block).expect("add block");
+    }
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(handle.expect("C0"), Vector3::ZERO);
+    ml
+}
+
+#[test]
+fn multileader_block_cut_at_the_depth_limit_keeps_its_box() {
+    let mut doc = CadDocument::new();
+    let ml = block_chain(&mut doc, crate::MAX_BLOCK_DEPTH + 2, 1);
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let bounds = crate::geometry_core::entity_raw_bbox_2d_in_doc(
+        &EntityType::MultiLeader(Box::new(ml)),
+        crate::geometry_core::TextSource { doc: &doc, decode: &decode },
+    );
+    // As for an INSERT of the same chain: the blocks past the limit are left out.
+    assert_box(bounds.expect("depth cut is not an error"), (0., 0., 1., 1.));
+}
+
+#[test]
+fn multileader_block_never_passes_an_exhausted_walk_as_complete() {
+    let mut doc = CadDocument::new();
+    // Every subtree reaches the depth limit, so none is cached and the walk doubles per
+    // level until the block budget runs out long before it finishes.
+    let ml = block_chain(&mut doc, crate::MAX_BLOCK_DEPTH + 2, 2);
+    let e = EntityType::MultiLeader(Box::new(ml));
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(&doc, None);
+    let source = crate::geometry_core::TextSource { doc: &doc, decode: &decode };
+    let err = crate::geometry_core::entity_raw_bbox_2d_in_doc(&e, source).expect_err("unmeasured block");
+    assert!(err.to_string().contains("budget exhausted"), "{err}");
+    // Callers without an error channel drop the estimate rather than keep a partial box.
+    assert_eq!(crate::geometry_core::leaf_entity_bbox_mat4(&e, &Mat4::IDENTITY, true, source), None);
 }

@@ -3,7 +3,8 @@
 use crate::decode_ctx::DocDecodeCtx;
 use crate::geometry_core::{attribute_corners_2d, child_visible_with_layers, TextSource};
 use acadrust::entities::{AttributeEntity, MultiLeader};
-use acadrust::{EntityType, Handle};
+use acadrust::tables::BlockRecord;
+use acadrust::{CadDocument, EntityType, Handle};
 pub use cad_kernel::entity_geom::leader::ExtractedMultiLeader;
 use std::collections::HashMap;
 
@@ -47,11 +48,50 @@ impl BlockContentIssue {
     }
 }
 
+/// Block definitions by handle. Content blocks are named only by handle, and a drawing
+/// can hold thousands of (often anonymous) blocks, so a walk that measures many leaders
+/// resolves them through one index instead of scanning every record per leader.
+pub struct BlockHandles<'a>(HashMap<Handle, &'a BlockRecord>);
+
+impl<'a> BlockHandles<'a> {
+    pub fn new(doc: &'a CadDocument) -> Self {
+        let mut map = HashMap::new();
+        for br in doc.block_records.iter().filter(|br| !br.is_layout()) {
+            // The first record with a handle wins, as a scan would find it.
+            map.entry(br.handle).or_insert(br);
+        }
+        Self(map)
+    }
+
+    pub fn get(&self, handle: Handle) -> Option<&'a BlockRecord> {
+        self.0.get(&handle).copied()
+    }
+}
+
 /// Placement of the leader's content block, before subtracting its definition base point.
 /// Group 15 is the WCS anchor. Group 47 can still be identity, or hold a stale translation.
 pub fn block_content_placement<'a>(
-    doc: &'a acadrust::CadDocument,
+    doc: &'a CadDocument,
     ml: &MultiLeader,
+) -> Result<(&'a str, crate::transform::Mat4), BlockContentIssue> {
+    placement_with(ml, |handle| {
+        doc.block_records
+            .iter()
+            .find(|br| br.handle == handle && !br.is_layout())
+    })
+}
+
+/// [`block_content_placement`] through a prebuilt index, for walks over many leaders.
+pub fn block_content_placement_in<'a>(
+    blocks: &BlockHandles<'a>,
+    ml: &MultiLeader,
+) -> Result<(&'a str, crate::transform::Mat4), BlockContentIssue> {
+    placement_with(ml, |handle| blocks.get(handle))
+}
+
+fn placement_with<'a>(
+    ml: &MultiLeader,
+    record: impl FnOnce(Handle) -> Option<&'a BlockRecord>,
 ) -> Result<(&'a str, crate::transform::Mat4), BlockContentIssue> {
     use crate::transform::Mat4;
 
@@ -67,11 +107,7 @@ pub fn block_content_placement<'a>(
         .filter(|h| !h.is_null())
         .or(ml.block_content_handle)
         .filter(|h| !h.is_null())
-        .and_then(|handle| {
-            doc.block_records
-                .iter()
-                .find(|br| br.handle == handle && !br.is_layout())
-        })
+        .and_then(record)
         .ok_or(BlockContentIssue::UnresolvedBlock)?;
     if !cad_kernel::transform::ocs_normal_is_defined(&content.block_content_normal) {
         return Err(BlockContentIssue::InvalidNormal);
@@ -89,18 +125,18 @@ pub fn block_content_placement<'a>(
     }
 }
 
-/// A MULTILEADER whose content block resolves, with that block's name: the leaders
-/// that frame like an INSERT of their block.
+/// A MULTILEADER whose content block resolves, with that block's name and placement:
+/// the leaders that frame like an INSERT of their block.
 pub fn placed_block_leader<'a, 'e>(
-    doc: &'a acadrust::CadDocument,
+    doc: &'a CadDocument,
     e: &'e EntityType,
-) -> Option<(&'e MultiLeader, &'a str)> {
+) -> Option<(&'e MultiLeader, (&'a str, crate::transform::Mat4))> {
     let EntityType::MultiLeader(ml) = e else {
         return None;
     };
     let ml: &'e MultiLeader = ml;
-    let (name, _) = block_content_placement(doc, ml).ok()?;
-    Some((ml, name))
+    let content = block_content_placement(doc, ml).ok()?;
+    Some((ml, content))
 }
 
 /// Resolve instance values the same way for framing and rendering. The last
@@ -135,6 +171,8 @@ pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<Enti
 /// as an INSERT's extents leave out its insertion point. An unresolved block keeps
 /// the anchor as its stand-in.
 ///
+/// `content` is the leader's resolved content block (name and placement), looked up once
+/// by the caller; `None` means it does not resolve, so the anchor stands in for it.
 /// `block_box` gives the content block's geometry bounds in definition coordinates,
 /// the same box an INSERT of that block reads, so a leader framed at the top level and
 /// one nested in an INSERT measure the same block. `layer_states` carries viewport
@@ -142,17 +180,18 @@ pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<Enti
 pub(crate) fn multileader_bounds(
     source: TextSource<'_>,
     ml: &MultiLeader,
+    content: Option<(&str, crate::transform::Mat4)>,
     block_box: impl FnOnce(&str) -> Option<(f64, f64, f64, f64)>,
     layer_states: Option<&HashMap<String, crate::LayerState>>,
     parent: &crate::transform::Mat4,
     apply: impl Fn(f64, f64) -> (f64, f64),
 ) -> Option<[f64; 4]> {
     let ex = extract_multileader(ml, source.decode, 1.0, apply);
-    if block_content_placement(source.doc, ml).is_err() {
+    let Some(content) = content else {
         return ex.map(|ex| ex.bbox);
-    }
+    };
     let lines = ex.as_ref().and_then(leader_bounds);
-    match (lines, block_content_bounds(source, ml, block_box, layer_states, parent)) {
+    match (lines, block_content_bounds(source, ml, content, block_box, layer_states, parent)) {
         (Some(a), Some(b)) => Some(cad_kernel::geom2d::union_box(a, b)),
         (a, b) => a.or(b),
     }
@@ -170,15 +209,15 @@ fn leader_bounds(ex: &ExtractedMultiLeader) -> Option<[f64; 4]> {
 
 /// A value can extend beyond the balloon. A block made of only attribute
 /// definitions may not have a cached geometry box at all.
-pub(crate) fn block_content_bounds(
+fn block_content_bounds(
     source: TextSource<'_>,
     ml: &MultiLeader,
+    (name, placement): (&str, crate::transform::Mat4),
     block_box: impl FnOnce(&str) -> Option<(f64, f64, f64, f64)>,
     layer_states: Option<&HashMap<String, crate::LayerState>>,
     parent: &crate::transform::Mat4,
 ) -> Option<[f64; 4]> {
     let doc = source.doc;
-    let (name, placement) = block_content_placement(doc, ml).ok()?;
     let base = cad_kernel::block_base_point(doc, name);
     let world = parent
         .mul(&placement)
