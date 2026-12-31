@@ -2657,9 +2657,6 @@ fn hash_insert_attributes(
     layer_states: &HashMap<String, crate::LayerState>,
     q: impl Fn(f64) -> i64,
 ) -> (String, u64) {
-    if ins.attributes.is_empty() {
-        return (String::new(), 0);
-    }
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
         .iter()
@@ -2682,6 +2679,10 @@ fn hash_insert_attributes(
             Some((tag, val, eff_ly.to_string(), q(ox), q(oy)))
         })
         .collect();
+    // No attributes and no visible attributes describe the same placement.
+    if rows.is_empty() {
+        return (String::new(), 0);
+    }
     rows.sort();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut parts: Vec<String> = Vec::new();
