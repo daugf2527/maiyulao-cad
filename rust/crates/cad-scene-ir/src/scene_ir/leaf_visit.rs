@@ -518,7 +518,7 @@ impl<'a> BuildCtx<'a> {
         att: &AttributeEntity,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        if att.flags.invisible {
+        if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
             return None;
         }
         let font = resolve_style_font(self.style_fonts, &att.text_style);
@@ -633,25 +633,8 @@ impl<'a> BuildCtx<'a> {
         shp: &acadrust::entities::Shape,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let r = (shp.size.abs() * 0.5).max(1e-12);
-        let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
-            .into_iter()
-            .map(|[dx, dy]| {
-                let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    shp.normal,
-                    shp.insertion_point.x + dx,
-                    shp.insertion_point.y + dy,
-                    shp.insertion_point.z,
-                );
-                leaf.mat.apply(wx, wy).into()
-            })
-            .collect();
-        let bbox = [
-            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-        ];
+        let pts = crate::geometry_core::shape_placeholder_points(shp, &leaf.world);
+        let bbox = cad_kernel::geom2d::bbox_from_points(&pts)?;
         let lbl = shp.shape_name.trim();
         self.push_entity(
             SceneEntity {
@@ -664,7 +647,7 @@ impl<'a> BuildCtx<'a> {
                 block_path: Arc::clone(leaf.block_path),
                 bbox,
                 text: (!lbl.is_empty()).then(|| lbl.to_string()),
-                points: pts,
+                points: pts.to_vec(),
                 length: 0.0,
                 area: 0.0,
                 closed: true,
@@ -1594,6 +1577,75 @@ mod tests {
         CustomEntityKind, CustomStroke, CustomTextSpan, DecodedCustomEntity,
         DecodedCustomRenderable,
     };
+
+    #[test]
+    fn shape_placeholder_bounds_match_the_scene_for_tilted_and_tiny_shapes() {
+        use acadrust::{entities::Shape, Vector3};
+
+        // With an oblique XY basis the square enclosing the diamond projects wider.
+        for (normal, size, elevation) in [
+            (Vector3::new(1., 1., 1.), 10., 3.),
+            (Vector3::new(0., 0., 1.), 0.000002, 0.),
+            (Vector3::new(0., 0., -1.), 0., 0.),
+        ] {
+            let mut doc = CadDocument::new();
+            let mut shape = Shape::new();
+            shape.size = size;
+            shape.insertion_point = Vector3::new(0., 0., elevation);
+            shape.normal = normal;
+            let entity = EntityType::Shape(shape);
+            let bounds = crate::geometry_core::entity_raw_bbox_2d(&entity).expect("bounds");
+            doc.add_entity(entity).expect("shape");
+            let scene = build_normalized_scene(&doc, "Model", &[]).expect("scene");
+            let row = scene.entities.iter().find(|e| e.etype == "SHAPE").expect("shape");
+            let r = (size * 0.5).max(1e-12);
+            let vertices = [(0., -r), (r, 0.), (0., r), (-r, 0.)].map(|(x, y)| {
+                let (x, y) = Mat4::IDENTITY.apply_ocs_xy(normal, x, y, elevation);
+                [x, y]
+            });
+            assert_eq!(row.points, vertices);
+            assert_eq!(row.bbox, cad_kernel::geom2d::bbox_from_points(&vertices).unwrap());
+            assert_eq!(<[f64; 4]>::from(bounds), row.bbox, "normal={normal:?} size={size}");
+        }
+    }
+
+    #[test]
+    fn shape_placeholder_keeps_elevation_until_the_insert_is_projected() {
+        use crate::geometry_core::{leaf_entity_bbox_mat4, TextSource};
+        use acadrust::{entities::{Insert, Shape}, tables::BlockRecord, Vector3};
+
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("PART");
+        block.handle = doc.allocate_handle();
+        let mut shape = Shape::new();
+        shape.common.owner_handle = block.handle;
+        shape.size = 8.;
+        shape.insertion_point = Vector3::new(0., 0., 5.);
+        shape.normal = Vector3::new(0., 0., 1.);
+        doc.block_records.add(block).expect("block");
+        let entity = EntityType::Shape(shape);
+        let ins = Insert::new("PART", Vector3::ZERO)
+            .with_normal(Vector3::new(1., 0., 0.))
+            .with_rotation(std::f64::consts::FRAC_PI_4)
+            .with_scale(2., 3., 4.);
+        let world = Mat4::from_insert_cell(&ins, Vector3::ZERO, 0, 0, None);
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let source = TextSource { doc: &doc, decode: &decode };
+        let bounds = leaf_entity_bbox_mat4(&entity, &world, false, source).expect("leaf bounds");
+        doc.add_entity(entity).expect("shape");
+        let mut budget = 1;
+        let exact = crate::geometry_core::exact_insert_bbox_mat4_with_clips(
+            &doc, &ins, &Mat4::IDENTITY, None, None, &[], &mut Vec::new(), &mut budget, 0,
+        );
+        assert!(matches!(exact, crate::geometry_core::ExactInsertBbox::Computed(Some(b)) if b == bounds));
+        assert_eq!(budget, 0);
+        doc.add_entity(EntityType::Insert(ins)).expect("insert");
+        let scene = build_normalized_scene(&doc, "Model", &[]).expect("scene");
+        let row = scene.entities.iter().find(|e| e.etype == "SHAPE").expect("shape");
+        // The insert maps local Z to world X and scales the elevation by four.
+        assert_eq!([row.bbox[0], row.bbox[2]], [20., 20.]);
+        assert_eq!(<[f64; 4]>::from(bounds), row.bbox);
+    }
 
     fn make_decoded(dxf_class: &str, kind: CustomEntityKind, label: Option<&str>) -> DecodedCustomEntity {
         DecodedCustomEntity {

@@ -338,7 +338,7 @@ fn add_attribute_extents(
     depth: usize,
 ) -> Result<(), CadError> {
     for att in &ins.attributes {
-        let hidden = ctx.layer_states.is_some() && att.common.invisible;
+        let hidden = !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility);
         if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
             continue;
         }
@@ -463,19 +463,41 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
 }
 
+fn paper_viewport_bounds(doc: &CadDocument, vp: &acadrust::entities::Viewport) -> Option<[f64; 4]> {
+    if let Some(clip) = cad_scene_ir::scene_ir::extract_vp_clip_polygon_paper(doc, vp) {
+        return cad_kernel::geom2d::bbox_from_points(&clip);
+    }
+    let (x, y) = (vp.center.x, vp.center.y);
+    let (w, h) = (vp.width / 2., vp.height / 2.);
+    cad_kernel::geom2d::bbox_from_points(&[[x - w, y - h], [x + w, y + h]])
+}
+
 /// Compute visible extents for any active layout (Model or PaperSpace) honoring layer
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
     doc: &CadDocument,
+    active_layout: &str,
     top_ents: &[&EntityType],
     layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
 ) -> Result<[f64; 4], String> {
     let decode = DocDecodeCtx::from_doc(doc, None);
     let mut ctx = ExtentsCtx::new(doc, &decode, Some(layer_states));
     let mut acc = BlockExtent::default();
+    let paper = !cad_scene_ir::geometry_core::is_model_layout(doc, active_layout);
     for &ent in top_ents {
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
+        }
+        // Like the expander's pre-visibility pass, include the projection even
+        // when the border is hidden. Never expand Model into these paper units.
+        if let (true, EntityType::Viewport(vp)) = (paper, ent) {
+            acc.visited = acc.visited.saturating_add(1);
+            if cad_scene_ir::scene_ir::is_renderable_ps_viewport(vp) {
+                let [l, b, r, t] = paper_viewport_bounds(doc, vp).ok_or("invalid paper viewport bounds")?;
+                union_bbox(&mut acc.bbox, (l, b, r, t));
+                acc.any_non_point = true;
+            }
+            continue;
         }
         visit_extent_entity(ent, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     }
@@ -1339,7 +1361,7 @@ mod tests {
         let layers = cad_kernel::expander::build_layer_states(doc);
         for actual in [
             fast_model_extents(doc).unwrap(),
-            fast_visible_layout_extents(doc, &top, &layers).unwrap(),
+            fast_visible_layout_extents(doc, "Model", &top, &layers).unwrap(),
             extents_of(doc, handles).unwrap().unwrap(),
         ] {
             for (a, b) in actual.into_iter().zip(expected) {
@@ -1681,7 +1703,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states).unwrap()
+        fast_visible_layout_extents(&doc, "Model", &top, &states).unwrap()
     }
 
     #[test]
@@ -1725,7 +1747,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states)
+        fast_visible_layout_extents(&doc, "Model", &top, &states)
     }
 
     #[test]
@@ -1756,8 +1778,9 @@ mod tests {
         use acadrust::entities::MText;
         use cad_scene_ir::mtext_layout::MAX_RUNS;
 
-        let shown = |value: &str, hidden: bool| {
+        let shown_in = |mode: i16, value: &str, hidden: bool| {
             attribute_extents(|doc, h| {
+                doc.header.attribute_visibility = mode;
                 let Some(EntityType::Insert(ins)) = doc.get_entity_mut(h) else {
                     panic!("missing nested insert");
                 };
@@ -1767,13 +1790,23 @@ mod tests {
                 att.embedded_mtext = Some(Box::new(m));
             })
         };
+        let shown = |value: &str, hidden: bool| shown_in(1, value, hidden);
+        let line = [0., 0., 10., 0.];
         let [left, bottom, right, top] = shown(r"A\PB", false).unwrap();
         assert!(left < 0. && top > 55.);
         assert_eq!([bottom, right], [0., 10.]);
 
-        let over = r"{\C1;A}{\C2;A}".repeat(MAX_RUNS / 2 + 1);
+        // MAX_RUNS styled runs is still a complete layout; one more is a resource error.
+        let at_limit = r"{\C1;A}{\C2;A}".repeat(MAX_RUNS / 2);
+        let over = format!(r"{at_limit}{{\C1;A}}");
+        assert!(shown(&at_limit, false).unwrap()[3] > 55.);
         assert!(shown(&over, false).unwrap_err().contains("MTEXT"));
-        assert_eq!(shown(&over, true).unwrap(), [0., 0., 10., 0.]);
+        // Display is decided at this call site, so a hidden label is never laid out ...
+        assert_eq!(shown(&over, true).unwrap(), line);
+        assert_eq!(shown_in(0, &over, false).unwrap(), line);
+        // ... and $ATTMODE=2 (#1482) shows it, so its box and its limit both apply.
+        assert_eq!(shown_in(2, r"A\PB", true).unwrap(), shown(r"A\PB", false).unwrap());
+        assert!(shown_in(2, &over, true).unwrap_err().contains("MTEXT"));
     }
 
     #[test]
