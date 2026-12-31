@@ -63,6 +63,9 @@ pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed}
 /// Nested block expansion remains independently bounded by `Batch::budget` (500,000) and `MAX_BLOCK_DEPTH`.
 pub(crate) const MAX_DRAWING_ENTITIES: usize = 120_000;
 
+/// Maximum number of cells accepted by a single drawing table.
+pub(crate) const MAX_TABLE_CELLS: usize = 4096;
+
 pub fn create_from_file(input: &str, out: &str) -> Result<Value, String> {
     create_from_file_with_version_typed(input, out, None).map_err(String::from)
 }

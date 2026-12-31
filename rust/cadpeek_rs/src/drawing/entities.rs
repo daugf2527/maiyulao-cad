@@ -149,10 +149,10 @@ fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityT
 
     let cols = spec.cells.first().map_or(0, Vec::len);
     if cols == 0
-        || spec.cells.len().saturating_mul(cols) > 4096
+        || spec.cells.len().saturating_mul(cols) > super::MAX_TABLE_CELLS
         || spec.cells.iter().any(|r| r.len() != cols)
     {
-        return Err("expected rectangular table up to 4096 cells".into());
+        return Err(format!("expected rectangular table up to {} cells", super::MAX_TABLE_CELLS));
     }
     let rows = spec.cells.len();
     let heights = match (spec.row_height, spec.row_heights) {

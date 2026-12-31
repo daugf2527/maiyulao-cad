@@ -87,6 +87,48 @@ fn edit_table_dxf(src: &Path, dst: &Path, mods: &[(&str, &str)]) {
 }
 
 #[test]
+fn replay_obeys_the_drawing_cell_limit_without_losing_other_entities() {
+    use acadrust::{
+        entities::{Line, TableBuilder},
+        CadDocument, DxfWriter, EntityType, Vector3,
+    };
+
+    for rows in [64, 65] {
+        let ws = hermetic_tempdir();
+        let mut doc = CadDocument::new();
+        let line = Line::from_points(Vector3::ZERO, Vector3::new(14.0, 15.0, 0.0));
+        doc.add_entity(EntityType::Line(line)).unwrap();
+        let table = TableBuilder::new(rows, 64)
+            .column_width(30.0)
+            .row_height(10.0)
+            .cell_text(0, 0, "first")
+            .cell_text(rows - 1, 63, "last")
+            .build();
+        doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+        DxfWriter::new(&doc).write_to_file(ws.path().join("input.dxf")).unwrap();
+
+        let dec = decompile(ws.path(), "input.dxf");
+        let report = &dec["loss_report"];
+        let code = dec["code"].as_str().expect("code");
+        assert_eq!(report["replayable"], true);
+        assert_eq!(report["lossy"], rows > 64);
+        assert_eq!(code.contains("d.table("), rows == 64);
+        if rows == 64 {
+            assert_eq!(report["skipped_count"], 0);
+            assert_eq!(tables(&dec)[0]["cells"][63][63], "last");
+        } else {
+            assert_eq!(report["skipped_count"], 1);
+            assert_eq!(report["skipped_by_type"], json!({"Table(too_many_cells)": 1}));
+            assert!(tables(&dec).is_empty());
+        }
+        assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+        let again = decompile(ws.path(), "again.dxf");
+        assert_eq!(again["entities"], dec["entities"]);
+        assert_eq!(again["entities"][0]["type"], "line");
+    }
+}
+
+#[test]
 fn rows_of_different_heights_and_narrow_columns_are_drawn_again() {
     let ws = hermetic_tempdir();
     draw_table(ws.path(), "source.dxf", "{ row_heights: [20, 10, 10], column_widths: [30, 0.5] }");

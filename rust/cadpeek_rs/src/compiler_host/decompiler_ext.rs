@@ -754,6 +754,9 @@ pub(super) fn try_emit_extended(
         EntityType::Table(tb) => {
             let nrows = tb.rows.len();
             let ncols = tb.columns.len();
+            if nrows.saturating_mul(ncols) > crate::drawing::MAX_TABLE_CELLS {
+                return Err("Table(too_many_cells)");
+            }
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
             }
