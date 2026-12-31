@@ -136,6 +136,47 @@ pub(super) fn sweep_must_fail(
     false
 }
 
+fn ring_edges(pts: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> + '_ {
+    pts.iter()
+        .copied()
+        .zip(pts.iter().copied().cycle().skip(1))
+        .filter(|(a, b)| a != b)
+}
+
+// The overlay can split both edges at a crossing or a collinear overlap.
+// Charge the same 16 units per candidate as mixed_curve_intersections. Query
+// before inserting each ring so we never count self-pairs or store a pair list.
+fn admit_straight_edges(members: &[&ContourNode], budget: &OverlayBudget) -> bool {
+    use std::ops::ControlFlow;
+    let mut rings = members
+        .iter()
+        .filter(|n| !n.is_curved && n.arc.is_none() && n.curve_segments.is_none())
+        .peekable();
+    let mut previous = RTree::<Rectangle<[f64; 2]>>::new();
+    while let Some(node) = rings.next() {
+        if previous.size() > 0 {
+            for (a, b) in ring_edges(&node.pts) {
+                let result = previous.locate_in_envelope_intersecting_int(AABB::from_corners(a, b), |_| {
+                    if budget.loop_work.charge_work(16, "boolean_overlay") {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                });
+                if result.is_break() {
+                    return false;
+                }
+            }
+        }
+        if rings.peek().is_some() {
+            for (a, b) in ring_edges(&node.pts) {
+                previous.insert(Rectangle::from_corners(a, b));
+            }
+        }
+    }
+    true
+}
+
 pub(super) fn evaluate(
     nodes: &[&ContourNode],
     stats: &mut OverlayError,
@@ -219,6 +260,9 @@ pub(super) fn evaluate(
             if has_curve && !budget.charge(steps.estimated) {
                 return None;
             }
+            if multi && !admit_straight_edges(&members, budget) {
+                return None;
+            }
             work.next();
             points += steps.estimated;
             unions += usize::from(multi);
@@ -271,6 +315,35 @@ pub(super) fn evaluate(
         }
     }
     Some((total, count, curved))
+}
+
+#[test]
+fn straight_overlay_charges_closing_edges_and_collinear_spans_once() {
+    let square = |x: f64| {
+        ContourNode::new(
+            vec![[x, 0.], [x + 2., 0.], [x + 2., 2.], [x, 2.]],
+            [x, 0., x + 2., 2.],
+            4.,
+            None,
+            0.,
+        )
+    };
+    let a = square(0.);
+    let b = square(1.);
+    let mut curved = square(0.);
+    curved.is_curved = true;
+    // Two collinear spans and four perpendicular contacts, two on b's closing edge.
+    let limit = 6 * 16;
+    let budget = OverlayBudget::with_work_limit(limit);
+    assert!(admit_straight_edges(&[&a, &curved, &b], &budget));
+    assert_eq!(budget.loop_work.work_used(), limit);
+
+    // The implicit ceiling must work even when no custom budget is active.
+    let default = OverlayBudget::default();
+    let work = &default.loop_work;
+    assert!(work.charge_work(work.effective_work_limit() - limit + 1, "previous_space"));
+    assert!(!admit_straight_edges(&[&b, &a], &default));
+    assert!(work.is_exceeded());
 }
 
 #[test]
