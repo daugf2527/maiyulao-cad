@@ -9,8 +9,55 @@ use crate::geom2d::{
     bbox_from_points, contour_signed_area, coord_is_valid, polyline_perimeter, xyz_is_valid,
 };
 use crate::transform::Mat4;
-use acadrust::entities::{Leader, Line, LwPolyline, LwVertex, Polyline2D, Polyline3D, Vertex2D};
+use acadrust::entities::{
+    Leader, Line, LwPolyline, LwVertex, Polyline2D, Polyline3D, Vertex2D, Vertex3DPolyline,
+    VertexFlags,
+};
 use acadrust::types::Vector3;
+use acadrust::EntityType;
+use std::borrow::Cow;
+
+/// The vertices of a 2D `POLYLINE` that are its visible curve: without the control frame a
+/// spline fit keeps among them (vertex flag 16), which AutoCAD hides (`SPLFRAME` 0). Whatever
+/// reads the curve starts here. The entity keeps the frame, for writing it back.
+pub fn polyline2d_curve(p: &Polyline2D) -> Cow<'_, [Vertex2D]> {
+    without_spline_frame(&p.vertices, |v| v.flags.bits().into())
+}
+
+/// [`polyline2d_curve`] for a 3D `POLYLINE`.
+pub fn polyline3d_curve(p: &Polyline3D) -> Cow<'_, [Vertex3DPolyline]> {
+    without_spline_frame(&p.vertices, |v| v.flags)
+}
+
+/// Borrows when there is nothing to leave out. A frame with fewer than two fitted vertices
+/// beside it is all there is to show, so it stays.
+fn without_spline_frame<V: Clone>(vertices: &[V], flags: impl Fn(&V) -> i32) -> Cow<'_, [V]> {
+    let shown = |v: &&V| !is_spline_frame(flags(v));
+    let fitted = vertices.iter().filter(shown).count();
+    if fitted == vertices.len() || fitted < 2 {
+        return Cow::Borrowed(vertices);
+    }
+    Cow::Owned(vertices.iter().filter(shown).cloned().collect())
+}
+
+fn is_spline_frame(vertex_flags: i32) -> bool {
+    vertex_flags & i32::from(VertexFlags::SPLINE_CONTROL.bits()) != 0
+}
+
+/// The stored positions of the vertices that [`polyline2d_curve`] and [`polyline3d_curve`] leave
+/// out; empty for any other entity.
+pub fn hidden_spline_frame(e: &EntityType) -> Vec<Vector3> {
+    match e {
+        EntityType::Polyline2D(p) if matches!(polyline2d_curve(p), Cow::Owned(_)) => {
+            let frame = p.vertices.iter().filter(|v| is_spline_frame(v.flags.bits().into()));
+            frame.map(|v| v.location).collect()
+        }
+        EntityType::Polyline3D(p) if matches!(polyline3d_curve(p), Cow::Owned(_)) => {
+            p.vertices.iter().filter(|v| is_spline_frame(v.flags)).map(|v| v.position).collect()
+        }
+        _ => Vec::new(),
+    }
+}
 
 /// Canonical 2D projected `LINE` geometry.
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +255,13 @@ pub fn polyline2d_is_valid(p2: &Polyline2D) -> bool {
     planar_bulge_polyline_is_valid(&p2.normal, p2.elevation, p2.vertices.iter().map(p2_vertex))
 }
 
+/// [`polyline2d_curve`], or `None` for a polyline whose hidden frame breaks
+/// [`polyline2d_is_valid`]; the caller's own pass checks the vertices of the curve itself.
+pub fn checked_polyline2d_curve(p2: &Polyline2D) -> Option<Cow<'_, [Vertex2D]>> {
+    let curve = polyline2d_curve(p2);
+    (matches!(curve, Cow::Borrowed(_)) || polyline2d_is_valid(p2)).then_some(curve)
+}
+
 #[inline]
 fn vec3_is_valid(v: &Vector3) -> bool {
     xyz_is_valid(v.x, v.y, v.z)
@@ -321,7 +375,8 @@ pub fn polyline2d_bbox_xy(p2: &Polyline2D, world: &Mat4) -> Option<[f64; 4]> {
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
     // [`polyline2d_is_valid`]'s vertex rule rides the bbox pass itself (one traversal).
     let closed = p2.flags.is_closed();
-    guarded(p2.vertices.iter().map(p2_vertex), planar_vertex_is_valid, |vs| {
+    let curve = checked_polyline2d_curve(p2)?;
+    guarded(curve.iter().map(p2_vertex), planar_vertex_is_valid, |vs| {
         bulge_poly_bbox_xy(vs.map(|([x, y, _], b)| ([x, y], b)), closed, &plane)
     })
 }
@@ -346,7 +401,8 @@ pub fn extract_polyline2d_plane(p2: &Polyline2D, world: &Mat4) -> Option<PlanarP
         return None;
     }
     let plane = ocs_plane_matrix(world, p2.normal, p2.elevation)?;
-    let raw_vertices = guarded_raw_vertices(p2.vertices.iter().map(p2_vertex), p2.vertices.len())?;
+    let curve = checked_polyline2d_curve(p2)?;
+    let raw_vertices = guarded_raw_vertices(curve.iter().map(p2_vertex), curve.len())?;
     Some(PlanarPolylineSpec {
         raw_vertices,
         closed: p2.flags.is_closed(),
@@ -387,7 +443,12 @@ pub fn extract_polyline3d(p3: &Polyline3D, world: &Mat4) -> Option<ExtractedPoly
         return None;
     }
     // [`polyline3d_is_valid`]'s rule rides the projection pass itself (one traversal).
-    let pts = guarded_world_xy(p3.vertices.iter().map(|v| v.position), p3.vertices.len(), |p| {
+    let curve = polyline3d_curve(p3);
+    // A hidden frame is not measured, but a corrupt one still makes the entity invalid.
+    if matches!(curve, Cow::Owned(_)) && !polyline3d_is_valid(p3) {
+        return None;
+    }
+    let pts = guarded_world_xy(curve.iter().map(|v| v.position), curve.len(), |p| {
         world.apply_xyz_xy(p.x, p.y, p.z)
     })?;
     let bbox = bbox_from_points(&pts)?;
@@ -907,6 +968,52 @@ mod tests {
         // Non-finite vertex rejected.
         p3.vertices
             .push(Vertex3DPolyline::new(Vector3::new(f64::INFINITY, 0.0, 0.0)));
+        assert!(extract_polyline3d(&p3, &Mat4::IDENTITY).is_none());
+    }
+
+    #[test]
+    fn a_spline_frame_is_left_out_without_copying_other_polylines() {
+        let vertex = |x: f64, flags: VertexFlags| {
+            let mut v = Vertex2D::new(Vector3::new(x, 0.0, 0.0));
+            v.flags = flags;
+            v
+        };
+        let mut p = Polyline2D::new();
+        p.vertices = vec![
+            vertex(0.0, VertexFlags::EXTRA_VERTEX),
+            vertex(1.0, VertexFlags::EXTRA_VERTEX),
+        ];
+        assert!(matches!(polyline2d_curve(&p), Cow::Borrowed(v) if v.len() == 2));
+        // A frame alone, or beside a single fitted vertex, stays.
+        p.vertices = vec![
+            vertex(0.0, VertexFlags::SPLINE_CONTROL),
+            vertex(9.0, VertexFlags::SPLINE_CONTROL),
+            vertex(1.0, VertexFlags::SPLINE_VERTEX),
+        ];
+        assert_eq!(polyline2d_curve(&p).len(), 3);
+        p.vertices.push(vertex(2.0, VertexFlags::SPLINE_VERTEX));
+        let x: Vec<f64> = polyline2d_curve(&p).iter().map(|v| v.location.x).collect();
+        assert_eq!(x, [1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_corrupt_hidden_frame_still_rejects_the_polyline() {
+        let mut p2 = Polyline2D::new();
+        let mut p3 = Polyline3D::new();
+        for (x, flags) in [
+            (f64::NAN, VertexFlags::SPLINE_CONTROL),
+            (0.0, VertexFlags::SPLINE_VERTEX),
+            (1.0, VertexFlags::SPLINE_VERTEX),
+        ] {
+            let mut v = Vertex2D::new(Vector3::new(x, 0.0, 0.0));
+            v.flags = flags;
+            p2.vertices.push(v);
+            let mut v = Vertex3DPolyline::new(Vector3::new(x, 0.0, 0.0));
+            v.flags = flags.bits().into();
+            p3.vertices.push(v);
+        }
+        assert!(polyline2d_bbox_xy(&p2, &Mat4::IDENTITY).is_none());
+        assert!(extract_polyline2d_plane(&p2, &Mat4::IDENTITY).is_none());
         assert!(extract_polyline3d(&p3, &Mat4::IDENTITY).is_none());
     }
 

@@ -96,6 +96,8 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false, ne
     svg: picture.svg,
     rawSvg: picture.rawSvg,
     drawBin: picture.drawBin,
+    /** In one of the three ways to draw it. */
+    hasPicture: Boolean(picture.svg || picture.rawSvg || picture.drawBin),
     layers: layerList,
     units: measure.data?.units,
     blocks: measure.data?.by_block ?? [],
