@@ -19,6 +19,11 @@ def _csv_layers(layers: str | list[str] | None) -> str | None:
 def _list_layers(layers: str | list[str] | None) -> list[str] | None:
     return layers if layers is None or isinstance(layers, list) else [p.strip() for p in layers.split(",") if p.strip()]
 
+# `RenderRequest::validate_and_route` texts; `render_file` has no plot input, so the facade checks
+# them first. tests/test_unified_facade_option_routing.py pins them to the Rust source (#1303).
+_PLOT_NEEDS_PDF = "plot requires full layout PDF output"
+_STB_NEEDS_PLOT = "stb_layers requires plot"
+
 def _refuse(route: str, **given: bool) -> None:  # set options a route never reads fail, not vanish (#1303)
     if names := [k for k, v in given.items() if v]: raise ValueError(f"InvalidArgs: {route} does not support {', '.join(names)}")
 def _eval_result(code: str) -> Any:  # a failed script raises the kernel's text, like the bindings
@@ -61,7 +66,9 @@ def query(
     dependencies: str | None = None, include_blocks: bool = False, include_properties: bool = False,
 ) -> dict[str, Any]:
     """Query entity rows/counts/lineage, or ``instances=True`` for INSERT instances (same flag rules as the CLI)."""
-    types = ["INSERT", *(t for t in types or [] if t.strip().upper() != "INSERT")] if instances else types
+    if instances:  # instance rows carry no points and are never filtered by wipeout occlusion
+        _refuse("query instances", include_points=include_points, include_occluded=include_occluded)
+        types = ["INSERT", *(t for t in types or [] if t.strip().upper() != "INSERT")]
     return _call_json(
         _rust_core.query_file, str(path), layout=layout, bbox=bbox, layers=_list_layers(layers),
         types=types, block_name=block_name, include_points=include_points,
@@ -84,7 +91,7 @@ def measure(
         opts: dict[str, Any] = {"layout": layout, "rooms": True, "no_rotate": not auto_rotate, "layers": _list_layers(layers),
                 "bbox": bbox and list(bbox), "unit": unit, "scale": scale, "limit": limit != 200 and limit,
                 "no_vertices": not include_vertices, "loops": loops, "min_area": min_area != 0.0 and min_area,
-                "gap_tol": gap_tol, "source": source, "include_nonplot_layers": include_nonplot_layers,
+                "gap_tol": gap_tol, "source": source, "include_hidden": include_nonplot_layers,
                 "include_occluded": include_occluded}
         opts = {k: v for k, v in opts.items() if v is not None and v is not False}
         return _eval_result(f"return cad.measure({json.dumps(str(path))}, {json.dumps(opts)});")
@@ -114,7 +121,7 @@ def render(
     """Render a drawing to PNG/JPG, vector PDF (``.pdf``), or vector SVG (``.svg``)."""
     suffix = Path(out_path).suffix.lower()
     if suffix != ".pdf" and (plot or stb_layers is not None):  # as `RenderRequest::validate_and_route` (#1303)
-        raise ValueError("InvalidArgs: " + ("plot requires full layout PDF output" if plot else "stb_layers requires plot"))
+        raise ValueError("InvalidArgs: " + (_PLOT_NEEDS_PDF if plot else _STB_NEEDS_PLOT))
     if suffix == ".pdf":
         _refuse(".pdf render", max_px=max_px is not None, max_kb=max_kb != 98)
         return _call_json(

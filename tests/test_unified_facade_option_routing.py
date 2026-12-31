@@ -1,8 +1,13 @@
 """Unified `measure()` / `render()` / `query()` never drop an option the chosen route cannot use (#1303).
 
 Each facade picks one Rust route by `rooms`/`loops`/`instances` or by the output suffix. An option
-that route never reads is refused with the kernel's own text (CLI / `cad.*` parity) instead of
-being dropped, which would return another area, picture or row set than the one asked for.
+that route never reads is refused instead of being dropped, which would return another area,
+picture or row set than the one asked for. Where the kernel validates the option (`cad.measure`
+rooms, `query_file`, `export_pdf_file`) its own text is raised; where the route has no input for
+it the facade raises `InvalidArgs: <route> does not support <option>`, and the two texts it copies
+from `RenderRequest::validate_and_route` are pinned to the Rust source below. The CLI still accepts
+some of these silently (svg/pdf `--max-kb`, `query --instances --include-points`); that is outside
+the Python facade.
 """
 import json
 from pathlib import Path
@@ -34,7 +39,7 @@ def plan(tmp_path_factory):
     ({"loops": True}, "rooms requires a single layout without other measurement modes"),
     ({"min_area": 1e12}, "unknown field `min_area`"),
     ({"gap_tol": 1.0}, "unknown field `gap_tol`"),
-    ({"include_nonplot_layers": True}, "unknown field `include_nonplot_layers`"),
+    ({"include_nonplot_layers": True}, "rooms requires visible geometry"),
     ({"include_occluded": True}, "unknown field `include_occluded`"),
     ({"source": "1F"}, "unknown field `source`"),
 ])
@@ -59,7 +64,9 @@ def test_loops_refuses_source_and_keeps_its_filters():
     everything = cadpeek.measure(ROOM, loops=True)
     nothing = cadpeek.measure(ROOM, loops=True, min_area=1e12)
     assert everything["ok"] and nothing["ok"]
-    assert nothing.get("total_net_area", 0) <= everything.get("total_net_area", 0)
+    # `min_area` filters loop rows; a dropped filter would leave the room's loop in `nothing`.
+    assert everything["total"] == everything["returned"] == len(everything["loops"]) == 1
+    assert nothing["total"] == nothing["returned"] == 0 and nothing["loops"] == []
 
 
 @pytest.mark.parametrize("kwargs", [{"min_area": 5.0}, {"include_vertices": False}, {"limit": 5}])
@@ -127,7 +134,29 @@ def test_query_instances_honors_counts_and_blocks(plan):
 @pytest.mark.parametrize(("kwargs", "want"), [
     ({"types": ["LINE"]}, "query INSERT instances separately from expanded entity types"),
     ({"source": "1F"}, "source conflicts with query filters"),
+    ({"include_points": True}, "query instances does not support include_points"),
+    ({"include_occluded": True}, "query instances does not support include_occluded"),
+    ({"include_points": True, "include_occluded": True},
+     "query instances does not support include_points, include_occluded"),
 ])
 def test_query_instances_refuses_what_instances_cannot_use(plan, kwargs, want):
     with pytest.raises(ValueError, match=want):
         cadpeek.query(plan, instances=True, **kwargs)
+
+
+def test_query_instances_accepts_explicit_defaults_of_entity_only_flags(plan):
+    want = cadpeek.query(plan, instances=True)
+    assert cadpeek.query(plan, instances=True, include_points=False, include_occluded=False) == want
+    assert want["total"] == 3
+
+
+def test_render_refusals_match_validate_and_route():
+    """The facade copies two `validate_and_route` texts; a Rust rewording must fail here, not drift."""
+    src = Path(__file__).resolve().parents[1] / "rust" / "cadpeek_rs" / "src" / "command_dispatch.rs"
+    if not src.is_file():
+        pytest.skip("Rust sources are not shipped with this install")
+    text = src.read_text(encoding="utf-8")
+    start = text.index("pub fn validate_and_route(")
+    body = text[start:text.index("\n    }\n", start)]
+    for msg in (cadpeek._PLOT_NEEDS_PDF, cadpeek._STB_NEEDS_PLOT):
+        assert f'"{msg}"' in body, msg
