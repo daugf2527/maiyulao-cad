@@ -245,6 +245,10 @@ pub fn compute_relative_xref_path(overlay_out_path: &Path, base_source_path: &Pa
 }
 
 /// Sanitize a candidate block name so it complies with CAD symbol-table naming constraints.
+///
+/// Uses the same extended-name character set and UTF-16 length limit that `audit --spec`
+/// enforces, so an overlay built from any source filename (e.g. `Owner's plan.dwg`) never
+/// fails its own spec audit with a `symbol_name_*` finding.
 pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Path) -> String {
     let raw = candidate
         .map(str::trim)
@@ -261,7 +265,7 @@ pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Pa
 
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || r#"<>/\":;?*|,=`"#.contains(ch) {
+        if crate::writeback::spec_audit::is_illegal_symbol_char(ch) {
             cleaned.push('_');
         } else {
             cleaned.push(ch);
@@ -279,7 +283,7 @@ pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Pa
     let mut utf16_len = 0usize;
     for ch in trimmed.chars() {
         let w = ch.len_utf16();
-        if utf16_len + w > 255 {
+        if utf16_len + w > crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES {
             break;
         }
         bounded.push(ch);
@@ -544,5 +548,92 @@ mod tests {
         assert_eq!(dxf_statuses.len(), 1);
         assert!(dxf_statuses[0].found);
         assert!(dxf_statuses[0].is_overlay);
+    }
+
+    fn symbol_name_findings(doc: &CadDocument) -> Vec<String> {
+        crate::writeback::spec_audit::audit_dxf_spec(doc)
+            .findings
+            .iter()
+            .filter(|f| f.code.starts_with("symbol_name_"))
+            .map(|f| format!("{}: {}", f.code, f.message))
+            .collect()
+    }
+
+    #[test]
+    fn apostrophe_filename_overlay_passes_spec_audit_symbol_names_1300() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_path = dir.path().join("Owner's plan.dwg");
+        let mut src_doc = CadDocument::with_version(DxfVersion::AC1015);
+        src_doc
+            .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 5.0, 0.0)))
+            .expect("add source line");
+        DwgWriter::write_to_file(&base_path, &src_doc).expect("write source dwg");
+
+        let out_dwg = dir.path().join("overlay.dwg");
+        let out_dxf = dir.path().join("overlay.dxf");
+        let bundle =
+            build_xref_overlay_bundle(&src_doc, &base_path, &out_dwg, None).expect("build overlay");
+        // Only the symbol-table name is sanitized; the XREF path keeps the real filename.
+        assert_eq!(bundle.xref_block_name, "Owner_s plan");
+        assert_eq!(bundle.xref_base_path, "Owner's plan.dwg");
+        assert_eq!(symbol_name_findings(&bundle.doc), Vec::<String>::new());
+
+        DwgWriter::write_to_file(&out_dwg, &bundle.doc).expect("write overlay dwg");
+        let reread_dwg = DwgReader::from_file(&out_dwg)
+            .expect("open overlay dwg")
+            .read()
+            .expect("read overlay dwg");
+        assert!(reread_dwg.block_records.get("Owner_s plan").is_some());
+        assert_eq!(symbol_name_findings(&reread_dwg), Vec::<String>::new());
+        let statuses = crate::fidelity_ext::collect_xref_status_rs(&reread_dwg, &out_dwg);
+        assert_eq!(statuses.len(), 1);
+        assert!(statuses[0].found, "overlay XREF must still resolve: {statuses:?}");
+
+        let dxf_doc = build_xref_overlay_document(&src_doc, &base_path, &out_dxf, None)
+            .expect("build dxf overlay");
+        DxfWriter::new(&dxf_doc).write_to_file(&out_dxf).expect("write overlay dxf");
+        let reread_dxf = DxfReader::from_file(&out_dxf)
+            .expect("open overlay dxf")
+            .read()
+            .expect("read overlay dxf");
+        assert!(reread_dxf.block_records.get("Owner_s plan").is_some());
+        assert_eq!(symbol_name_findings(&reread_dxf), Vec::<String>::new());
+
+        // An explicit --base-block-name candidate goes through the same charset.
+        let named =
+            build_xref_overlay_bundle(&src_doc, &base_path, &out_dwg, Some("Bob's \"A\""))
+                .expect("build named overlay");
+        assert_eq!(named.xref_block_name, "Bob_s _A_");
+        assert_eq!(symbol_name_findings(&named.doc), Vec::<String>::new());
+    }
+
+    #[test]
+    fn xref_block_names_follow_the_spec_audit_charset_1300() {
+        let src = Path::new("plan.dwg");
+        for c in crate::writeback::spec_audit::ILLEGAL_SYMBOL_CHARS
+            .chars()
+            .chain(['\t', '\u{7f}'])
+        {
+            let got = sanitize_xref_block_name(Some(&format!("A{c}B")), src);
+            assert_eq!(got, "A_B", "{c:?}");
+            assert!(crate::drawing::valid_name(&got), "{got:?}");
+        }
+        // Legal extended-name characters stay untouched (no over-sanitizing).
+        for name in ["云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "a.b+c~d"] {
+            assert_eq!(sanitize_xref_block_name(Some(name), src), name);
+        }
+        // Filename fallback, reserved names and empty results.
+        assert_eq!(sanitize_xref_block_name(None, Path::new("dir/O'Neil.dxf")), "O_Neil");
+        assert_eq!(sanitize_xref_block_name(Some("  "), Path::new("x'y.dwg")), "x_y");
+        assert_eq!(sanitize_xref_block_name(Some("*Model_Space"), src), "_Model_Space");
+        assert_eq!(sanitize_xref_block_name(Some("Paper_Space"), src), DEFAULT_XREF_BLOCK_NAME);
+        assert_eq!(sanitize_xref_block_name(None, Path::new("")), DEFAULT_XREF_BLOCK_NAME);
+        // Length is bounded in UTF-16 units at the spec_audit limit.
+        let quotes = "'".repeat(300);
+        assert_eq!(sanitize_xref_block_name(Some(&quotes), src), "_".repeat(255));
+        let emoji = "😀".repeat(200);
+        let got = sanitize_xref_block_name(Some(&emoji), src);
+        assert_eq!(got.encode_utf16().count(), 254);
+        assert!(crate::drawing::valid_name(&got));
     }
 }
