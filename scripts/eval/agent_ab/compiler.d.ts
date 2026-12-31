@@ -294,13 +294,14 @@ declare namespace cad {
     texts(opts?: DocPageOptions & { layer?: string | string[]; regex?: string; bbox?: number[] | string; include_hidden?: boolean; include_occluded?: boolean }): Array<{ handle: string; type: string; layer: string; layer_hidden: boolean; layer_frozen: boolean; text: string; x: number; y: number; height: number; rotation: number; bbox: number[] }>;
     dimensions(opts?: { layer?: string | string[]; include_hidden?: boolean }): DimInfo[];
     inserts(opts?: { block?: string; layer?: string | string[]; include_hidden?: boolean }): InsertInfo[];
-    /** `loops`, `pointInLoop`, `segments`, `duplicateSegments` and `segmentRelations` all measure
-     *  the layout `measure` picks (Scheme A): their own `layout` (`null` counts as unset; non-string
-     *  throws `InvalidArgs`), else `cad.open`'s, where `auto` means Model unless Model is empty — so
-     *  `auto.loops()` agrees with `auto.measure({ loops: true })`. Every result exposes `active_layout`
-     *  and `space` (`"model" | "paper"`). On explicit `paper` layouts, `loops()` restores `area` to
-     *  model units while `bbox`/`centroid`/`vertices` stay in paper coordinates, and `segmentRelations()`
-     *  returns paper-projected lengths. */
+    /** Every method below takes its own `layout` (`null` counts as unset; non-string throws `InvalidArgs`).
+     *  Without one, `loops` and `pointInLoop` read `cad.open`'s view: the frame `summary`, `texts`, `entities`,
+     *  `dimensions` and the `bbox` of `inserts` are in, so a point or bbox read off those goes straight in
+     *  (an insert's `x`/`y` is its stored insertion point, not a sheet point). `segments`, `duplicateSegments`
+     *  and `segmentRelations` measure the layout `measure` would, where `auto` means Model unless Model is
+     *  empty. Every object result, and every row of an array result, names its layout (`active_layout`,
+     *  `space`); on `paper`, `loops()` keeps `area` in model units while `bbox`/`centroid`/`vertices` stay in
+     *  paper coordinates, and `segmentRelations()` returns paper-projected lengths. */
     loops(opts?: { layer?: string | string[]; bbox?: number[] | string; layout?: string }): LoopInfo[];
     pointInLoop(x: number, y: number, opts?: { layer?: string | string[]; layout?: string }): { inside: boolean; loop_index: number | null; area: number | null; active_layout: string; layout_selection_reason: string; active_layout_per_tilemode: string | null; space: "model" | "paper" };
     segments(opts?: { layer?: string | string[]; include_hidden?: boolean; layout?: string }): Array<{ handle: string; layer: string; x1: number; y1: number; x2: number; y2: number; length: number; active_layout: string; space: "model" | "paper" }>;
