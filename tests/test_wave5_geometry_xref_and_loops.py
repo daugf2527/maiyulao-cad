@@ -410,6 +410,47 @@ def test_issue32_xref_frozen_layers_and_xclip_cross_pipeline_conservation(tmp_pa
 # ---------------------------------------------------------------------------
 
 
+def test_straight_overlay_budget_counts_interacting_edges(tmp_path: Path) -> None:
+    def rectangles(name: str, step: float) -> Path:
+        doc = ezdxf.new("R2010")
+        msp = doc.modelspace()
+        for i in range(48):
+            x = i * step
+            msp.add_lwpolyline([(x, 0), (x + 100, 0), (x + 100, 50), (x, 50)], close=True)
+        path = tmp_path / name
+        doc.saveas(path)
+        return path
+
+    def measure(path: Path, *flags: str, limit: int = 20_000) -> dict:
+        return _run_cli(
+            "measure", str(path), "--layout", "Model", "--no-rotate", "--json", *flags,
+            env_extra={"MAIYULAO_CAD_LOOP_WORK_BUDGET": str(limit)},
+        )
+
+    # Same number of vertices and one connected component in both cases.
+    # Only neighbors meet in the chain, but every pair shares collinear spans in the stack.
+    chain = measure(rectangles("chain.dxf", 95.0))
+    assert not chain["degraded"]
+    assert chain["total_net_area"] == pytest.approx((100 + 47 * 95) * 50)
+
+    stack = rectangles("stack.dxf", 0.25)
+    full = measure(stack, limit=1_000_000)
+    assert not full["degraded"]
+    assert full["total_net_area"] == pytest.approx((100 + 47 * 0.25) * 50)
+    partial = measure(stack)
+    assert partial["degraded"]
+    assert partial["area_certainty"] == "partial"
+    assert partial["area_m2_unavailable_reason"] == "loop_budget_exceeded"
+    assert partial["total_linear_length"] == full["total_linear_length"]
+    assert partial["total_visible_entities"] == full["total_visible_entities"]
+    first = measure(stack, "--loops")
+    second = measure(stack, "--loops")
+    assert first["loop_work_used"] > first["loop_work_limit"] == 20_000
+    assert any("stage=boolean_overlay" in reason for reason in first["partial_reasons"])
+    assert first["partial_reasons"] == second["partial_reasons"]
+    assert first["loop_work_used"] == second["loop_work_used"]
+
+
 def test_issue34_deterministic_loop_work_budget_partial_degradation(tmp_path: Path) -> None:
     doc = ezdxf.new("R2010")
     msp = doc.modelspace()

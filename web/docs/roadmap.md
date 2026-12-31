@@ -152,7 +152,7 @@ The page starts your AI program and shows the chat beside the drawing. The helpe
 | DeepSeek Harness (`dsh`) | ACP. It is a developer preview, so it may still change |
 
 - [x] The AI answers questions about the open drawing with real numbers from the CLI
-- [ ] The AI selects objects and zooms to them
+- [x] The AI selects objects and zooms to them
 - [x] Say before the first use that names, texts and numbers from the drawing go to the AI company
 - [x] Claude Code
 - [ ] Codex
