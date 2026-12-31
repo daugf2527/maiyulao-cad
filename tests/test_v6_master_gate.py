@@ -120,6 +120,38 @@ def test_mtext_hanging_indent_is_shared_by_svg_and_query(tmp_path: Path):
         assert float(node.attrib["x"]) == pytest.approx(x, abs=0.02)
 
 
+def test_mtext_aligned_lines_sit_between_indent_and_right_margin(tmp_path: Path):
+    def bbox(content: str, width: float) -> list[float]:
+        doc = ezdxf.new("R2010")
+        attribs = {"char_height": 2.5, "attachment_point": 1}
+        if width:
+            attribs["width"] = width
+        doc.modelspace().add_mtext(content, dxfattribs=attribs)
+        path = tmp_path / f"aligned_{len(list(tmp_path.iterdir()))}.dxf"
+        doc.saveas(path)
+        rc, _, _, result = _run_cli("query", path, "--type", "MTEXT", "--json")
+        assert rc == 0
+        (entity,) = result["entities"]
+        return entity["bbox"]
+
+    w = bbox("AAAA", 0)[2]
+    width = 3 + 2 + 1.5 * w + 4
+    # Centered: the first line between left+indent and W-right, the continuation from left.
+    centered = bbox(r"\pqc,i2,l3,r4;AAAA AAAA", width)
+    assert centered[1] < -2.5  # wrapped onto a second line
+    first = 0.5 * (3 + 2 + width - 4) - 0.5 * w
+    continuation = 0.5 * (3 + width - 4) - 0.5 * w
+    assert centered[0] == pytest.approx(continuation)
+    assert centered[2] == pytest.approx(first + w)
+    # Right-aligned: both lines end at W-right.
+    right = bbox(r"\pqr,i2,l3,r4;AAAA AAAA", width)
+    assert right[0] == pytest.approx(width - 4 - w)
+    assert right[2] == pytest.approx(width - 4)
+    # Omitted stops carry over; a trailing tab adds no ink.
+    assert bbox(r"\pt16;A\tB\PC\tD", 0)[2] == pytest.approx(16 + bbox("D", 0)[2])
+    assert bbox(r"\ptr20;A\t", 0) == pytest.approx(bbox("A", 0))
+
+
 def test_v6_02_acad_table_large_integer_cell_not_killed(tmp_path: Path):
     fp = tmp_path / "v6_02_table.dxf"
     fp.write_text(

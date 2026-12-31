@@ -153,4 +153,39 @@ mod tests {
         assert!((runs[1].1 + single[2] - 20.).abs() < 1e-9);
         assert!((runs[2].1 + digits[2] - 30.).abs() < 1e-9);
     }
+
+    #[test]
+    fn aligned_lines_sit_between_the_indented_start_and_the_right_margin() {
+        let (_, word) = positions("AAAA", 0.);
+        let w = word[2];
+        // The first line has 1.5 words of room, the continuation 1.5 words plus the indent.
+        let width = 3. + 2. + 1.5 * w + 4.;
+        let (runs, _) = positions(r"\pqc,i2,l3,r4;AAAA AAAA", width);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[1].2 < runs[0].2);
+        assert_eq!(runs[0].0, "AAAA");
+        assert!((runs[0].1 + 0.5 * w - 0.5 * (3. + 2. + width - 4.)).abs() < 1e-9);
+        assert!((runs[1].1 + 0.5 * w - 0.5 * (3. + width - 4.)).abs() < 1e-9);
+        let (runs, _) = positions(r"\pqr,i2,l3,r4;AAAA AAAA", width);
+        assert_eq!(runs.len(), 2);
+        assert!(runs[1].2 < runs[0].2);
+        for run in &runs {
+            assert!((run.1 + w - (width - 4.)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn omitted_stops_carry_over_and_a_trailing_tab_adds_no_ink() {
+        let (runs, _) = positions(r"\pt16;A\tB\PC\tD", 0.);
+        assert_eq!(runs.iter().map(|r| r.1).collect::<Vec<_>>(), [0., 16., 0., 16.]);
+        let (_, single) = positions("A", 0.);
+        // A tab as the last unit measures an empty field and draws nothing.
+        for raw in [r"A\t", r"\ptr20;A\t", r"\ptc10,r20;A\t\t"] {
+            let (runs, bounds) = positions(raw, 0.);
+            assert_eq!(runs.len(), 1, "{raw}");
+            assert_eq!(bounds[2], single[2], "{raw}");
+        }
+        let (runs, _) = positions(r"A\t\P\tB", 0.);
+        assert_eq!(runs.iter().map(|r| r.1).collect::<Vec<_>>(), [0., 10.]);
+    }
 }
