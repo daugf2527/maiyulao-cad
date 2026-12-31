@@ -348,6 +348,18 @@ impl EmitCtx {
         opt
     }
 
+    // Check the original system layer before safe_layer rewrites its leading '*'.
+    // Like scene_ir::explode, recognize numbered variants of both constraint layers.
+    fn skip_constraint_dimension(&mut self, entity: &EntityType) -> bool {
+        let EntityType::Dimension(dim) = entity else { return false };
+        let layer = dim.base().common.layer.trim().to_ascii_lowercase();
+        if layer.starts_with("*layernamefordynamicconstraint") || layer.starts_with("*adsk_constraints") {
+            self.skip("Dimension(dynamic_constraint)");
+            return true;
+        }
+        false
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -1722,6 +1734,9 @@ fn emit_block_member(
     ctx: &mut EmitCtx,
     body: &mut String,
 ) -> bool {
+    if ctx.skip_constraint_dimension(ent) {
+        return false;
+    }
     let ec = ent.common();
     let layer = ctx.safe_layer(&ec.layer);
     let lt = ctx.entity_linetype_opt(doc, ec);
@@ -1871,6 +1886,9 @@ fn emit_single_entity(
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
 ) {
+    if ctx.skip_constraint_dimension(e) {
+        return;
+    }
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let c = e.common();
