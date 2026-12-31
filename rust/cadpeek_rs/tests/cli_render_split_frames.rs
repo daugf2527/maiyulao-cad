@@ -308,6 +308,91 @@ fn split_frames_uses_dir_and_format_pdf_and_rejects_pdf_file_as_out() {
     );
 }
 
+fn split_into(input: &Path, out: &Path, format: &str) -> Value {
+    run_json(&[
+        "render",
+        input.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        format,
+        "--max-px",
+        "300",
+        "--json",
+    ])
+}
+
+#[test]
+fn split_frames_reexport_removes_only_superseded_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let two = root.join("two.dxf");
+    let one = root.join("one.dxf");
+    build_sheet_row_fixture(&two, &[3, 3]);
+    build_sheet_row_fixture(&one, &[3]);
+    let out = root.join("sheets");
+    let pdf = split_into(&two, &out, "pdf");
+    assert_eq!(pdf["frame_count"], 2);
+    let mut stale = vec![out.join("frames_all.pdf")];
+    for item in pdf["items"].as_array().unwrap() {
+        stale.push(Path::new(item["pdf_path"].as_str().unwrap()).to_owned());
+    }
+    stale.push(Path::new(pdf["items"][1]["jpg_path"].as_str().unwrap()).to_owned());
+    assert!(stale.iter().all(|p| p.is_file()));
+    let keep = out.join("frame_02_notes.pdf");
+    std::fs::write(&keep, b"user").unwrap();
+
+    let jpg = split_into(&one, &out, "jpg");
+    assert_eq!(jpg["frame_count"], 1);
+    assert!(stale.iter().all(|p| !p.exists()), "{stale:?}");
+    let raster = Path::new(jpg["items"][0]["jpg_path"].as_str().unwrap());
+    assert!(raster.is_file());
+    for _ in 0..2 {
+        let png = split_into(&one, &out, "png");
+        assert!(!raster.exists());
+        assert!(Path::new(png["items"][0]["png_path"].as_str().unwrap()).is_file());
+    }
+    assert_eq!(std::fs::read(keep).unwrap(), b"user");
+}
+
+#[test]
+fn split_frames_reexport_preserves_foreign_paths_and_reports_blocked_cleanup() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("two.dxf");
+    build_sheet_row_fixture(&input, &[3, 3]);
+    let out = root.join("sheets");
+    split_into(&input, &out, "jpg");
+    let manifest = out.join("frames.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let local = Path::new(old["items"][0]["jpg_path"].as_str().unwrap()).to_owned();
+    let foreign = root.join(local.file_name().unwrap());
+    fs::write(&foreign, b"user").unwrap();
+    old["items"][0]["jpg_path"] = serde_json::json!(foreign);
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+
+    let blocked = Path::new(old["items"][1]["jpg_path"].as_str().unwrap());
+    fs::rename(blocked, root.join("saved.jpg")).unwrap();
+    fs::create_dir(blocked).unwrap();
+    let result = split_into(&input, &out, "png");
+    assert_eq!(fs::read(foreign).unwrap(), b"user");
+    assert!(local.is_file(), "a foreign path must not authorize deleting its local namesake");
+    assert!(blocked.is_dir());
+    let saved: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    for report in [&result, &saved] {
+        assert!(report["degraded_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "stale_frame_cleanup_incomplete"), "{report}");
+    }
+}
+
 #[test]
 fn split_frames_rejects_directory_at_expected_file_before_writing_artifacts() {
     let dir = tempfile::tempdir().expect("tempdir");

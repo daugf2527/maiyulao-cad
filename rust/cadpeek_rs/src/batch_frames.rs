@@ -177,6 +177,8 @@ pub struct SplitFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub degradation: Option<cad_kernel::DegradationMeta>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -201,6 +203,8 @@ pub struct UnifiedFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub degradation: Option<cad_kernel::DegradationMeta>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -1373,7 +1377,6 @@ fn drop_tiled_multi_sheet_containers(cands: Vec<FrameCandidate>) -> Vec<FrameCan
 fn deduplicate_nested_frames_with_stats(
     mut cands: Vec<FrameCandidate>,
 ) -> (Vec<FrameCandidate>, usize, bool) {
-    const MAX_KEPT_FRAMES: usize = 256;
     cands.sort_by(|a, b| bbox_area(b.bbox).total_cmp(&bbox_area(a.bbox)));
     let mut kept: Vec<FrameCandidate> = Vec::new();
     let mut total_detected = 0usize;
@@ -3456,7 +3459,7 @@ fn finalize_split_frames_manifest(
     };
 
     let frames_json_str = frames_json.to_string_lossy().into_owned();
-    let outcome = SplitFramesOutcome {
+    let mut outcome = SplitFramesOutcome {
         ok,
         file: opts.path_str.to_string(),
         out_dir: opts.out_dir.to_string(),
@@ -3470,14 +3473,10 @@ fn finalize_split_frames_manifest(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
+        degradation: None,
         items,
     };
-
-    let json_text = serde_json::to_string_pretty(&outcome)
-        .map_err(|e| crate::CadError::from(format!("Failed serializing frames.json: {e}")))?;
-    fs::write(&frames_json, json_text)
-        .map_err(|e| crate::CadError::from(format!("Failed writing frames.json: {e}")))?;
-
+    stale_outputs::publish(out_root, &mut outcome)?;
     Ok(outcome)
 }
 
@@ -3496,19 +3495,24 @@ struct SplitFrameJpgBatchOpts<'a> {
     shx_dir: Option<&'a str>,
 }
 
+const MAX_KEPT_FRAMES: usize = 256;
+mod stale_outputs;
+
 fn frame_padded_and_stem(frame: &FrameInfo) -> ((f64, f64, f64, f64), String) {
     let [x0, y0, x1, y1] = frame.bbox;
     let pad_x = (x1 - x0).abs() * 0.015;
     let pad_y = (y1 - y0).abs() * 0.015;
     let padded = (x0 - pad_x, y0 - pad_y, x1 + pad_x, y1 + pad_y);
-    let name_hint = frame
-        .drawing_no
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| frame.drawing_title.as_deref().filter(|s| !s.trim().is_empty()))
-        .unwrap_or("sheet");
-    let stem = format!("frame_{:02}_{}", frame.index, sanitize_filename_part(name_hint));
+    let stem = frame_stem(frame.index, frame.drawing_no.as_deref(), frame.drawing_title.as_deref());
     (padded, stem)
+}
+
+fn frame_stem(index: usize, drawing_no: Option<&str>, drawing_title: Option<&str>) -> String {
+    let name_hint = drawing_no
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| drawing_title.filter(|s| !s.trim().is_empty()))
+        .unwrap_or("sheet");
+    format!("frame_{index:02}_{}", sanitize_filename_part(name_hint))
 }
 
 /// Prepare the host drawing's `PreparedLayout`, palette, font, and SHX registry ONCE and render
@@ -3759,6 +3763,7 @@ pub fn export_frames_unified_rs(
             combined_pdf_path,
             pdf_missing_glyphs,
             pdf_degraded_reasons,
+            degradation: split.degradation,
             items: split.items,
         });
     }
@@ -3809,6 +3814,7 @@ pub fn export_frames_unified_rs(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
+        degradation: None,
         items: Vec::new(),
     })
 }
