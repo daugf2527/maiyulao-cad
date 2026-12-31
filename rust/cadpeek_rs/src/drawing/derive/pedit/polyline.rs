@@ -229,16 +229,23 @@ impl Outline {
             places.entry(at).or_default().extend(new);
         }
         let points: Vec<[f64; 2]> = old.iter().map(|v| v.at).collect();
-        let mut out = Vec::new();
-        if let Some(mut new) = places.remove(&0) {
-            if self.closed {
-                split(&mut old[len - 1], &mut new, points[0], arcs)?;
-            } else {
-                lead(&mut new, &old[0], tails[0]);
+        let mut head = places.remove(&0).unwrap_or_default();
+        let mut end = places.remove(&len).unwrap_or_default();
+        if self.closed {
+            // Before the first vertex and after the last one is the one closing segment, so
+            // both groups divide it in one go: from the last vertex, the appended ones, then
+            // the ones before the first vertex.
+            if !head.is_empty() || !end.is_empty() {
+                let appended = end.len();
+                let mut closing: Vec<Vert> = end.drain(..).chain(head.drain(..)).collect();
+                split(&mut old[len - 1], &mut closing, points[0], arcs)?;
+                head = closing.split_off(appended);
+                end = closing;
             }
-            out.append(&mut new);
+        } else if !head.is_empty() {
+            lead(&mut head, &old[0], tails[0]);
         }
-        let end = places.remove(&len);
+        let mut out = head;
         for (i, mut v) in old.into_iter().enumerate() {
             let mut new = places.remove(&(i + 1)).unwrap_or_default();
             if !new.is_empty() {
@@ -247,16 +254,10 @@ impl Outline {
             out.push(v);
             out.append(&mut new);
         }
-        if let Some(mut new) = end {
-            if self.closed {
-                let first = out[0].at;
-                let last = out.len() - 1;
-                split(&mut out[last], &mut new, first, arcs)?;
-            } else {
-                trail(&mut out, &mut new, tails[1]);
-            }
-            out.append(&mut new);
+        if !self.closed && !end.is_empty() {
+            trail(&mut out, &mut end, tails[1]);
         }
+        out.append(&mut end);
         self.verts = out;
         Ok(())
     }
@@ -557,29 +558,46 @@ fn vertex_handle(doc: &mut CadDocument) -> Handle {
     handle
 }
 
-fn heavy(doc: &mut CadDocument, p: &mut Polyline2D, req: &Request) -> Result<Outcome, CadError> {
-    check_2d(p, req)?;
-    // Vertices without any width of their own are drawn with the default widths of the
-    // polyline, as a DWG stores them. The edit works on the widths that are drawn.
-    let defaults = [p.start_width, p.end_width];
+/// Whether a 2D POLYLINE generates its linetype along the whole line.
+pub(super) fn plinegen_2d(p: &Polyline2D) -> bool {
+    p.flags.bits() & PLINEGEN != 0
+}
+
+/// The widths each vertex of a 2D POLYLINE starts its segment with as drawn. Vertices without
+/// any width of their own are drawn with the default widths of the polyline, as a DWG stores
+/// them.
+pub(super) fn drawn_widths_2d(p: &Polyline2D) -> Vec<[f64; 2]> {
     let inherits = p
         .vertices
         .iter()
         .all(|v| [v.start_width, v.end_width] == [0.0; 2]);
+    p.vertices
+        .iter()
+        .map(|v| {
+            if inherits {
+                [p.start_width, p.end_width]
+            } else {
+                [v.start_width, v.end_width]
+            }
+        })
+        .collect()
+}
+
+fn heavy(doc: &mut CadDocument, p: &mut Polyline2D, req: &Request) -> Result<Outcome, CadError> {
+    check_2d(p, req)?;
+    // The edit works on the widths that are drawn.
+    let widths = drawn_widths_2d(p);
     let verts = p
         .vertices
         .iter()
+        .zip(widths)
         .enumerate()
-        .map(|(i, v)| Vert {
+        .map(|(i, (v, width))| Vert {
             origin: Some(i),
             entry: None,
             at: [v.location.x, v.location.y],
             bulge: v.bulge,
-            width: if inherits {
-                defaults
-            } else {
-                [v.start_width, v.end_width]
-            },
+            width,
         })
         .collect();
     let mut outline = Outline {
@@ -809,6 +827,84 @@ mod tests {
             .unwrap();
             assert_eq!(route.verts.len(), 5, "{extreme:?}");
         }
+    }
+
+    #[test]
+    fn inserts_before_the_first_and_after_the_last_vertex_share_the_closing_arc() {
+        let triangle = || {
+            let mut t = outline(&[[0.0, 0.0], [100.0, 0.0], [50.0, 80.0]], true, (1.0, 0.0));
+            // The closing segment from the last vertex back to the first is an arc.
+            t.verts[2].bulge = 0.5;
+            t
+        };
+        // Both new vertices divide the closing arc, so every part needs its bulge.
+        let mut t = triangle();
+        refused(
+            &mut t,
+            &set(serde_json::json!({"vertex_edits": [
+                {"index": 2, "bulge": 0.2},
+                {"index": 0, "insert": [10.0, 40.0], "bulge": 0.1},
+                {"index": 3, "insert": [30.0, 70.0]}]})),
+            "bulge of both parts",
+        );
+        refused(
+            &mut triangle(),
+            &set(serde_json::json!({"vertex_edits": [
+                {"index": 0, "insert": [10.0, 40.0], "bulge": 0.1},
+                {"index": 3, "insert": [30.0, 70.0], "bulge": 0.3}]})),
+            "bulge of both parts",
+        );
+        // With every bulge given, each part takes its own.
+        let mut t = triangle();
+        transform(
+            &mut t,
+            &set(serde_json::json!({"vertex_edits": [
+                {"index": 2, "bulge": 0.2},
+                {"index": 0, "insert": [10.0, 40.0], "bulge": 0.1},
+                {"index": 3, "insert": [30.0, 70.0], "bulge": 0.3}]})),
+        )
+        .unwrap();
+        let got: Vec<([f64; 2], f64)> = t.verts.iter().map(|v| (v.at, v.bulge)).collect();
+        assert_eq!(
+            got,
+            [
+                ([10.0, 40.0], 0.1),
+                ([0.0, 0.0], 0.0),
+                ([100.0, 0.0], 0.0),
+                ([50.0, 80.0], 0.2),
+                ([30.0, 70.0], 0.3),
+            ]
+        );
+    }
+
+    #[test]
+    fn inserts_before_the_first_and_after_the_last_vertex_share_the_closing_taper() {
+        let mut square = outline(
+            &[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]],
+            true,
+            (1.0, 0.0),
+        );
+        square.verts[3].width = [0.0, 8.0];
+        transform(
+            &mut square,
+            &set(serde_json::json!({"vertex_edits": [
+                {"index": 0, "insert": [0.0, 25.0]},
+                {"index": 4, "insert": [0.0, 75.0]}]})),
+        )
+        .unwrap();
+        let got: Vec<([f64; 2], [f64; 2])> =
+            square.verts.iter().map(|v| (v.at, v.width)).collect();
+        assert_eq!(
+            got,
+            [
+                ([0.0, 25.0], [6.0, 8.0]),
+                ([0.0, 0.0], [0.0, 0.0]),
+                ([100.0, 0.0], [0.0, 0.0]),
+                ([100.0, 100.0], [0.0, 0.0]),
+                ([0.0, 100.0], [0.0, 2.0]),
+                ([0.0, 75.0], [2.0, 6.0]),
+            ]
+        );
     }
 
     #[test]

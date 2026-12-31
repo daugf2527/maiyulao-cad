@@ -1209,6 +1209,50 @@ fn widths_a_2d_polyline_takes_from_its_default_survive_an_edit() {
     }
 }
 
+#[test]
+fn the_report_of_a_2d_polyline_shows_its_drawn_widths_and_linetype_generation() {
+    for format in FORMATS {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = CadDocument::new();
+        let h = heavy_path(&mut doc);
+        let defaults = format.0 == "dwg";
+        if defaults {
+            // Only a DWG keeps vertices that take the default widths of the polyline.
+            if let Some(EntityType::Polyline2D(p)) = doc.get_entity_mut(h) {
+                [p.start_width, p.end_width] = [2., 6.];
+                for v in &mut p.vertices {
+                    [v.start_width, v.end_width] = [0.; 2];
+                }
+            }
+        }
+        let src = save(dir.path(), doc, format);
+        let (_, report) = edit(
+            &src,
+            "moved",
+            json!([set(
+                h,
+                json!({"plinegen": true, "vertex_edits": [{"index": 3, "move": [250, 120]}]})
+            )]),
+        );
+        let row = &report["impact"]["details"][0];
+        let widths = |side: &str| -> Vec<Value> {
+            (0..3)
+                .map(|i| json!(row[side]["vertices"][i].as_array().unwrap()[3..5]))
+                .collect()
+        };
+        // A move draws every segment as wide as before, so the report shows no change of width.
+        assert_eq!(widths("before"), widths("after"), "{format:?}");
+        if defaults {
+            assert_eq!(widths("before"), vec![json!([2.0, 6.0]); 3], "{format:?}");
+        }
+        assert_eq!(row["before"]["vertices"][3][0], 200.0, "{format:?}");
+        assert_eq!(row["after"]["vertices"][3][0], 250.0, "{format:?}");
+        // Linetype generation shows as a change, as it does for an LWPOLYLINE.
+        assert_eq!(row["before"]["plinegen"], false, "{format:?}");
+        assert_eq!(row["after"]["plinegen"], true, "{format:?}");
+    }
+}
+
 /// Points along what a polyline draws, with the width at each: `[x, y, width]`, five to a
 /// segment, from its own arc formula. `rows` are `[x, y, bulge, start, end]`.
 fn outline(rows: &[[f64; 5]], closed: bool) -> Vec<[f64; 3]> {

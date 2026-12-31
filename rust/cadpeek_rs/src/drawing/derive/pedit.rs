@@ -347,15 +347,14 @@ pub(in crate::drawing) fn facts(e: &EntityType, v: &mut Value) {
         }
         EntityType::Polyline2D(p) => {
             v["closed"] = json!(p.is_closed());
+            v["plinegen"] = json!(polyline::plinegen_2d(p));
             v["vertex_count"] = json!(p.vertices.len());
-            v["vertices"] = listed(&p.vertices, |u| {
-                json!([
-                    u.location.x,
-                    u.location.y,
-                    u.bulge,
-                    u.start_width,
-                    u.end_width
-                ])
+            // The widths as drawn: a vertex may take the default widths of the polyline, and an
+            // edit writes them on the vertices, which draws the same.
+            let widths = polyline::drawn_widths_2d(p);
+            let rows: Vec<_> = p.vertices.iter().zip(widths).collect();
+            v["vertices"] = listed(&rows, |(u, [start, end])| {
+                json!([u.location.x, u.location.y, u.bulge, start, end])
             });
         }
         _ => {}
