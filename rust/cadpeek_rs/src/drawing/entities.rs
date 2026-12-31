@@ -783,7 +783,7 @@ impl MtextLayout {
             m.attachment_point = acadrust::entities::AttachmentPoint::from(code as i16 + 1);
         }
         if let Some(f) = self.line_spacing {
-            if !f.is_finite() || !(0.25..=4.0).contains(&f) {
+            if !cad_kernel::is_valid_mtext_line_spacing_factor(f) {
                 return Err(CadError::invalid_args("mtext line_spacing must be a finite number in [0.25, 4]"));
             }
             m.line_spacing_factor = f;

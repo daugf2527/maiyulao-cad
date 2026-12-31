@@ -2885,6 +2885,64 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(out["result"]["loss"]["lossy"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mtext_line_spacing_range_ends_round_trip_and_one_step_beyond_is_counted() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_spacing_ends_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let lo = cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MIN;
+        let hi = cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MAX;
+        // Decompile in memory, so one ulp beyond either end is held exactly (no DXF text rounding).
+        let mut doc = acadrust::CadDocument::new();
+        for (value, factor) in [("LO", lo), ("HI", hi), ("UNDER", lo.next_down()), ("OVER", hi.next_up())] {
+            let mut m = acadrust::entities::MText::new();
+            m.value = value.into();
+            m.height = 2.5;
+            m.rectangle_width = 30.0;
+            m.line_spacing_factor = factor;
+            doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        }
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "test",
+            super::decompiler::DecompileOpts::default(),
+        );
+        let code = out["code"].as_str().expect("decompiled code").to_owned();
+        let line = |v: &str| {
+            let needle = format!("\"{v}\"");
+            code.lines().find(|l| l.contains(&needle)).unwrap_or_else(|| panic!("no {v}: {code}")).to_owned()
+        };
+        // Both ends of the range are factors `d.mtext` takes, so they are written, not counted.
+        assert!(line("LO").contains("line_spacing: 0.25"), "{code}");
+        assert!(line("HI").contains("line_spacing: 4"), "{code}");
+        // One ulp beyond either end is a factor `d.mtext` refuses: left off and counted.
+        assert!(!line("UNDER").contains("line_spacing") && !line("OVER").contains("line_spacing"), "{code}");
+        assert_eq!(out["loss_report"]["skipped_by_type"]["MTEXT_LAYOUT"], json!(2), "{}", out["loss_report"]);
+
+        // The decompiled code replays: the writer takes both ends as given.
+        let replay = format!("{code}\nd.save(\"replay.dxf\");\nreturn true;\n");
+        eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        let path = dir.join("replay.dxf");
+        let again = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let factor = |value: &str| {
+            again
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::MText(m) if m.value.starts_with(value) => Some(m.line_spacing_factor),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no MTEXT {value}"))
+        };
+        assert_eq!((factor("LO"), factor("HI")), (lo, hi));
+        assert_eq!((factor("UNDER"), factor("OVER")), (1.0, 1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();

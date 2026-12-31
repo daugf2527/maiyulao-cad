@@ -342,7 +342,9 @@ impl EmitCtx {
         }
         match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
-            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            Some(f) if cad_kernel::is_valid_mtext_line_spacing_factor(f) => {
+                opt += &format!(", line_spacing: {}", fmt_num(f))
+            }
             _ => self.skip("MTEXT_LAYOUT"),
         }
         opt

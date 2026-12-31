@@ -116,6 +116,18 @@ pub const MTEXT_LINE_SPACING_FACTOR_MIN: f64 = 0.25;
 /// Largest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
 pub const MTEXT_LINE_SPACING_FACTOR_MAX: f64 = 4.0;
 
+/// Whether `factor` is a line spacing factor the DXF reference accepts as stored: a finite
+/// number in 0.25 to 4.00, both ends included (MTEXT DXF 44, MULTILEADER context DXF 45).
+///
+/// This is the one range every reader and writer of the factor checks against: the spec audit,
+/// the `mtext` drawing writer, and the decompiler. It holds exactly the factors
+/// [`clamp_mtext_line_spacing_factor`] lays out unchanged, so a factor the writers accept is
+/// never drawn at another pitch.
+#[inline]
+pub fn is_valid_mtext_line_spacing_factor(factor: f64) -> bool {
+    factor.is_finite() && (MTEXT_LINE_SPACING_FACTOR_MIN..=MTEXT_LINE_SPACING_FACTOR_MAX).contains(&factor)
+}
+
 /// The line spacing factor an MTEXT note is laid out at, from the one stored in the file.
 ///
 /// The DXF reference allows 0.25 to 4.00 times the default pitch. A finite positive factor is
@@ -650,6 +662,31 @@ mod tests {
         for f in [0.0, -0.0, -1.5, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(clamp_mtext_line_spacing_factor(f), 1.0, "{f}");
         }
+    }
+
+    #[test]
+    fn mtext_line_spacing_factor_validity_is_exactly_what_the_layout_keeps() {
+        let valid = [0.25, 0.5, 1.0, 1.5, 2.5, 4.0];
+        let invalid = [
+            f64::MIN_POSITIVE, 1e-9, 0.1, 0.25_f64.next_down(), 4.0_f64.next_up(), 9.0, 1e300,
+            f64::MAX, 0.0, -0.0, -0.25, -4.0, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        ];
+        for f in valid {
+            assert!(is_valid_mtext_line_spacing_factor(f), "{f} is in [0.25, 4]");
+        }
+        for f in invalid {
+            assert!(!is_valid_mtext_line_spacing_factor(f), "{f} is outside [0.25, 4]");
+        }
+        // The writers' range and the layout's clamp are one rule: a factor is valid exactly
+        // when the layout keeps it bit for bit.
+        for f in valid.into_iter().chain(invalid) {
+            let kept = clamp_mtext_line_spacing_factor(f).to_bits() == f.to_bits();
+            assert_eq!(is_valid_mtext_line_spacing_factor(f), kept, "{f}");
+        }
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN));
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN.next_down()));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX.next_up()));
     }
 
     #[test]
