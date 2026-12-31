@@ -372,7 +372,7 @@ fn split_frames_reexport_recognizes_the_same_directory_through_dot_dot() {
     let next = split_into(&input, &out, "jpg");
     assert!(!stale.exists() && !out.join("frames_all.pdf").exists());
     assert!(Path::new(next["items"][0]["jpg_path"].as_str().unwrap()).is_file());
-    assert!(next.get("degraded_reasons").is_none());
+    assert!(next.get("previous_outputs").is_none(), "{next}");
 }
 
 #[cfg(unix)]
@@ -403,7 +403,7 @@ fn split_frames_reexport_distinguishes_case_only_names_by_file_identity() {
     let next = split_into(&input, &out, "jpg");
     assert!(current.is_file());
     assert_eq!(upper.exists(), !case_sensitive);
-    assert!(next.get("degraded_reasons").is_none());
+    assert!(next.get("previous_outputs").is_none(), "{next}");
 }
 
 #[test]
@@ -434,12 +434,108 @@ fn split_frames_reexport_preserves_foreign_paths_and_reports_blocked_cleanup() {
     assert!(blocked.is_dir());
     let saved: Value = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
     for report in [&result, &saved] {
-        assert!(report["degraded_reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "stale_frame_cleanup_incomplete"), "{report}");
+        let previous = &report["previous_outputs"];
+        assert_eq!(previous["unverified"], true, "{report}");
+        assert_eq!(previous["retained"], serde_json::json!([blocked]), "{report}");
     }
+}
+
+fn retained_set(report: &Value) -> std::collections::BTreeSet<String> {
+    report["previous_outputs"]["retained"]
+        .as_array()
+        .map(|paths| paths.iter().map(|p| p.as_str().unwrap().to_owned()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn split_frames_failed_reexport_keeps_previous_outputs_until_a_later_success() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("two.dxf");
+    build_sheet_row_fixture(&input, &[3, 3]);
+    let out = root.join("sheets");
+    let first = split_into(&input, &out, "pdf");
+    let mut previous: Vec<String> = vec![first["combined_pdf_path"].as_str().unwrap().to_owned()];
+    for item in first["items"].as_array().unwrap() {
+        for key in ["jpg_path", "png_path", "pdf_path"] {
+            previous.extend(item[key].as_str().map(str::to_owned));
+        }
+    }
+    assert!(previous.len() >= 3, "{first}");
+
+    // Frame 2 cannot be rasterized: a directory occupies its PNG name.
+    let frame2 = Path::new(first["items"][1]["pdf_path"].as_str().unwrap());
+    let blocker = out.join(format!("{}.png", frame2.file_stem().unwrap().to_str().unwrap()));
+    fs::create_dir(&blocker).unwrap();
+    let failed = run_raw(&[
+        "render",
+        input.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--split-frames",
+        "--format",
+        "png",
+        "--max-px",
+        "300",
+        "--json",
+    ]);
+    assert!(!failed.status.success(), "{failed:?}");
+    let saved: Value = serde_json::from_slice(&fs::read(out.join("frames.json")).unwrap()).unwrap();
+    assert_eq!(saved["ok"], false, "{saved}");
+    assert!(saved["items"][0]["error"].is_null(), "{saved}");
+    assert!(saved["items"][1]["error"].is_string(), "{saved}");
+    assert!(Path::new(saved["items"][0]["png_path"].as_str().unwrap()).is_file());
+    // Neither the failed frame's last good file nor any other previous output is retired.
+    assert!(previous.iter().all(|p| Path::new(p).is_file()), "{previous:?}");
+    assert_eq!(retained_set(&saved), previous.iter().cloned().collect(), "{saved}");
+    assert!(saved["previous_outputs"].get("unverified").is_none(), "{saved}");
+
+    // The carried-forward list lets the next successful export retire what it supersedes.
+    fs::remove_dir(&blocker).unwrap();
+    let next = split_into(&input, &out, "png");
+    assert_eq!(next["ok"], true, "{next}");
+    assert!(previous.iter().all(|p| !Path::new(p).exists()), "{previous:?}");
+    assert!(next.get("previous_outputs").is_none(), "{next}");
+    for item in next["items"].as_array().unwrap() {
+        assert!(Path::new(item["png_path"].as_str().unwrap()).is_file());
+    }
+}
+
+#[test]
+fn split_frames_reexport_retires_only_carried_names_the_exporter_writes() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join(".git")).unwrap();
+    let input = root.join("sheet.dxf");
+    build_sheet_row_fixture(&input, &[3]);
+    let out = root.join("sheets");
+    split_into(&input, &out, "jpg");
+    let manifest = out.join("frames.json");
+    let mut old: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let ours = out.join("frame_07_old_plan.png");
+    let theirs = [
+        out.join("notes.txt"),
+        out.join("frame_07_old_plan.dwg"),
+        out.join("frame_7_old_plan.png"),
+        out.join("frame_07_Old Plan.png"),
+    ];
+    for path in theirs.iter().chain([&ours]) {
+        fs::write(path, b"x").unwrap();
+    }
+    let carried: Vec<_> = theirs.iter().chain([&ours]).collect();
+    old["previous_outputs"] = serde_json::json!({ "retained": carried });
+    fs::write(&manifest, serde_json::to_vec(&old).unwrap()).unwrap();
+
+    let next = split_into(&input, &out, "jpg");
+    assert!(!ours.exists());
+    assert!(theirs.iter().all(|p| p.is_file()), "{theirs:?}");
+    assert_eq!(next["previous_outputs"]["unverified"], true, "{next}");
+    assert!(next["previous_outputs"].get("retained").is_none(), "{next}");
 }
 
 #[test]
@@ -776,3 +872,4 @@ fn unsupported_view_fails_the_batch_and_keeps_the_valid_sibling() {
     assert!(frames[0]["error"].as_str().unwrap().contains("viewport"));
     assert!(Path::new(frames[1]["cad_path"].as_str().unwrap()).is_file());
 }
+

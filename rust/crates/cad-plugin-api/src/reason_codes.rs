@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 12;
+pub const REASON_CODES_VERSION: u32 = 11;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,8 +313,6 @@ reason_codes! {
         "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
     HatchPathLimit => "hatch_path_limit", Budget,
         "Some HATCH or MPOLYGON geometry was omitted because the number of boundary paths exceeded the rendering limit.";
-    StaleFrameCleanupIncomplete => "stale_frame_cleanup_incomplete", Other,
-        "Some previous split-frame outputs could not be verified or removed.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -346,10 +344,7 @@ pub const FROZEN_V9: &[&str] = FROZEN_V11.split_at(109).0;
 pub const FROZEN_V10: &[&str] = FROZEN_V11.split_at(110).0;
 
 /// V11 appended only `hatch_path_limit`.
-pub const FROZEN_V11: &[&str] = FROZEN_V12.split_at(111).0;
-
-/// V12 appended only `stale_frame_cleanup_incomplete`.
-pub const FROZEN_V12: &[&str] = &[
+pub const FROZEN_V11: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -461,7 +456,6 @@ pub const FROZEN_V12: &[&str] = &[
     "wide_dash_pattern_unresolved",
     "skipped_scene_inputs",
     "hatch_path_limit",
-    "stale_frame_cleanup_incomplete",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

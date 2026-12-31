@@ -157,6 +157,18 @@ pub struct SplitFrameExportItem {
     pub frame: FrameInfo,
 }
 
+/// Files a previous split-frame export left in this directory that this manifest does not list
+/// (#1447). They stay in place while the export that would supersede them failed, or could not
+/// be removed; the next successful export into the directory retires `retained`.
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct PreviousOutputs {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained: Vec<String>,
+    /// The previous manifest could not be read, or listed paths outside this directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
+}
+
 #[derive(Serialize, Clone)]
 pub struct SplitFramesOutcome {
     pub ok: bool,
@@ -177,8 +189,8 @@ pub struct SplitFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub degradation: Option<cad_kernel::DegradationMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_outputs: Option<PreviousOutputs>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -203,8 +215,8 @@ pub struct UnifiedFramesOutcome {
     pub pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pdf_degraded_reasons: Vec<String>,
-    #[serde(flatten, skip_serializing_if = "Option::is_none")]
-    pub degradation: Option<cad_kernel::DegradationMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_outputs: Option<PreviousOutputs>,
     pub items: Vec<SplitFrameExportItem>,
 }
 
@@ -3429,6 +3441,7 @@ fn finalize_split_frames_manifest(
     let mut pdf_missing_glyphs: Option<crate::render::MissingGlyphsReport> = None;
     let mut pdf_degraded_reasons: Vec<String> = Vec::new();
     let mut ok = items.iter().all(|item| item.error.is_none());
+    let mut combined_failed = false;
     let combined_pdf_path = if opts.export_pdf && !pdf_frame_args.is_empty() {
         let all_pdf_str = all_pdf.to_string_lossy().into_owned();
         match export_pdf_frame_crops(&PdfFrameCropsOpts {
@@ -3450,6 +3463,7 @@ fn finalize_split_frames_manifest(
             Err(e) => {
                 // A custom combined destination makes this legacy copy optional.
                 ok &= !opts.require_default_combined_pdf;
+                combined_failed = true;
                 pdf_degraded_reasons.push(format!("frames_all.pdf: {e}"));
                 None
             }
@@ -3473,10 +3487,10 @@ fn finalize_split_frames_manifest(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
-        degradation: None,
+        previous_outputs: None,
         items,
     };
-    stale_outputs::publish(out_root, &mut outcome)?;
+    stale_outputs::publish(out_root, &mut outcome, combined_failed)?;
     Ok(outcome)
 }
 
@@ -3763,7 +3777,7 @@ pub fn export_frames_unified_rs(
             combined_pdf_path,
             pdf_missing_glyphs,
             pdf_degraded_reasons,
-            degradation: split.degradation,
+            previous_outputs: split.previous_outputs,
             items: split.items,
         });
     }
@@ -3814,7 +3828,7 @@ pub fn export_frames_unified_rs(
         combined_pdf_path,
         pdf_missing_glyphs,
         pdf_degraded_reasons,
-        degradation: None,
+        previous_outputs: None,
         items: Vec::new(),
     })
 }
