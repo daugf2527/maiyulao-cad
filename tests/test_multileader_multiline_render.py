@@ -44,11 +44,14 @@ def _run(*args):
     return out.stdout
 
 
-def _leader(msp, text, x):
+def _leader(msp, text, x, spacing=None):
     b = msp.add_multileader_mtext("Standard")
     b.set_content(text, char_height=5.0, alignment=mleader.TextAlignment.left)
     b.add_leader_line(mleader.ConnectionSide.left, [Vec2(x, 0)])
     b.build(insert=Vec2(x + 40, 30))
+    if spacing is not None:
+        # The leader's own MTEXT line spacing factor (context DXF 45).
+        b.multileader.context.mtext.line_spacing_factor = spacing
 
 
 @pytest.fixture()
@@ -102,6 +105,32 @@ def test_labels_json_keeps_one_label_with_the_whole_note(drawing, tmp_path):
     # The merged box spans all three lines; the single line keeps one line's height.
     assert tall(multi) > 2.0 * tall(solo)
     assert multi["pixel_bbox"][1] == pytest.approx(solo["pixel_bbox"][1], abs=1.0)
+
+
+def test_line_pitch_follows_the_leader_line_spacing_factor(tmp_path):
+    doc = ezdxf.new("R2018", setup=True)
+    msp = doc.modelspace()
+    single = ["ONE A", "ONE B", "ONE C"]
+    double = ["TWO A", "TWO B", "TWO C"]
+    _leader(msp, "\\P".join(single), 0, spacing=1.0)
+    _leader(msp, "\\P".join(double), 200, spacing=2.0)
+    src = tmp_path / "mleader_spacing.dxf"
+    doc.saveas(src)
+    svg = tmp_path / "spacing.svg"
+    _run("render", src, "-o", svg, "--json")
+    texts = _svg_texts(svg)
+    missing = [line for line in single + double if line not in texts]
+    assert not missing, f"lost lines {missing}; drawn {sorted(texts)}"
+    ys = lambda lines: [texts[line][1] for line in lines]  # noqa: E731
+    one, two = ys(single), ys(double)
+    step_one, step_two = one[1] - one[0], two[1] - two[0]
+    assert step_one > 0 and step_two > 0, (one, two)
+    assert one[2] - one[1] == pytest.approx(step_one, rel=1e-3)
+    assert two[2] - two[1] == pytest.approx(step_two, rel=1e-3)
+    # Twice the factor is twice the pitch, as for an MTEXT entity.
+    assert step_two == pytest.approx(2.0 * step_one, rel=1e-3)
+    # Negative: the factor moves later lines only; the first stays on the top-left point.
+    assert two[0] == pytest.approx(one[0], abs=0.05)
 
 
 @pytest.mark.skipif(not shutil.which("pdftotext"), reason="pdftotext not installed")

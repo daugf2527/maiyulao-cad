@@ -4753,10 +4753,12 @@ impl<'a> RichBuildCtx<'a> {
                             }
                             // Every backend draws a PositionedText as one line, so each line of
                             // the note gets its own. They step down the text's up axis by the
-                            // pitch the query box counts, and the stored point keeps its place
-                            // on the whole block, as it does on a single line (#1353).
+                            // leader's own MTEXT line pitch, which the query box counts too, and
+                            // the stored point keeps its place on the whole block, as it does on
+                            // a single line (#1353).
                             let lines: Vec<&str> = ex.text.lines().collect();
                             let offsets = cad_kernel::entity_geom::leader::leader_text_line_offsets(
+                                ml,
                                 align_y,
                                 lines.len(),
                             );
