@@ -8,7 +8,7 @@ use std::process::Command;
 
 const CONFLICT: &str = "unit_context_conflicts_with_calibration";
 
-fn measure(path: &Path, args: &[&str]) -> Value {
+fn run_measure(path: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CADPEEK_")
@@ -21,7 +21,6 @@ fn measure(path: &Path, args: &[&str]) -> Value {
         .current_dir(path.parent().unwrap())
         .arg("measure")
         .arg(path)
-        .arg("--json")
         .args(args)
         .output()
         .unwrap();
@@ -30,7 +29,17 @@ fn measure(path: &Path, args: &[&str]) -> Value {
         "{args:?} {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    out
+}
+
+fn measure(path: &Path, args: &[&str]) -> Value {
+    let out = run_measure(path, &[&["--json"][..], args].concat());
     serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// Text output has no degraded_reasons, so the conflict must reach stderr.
+fn text_warning(path: &Path, args: &[&str]) -> bool {
+    String::from_utf8_lossy(&run_measure(path, args).stderr).contains(CONFLICT)
 }
 
 fn project() -> tempfile::TempDir {
@@ -150,6 +159,83 @@ fn agreement_band_is_inclusive_and_needs_an_independent_vote() {
         assert!(context_unit_conflicts(saved, Some(1.0)));
         assert!(!context_unit_conflicts(saved, None));
     }
+}
+
+#[test]
+fn agreement_band_is_relative_to_the_reference_conversion() {
+    use _rust_core::scene_ir::{unit_conversion_disagrees, UNIT_AGREEMENT_BAND};
+    assert_eq!(UNIT_AGREEMENT_BAND, 0.02);
+    // Unit-note checks pass the header as reference; a saved unit passes the calibration.
+    assert!(!unit_conversion_disagrees(0.98, 1.0));
+    assert!(unit_conversion_disagrees(1.0, 0.98));
+    assert!(!unit_conversion_disagrees(0.0101, 0.01));
+    assert!(unit_conversion_disagrees(0.0254, 0.01));
+    assert!(unit_conversion_disagrees(0.001, 0.01));
+}
+
+#[test]
+fn conflict_names_come_from_the_shared_registries() {
+    use cad_plugin_api::{ReasonCode, CONFIDENCE_CONFLICTED};
+    assert_eq!(CONFIDENCE_CONFLICTED, "conflicted");
+    assert_eq!(
+        _rust_core::scene_ir::UNIT_CONTEXT_CONFLICT,
+        ReasonCode::UnitContextConflictsWithCalibration.as_str()
+    );
+    assert_eq!(
+        cad_plugin_api::reason_codes::from_str(CONFLICT),
+        Some(ReasonCode::UnitContextConflictsWithCalibration)
+    );
+}
+
+#[test]
+fn text_output_warns_when_the_saved_unit_is_set_aside() {
+    let tmp = project();
+    let path = calibrated(tmp.path());
+    assert!(text_warning(&path, &[]));
+    assert!(text_warning(&path, &["--loops"]));
+    assert!(!text_warning(&path, &["--unit", "inch"]));
+    assert!(!text_warning(&path, &["--context", r#"{"base_unit":"cm"}"#]));
+}
+
+#[test]
+fn paper_sheets_keep_the_saved_unit_and_never_borrow_the_model_vote() {
+    let tmp = project();
+    let path = tmp.path().join("sheet.dxf");
+    let spec = serde_json::json!({
+        "units": "m",
+        "entities": [
+            {"type":"rect", "from":[0,0], "to":[10,10]},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[10,0], "offset":-2},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[8,0], "offset":-4},
+            {"type":"dimension", "axis":"x", "from":[0,0], "to":[6,0], "offset":-6},
+            {"type":"text", "at":[20,20], "height":1, "value":"ALL DIMENSIONS ARE IN MM"}
+        ],
+        "layouts": [{
+            "name":"Sheet", "paper_mm":[210,148],
+            "viewports":[{"center":[105,74], "size":[110,110], "view_center":[5,5], "view_height":16}]
+        }]
+    });
+    _rust_core::drawing::create(&spec, path.to_str().unwrap()).unwrap();
+    let out = measure(&path, &["--layout", "all"]);
+    let row = |name: &str| {
+        out["layouts_data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["active_layout"] == name)
+            .unwrap_or_else(|| panic!("no {name} row in {out}"))
+    };
+    let model = row("Model");
+    assert_eq!(model["scale_source"], "note", "{model}");
+    assert_eq!(model["total_net_area_m2"], 0.0001, "{model}");
+    assert_eq!(model["area_m2_confidence"], "conflicted");
+    assert_ne!(model["units_source"], "context_verified");
+    assert!(has_conflict(model));
+    let sheet = row("Sheet");
+    assert_eq!(sheet["units_source"], "context_verified", "{sheet}");
+    assert!(!has_conflict(sheet), "{sheet}");
+    // One conflicted layout is enough to withdraw the summary's context verification.
+    assert_ne!(out["units_source"], "context_verified");
 }
 
 #[test]

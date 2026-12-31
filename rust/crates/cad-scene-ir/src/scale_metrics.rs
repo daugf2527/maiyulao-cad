@@ -1433,7 +1433,7 @@ pub(crate) fn with_manual_scale(
     let (resolved, cal, source, reason, warn) = baseline;
     if reason.as_deref() == Some("no_calibrating_dimensions") {
         if mismatch.is_some()
-            || matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+            || matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if crate::scene_ir::unit_conversion_disagrees(n, h))
         {
             return (
                 None, cal, "uncalibrated".into(),

@@ -95,8 +95,11 @@ impl<'a> MeasureRequest<'a> {
     }
 
     /// The text CLI shares the JSON path's unit policy before exporting or printing areas.
-    pub fn unit_for_region(&self, region: &MeasureRegion<'_>) -> Result<Option<&'a str>, CadError> {
-        Ok(self.options.decide_unit(region.layout, region.bbox, false)?.unit)
+    /// The flag is true when a saved project unit was set aside for conflicting with the
+    /// drawing calibration, since text output carries no `degraded_reasons`.
+    pub fn unit_for_region(&self, region: &MeasureRegion<'_>) -> Result<(Option<&'a str>, bool), CadError> {
+        let decision = self.options.decide_unit(region.layout, region.bbox, false)?;
+        Ok((decision.unit, decision.conflicts()))
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {

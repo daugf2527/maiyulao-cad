@@ -156,7 +156,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         && scene.units.insunits_code != 0
     {
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
-            let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
+            let note_conflicts = note_to_m.is_some_and(|nm| crate::scene_ir::unit_conversion_disagrees(nm, hm));
             if !note_conflicts {
                 return (sheet_diag, hm * 1000.0, false);
             }

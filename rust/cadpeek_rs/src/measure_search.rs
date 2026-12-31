@@ -397,7 +397,7 @@ pub(crate) fn resolve_length_units(
     if reason.as_deref() == Some("no_calibrating_dimensions") {
         // A note without dimensions does not calibrate physical lengths, but it can
         // still flag that the header conversion is unsafe to use automatically.
-        if matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if (n - h).abs() / h > 0.02)
+        if matches!((header, vote.verified_len_to_m()), (Some(h), Some(n)) if scene_ir::unit_conversion_disagrees(n, h))
         {
             reason = Some("unit_note_conflicts_with_insunits".into());
             conflict = true;

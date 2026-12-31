@@ -16,6 +16,10 @@ pub const CONTEXT_FILE_NAME: &str = ".maiyulao-context.toml";
 /// by an explicitly provided or persisted [`ProjectContext`].
 pub const CONFIDENCE_CONTEXT_VERIFIED: &str = "context_verified";
 
+/// Confidence tag for an area whose saved project unit was set aside because it
+/// disagrees with the drawing's own calibration.
+pub const CONFIDENCE_CONFLICTED: &str = "conflicted";
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Resolved linear/area conversion factors to SI meters / square meters.

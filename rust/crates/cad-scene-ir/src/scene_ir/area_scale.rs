@@ -36,15 +36,24 @@ pub fn loop_area_unavailable_reason(reasons: &[String], existing: Option<String>
     }
 }
 
-pub const UNIT_CONTEXT_CONFLICT: &str = "unit_context_conflicts_with_calibration";
+pub const UNIT_CONTEXT_CONFLICT: &str =
+    cad_plugin_api::ReasonCode::UnitContextConflictsWithCalibration.as_str();
 
-/// Compare linear conversions using the same 2% band as the unit-note checks.
+/// Relative band within which two linear unit conversions (meters per drawing unit) agree.
+pub const UNIT_AGREEMENT_BAND: f64 = 0.02;
+
+/// Whether `candidate` lies outside the inclusive [`UNIT_AGREEMENT_BAND`] around
+/// `reference`. The band is always relative to the reference conversion: the
+/// `$INSUNITS` header for unit-note checks, the drawing's own calibration for a
+/// saved project unit.
+pub fn unit_conversion_disagrees(candidate: f64, reference: f64) -> bool {
+    !(reference * (1.0 - UNIT_AGREEMENT_BAND)..=reference * (1.0 + UNIT_AGREEMENT_BAND))
+        .contains(&candidate)
+}
+
 /// Only an independently resolved scale is evidence against a saved unit.
 pub fn context_unit_conflicts(saved: f64, calibrated: Option<f64>) -> bool {
-    const BAND: f64 = 0.02;
-    calibrated.is_some_and(|m| {
-        m.is_finite() && m > 0.0 && !(m * (1.0 - BAND)..=m * (1.0 + BAND)).contains(&saved)
-    })
+    calibrated.is_some_and(|m| m.is_finite() && m > 0.0 && unit_conversion_disagrees(saved, m))
 }
 
 /// Keep caller-specified units authoritative. A project default is only a prior:

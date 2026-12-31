@@ -870,7 +870,12 @@ fn apply_unit_provenance(
         *source = "context_verified".into();
     }
     if area.is_some() {
-        *confidence = if conflict { "conflicted" } else { cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED }.into();
+        *confidence = if conflict {
+            cad_plugin_api::CONFIDENCE_CONFLICTED
+        } else {
+            cad_plugin_api::CONFIDENCE_CONTEXT_VERIFIED
+        }
+        .into();
     }
 }
 

@@ -31,11 +31,25 @@ impl UnitScope<'_> {
         let Some(saved) = cad_kernel::format_units::parse_explicit_unit_to_meters(unit)? else {
             return Ok(unchanged);
         };
-        // Only model measurements use the model's unit vote. Viewport conversions
-        // are local to their paper sheet and must not borrow another layout's vote.
-        let (layout, _) = super::resolve_measure_norm_layout(self.file, self.layout)?;
+        // Resolve the layout and load the scene exactly as stats/loops do, so the
+        // measurement right after this hits the same scene cache entry instead of
+        // building the drawing again under a differently spelled layout key.
+        let (doc, _, version) =
+            crate::doc_loader::load_versioned_doc_for_layout(self.file, self.layout, None)?;
+        let (layout, _, _) = crate::geometry_core::resolve_measure_layout_with_reason(
+            &doc.doc,
+            self.layout,
+            doc.layer_states(),
+        )?;
+        crate::ensure_domain_hooks_registered();
         let scene =
-            scene_ir::load_or_build_scene_with_rotate(self.file, &layout, self.auto_rotate)?;
+            scene_ir::load_scene_snapshot(self.file, &layout, self.auto_rotate, Some((&doc, version)))?;
+        drop(doc);
+        // By design only Model measurements test the saved unit against the model's
+        // calibration. A paper sheet keeps the saved unit for its viewport conversions
+        // and never borrows the Model vote, so `--layout all` may report Model as
+        // conflicted while a sheet stays context_verified; the summary then drops
+        // context verification. The sheet's own measurement reuses this cached scene.
         if !scene.is_model_space {
             return Ok(unchanged);
         }
@@ -93,6 +107,11 @@ impl<'a> UnitDecision<'a> {
             from_context,
             conflict: false,
         }
+    }
+
+    /// The saved project unit was set aside because it conflicts with the calibration.
+    pub fn conflicts(&self) -> bool {
+        self.conflict
     }
 
     pub fn report(self, degraded: &mut bool, reasons: &mut Vec<String>) {

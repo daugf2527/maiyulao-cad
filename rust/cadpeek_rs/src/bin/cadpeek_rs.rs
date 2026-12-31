@@ -2185,6 +2185,16 @@ fn run_cli() -> Result<(), CadError> {
     result
 }
 
+/// Text measure output prints no `degraded_reasons`. Say on stderr when the saved
+/// project unit was set aside, so the drawing calibration is not silently preferred.
+fn warn_unit_context_conflict((unit, conflict): (Option<&str>, bool)) -> Option<&str> {
+    if conflict {
+        let code = cad_plugin_api::ReasonCode::UnitContextConflictsWithCalibration;
+        eprintln!("warning: {}: {}", code.as_str(), code.message());
+    }
+    unit
+}
+
 fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadError> {
     match cli.command {
         Commands::Doctor(DoctorArgs { json, .. }) => {
@@ -3067,13 +3077,13 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             } else {
                 if loops {
                     let mut req = request.loops(bb);
-                    req.unit = request.unit_for_region(&region)?;
+                    req.unit = warn_unit_context_conflict(request.unit_for_region(&region)?);
                     execute_loops_cmd(&req, false)?;
                 } else if instances {
                     print_instances_page(&request.instances(&region)?, false)?;
                 } else {
                     let mut req = request.stats(bb);
-                    req.unit = request.unit_for_region(&region)?;
+                    req.unit = warn_unit_context_conflict(request.unit_for_region(&region)?);
                     execute_stats_cmd(&req, false)?;
                 }
                 persist()?;
