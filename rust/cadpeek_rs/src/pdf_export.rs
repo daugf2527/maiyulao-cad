@@ -1869,7 +1869,6 @@ fn render_prepared_into_pdf_doc(
     ctx: PdfPageRenderCtx<'_, '_>,
     layers: &mut Layers,
 ) -> Result<PdfPageInfo, String> {
-    let fitted_crop = ctx.bbox_opt.is_some() && ctx.plot.is_none();
     let (target_bbox, vp) = resolve_pdf_page_target(&ctx).map_err(|e| e.message().to_string())?;
     let PdfPageRenderCtx {
         doc,
@@ -1988,7 +1987,12 @@ fn render_prepared_into_pdf_doc(
     surface.finish();
     geo_links::attach_page_links(&mut page, pending_links);
     page.finish();
-    let frame_scale = if fitted_crop && !prepared.ps_viewports.is_empty() {
+    // Only a plot keeps the sheet's paper size. Every other sheet page, a --bbox crop as much as
+    // the whole layout or each page of --layout all, is fitted to the PDF page, so the printed
+    // 1:N no longer holds and the viewports must calibrate the page or mark it uncalibrated (#1308).
+    // Model pages carry no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep
+    // their own unit scale.
+    let frame_scale = if plot.is_none() && !prepared.ps_viewports.is_empty() {
         frame_scale::resolve(
             doc,
             prepared,
