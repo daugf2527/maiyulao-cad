@@ -87,6 +87,40 @@ pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<Enti
     Some(Box::new(EntityType::AttributeEntity(att)))
 }
 
+/// Frame of a MULTILEADER: its leader lines and landings, plus its content.
+/// The kernel box always holds the content anchor (group 15). For block content
+/// that is only where the block's base point lands, which need not lie on any
+/// drawn geometry, so once the block resolves its own bounds replace the anchor,
+/// as an INSERT's extents leave out its insertion point. An unresolved block keeps
+/// the anchor as its stand-in.
+pub(crate) fn multileader_bounds(
+    source: TextSource<'_>,
+    ml: &MultiLeader,
+    blocks: &HashMap<String, (f64, f64, f64, f64)>,
+    parent: &crate::transform::Mat4,
+    apply: impl Fn(f64, f64) -> (f64, f64),
+) -> Option<[f64; 4]> {
+    let ex = extract_multileader(ml, source.decode, 1.0, apply);
+    if block_content_placement(source.doc, ml).is_none() {
+        return ex.map(|ex| ex.bbox);
+    }
+    let lines = ex.as_ref().and_then(leader_bounds);
+    match (lines, block_content_bounds(source, ml, blocks, parent)) {
+        (Some(a), Some(b)) => Some(cad_kernel::geom2d::union_box(a, b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Leader lines and landings alone. With neither, the kernel's only point is the anchor.
+fn leader_bounds(ex: &ExtractedMultiLeader) -> Option<[f64; 4]> {
+    let anchor_only = ex.geom.leaders.is_empty()
+        && matches!(ex.points[..], [p] if Some(p) == ex.geom.content_at);
+    if anchor_only {
+        return None;
+    }
+    cad_kernel::geom2d::bbox_from_points(&ex.points)
+}
+
 /// A value can extend beyond the balloon. A block made of only attribute
 /// definitions may not have a cached geometry box at all.
 pub(crate) fn block_content_bounds(

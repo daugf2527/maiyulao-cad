@@ -349,6 +349,40 @@ fn multileader_block_values_never_reach_a_nested_insert() {
 }
 
 #[test]
+fn multileader_block_frame_holds_leader_lines_but_not_the_bare_anchor() {
+    use acadrust::entities::multileader::{LeaderLine, LeaderRoot};
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("TAG");
+    block.handle = doc.allocate_handle();
+    let handle = block.handle;
+    doc.block_records.add(block).unwrap();
+    let mut ml = MultiLeader::new();
+    ml.set_block_content(handle, Vector3::new(10., 20., 0.));
+    let boxes = HashMap::from([("TAG".to_owned(), (2., 2., 4., 4.))]);
+
+    // The anchor (10, 20) is only where the base point lands, outside the drawn symbol.
+    assert_box(frame(&doc, &ml, &boxes), (12., 22., 14., 24.));
+
+    // Leader lines and the landing still count, reaching beyond the symbol.
+    let mut line = LeaderLine::new(0);
+    line.points = vec![Vector3::new(-5., 1., 0.)];
+    let mut root = LeaderRoot::new(0);
+    root.connection_point = Vector3::new(8., 21., 0.);
+    root.direction = Vector3::new(1., 0., 0.);
+    root.landing_distance = 2.;
+    root.lines = vec![line];
+    let mut with_leader = ml.clone();
+    with_leader.context.leader_roots = vec![root];
+    assert_box(frame(&doc, &with_leader, &boxes), (-5., 1., 14., 24.));
+
+    // A block that does not resolve keeps the anchor as its only stand-in.
+    let mut unresolved = ml;
+    unresolved.context.block_content_handle = Some(doc.allocate_handle());
+    unresolved.block_content_handle = None;
+    assert_box(frame(&doc, &unresolved, &boxes), (10., 20., 10., 20.));
+}
+
+#[test]
 fn multileader_block_keeps_an_overlong_instance_value_whole() {
     let mut doc = CadDocument::new();
     let mut block = BlockRecord::new("TAG");
