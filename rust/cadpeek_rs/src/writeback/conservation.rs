@@ -719,7 +719,8 @@ pub(crate) fn same_block_identity(
         && family(&a.name).is_some_and(|k| family(&b.name) == Some(k))
         && a.entity_handles == b.entity_handles
         && near(a.base_point, b.base_point)
-        && before.dynamic_block_definition(a.handle) == after.dynamic_block_definition(b.handle)
+        && cad_kernel::expander::resolve_dynamic_block_definition(before, a.handle)
+            == cad_kernel::expander::resolve_dynamic_block_definition(after, b.handle)
 }
 
 pub(super) fn same_insert(

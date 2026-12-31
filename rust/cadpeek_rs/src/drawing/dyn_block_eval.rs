@@ -646,9 +646,7 @@ pub(super) fn apply_dynamic_params(
     if br.flags.is_external || crate::fidelity_ext::is_xref_block(br) {
         return Err(invalid("external reference blocks do not support dynamic_params"));
     }
-    let def_h = doc
-        .dynamic_block_definition(br.handle)
-        .or_else(|| doc.is_dynamic_block(br.handle).then_some(br.handle))
+    let def_h = cad_kernel::expander::resolve_dynamic_block_definition(doc, br.handle)
         .ok_or_else(|| invalid(format!("block '{blk_name}' is not a dynamic block")))?;
     let def_record = doc
         .block_records

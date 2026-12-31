@@ -469,7 +469,7 @@ fn static_hatch_reference(doc: &CadDocument, e: &EntityType, block: Option<&str>
         && c.xdictionary_handle.is_none()
         && c.reactors.is_empty()
         && doc.dynamic_definition_for_insert(c.handle) == Some(br.handle)
-        && doc.dynamic_block_definition(br.handle).is_none()
+        && cad_kernel::expander::resolve_dynamic_block_definition(doc, br.handle).is_none()
         && doc.extension_dictionary_handle(br.handle).is_none()
         && doc.object_xdata(br.handle).is_none()
         && !br.entity_handles.is_empty()

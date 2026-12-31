@@ -202,22 +202,40 @@ pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'
     resolve_block_record(doc, &ins.block_name)
 }
 
-// With no representation records, dynamic_definition_for_insert can only return the
-// referenced block itself. acadrust's final DXF entity walk discards exactly that result.
-// Keep native handling of DWG and both BTag sources: registered EED (even for a newly
-// evaluated, unsaved block) and object XDATA (which need not have a registered APPID).
+/// Application name of the BTag that ties an evaluated `*U` record to its definition.
+const BLOCK_REP_BTAG: &str = "AcDbBlockRepBTag";
+
+/// Whether any source after the graph check in
+/// [`CadDocument::dynamic_block_definition`] can still answer for `block`.
+///
+/// This decides *whether* to ask acadrust, never *what* it answers: nothing here decodes
+/// EED, XDATA or representation objects. Each term is the precondition of one native
+/// source after its own graph check (acadrust `d38da92`, `dynamic_properties.rs`):
+///
+/// * BTag EED: skipped unless an APPID named [`BLOCK_REP_BTAG`] exists. Raw EED is private,
+///   so the registered APPID is the narrowest public witness (it also covers a block made
+///   by `create_evaluated_block` and not yet saved).
+/// * BTag object XDATA: skipped unless `block` itself carries that record (no APPID needed).
+/// * Final INSERT walk: never run for DWG input. Otherwise each hit is
+///   `dynamic_definition_for_insert(i)`, which falls back to `i`'s own record (the very
+///   `block` the walk matched, then filtered out) unless an entry of
+///   `block_representations` lies under `i`'s extension dictionary. An empty map makes the
+///   walk dead; any entry keeps it live for every block, including a sibling INSERT's.
+///
+/// DWG input always keeps the native path, whose graph lookup reads `xdic_by_handle`.
 fn needs_native_block_lookup(doc: &CadDocument, block: acadrust::Handle) -> bool {
-    const TAG: &str = "AcDbBlockRepBTag";
     doc.dwg_source_version.is_some()
         || !doc.block_representations.is_empty()
-        || doc.app_ids.iter().any(|app| app.name == TAG)
+        || doc.app_ids.iter().any(|app| app.name == BLOCK_REP_BTAG)
         || doc
             .object_xdata(block)
-            .is_some_and(|data| data.get_record(TAG).is_some())
+            .is_some_and(|data| data.get_record(BLOCK_REP_BTAG).is_some())
 }
 
-/// Resolve like [`CadDocument::dynamic_block_definition`] without scanning all entities
-/// on each lookup of an ordinary static DXF block.
+/// [`CadDocument::dynamic_block_definition`], answered by the library's own
+/// [`CadDocument::is_dynamic_block`] when `needs_native_block_lookup` proves no later
+/// native source can answer, so an ordinary static DXF block is not resolved by walking
+/// every entity of the drawing. Always the same result as the native call.
 pub fn resolve_dynamic_block_definition(
     doc: &CadDocument,
     block: acadrust::Handle,
@@ -1942,25 +1960,24 @@ mod tests {
         handle
     }
 
-    #[test]
-    fn static_insert_first_lookups_skip_the_native_entity_walk() {
-        let mut doc = CadDocument::new();
-        for i in 0..64 {
-            let name = format!("B{i}");
-            let block = add_block(&mut doc, &name);
-            doc.add_entity(insert_entity(Insert::new(name, Vector3::ZERO))).unwrap();
-            assert!(!needs_native_block_lookup(&doc, block));
-            assert_eq!(resolve_dynamic_block_definition(&doc, block), None);
+    /// The kernel helper must give acadrust's own answer for every record, so a fast
+    /// path that drifts from `CadDocument::dynamic_block_definition` fails here.
+    fn assert_native_parity(doc: &CadDocument) {
+        for record in doc.block_records.iter() {
+            assert_eq!(
+                resolve_dynamic_block_definition(doc, record.handle),
+                doc.dynamic_block_definition(record.handle),
+                "block {}",
+                record.name
+            );
         }
     }
 
-    #[test]
-    fn static_insert_fast_path_preserves_graphs_xdata_and_unsaved_eed() {
+    /// A parent block owning an `ACAD_ENHANCEDBLOCK` evaluation graph.
+    fn add_dynamic_parent(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
         use acadrust::objects::{Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType};
-        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
 
-        let mut doc = CadDocument::new();
-        let parent = add_block(&mut doc, "Parent");
+        let parent = add_block(doc, name);
         let graph = doc.allocate_handle();
         let mut dict = Dictionary::new();
         dict.handle = doc.allocate_handle();
@@ -1976,22 +1993,65 @@ mod tests {
             }),
         );
         doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
+        parent
+    }
+
+    fn btag(target: acadrust::Handle) -> acadrust::xdata::ExtendedDataRecord {
+        acadrust::xdata::ExtendedDataRecord {
+            application_name: BLOCK_REP_BTAG.into(),
+            values: vec![acadrust::xdata::XDataValue::Handle(target)],
+        }
+    }
+
+    #[test]
+    fn static_insert_first_lookups_skip_the_native_entity_walk() {
+        let mut doc = CadDocument::new();
+        for i in 0..64 {
+            let name = format!("B{i}");
+            let block = add_block(&mut doc, &name);
+            doc.add_entity(insert_entity(Insert::new(name, Vector3::ZERO))).unwrap();
+            assert!(!needs_native_block_lookup(&doc, block));
+            assert_eq!(resolve_dynamic_block_definition(&doc, block), None);
+        }
+        // Many INSERTs sharing one record take the same fast path.
+        let shared = add_block(&mut doc, "Shared");
+        for _ in 0..64 {
+            doc.add_entity(insert_entity(Insert::new("Shared", Vector3::ZERO))).unwrap();
+        }
+        assert!(!needs_native_block_lookup(&doc, shared));
+        assert_eq!(resolve_dynamic_block_definition(&doc, shared), None);
+        assert_native_parity(&doc);
+    }
+
+    #[test]
+    fn static_insert_fast_path_preserves_graphs_xdata_and_unsaved_eed() {
+        let mut doc = CadDocument::new();
+        let parent = add_dynamic_parent(&mut doc, "Parent");
+        assert!(!needs_native_block_lookup(&doc, parent));
         assert_eq!(resolve_dynamic_block_definition(&doc, parent), Some(parent));
+        assert_native_parity(&doc);
 
         let tagged = add_block(&mut doc, "*U1");
-        doc.set_object_xdata_record(
-            tagged,
-            ExtendedDataRecord {
-                application_name: "AcDbBlockRepBTag".into(),
-                values: vec![XDataValue::Handle(parent)],
-            },
-        );
-        assert!(!doc.app_ids.contains("AcDbBlockRepBTag"));
+        doc.set_object_xdata_record(tagged, btag(parent));
+        assert!(!doc.app_ids.contains(BLOCK_REP_BTAG));
+        assert!(needs_native_block_lookup(&doc, tagged));
         assert_eq!(resolve_dynamic_block_definition(&doc, tagged), Some(parent));
+        assert_native_parity(&doc);
+
+        // A BTag naming a static record is not a definition, on either path.
+        let plain = add_block(&mut doc, "Plain");
+        let stray = add_block(&mut doc, "*U2");
+        doc.set_object_xdata_record(stray, btag(plain));
+        assert_eq!(resolve_dynamic_block_definition(&doc, stray), None);
+        assert_native_parity(&doc);
 
         let evaluated = doc.create_evaluated_block(parent).unwrap();
         assert!(doc.object_xdata(evaluated).is_none());
+        assert!(needs_native_block_lookup(&doc, evaluated));
         assert_eq!(resolve_dynamic_block_definition(&doc, evaluated), Some(parent));
+        // The registered APPID keeps every record on the native path.
+        assert!(needs_native_block_lookup(&doc, plain));
+        assert_native_parity(&doc);
     }
 
     #[test]
@@ -2011,8 +2071,38 @@ mod tests {
         dict.owner = doc.add_entity(insert_entity(sibling)).unwrap();
         doc.block_representations.insert(dict.handle, parent);
         doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
+        assert!(needs_native_block_lookup(&doc, raw));
         assert_eq!(doc.dynamic_block_definition(raw), Some(parent));
         assert_eq!(resolve_dynamic_block_definition(&doc, raw), Some(parent));
+        assert_native_parity(&doc);
+    }
+
+    #[test]
+    fn static_insert_fast_path_keeps_self_representations_and_dwg_native() {
+        use acadrust::objects::{Dictionary, ObjectType};
+
+        // A representation naming the INSERT's own record is filtered by acadrust's walk.
+        let mut doc = CadDocument::new();
+        let raw = add_block(&mut doc, "*U1");
+        let mut own = Insert::new("*U1", Vector3::ZERO);
+        let mut dict = Dictionary::new();
+        dict.handle = doc.allocate_handle();
+        own.common.xdictionary_handle = Some(dict.handle);
+        dict.owner = doc.add_entity(insert_entity(own)).unwrap();
+        doc.block_representations.insert(dict.handle, raw);
+        doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
+        assert!(needs_native_block_lookup(&doc, raw));
+        assert_eq!(resolve_dynamic_block_definition(&doc, raw), None);
+        assert_native_parity(&doc);
+
+        // DWG input never takes the fast path, even for a plain static record.
+        let mut dwg = CadDocument::new();
+        let block = add_block(&mut dwg, "B");
+        dwg.add_entity(insert_entity(Insert::new("B", Vector3::ZERO))).unwrap();
+        dwg.dwg_source_version = Some(dwg.version);
+        assert!(needs_native_block_lookup(&dwg, block));
+        assert_eq!(resolve_dynamic_block_definition(&dwg, block), None);
+        assert_native_parity(&dwg);
     }
 
     #[test]
