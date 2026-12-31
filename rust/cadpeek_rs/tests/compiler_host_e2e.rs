@@ -262,6 +262,34 @@ fn write_blocks_on_hidden_layers(path: &Path, with_visible: bool) {
     acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
 }
 
+/// Framing a top-level OFF reference must agree with the visible layout walk (#1441).
+#[test]
+fn inspect_and_render_blocks_on_off_and_frozen_layers() {
+    let ws = temp_ws();
+    for (mixed, expected, count) in [(false, 10., 2), (true, 3000., 3)] {
+        write_blocks_on_hidden_layers(&ws.path().join("mark.dxf"), mixed);
+        let run = |args: &[&str]| -> Value {
+            let out = Command::new(BIN)
+                .current_dir(ws.path())
+                .args(args)
+                .args(["--json", "--no-rotate", "--layout", "Model"])
+                .output()
+                .expect("run CLI");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            serde_json::from_slice(&out.stdout).expect("CLI JSON")
+        };
+        let info = run(&["inspect", "mark.dxf"]);
+        let inspect = &info["inspect"];
+        assert_eq!(inspect["visible_entities"], count);
+        // The distant ON insert expands the raw extents but is an outlier for smart framing.
+        assert_eq!(inspect["extents_bbox"]["xmax"].as_f64(), Some(expected));
+        assert_eq!(inspect["bbox"]["xmax"].as_f64(), Some(10.));
+        assert_eq!(inspect["bbox"]["ymax"].as_f64(), Some(105.));
+        let render = run(&["render", "mark.dxf", "-o", "mark.svg"]);
+        assert_eq!(render["bbox"], serde_json::json!([0., 0., 10., 105.]));
+    }
+}
+
 /// `summary()` follows the same layer rules for blocks as `entities()`: a layer that is off
 /// hides what is drawn on it and the layer "0" content that inherits it, not the whole block.
 #[test]

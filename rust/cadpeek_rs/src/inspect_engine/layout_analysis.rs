@@ -619,8 +619,14 @@ pub(crate) fn analyze_layout_semantics(
             .collect();
         let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
             Vec::with_capacity(input.visible_entities.min(65536));
+        let mut off = crate::drawing::session::OffInsertBounds::new(ctx.doc, &ctx.decode_ctx, &ctx.layer_states);
         for &e in input.ents {
             if !entity_is_visible(e, &ctx.layer_states) {
+                if cad_kernel::is_insert(e) {
+                    if let Some(anno) = super::eval_inspect_annotative_mat2d(ctx, e) {
+                        canon_boxes.extend(off.bounds(e, anno, Some((comb_rot.cos_a, comb_rot.sin_a)))?);
+                    }
+                }
                 continue;
             }
             if let Some(eb) = entity_bbox_rotated_indexed(

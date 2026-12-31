@@ -334,13 +334,26 @@ impl<'a> PreparedLayout<'a> {
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
+        let mut off = crate::drawing::session::OffInsertBounds::new(doc, &decode_ctx, &layer_states);
         for &e in &ordered_ents {
-            if !entity_is_visible(e, &layer_states) {
+            let hidden = !entity_is_visible(e, &layer_states);
+            if hidden && (!cad_kernel::is_insert(e) || crate::doc_loader::entity_blocks_container(e, &layer_states)) {
                 continue;
             }
             let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
                 continue;
             };
+            if hidden && !cad_kernel::as_insert(e).is_some_and(|i| xref_names_lower.contains(&i.block_name.to_ascii_lowercase())) {
+                if let Some(b) = off.bounds(e, anno, do_rot.then_some((cos_a, sin_a)))? {
+                    visible_entities += 1;
+                    if need_bbox {
+                        boxes.push(b);
+                        box_is_text.push(false);
+                    }
+                }
+                continue;
+            }
             visible_entities += 1;
             match e {
                 EntityType::Text(_) | EntityType::MText(_) => visible_texts += 1,
@@ -352,12 +365,7 @@ impl<'a> PreparedLayout<'a> {
                     if prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
                         let rot = Rotation2D { do_rot, cos_a, sin_a };
                         if let Some(att_bb) = xref_insert_attrib_only_bbox(
-                            doc,
-                            ins,
-                            &layer_states,
-                            &xclip_index,
-                            &anno,
-                            rot,
+                            doc, ins, &layer_states, &xclip_index, &anno, rot,
                         ) {
                             boxes.push(att_bb);
                             box_is_text.push(false);
@@ -370,11 +378,7 @@ impl<'a> PreparedLayout<'a> {
                                 xref_map: &prepared_xref_boxes,
                                 rot,
                             },
-                            ins,
-                            anno.embedded(),
-                            &[],
-                            0,
-                            &mut xboxes,
+                            ins, anno.embedded(), &[], 0, &mut xboxes,
                         );
                         if !xboxes.is_empty() {
                             box_is_text.resize(box_is_text.len() + xboxes.len(), false);
@@ -431,7 +435,6 @@ impl<'a> PreparedLayout<'a> {
         } else {
             None
         };
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(path));
         let decoded_layout = decode_ctx.decode_text(&raw_layout, "");
 
         Ok(Self {
@@ -658,11 +661,8 @@ fn expand_sparse_inserts_into_boxes(
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
-        if cad_kernel::is_insert(e) {
-            if crate::doc_loader::entity_blocks_container(e, layer_states) {
-                continue;
-            }
-        } else if !entity_is_visible(e, layer_states) {
+        // OFF references already have a leaf-filtered box, never a definition box to replace.
+        if !entity_is_visible(e, layer_states) {
             continue;
         }
         if let Some(ins) = cad_kernel::as_insert(e) {
@@ -898,7 +898,10 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 }
             }
         }
-        if !entity_is_visible(e, ctx.layer_states) {
+        if !entity_is_visible(e, ctx.layer_states)
+            && (crate::doc_loader::entity_blocks_container(e, ctx.layer_states)
+                || !cad_kernel::as_insert(e).is_some_and(|i| ctx.prepared_xref_boxes.contains_key(&i.block_name.to_ascii_lowercase())))
+        {
             continue;
         }
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {

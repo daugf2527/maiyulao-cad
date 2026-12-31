@@ -17,6 +17,7 @@ use super::entity_extract::{
 };
 use super::table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
 use crate::dimensions_scale::{build_dim_item_rs, push_geom_anchors_for_entity, DimItem, NativeTableItem};
+use crate::drawing::session::OffInsertBounds;
 use crate::geometry_core::{annotated_entity_bbox, dxftype_name, TextItem};
 use crate::scene_ir::{ActiveClip, SceneMat2D};
 
@@ -130,6 +131,7 @@ impl<'doc> WalkHooks<'doc> for InspectWalkHooks<'_, 'doc> {
 
 /// Active-layout + nested-block + PaperSpace-viewport sink driven by [`SceneWalker`].
 struct ActiveLayoutInspectSink<'ctx, 'doc> {
+    off: OffInsertBounds<'ctx>,
     ctx: &'ctx DocViewContext<'doc>,
     retain_rows: bool,
     accum: &'ctx mut ExtractionAccum,
@@ -152,6 +154,18 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
         h_hex_str: &str,
         anno_mat: SceneMat2D,
     ) -> Result<(), crate::CadError> {
+        let rot = self.ctx.rotation;
+        let bounds = if cad_kernel::is_insert(e) && !crate::doc_loader::entity_is_visible(e, &self.ctx.layer_states) {
+            let Some(b) = self.off.bounds(e, anno_mat, rot.do_rot.then_some((rot.cos_a, rot.sin_a)))? else {
+                return Ok(());
+            };
+            Some(b)
+        } else {
+            annotated_entity_bbox(
+                self.ctx.doc, e, &self.ctx.blk_bboxes, &self.ctx.xclip_index, &anno_mat,
+                rot.cos_a, rot.sin_a, rot.do_rot,
+            )?
+        };
         self.accum.visible_entities += 1;
         let dt = dxftype_name(e);
         *self.accum.entity_types.entry(dt.to_string()).or_insert(0) += 1;
@@ -165,16 +179,7 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             .entry(linetype.to_string())
             .or_insert(0) += 1;
 
-        if let Some(eb) = annotated_entity_bbox(
-            self.ctx.doc,
-            e,
-            &self.ctx.blk_bboxes,
-            &self.ctx.xclip_index,
-            &anno_mat,
-            self.ctx.rotation.cos_a,
-            self.ctx.rotation.sin_a,
-            self.ctx.rotation.do_rot,
-        )? {
+        if let Some(eb) = bounds {
             self.accum.boxes.push(eb);
             self.accum
                 .box_is_text
@@ -266,7 +271,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
     }
 
     fn on_insert_enter(&mut self, visit: &InsertVisit<'doc, '_>) -> WalkControl {
-        if visit.depth == 0 && !self.in_viewport() && !visit.layer_hidden {
+        if visit.depth == 0 && !self.in_viewport() {
             let h_hex_str = format!("{:X}", visit.entity.common().handle.value());
             self.layout_status = self.record_top_level_stats(
                 visit.entity,
@@ -500,6 +505,7 @@ impl PaperSummaryAccum {
 /// PaperSpace summary discovery sink driven by [`SceneWalker`], now with full 2D affine
 /// Annotative evaluation on both top-level PaperSpace entities and nested blocks.
 struct PaperSummaryInspectSink<'ctx, 'doc> {
+    off: OffInsertBounds<'ctx>,
     ctx: &'ctx DocViewContext<'doc>,
     space_name: &'ctx str,
     ps: &'ctx mut PaperSummaryAccum,
@@ -511,7 +517,9 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
     fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
-        if let Some(eb) = annotated_entity_bbox(
+        if cad_kernel::is_insert(e) && !crate::doc_loader::entity_is_visible(e, &self.ctx.layer_states) {
+            self.ps.boxes.extend(self.off.bounds(e, anno_mat, None)?);
+        } else if let Some(eb) = annotated_entity_bbox(
             self.ctx.doc,
             e,
             &self.ctx.blk_bboxes,
@@ -719,6 +727,7 @@ pub(crate) fn walk_active_layout<'doc>(
 
     let mut hooks = InspectWalkHooks::new(ctx, InspectWalkRootKind::ActiveLayout, raw_layout);
     let mut sink = ActiveLayoutInspectSink {
+        off: OffInsertBounds::new(ctx.doc, &ctx.decode_ctx, &ctx.layer_states),
         ctx,
         retain_rows,
         accum,
@@ -763,6 +772,7 @@ pub(crate) fn walk_paper_summary<'doc>(
 
     let mut hooks = InspectWalkHooks::new(ctx, InspectWalkRootKind::PaperSummary, space_name);
     let mut sink = PaperSummaryInspectSink {
+        off: OffInsertBounds::new(ctx.doc, &ctx.decode_ctx, &ctx.layer_states),
         ctx,
         space_name,
         ps: &mut ps,

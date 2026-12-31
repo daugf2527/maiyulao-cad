@@ -461,6 +461,45 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
 }
 
+/// Reuse the visible-layout walk when a top-level INSERT itself is on an OFF layer.
+/// A definition-wide box would include layer-0 geometry that inherits that layer.
+/// Allocate the walk and its per-layer block cache only on the first such reference.
+pub(crate) struct OffInsertBounds<'a> {
+    doc: &'a CadDocument,
+    decode: &'a DocDecodeCtx,
+    layers: &'a HashMap<String, cad_kernel::expander::LayerState>,
+    walk: Option<ExtentsCtx<'a>>,
+}
+
+impl<'a> OffInsertBounds<'a> {
+    pub(crate) fn new(
+        doc: &'a CadDocument,
+        decode: &'a DocDecodeCtx,
+        layers: &'a HashMap<String, cad_kernel::expander::LayerState>,
+    ) -> Self {
+        Self { doc, decode, layers, walk: None }
+    }
+
+    pub(crate) fn bounds(
+        &mut self,
+        ent: &EntityType,
+        anno: crate::scene_ir::SceneMat2D,
+        rotation: Option<(f64, f64)>,
+    ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+        if !cad_kernel::is_insert(ent) || crate::doc_loader::entity_blocks_container(ent, self.layers) {
+            return Ok(None);
+        }
+        let ctx = self.walk.get_or_insert_with(|| ExtentsCtx::new(self.doc, self.decode, Some(self.layers)));
+        let mut acc = BlockExtent::default();
+        let mut world = anno.embedded();
+        if let Some((c, s)) = rotation {
+            world = Mat4::from_affine2d([c, -s, s, c, 0., 0.]).mul(&world);
+        }
+        visit_extent_entity(ent, &world, ctx, &mut acc, 0)?;
+        Ok(acc.bbox.map(|[l, b, r, t]| (l, b, r, t)))
+    }
+}
+
 /// Compute visible extents for any active layout (Model or PaperSpace) honoring layer
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
