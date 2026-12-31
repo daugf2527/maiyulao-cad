@@ -105,7 +105,11 @@ pub enum BlockEntityOut {
         rotation_deg: f64,
         scale_x: f64,
         scale_y: f64,
+        /// Tag to value; a repeated tag keeps its first ATTRIB ([`cad_kernel::fold_insert_attribs`]).
         attributes: BTreeMap<String, String>,
+        /// Every ATTRIB in order with its handle, present only when a tag repeats.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        attrib_entries: Vec<cad_kernel::AttribEntry>,
     },
 }
 
@@ -334,10 +338,14 @@ fn collect_block_def_postorder(
             }
             other => {
                 if let Some(ins) = cad_kernel::expander::as_insert(other) {
-                    let mut attributes = BTreeMap::new();
-                    for a in &ins.attributes {
-                        attributes.insert(a.tag.clone(), a.value.clone());
-                    }
+                    let cad_kernel::FoldedAttribs { map: attributes, entries: attrib_entries, .. } =
+                        cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|a| {
+                            cad_kernel::AttribEntry::new(
+                                a.tag.as_str(),
+                                a.value.as_str(),
+                                a.common.handle.value(),
+                            )
+                        }));
                     entities.push(BlockEntityOut::Insert {
                         handle_hex,
                         layer,
@@ -347,6 +355,7 @@ fn collect_block_def_postorder(
                         scale_x: ins.x_scale(),
                         scale_y: ins.y_scale(),
                         attributes,
+                        attrib_entries,
                     });
                 } else {
                     let name = other.as_entity().entity_type().to_string();
@@ -430,6 +439,55 @@ mod tests {
         assert_eq!(serialized[0]["entities"][0]["type"], "circle");
         assert_eq!(serialized[1]["entities"][0]["type"], "line");
         assert_eq!(serialized[1]["entities"][1]["type"], "insert");
+    }
+
+    fn nested_insert_json(attribs: &[(&str, &str)]) -> serde_json::Value {
+        let mut doc = CadDocument::new();
+        let mut child = BlockRecord::new("CHILD_BLK");
+        child.handle = doc.allocate_handle();
+        doc.block_records.add(child).expect("add child block");
+        let mut parent = BlockRecord::new("PARENT_BLK");
+        parent.handle = doc.allocate_handle();
+        doc.block_records.add(parent).expect("add parent block");
+        let mut ins = Insert::new("CHILD_BLK", Vector3::new(0.0, 0.0, 0.0));
+        for &(tag, value) in attribs {
+            let mut att = acadrust::entities::AttributeEntity::default();
+            att.common.handle = doc.allocate_handle();
+            att.tag = tag.into();
+            att.value = value.into();
+            ins.attributes.push(att);
+        }
+        let h = doc.add_entity(EntityType::Insert(ins)).expect("add nested insert");
+        if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+            ms.entity_handles.retain(|&id| id != h);
+        }
+        doc.block_records.get_mut("PARENT_BLK").expect("parent").entity_handles.push(h);
+        let defs = extract_referenced_block_definitions(&doc, &["PARENT_BLK".to_string()]);
+        let json = serde_json::to_value(&defs).expect("serialize block defs");
+        let parent = json.as_array().expect("defs").iter().find(|d| d["name"] == "PARENT_BLK").expect("parent def");
+        assert_eq!(parent["entities"][0]["type"], "insert");
+        parent["entities"][0].clone()
+    }
+
+    #[test]
+    fn nested_insert_with_repeated_attrib_tags_keeps_first_value_and_every_entry() {
+        // #1360: same first-wins rule as `query --instances`, plus the full ordered list.
+        let ins = nested_insert_json(&[(" NAME", "ALICE"), ("NAME", "BOB"), ("REV", "C")]);
+        assert_eq!(ins["attributes"], serde_json::json!({"NAME": "ALICE", "REV": "C"}));
+        let entries: Vec<_> = ins["attrib_entries"]
+            .as_array()
+            .expect("attrib_entries")
+            .iter()
+            .map(|e| (e["tag"].as_str().unwrap(), e["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(entries, [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "C")]);
+    }
+
+    #[test]
+    fn nested_insert_with_distinct_attrib_tags_has_no_entry_list() {
+        let ins = nested_insert_json(&[("NAME", "ALICE"), ("REV", "C")]);
+        assert_eq!(ins["attributes"], serde_json::json!({"NAME": "ALICE", "REV": "C"}));
+        assert!(ins.get("attrib_entries").is_none());
     }
 
     fn mtext_rotation_in_block(rotation_deg: f64, axis: Option<Vector3>) -> f64 {

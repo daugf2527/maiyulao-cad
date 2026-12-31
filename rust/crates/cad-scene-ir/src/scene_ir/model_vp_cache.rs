@@ -1603,6 +1603,7 @@ pub(super) fn try_materialize_from_snapshot(
             minsert_col: blk.minsert_col,
             bbox: shifted_bb,
             attribs: Arc::clone(&blk.attribs),
+            attrib_entries: Arc::clone(&blk.attrib_entries),
         });
     }
     for sample in &snap.dim_samples {
@@ -1663,6 +1664,7 @@ pub fn map_member_box_to_anchor(
 struct ActiveInsertFrame {
     definition: Arc<InsertFields>,
     attribs_map: Arc<BTreeMap<String, String>>,
+    attrib_entries: Arc<[cad_kernel::AttribEntry]>,
     block_path: Arc<[String]>,
     referenced_document_id: Option<usize>,
     overall_bb: Option<[f64; 4]>,
@@ -1896,15 +1898,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             }
         }
 
-        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
-            let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
-            let tag = att.tag.trim().to_string();
-            if !tag.is_empty() {
-                attribs_map.insert(tag, val);
-            }
-        }
+        let cad_kernel::FoldedAttribs { map: mut attribs_map, entries, .. } =
+            cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
+                let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
+                let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
+                cad_kernel::AttribEntry::new(att.tag.as_str(), val, att.common.handle.value())
+            }));
         if ins.attributes.len() >= 2 {
             for (merged_tag, merged_val) in
                 crate::host_merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
@@ -1920,6 +1919,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             Arc::clone(EMPTY.get_or_init(Default::default))
         } else {
             Arc::new(attribs_map)
+        };
+        let attrib_entries: Arc<[cad_kernel::AttribEntry]> = if entries.is_empty() {
+            static EMPTY: OnceLock<Arc<[cad_kernel::AttribEntry]>> = OnceLock::new();
+            Arc::clone(EMPTY.get_or_init(|| Arc::from(Vec::new())))
+        } else {
+            Arc::from(entries)
         };
         let handle = ins.common.handle.value();
         let (block_name, is_dynamic_block) =
@@ -1944,6 +1949,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.insert_frames.push(ActiveInsertFrame {
             definition,
             attribs_map,
+            attrib_entries,
             block_path: next_block_path,
             referenced_document_id,
             overall_bb: None,
@@ -2051,6 +2057,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
                 attribs: Arc::clone(&ins_frame.attribs_map),
+                attrib_entries: Arc::clone(&ins_frame.attrib_entries),
             });
         }
         self.ctx.insert_handle_stack = cell_frame.prev_insert_handle_stack;

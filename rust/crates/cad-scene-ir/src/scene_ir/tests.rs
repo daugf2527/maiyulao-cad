@@ -605,6 +605,83 @@ fn test_minsert_3x4_instances_and_attribs() {
     assert_eq!(estimate_scene_bytes(&scene), shared);
 }
 
+fn insert_with_attribs(doc: &mut CadDocument, block: &str, attribs: &[(&str, &str)]) {
+    let mut br = BlockRecord::new(block);
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.common.owner_handle = br_h;
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    let mut ins = Insert::new(block, Vector3::new(0.0, 0.0, 0.0));
+    for &(tag, value) in attribs {
+        let mut att = AttributeEntity::default();
+        att.common.handle = doc.allocate_handle();
+        att.tag = tag.to_string();
+        att.value = value.to_string();
+        ins.attributes.push(att);
+    }
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+}
+
+/// #1360: AutoCAD allows repeated ATTRIB tags in one INSERT; `attribs` keeps the first value
+/// (same rule as inspect and the properties panel) and `attrib_entries` keeps every ATTRIB.
+#[test]
+fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
+    let mut doc = CadDocument::new();
+    let rows = [
+        ("NAME", "ALICE"),
+        ("NAME", "BOB"),
+        ("REV", "A first"),
+        ("REV", "B second"),
+        ("REV", "C for construction"),
+    ];
+    insert_with_attribs(&mut doc, "REVTB", &rows);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert_eq!(row.attribs.get("NAME").map(String::as_str), Some("ALICE"));
+    assert_eq!(row.attribs.get("REV").map(String::as_str), Some("A first"));
+    assert!(row.has_duplicate_attrib_tags());
+    let got: Vec<_> = row.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+    assert_eq!(got, rows);
+    let handles: std::collections::HashSet<_> =
+        row.attrib_entries.iter().map(|e| e.handle_hex.as_str()).collect();
+    assert_eq!(handles.len(), rows.len());
+
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(page.degraded);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    let wire = serde_json::to_value(&page).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["ALICE", "BOB", "A first", "B second", "C for construction"]);
+    // A block filter that excludes the INSERT drops the reason with it.
+    let other = list_block_instances_in_scene(&scene, Some("nomatch"), None, None, 0);
+    assert!(!other.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+}
+
+#[test]
+fn distinct_attrib_tags_stay_a_plain_map_without_entries_or_degradation() {
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "TB", &[("NAME", "ALICE"), (" DATE ", "2026-12-31"), ("", "no tag")]);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert!(!row.has_duplicate_attrib_tags());
+    assert_eq!(row.attribs.len(), 2);
+    assert_eq!(row.attribs.get("DATE").map(String::as_str), Some("2026-12-31"));
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(!page.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&page).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+}
+
 #[test]
 fn split_layer_filter_csv_matches_cli_csv_contract_at_extremes() {
     let s = |v: Option<&str>| split_layer_filter_csv(v);

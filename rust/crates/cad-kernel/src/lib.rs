@@ -6,6 +6,7 @@
 //! `cad-kernel` has ZERO dependencies on domain packs, plugins, enablers, or sidecars.
 
 pub mod ablation;
+pub mod attribs;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
@@ -35,6 +36,7 @@ pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalGeometry, CanonicalPolygon,
     CanonicalScene, CanonicalVisualStyle,
 };
+pub use attribs::{fold_insert_attribs, AttribEntry, FoldedAttribs, DUPLICATE_ATTRIB_TAGS_REASON};
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
 pub use geom2d::{
