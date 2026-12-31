@@ -38,6 +38,32 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_drawing_references_are_not_room_names_or_wall_evidence() -> Result<(), String> {
+        use super::super::room_label_candidate;
+        for usage in [LabelUse::Name(None), LabelUse::PlanEvidence] {
+            for note in [
+                "REFER TO ROOM\nFINISH SCHEDULE",
+                "Refer to\nRoom Finish Schedule",
+                "SEE OFFICE\nFLOOR FINISH SPECIFICATION",
+                "ROOM FINISH SCHEDULE\nROOM NUMBER",
+                "ROOM FINISH\nSCHEDULE\nROOM NUMBER",
+                "Room\nFinish Schedule\nRoom Number",
+                "FINISHES\nSee: OFFICE",
+            ] {
+                assert!(room_label_candidate(note, usage).1 < 0, "{note}");
+            }
+            for tag in ["OFFICE\nREFER TO FINISH SCHEDULE", "OFFICE\nSee room schedule"] {
+                assert_eq!(room_label_candidate(tag, usage), ("OFFICE", 100));
+            }
+            assert_eq!(room_label_candidate("SEELEY ROOM\nFLOOR FINISH", usage), ("SEELEY ROOM", 100));
+        }
+        let pack = RulePack::from_toml_str("[takeoff.room_labels]\nprefer_regex = '^101$'")?;
+        let name = LabelUse::Name(pack.takeoff.room_labels.as_ref());
+        assert_eq!(room_label_candidate("SEE OFFICE\n101", name), ("101", 100));
+        Ok(())
+    }
+
+    #[test]
     fn room_name_distinguishes_annotations_from_similar_names() -> Result<(), String> {
         let pack = RulePack::from_toml_str(include_str!("../../../../examples/room-labels.toml"))?;
         let rules = pack

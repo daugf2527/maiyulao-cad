@@ -301,6 +301,24 @@ fn is_room_word(token: &str) -> bool {
     EN_ROOM_WORDS.iter().any(|word| token.eq_ignore_ascii_case(word))
 }
 
+// Drawing references can wrap across MTEXT lines. Ignore the reference and
+// its continuation, but keep a room name that preceded it.
+fn starts_room_reference(line: &str) -> bool {
+    let mut words = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("SEE")
+        || (first.eq_ignore_ascii_case("REFER")
+            && words.clone().next().is_none_or(|word| word.eq_ignore_ascii_case("TO")))
+        || words
+            .next_back()
+            .unwrap_or(first)
+            .eq_ignore_ascii_case("SCHEDULE")
+}
+
 // Keep the decoded entity in labels. A strong line can name the room without
 // admitting arbitrary fragments of a long note via the short-label fallback.
 fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
@@ -316,12 +334,22 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
         // First match wins ties. Project choices take precedence over built-in words.
         let mut first = None;
         let mut excluded = false;
+        let use_lexicon = !crate::domain_lexicons_disabled();
+        // A schedule title can wrap before the word that identifies it.
+        let mut heading = text.split_whitespace();
+        let mut in_reference = use_lexicon
+            && ["ROOM", "FINISH", "SCHEDULE"].iter().all(|word| {
+                heading.next().is_some_and(|token| token.eq_ignore_ascii_case(word))
+            });
         for line in text.lines().map(str::trim).filter(|s| !s.is_empty()) {
             let preference = match usage {
                 LabelUse::Name(Some(rules)) => rules.name_preference(line),
                 _ => None,
             };
-            if preference == Some(false) {
+            if use_lexicon && !in_reference && starts_room_reference(line) {
+                in_reference = true;
+            }
+            if preference == Some(false) || (in_reference && preference.is_none()) {
                 excluded = true;
                 continue;
             }
