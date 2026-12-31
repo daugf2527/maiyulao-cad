@@ -1,12 +1,18 @@
 //! Observe records before the document builder attaches children or recomposes annotations.
 use acadrust::{
-    io::dwg::dwg_stream_readers::{
-        handle_reader::read_handles,
-        object_reader::{common::*, tables, DwgObjectReader},
+    io::dwg::{
+        dwg_reader::DwgFileHeaderInfo,
+        dwg_stream_readers::{
+            handle_reader::read_handles,
+            object_reader::{common::*, tables, DwgObjectReader},
+        },
     },
-    CadDocument, DwgReader, DxfVersion, Handle,
+    CadDocument, DwgReader, DxfError, DxfVersion, Handle,
 };
-use std::{collections::BTreeMap, fs::File};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+};
 
 #[derive(Default)]
 struct Records {
@@ -117,6 +123,18 @@ impl Records {
                 return Err(format!("SEQEND {h:X} owner {owner:X} absent from handle map"));
             }
         }
+        // The owner field is the only link the document builder follows, so a
+        // damaged one also strands the marker of a surviving sequence head.
+        // While any head lacks its own SEQEND, a stray marker may be that
+        // head's, and rewriting would rehandle it and drop its EED and reactors.
+        if let Some((h, owner)) = self.orphan_ends.first_key_value() {
+            if let Some(head) = doc.entities().find(|e| unterminated(e)) {
+                return Err(format!(
+                    "SEQEND {h:X} owner {owner:X} may belong to unterminated sequence {:X}",
+                    head.common().handle.value()
+                ));
+            }
+        }
         for entity in doc.entities() {
             let marker = match entity {
                 acadrust::EntityType::Polyline3D(p) => p.seqend_handle,
@@ -181,39 +199,58 @@ impl Records {
 }
 
 pub(super) fn verify(
-    input: DwgReader<File>,
+    mut input: DwgReader<File>,
     doc: &CadDocument,
     removed: &[Handle],
     source: bool,
 ) -> Result<(), String> {
-    read_records(input, doc.version, |_| true)?
-        .verify(doc, removed, source)
+    let (header, map) = read_handle_map(&mut input, doc.version).map_err(describe)?;
+    records_from(input, &header, doc.version, map)?.verify(doc, removed, source)
 }
 
-/// `keep` filters the native handle map; tests use it to model a damaged map.
-fn read_records(
-    mut input: DwgReader<File>,
+/// A sequence head the model holds without a SEQEND of its own. A DWG closes
+/// every polyline, mesh and attributed INSERT with one.
+fn unterminated(entity: &acadrust::EntityType) -> bool {
+    use acadrust::EntityType as E;
+    let end = match entity {
+        E::Polyline2D(p) => p.seqend_handle,
+        E::Polyline3D(p) => p.seqend_handle,
+        E::PolyfaceMesh(m) => m.seqend_handle,
+        E::PolygonMesh(m) => m.seqend_handle,
+        E::Insert(i) if i.has_attributes() => i.seqend_handle,
+        _ => return false,
+    };
+    end.is_none_or(|h| h.is_null())
+}
+
+type HandleMap = HashMap<u64, i64>;
+
+/// The native handle map, rebased onto the objects section.
+fn read_handle_map(
+    input: &mut DwgReader<File>,
     version: DxfVersion,
-    keep: impl Fn(u64) -> bool,
-) -> Result<Records, String> {
-    let header = input.read_file_header().map_err(describe)?;
+) -> acadrust::Result<(DwgFileHeaderInfo, HandleMap)> {
+    let header = input.read_file_header()?;
     if DxfVersion::parse(&header.version_string) != Some(version) {
-        return Err("native version changed".into());
+        return Err(DxfError::InvalidHeader("native version changed".into()));
     }
-    let mut map = read_handles(
-        &input
-            .get_section_buffer("AcDb:Handles", &header)
-            .map_err(describe)?,
-    )
-    .map_err(describe)?;
-    map.retain(|h, _| keep(*h));
+    let mut map = read_handles(&input.get_section_buffer("AcDb:Handles", &header)?)?;
     for pos in map.values_mut() {
         *pos = pos
             .checked_sub(header.objects_base_offset)
-            .ok_or("invalid object offset")?;
+            .ok_or_else(|| DxfError::Parse("invalid object offset".into()))?;
     }
+    Ok((header, map))
+}
+
+fn records_from(
+    mut input: DwgReader<File>,
+    header: &DwgFileHeaderInfo,
+    version: DxfVersion,
+    map: HandleMap,
+) -> Result<Records, String> {
     let bytes = input
-        .get_section_buffer("AcDb:AcDbObjects", &header)
+        .get_section_buffer("AcDb:AcDbObjects", header)
         .map_err(describe)?;
     let reader = DwgObjectReader::with_encoding(
         bytes,
@@ -268,36 +305,60 @@ mod tests {
         assert!(verify_linetypes(rows, &doc).is_err());
     }
 
-    /// A native 3D polyline with its source model, owner handle and SEQEND handle.
-    fn polyline_source(dir: &std::path::Path) -> (std::path::PathBuf, CadDocument, u64, u64) {
+    /// Native 3D polylines with their source model and each (owner, SEQEND) handle pair.
+    fn polylines_source(
+        dir: &std::path::Path,
+        count: usize,
+    ) -> (std::path::PathBuf, CadDocument, Vec<(u64, u64)>) {
         use acadrust::{entities::Polyline3D, DwgWriter, EntityType, Vector3};
         let src = dir.join("orphan.dwg");
         let mut doc = CadDocument::with_version(DxfVersion::AC1032);
-        let line = Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
-        let owner = doc.add_entity(EntityType::Polyline3D(line)).unwrap();
+        let owners = (0..count)
+            .map(|_| {
+                let line = Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
+                doc.add_entity(EntityType::Polyline3D(line)).unwrap()
+            })
+            .collect::<Vec<_>>();
         std::fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
         let loaded = DwgReader::from_file(&src).unwrap().read().unwrap();
-        let Some(EntityType::Polyline3D(p)) = loaded.get_entity(owner) else {
-            panic!("test polyline missing");
-        };
-        let end = p.seqend_handle.expect("native SEQEND").value();
-        (src, loaded, owner.value(), end)
+        let pairs = owners
+            .into_iter()
+            .map(|owner| {
+                let Some(EntityType::Polyline3D(p)) = loaded.get_entity(owner) else {
+                    panic!("test polyline missing");
+                };
+                let end = p.seqend_handle.expect("native SEQEND").value();
+                (owner.value(), end)
+            })
+            .collect();
+        (src, loaded, pairs)
     }
 
-    fn records_without(src: &std::path::Path, version: DxfVersion, gone: u64) -> Records {
-        let input = DwgReader::from_file(src).unwrap();
-        read_records(input, version, |h| h != gone).unwrap()
+    /// A native 3D polyline with its source model, owner handle and SEQEND handle.
+    fn polyline_source(dir: &std::path::Path) -> (std::path::PathBuf, CadDocument, u64, u64) {
+        let (src, loaded, pairs) = polylines_source(dir, 1);
+        let (owner, end) = pairs[0];
+        (src, loaded, owner, end)
+    }
+
+    /// Records read through a native handle map that lost `gone`, as in a damaged file.
+    fn records_without(src: &std::path::Path, version: DxfVersion, gone: &[u64]) -> Records {
+        let mut input = DwgReader::from_file(src).unwrap();
+        let (header, mut map) = read_handle_map(&mut input, version).unwrap();
+        for h in gone {
+            assert!(map.remove(h).is_some(), "{h:X} not in the native map");
+        }
+        records_from(input, &header, version, map).unwrap()
     }
 
     #[test]
     fn ownerless_seqend_is_registered_residue_when_the_model_dropped_its_owner() {
         let dir = tempfile::tempdir().unwrap();
         let (src, loaded, owner, end) = polyline_source(dir.path());
-        let intact = read_records(DwgReader::from_file(&src).unwrap(), loaded.version, |_| true);
-        assert!(intact.unwrap().orphan_ends.is_empty());
+        assert!(records_without(&src, loaded.version, &[]).orphan_ends.is_empty());
         let mut dropped = loaded.clone();
         assert!(dropped.remove_entity(Handle::from(owner)).is_some());
-        let records = records_without(&src, loaded.version, owner);
+        let records = records_without(&src, loaded.version, &[owner]);
         assert_eq!(records.orphan_ends, BTreeMap::from([(end, owner)]));
         assert!(records.polyline_ends.is_empty());
         records.verify(&dropped, &[], true).unwrap();
@@ -309,18 +370,61 @@ mod tests {
         let (src, loaded, owner, end) = polyline_source(dir.path());
         let expected = format!("SEQEND {end:X} owner {owner:X} absent from handle map");
         // The model still holds the owner, so the native sequence is broken.
-        let err = records_without(&src, loaded.version, owner)
+        let err = records_without(&src, loaded.version, &[owner])
             .verify(&loaded, &[], true)
             .unwrap_err();
         assert_eq!(err, expected);
         // Encoder output never may carry an ownerless marker, even with no model owner.
         let mut dropped = loaded.clone();
         assert!(dropped.remove_entity(Handle::from(owner)).is_some());
-        let records = records_without(&src, loaded.version, owner);
+        let records = records_without(&src, loaded.version, &[owner]);
         assert_eq!(records.verify(&dropped, &[], false).unwrap_err(), expected);
         // A marker missing from the map is a sequence mismatch, never residue.
-        let unmarked = records_without(&src, loaded.version, end);
+        let unmarked = records_without(&src, loaded.version, &[end]);
         assert!(unmarked.orphan_ends.is_empty());
         assert!(unmarked.verify(&loaded, &[], true).is_err());
+    }
+
+    /// A head whose SEQEND the builder could not attach must not let a stray
+    /// marker pass as residue: its owner field may be the damaged link.
+    #[test]
+    fn ownerless_seqend_is_refused_while_a_surviving_head_lacks_its_seqend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, loaded, pairs) = polylines_source(dir.path(), 2);
+        let [(gone, stray), (head, own)] = [pairs[0], pairs[1]];
+        let mut model = loaded.clone();
+        assert!(model.remove_entity(Handle::from(gone)).is_some());
+        // Without the unterminated head the same stray marker is residue.
+        records_without(&src, loaded.version, &[gone])
+            .verify(&model, &[], true)
+            .unwrap();
+        let p = match model.get_entity_mut(Handle::from(head)) {
+            Some(acadrust::EntityType::Polyline3D(p)) => p,
+            _ => panic!("test polyline missing"),
+        };
+        p.seqend_handle = None;
+        // The head's own marker is gone too, so its sequence alone compares None == None.
+        let records = records_without(&src, loaded.version, &[gone, own]);
+        assert_eq!(records.orphan_ends, BTreeMap::from([(stray, gone)]));
+        assert!(records.polyline_ends.is_empty());
+        assert_eq!(
+            records.verify(&model, &[], true).unwrap_err(),
+            format!("SEQEND {stray:X} owner {gone:X} may belong to unterminated sequence {head:X}")
+        );
+    }
+
+    #[test]
+    fn unterminated_covers_every_sequence_head_without_its_own_seqend() {
+        use acadrust::{entities::Polyline3D, EntityType, Vector3};
+        let mut line = Polyline3D::from_points(vec![Vector3::ZERO, Vector3::UNIT_Z]);
+        assert!(unterminated(&EntityType::Polyline3D(line.clone())));
+        line.seqend_handle = Some(Handle::NULL);
+        assert!(unterminated(&EntityType::Polyline3D(line.clone())));
+        line.seqend_handle = Some(Handle::from(0x2A_u64));
+        assert!(!unterminated(&EntityType::Polyline3D(line)));
+        // An INSERT without attributes carries no sequence at all.
+        let insert = acadrust::entities::Insert::new("B", Vector3::ZERO);
+        assert!(!insert.has_attributes());
+        assert!(!unterminated(&EntityType::Insert(insert)));
     }
 }
