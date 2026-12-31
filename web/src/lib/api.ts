@@ -192,6 +192,28 @@ async function* linesOf<T>(response: Response): AsyncGenerator<T> {
 
 export type ExportRequest = { kind: ExportKind; layout: string; notes: NoteText[]; includeAudit: boolean }
 
+/** A server refuses an address that is too long: Node takes 16 KB for it and all headers together. */
+const MAX_ADDRESS = 8000
+
+/** The handles with commas between them, in as many texts as it takes. Always at least one, for a list without any. */
+function inAddresses(handles: string[]): string[] {
+  const texts: string[] = []
+  let text = ''
+  let length = 0
+  for (const handle of handles) {
+    // A comma takes three characters in an address.
+    const more = encodeURIComponent(handle).length + 3
+    if (text && length + more > MAX_ADDRESS) {
+      texts.push(text)
+      text = ''
+      length = 0
+    }
+    text += text ? `,${handle}` : handle
+    length += more
+  }
+  return [...texts, text]
+}
+
 export const api = {
   session: async (): Promise<Doc | null> => {
     const response = await fetchApi('/session')
@@ -307,8 +329,10 @@ export const api = {
     get<Search>(`/docs/${id}/search`, { layout, text }, signal),
   at: (id: string, layout: string, box: Box, signal?: AbortSignal) =>
     get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(',') }, signal),
-  objects: (id: string, layout: string, handles: string[], signal?: AbortSignal) =>
-    get<Picked>(`/docs/${id}/objects`, { layout, handles: handles.join(',') }, signal),
+  objects: async (id: string, layout: string, handles: string[], signal?: AbortSignal): Promise<Picked> => {
+    const parts = await Promise.all(inAddresses(handles).map((some) => get<Picked>(`/docs/${id}/objects`, { layout, handles: some }, signal)))
+    return { ...parts[0]!, entities: parts.flatMap(({ entities }) => entities), truncated: parts.some(({ truncated }) => truncated) }
+  },
   inside: (id: string, layout: string, box: Box, insideOnly = false, signal?: AbortSignal) =>
     get<Picked>(`/docs/${id}/at`, { layout, bbox: box.join(','), many: '1', ...(insideOnly ? { inside: '1' } : {}) }, signal),
   diff: (before: string, after: string, layout: string, signal: AbortSignal) =>
