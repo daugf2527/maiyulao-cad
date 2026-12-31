@@ -233,43 +233,70 @@ INDEX_CSS = REPO_ROOT / "web/src/index.css"
 _FONT_TOKEN_RE = re.compile(r"^\s*--font-(sans|mono)\s*:\s*([^;]+);", re.MULTILINE)
 _FONT_FACE_RE = re.compile(r"@font-face\s*\{([^}]*)\}")
 _FAMILY_RE = re.compile(r"font-family\s*:\s*([^;]+)")
-_ASSET_URL_RE = re.compile(r"url\(\s*['\"]?(/assets/[^)'\"]+)['\"]?\s*\)")
+# 匹配 @font-face 里的任意 url()，再按是否 `/assets/` 绝对路径分流：只认 `/assets/` 会让
+# Vite `base` 改动或 `assetsInlineLimit` 内联成 `data:` 时“文件未嵌入”检查静默放过。
+_URL_RE = re.compile(r"url\(\s*['\"]?([^)'\"]+?)['\"]?\s*\)")
+_ASSET_PREFIX = "/assets/"
 
 
 def _unquote(name: str) -> str:
     return name.strip().strip("'\"").strip()
 
 
+def _primary_font_family_decls(index_css: str) -> list[tuple[str, str]]:
+    """`--font-sans/--font-mono` 每一处声明的 (kind, 首选族)，按出现顺序，不去重。"""
+    return [(kind, _unquote(value.split(",", 1)[0])) for kind, value in _FONT_TOKEN_RE.findall(index_css)]
+
+
 def _primary_font_families(index_css: str) -> dict[str, str]:
-    """`@theme` 里 `--font-sans/--font-mono` 的首选字体族（逗号前第一个）。"""
-    return {kind: _unquote(value.split(",", 1)[0]) for kind, value in _FONT_TOKEN_RE.findall(index_css)}
+    """`@theme` 里 `--font-sans/--font-mono` 的首选字体族（逗号前第一个）。
+
+    多处声明时取最后一处（与 CSS 层叠一致）；首选族互相矛盾由 `_font_wiring_problems` 报出。
+    """
+    return dict(_primary_font_family_decls(index_css))
 
 
-def _font_face_families(css: str) -> set[str]:
-    families: set[str] = set()
+def _font_face_srcs(css: str) -> dict[str, list[str]]:
+    """每个 `@font-face` 族名 → 它所有 `src` 里的 url（原样，含非 `/assets/` 形式）。"""
+    srcs: dict[str, list[str]] = {}
     for body in _FONT_FACE_RE.findall(css):
         match = _FAMILY_RE.search(body)
         if match:
-            families.add(_unquote(match.group(1)))
-    return families
+            srcs.setdefault(_unquote(match.group(1)), []).extend(u.strip() for u in _URL_RE.findall(body))
+    return srcs
+
+
+def _font_face_families(css: str) -> set[str]:
+    return set(_font_face_srcs(css))
 
 
 def _font_face_urls(css: str) -> set[str]:
-    urls: set[str] = set()
-    for body in _FONT_FACE_RE.findall(css):
-        urls.update(_ASSET_URL_RE.findall(body))
-    return urls
+    """`@font-face` 引用的 `/assets/` 绝对路径。"""
+    return {u for urls in _font_face_srcs(css).values() for u in urls if u.startswith(_ASSET_PREFIX)}
 
 
 def _font_wiring_problems(index_css: str, packed_css: str, paths: set[str]) -> list[str]:
     problems: list[str] = []
-    primaries = _primary_font_families(index_css)
+    decls = _primary_font_family_decls(index_css)
+    primaries = dict(decls)
     if set(primaries) != {"sans", "mono"}:
         problems.append(f"index.css 缺少 --font-sans/--font-mono 声明：{sorted(primaries)}")
-    declared = _font_face_families(packed_css)
+    for kind in sorted(primaries):
+        seen = sorted({family for k, family in decls if k == kind})
+        if len(seen) > 1:
+            problems.append(f"--font-{kind} 多处声明的首选族不一致：{seen}")
+    srcs = _font_face_srcs(packed_css)
     for kind, family in sorted(primaries.items()):
-        if family not in declared:
-            problems.append(f"--font-{kind} 首选族 {family!r} 在打包 CSS 的 @font-face 中不存在：{sorted(declared)}")
+        if family not in srcs:
+            problems.append(f"--font-{kind} 首选族 {family!r} 在打包 CSS 的 @font-face 中不存在：{sorted(srcs)}")
+            continue
+        embedded = [u for u in srcs[family] if u.startswith(_ASSET_PREFIX) and u.endswith(".woff2") and u in paths]
+        if not embedded:
+            problems.append(f"--font-{kind} 首选族 {family!r} 没有任何已嵌入 web-ui.pack 的 woff2")
+    for family, urls in sorted(srcs.items()):
+        for url in sorted({u for u in urls if not u.startswith(_ASSET_PREFIX)}):
+            shown = url if len(url) <= 48 else url[:45] + "..."
+            problems.append(f"@font-face {family!r} 的 {shown} 不是 {_ASSET_PREFIX} 绝对路径，无法核对是否嵌入")
     for url in sorted(_font_face_urls(packed_css) - paths):
         problems.append(f"@font-face 引用的 {url} 未嵌入 web-ui.pack")
     return problems
@@ -295,14 +322,26 @@ class TestPackWebUiFontWiring(unittest.TestCase):
         self.assertEqual(_font_wiring_problems(self.index_css, self.packed_css, self.paths), [])
         primaries = _primary_font_families(self.index_css)
         self.assertEqual(primaries, {"sans": "Geist Variable", "mono": "Geist Mono Variable"})
-        # 每个首选族都至少有一个已嵌入的 woff2 子集。
-        self.assertTrue(any(u.endswith(".woff2") for u in _font_face_urls(self.packed_css)))
+        # 每个首选族都至少有一个已嵌入的 woff2 子集（按族分别断言，sans 全丢也能单独报出）。
+        srcs = _font_face_srcs(self.packed_css)
+        for kind, family in primaries.items():
+            embedded = [u for u in srcs.get(family, []) if u.endswith(".woff2") and u in self.paths]
+            self.assertTrue(embedded, f"--font-{kind} {family!r} 没有已嵌入的 woff2")
+        # 底线：所有 @font-face url 都是可核对的 `/assets/` 路径，且确实匹配到了文件。
+        all_urls = [u for urls in srcs.values() for u in urls]
+        self.assertGreaterEqual(len(_font_face_urls(self.packed_css)), len(primaries))
+        self.assertEqual(len(set(all_urls)), len(_font_face_urls(self.packed_css)))
 
     def test_parsers_accept_quoted_and_minified_forms(self) -> None:
         css = "@font-face{font-family:'Geist Variable';src:url('/assets/a.woff2')format(\"woff2\")}" \
-              "@font-face{font-family:Geist Mono Variable;src:url(/assets/b.woff2)}"
+              "@font-face{font-family:Geist Mono Variable;src:url(/assets/b.woff2)}" \
+              "@font-face{font-family:\"Geist Variable\";src:url( \"/assets/c.woff2\" )}"
         self.assertEqual(_font_face_families(css), {"Geist Variable", "Geist Mono Variable"})
-        self.assertEqual(_font_face_urls(css), {"/assets/a.woff2", "/assets/b.woff2"})
+        self.assertEqual(_font_face_urls(css), {"/assets/a.woff2", "/assets/b.woff2", "/assets/c.woff2"})
+        self.assertEqual(
+            _font_face_srcs(css),
+            {"Geist Variable": ["/assets/a.woff2", "/assets/c.woff2"], "Geist Mono Variable": ["/assets/b.woff2"]},
+        )
         theme = "@theme inline {\n  --font-sans: \"Geist Variable\", sans-serif;\n  --font-mono: 'Geist Mono Variable';\n}"
         self.assertEqual(_primary_font_families(theme), {"sans": "Geist Variable", "mono": "Geist Mono Variable"})
 
@@ -321,11 +360,39 @@ class TestPackWebUiFontWiring(unittest.TestCase):
         problems = _font_wiring_problems(self.index_css, self.packed_css, self.paths - {some_url})
         self.assertEqual(problems, [f"@font-face 引用的 {some_url} 未嵌入 web-ui.pack"])
 
+    def test_family_losing_every_file_is_reported_on_its_own(self) -> None:
+        sans_urls = set(_font_face_srcs(self.packed_css)["Geist Variable"])
+        self.assertTrue(sans_urls)
+        problems = _font_wiring_problems(self.index_css, self.packed_css, self.paths - sans_urls)
+        self.assertIn("--font-sans 首选族 'Geist Variable' 没有任何已嵌入 web-ui.pack 的 woff2", problems)
+        self.assertFalse(any(p.startswith("--font-mono") for p in problems), problems)
+        self.assertEqual(sum("未嵌入 web-ui.pack" in p and p.startswith("@font-face") for p in problems), len(sans_urls))
+
+    def test_non_asset_font_urls_are_not_silently_skipped(self) -> None:
+        # Vite `base` 改成相对路径 / 加前缀：url 仍在，但不再是 `/assets/`。
+        rebased = self.packed_css.replace("url(/assets/", "url(./assets/")
+        problems = _font_wiring_problems(self.index_css, rebased, self.paths)
+        self.assertTrue(any("不是 /assets/ 绝对路径" in p for p in problems), problems)
+        for kind in ("sans", "mono"):
+            self.assertTrue(any(p.startswith(f"--font-{kind}") and "woff2" in p for p in problems), problems)
+        # `assetsInlineLimit` 把字体内联成 data:。
+        inlined = re.sub(r"url\(/assets/[^)]+\)", "url(data:font/woff2;base64,d09GMgABAAAA)", self.packed_css)
+        problems = _font_wiring_problems(self.index_css, inlined, self.paths)
+        self.assertTrue(any("data:font/woff2" in p and "无法核对" in p for p in problems), problems)
+        self.assertTrue(any("没有任何已嵌入" in p for p in problems), problems)
+
+    def test_conflicting_duplicate_theme_token_is_detected(self) -> None:
+        dup = self.index_css + "\n:root {\n  --font-sans: 'Inter Variable', sans-serif;\n}\n"
+        problems = _font_wiring_problems(dup, self.packed_css, self.paths)
+        self.assertIn("--font-sans 多处声明的首选族不一致：['Geist Variable', 'Inter Variable']", problems)
+        # 相同首选族的重复声明不算问题。
+        same = self.index_css + "\n:root {\n  --font-sans: 'Geist Variable', system-ui;\n}\n"
+        self.assertEqual(_font_wiring_problems(same, self.packed_css, self.paths), [])
+
     def test_missing_theme_token_is_detected(self) -> None:
         theme = re.sub(r"^\s*--font-mono\s*:[^;]+;", "", self.index_css, count=1, flags=re.MULTILINE)
         problems = _font_wiring_problems(theme, self.packed_css, self.paths)
         self.assertTrue(any("缺少" in p for p in problems), problems)
-
 
 if __name__ == "__main__":
     unittest.main()
