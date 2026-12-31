@@ -276,53 +276,91 @@ pub fn is_segment_in_excluded_box(a: [f64; 2], b: [f64; 2], boxes: &[[f64; 4]]) 
     })
 }
 
+/// What an opening name says it is. `Generic` when it names an opening without saying which
+/// kind, or names both (`门窗`, `DOOR_WINDOW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningNameKind {
+    Door,
+    Window,
+    Generic,
+}
+
 /// Tier-4 ablatable opening-name classifier (layer or block name).
 pub fn is_opening_name_lexicon(name: &str) -> bool {
+    opening_name_kind(name).is_some()
+}
+
+/// Tier-4 ablatable opening-name classifier that also keeps the door/window reading (#1342):
+/// `门`/DOOR/MEN/GATE/M·/FM·/LM· codes are doors, `窗`/WIN/WINDOW/CHUANG/C·/TC· codes are windows.
+pub fn opening_name_kind(name: &str) -> Option<OpeningNameKind> {
     if crate::domain_lexicons_disabled() {
-        return false;
+        return None;
     }
+    let (mut door, mut window) = (false, false);
+    let mut hit: Option<&'static str> = None;
     if name.contains('门') || name.contains('窗') {
-        crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_cjk");
-        return true;
-    }
-    let up = name.to_ascii_uppercase();
-    for tok in up
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-    {
-        if matches!(
-            tok,
-            "DOOR"
-                | "DOORS"
-                | "WIN"
-                | "WINDOW"
-                | "WINDOWS"
-                | "MEN"
-                | "CHUANG"
-                | "OPENING"
-                | "OPENINGS"
-                | "GATE"
-                | "SHUTTER"
-        ) || tok.starts_with("DOOR")
-            || tok.starts_with("WINDOW")
-            || tok.starts_with("OPENING")
+        door = name.contains('门');
+        window = name.contains('窗');
+        hit = Some("takeoff_defaults.opening_name_cjk");
+    } else {
+        let up = name.to_ascii_uppercase();
+        for tok in up
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
         {
-            crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_en");
-            return true;
-        }
-        let b = tok.as_bytes();
-        if b.len() >= 4 && b.len() <= 8 {
-            let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
-            let starts_fm = b.len() >= 5
-                && (tok.starts_with("FM") || tok.starts_with("LM") || tok.starts_with("TC"))
-                && b[2].is_ascii_digit();
-            if starts_mc || starts_fm {
-                crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_code");
-                return true;
+            let word = match tok {
+                "DOOR" | "DOORS" | "MEN" | "GATE" => Some(OpeningNameKind::Door),
+                "WIN" | "WINDOW" | "WINDOWS" | "CHUANG" => Some(OpeningNameKind::Window),
+                "OPENING" | "OPENINGS" | "SHUTTER" => Some(OpeningNameKind::Generic),
+                _ if tok.starts_with("DOOR") => Some(OpeningNameKind::Door),
+                _ if tok.starts_with("WINDOW") => Some(OpeningNameKind::Window),
+                _ if tok.starts_with("OPENING") => Some(OpeningNameKind::Generic),
+                _ => None,
+            };
+            let (kind, label) = match word {
+                Some(k) => (Some(k), "takeoff_defaults.opening_name_en"),
+                None => (opening_code_kind(tok), "takeoff_defaults.opening_name_code"),
+            };
+            match kind {
+                Some(OpeningNameKind::Door) => door = true,
+                Some(OpeningNameKind::Window) => window = true,
+                Some(OpeningNameKind::Generic) => {}
+                None => continue,
+            }
+            if hit.is_none() {
+                hit = Some(label);
             }
         }
     }
-    false
+    crate::rule_telemetry::record_hit(hit?);
+    Some(match (door, window) {
+        (true, false) => OpeningNameKind::Door,
+        (false, true) => OpeningNameKind::Window,
+        _ => OpeningNameKind::Generic,
+    })
+}
+
+/// Door/window schedule codes (`M0921`, `C1515`, `FM1021`, `LM2430`, `TC1518`).
+fn opening_code_kind(tok: &str) -> Option<OpeningNameKind> {
+    let b = tok.as_bytes();
+    if b.len() < 4 || b.len() > 8 {
+        return None;
+    }
+    if b[1].is_ascii_digit() {
+        return match b[0] {
+            b'M' => Some(OpeningNameKind::Door),
+            b'C' => Some(OpeningNameKind::Window),
+            _ => None,
+        };
+    }
+    if b.len() >= 5 && b[2].is_ascii_digit() {
+        return match &tok[..2] {
+            "FM" | "LM" => Some(OpeningNameKind::Door),
+            "TC" => Some(OpeningNameKind::Window),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn is_explicit_wall_layer_lexicon(layer: &str) -> bool {
@@ -534,5 +572,31 @@ block_regex = "^TUR_.*"
         assert!(!is_opening_name_lexicon("APARTMENT_PLAN"));
         assert!(!is_opening_name_lexicon("BASEMENT_DIMENSION"));
         assert!(!is_opening_name_lexicon("VIEWING_ELEMENT"));
+    }
+
+    #[test]
+    fn opening_name_kind_tells_doors_from_windows() {
+        use OpeningNameKind::{Door, Generic, Window};
+        for (name, want) in [
+            ("M0921", Some(Door)),
+            ("A-DOOR-M0921", Some(Door)),
+            ("FM1021", Some(Door)),
+            ("LM2430", Some(Door)),
+            ("木门", Some(Door)),
+            ("C0615", Some(Window)),
+            ("TC1518", Some(Window)),
+            ("WINDOW_A", Some(Window)),
+            ("推拉窗", Some(Window)),
+            ("门窗", Some(Generic)),
+            ("DOOR_WINDOW", Some(Generic)),
+            ("OPENING", Some(Generic)),
+            ("DOOR_OPENING", Some(Door)),
+            ("APARTMENT_PLAN", None),
+            ("MC12", None),
+            ("C", None),
+        ] {
+            assert_eq!(opening_name_kind(name), want, "{name}");
+            assert_eq!(is_opening_name_lexicon(name), want.is_some(), "{name}");
+        }
     }
 }
