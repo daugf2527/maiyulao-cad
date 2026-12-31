@@ -929,3 +929,58 @@ pub(crate) fn single_line_door_bridges(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(a: [f64; 2], b: [f64; 2]) -> RawSeg {
+        RawSeg {
+            scene_row: None,
+            a,
+            b,
+            layer: "WALL".into(),
+            handle_hex: "L".into(),
+            lineweight_mm: None,
+            in_small_repeated_block: false,
+            is_wall_layer: true,
+            from_line: true,
+            curved_wall: false,
+        }
+    }
+
+    #[test]
+    fn repeats_wall_end_only_accepts_a_stroke_running_back_along_the_wall() {
+        // Jamb at the origin of a wall coming from -x; the doorway opens towards +x.
+        let (pt, out) = ([0.0, 0.0], [1.0, 0.0]);
+        // A copy sharing the jamb on either of its ends, of any length behind it.
+        assert!(repeats_wall_end(pt, out, &seg(pt, [-1000.0, 0.0])));
+        assert!(repeats_wall_end(pt, out, &seg([-5.0, 0.0], pt)));
+        // A continuation into the doorway, a branch, a perpendicular stroke add a direction.
+        assert!(!repeats_wall_end(pt, out, &seg(pt, [900.0, 0.0])));
+        assert!(!repeats_wall_end(pt, out, &seg(pt, [-2000.0, 500.0])));
+        assert!(!repeats_wall_end(pt, out, &seg(pt, [0.0, 1000.0])));
+        // 1 um over 1 m is a real (if tiny) angle, far above rounding: not a repeat.
+        assert!(!repeats_wall_end(pt, out, &seg(pt, [-1000.0, 1e-3])));
+        // Only an exactly shared endpoint qualifies; near misses keep the snap rule.
+        assert!(!repeats_wall_end(pt, out, &seg([1e-6, 0.0], [-1000.0, 0.0])));
+        // A copy collapsed onto the jamb runs nowhere.
+        assert!(!repeats_wall_end(pt, out, &seg(pt, pt)));
+    }
+
+    #[test]
+    fn repeats_wall_end_is_rigid_motion_invariant_far_from_the_origin() {
+        for deg in [0.0_f64, 17.0, 45.0, 90.0, 137.0, 271.3] {
+            let (s, c) = deg.to_radians().sin_cos();
+            let t = |x: f64, y: f64| [x * c - y * s + 1.0e7, x * s + y * c - 1.0e7];
+            let (foot, jamb) = (t(5000.0, 0.0), t(5000.0, 2000.0));
+            let (dx, dy) = (jamb[0] - foot[0], jamb[1] - foot[1]);
+            let len = dx.hypot(dy);
+            let out = [dx / len, dy / len];
+            assert!(repeats_wall_end(jamb, out, &seg(t(5000.0, 1000.0), jamb)), "{deg}");
+            assert!(repeats_wall_end(jamb, out, &seg(jamb, foot)), "{deg}");
+            assert!(!repeats_wall_end(jamb, out, &seg(jamb, t(5000.0, 2900.0))), "{deg}");
+            assert!(!repeats_wall_end(jamb, out, &seg(jamb, t(4000.0, 2000.0))), "{deg}");
+        }
+    }
+}
