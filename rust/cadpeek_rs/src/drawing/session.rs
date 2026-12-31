@@ -338,7 +338,7 @@ fn add_attribute_extents(
     depth: usize,
 ) {
     for att in &ins.attributes {
-        let hidden = ctx.layer_states.is_some() && att.common.invisible;
+        let hidden = !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility);
         if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
             continue;
         }
