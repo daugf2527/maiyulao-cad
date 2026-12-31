@@ -241,7 +241,7 @@ pub fn parse_bbox4_str(s: &str) -> Result<(f64, f64, f64, f64), CadError> {
 /// Resolve an optional explicit CAD world `bbox` or normalized `[0..1]` `norm` box into CAD world
 /// coordinates using the cached drawing's robust bounding box.
 ///
-/// Shared by both CLI (`bin/cadpeek_rs.rs`) and MCP (`mcp_stdio.rs`) so `--norm` range validation,
+/// Shared by the CLI and compiler host so `--norm` range validation,
 /// full-sheet unbounded handling (`full_norm_unbounded`), and `overview_window` projection stay
 /// identical.
 pub fn resolve_bbox_or_norm_coords(
