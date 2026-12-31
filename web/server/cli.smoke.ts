@@ -279,10 +279,12 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), turn: randomUUID(), after: [], question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
   await answer.body!.getReader().read()
   const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
-  const { pid } = log().findLast((entry) => entry.pid)!
+  const { pid, cwd: answering } = log().findLast((entry) => entry.pid)!
   // Every chat of this run is forgotten when the helper stops, not only the last one. Each purge is a program of its own
   // that goes on after the helper and writes to the log, so the folder may only be deleted once all of them are done.
   const chats = [...new Set(log().flatMap(({ cwd }) => (cwd ? [cwd] : [])))]
+  // Without the folder of the chat that is still answering, an empty list would let the check below pass with nothing to wait for.
+  assert.ok(answering && chats.includes(answering), `no folder of the open chat in the log: ${JSON.stringify(chats)}`)
   vite.kill('SIGTERM')
   await once(vite, 'exit')
   await Promise.all(busy)
