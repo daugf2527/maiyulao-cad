@@ -129,21 +129,22 @@ def test_multileader_writes_line_breaks_and_escapes_like_mtext(tmp_path):
     assert _attachments(replayed) == (MIDDLE_OF_TOP_LINE,) * 4
 
 
+# Each side gets its own workspace: `d.save` refuses to overwrite a drawing that already exists.
+@pytest.mark.parametrize("tips", [[[0, 0]], [[60, 0]]], ids=["text-right", "text-left"])
 @pytest.mark.parametrize("value", ["ONE", "A MUCH LONGER FIRST LINE\nTWO\nTHREE"])
-def test_set_value_works_on_a_new_multi_line_multileader(tmp_path, value):
+def test_set_value_works_on_a_new_multi_line_multileader(tmp_path, tips, value):
     binary = _binary()
-    for tips, side in (([[0, 0]], "right"), ([[60, 0]], "left")):
-        _ok(_eval(binary, tmp_path, (
-            'const d = new cad.Drawing({ units: "mm" });'
-            f'd.multileader({json.dumps(tips)}, [20, 10], "FIRST\\nSECOND", {{ height: 2.5 }});'
-            'return d.save("ml.dxf");'
-        )))
-        (ml,) = ezdxf.readfile(tmp_path / "ml.dxf").modelspace().query("MULTILEADER")
-        assert _attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4, side
-        (handle,) = _mleader_handles(binary, tmp_path / "ml.dxf")
-        result, out = _set_value(binary, tmp_path / "ml.dxf", handle, value)
-        assert result.get("ok") is True, (side, result)
-        assert _mleader_texts(binary, out) == [value], side
+    _ok(_eval(binary, tmp_path, (
+        'const d = new cad.Drawing({ units: "mm" });'
+        f'd.multileader({json.dumps(tips)}, [20, 10], "FIRST\\nSECOND", {{ height: 2.5 }});'
+        'return d.save("ml.dxf");'
+    )))
+    (ml,) = ezdxf.readfile(tmp_path / "ml.dxf").modelspace().query("MULTILEADER")
+    assert _attachments(ml) == (MIDDLE_OF_TOP_LINE,) * 4
+    (handle,) = _mleader_handles(binary, tmp_path / "ml.dxf")
+    result, out = _set_value(binary, tmp_path / "ml.dxf", handle, value)
+    assert result.get("ok") is True, result
+    assert _mleader_texts(binary, out) == [value]
 
 
 @pytest.mark.parametrize(
