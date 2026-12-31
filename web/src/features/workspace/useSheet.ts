@@ -31,7 +31,8 @@ export function useSheet({ doc, before, theme, showBefore, needAudit = false, ne
   // "auto" lets the CLI pick the best sheet. After that, always ask for it by name.
   const sheet = layout === 'auto' ? info?.active_layout : layout
   const enabled = sheet !== undefined
-  const megaSheet = (info?.visible_entities ?? 0) > (info?.mega_sheet_entities ?? DEFAULT_MEGA_SHEET_ENTITIES)
+  const megaSheet = info?.expansion_deferred === true
+    || (info?.visible_entities ?? 0) > (info?.mega_sheet_entities ?? DEFAULT_MEGA_SHEET_ENTITIES)
   const name = sheet ?? ''
   const shownDoc = showBefore && before ? before : doc
   const renderKey = `${shownDoc.id}\0${name}\0${theme}`

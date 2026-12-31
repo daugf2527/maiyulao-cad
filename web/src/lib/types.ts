@@ -14,6 +14,7 @@ export type Inspect = {
     other_layouts?: { name: string }[]
     visible_entities: number
     mega_sheet_entities?: number
+    expansion_deferred?: boolean
     probe: { version_code: string; file_size_bytes: number }
     texts?: { height: number }[]
     title_block?: Record<string, unknown> | null

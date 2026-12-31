@@ -254,7 +254,7 @@ fn path_str(path: &Path) -> Result<&str, CadError> {
         .ok_or_else(|| CadError::invalid_args("path is not valid UTF-8"))
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct FastEntityStats {
     visible: usize,
     solid_3d: usize,
@@ -285,62 +285,15 @@ fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
     }
 }
 
-fn block_visible_stats(
-    cached: &doc_loader::CachedCadDoc,
-    block_name: &str,
-    memo: &mut rustc_hash::FxHashMap<String, FastEntityStats>,
-    stack: &mut Vec<String>,
-) -> (FastEntityStats, bool) {
-    if let Some(hit) = memo.get(block_name) {
-        return (hit.clone(), false);
-    }
-    if stack.len() >= cad_kernel::expander::MAX_BLOCK_DEPTH
-        || stack.iter().any(|s| s.eq_ignore_ascii_case(block_name))
-    {
-        return (FastEntityStats::default(), true);
-    }
-    let Some(br) = cached.doc.block_records.get(block_name) else {
-        return (FastEntityStats::default(), false);
-    };
-    stack.push(block_name.to_owned());
-    let mut stats = FastEntityStats::default();
-    let mut incomplete = false;
-    for &h in &br.entity_handles {
-        let Some(e) = cached.doc.get_entity(h) else { continue };
-        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
-            continue;
-        }
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub, sub_inc) = block_visible_stats(cached, &ins.block_name, memo, stack);
-            incomplete |= sub_inc;
-            stats.visible = stats.visible.saturating_add(sub.visible);
-            stats.solid_3d = stats.solid_3d.saturating_add(sub.solid_3d);
-            stats.ole2frame = stats.ole2frame.saturating_add(sub.ole2frame);
-            for ht in sub.heights {
-                if stats.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    stats.heights.push(ht);
-                }
-            }
-        } else {
-            push_fast_leaf_stats(e, &mut stats);
-        }
-    }
-    stack.pop();
-    if !incomplete {
-        memo.insert(block_name.to_owned(), stats.clone());
-    }
-    (stats, incomplete)
-}
-
-/// Fast Web opening summary reading strictly from `CachedCadDoc` (zero `NormalizedScene`,
-/// zero PaperSpace PSLG table/titleblock passes). Preserves exact `v2:` XREF `doc_id`.
+/// Preflight array expansion before requesting the normal inspect walker. The initial
+/// view of a large drawing must still open without building its expanded scene (#991).
 fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (cached, _, version) = doc_loader::load_versioned_doc_for_layout(file, layout, None)?;
     backend.pin_active_doc(doc_path, version, &cached);
     let doc_id = crate::cache_version::verify_request_snapshot_version_typed(doc_path, None)?;
-    let (raw_layout, _br_h, ents, layouts, _reason) =
+    let (raw_layout, _, ents, layouts, _) =
         cad_scene_ir::geometry_core::resolve_active_layout_with_reason(
             &cached.doc,
             layout,
@@ -362,24 +315,52 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             })
         })
         .collect();
-    let mut totals = FastEntityStats::default();
-    let mut block_memo = rustc_hash::FxHashMap::default();
-    let mut stack = Vec::new();
-    for e in &ents {
-        if !doc_loader::entity_is_visible(e, cached.layer_states()) {
-            continue;
-        }
-        if let Some(ins) = cad_kernel::as_insert(e) {
-            let (sub, _) = block_visible_stats(&cached, &ins.block_name, &mut block_memo, &mut stack);
-            totals.visible = totals.visible.saturating_add(sub.visible);
-            totals.solid_3d = totals.solid_3d.saturating_add(sub.solid_3d);
-            totals.ole2frame = totals.ole2frame.saturating_add(sub.ole2frame);
-            for ht in sub.heights {
-                if totals.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-                    totals.heights.push(ht);
-                }
+    let (expanded, _, clamped) = doc_loader::estimate_expanded_entities_with_clamped(&cached.doc);
+    ensure_not_cancelled()?;
+    if clamped == 0
+        && expanded <= MAX_PINNED_SCENE_ENTITIES as u64
+        && ents.len() <= MAX_PINNED_SCENE_ENTITIES
+    {
+        // Use the resolved tab rather than "auto": do not scan other paper layouts for
+        // title blocks. Field projection skips frames, row retention and table extraction.
+        let (mut info, _) = crate::inspect_engine::inspect_for_output(
+            file, &cached, &raw_layout, true, false,
+            Some("visible_entities,bbox,texts,needs_oda_fallback,oda_fallback_reason"), false,
+        ).map_err(CadError::from)?;
+        ensure_not_cancelled()?;
+        let texts_total = info.texts.len();
+        info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
+        return Ok(json!({
+            "doc_id": doc_id,
+            "snapshot_version": doc_id,
+            "inspect": {
+                "doc_id": doc_id,
+                "active_layout": info.active_layout,
+                "layouts": info.layouts,
+                "other_layouts": other_layouts,
+                "visible_entities": info.visible_entities,
+                "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+                "probe": cached.probe,
+                "bbox": info.bbox,
+                "extents_bbox": info.extents_bbox,
+                "texts": info.texts,
+                "texts_total": texts_total,
+                "texts_truncated": texts_total > DEFAULT_INSPECT_MAX_TEXTS,
+                "missing_shx_fonts": [],
+                "missing_shx_fonts_deferred": true,
+                "xrefs": info.xrefs,
+                "needs_oda_fallback": info.needs_oda_fallback,
+                "oda_fallback_reason": info.oda_fallback_reason,
+                "oda_fallback_provisional": true,
+                "expansion_deferred": false,
             }
-        } else {
+        }));
+    }
+    // Never interpret definition-space coordinates as placed geometry. For a deferred
+    // sheet only top-level visible objects and their direct text samples are available.
+    let mut totals = FastEntityStats::default();
+    for e in &ents {
+        if doc_loader::entity_is_visible(e, cached.layer_states()) {
             push_fast_leaf_stats(e, &mut totals);
         }
     }
@@ -415,6 +396,7 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             "layouts": layouts,
             "other_layouts": other_layouts,
             "visible_entities": totals.visible,
+            "expansion_deferred": true,
             "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
             "probe": cached.probe,
             "texts": text_heights,
