@@ -344,6 +344,13 @@ fit spline whose last point repeats the first drops the repeat
 A closed fit spline repeats its first point; numbers do not count the repeat.
 Control point edits drop the fit data of a spline (`fit_data_dropped`).
 
+A 2D POLYLINE whose vertices have no width of their own is drawn with its default
+widths; after an edit each vertex states its width and the defaults are cleared.
+
+A DXF stores a periodic spline as a clamped one with three more control points,
+and point numbers count what is stored. A periodic spline with weights in the
+periodic form of a DWG cannot be edited through its control points.
+
 `reverse` turns the stored spline round exactly. A change of fit points or
 closure computes a fit spline again from its fit points; if the stored curve was
 a different one (other parameterization, tolerance or weights), this is reported

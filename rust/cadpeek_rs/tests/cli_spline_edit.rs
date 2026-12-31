@@ -1144,3 +1144,260 @@ fn splines_in_blocks_and_on_locked_layers_are_refused() {
         "top-level",
     );
 }
+
+/// The point of a stored spline at `s` from 0 to 1 along its knots, by de Boor's algorithm on
+/// the numbers in the file, apart from the kernel that draws it.
+fn de_boor(sp: &Spline, s: f64) -> [f64; 2] {
+    let (p, n) = (sp.degree as usize, sp.control_points.len());
+    assert_eq!(sp.knots.len(), n + p + 1);
+    let t = sp.knots[p] + (sp.knots[n] - sp.knots[p]) * s;
+    let span = (p..n - 1).find(|&i| t < sp.knots[i + 1]).unwrap_or(n - 1);
+    // Taken from the first point of the span, so that a far place does not lose digits.
+    let base = sp.control_points[span - p];
+    let weight = |i: usize| sp.weights.get(i).copied().unwrap_or(1.);
+    let mut d: Vec<[f64; 3]> = (span - p..=span)
+        .map(|i| {
+            let (q, w) = (sp.control_points[i], weight(i));
+            [(q.x - base.x) * w, (q.y - base.y) * w, w]
+        })
+        .collect();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let (low, high) = (sp.knots[j + span - p], sp.knots[j + 1 + span - r]);
+            let a = (t - low) / (high - low);
+            d[j] = [0, 1, 2].map(|k| d[j - 1][k] * (1. - a) + d[j][k] * a);
+        }
+    }
+    [base.x + d[p][0] / d[p][2], base.y + d[p][1] / d[p][2]]
+}
+
+/// The point at `s` of the periodic uniform cubic with control points `points`: what a DWG
+/// means by one knot more than it has control points. It starts at control point n-2.
+fn periodic(points: &[[f64; 2]], weights: &[f64], s: f64) -> [f64; 2] {
+    let n = points.len();
+    let x = s * n as f64;
+    let j = (x.floor() as usize).min(n - 1);
+    let u = x - j as f64;
+    let blend = [
+        (1. - u).powi(3),
+        3. * u.powi(3) - 6. * u * u + 4.,
+        -3. * u.powi(3) + 3. * u * u + 3. * u + 1.,
+        u.powi(3),
+    ];
+    let mut sum = [0.; 3];
+    for (k, b) in blend.into_iter().enumerate() {
+        let i = (j + n - 3 + k) % n;
+        let w = weights.get(i).copied().unwrap_or(1.);
+        sum = [
+            sum[0] + points[i][0] * b * w,
+            sum[1] + points[i][1] * b * w,
+            sum[2] + b * w,
+        ];
+    }
+    [sum[0] / sum[2], sum[1] / sum[2]]
+}
+
+/// The curve a file holds: a DWG keeps the periodic form, a DXF the clamped one of the same.
+fn stored(sp: &Spline, s: f64) -> [f64; 2] {
+    if sp.knots.len() == sp.control_points.len() + 1 {
+        periodic(&xy(&sp.control_points), &sp.weights, s)
+    } else {
+        de_boor(sp, s)
+    }
+}
+
+#[track_caller]
+fn follows(sp: &Spline, want: impl Fn(f64) -> [f64; 2], within: f64, case: &str) {
+    for i in 0..=96 {
+        let s = f64::from(i) / 96.;
+        let (got, want) = (stored(sp, s), want(s));
+        assert!(
+            (got[0] - want[0]).abs() <= within && (got[1] - want[1]).abs() <= within,
+            "{case} at {s}: {got:?} != {want:?}"
+        );
+    }
+}
+
+fn periodic_spline(weights: &[f64]) -> Spline {
+    let mut sp = control_spline();
+    sp.flags.closed = true;
+    sp.flags.periodic = true;
+    sp.flags.rational = !weights.is_empty();
+    sp.weights = weights.to_vec();
+    sp.knots = (0..=CVS.len()).map(|i| i as f64).collect();
+    sp
+}
+
+#[test]
+fn a_periodic_spline_reverses_the_curve_read_back_from_dwg_and_dxf() {
+    let rational = [1., 2., 1., 0.5, 3., 1.];
+    for weights in [&[][..], &rational[..]] {
+        for format in FORMATS {
+            let case = format!("{format:?} {weights:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let (doc, h) = one(EntityType::Spline(periodic_spline(weights)));
+            let src = save(dir.path(), doc, format);
+            let original = |s: f64| periodic(&CVS, weights, s);
+            follows(&spline(&read(&src), h), original, 1e-9, &case);
+            let reverse = json!([set(h, json!({"reverse": true}))]);
+            // The kernel cannot draw a periodic form with weights, so the edit is refused
+            // rather than written unchecked. A DXF holds the same curve clamped, which it can.
+            if !weights.is_empty() && format.0 == "dwg" {
+                refused(&src, reverse, "spline_invalid_knots");
+                continue;
+            }
+            let (out, _) = edit(&src, "reversed", reverse);
+            let s = spline(&read(&out), h);
+            assert!(s.flags.periodic || s.flags.closed, "{case}");
+            follows(&s, |t| original(1. - t), 1e-9, &case);
+            let (back, _) = edit(&out, "back", json!([set(h, json!({"reverse": true}))]));
+            follows(&spline(&read(&back), h), original, 1e-9, &case);
+        }
+    }
+}
+
+#[test]
+fn a_control_point_of_a_periodic_spline_moves_the_curve_read_back_from_dwg_and_dxf() {
+    for format in FORMATS {
+        let case = format!("{format:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(periodic_spline(&[])));
+        let src = save(dir.path(), doc, format);
+        let before = spline(&read(&src), h);
+        let count = before.control_points.len();
+        // A DWG stores the six points of the curve. A DXF stores the clamped net of nine,
+        // and numbers count in what is stored.
+        assert_eq!(count, if format.0 == "dwg" { 6 } else { 9 }, "{case}");
+        for index in [0, 4] {
+            let name = format!("cv{index}");
+            let (out, report) = edit(&src, &name, move_control(h, index, [-30., 40.]));
+            assert_eq!(degraded(&report), "[]", "{case}");
+            let s = spline(&read(&out), h);
+            let mut want = before.clone();
+            want.control_points[index] = Vector3::new(-30., 40., 0.);
+            if count == 9 && index == 0 {
+                want.control_points[8] = want.control_points[0];
+            }
+            assert_eq!(s.control_points, want.control_points, "{case} {index}");
+            follows(&s, |t| stored(&want, t), 1e-9, &case);
+            let (start, end) = (stored(&s, 0.), stored(&s, 1.));
+            assert!(
+                (start[0] - end[0]).hypot(start[1] - end[1]) < 1e-9,
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_periodic_spline_opens_to_its_control_points_in_dwg_and_dxf() {
+    for format in FORMATS {
+        let case = format!("{format:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(periodic_spline(&[])));
+        let src = save(dir.path(), doc, format);
+        let (out, _) = edit(&src, "open", json!([set(h, json!({"closed": false}))]));
+        let s = spline(&read(&out), h);
+        assert!(!s.flags.closed && !s.flags.periodic, "{case}");
+        assert_eq!(s.control_points.len(), CVS.len(), "{case}");
+        for (p, q) in xy(&s.control_points).iter().zip(CVS) {
+            assert!(
+                (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9,
+                "{case}"
+            );
+        }
+        // Clamped with even steps: the curve starts at the first point and ends at the last.
+        let third = 1. / 3.;
+        let even = [0., 0., 0., 0., third, 2. * third, 1., 1., 1., 1.];
+        assert_eq!(s.knots.len(), even.len(), "{case}");
+        assert!(
+            s.knots.iter().zip(even).all(|(k, w)| (k - w).abs() < 1e-12),
+            "{case}"
+        );
+    }
+}
+
+/// How far a coordinate computed at `extreme` may be from the exact one: 16 of the gaps
+/// between coordinates there, or 1e-12 of a size of 100 near the origin.
+fn far_within((scale, offset): (f64, f64)) -> f64 {
+    (16. * ulp(offset + 200. * scale)).max(1e-10 * scale)
+}
+
+#[test]
+fn a_small_control_spline_far_from_the_origin_reads_back_as_edited() {
+    for extreme in FAR {
+        let within = far_within(extreme);
+        for format in FORMATS {
+            let case = format!("{format:?} {extreme:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let source = Spline::from_control_points(3, placed(&CVS, extreme));
+            let (doc, h) = one(EntityType::Spline(source.clone()));
+            let src = save(dir.path(), doc, format);
+            let original = spline(&read(&src), h);
+            assert_eq!(original.control_points, source.control_points, "{case}");
+            // A moved control point is stored as given.
+            let to = at([40., 140.], extreme);
+            let (out, _) = edit(&src, "moved", move_control(h, 2, to));
+            let mut want = source.control_points.clone();
+            want[2] = Vector3::new(to[0], to[1], 0.);
+            assert_eq!(spline(&read(&out), h).control_points, want, "{case}");
+            // Reversed, the same points are drawn from the other end.
+            let (out, _) = edit(&src, "reversed", json!([set(h, json!({"reverse": true}))]));
+            let s = spline(&read(&out), h);
+            follows(&s, |t| de_boor(&original, 1. - t), within, &case);
+            // Closed and opened again it has its control points back.
+            let (closed, _) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+            let s = spline(&read(&closed), h);
+            assert_eq!(s.control_points.len(), CVS.len() + 3, "{case}");
+            assert_eq!(s.control_points[0], s.control_points[8], "{case}");
+            let (open, _) = edit(&closed, "open", json!([set(h, json!({"closed": false}))]));
+            let o = spline(&read(&open), h);
+            assert_eq!(o.control_points.len(), CVS.len(), "{case}");
+            for (p, q) in o.control_points.iter().zip(&source.control_points) {
+                assert!((*p - *q).length() <= within, "{case} {p:?} {q:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_fit_spline_far_from_the_origin_still_goes_through_its_edited_points() {
+    for extreme in FAR {
+        let within = far_within(extreme);
+        for format in FORMATS {
+            let case = format!("{format:?} {extreme:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let sp = Spline::from_fit_points(placed(&FIT, extreme));
+            let (doc, h) = one(EntityType::Spline(sp));
+            let src = save(dir.path(), doc, format);
+            let (out, report) = edit(
+                &src,
+                "moved",
+                json!([set(
+                    h,
+                    json!({"fit_point_edits": [{"index": 1, "move": at([50., 100.], extreme)}]})
+                )]),
+            );
+            assert_eq!(degraded(&report), "[]", "{case}");
+            let s = spline(&read(&out), h);
+            let mut want = placed(&FIT, extreme);
+            want[1] = placed(&[[50., 100.]], extreme)[0];
+            assert_eq!(s.fit_points, want, "{case}");
+            // A DWG holds the fit points alone; a DXF the curve through them as well.
+            if format.0 == "dwg" {
+                assert!(s.control_points.is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(s.control_points.len(), FIT.len() + 2, "{case}");
+            // The curve is at each fit point at that point's knot.
+            let (first, last) = (s.knots[3], s.knots[s.knots.len() - 4]);
+            for (i, p) in want.iter().enumerate() {
+                let got = de_boor(&s, (s.knots[3 + i] - first) / (last - first));
+                assert!(
+                    (got[0] - p.x).abs() <= within && (got[1] - p.y).abs() <= within,
+                    "{case} {i}: {got:?} {p:?}"
+                );
+            }
+        }
+    }
+}

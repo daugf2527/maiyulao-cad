@@ -563,6 +563,13 @@ fn vertex_handle(doc: &mut CadDocument) -> Handle {
 
 fn heavy(doc: &mut CadDocument, p: &mut Polyline2D, req: &Request) -> Result<Outcome, CadError> {
     check_2d(p, req)?;
+    // Vertices without any width of their own are drawn with the default widths of the
+    // polyline, as a DWG stores them. The edit works on the widths that are drawn.
+    let defaults = [p.start_width, p.end_width];
+    let inherits = p
+        .vertices
+        .iter()
+        .all(|v| [v.start_width, v.end_width] == [0.0; 2]);
     let verts = p
         .vertices
         .iter()
@@ -572,7 +579,11 @@ fn heavy(doc: &mut CadDocument, p: &mut Polyline2D, req: &Request) -> Result<Out
             entry: None,
             at: [v.location.x, v.location.y],
             bulge: v.bulge,
-            width: [v.start_width, v.end_width],
+            width: if inherits {
+                defaults
+            } else {
+                [v.start_width, v.end_width]
+            },
         })
         .collect();
     let mut outline = Outline {
@@ -609,14 +620,9 @@ fn heavy(doc: &mut CadDocument, p: &mut Polyline2D, req: &Request) -> Result<Out
         })
         .collect();
     p.flags.set_closed(outline.closed);
-    // A DXF keeps the default widths only while every vertex has them; a DWG never returns them.
-    let defaults = [p.start_width, p.end_width];
-    if p.vertices
-        .iter()
-        .any(|v| [v.start_width, v.end_width] != defaults)
-    {
-        [p.start_width, p.end_width] = [0.0; 2];
-    }
+    // Each vertex now states the width it is drawn with, so no default is left to take. A file
+    // is read with none once a vertex has a width, and writing back checks that.
+    [p.start_width, p.end_width] = [0.0; 2];
     if let Some(on) = req.plinegen {
         let bits = p.flags.bits() & !PLINEGEN | if on { PLINEGEN } else { 0 };
         p.flags = acadrust::entities::PolylineFlags::from_bits(bits);

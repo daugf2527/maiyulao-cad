@@ -1112,3 +1112,291 @@ fn a_vertex_moved_onto_its_neighbour_up_to_round_off_is_refused_at_any_size_and_
         );
     }
 }
+
+/// The width each segment of a 2D POLYLINE is drawn with: a vertex with no width of its own has
+/// the default width of the polyline.
+fn drawn_widths(p: &Polyline2D) -> Vec<[f64; 2]> {
+    let or = |w: f64, default: f64| if w == 0. { default } else { w };
+    p.vertices
+        .iter()
+        .map(|v| {
+            [
+                or(v.start_width, p.start_width),
+                or(v.end_width, p.end_width),
+            ]
+        })
+        .collect()
+}
+
+#[test]
+fn widths_a_2d_polyline_takes_from_its_default_survive_an_edit() {
+    // A DXF vertex without a width gets the default when it is read, so only a DWG holds them so.
+    for format in FORMATS.into_iter().filter(|f| f.0 == "dwg") {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = CadDocument::new();
+        let h = heavy_path(&mut doc);
+        if let Some(EntityType::Polyline2D(p)) = doc.get_entity_mut(h) {
+            [p.start_width, p.end_width] = [2., 6.];
+            for v in &mut p.vertices {
+                [v.start_width, v.end_width] = [0.; 2];
+            }
+        }
+        let src = save(dir.path(), doc, format);
+        assert_eq!(drawn_widths(&heavy(&read(&src), h))[..3], [[2., 6.]; 3]);
+        let widths = |name: &str, fields: Value| {
+            let (out, _) = edit(&src, name, json!([set(h, fields)]));
+            drawn_widths(&heavy(&read(&out), h))
+        };
+        let moved = widths(
+            "moved",
+            json!({"vertex_edits": [{"index": 3, "move": [250, 120]}]}),
+        );
+        assert_eq!(moved[..3], [[2., 6.]; 3], "{format:?}");
+        // Each segment runs the other way, so its taper does too.
+        let reversed = widths("reversed", json!({"reverse": true}));
+        assert_eq!(reversed[..3], [[6., 2.]; 3], "{format:?}");
+        // One segment gets a width of its own, the others keep theirs.
+        let one = widths(
+            "one",
+            json!({"vertex_edits": [{"index": 1, "width": [1, 3]}]}),
+        );
+        assert_eq!(one[..3], [[2., 6.], [1., 3.], [2., 6.]], "{format:?}");
+        // Half way along a tapered segment the width is half way too.
+        let split = widths(
+            "split",
+            json!({"vertex_edits": [{"index": 1, "insert": [50, 0]}]}),
+        );
+        assert_eq!(split[..3], [[2., 4.], [4., 6.], [2., 6.]], "{format:?}");
+        let none = widths("none", json!({"constant_width": 0}));
+        assert_eq!(none, [[0., 0.]; 4], "{format:?}");
+    }
+}
+
+/// Points along what a polyline draws, with the width at each: `[x, y, width]`, five to a
+/// segment, from its own arc formula. `rows` are `[x, y, bulge, start, end]`.
+fn outline(rows: &[[f64; 5]], closed: bool) -> Vec<[f64; 3]> {
+    let segments = rows.len() - usize::from(!closed);
+    let mut samples = Vec::new();
+    for i in 0..segments {
+        let [x, y, bulge, start, end] = rows[i];
+        let [nx, ny, ..] = rows[(i + 1) % rows.len()];
+        let (cx, cy) = (nx - x, ny - y);
+        for k in 0..=4 {
+            let t = f64::from(k) / 4.;
+            // From the start of the segment, so that a far place does not lose digits.
+            let (dx, dy) = if bulge == 0. {
+                (cx * t, cy * t)
+            } else {
+                // The centre lies left of the chord for a bulge under 1 that turns left.
+                let side = (1. - bulge * bulge) / (4. * bulge);
+                let (ox, oy) = (cx / 2. - cy * side, cy / 2. + cx * side);
+                let (sin, cos) = (4. * bulge.atan() * t).sin_cos();
+                (ox - ox * cos + oy * sin, oy - ox * sin - oy * cos)
+            };
+            samples.push([x + dx, y + dy, start + (end - start) * t]);
+        }
+    }
+    samples
+}
+
+#[track_caller]
+fn same_outline(a: &[[f64; 3]], b: &[[f64; 3]], within: f64) {
+    assert_eq!(a.len(), b.len());
+    for (p, q) in a.iter().zip(b) {
+        assert!(
+            p.iter().zip(q).all(|(x, y)| (x - y).abs() <= within),
+            "{p:?} != {q:?}"
+        );
+    }
+}
+
+/// Five vertices whose segments all differ: tapers both ways and arcs both ways, one a half
+/// circle. The last one starts a segment only when closed.
+const SHAPED: [[f64; 5]; 5] = [
+    [0., 0., 0.5, 1., 7.],
+    [100., 0., -0.3, 9., 2.],
+    [100., 100., 1., 3., 5.],
+    [200., 100., 0., 8., 4.],
+    [200., 200., -0.2, 6., 10.],
+];
+
+/// `SHAPED` at a scale and a place; an open polyline holds nothing on its last vertex.
+fn shaped(closed: bool, (scale, offset): (f64, f64)) -> Vec<[f64; 5]> {
+    let mut rows = SHAPED.map(|[x, y, bulge, start, end]| {
+        let [x, y] = at([x, y], (scale, offset));
+        [x, y, bulge, start * scale, end * scale]
+    });
+    if !closed {
+        rows[4][2..].copy_from_slice(&[0.; 3]);
+    }
+    rows.to_vec()
+}
+
+/// The same rows as an LWPOLYLINE or as a 2D POLYLINE.
+fn shaped_entity(doc: &mut CadDocument, rows: &[[f64; 5]], closed: bool, two_d: bool) -> Handle {
+    if !two_d {
+        let points = rows.iter().map(|r| Vector2::new(r[0], r[1])).collect();
+        let mut p = LwPolyline::from_points(points);
+        for (v, r) in p.vertices.iter_mut().zip(rows) {
+            [v.bulge, v.start_width, v.end_width] = [r[2], r[3], r[4]];
+        }
+        p.is_closed = closed;
+        return doc.add_entity(EntityType::LwPolyline(p)).unwrap();
+    }
+    let mut p = Polyline2D::new();
+    for r in rows {
+        let mut v = Vertex2D::new(Vector3::new(r[0], r[1], 0.));
+        [v.bulge, v.start_width, v.end_width] = [r[2], r[3], r[4]];
+        v.handle = doc.allocate_handle();
+        p.vertices.push(v);
+    }
+    p.seqend_handle = Some(doc.allocate_handle());
+    p.flags.set_closed(closed);
+    doc.add_entity(EntityType::Polyline2D(p)).unwrap()
+}
+
+fn read_rows(doc: &CadDocument, h: Handle, two_d: bool) -> Vec<[f64; 5]> {
+    if two_d {
+        heavy_rows(&heavy(doc, h))
+    } else {
+        rows(&light(doc, h))
+    }
+}
+
+#[test]
+fn reverse_turns_round_the_bulges_and_tapered_widths_of_every_segment() {
+    // At unit size and place, and small and far: the numbers in the file are exact either way.
+    for extreme in [(1., 0.)].into_iter().chain(FAR) {
+        let within = 8. * ulp(extreme.1 + 200. * extreme.0);
+        for format in FORMATS {
+            for (closed, two_d) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{format:?} {extreme:?} closed={closed} 2d={two_d}");
+                let source = shaped(closed, extreme);
+                let mut doc = CadDocument::new();
+                let h = shaped_entity(&mut doc, &source, closed, two_d);
+                let dir = tempfile::tempdir().unwrap();
+                let src = save(dir.path(), doc, format);
+                assert_eq!(read_rows(&read(&src), h, two_d), source, "{case}");
+                let (out, _) = edit(&src, "reversed", json!([set(h, json!({"reverse": true}))]));
+                let got = read_rows(&read(&out), h, two_d);
+                // Vertex k is old vertex n-1-k; its segment is old segment n-2-k backwards.
+                let n = source.len();
+                let want: Vec<[f64; 5]> = (0..n)
+                    .map(|k| {
+                        let [x, y, ..] = source[n - 1 - k];
+                        let [_, _, bulge, start, end] = source[(2 * n - 2 - k) % n];
+                        let bulge = if bulge == 0. { 0. } else { -bulge };
+                        [x, y, bulge, end, start]
+                    })
+                    .collect();
+                assert_eq!(got, want, "{case}");
+                // What is drawn is the same, sampled from the other end. The segments of a
+                // closed polyline start one segment later: the closing one now comes last.
+                let mut backwards = outline(&source, closed);
+                backwards.reverse();
+                if closed {
+                    backwards.rotate_left(5);
+                }
+                same_outline(
+                    &outline(&got, closed),
+                    &backwards,
+                    within.max(1e-9 * extreme.0),
+                );
+                let (back, _) = edit(&out, "back", json!([set(h, json!({"reverse": true}))]));
+                assert_eq!(read_rows(&read(&back), h, two_d), source, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_small_polyline_far_from_the_origin_reads_back_as_edited() {
+    for extreme in FAR {
+        let (scale, offset) = extreme;
+        // The taper of a split segment follows the lengths of its parts, which are known to
+        // a unit in the last place of the coordinates.
+        let width_within = 10. * scale * 4. * ulp(offset) / (100. * scale);
+        for format in FORMATS {
+            for two_d in [false, true] {
+                let case = format!("{format:?} {extreme:?} 2d={two_d}");
+                let source = shaped(false, extreme);
+                let mut doc = CadDocument::new();
+                let h = shaped_entity(&mut doc, &source, false, two_d);
+                let dir = tempfile::tempdir().unwrap();
+                let src = save(dir.path(), doc, format);
+                let to = at([250., 220.], extreme);
+                let new = at([220., 150.], extreme);
+                let (out, _) = edit(
+                    &src,
+                    "edited",
+                    json!([set(
+                        h,
+                        json!({"vertex_edits": [
+                            {"index": 4, "move": to}, {"index": 0, "remove": true},
+                            {"index": 4, "insert": new}]})
+                    )]),
+                );
+                let got = read_rows(&read(&out), h, two_d);
+                // The new vertex divides the straight segment from (200,100) to (250,220),
+                // which tapers from 8 to 4: its parts are sqrt(2900) and sqrt(5800) long.
+                let first = 2900.0_f64.sqrt();
+                let middle = (8. - 4. * first / (first + 5800.0_f64.sqrt())) * scale;
+                assert_eq!(got.len(), 5, "{case}");
+                // Coordinates and the values given are exact; only the divided width is computed.
+                assert_eq!(got[..2], source[1..3], "{case}");
+                assert_eq!(got[2][..4], source[3][..4], "{case}");
+                assert_eq!(got[3][..2], new, "{case}");
+                assert_eq!(got[3][4], source[3][4], "{case}");
+                assert_eq!(got[4][..2], to, "{case}");
+                for w in [got[2][4], got[3][3]] {
+                    assert!((w - middle).abs() <= width_within, "{case} {w} {middle}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn places_within_round_off_are_one_on_a_small_polyline_far_from_the_origin() {
+    for extreme in FAR {
+        for format in FORMATS {
+            let case = format!("{format:?} {extreme:?}");
+            // 3 gaps between coordinates are round-off; 256 are more than the 128 it can be.
+            for (gaps, one_place) in [(3, true), (256, false)] {
+                let dir = tempfile::tempdir().unwrap();
+                let p = back_to_start(extreme, |x| ulps(x, gaps));
+                let (doc, h) = one(EntityType::LwPolyline(p));
+                let src = save(dir.path(), doc, format);
+                let before = light(&read(&src), h);
+                let (out, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+                assert_eq!(
+                    report["changes"][0]["removed_closing_vertex"] == true,
+                    one_place,
+                    "{case} {gaps} {report}"
+                );
+                let kept = if one_place { 3 } else { 4 };
+                assert_eq!(
+                    rows(&light(&read(&out), h)),
+                    rows(&before)[..kept],
+                    "{case}"
+                );
+                // Vertex 2 moved next to vertex 1.
+                let [x, y] = at([110., 10.], extreme);
+                let onto = json!([set(
+                    h,
+                    json!({"vertex_edits": [{"index": 2, "move": [ulps(x, gaps), y]}]})
+                )]);
+                if one_place {
+                    refused(&src, onto, "zero length");
+                } else {
+                    let (out, _) = edit(&src, "near", onto);
+                    assert_eq!(
+                        light(&read(&out), h).vertices[2].location,
+                        Vector2::new(ulps(x, gaps), y),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+}
