@@ -209,3 +209,29 @@ fn field_totals_are_replayed_as_display_text_and_reported_as_lossy() {
     assert_eq!(values(&tables(&again)), values(&original));
     assert!(again["loss_report"]["skipped_by_type"]["Table(formula_as_value)"].is_null());
 }
+
+#[test]
+fn table_replay_preserves_literal_braces_and_paragraph_markers() {
+    use acadrust::{entities::TableBuilder, CadDocument, DxfWriter, EntityType};
+
+    let ws = hermetic_tempdir();
+    let table = TableBuilder::new(1, 4)
+        .column_width(50.0)
+        .row_height(10.0)
+        .cell_text(0, 0, r"A\{B\}C")
+        .cell_text(0, 1, r"A\\PB")
+        .cell_text(0, 2, r"A\PB")
+        .build();
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
+    DxfWriter::new(&doc).write_to_file(ws.path().join("source.dxf")).unwrap();
+
+    let dec = decompile(ws.path(), "source.dxf");
+    let expected = json!([["A{B}C", r"A\PB", "A B", ""]]);
+    assert_eq!(tables(&dec)[0]["cells"], expected);
+    let code = dec["code"].as_str().unwrap();
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(tables(&again)[0]["cells"], expected);
+    assert_eq!(again["loss_report"]["lossy"], false);
+}

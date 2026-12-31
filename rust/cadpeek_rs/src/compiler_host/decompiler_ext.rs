@@ -463,10 +463,36 @@ fn table_is_upright(tb: &acadrust::entities::Table) -> bool {
 fn sanitize_table_cell(raw: &str) -> Result<String, &'static str> {
     let normalized = raw.replace('\r', "").replace('\n', " ").replace('\t', " ");
     let cleaned: String = normalized.chars().filter(|c| !c.is_control()).collect();
-    if cleaned.encode_utf16().count() > 255 {
+    check_table_cell_length(&cleaned)?;
+    Ok(cleaned)
+}
+
+fn check_table_cell_length(text: &str) -> Result<(), &'static str> {
+    if text.encode_utf16().count() > 255 {
         return Err("Table(cell_too_long)");
     }
-    Ok(cleaned)
+    Ok(())
+}
+
+// d.table stores raw MTEXT. Quote literal markup only in the replay script,
+// after the JSON record has captured the visible values.
+fn escape_table_cells(cells: &mut [Vec<String>]) -> Result<(), &'static str> {
+    for text in cells.iter_mut().flatten() {
+        if text.contains(['\\', '{', '}']) {
+            *text = crate::drawing::escape_mtext_literal(text);
+            check_table_cell_length(text)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn table_replay_checks_the_encoded_utf16_length() {
+    let mut cells = [vec![format!("{}X", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut cells), Ok(()));
+    assert_eq!(cells[0][0].encode_utf16().count(), 255);
+    let mut long = [vec![format!("{}😀", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut long), Err("Table(cell_too_long)"));
 }
 
 /// A JSON options object written as a JS literal, followed by `stroke`.
@@ -844,7 +870,7 @@ pub(super) fn try_emit_extended(
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
             }
-            let cells = table_cells(doc, tb, &mut losses)?;
+            let mut cells = table_cells(doc, tb, &mut losses)?;
             // `d.table` replays exact per-column widths and per-row heights; any size it cannot
             // take (zero, negative, non-finite) is reported instead of being clamped (#1183).
             let widths: Vec<f64> = tb.columns.iter().map(|c| c.width).collect();
@@ -863,7 +889,6 @@ pub(super) fn try_emit_extended(
             };
             let at = [tb.insertion_point.x, tb.insertion_point.y];
             let at_js = fmt_pt(at[0], at[1]).ok_or("Table(invalid)")?;
-            let cells_json = json!(cells);
             let mut opts = json!({
                 "layer": safe_layer,
                 "column_widths": widths,
@@ -875,10 +900,12 @@ pub(super) fn try_emit_extended(
                 "type": "table",
                 "layer": raw_layer,
                 "at": at,
-                "cells": cells_json,
+                "cells": cells,
                 "column_widths": widths,
             });
             rec[height_key] = height_value;
+            escape_table_cells(&mut cells)?;
+            let cells_json = json!(cells);
             Some((
                 rec,
                 format!("{receiver}.table({at_js}, {cells_json}, {});", js_opts(&opts, style.stroke)),
