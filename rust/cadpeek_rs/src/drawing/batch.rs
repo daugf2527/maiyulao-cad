@@ -144,7 +144,7 @@ fn take_id(item: &mut Value) -> Result<Option<String>, String> {
         .map(|id| {
             let id = id
                 .as_str()
-                .filter(|s| entities::valid_name(s))
+                .filter(|s| entities::valid_label(s))
                 .ok_or("invalid id")?;
             Ok(id.to_owned())
         })
@@ -286,7 +286,7 @@ impl Batch {
         self.space
     }
     pub fn bind(&mut self, id: &str, h: Handle) -> Result<(), String> {
-        if !entities::valid_name(id)
+        if !entities::valid_label(id)
             || self.groups.contains_key(id)
             || self.aliases.insert(id.to_owned(), h).is_some()
         {
@@ -307,7 +307,7 @@ impl Batch {
             return Ok(vec![id.to_owned()]);
         }
         if members.is_empty()
-            || !entities::valid_name(id)
+            || !entities::valid_label(id)
             || self.aliases.contains_key(id)
             || self.groups.contains_key(id)
         {

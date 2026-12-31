@@ -261,7 +261,7 @@ pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Pa
 
     let mut cleaned = String::with_capacity(raw.len());
     for ch in raw.chars() {
-        if ch.is_control() || r#"<>/\":;?*|,=`"#.contains(ch) {
+        if crate::writeback::spec_audit::is_illegal_symbol_char(ch) {
             cleaned.push('_');
         } else {
             cleaned.push(ch);

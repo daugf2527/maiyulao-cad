@@ -4854,4 +4854,60 @@ return dec;
         assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn decompiler_sanitizes_names_with_the_spec_audit_charset_1300() {
+        use crate::writeback::spec_audit::{audit_dxf_spec, ILLEGAL_SYMBOL_CHARS};
+        let mut used = std::collections::HashSet::new();
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\u{1}']) {
+            let got = decompiler::sanitize_cad_name(&format!("A{c}B"), &mut used, "LAYER");
+            assert!(got == "A_B" || got.starts_with("A_B_"), "{c:?} -> {got:?}");
+            assert!(crate::drawing::valid_name(&got), "{got:?} must replay");
+        }
+        let mut used = std::collections::HashSet::new();
+        assert_eq!(decompiler::sanitize_cad_name("Owner's", &mut used, "LAYER"), "Owner_s");
+        // A sanitized name that collides with an existing one is still deduplicated.
+        assert_eq!(decompiler::sanitize_cad_name("owner_s", &mut used, "LAYER"), "owner_s_2");
+        assert_eq!(decompiler::sanitize_cad_name("A,B", &mut used, "BLK"), "A_B");
+        assert_eq!(decompiler::sanitize_cad_name("A'B", &mut used, "BLK"), "A_B_2");
+        assert_eq!(decompiler::sanitize_cad_name(",'", &mut used, "BLK"), "__");
+        // Legal extended names are kept as they are.
+        for keep in ["云 墙-1", "A-WALL 2", "$PLAN_01", "#1 (B)"] {
+            assert_eq!(decompiler::sanitize_cad_name(keep, &mut used, "LAYER"), keep);
+        }
+        let mut doc = acadrust::CadDocument::with_version(acadrust::DxfVersion::AC1032);
+        let mut used = std::collections::HashSet::new();
+        for raw in ["Owner's", "A,B", "云 墙-1", "$X#1"] {
+            let mut layer = acadrust::tables::Layer::new(decompiler::sanitize_cad_name(raw, &mut used, "LAYER"));
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).expect("add layer");
+        }
+        let symbol: Vec<_> = audit_dxf_spec(&doc)
+            .findings
+            .into_iter()
+            .filter(|f| f.code.starts_with("symbol_name"))
+            .collect();
+        assert!(symbol.is_empty(), "{symbol:?}");
+    }
+
+    #[test]
+    fn decompiler_drops_linetypes_whose_name_spec_audit_rejects_1300() {
+        let mut doc = acadrust::CadDocument::new();
+        for name in ["DASH'1", "DASH,2", "虚线 3"] {
+            let mut lt = acadrust::tables::LineType::new(name);
+            lt.add_element(acadrust::tables::LineTypeElement { length: 1.0, complex: None });
+            lt.add_element(acadrust::tables::LineTypeElement { length: -0.5, complex: None });
+            doc.line_types.add(lt).expect("add linetype");
+        }
+        let mut defs = Vec::new();
+        let mut lost = 0usize;
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "DASH'1", &mut defs, &mut lost), "");
+        assert_eq!(decompiler::layer_linetype_opt(&doc, "DASH,2", &mut defs, &mut lost), "");
+        assert_eq!(lost, 2, "a linetype cad.Drawing would refuse is counted as lost");
+        assert_eq!(
+            decompiler::layer_linetype_opt(&doc, "虚线 3", &mut defs, &mut lost),
+            r#", linetype: "虚线 3""#
+        );
+        assert_eq!(lost, 2);
+    }
 }

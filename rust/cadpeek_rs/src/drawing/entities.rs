@@ -277,11 +277,29 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
         .replace('\n', "\\P"))
 }
 
+/// Name of a symbol-table record (LAYER, LTYPE, STYLE, DIMSTYLE, BLOCK_RECORD)
+/// the Drawing creates: the extended-name rules `spec_audit` checks on the
+/// saved file, so a Drawing can never write a name its own audit rejects (#1300).
 pub(crate) fn valid_name(name: &str) -> bool {
+    use crate::writeback::spec_audit::{is_illegal_symbol_char, SYMBOL_LEN_EXTNAMES};
+    !name.is_empty()
+        && name.trim() == name
+        && name.encode_utf16().count() <= SYMBOL_LEN_EXTNAMES
+        && !name.contains(is_illegal_symbol_char)
+}
+
+/// Characters refused in a Drawing label that is not a symbol-table record name.
+const LABEL_FORBIDDEN_CHARS: &str = r#"<>/\":;?*|,=`"#;
+
+/// A label that names no symbol-table record (ATTDEF tag, batch `id`, parameter
+/// name, sheet name, plot-style file, a reference to an existing block). The DXF
+/// symbol-name rules do not cover these, so they keep their historical set and
+/// still accept an apostrophe.
+pub(crate) fn valid_label(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
         && name.encode_utf16().count() <= 255
-        && !name.contains(|c: char| c.is_control() || r#"<>/\":;?*|,=`"#.contains(c))
+        && !name.contains(|c: char| c.is_control() || LABEL_FORBIDDEN_CHARS.contains(c))
 }
 
 pub(super) fn block_record(
@@ -514,7 +532,7 @@ pub(super) fn add_item(
             style,
         } => {
             let in_block = owner.is_some_and(|h| !super::layout_space::is_layout(doc, h));
-            if !in_block || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+            if !in_block || !valid_label(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());
@@ -539,7 +557,7 @@ pub(super) fn add_item(
             scale_x,
             scale_y,
         } => {
-            if !valid_name(&block) {
+            if !valid_label(&block) {
                 return Err(format!("invalid block {block}"));
             }
             if scale.is_some() && (scale_x.is_some() || scale_y.is_some()) {
@@ -789,5 +807,75 @@ impl MtextLayout {
             m.line_spacing_factor = f;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod symbol_name_tests {
+    use super::{valid_label, valid_name};
+    use crate::writeback::spec_audit::{audit_dxf_spec, ILLEGAL_SYMBOL_CHARS, SYMBOL_LEN_EXTNAMES};
+    use acadrust::tables::{BlockRecord, Layer};
+    use acadrust::{CadDocument, DxfVersion};
+
+    fn symbol_findings(name: &str) -> Vec<String> {
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).expect("add layer");
+        let mut block = BlockRecord::new(name);
+        block.handle = doc.allocate_handle();
+        doc.block_records.add(block).expect("add block record");
+        audit_dxf_spec(&doc)
+            .findings
+            .into_iter()
+            .filter(|f| f.code.starts_with("symbol_name"))
+            .map(|f| f.message)
+            .collect()
+    }
+
+    #[test]
+    fn valid_name_rejects_every_char_spec_audit_rejects_1300() {
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\u{0}', '\u{1f}', '\u{7f}', '\n']) {
+            let name = format!("A{c}B");
+            assert!(!valid_name(&name), "{name:?} must be refused");
+            assert!(!symbol_findings(&name).is_empty(), "spec_audit must also refuse {name:?}");
+        }
+        assert!(!valid_name("Owner's"));
+        assert!(!valid_name("A,B"));
+    }
+
+    #[test]
+    fn valid_name_keeps_legal_extended_names_and_audit_agrees_1300() {
+        for keep in ["云 墙-1", "A-WALL 2", "$PLAN_01", "#1 (B)", "Café-€", "a.b~c!@%^&()[]{}+"] {
+            assert!(valid_name(keep), "{keep:?} must stay legal");
+            assert_eq!(symbol_findings(keep), Vec::<String>::new(), "{keep:?}");
+        }
+        for bad in ["", " A", "A ", "\tA"] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn valid_name_length_limit_is_spec_audit_utf16_limit_1300() {
+        let exact = "云".repeat(SYMBOL_LEN_EXTNAMES);
+        assert!(valid_name(&exact));
+        assert_eq!(symbol_findings(&exact), Vec::<String>::new());
+        assert!(!valid_name(&"云".repeat(SYMBOL_LEN_EXTNAMES + 1)));
+        // An astral character is two UTF-16 code units.
+        let astral_ok = "\u{1F600}".repeat(SYMBOL_LEN_EXTNAMES / 2);
+        assert!(valid_name(&astral_ok));
+        assert!(!valid_name(&format!("{astral_ok}\u{1F600}")));
+    }
+
+    #[test]
+    fn valid_label_keeps_historical_set_for_non_symbol_labels_1300() {
+        // ATTDEF tags, batch ids, parameter and sheet names are no symbol records:
+        // an apostrophe stays accepted there, the rest of the old set still refused.
+        assert!(valid_label("OWNER'S"));
+        assert!(valid_label("云 墙-1"));
+        for c in r#"<>/\":;?*|,=`"#.chars().chain(['\u{0}', '\n']) {
+            assert!(!valid_label(&format!("A{c}B")), "{c:?}");
+        }
+        assert!(!valid_label("") && !valid_label(" A") && !valid_label(&"a".repeat(256)));
     }
 }

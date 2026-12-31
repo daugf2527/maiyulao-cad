@@ -380,15 +380,14 @@ pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn is_forbidden_cad_char(c: char) -> bool {
-    c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
-}
-
+/// Map a source symbol name onto one `cad.Drawing` accepts and `spec_audit`
+/// passes: the illegal set is the single one `spec_audit` enforces (#1300).
 pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
+    use crate::writeback::spec_audit::is_illegal_symbol_char;
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if is_forbidden_cad_char(c) { '_' } else { c })
+        .map(|c| if is_illegal_symbol_char(c) { '_' } else { c })
         .collect();
     let mut base = if cleaned.is_empty() {
         fallback_prefix.to_owned()
@@ -1211,11 +1210,7 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
 /// rejects, or a pattern outside 1..12 plain lengths).
 fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let lt = doc.line_types.get(name)?;
-    let name_ok = !lt.name.is_empty()
-        && lt.name.trim() == lt.name
-        && lt.name.encode_utf16().count() <= 255
-        && !lt.name.contains(is_forbidden_cad_char);
-    if !name_ok
+    if !crate::drawing::valid_name(&lt.name)
         || !(1..=12).contains(&lt.elements.len())
         || lt.elements.iter().any(|e| e.complex.is_some())
         || lt.description.chars().any(char::is_control)
@@ -1641,7 +1636,7 @@ fn emit_attdef_in_block(
     let reject_block = ad.is_multiline
         || ad.normal != acadrust::types::Vector3::UNIT_Z
         || ad.insertion_point.z != 0.0
-        || !crate::drawing::valid_name(&ad.tag)
+        || !crate::drawing::valid_label(&ad.tag)
         || ad.tag.contains(char::is_whitespace)
         || !ad.height.is_finite()
         || ad.height <= 0.0
