@@ -16,7 +16,6 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use cad_plugin_api::DynamicBlockInstanceInfo;
 use cad_plugin_api::{RulePack, VerbKind};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -786,10 +785,14 @@ pub struct QueryFinalizeOpts<'a> {
 ///
 /// Always addresses [`SCENE_CACHE`] using the exact `(file, layout, auto_rotate)` key when
 /// querying a single layout so PaperSpace and ModelSpace enrichments never alias across layouts.
+///
+/// `dynamic_blocks` are not decided here: they describe the instance rows a response lists, so
+/// each caller derives them from its own rows with
+/// [`native_enablers_bridge::listed_dynamic_blocks`] (never by building another scene).
 pub fn finalize_query_context_and_enrich(
     extra_missing_shx_fonts: &[String],
     opts: &QueryFinalizeOpts<'_>,
-) -> Result<(Option<Vec<DynamicBlockInstanceInfo>>, ContextEnvelope), CadError> {
+) -> Result<ContextEnvelope, CadError> {
     let env_opts = EnvelopeFinalizeOpts {
         target_path: Path::new(opts.file),
         source_file: opts.source_file,
@@ -807,54 +810,24 @@ pub fn finalize_query_context_and_enrich(
         None
     };
     if let Some(qe) = cached_enrich {
-        let dyn_blocks =
-            (opts.instances && !qe.dynamic_blocks.is_empty()).then(|| qe.dynamic_blocks.clone());
-        let envelope = elicitation_eval::finalize_query_envelope_from_cache(
+        return Ok(elicitation_eval::finalize_query_envelope_from_cache(
             &qe,
             extra_missing_shx_fonts,
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
     if let Ok(cached) = load_cad_doc_cached(opts.file) {
-        let dyn_blocks = if opts.instances {
-            let db = query_layout_dynamic_blocks(&cached.doc, opts)?;
-            (!db.is_empty()).then_some(db)
-        } else {
-            None
-        };
         let mut signals =
             SceneSummarySignals::from_file_and_layout(Some(Path::new(opts.file)), Some(opts.layout));
         signals.missing_shx_fonts = extra_missing_shx_fonts.to_vec();
-        let envelope = elicitation_eval::finalize_context_and_envelope(
+        return Ok(elicitation_eval::finalize_context_and_envelope(
             Some(VerbKind::Query),
             Some(&cached.doc),
             Some(&signals),
             &env_opts,
-        )?;
-        return Ok((dyn_blocks, envelope));
+        )?);
     }
-    let envelope = elicitation_eval::finalize_context_only(&env_opts)?;
-    Ok((None, envelope))
-}
-
-/// Dynamic-block info for the INSERTs the queried layout scene(s) place, matching the
-/// `instances` rows (paper-sheet and nested placements included) for one layout or `all`.
-fn query_layout_dynamic_blocks(
-    doc: &acadrust::CadDocument,
-    opts: &QueryFinalizeOpts<'_>,
-) -> Result<Vec<DynamicBlockInstanceInfo>, CadError> {
-    let layouts = if opts.layout.eq_ignore_ascii_case("all") {
-        crate::list_target_layouts_for_all_file(opts.file)?
-    } else {
-        vec![opts.layout.to_owned()]
-    };
-    let mut handles = Vec::new();
-    for layout in &layouts {
-        let scene = crate::scene_ir::load_or_build_scene_with_rotate(opts.file, layout, opts.auto_rotate)?;
-        handles.extend(elicitation_eval::scene_host_insert_handles(&scene));
-    }
-    Ok(native_enablers_bridge::dynamic_blocks_for_handles(doc, handles))
+    Ok(elicitation_eval::finalize_context_only(&env_opts)?)
 }
 
 /// Parameters for [`finalize_measure_enrichments`] and [`finalize_measure_value`].
@@ -1619,7 +1592,7 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
         if opts.include_blocks {
             res.blocks = query::instance_blocks(opts.path, &res.instances);
         }
-        let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+        let envelope = finalize_query_context_and_enrich(
             &[],
             &QueryFinalizeOpts {
                 file: opts.path,
@@ -1631,12 +1604,15 @@ fn pyo3_query_rows_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
                 save_context: false,
             },
         )?;
-        res.dynamic_blocks = dyn_blocks;
+        res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+            opts.path,
+            res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+        );
         return pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope);
     }
 
     let page = query.entities(opts.include_points, opts.include_occluded)?;
-    let (_dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &page.missing_shx_fonts,
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1679,7 +1655,7 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
         opts.offset,
         opts.limit,
     )?;
-    let (dyn_blocks, envelope) = finalize_query_context_and_enrich(
+    let envelope = finalize_query_context_and_enrich(
         &[],
         &QueryFinalizeOpts {
             file: opts.path,
@@ -1691,7 +1667,10 @@ pub fn pyo3_block_instances_json(opts: &Pyo3BlockInstancesOpts<'_>) -> Result<St
             save_context: false,
         },
     )?;
-    res.dynamic_blocks = dyn_blocks;
+    res.dynamic_blocks = native_enablers_bridge::listed_dynamic_blocks(
+        opts.path,
+        res.instances.iter().map(|r| (r.source_document_id, r.handle)),
+    );
     pyo3_agent_json(res.snapshot_version.as_deref(), &res, &envelope)
 }
 

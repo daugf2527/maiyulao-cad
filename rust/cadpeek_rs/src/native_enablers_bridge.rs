@@ -73,6 +73,22 @@ pub fn dynamic_blocks_for_handles(
     dynamic_placements(doc, handles).into_iter().map(|(info, _)| info).collect()
 }
 
+/// `dynamic_blocks` for the instance rows a response lists, given as
+/// `(source_document_id, insert handle)`: each dynamic INSERT of the host drawing once, in row
+/// order, and `None` when no listed row is dynamic. Rows of an external reference
+/// (`source_document_id != 0`) belong to another drawing. Reads only the cached drawing and never
+/// builds a scene, so it is bounded by the page it describes (filters and `--offset`/`--limit`
+/// included) and stays within the working-set budget that page was planned under.
+pub fn listed_dynamic_blocks(
+    file: &str,
+    rows: impl IntoIterator<Item = (usize, u64)>,
+) -> Option<Vec<DynamicBlockInstanceInfo>> {
+    let cached = crate::load_cad_doc_cached(file).ok()?;
+    let host = rows.into_iter().filter(|&(document, _)| document == 0).map(|(_, handle)| handle);
+    let blocks = dynamic_blocks_for_handles(&cached.doc, host);
+    (!blocks.is_empty()).then_some(blocks)
+}
+
 /// BOM variants over the placements a response already counted (e.g. `measure`'s
 /// `by_block`), counting every placement.
 pub fn dynamic_bom_variants_for_handles(

@@ -98,8 +98,72 @@ def test_query_instances_dynamic_blocks_follow_the_paper_layout():
     assert len({d["insert_handle"] for d in dynamic}) == len(dynamic)
 
 
+def host_handles(rows):
+    return {row["handle_hex"] for row in rows if row["source_document_id"] == 0}
+
+
+def dynamic_handles(res):
+    handles = [d["insert_handle"] for d in res.get("dynamic_blocks") or []]
+    assert len(handles) == len(set(handles)), "each INSERT is described once"
+    return set(handles)
+
+
+@pytest.fixture(scope="module")
+def sheet_instances():
+    if not ANNO.exists():
+        pytest.skip("annotation fixture missing")
+    page = run("query", ANNO, "--instances", "--layout", SHEET, "--limit", "0")
+    assert dynamic_handles(page), "the sheet places dynamic Drawing Title blocks"
+    return page
+
+
+def test_query_instances_dynamic_blocks_describe_each_page(sheet_instances):
+    """`dynamic_blocks` describe exactly the rows of the page they ride on, so paging the
+    listing pages them too and every dynamic INSERT is reached exactly once."""
+    rows, everything = sheet_instances["instances"], dynamic_handles(sheet_instances)
+    seen = set()
+    for offset in range(0, len(rows), 2):
+        page = run("query", ANNO, "--instances", "--layout", SHEET, "--offset", offset, "--limit", 2)
+        assert [r["handle_hex"] for r in page["instances"]] == [
+            r["handle_hex"] for r in rows[offset:offset + 2]]
+        listed = dynamic_handles(page)
+        assert listed <= host_handles(page["instances"]), (offset, listed)
+        assert listed == everything & host_handles(page["instances"]), offset
+        seen |= listed
+    assert seen == everything
+
+
+def test_query_instances_block_filter_lists_no_foreign_dynamic_blocks(sheet_instances):
+    static = sorted({r["block_name"] for r in sheet_instances["instances"]
+                     if r["handle_hex"] not in dynamic_handles(sheet_instances)})
+    assert static, "the sheet also places static blocks"
+    page = run("query", ANNO, "--instances", "--layout", SHEET, "--block", static[0], "--limit", 0)
+    assert page["instances"] and all(r["block_name"] == static[0] for r in page["instances"])
+    assert "dynamic_blocks" not in page
+
+
+def test_query_all_layouts_dynamic_blocks_follow_the_merged_page(sheet_instances):
+    full = run("query", ANNO, "--instances", "--layout", "all", "--limit", "0")
+    assert dynamic_handles(sheet_instances) <= dynamic_handles(full)
+    assert dynamic_handles(full) <= host_handles(full["instances"])
+    page = run("query", ANNO, "--instances", "--layout", "all", "--limit", "2")
+    assert dynamic_handles(page) <= host_handles(page["instances"])
+    assert dynamic_handles(page) == dynamic_handles(full) & host_handles(page["instances"])
+
+
+def test_pyo3_query_instances_dynamic_blocks_follow_the_page(sheet_instances):
+    cadpeek = pytest.importorskip("cadpeek")
+    dynamic = [r["handle_hex"] in dynamic_handles(sheet_instances)
+               for r in sheet_instances["instances"]]
+    for offset in (dynamic.index(True), dynamic.index(False)):
+        page = cadpeek.query(ANNO, instances=True, layout=SHEET, offset=offset, limit=1)
+        page = json.loads(page) if isinstance(page, str) else page
+        assert dynamic_handles(page) == (
+            dynamic_handles(sheet_instances) & host_handles(page["instances"]))
+
+
 def test_inspect_dynamic_blocks_cover_paper_layouts():
-    res = run("inspect", ANNO)
+    res = run("inspect", ANNO)["inspect"]
     summary = res.get("dynamic_blocks")
     assert summary, "paper-space dynamic blocks must be reported"
     names = {v["canonical_block_name"] for v in summary["variants"]}
