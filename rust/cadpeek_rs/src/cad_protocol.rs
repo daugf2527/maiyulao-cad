@@ -592,19 +592,43 @@ pub fn is_valid_date_bnf(raw: &str) -> bool {
 /// conversion (`9'-0" [2743]`, `1-1/4"\P[33]`), a DIMPOST suffix
 /// (`9'-0" TYP [2743]`) or a note (`9'-0" [2743]\PTYP`, `9'-0" [2 PLACES]`).
 /// None of it changes the measured value, so the label is read by its longest
-/// leading run that ends at a foot or inch mark and that the shared imperial
-/// parser accepts whole. The trailing text is never classified, so a note is
-/// not mistaken for a conversion and a conversion need not look like a number;
-/// text that does not open with a feet-inches value (`2743 [9'-0"]`) is not
-/// read as one. The shared parser itself stays strict for its other callers.
+/// leading run that the shared imperial parser accepts whole. A run ends at a
+/// foot or inch mark, or where a word ends (whitespace, an opening `[`/`(` or
+/// an MTEXT `\` code), so an inch part written without its `"` (`9'-6 TYP`,
+/// `12'-6 1/2 TYP`) is read in full rather than cut back to the foot mark.
+/// Such an unmarked inch part must be a real inch component (below 12), so a
+/// bare number after a feet-only value (`9' 2743 TYP`) is not added to it.
+/// The trailing text is never classified, so a note is not mistaken for a
+/// conversion and a conversion need not look like a number; text that does
+/// not open with a feet-inches value (`2743 [9'-0"]`) is not read as one. The
+/// shared parser itself stays strict for its other callers.
 fn leading_imperial_inches(text: &str) -> Option<f64> {
+    const MARKS: [char; 4] = ['\'', '"', '′', '″'];
     let text = text.trim();
-    parse_imperial_feet_inches_to_inches(text).or_else(|| {
-        text.char_indices()
-            .filter(|&(_, c)| matches!(c, '\'' | '"' | '′' | '″'))
-            .map(|(i, c)| i + c.len_utf8())
-            .rev()
-            .find_map(|end| parse_imperial_feet_inches_to_inches(&text[..end]))
+    if let Some(v) = parse_imperial_feet_inches_to_inches(text) {
+        return Some(v);
+    }
+    let ends: Vec<usize> = text
+        .char_indices()
+        .filter_map(|(i, c)| {
+            if MARKS.contains(&c) {
+                Some(i + c.len_utf8())
+            } else if c.is_whitespace() || matches!(c, '[' | '(' | '\\') {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    ends.into_iter().rev().find_map(|end| {
+        let head = text[..end].trim_end();
+        let v = parse_imperial_feet_inches_to_inches(head)?;
+        if head.ends_with(MARKS) {
+            return Some(v);
+        }
+        let (feet, _) = head.split_once(['\'', '′'])?;
+        let feet_in = parse_imperial_feet_inches_to_inches(&format!("{feet}'"))?;
+        (v - feet_in < 12.0).then_some(v)
     })
 }
 
@@ -3694,6 +3718,32 @@ mod tests {
             (r#"12'-6 1/2" TYP"#, 150.5),
             (r#"9' 6" TYP [2896]"#, 114.0),
             (r#"9'-6" TYP 2""#, 114.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+        }
+        // An inch part written without its `"` is read in full, not cut back to
+        // the foot mark (9'-6 TYP must not read 108, 12'-6 1/2 TYP not 144).
+        for (shown, expected) in [
+            ("9'-6 TYP", 114.0),
+            ("12'-6 1/2 TYP", 150.5),
+            ("9'-6 [2896]", 114.0),
+            (r"9'-6\P[2896]", 114.0),
+            ("9'-6(2896)", 114.0),
+            ("9' 6 TYP", 114.0),
+            ("40'-3 TYP", 483.0),
+            ("9'-6 1/2 [2908]", 114.5),
+            ("Depth=9'-6 TYP", 114.0),
+        ] {
+            assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
+            let head = shown.trim_start_matches("Depth=");
+            assert_eq!(leading_imperial_inches(head), Some(expected), "{shown}");
+        }
+        // An unmarked number that cannot be an inch component (>= 12) is not
+        // added to a feet-only value.
+        for (shown, expected) in [
+            ("9' 2743 TYP", 108.0),
+            ("9'-12 TYP", 108.0),
+            ("9' [2743]", 108.0),
         ] {
             assert_eq!(parse_dim_physical_value(shown), Some(expected), "{shown}");
         }
