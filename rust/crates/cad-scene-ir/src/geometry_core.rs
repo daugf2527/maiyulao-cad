@@ -871,16 +871,17 @@ pub fn attrib_visual_corners_2d_with_font(
         Some(span) if span > h * 0.05 => span,
         _ => est_w,
     };
-    let align_x = match att.horizontal_alignment {
-        acadrust::entities::HorizontalAlignment::Center
-        | acadrust::entities::HorizontalAlignment::Middle => 0.5,
-        acadrust::entities::HorizontalAlignment::Right => 1.0,
-        _ => 0.0,
-    };
-    let align_y = match att.vertical_alignment {
+    let vertical = match att.vertical_alignment {
         acadrust::entities::VerticalAlignment::Top => 1.0,
         acadrust::entities::VerticalAlignment::Middle => 0.5,
         _ => 0.0,
+    };
+    // Middle (DXF 72 = 4) centers both axes even with the default vertical alignment.
+    let (align_x, align_y) = match att.horizontal_alignment {
+        acadrust::entities::HorizontalAlignment::Middle => (0.5, 0.5),
+        acadrust::entities::HorizontalAlignment::Center => (0.5, vertical),
+        acadrust::entities::HorizontalAlignment::Right => (1.0, vertical),
+        _ => (0.0, vertical),
     };
     let baseline = cad_kernel::ReadableTextBaseline::of_ocs(att.normal, att.rotation);
     Some(baseline.box_corners(attrib_anchor_xy(att), (align_x, align_y), (w, h)))
@@ -904,6 +905,7 @@ fn exact_insert_leaf_bbox_mat4(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
                 .then(|| world.transform_circle_bbox_xy(c.center, c.radius, c.normal))
@@ -1081,29 +1083,24 @@ pub fn estimated_bounds(bounds: Result<Option<(f64, f64, f64, f64)>, crate::CadE
     }
 }
 
+/// The four vertices of the Scene IR anchor, before any bounding rectangle
+/// is taken. Keep elevation until the parent INSERT has transformed the shape.
+pub(crate) fn shape_placeholder_points(
+    shp: &acadrust::entities::Shape,
+    world: &crate::transform::Mat4,
+) -> [[f64; 2]; 4] {
+    let r = (shp.size.abs() * 0.5).max(1e-12);
+    let p = shp.insertion_point;
+    [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]].map(|[dx, dy]| {
+        world.apply_ocs_xy(shp.normal, p.x + dx, p.y + dy, p.z).into()
+    })
+}
+
 fn shape_leaf_bbox_mat4(
     shp: &acadrust::entities::Shape,
     world: &crate::transform::Mat4,
 ) -> Option<(f64, f64, f64, f64)> {
-    let r = (shp.size.abs() * 0.5).max(1e-4);
-    let mut x0 = f64::INFINITY;
-    let mut y0 = f64::INFINITY;
-    let mut x1 = f64::NEG_INFINITY;
-    let mut y1 = f64::NEG_INFINITY;
-    for (dx, dy) in [(-r, -r), (r, -r), (r, r), (-r, r)] {
-        let (wx, wy) = world.apply_ocs_xy(
-            shp.normal,
-            shp.insertion_point.x + dx,
-            shp.insertion_point.y + dy,
-            shp.insertion_point.z,
-        );
-        x0 = x0.min(wx);
-        y0 = y0.min(wy);
-        x1 = x1.max(wx);
-        y1 = y1.max(wy);
-    }
-    let b = (x0, y0, x1, y1);
-    is_finite_box(b).then_some(b)
+    cad_kernel::geom2d::bbox_from_points(&shape_placeholder_points(shp, world)).map(Into::into)
 }
 
 /// Dimension-scale-aware variant of [`leaf_entity_bbox_mat4`] for custom proxy decoding.
@@ -1171,7 +1168,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
             let b = (x, y, x, y);
             is_finite_box(b).then_some(b)
         }
-        EntityType::Shape(shp) => shape_leaf_bbox_mat4(shp, world),
         EntityType::Wipeout(w) => {
             let verts = w.world_boundary_vertices();
             if verts.len() >= 3 {
@@ -3942,20 +3938,37 @@ mod attrib_fit_tests {
     }
 
     #[test]
+    fn middle_centers_the_height_but_center_keeps_the_baseline() {
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let ins = Vector3::new(10.0, 5.0, 0.0);
+        let ap = Vector3::new(3000.0, 1000.0, 0.0);
+        for (align, expected) in [(H::Middle, (950.0, 1050.0)), (H::Center, (1000.0, 1100.0))] {
+            let mut att = attrib(align, ins, ap, 1.0);
+            att.height = 100.0;
+            let [(_, bottom), _, (_, top), _] = attrib_visual_corners_2d(&att, &decode).expect("box");
+            assert!(close((bottom, top), expected), "{align:?}: {bottom}..{top}");
+        }
+    }
+
+    #[test]
     fn every_alignment_matches_text_under_a_mirrored_ocs() {
         let decode = crate::decode_ctx::DocDecodeCtx::default_western();
         let (ins, ap) = (Vector3::new(10.0, 5.0, 0.0), Vector3::new(40.0, 5.0, 0.0));
         let pairs = [
             (H::Left, TH::Left),
             (H::Center, TH::Center),
+            (H::Middle, TH::Middle),
             (H::Right, TH::Right),
             (H::Fit, TH::Fit),
             (H::Aligned, TH::Aligned),
         ];
+        let turn = std::f64::consts::FRAC_PI_3;
         for (i, (h, th)) in pairs.into_iter().enumerate() {
-            for nz in [1.0, -1.0] {
-                let att = attrib(h, ins, ap, nz);
+            for (nz, rotation) in [(1.0, 0.0), (-1.0, 0.0), (1.0, turn), (-1.0, turn)] {
+                let mut att = attrib(h, ins, ap, nz);
+                att.rotation = rotation;
                 let mut t = Text::new();
+                t.rotation = rotation;
                 t.value = att.value.clone();
                 t.height = att.height;
                 t.width_factor = 1.0;
