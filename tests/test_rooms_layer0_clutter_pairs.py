@@ -1,0 +1,183 @@
+"""#1316: layer-0 clutter beside single-line walls must not switch the plan to pair closure.
+
+On a plan without wall layers (everything on layer 0, as in a flattened or PDF-imported
+plan), Step 1 pairs any two parallel lines whose offset lies in the wall-thickness band. A
+smoke-detector stroke 150 mm from the outline, a radiator 100 mm off the wall, or the two
+long sides of a wardrobe outline used to form such a pair, and one pair switched the whole
+single-line plan to double-line closure: the 80 m2 hall of T3A-03 vanished with
+`degraded=false`. Pairs now count as double-line evidence only when both faces are mostly
+wall faces and the pairs join into a network that can enclose a room. Free-floating symbol
+strokes shorter than a doorway are no longer single-line walls, so they cannot be bridged
+into 2 m x 2 m ghost rooms. A plan that names a room but closes none is reported degraded.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import ezdxf
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+FIX03 = ROOT / "tests/fixtures/takeoff_bench/03_layer0_exploded_symbols.dxf"
+HALL = (0.0, 0.0, 10000.0, 8000.0)
+
+
+def _cad_bin() -> str:
+    env_bin = os.environ.get("MAIYULAO_CAD_BIN") or os.environ.get("CAD_BIN")
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    for rel in (
+        "rust/cadpeek_rs/target/debug/maiyulao-cad",
+        "rust/cadpeek_rs/target/release/maiyulao-cad",
+    ):
+        cand = ROOT / rel
+        if cand.exists():
+            return str(cand)
+    pytest.skip("maiyulao-cad binary not built")
+
+
+def _measure(path: Path) -> dict:
+    proc = subprocess.run(
+        [_cad_bin(), "measure", str(path), "--rooms", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out.get("ok"), proc.stdout[:800]
+    return out
+
+
+def _rooms_in(out: dict, box: tuple[float, float, float, float]) -> list[tuple[str | None, float]]:
+    """Rooms whose bounding box lies inside `box` (the hall), as (name, area_m2)."""
+    x0, y0, x1, y1 = box
+    rooms = []
+    for r in out["rooms"]:
+        bx0, by0, bx1, by1 = r["bbox"]
+        if bx0 >= x0 - 1 and by0 >= y0 - 1 and bx1 <= x1 + 1 and by1 <= y1 + 1:
+            rooms.append((r.get("name"), r["area_m2"]))
+    return rooms
+
+
+def _hall(tmp_path: Path, name: str, extra) -> Path:
+    """10 m x 8 m single-line hall, everything on layer 0."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    m.add_lwpolyline([(0, 0), (10000, 0), (10000, 8000), (0, 8000)], close=True, dxfattribs={"layer": "0"})
+    m.add_text("大厅", dxfattribs={"layer": "0", "height": 300}).set_placement((4600, 3900))
+    extra(m)
+    path = tmp_path / f"{name}.dxf"
+    doc.saveas(path)
+    return path
+
+
+def _rect(m, x: float, y: float, w: float, h: float) -> None:
+    m.add_lwpolyline([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], close=True, dxfattribs={"layer": "0"})
+
+
+def _smoke(m, cx: float, cy: float, r: float = 150.0) -> None:
+    m.add_circle((cx, cy), r, dxfattribs={"layer": "0"})
+    m.add_line((cx - r, cy), (cx + r, cy), dxfattribs={"layer": "0"})
+    m.add_line((cx, cy - r), (cx, cy + r), dxfattribs={"layer": "0"})
+
+
+def test_t3a03_layer0_hall_survives_wall_touching_symbols() -> None:
+    out = _measure(FIX03)
+    meta = out["rooms_meta"]
+    assert meta["wall_pairs_detected"] == 0, meta
+    inside = _rooms_in(out, HALL)
+    assert [n for n, _ in inside] == ["大厅"], inside
+    assert inside[0][1] == pytest.approx(80.0, rel=0.05), inside
+
+
+@pytest.mark.parametrize(
+    "name, extra",
+    [
+        ("radiator_100mm_off_wall", lambda m: _rect(m, 3000, 100, 1000, 80)),
+        ("smoke_touching_walls", lambda m: (_smoke(m, 150, 4000), _smoke(m, 5000, 7850))),
+        (
+            "six_floating_smoke_symbols",
+            lambda m: [_smoke(m, x, y) for x in (2000, 5000, 8000) for y in (2000, 6000)],
+        ),
+        ("large_floating_symbol", lambda m: _smoke(m, 2000, 2000, r=240)),
+    ],
+)
+def test_layer0_clutter_neither_empties_nor_splits_the_hall(tmp_path: Path, name: str, extra) -> None:
+    out = _measure(_hall(tmp_path, name, extra))
+    assert out["rooms_meta"]["wall_pairs_detected"] == 0, out["rooms_meta"]
+    assert [(n, a) for n, a in _rooms_in(out, HALL)] == [("大厅", 80.0)], out["rooms"]
+    assert not out["degraded"], out["degraded_reasons"]
+
+
+@pytest.mark.parametrize(
+    "name, extra, footprint_m2",
+    [
+        ("wardrobe_400_against_wall", lambda m: _rect(m, 0, 2000, 400, 2400), 0.96),
+        ("counter_450_in_corner", lambda m: _rect(m, 0, 0, 2400, 450), 1.08),
+    ],
+)
+def test_layer0_furniture_outline_against_wall_keeps_the_hall(
+    tmp_path: Path, name: str, extra, footprint_m2: float
+) -> None:
+    out = _measure(_hall(tmp_path, name, extra))
+    assert out["rooms_meta"]["wall_pairs_detected"] == 0, out["rooms_meta"]
+    halls = [a for n, a in _rooms_in(out, HALL) if n == "大厅"]
+    assert len(halls) == 1, out["rooms"]
+    # The outline closes against the wall, so the hall keeps everything but its footprint.
+    assert 80.0 - footprint_m2 - 0.01 <= halls[0] <= 80.0, out["rooms"]
+
+
+def test_layer0_double_line_plan_still_pairs_its_walls(tmp_path: Path) -> None:
+    """Counter-case: a real double-line plan exploded on layer 0 keeps pair closure."""
+    t, bay = 240.0, 3600.0
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    _rect(m, -t / 2, -t / 2, 2 * bay + t, bay + t)
+    for i, label in enumerate(("办公室", "会议室")):
+        _rect(m, i * bay + t / 2, t / 2, bay - t, bay - t)
+        m.add_text(label, dxfattribs={"layer": "0", "height": 250}).set_placement((i * bay + 1200, 1700))
+    path = tmp_path / "double_line_layer0.dxf"
+    doc.saveas(path)
+    out = _measure(path)
+    assert out["rooms_meta"]["wall_pairs_detected"] > 0, out["rooms_meta"]
+    got = sorted((r.get("name"), r["area_m2"]) for r in out["rooms"])
+    side = (bay - t) / 1000.0
+    assert [n for n, _ in got] == ["会议室", "办公室"], got
+    for _, area in got:
+        assert area == pytest.approx(side * side, abs=0.01), got
+
+
+def test_named_plan_that_closes_no_room_is_degraded(tmp_path: Path) -> None:
+    """An open single-line outline names a hall but encloses nothing: say so."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    m.add_lwpolyline([(0, 8000), (0, 0), (10000, 0), (10000, 8000)], dxfattribs={"layer": "0"})
+    m.add_text("大厅", dxfattribs={"layer": "0", "height": 300}).set_placement((4600, 3900))
+    path = tmp_path / "open_named.dxf"
+    doc.saveas(path)
+    out = _measure(path)
+    assert out["rooms_count"] == 0, out["rooms"]
+    assert out["degraded"], out
+    assert any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
+
+
+def test_unnamed_open_linework_stays_undegraded(tmp_path: Path) -> None:
+    """Counter-case: linework that names no room is not a failed plan."""
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    m.add_lwpolyline([(0, 8000), (0, 0), (10000, 0), (10000, 8000)], dxfattribs={"layer": "0"})
+    path = tmp_path / "open_unnamed.dxf"
+    doc.saveas(path)
+    out = _measure(path)
+    assert out["rooms_count"] == 0, out["rooms"]
+    assert not any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
