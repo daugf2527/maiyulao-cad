@@ -619,9 +619,48 @@ impl Default for WalkOptions {
 pub struct UnresolvedBlocks {
     pub count: usize,
     pub names: Vec<String>,
+    /// References per lowercase effective layer of the dangling INSERT, the layer a viewport's
+    /// `VPLAYER` freeze tests before the definition is looked up. A view that freezes the layer
+    /// never reaches these references (see [`Self::hidden_by`]). At most
+    /// [`Self::MAX_LAYERS`] layers are kept; references on further layers stay in `count` only
+    /// and are never treated as hidden.
+    pub layers: std::collections::BTreeMap<String, usize>,
 }
 
 impl UnresolvedBlocks {
+    /// Bound on [`Self::layers`]; a layer table rarely holds more.
+    pub const MAX_LAYERS: usize = 4096;
+
+    /// Count one dangling reference to `name` whose INSERT sits on effective layer `layer`.
+    pub fn record(&mut self, name: &str, layer: &str) {
+        self.count = self.count.saturating_add(1);
+        self.sample(name);
+        self.add_layer(layer.to_ascii_lowercase(), 1);
+    }
+
+    fn add_layer(&mut self, layer: String, refs: usize) {
+        if let Some(n) = self.layers.get_mut(&layer) {
+            *n = n.saturating_add(refs);
+        } else if self.layers.len() < Self::MAX_LAYERS {
+            self.layers.insert(layer, refs);
+        }
+    }
+
+    /// References a view freezing the lowercase layer names in `frozen` does not reach: the
+    /// walker skips an INSERT on a viewport-frozen layer before it resolves the definition, so
+    /// such a reference can neither be drawn nor counted there. Layers are matched like the
+    /// walker's `VPLAYER` test (ASCII case-insensitive), and the result never exceeds `count`.
+    pub fn hidden_by(&self, frozen: &HashSet<String>) -> usize {
+        if frozen.is_empty() {
+            return 0;
+        }
+        self.layers
+            .iter()
+            .filter(|(layer, _)| frozen.contains(layer.as_str()))
+            .fold(0usize, |acc, (_, n)| acc.saturating_add(*n))
+            .min(self.count)
+    }
+
     fn sample(&mut self, name: &str) {
         const MAX_SAMPLES: usize = 8;
         const MAX_CHARS: usize = 255;
@@ -639,6 +678,9 @@ impl UnresolvedBlocks {
         self.count = self.count.saturating_add(other.count);
         for name in other.names {
             self.sample(&name);
+        }
+        for (layer, refs) in other.layers {
+            self.add_layer(layer, refs);
         }
     }
 }
@@ -1707,8 +1749,7 @@ impl<'a> SceneWalker<'a> {
             // A dangling reference is incomplete source data, not a walk limit: it is reported
             // only through `unresolved_blocks` so budget consumers never see it as truncation
             // (the scene sink maps `WalkSkipReason::UnresolvedBlock` the same way).
-            rt.outcome.unresolved_blocks.count += 1;
-            rt.outcome.unresolved_blocks.sample(&ins.block_name);
+            rt.outcome.unresolved_blocks.record(&ins.block_name, eff_layer);
             sink.on_skip(
                 insert_entity,
                 depth,
@@ -2655,6 +2696,102 @@ mod tests {
         );
         assert!(out.truncated && out.depth_truncated_count > 0);
         assert_eq!(out.unresolved_blocks.count, 2, "nested refs sit below the depth cap");
+    }
+
+    #[test]
+    fn unresolved_inserts_are_keyed_by_their_effective_layer() {
+        let mut doc = CadDocument::new();
+        let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+        for (name, layer) in [("MISSING_INHERIT", "0"), ("MISSING_EXPLICIT", "Doors")] {
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.handle = acadrust::Handle::NULL;
+            ins.common.layer = layer.into();
+            outer
+                .entity_handles
+                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+        }
+        doc.block_records.add(outer).expect("add OUTER");
+        let roots: Vec<_> = [("OUTER", "Walls"), ("MISSING_TOP", "WALLS"), ("MISSING_ZERO", "0")]
+            .into_iter()
+            .map(|(name, layer)| {
+                let mut ins = Insert::new(name, Vector3::ZERO);
+                ins.common.layer = layer.into();
+                doc.add_entity(EntityType::Insert(ins)).expect("root insert")
+            })
+            .collect();
+        let ents: Vec<_> = roots
+            .iter()
+            .map(|h| doc.get_entity(*h).expect("root entity"))
+            .collect();
+        struct NoSink;
+        impl<'a> SceneSink<'a> for NoSink {
+            fn on_entity(&mut self, _: &EntityVisit<'a, '_>) -> WalkControl {
+                WalkControl::Continue
+            }
+        }
+        let layer_states = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let out = walker.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut NoSink,
+        );
+        let refs = out.unresolved_blocks;
+        assert_eq!(refs.count, 4);
+        // A layer-0 child inherits the INSERT's layer; case variants share one key.
+        let expected: std::collections::BTreeMap<String, usize> =
+            [("0", 1), ("doors", 1), ("walls", 2)].map(|(l, n)| (l.to_owned(), n)).into();
+        assert_eq!(refs.layers, expected);
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        assert_eq!(refs.hidden_by(&HashSet::new()), 0);
+        assert_eq!(refs.hidden_by(&set(&["walls"])), 2);
+        assert_eq!(refs.hidden_by(&set(&["walls", "doors"])), 3);
+        assert_eq!(refs.hidden_by(&set(&["0", "doors", "walls"])), 4);
+        assert_eq!(refs.hidden_by(&set(&["other"])), 0);
+    }
+
+    #[test]
+    fn unresolved_block_layers_merge_and_stay_bounded() {
+        let mut a = UnresolvedBlocks::default();
+        a.record("A", "L1");
+        let mut b = UnresolvedBlocks::default();
+        b.record("B", "l1");
+        b.record("B", "L2");
+        a.extend(b);
+        assert_eq!(a.count, 3);
+        assert_eq!(a.layers.get("l1"), Some(&2));
+        assert_eq!(a.layers.get("l2"), Some(&1));
+
+        // Layers past the cap stay counted but are never treated as hidden.
+        let mut many = UnresolvedBlocks::default();
+        for i in 0..=UnresolvedBlocks::MAX_LAYERS {
+            many.record("X", &format!("L{i}"));
+        }
+        assert_eq!(many.count, UnresolvedBlocks::MAX_LAYERS + 1);
+        assert_eq!(many.layers.len(), UnresolvedBlocks::MAX_LAYERS);
+        let overflow: HashSet<String> =
+            [format!("l{}", UnresolvedBlocks::MAX_LAYERS)].into_iter().collect();
+        assert_eq!(many.hidden_by(&overflow), 0);
+        let all: HashSet<String> =
+            (0..=UnresolvedBlocks::MAX_LAYERS).map(|i| format!("l{i}")).collect();
+        assert_eq!(many.hidden_by(&all), UnresolvedBlocks::MAX_LAYERS);
+
+        // The hidden share never exceeds the total, even at saturation.
+        let mut sat = UnresolvedBlocks {
+            count: usize::MAX,
+            ..Default::default()
+        };
+        sat.layers.insert("a".into(), usize::MAX);
+        sat.layers.insert("b".into(), usize::MAX);
+        sat.record("S", "A");
+        assert_eq!(sat.count, usize::MAX);
+        let ab: HashSet<String> = ["a".to_string(), "b".to_string()].into_iter().collect();
+        assert_eq!(sat.hidden_by(&ab), usize::MAX);
     }
 
     #[test]

@@ -110,7 +110,7 @@ pub(super) fn prepare_model_region_contours(
         gap_tol,
         include_occluded,
     } = *opts;
-    let input_degraded = collect_scene_input_degradations(model_scene);
+    let input_degraded = collect_view_input_degradations(model_scene, frozen_layers);
     if !input_degraded.is_empty() {
         return PreparedModelRegionContours {
             contours: Vec::new(),
@@ -1897,11 +1897,14 @@ fn counted_reason_name(reason: &str) -> Option<&str> {
 ///
 /// The paper scene walks the ModelSpace once per viewport, so its counted reasons
 /// (`unresolved_block_refs(N)`, `missing_xrefs(N)`, `block_cycle_refs(N)`, ...) already total
-/// every viewport. A viewport's model region reports the same kind with the count of a single
-/// ModelSpace walk; adding it beside the layout's total would publish two different counts for
-/// one cause, so the layout's count wins. A counted kind the layout lacks is summed over all
-/// viewports, matching that per-viewport-walk total, and published once at the position it
-/// first appeared. Every other reason is added once.
+/// every viewport. A viewport's model region does not walk on its own: its input reasons come
+/// from the single ModelSpace scene shared by every viewport (`prepare_model_region_contours`
+/// via `collect_view_input_degradations`), so each viewport repeats that one walk's count, less
+/// what it freezes. Adding it beside the layout's total would publish two different counts for
+/// one cause, so the layout's count wins. A counted kind the layout lacks (the paper walk never
+/// reached it) is published once with the largest viewport count at the position it first
+/// appeared; summing would multiply the one ModelSpace walk by the viewport count. Every other
+/// reason is added once.
 fn merge_viewport_reasons<'a>(
     layout: &mut Vec<String>,
     viewports: impl IntoIterator<Item = &'a [String]>,
@@ -1910,8 +1913,8 @@ fn merge_viewport_reasons<'a>(
         .iter()
         .filter_map(|r| counted_reason_name(r).map(str::to_owned))
         .collect();
-    // Viewport-only counted kind -> (index in `layout`, running total).
-    let mut summed: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    // Viewport-only counted kind -> (index in `layout`, largest viewport count).
+    let mut largest: std::collections::HashMap<String, (usize, usize)> = Default::default();
     for reason in viewports.into_iter().flatten() {
         match counted_reason_name(reason) {
             Some(name) if layout_kinds.contains(name) => {}
@@ -1920,10 +1923,10 @@ fn merge_viewport_reasons<'a>(
                 let count = reason[name.len() + 1..reason.len() - 1]
                     .parse::<usize>()
                     .unwrap_or(usize::MAX);
-                if let Some((_, total)) = summed.get_mut(name) {
-                    *total = total.saturating_add(count);
+                if let Some((_, max)) = largest.get_mut(name) {
+                    *max = (*max).max(count);
                 } else {
-                    summed.insert(name.to_owned(), (layout.len(), count));
+                    largest.insert(name.to_owned(), (layout.len(), count));
                     layout.push(String::new());
                 }
             }
@@ -1931,8 +1934,8 @@ fn merge_viewport_reasons<'a>(
             None => layout.push(reason.clone()),
         }
     }
-    for (name, (index, total)) in summed {
-        layout[index] = format!("{name}({total})");
+    for (name, (index, max)) in largest {
+        layout[index] = format!("{name}({max})");
     }
 }
 
@@ -1989,14 +1992,14 @@ mod tests {
         ];
         let third = ["block_cycle_refs(3)".to_string()];
         merge_viewport_reasons(&mut layout, [&first[..], &first[..], &third[..]]);
-        // The layout's counted kinds keep its own totals; a kind only the viewports report is
-        // summed over every viewport (1 + 1 + 3), never just the first viewport's count.
+        // The layout's counted kinds keep its own totals; a kind only the viewports report takes
+        // the largest viewport count (max(1, 1, 3)), never the first one and never a sum.
         assert_eq!(
             layout,
             [
                 "unresolved_block_refs(2)",
                 "missing_xrefs(4)",
-                "block_cycle_refs(5)",
+                "block_cycle_refs(3)",
                 "unresolved_curve_containment",
             ],
         );
@@ -2013,7 +2016,16 @@ mod tests {
     }
 
     #[test]
-    fn viewport_only_counted_kinds_sum_across_viewports_and_saturate() {
+    fn viewport_only_counted_kinds_are_never_multiplied_by_the_viewport_count() {
+        // Every viewport repeats the one ModelSpace walk's reasons: N identical copies publish
+        // the count once, exactly as when there is a single viewport.
+        let shared = ["unresolved_block_refs(1)".to_string(), "missing_xrefs(2)".to_string()];
+        for n in [1, 2, 5] {
+            let mut layout = Vec::new();
+            merge_viewport_reasons(&mut layout, std::iter::repeat(&shared[..]).take(n));
+            assert_eq!(layout, shared, "{n} viewports");
+        }
+
         // Two different viewport-only kinds interleaved with plain reasons keep first-seen order.
         let mut layout = vec!["unresolved_curve_containment".to_string()];
         merge_viewport_reasons(
@@ -2028,13 +2040,13 @@ mod tests {
             layout,
             [
                 "unresolved_curve_containment",
-                "missing_xrefs(5)",
-                "block_cycle_refs(5)",
+                "missing_xrefs(3)",
+                "block_cycle_refs(4)",
                 "conic_overlay_point_budget",
             ],
         );
 
-        // Totals saturate instead of wrapping, and an over-long digit run counts as usize::MAX.
+        // The largest count wins at the extremes, and an over-long digit run counts as usize::MAX.
         let mut huge = Vec::new();
         let max = format!("missing_xrefs({})", usize::MAX);
         merge_viewport_reasons(
@@ -2057,6 +2069,138 @@ mod tests {
         let h = l.handle;
         doc.layers.add(l).unwrap();
         h
+    }
+
+    /// A 10x10 square on layer 0 plus a dangling reference on layer GHOST, seen through two
+    /// viewports over the same model window; `frozen[i]` freezes GHOST in viewport `i`.
+    /// `xref` makes the dangling reference an unresolved XREF instead of a missing definition.
+    fn ghost_reference_case(
+        frozen: [bool; 2],
+        xref: bool,
+    ) -> (CadDocument, NormalizedScene, PaperSpaceMeasureBreakdown) {
+        let mut doc = CadDocument::new();
+        let ghost = ensure_layer(&mut doc, "GHOST");
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        if xref {
+            let mut xr = acadrust::tables::BlockRecord::new("XR");
+            xr.handle = doc.allocate_handle();
+            xr.flags.is_xref = true;
+            doc.block_records.add(xr).unwrap();
+        }
+        let name = if xref { "XR" } else { "MISSING" };
+        let mut ins = acadrust::entities::Insert::new(name, acadrust::Vector3::new(5., 5., 0.));
+        // The INSERT names the layer in another case than the layer table does.
+        ins.common.layer = "Ghost".into();
+        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        for (i, (id, px)) in [(2, 50.0), (3, 150.0)].into_iter().enumerate() {
+            let mut vp = Viewport::new();
+            vp.id = id;
+            vp.width = 40.;
+            vp.height = 40.;
+            vp.view_height = 40.;
+            vp.center = acadrust::Vector3::new(px, 50., 0.);
+            vp.view_center = acadrust::Vector3::new(5., 5., 0.);
+            if frozen[i] {
+                vp.frozen_layers.push(ghost);
+            }
+            doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1").unwrap();
+        }
+        let paper = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+        let (bd, _) =
+            paperspace_measure_with_opts(&doc, "Layout1", &paper, &Default::default()).unwrap();
+        (doc, paper, bd)
+    }
+
+    fn reasons_of_kind(reasons: &[String], kind: &str) -> Vec<String> {
+        reasons.iter().filter(|r| counted_reason_name(r) == Some(kind)).cloned().collect()
+    }
+
+    #[test]
+    fn missing_definition_on_a_layer_every_viewport_freezes_is_reported_nowhere() {
+        let (doc, paper, bd) = ghost_reference_case([true, true], false);
+        // The ModelSpace itself still holds the dangling reference ...
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert_eq!(model.unresolved_blocks.count, 1);
+        assert_eq!(model.unresolved_blocks.layers.get("ghost"), Some(&1));
+        // ... but no viewport reaches it, so stats, viewports and the layout all agree on zero.
+        assert_eq!(paper.unresolved_blocks.count, 0);
+        assert!(reasons_of_kind(&paper.degraded_reasons(), "unresolved_block_refs").is_empty());
+        assert_eq!(bd.viewports.len(), 2);
+        for vp in &bd.viewports {
+            assert!(
+                reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs").is_empty(),
+                "vp {}: {:?}",
+                vp.id,
+                vp.degraded_reasons
+            );
+            let net = vp.model.total_net_area.expect("frozen reference keeps the area");
+            assert!((net - 100.0).abs() < 1e-9, "vp {} net={net}", vp.id);
+        }
+        assert!(
+            reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs").is_empty(),
+            "{:?}",
+            bd.paper_degraded_reasons
+        );
+        let union = bd.model_visible_union.total_net_area.expect("union area");
+        assert!((union - 100.0).abs() < 1e-9, "union net={union}");
+    }
+
+    #[test]
+    fn missing_definition_counts_only_in_the_viewports_that_show_its_layer() {
+        for frozen in [[true, false], [false, true]] {
+            let (_, paper, bd) = ghost_reference_case(frozen, false);
+            let case = format!("frozen={frozen:?}");
+            // One viewport walk reaches the reference.
+            assert_eq!(paper.unresolved_blocks.count, 1, "{case}");
+            for (vp, hidden) in bd.viewports.iter().zip(frozen) {
+                let refs = reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs");
+                if hidden {
+                    assert!(refs.is_empty(), "{case} vp {}: {refs:?}", vp.id);
+                    let net = vp.model.total_net_area.expect("hidden reference keeps the area");
+                    assert!((net - 100.0).abs() < 1e-9, "{case} vp {} net={net}", vp.id);
+                } else {
+                    assert_eq!(refs, ["unresolved_block_refs(1)"], "{case} vp {}", vp.id);
+                    assert_eq!(vp.model.total_net_area, None, "{case} vp {}", vp.id);
+                }
+            }
+            assert_eq!(
+                reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs"),
+                ["unresolved_block_refs(1)"],
+                "{case}"
+            );
+        }
+
+        // Shown in both viewports: each walk counts it once and the layout total is published once.
+        let (_, paper, bd) = ghost_reference_case([false, false], false);
+        assert_eq!(paper.unresolved_blocks.count, 2);
+        for vp in &bd.viewports {
+            assert_eq!(
+                reasons_of_kind(&vp.degraded_reasons, "unresolved_block_refs"),
+                ["unresolved_block_refs(1)"],
+                "vp {}",
+                vp.id
+            );
+        }
+        assert_eq!(
+            reasons_of_kind(&bd.paper_degraded_reasons, "unresolved_block_refs"),
+            ["unresolved_block_refs(2)"]
+        );
+    }
+
+    #[test]
+    fn viewport_only_missing_xrefs_keep_the_single_model_walk_count() {
+        // The paper walk never reaches the XREF, so only the viewports report it. They repeat
+        // the one ModelSpace walk, so the layout publishes that count once, never twice.
+        let (doc, paper, bd) = ghost_reference_case([true, true], true);
+        assert_eq!(paper.missing_xrefs_count, 0);
+        let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
+        assert!(model.missing_xrefs_count > 0);
+        let expected = [format!("missing_xrefs({})", model.missing_xrefs_count)];
+        for vp in &bd.viewports {
+            let xrefs = reasons_of_kind(&vp.degraded_reasons, "missing_xrefs");
+            assert_eq!(xrefs, expected, "vp {}", vp.id);
+        }
+        assert_eq!(reasons_of_kind(&bd.paper_degraded_reasons, "missing_xrefs"), expected);
     }
 
     #[test]
