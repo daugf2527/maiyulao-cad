@@ -184,7 +184,7 @@ pub(crate) fn extract_attrib_entity(
     placement: &EntityPlacement<'_>,
     texts: &mut Vec<TextItem>,
 ) -> Result<(), crate::CadError> {
-    if att.flags.invisible || att.common.invisible {
+    if !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility) {
         return Ok(());
     }
     let sfont = ctx.primary_decode_font(&att.text_style);
