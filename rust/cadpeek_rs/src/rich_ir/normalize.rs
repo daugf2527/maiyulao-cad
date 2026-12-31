@@ -344,7 +344,8 @@ impl<'a> PreparedLayout<'a> {
             let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
                 continue;
             };
-            if hidden && !cad_kernel::as_insert(e).is_some_and(|i| xref_names_lower.contains(&i.block_name.to_ascii_lowercase())) {
+            // Inspect's layout walk counts an OFF reference exactly when it has a box, XREFs never.
+            if hidden {
                 if let Some(b) = off.bounds(e, anno, do_rot.then_some((cos_a, sin_a)))? {
                     visible_entities += 1;
                     if need_bbox {
@@ -898,10 +899,9 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 }
             }
         }
-        if !entity_is_visible(e, ctx.layer_states)
-            && (crate::doc_loader::entity_blocks_container(e, ctx.layer_states)
-                || !cad_kernel::as_insert(e).is_some_and(|i| ctx.prepared_xref_boxes.contains_key(&i.block_name.to_ascii_lowercase())))
-        {
+        // An XREF on an OFF layer frames nothing: its prepared box ignores which layer-0
+        // content inherits that layer. `PreparedLayout::prepare` skips it the same way.
+        if !entity_is_visible(e, ctx.layer_states) {
             continue;
         }
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {

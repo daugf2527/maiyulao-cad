@@ -97,6 +97,9 @@ struct ExtentsCtx<'a> {
     clip_index: XClipIndex,
     /// Boundaries of the clipped inserts being walked, in the coordinates of the walk.
     clips: Vec<ActiveClip>,
+    /// Skip a nested reference that would recurse into itself or past the depth limit and keep
+    /// its siblings, as the scene walker draws it. Extents of a whole drawing still fail.
+    skip_unexpandable: bool,
 }
 
 impl<'a> ExtentsCtx<'a> {
@@ -116,6 +119,7 @@ impl<'a> ExtentsCtx<'a> {
             memo: Default::default(),
             clip_index: if clipped { build_xclip_index(doc) } else { XClipIndex::default() },
             clips: Vec::new(),
+            skip_unexpandable: false,
         }
     }
 
@@ -207,7 +211,10 @@ fn expand_insert_extents(
         cad_kernel::BlockExpandGuard::EmptyName => return Ok(()),
         cad_kernel::BlockExpandGuard::DepthExceeded
         | cad_kernel::BlockExpandGuard::CycleDetected => {
-            return Err("nested block exceeds geometry budget or depth".into())
+            if ctx.skip_unexpandable {
+                return Ok(());
+            }
+            return Err("nested block exceeds geometry budget or depth".into());
         }
     }
     let Some(br) = cad_kernel::resolve_insert_block(ctx.doc, ins) else {
@@ -464,6 +471,10 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
 /// Reuse the visible-layout walk when a top-level INSERT itself is on an OFF layer.
 /// A definition-wide box would include layer-0 geometry that inherits that layer.
 /// Allocate the walk and its per-layer block cache only on the first such reference.
+///
+/// The reference adds no box, as before this walk existed, when it is an external reference
+/// (its extents are kept per file, so layer 0 inside it cannot inherit this layer) or when its
+/// contents cannot be bounded (too many entities, invalid geometry). Framing never fails on it.
 pub(crate) struct OffInsertBounds<'a> {
     doc: &'a CadDocument,
     decode: &'a DocDecodeCtx,
@@ -486,17 +497,40 @@ impl<'a> OffInsertBounds<'a> {
         anno: crate::scene_ir::SceneMat2D,
         rotation: Option<(f64, f64)>,
     ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-        if !cad_kernel::is_insert(ent) || crate::doc_loader::entity_blocks_container(ent, self.layers) {
+        let Some(ins) = cad_kernel::as_insert(ent) else {
+            return Ok(None);
+        };
+        if crate::doc_loader::entity_blocks_container(ent, self.layers)
+            || cad_kernel::resolve_insert_block(self.doc, ins).is_some_and(crate::fidelity_ext::is_xref_block)
+        {
             return Ok(None);
         }
-        let ctx = self.walk.get_or_insert_with(|| ExtentsCtx::new(self.doc, self.decode, Some(self.layers)));
+        let ctx = self.walk.get_or_insert_with(|| {
+            let mut ctx = ExtentsCtx::new(self.doc, self.decode, Some(self.layers));
+            ctx.skip_unexpandable = true;
+            ctx
+        });
         let mut acc = BlockExtent::default();
         let mut world = anno.embedded();
         if let Some((c, s)) = rotation {
             world = Mat4::from_affine2d([c, -s, s, c, 0., 0.]).mul(&world);
         }
-        visit_extent_entity(ent, &world, ctx, &mut acc, 0)?;
-        Ok(acc.bbox.map(|[l, b, r, t]| (l, b, r, t)))
+        match visit_extent_entity(ent, &world, ctx, &mut acc, 0) {
+            Ok(()) => Ok(acc.bbox.map(|[l, b, r, t]| (l, b, r, t))),
+            Err(error) => {
+                crate::cache_version::check_cancelled_typed()?;
+                ctx.stack.clear();
+                ctx.clips.clear();
+                ctx.zero_hidden = false;
+                if crate::cad_trace::is_enabled() {
+                    crate::cad_trace::emit(
+                        "draw.extents.off_insert_skipped",
+                        json!({ "handle": ent.common().handle.value(), "reason": error }),
+                    );
+                }
+                Ok(None)
+            }
+        }
     }
 }
 

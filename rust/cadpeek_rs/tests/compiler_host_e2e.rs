@@ -290,6 +290,128 @@ fn inspect_and_render_blocks_on_off_and_frozen_layers() {
     }
 }
 
+/// Run `args` with framing pinned to Model space and return the CLI JSON.
+fn run_framed(dir: &Path, args: &[&str]) -> Value {
+    let out = Command::new(BIN)
+        .current_dir(dir)
+        .args(args)
+        .args(["--json", "--no-rotate", "--layout", "Model"])
+        .output()
+        .expect("run CLI");
+    assert!(out.status.success(), "{:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("CLI JSON")
+}
+
+/// A block that references itself, with one line on the visible layer ON, inserted on `layer`
+/// next to a short visible line.
+fn write_self_referencing_block(path: &Path, layer: &str) {
+    use acadrust::{
+        entities::{Insert, Line},
+        tables::BlockRecord,
+    };
+    let mut doc = CadDocument::new();
+    for name in ["ON", "OFF"] {
+        let mut l = Layer::new(name);
+        l.flags.off = name == "OFF";
+        doc.layers.add(l).expect("add layer");
+    }
+    let mut block = BlockRecord::new("LOOP");
+    block.handle = doc.allocate_handle();
+    block.block_entity_handle = doc.allocate_handle();
+    block.block_end_handle = doc.allocate_handle();
+    let owner = block.handle;
+    doc.block_records.add(block).expect("add block");
+    let mut line = Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(50., 20., 0.));
+    line.common.layer = "ON".to_owned();
+    line.common.owner_handle = owner;
+    doc.add_entity(EntityType::Line(line)).expect("add block line");
+    let mut again = Insert::new("LOOP", Vector3::new(1., 1., 0.));
+    again.common.layer = "ON".to_owned();
+    again.common.owner_handle = owner;
+    doc.add_entity(EntityType::Insert(again)).expect("add nested self insert");
+
+    let mut short = Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(10., 10., 0.));
+    short.common.layer = "ON".to_owned();
+    doc.add_entity(EntityType::Line(short)).expect("add line");
+    let mut top = Insert::new("LOOP", Vector3::new(0., 0., 0.));
+    top.common.layer = layer.to_owned();
+    doc.add_entity(EntityType::Insert(top)).expect("add insert");
+    acadrust::DxfWriter::new(&doc).write_to_file(path).expect("write fixture dxf");
+}
+
+/// A self-referencing block on an OFF layer opens like the same reference on a visible layer:
+/// the cycle is cut and its visible line still frames the drawing (#1444).
+#[test]
+fn inspect_and_render_self_referencing_block_on_off_layer() {
+    let ws = temp_ws();
+    for (name, layer) in [("loop_off.dxf", "OFF"), ("loop_on.dxf", "ON")] {
+        write_self_referencing_block(&ws.path().join(name), layer);
+        let inspect = run_framed(ws.path(), &["inspect", name])["inspect"].clone();
+        assert_eq!(inspect["visible_entities"], 2, "{name}");
+        assert_eq!(inspect["bbox"]["xmax"].as_f64(), Some(50.), "{name}");
+        assert_eq!(inspect["bbox"]["ymax"].as_f64(), Some(20.), "{name}");
+        let render = run_framed(ws.path(), &["render", name, "-o", "loop.svg"]);
+        assert_eq!(render["bbox"], serde_json::json!([0., 0., 50., 20.]), "{name}");
+    }
+}
+
+/// An external reference on `layer` at x=100 whose drawing has a long line on layer "0" and a
+/// short one on its own layer WALLS, next to two short visible host lines.
+fn write_xref_host(dir: &Path, name: &str, layer: &str) {
+    use acadrust::{
+        entities::{Insert, Line},
+        tables::BlockRecord,
+    };
+    let line = |to: (f64, f64), layer: &str| {
+        let mut l = Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(to.0, to.1, 0.));
+        l.common.layer = layer.to_owned();
+        EntityType::Line(l)
+    };
+    let mut child = CadDocument::new();
+    child.layers.add(Layer::new("WALLS")).expect("add child layer");
+    child.add_entity(line((5000., 0.), "0")).expect("add child layer-0 line");
+    child.add_entity(line((20., 30.), "WALLS")).expect("add child own-layer line");
+    acadrust::DxfWriter::new(&child).write_to_file(dir.join("child.dxf")).expect("write child dxf");
+
+    let mut host = CadDocument::new();
+    for n in ["ON", "OFF"] {
+        let mut l = Layer::new(n);
+        l.flags.off = n == "OFF";
+        host.layers.add(l).expect("add layer");
+    }
+    let mut block = BlockRecord::new("CHILD");
+    block.flags.is_xref = true;
+    block.xref_path = "child.dxf".into();
+    host.block_records.add(block).expect("add xref block");
+    host.add_entity(line((10., 10.), "ON")).expect("add host line");
+    host.add_entity(line((4., 8.), "ON")).expect("add host line");
+    let mut ins = Insert::new("CHILD", Vector3::new(100., 0., 0.));
+    ins.common.layer = layer.to_owned();
+    host.add_entity(EntityType::Insert(ins)).expect("add xref insert");
+    acadrust::DxfWriter::new(&host).write_to_file(dir.join(name)).expect("write host dxf");
+}
+
+/// inspect and render agree on an XREF placed on an OFF layer: it is neither counted nor
+/// framed, so its layer-0 line, which inherits OFF, cannot widen the frame (#1444). The same
+/// reference on a visible layer still counts and frames the whole external drawing.
+#[test]
+fn inspect_and_render_agree_on_xref_on_off_layer() {
+    let ws = temp_ws();
+    for (name, layer, count, frame) in [
+        ("xref_off.dxf", "OFF", 2, [0., 0., 10., 10.]),
+        ("xref_on.dxf", "ON", 3, [0., 0., 5100., 30.]),
+    ] {
+        write_xref_host(ws.path(), name, layer);
+        let inspect = run_framed(ws.path(), &["inspect", name])["inspect"].clone();
+        assert_eq!(inspect["visible_entities"], count, "{name}");
+        let bbox = &inspect["bbox"];
+        let inspected = ["xmin", "ymin", "xmax", "ymax"].map(|k| bbox[k].as_f64().expect("bbox field"));
+        assert_eq!(inspected, frame, "{name}");
+        let render = run_framed(ws.path(), &["render", name, "-o", "xref.svg"]);
+        assert_eq!(render["bbox"], serde_json::json!(frame), "{name}");
+    }
+}
+
 /// `summary()` follows the same layer rules for blocks as `entities()`: a layer that is off
 /// hides what is drawn on it and the layer "0" content that inherits it, not the whole block.
 #[test]
