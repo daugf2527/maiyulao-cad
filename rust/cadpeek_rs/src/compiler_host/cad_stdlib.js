@@ -164,6 +164,28 @@ function __isSnapExpr(pt) {
   return !!(pt && typeof pt === "object" && !Array.isArray(pt) && typeof pt.snap === "string");
 }
 
+function __hasSnapKey(v) {
+  return !!v && typeof v === "object" && !Array.isArray(v) && Object.prototype.hasOwnProperty.call(v, "snap");
+}
+
+/**
+ * Whether an object reads other objects when it is made: a reference, a snap, a chain, or a
+ * dimension, leader or center mark. These are the objects that `is_deferred_raw` in
+ * drawing/session.rs holds until save(); a bare `id` only names an object and reads nothing.
+ */
+function __readsOtherObjects(ent) {
+  if (!ent || typeof ent !== "object" || Array.isArray(ent)) return false;
+  if (ent.associative === true) return true;
+  if (ent.type === "dimension" || ent.type === "leader" || ent.type === "center_mark") return true;
+  return Object.keys(ent).some(function (key) {
+    if (key === "of" || key === "refs" || key === "snaps" || key === "chain" || key === "baseline_from") {
+      return true;
+    }
+    const v = ent[key];
+    return __hasSnapKey(v) || (Array.isArray(v) && v.some(__hasSnapKey));
+  });
+}
+
 function __polylineWidths(ent, o, count) {
   const bad = function (msg, actual) {
     throw new CoachError("COACH_INVALID_POLYLINE", msg, { actual: actual });
@@ -686,6 +708,8 @@ class Drawing {
     this._layers = {};
     this._clearQueues();
     this._nextRefId = 1;
+    // Set by the first fillet, trim, mirror, offset or other edit, and kept across saves.
+    this._editsQueued = false;
     this._session = null;
     // "draft": all content is in the queues. "streamed": some of it is in the native session.
     // "saved": a file was written. "closed" and "released" are final.
@@ -834,6 +858,16 @@ class Drawing {
   }
 
   _pushEntity(ent) {
+    // Edits run as operations after all queued objects. An object that reads others and comes
+    // after an edit goes in the operations too, so it sees the geometry the script has made by
+    // then: a dimension of a trimmed wall measures the trimmed wall, and the product of a mirror
+    // can be measured by its id.
+    if (this._editsQueued && __readsOtherObjects(ent)) {
+      this._assertUsable();
+      this._operations.push(Object.assign({ op: "add" }, ent));
+      __maybeTraceLine(this._operationLines);
+      return;
+    }
     this._entities.push(ent);
     __maybeTraceLine(this._entityLines);
     if (!this._collector && this._entities.length >= __DRAWING_CHUNK_SIZE) {
@@ -1800,6 +1834,7 @@ class Drawing {
     this._assertUsable();
     this._operations.push(op);
     __maybeTraceLine(this._operationLines);
+    this._editsQueued = true;
     return this;
   }
 
