@@ -155,12 +155,21 @@ def test_layer0_double_line_plan_still_pairs_its_walls(tmp_path: Path) -> None:
         assert area == pytest.approx(side * side, abs=0.01), got
 
 
-def test_named_plan_that_closes_no_room_is_degraded(tmp_path: Path) -> None:
+# An open outline with too few strokes to attempt closure (3, the early exit) and one with
+# enough strokes to attempt it and fail (4): both must report the named-but-unclosed plan.
+OPEN_OUTLINES = {
+    "3_strokes": [(0, 8000), (0, 0), (10000, 0), (10000, 8000)],
+    "4_strokes": [(0, 8000), (0, 0), (10000, 0), (10000, 8000), (9000, 8000)],
+}
+
+
+@pytest.mark.parametrize("outline", OPEN_OUTLINES.values(), ids=OPEN_OUTLINES.keys())
+def test_named_plan_that_closes_no_room_is_degraded(tmp_path: Path, outline: list) -> None:
     """An open single-line outline names a hall but encloses nothing: say so."""
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 4
     m = doc.modelspace()
-    m.add_lwpolyline([(0, 8000), (0, 0), (10000, 0), (10000, 8000)], dxfattribs={"layer": "0"})
+    m.add_lwpolyline(outline, dxfattribs={"layer": "0"})
     m.add_text("大厅", dxfattribs={"layer": "0", "height": 300}).set_placement((4600, 3900))
     path = tmp_path / "open_named.dxf"
     doc.saveas(path)
@@ -170,12 +179,13 @@ def test_named_plan_that_closes_no_room_is_degraded(tmp_path: Path) -> None:
     assert any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
 
 
-def test_unnamed_open_linework_stays_undegraded(tmp_path: Path) -> None:
+@pytest.mark.parametrize("outline", OPEN_OUTLINES.values(), ids=OPEN_OUTLINES.keys())
+def test_unnamed_open_linework_stays_undegraded(tmp_path: Path, outline: list) -> None:
     """Counter-case: linework that names no room is not a failed plan."""
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 4
     m = doc.modelspace()
-    m.add_lwpolyline([(0, 8000), (0, 0), (10000, 0), (10000, 8000)], dxfattribs={"layer": "0"})
+    m.add_lwpolyline(outline, dxfattribs={"layer": "0"})
     path = tmp_path / "open_unnamed.dxf"
     doc.saveas(path)
     out = _measure(path)

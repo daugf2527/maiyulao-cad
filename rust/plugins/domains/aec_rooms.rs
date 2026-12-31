@@ -2494,6 +2494,8 @@ fn extract_rooms_on_layers_with_budget(
         };
         let (total_m2, area_m2_unavailable_reason) =
             compute_rooms_total_m2(&virtual_rooms, unit_inferred);
+        // Too few candidates to close anything (an open 3-stroke outline): still say so (#1316).
+        wall_evidence::note_unclosed_named_plan(&mut degradation, &virtual_rooms, &room_texts, 0);
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
@@ -4895,19 +4897,32 @@ mod tests {
 
     #[test]
     fn layer0_named_plan_that_closes_no_room_is_degraded() {
-        // An open outline names a hall but encloses nothing: the empty result must say so.
-        let mut doc = CadDocument::new();
-        doc.header.insertion_units = 4;
-        add_poly(&mut doc, &[(0., 8000.), (0., 0.), (10000., 0.), (10000., 8000.)], false, "0");
-        doc.add_entity(EntityType::Text(
-            Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
-        ))
-        .unwrap();
-        let rep = extract_virtual_rooms_from_doc(&doc, "open.dxf", "Model", false, None).unwrap();
-        assert!(rep.virtual_rooms.is_empty(), "{:?}", rep.virtual_rooms);
-        let reasons = &rep.degradation.degraded_reasons;
-        assert!(rep.degradation.degraded, "{reasons:?}");
-        assert!(reasons.iter().any(|r| r.starts_with("virtual_rooms_named_plan_closed_no_room(")), "{reasons:?}");
+        // An open outline names a hall but encloses nothing: the empty result must say so,
+        // whether it has too few strokes to try closure (3, the early exit) or enough to try
+        // and fail (4); without a room name the same linework stays undegraded.
+        let three: &[(f64, f64)] = &[(0., 8000.), (0., 0.), (10000., 0.), (10000., 8000.)];
+        let four: &[(f64, f64)] = &[(0., 8000.), (0., 0.), (10000., 0.), (10000., 8000.), (9000., 8000.)];
+        for (ctx, outline) in [("3 strokes", three), ("4 strokes", four)] {
+            for named in [true, false] {
+                let mut doc = CadDocument::new();
+                doc.header.insertion_units = 4;
+                add_poly(&mut doc, outline, false, "0");
+                if named {
+                    doc.add_entity(EntityType::Text(
+                        Text::with_value("大厅".to_string(), Vector3::new(4600., 3900., 0.)).with_height(300.),
+                    ))
+                    .unwrap();
+                }
+                let rep = extract_virtual_rooms_from_doc(&doc, "open.dxf", "Model", false, None).unwrap();
+                assert!(rep.virtual_rooms.is_empty(), "{ctx}: {:?}", rep.virtual_rooms);
+                let reasons = &rep.degradation.degraded_reasons;
+                let flagged = reasons.iter().any(|r| r.starts_with("virtual_rooms_named_plan_closed_no_room("));
+                assert_eq!(flagged, named, "{ctx} named={named}: {reasons:?}");
+                if named {
+                    assert!(rep.degradation.degraded, "{ctx}: {reasons:?}");
+                }
+            }
+        }
     }
 
     #[test]
