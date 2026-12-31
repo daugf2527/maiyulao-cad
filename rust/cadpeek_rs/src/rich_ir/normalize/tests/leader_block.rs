@@ -550,8 +550,17 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     ml.context.leader_roots = vec![root];
     assert!(block_content_placement(&doc, &ml).is_ok());
 
-    let mut flat = ml.clone();
-    flat.context.block_content_normal = Vector3::ZERO;
+    // Only a NaN/Inf component leaves the normal undefined (`ocs_normal_is_defined`). A
+    // zero-length group 11 is the DXF default extrusion: it takes +Z like every other OCS
+    // entity, so it places exactly like the explicit +Z normal and is not an issue.
+    let mut zero = ml.clone();
+    zero.context.block_content_normal = Vector3::ZERO;
+    let ok = block_content_placement(&doc, &ml).expect("placed");
+    let zero_ok = block_content_placement(&doc, &zero).expect("zero normal places like +Z");
+    assert_eq!(zero_ok.0, ok.0);
+    assert_eq!(zero_ok.1 .0, ok.1 .0);
+    let mut undefined = ml.clone();
+    undefined.context.block_content_normal = Vector3::new(0., f64::NAN, 1.);
     let mut missing = ml.clone();
     missing.context.block_content_handle = Some(doc.allocate_handle());
     missing.block_content_handle = None;
@@ -560,7 +569,7 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     let mut text = ml.clone();
     text.content_type = acadrust::entities::LeaderContentType::MText;
     for (variant, issue, reason) in [
-        (&flat, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
+        (&undefined, BlockContentIssue::InvalidNormal, "invalid_block_normal"),
         (&missing, BlockContentIssue::UnresolvedBlock, "unresolved_block"),
         (&far, BlockContentIssue::NonFinitePlacement, "nonfinite_projection"),
         (&text, BlockContentIssue::NotBlock, "not_block_content"),
@@ -572,7 +581,9 @@ fn multileader_block_issues_leave_the_leader_drawn() {
     // Only the block is left out: every leader stroke of the placed draw remains.
     let (labels, placed) = labels_and_lines(&draw(&doc, ml, false));
     assert_eq!(labels.len(), 1, "{labels:?}");
-    for variant in [flat, missing] {
+    // The zero-normal leader draws its block and value exactly like the +Z one.
+    assert_eq!(labels_and_lines(&draw(&doc, zero, false)), (labels, placed.clone()));
+    for variant in [undefined, missing] {
         let (labels, lines) = labels_and_lines(&draw(&doc, variant, false));
         assert!(labels.is_empty(), "{labels:?}");
         assert!(!lines.is_empty());
