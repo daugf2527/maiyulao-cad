@@ -530,6 +530,8 @@ pub fn apply_inspect_token_budget_map(
         "other_layouts",
         "frames",
         "design_notes",
+        "design_notes_total",
+        "design_notes_truncated",
         "budget_tokens",
         "budget_pruned",
         "retrieval_hints",
@@ -599,8 +601,13 @@ pub fn apply_inspect_token_budget_map(
         if !hints.is_empty() {
             // Keep lossless retrieval hints compact so metadata itself never blows the budget
             let hints_val = serde_json::json!(hints);
-            let hints_bytes = json_byte_len(&hints_val);
-            if cur_len(obj).saturating_add(hints_bytes) <= max_bytes {
+            let hints_bytes = json_byte_len(&hints_val)
+                .saturating_add(r#","retrieval_hints":"#.len());
+            let with_hints = cur_len(obj).saturating_add(hints_bytes);
+            if with_hints <= max_bytes
+                || (hints.contains_key("texts")
+                    && make_room_for_text_recovery(obj, &mut pruned, with_hints.saturating_sub(max_bytes)))
+            {
                 obj.insert("retrieval_hints".into(), hints_val);
             } else {
                 let short_file = Path::new(file_hint)
@@ -628,6 +635,25 @@ pub fn apply_inspect_token_budget_map(
             }
         }
     }
+}
+
+/// Prefer the layout-specific recovery command over redundant text advice.
+/// Keep the advice when it also explains how to recover truncated notes.
+fn make_room_for_text_recovery(
+    obj: &mut Map<String, Value>,
+    pruned: &mut Vec<String>,
+    excess: usize,
+) -> bool {
+    if obj.get("design_notes_truncated").and_then(Value::as_bool) == Some(true)
+        || !obj.get("hint").is_some_and(|hint| json_byte_len(hint) >= excess)
+    {
+        return false;
+    }
+    // Dropping the hint key also pays for its name in budget_pruned.
+    obj.shift_remove("hint");
+    pruned.push("hint".to_string());
+    obj.insert("budget_pruned".into(), serde_json::json!(pruned));
+    true
 }
 
 /// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
@@ -800,6 +826,27 @@ mod tests {
         assert!(obj.contains_key("degraded_hints"));
         assert!(!obj.contains_key("layers_counts"));
         assert!(!obj.contains_key("active_layout"));
+    }
+
+    #[test]
+    fn note_counts_do_not_displace_layout_specific_text_recovery() {
+        let texts: Vec<Value> = (0..20).map(|_| json!({"text": "x".repeat(100)})).collect();
+        let mut val = json!({
+            "layout_selection_reason": "explicit_arg",
+            "active_layout": "Model",
+            "texts": texts,
+            "texts_total": 20,
+            "design_notes_total": 0,
+            "design_notes_truncated": false,
+            "hint": "x".repeat(400),
+            "probe": {"detail": "p".repeat(500)},
+        });
+        apply_token_budget(&mut val, 300, "drawing.dxf", false);
+        let recovery = val["retrieval_hints"]["texts"].as_str().unwrap();
+        assert!(recovery.contains("--type ANY_TEXT"));
+        assert!(recovery.contains("--layout \"Model\""));
+        assert_eq!(val["design_notes_total"], 0);
+        assert!(json_byte_len(&val) <= 1200);
     }
 
     #[test]
