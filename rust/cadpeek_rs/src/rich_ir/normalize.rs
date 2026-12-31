@@ -61,7 +61,6 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -185,13 +184,7 @@ impl<'a> PreparedLayout<'a> {
                 let ordered_ents = sort_index
                     .entity_view(cached.block_record_handle, raw_ents.into())
                     .into_owned();
-                let ps_viewports: Vec<&'a acadrust::entities::Viewport> = ordered_ents
-                    .iter()
-                    .filter_map(|e| match e {
-                        EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
-                        _ => None,
-                    })
-                    .collect();
+                let ps_viewports = paper_viewports(&cached.raw_layout, &ordered_ents);
                 return Ok(Self {
                     raw_layout: cached.raw_layout.clone(),
                     decoded_layout: cached.decoded_layout.clone(),
@@ -336,18 +329,11 @@ impl<'a> PreparedLayout<'a> {
         let mut visible_texts = 0usize;
         let mut boxes = Vec::new();
         let mut box_is_text = Vec::new();
-        let mut ps_viewports: Vec<&'a acadrust::entities::Viewport> = Vec::new();
+        let ps_viewports = paper_viewports(&raw_layout, &ordered_ents);
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
         for &e in &ordered_ents {
-            // In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
-            // frame — the ModelSpace contents projected through the viewport MUST still render!
-            if let EntityType::Viewport(vpe) = e {
-                if is_renderable_ps_viewport(vpe) {
-                    ps_viewports.push(vpe);
-                }
-            }
             if !entity_is_visible(e, &layer_states) {
                 continue;
             }
@@ -580,6 +566,27 @@ fn union_box_opt(
     }
 }
 
+/// The VIEWPORTs through which a paper layout shows Model, in draw order. A VIEWPORT stored in
+/// Model shows nothing there (it is never walked), so it must not scale the page either (#1308).
+/// In AutoCAD, turning OFF a PaperSpace VIEWPORT's layer hides only the viewport border
+/// frame — the ModelSpace contents projected through the viewport MUST still render, so the
+/// layer state is deliberately not consulted here.
+fn paper_viewports<'a>(
+    raw_layout: &str,
+    ordered_ents: &[&'a EntityType],
+) -> Vec<&'a acadrust::entities::Viewport> {
+    if raw_layout.eq_ignore_ascii_case("Model") {
+        return Vec::new();
+    }
+    ordered_ents
+        .iter()
+        .filter_map(|e| match e {
+            EntityType::Viewport(vpe) if is_renderable_ps_viewport(vpe) => Some(vpe.as_ref()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn append_ps_viewport_boxes(
     is_ps: bool,
     ps_viewports: &[&acadrust::entities::Viewport],
@@ -723,26 +730,14 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
-/// The polyline without the frame of its spline fit (vertex flag 16), which AutoCAD hides
-/// (`SPLFRAME` 0). Kept as it is when the frame is all there is.
-fn without_spline_frame(p: &acadrust::entities::Polyline2D) -> Cow<'_, acadrust::entities::Polyline2D> {
-    let frame = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let fitted = p.vertices.iter().filter(|v| v.flags.bits() & frame == 0).count();
-    if fitted == p.vertices.len() || fitted < 2 {
-        return Cow::Borrowed(p);
-    }
-    let mut shown = p.clone();
-    shown.vertices.retain(|v| v.flags.bits() & frame == 0);
-    Cow::Owned(shown)
-}
-
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
 fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
-    for v in &p.vertices {
+    // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
+    for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
         let (start, end) = if v.start_width == 0.0 && v.end_width == 0.0 {
             (p.start_width, p.end_width)
         } else {
@@ -4051,7 +4046,6 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let p = &*without_spline_frame(p);
                 if let Some(lp) = polyline2d_wide_view(p) {
                     let wide = EntityType::LwPolyline(lp);
                     let sub = EmitCtx {
@@ -5084,7 +5078,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_mtext_entity(m, ctx);
             }
             EntityType::AttributeEntity(att) => {
-                if att.flags.invisible {
+                if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                     return self.skip_entity(e, "attribute_hidden");
                 }
                 if let Some(label) = self.attribute_label(att) {
@@ -5326,7 +5320,7 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
+                let gdt_rows = crate::protocol::parse_gdt_tolerance_with_ctx(&self.decode_ctx, &tol.text);
                 let base_rot = tol.direction.y.atan2(tol.direction.x);
                 let cr = base_rot.cos();
                 let sr = base_rot.sin();
@@ -5351,25 +5345,25 @@ impl<'a> RichBuildCtx<'a> {
 
                         let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
                         cells.push(row.symbol.clone());
-                        let mut tol_str = String::new();
-                        if row.diameter_zone {
-                            tol_str.push('⌀');
-                        }
-                        if let Some(v) = row.tolerance_value {
+                        let tol_str = if let Some(v) = row.tolerance_value {
+                            let mut value = String::new();
+                            if row.diameter_zone {
+                                value.push('⌀');
+                            }
                             let s = format!("{v:.4}");
-                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                        } else if !row.raw_tolerance.is_empty() {
-                            tol_str.push_str(&row.raw_tolerance);
-                        }
-                        if let Some(ref mmod) = row.material_modifier {
-                            match mmod.as_str() {
-                                "MMC" => tol_str.push('Ⓜ'),
-                                "LMC" => tol_str.push('Ⓛ'),
-                                "RFS" => tol_str.push('Ⓢ'),
-                                "P" => tol_str.push('Ⓟ'),
+                            value.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+                            match row.material_modifier.as_deref() {
+                                Some("MMC") => value.push('Ⓜ'),
+                                Some("LMC") => value.push('Ⓛ'),
+                                Some("RFS") => value.push('Ⓢ'),
+                                Some("P") => value.push('Ⓟ'),
                                 _ => {}
                             }
-                        }
+                            value
+                        } else {
+                            // A compound value already includes its diameter and modifier.
+                            row.raw_tolerance.clone()
+                        };
                         cells.push(tol_str);
                         for d in &row.datums {
                             cells.push(d.clone());
@@ -5737,7 +5731,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let previous = std::mem::replace(&mut self.origin_path, attr_path);
                 for att in &ins.attributes {
-                    if att.flags.invisible || att.common.invisible {
+                    if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
@@ -7473,7 +7467,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             || ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible)
+                .any(|a| cad_kernel::attrib_display_visible(a, visit.doc.header.attribute_visibility))
         {
             return false;
         }

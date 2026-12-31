@@ -1,10 +1,16 @@
 //! Attribute definitions live in block coordinates. Their values and positions
 //! belong to individual INSERTs, with independent persistent child handles.
 use super::{properties::check_text, transforms::validate_placement};
+use crate::decode_ctx::DocDecodeCtx;
 use crate::expander::{as_insert_mut, resolve_insert_block};
+use crate::geometry_core::TextSource;
 use acadrust::{
-    entities::{AttributeDefinition, AttributeEntity, Insert},
+    entities::{
+        AttributeDefinition, AttributeEntity, Entity, HorizontalAlignment, Insert, MirrorOptions,
+        VerticalAlignment,
+    },
     objects::ObjectType,
+    types::Transform,
     CadDocument, EntityType, Handle, Vector3,
 };
 use std::collections::{BTreeMap, HashSet};
@@ -58,6 +64,7 @@ pub(super) fn attach(
         return Err("expected static local definition".into());
     }
     let block_bp = cad_kernel::block_base_point(doc, &ins.block_name);
+    let decode = DocDecodeCtx::from_doc(doc, None);
     let mut seen = HashSet::new();
     for &handle in &block.entity_handles {
         let Some(EntityType::AttributeDefinition(d)) = doc.get_entity(handle) else {
@@ -74,8 +81,15 @@ pub(super) fn attach(
         {
             return Err("expected unique single-line XY attribute definitions".into());
         }
-        let attr = derived_attribute(d, values.remove(&key), block_bp, ins, doc.header.mirror_text)
-            .map_err(|e| e.message().to_owned())?;
+        let attr = derived_attribute(
+            d,
+            values.remove(&key),
+            block_bp,
+            ins,
+            doc.header.mirror_text,
+            TextSource { doc: &*doc, decode: &decode },
+        )
+        .map_err(|e| e.message().to_owned())?;
         ins.attributes.push(attr);
     }
     complete(values)?;
@@ -91,17 +105,21 @@ pub(super) fn attach(
 /// error is the same refusal `attach` reports, so no child is created.
 /// Decompile checks source instances against this same derivation, because
 /// replaying `d.insert(..., { attrs })` can restore nothing else (#1013).
+/// `text` holds the styles and the decoder of the document receiving the ATTRIB,
+/// which reads its value as `query` does, since a readable reflection moves the
+/// text by its measured advance (#1331).
 pub(crate) fn derived_attribute(
     d: &AttributeDefinition,
     value: Option<String>,
     block_bp: Vector3,
     ins: &Insert,
     mirror_text: bool,
+    text: TextSource<'_>,
 ) -> Result<AttributeEntity, crate::CadError> {
     let mut attr = AttributeEntity::from_definition(d, value);
     attr.insertion_point = attr.insertion_point - block_bp;
     attr.alignment_point = attr.alignment_point - block_bp;
-    place_attribute(&mut attr, ins, mirror_text)?;
+    place_attribute(&mut attr, ins, mirror_text, text)?;
     if attr.horizontal_alignment.to_value() == 0 && attr.vertical_alignment.to_value() == 0 {
         attr.alignment_point = Vector3::ZERO;
     }
@@ -113,6 +131,61 @@ pub(crate) fn derived_attribute(
 /// so replay attaches every ATTRIB of a mirrored INSERT under this value.
 pub(crate) fn created_mirror_text() -> bool {
     CadDocument::new().header.mirror_text
+}
+
+/// The text styles and the decoder of a document `cad.Drawing` creates, for the
+/// ATTRIBs replay attaches.
+pub(crate) struct CreatedText {
+    doc: CadDocument,
+    decode: std::sync::Arc<DocDecodeCtx>,
+}
+
+impl CreatedText {
+    pub(crate) fn source(&self) -> TextSource<'_> {
+        TextSource { doc: &self.doc, decode: &self.decode }
+    }
+}
+
+pub(crate) fn created_text() -> CreatedText {
+    let doc = CadDocument::new();
+    let decode = DocDecodeCtx::from_doc(&doc, None);
+    CreatedText { doc, decode }
+}
+
+/// The advance `query` reports for the ATTRIB: its value decoded with the font of
+/// its style, as `query` decodes it. A hidden value still keeps its place, so it
+/// is measured as if shown.
+fn readable_width(attr: &AttributeEntity, text: TextSource<'_>) -> Option<f64> {
+    let corners = crate::geometry_core::attribute_corners_2d(attr, text)?;
+    let [a, b, ..] = corners;
+    Some((b.0 - a.0).hypot(b.1 - a.1))
+}
+
+/// Reflects one ATTRIB under MIRRTEXT `mirror_text`. Readable text swaps its start
+/// and end, so it moves by its own measured advance, as a TEXT of the same value
+/// does (#1331): the ATTRIBs of one INSERT differ in width, so they never share one.
+pub(super) fn mirror_attribute(
+    attr: &mut AttributeEntity,
+    transform: &Transform,
+    mirror_text: bool,
+    text: TextSource<'_>,
+) {
+    let (insertion, alignment) = (attr.insertion_point, attr.alignment_point);
+    let options = MirrorOptions {
+        mirror_text,
+        text_width: readable_width(attr, text),
+        ..MirrorOptions::default()
+    };
+    attr.apply_mirror_with_options(transform, options);
+    // Left-aligned text with a top, middle or bottom anchor hangs from the alignment
+    // point. The reflection moves only the insertion point by the width, so move the
+    // anchor along with it.
+    if attr.horizontal_alignment == HorizontalAlignment::Left
+        && attr.vertical_alignment != VerticalAlignment::Baseline
+    {
+        let shift = attr.insertion_point - transform.apply(insertion);
+        attr.alignment_point = transform.apply(alignment) + shift;
+    }
 }
 
 // Decompose the scaled text frame, before rotating it with the INSERT. The
@@ -139,11 +212,8 @@ fn place_attribute(
     attr: &mut AttributeEntity,
     ins: &Insert,
     mirror_text: bool,
+    text: TextSource<'_>,
 ) -> Result<(), crate::CadError> {
-    use acadrust::{
-        entities::{Entity, MirrorOptions},
-        types::Transform,
-    };
     let (sx, sy) = (ins.x_scale(), ins.y_scale());
     let (x, y) = (sx.abs(), sy.abs());
     // Scale both anchors in the block frame. Apply the reflection before
@@ -161,12 +231,11 @@ fn place_attribute(
         } else {
             Vector3::UNIT_X
         };
-        attr.apply_mirror_with_options(
+        mirror_attribute(
+            attr,
             &Transform::from_mirror_line(Vector3::ZERO, axis),
-            MirrorOptions {
-                mirror_text,
-                ..Default::default()
-            },
+            mirror_text,
+            text,
         );
         attr.oblique_angle = -attr.oblique_angle;
     }

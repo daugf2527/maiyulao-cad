@@ -49,6 +49,8 @@ pub struct VirtualRoom {
     pub name: Option<String>,
     pub labels: Vec<String>,
     pub area_cad: f64,
+    /// Sum of the final exterior areas, before deducting enclosed holes. An embedded
+    /// column changes an exterior, while a freestanding column only changes net area.
     pub gross_area_cad: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area_m2: Option<f64>,
@@ -208,6 +210,54 @@ fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
         pts.reverse();
     }
     pts
+}
+
+/// Net area of the largest connected part of a `polygon_difference_components` result.
+///
+/// That producer ranks its parts by `cad_kernel::geom2d::shape_net_area` in its local frame
+/// (`origin` subtracted), largest first, and `net_sample` and the published `vertices` take
+/// `polygons[0]` as the room's primary part. The gate takes that same `polygons[0]` without
+/// re-ranking, and measures it with the same function on the world-coordinate rings the
+/// producer returns. The shoelace sum there is anchored at each ring's first vertex, so the
+/// value agrees with the producer's local-frame score to roundoff at any world offset.
+///
+/// A room is a connected region, so the minimum room area is a per-part gate: disjoint parts
+/// that each fall short of it (the t x t wall flesh left at trimmed double-line wall junctions
+/// and outside corners, #1276) are not a room however many of them one face carries.
+fn largest_part_area(result: &BooleanPolygonsResult) -> f64 {
+    match result.polygons.as_slice() {
+        [] => 0.0,
+        [_] => result.area,
+        [part, ..] => {
+            let rings: Vec<Vec<[f64; 2]>> = std::iter::once(part.exterior.clone())
+                .chain(part.holes.iter().cloned())
+                .collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
+        }
+    }
+}
+
+/// Whether a face dropped by the per-part area gate carries a room-name text in one of its
+/// parts (inside the part's exterior, outside its holes). Dropping such a face loses a name
+/// the drawing gave it, so the caller reports it in `degradation` instead of only tracing it.
+/// Texts that could not name a room (dimensions, numbers, column tags: `name_score <= 0`)
+/// are left out, the same bar a kept room's `name` uses.
+fn parts_carry_room_name(
+    result: &BooleanPolygonsResult,
+    room_texts: &[RoomText],
+    text_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+) -> bool {
+    result.polygons.iter().any(|part| {
+        let bb = poly_bbox(&part.exterior);
+        text_tree
+            .locate_in_envelope_intersecting(AABB::from_corners([bb[0], bb[1]], [bb[2], bb[3]]))
+            .map(|nb| &room_texts[nb.data])
+            .any(|rt| {
+                rt.name_score > 0
+                    && point_in_poly(rt.xy, &part.exterior)
+                    && !part.holes.iter().any(|hole| point_in_poly(rt.xy, hole))
+            })
+    })
 }
 
 fn net_sample(result: &BooleanPolygonsResult, origin: [f64; 2]) -> Option<[f64; 2]> {
@@ -1722,6 +1772,31 @@ fn door_arc_from_entity(e: &crate::scene_ir::SceneEntity, g_min: f64, g_max: f64
     })
 }
 
+/// A short pier abuts a continuous wall at one end and has a return line at
+/// the other. That line can itself have paired with the wall. Counting those
+/// two segments as independent wall faces would reject both sides of the pier.
+fn is_capped_corner_pier(
+    faces: [&RawSeg; 2],
+    [a, b]: [&RawSeg; 2],
+    max_width: f64,
+    snap: f64,
+) -> bool {
+    let length = |s: &RawSeg| (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]);
+    let (cap, wall) = if length(a) < length(b) { (a, b) } else { (b, a) };
+    if length(cap) > max_width || length(wall) <= max_width {
+        return false;
+    }
+    // Both ends of the return must terminate on the candidate faces, not
+    // merely cross them. The far ends must land on the same supporting wall.
+    let joins = |p: [f64; 2], face: &RawSeg| {
+        let near = |v: [f64; 2]| (p[0] - v[0]).hypot(p[1] - v[1]) <= snap;
+        (near(face.a) && dist_pt_seg(face.b, wall.a, wall.b) <= snap)
+            || (near(face.b) && dist_pt_seg(face.a, wall.a, wall.b) <= snap)
+    };
+    let [left, right] = faces;
+    (joins(cap.a, left) && joins(cap.b, right)) || (joins(cap.b, left) && joins(cap.a, right))
+}
+
 fn padded_seg_envelope(a: [f64; 2], b: [f64; 2], pad: f64) -> AABB<[f64; 2]> {
     AABB::from_corners(
         [a[0].min(b[0]) - pad, a[1].min(b[1]) - pad],
@@ -2771,7 +2846,7 @@ fn extract_rooms_on_layers_with_budget(
     if !short_pair_cands.is_empty() && !step1_budget_hit {
         let confirmed_primary = confirmed_wall.clone();
         let mut piers = Vec::new();
-        let is_perpendicular_jamb_cap = |idx: usize, checks: &mut u64| -> bool {
+        let is_perpendicular_jamb_cap = |idx: usize, mate: usize, checks: &mut u64| -> bool {
             let Some((u_s, _, len_s)) = seg_dirs[idx] else {
                 return false;
             };
@@ -2814,6 +2889,10 @@ fn extract_rooms_on_layers_with_budget(
             let perp_b = collect_perp(s.b, checks);
             for &(ka, ua, ta0, ta1) in &perp_a {
                 for &(kb, ub, tb0, tb1) in &perp_b {
+                    *checks += 1;
+                    if *checks > budget.max_step1_checks {
+                        return true;
+                    }
                     if ka == kb {
                         continue;
                     }
@@ -2823,7 +2902,10 @@ fn extract_rooms_on_layers_with_budget(
                     }
                     let (b0, b1) = if dot >= 0.0 { (tb0, tb1) } else { (-tb1, -tb0) };
                     let ov = ta1.min(b1) - ta0.max(b0);
-                    if ov >= w_min * 0.5 {
+                    if ov >= w_min * 0.5 && !is_capped_corner_pier(
+                        [s, &cand_segs[mate]], [&cand_segs[ka], &cand_segs[kb]],
+                        w_max, 1.0 / strip_key_inv,
+                    ) {
                         return true;
                     }
                 }
@@ -2875,8 +2957,8 @@ fn extract_rooms_on_layers_with_budget(
                 step1_budget_hit = true;
                 break;
             }
-            if is_perpendicular_jamb_cap(i, &mut step1_checks)
-                || is_perpendicular_jamb_cap(j, &mut step1_checks)
+            if is_perpendicular_jamb_cap(i, j, &mut step1_checks)
+                || is_perpendicular_jamb_cap(j, i, &mut step1_checks)
             {
                 continue;
             }
@@ -4156,7 +4238,6 @@ fn extract_rooms_on_layers_with_budget(
         pts: &'a [[f64; 2]],
         vcount: usize,
         net_area: f64,
-        gross_area: f64,
         bb: [f64; 4],
         centroid: [f64; 2],
         net: BooleanPolygonsResult,
@@ -4172,6 +4253,7 @@ fn extract_rooms_on_layers_with_budget(
     let mut remaining = budget.max_overlay_work;
     let mut faces_skipped_clip_cap = 0usize;
     let mut max_clips_seen = 0usize;
+    let mut named_faces_below_min_part = 0usize;
     'faces: for f in 0..nf {
         crate::cache_version::check_cancelled()?;
         let cf = &cand_faces[f];
@@ -4347,7 +4429,18 @@ fn extract_rooms_on_layers_with_budget(
             "islands" => enclosed_islands.len(), "used" => budget.max_overlay_work - remaining);
 
         let net_area_cad = net.area;
+        // Gate on the largest connected part, not on the sum: a face whose remainder is only
+        // sub-minimum fragments (junction wall flesh of the outer-skin face) is not a room.
+        // Faces that are kept publish their full canonical difference, so replay is unchanged.
         if net_area_cad < min_room_area_cad {
+            continue;
+        }
+        if largest_part_area(&net) < min_room_area_cad {
+            let named = parts_carry_room_name(&net, &room_texts, &text_tree);
+            crate::cad_trace!("rooms.fragments_below_min_area", "face" => f,
+                "parts" => net.polygons.len(), "net" => net_area_cad, "min_area" => min_room_area_cad,
+                "named" => named);
+            named_faces_below_min_part += usize::from(named);
             continue;
         }
 
@@ -4365,7 +4458,6 @@ fn extract_rooms_on_layers_with_budget(
             pts: &cf.pts,
             vcount: cf.vcount,
             net_area: net_area_cad,
-            gross_area: cf.gross_area,
             bb,
             centroid,
             net,
@@ -4374,6 +4466,12 @@ fn extract_rooms_on_layers_with_budget(
             enclosed_islands,
             subtracted_count,
         });
+    }
+    if named_faces_below_min_part > 0 {
+        degradation.push(format!(
+            "virtual_rooms_named_faces_below_min_part_area(count={named_faces_below_min_part},min_room_area_m2={})",
+            rules.min_room_area_m2
+        ));
     }
     if faces_skipped_clip_cap > 0 {
         degradation.push(format!(
@@ -4401,6 +4499,12 @@ fn extract_rooms_on_layers_with_budget(
         let canonical_polygons = geometry
             .polygon_components()
             .ok_or_else(|| "room overlay did not produce polygon geometry".to_string())?;
+
+        // The candidate face predates all wall and island clipping. Follow the same
+        // placed contours as net area, including every component, but leave holes filled.
+        let gross_area_cad = canonical_polygons.iter()
+            .map(|part| cad_kernel::geom2d::contour_signed_area(&part.exterior).abs())
+            .sum::<f64>();
 
         // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
@@ -4491,7 +4595,7 @@ fn extract_rooms_on_layers_with_budget(
             name,
             labels,
             area_cad: r2(area_cad),
-            gross_area_cad: r2(kr.gross_area),
+            gross_area_cad: r2(gross_area_cad),
             area_m2,
             perimeter_cad: r2(perimeter_cad),
             centroid: [r2(centroid[0]), r2(centroid[1])],
@@ -4602,7 +4706,9 @@ mod tests {
         }
         assert_eq!(overlay_remaining(&[&a[..]; 200], AecRoomsBudget::default().max_overlay_work), None);
     }
-    use acadrust::entities::{Arc, Line, LwPolyline, LwVertex, Text};
+    use acadrust::entities::{
+        Arc, Line, LwPolyline, LwVertex, Text, TextHorizontalAlignment, TextVerticalAlignment,
+    };
     use acadrust::{CadDocument, EntityType, Vector2, Vector3};
 
     fn add_poly(doc: &mut CadDocument, pts: &[(f64, f64)], closed: bool, layer: &str) {
@@ -4631,6 +4737,138 @@ mod tests {
             assert!(x > 0. && x < 10. && y > 0. && y < 10.);
             assert!(x < 3. || x > 7. || y < 3. || y > 7.);
         }
+    }
+
+    #[test]
+    fn largest_part_area_measures_each_part_net_of_its_own_holes() {
+        let empty = BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
+        assert_eq!(largest_part_area(&empty), 0.);
+        let part_area = |p: &OverlayPolygon| {
+            let rings: Vec<Vec<[f64; 2]>> =
+                std::iter::once(p.exterior.clone()).chain(p.holes.iter().cloned()).collect();
+            cad_kernel::geom2d::shape_net_area(&rings)
+        };
+        // A 10 x 10 face cut by a vertical strip (x 2..3) and a horizontal strip (y 8..8.5,
+        // x 3..10), with a 1 x 1 shaft in the lower right part: three disjoint parts of
+        // 20, 7 * 8 - 1 = 55 and 7 * 1.5 = 10.5. The largest part is not the first drawn,
+        // carries a hole, and the gate must read it net of that hole at any world offset.
+        let face = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        let v_strip = [[2., -1.], [3., -1.], [3., 11.], [2., 11.]];
+        let h_strip = [[2.5, 8.], [11., 8.], [11., 8.5], [2.5, 8.5]];
+        let shaft = [[5., 4.], [6., 4.], [6., 5.], [5., 5.]];
+        for offset in [0., 1e7, 1e9] {
+            let shift = |pts: [[f64; 2]; 4]| pts.map(|[x, y]| [x + offset, y + offset]);
+            let (face, v, h, s) = (shift(face), shift(v_strip), shift(h_strip), shift(shaft));
+            let net = polygon_difference_components(&face, &[&v, &h, &s], [offset, offset]);
+            assert_eq!(net.polygons.len(), 3, "offset={offset}: {:?}", net.polygons);
+            let largest = largest_part_area(&net);
+            assert!((largest - 55.).abs() < 1e-6, "offset={offset}: largest={largest}");
+            assert_eq!(net.polygons[0].holes.len(), 1, "offset={offset}");
+            for part in &net.polygons {
+                assert!(part_area(part) <= largest + 1e-9, "offset={offset}: {part:?}");
+            }
+            assert!((net.area - (20. + 55. + 10.5)).abs() < 1e-6, "offset={offset}: {}", net.area);
+            // One part: the gate is exactly the canonical net area, holes included.
+            let shell = shift([[0., 0.], [2., 0.], [2., 10.], [0., 10.]]);
+            let single = polygon_difference_components(&shell, &[&s], [offset, offset]);
+            assert_eq!(single.polygons.len(), 1);
+            assert_eq!(largest_part_area(&single), single.area);
+            assert!((single.area - 20.).abs() < 1e-6);
+        }
+    }
+
+    /// `rows` x `cols` bays with trimmed 240 mm double-line walls: one outer-skin ring and one
+    /// inner-face ring per room, all drawn as separate LINEs, one name per room (#1276).
+    fn trimmed_wall_grid(rows: usize, cols: usize, bay: f64) -> CadDocument {
+        let t = 240.0;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4; // mm
+        let rect = |doc: &mut CadDocument, x0: f64, y0: f64, x1: f64, y1: f64| {
+            let c = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+            for i in 0..4 {
+                let (a, b) = (c[i], c[(i + 1) % 4]);
+                let mut line = Line::from_coords(a.0, a.1, 0.0, b.0, b.1, 0.0);
+                line.common.layer = "WALL".to_string();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+        };
+        rect(&mut doc, -t / 2., -t / 2., cols as f64 * bay + t / 2., rows as f64 * bay + t / 2.);
+        for r in 0..rows {
+            for c in 0..cols {
+                let (x, y) = (c as f64 * bay, r as f64 * bay);
+                rect(&mut doc, x + t / 2., y + t / 2., x + bay - t / 2., y + bay - t / 2.);
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(format!("ROOM{r}{c}"), Vector3::new(x + bay / 2., y + bay / 2., 0.0))
+                        .with_height(300.0),
+                ))
+                .unwrap();
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn trimmed_wall_junction_squares_are_not_an_unnamed_room() {
+        // 2x3: ten 0.0576 m2 junction/corner squares sum to 0.576 m2 > 0.45 m2 (#1276).
+        for (rows, cols) in [(1, 2), (2, 2), (2, 3), (3, 4)] {
+            let doc = trimmed_wall_grid(rows, cols, 3600.0);
+            let rep = extract_virtual_rooms_from_doc(&doc, "grid.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), rows * cols, "{rows}x{cols}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.is_empty()), "{:?}", rep.virtual_rooms);
+            let want = (rows * cols) as f64 * 3.36 * 3.36;
+            let total = rep.virtual_rooms_total_area_m2.unwrap();
+            assert!((total - want).abs() < 0.01, "{rows}x{cols}: total={total} want={want}");
+        }
+    }
+
+    #[test]
+    fn named_face_dropped_as_fragments_is_reported_in_degradation() {
+        // A room name drawn inside a 240 x 240 mm junction square: that face's parts are all
+        // below `min_room_area_m2`, so it is dropped, and the lost name must surface as a
+        // degradation reason rather than only a trace. A dimension-like text in the same
+        // square cannot name a room and must leave the report undegraded.
+        //
+        // The square is the T junction on the outer skin's bottom edge, one of the ten parts
+        // of the dropped outer-skin face; an interior cross junction is not one of them. The
+        // text is middle-centred on it, since a room text binds by its extent's centre and a
+        // left-aligned insert would put that centre on the neighbouring wall strip.
+        const REASON: &str = "virtual_rooms_named_faces_below_min_part_area(";
+        let junction = Vector3::new(3600.0, 0.0, 0.0);
+        for (text, named) in [("卫生间", true), ("1200", false)] {
+            let mut doc = trimmed_wall_grid(2, 3, 3600.0);
+            let mut label = Text::with_value(text.to_string(), junction).with_height(100.0);
+            label.horizontal_alignment = TextHorizontalAlignment::Center;
+            label.vertical_alignment = TextVerticalAlignment::Middle;
+            label.alignment_point = Some(junction);
+            doc.add_entity(EntityType::Text(label)).unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "named.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 6, "{text}: {:?}", rep.virtual_rooms);
+            assert!(rep.virtual_rooms.iter().all(|r| !r.labels.iter().any(|l| l == text)), "{text}");
+            let reasons = &rep.degradation.degraded_reasons;
+            let hits: Vec<_> = reasons.iter().filter(|r| r.starts_with(REASON)).collect();
+            if named {
+                assert!(rep.degradation.degraded, "{text}: {reasons:?}");
+                assert_eq!(hits.len(), 1, "{text}: {reasons:?}");
+                assert!(hits[0].contains("count=1,"), "{text}: {reasons:?}");
+            } else {
+                assert!(hits.is_empty(), "{text}: {reasons:?}");
+                assert!(!rep.degradation.degraded, "{text}: {reasons:?}");
+            }
+        }
+        // The plain grid (names only in the rooms) drops its junction squares silently.
+        let plain = trimmed_wall_grid(2, 3, 3600.0);
+        let rep = extract_virtual_rooms_from_doc(&plain, "plain.dxf", "Model", false, None).unwrap();
+        assert!(!rep.degradation.degraded, "{:?}", rep.degradation);
+    }
+
+    #[test]
+    fn small_connected_room_above_the_minimum_is_still_a_room() {
+        // One 700 x 700 mm room (0.49 m2) in the same trimmed wall: a single connected part
+        // above `min_room_area_m2` must survive the per-part gate.
+        let doc = trimmed_wall_grid(1, 1, 700.0 + 240.0);
+        let rep = extract_virtual_rooms_from_doc(&doc, "small.dxf", "Model", false, None).unwrap();
+        assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
+        assert!((rep.virtual_rooms[0].area_m2.unwrap() - 0.49).abs() < 0.005);
     }
 
     #[test]
@@ -5917,6 +6155,22 @@ mod tests {
             from_line: true,
             curved_wall: false,
         }
+    }
+
+    #[test]
+    fn corner_pier_requires_a_return_ending_at_both_faces() {
+        let left = wall_line([0., 0.], [0., 120.]);
+        let right = wall_line([200., 120.], [200., 0.]);
+        let support = wall_line([-6000., 0.], [6000., 0.]);
+        let cap = wall_line([0., 120.], [200., 120.]);
+        let full_wall = wall_line([-6000., 120.], [6000., 120.]);
+        let overhang = wall_line([0., 120.], [210., 120.]);
+        let check = |candidate: &RawSeg| {
+            is_capped_corner_pier([&left, &right], [candidate, &support], 450., 3.)
+        };
+        assert!(check(&cap));
+        assert!(!check(&full_wall));
+        assert!(!check(&overhang));
     }
 
     #[test]

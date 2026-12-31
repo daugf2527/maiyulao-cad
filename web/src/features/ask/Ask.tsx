@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { SparklesIcon, XIcon } from 'lucide-react'
-import { ANTHROPIC } from '../../../shared/chat'
+import { ANTHROPIC, type Shown } from '../../../shared/chat'
 import { useI18n } from '../../i18n/useI18n'
 import { ApiError } from '../../lib/api'
 import { IconButton } from '../../ui/Buttons'
@@ -43,13 +43,18 @@ type Props = {
   onWide: (wide: boolean) => void
   onOpen: () => void
   onClose: () => void
+  /** The AI points at something in the drawing. */
+  onFollow: (shown: Shown, turn: string) => void
+  onStart: (turn: string) => void
+  /** The person wants to see it again. */
+  onShow: (shown: Shown) => void
   onProblem: (error: unknown) => void
 }
 
 const isOutdated = (problem: unknown) => problem instanceof ApiError && ['AI_SIGNED_OUT', 'AI_OTHER_SERVICE'].includes(problem.code)
 
 /** The chat with an AI about the open drawing. It starts in the bar on the drawing, and goes on in the panel. Loaded with the first click on the bar. */
-export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onProblem }: Props) {
+export default function Ask({ about, changing, inPanel, panel, wide, first, signIn, onWide, onOpen, onClose, onFollow, onStart, onShow, onProblem }: Props) {
   const { t } = useI18n()
   const { ask } = t
   const status = useStatus()
@@ -67,7 +72,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
   const canSend = isReady && !status.isPlaceholderData && !status.isError
   const chat = useChat({
     service: canSend ? service : undefined,
-    about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search,
+    about, changing, shown: inPanel || wide, model: choice.model?.id, effort: choice.effort, search: choice.search, onFollow, onStart,
     onUndone: (message) => {
       const { isEdited, problem } = message
       if (isOutdated(problem)) void status.refetch()
@@ -237,6 +242,7 @@ export default function Ask({ about, changing, inPanel, panel, wide, first, sign
               isBusy={running}
               canSend={canSend}
               onEdit={sendEdit}
+              onShow={onShow}
               onAgain={(id) => {
                 chat.again(id)
                 toQuestion()

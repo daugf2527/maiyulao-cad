@@ -1,7 +1,7 @@
 //! Model-space drawing commands shared by CLI, MCP and PyO3.
 mod associative;
 mod attributes;
-pub(crate) use attributes::{created_mirror_text, derived_attribute};
+pub(crate) use attributes::{created_mirror_text, created_text, derived_attribute, CreatedText};
 mod batch;
 mod blocked;
 mod block_ops;
@@ -21,6 +21,8 @@ mod draw_order;
 mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
+#[cfg(feature = "agent-compiler")]
+pub(crate) use entities::escape_mtext_literal;
 pub(crate) use entities::{valid_name, MTEXT_ATTACH};
 mod erase;
 mod evidence;

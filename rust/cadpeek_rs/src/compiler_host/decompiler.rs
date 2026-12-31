@@ -172,6 +172,9 @@ struct EmitCtx {
     /// MIRRTEXT of the document replay creates, which `attach` places the
     /// ATTRIBs of a mirrored INSERT under.
     replay_mirror_text: bool,
+    /// The text styles and decoder of the document replay creates: a readable
+    /// reflection moves each ATTRIB by its value's measured advance (#1331).
+    replay_text: crate::drawing::CreatedText,
     bad_attdef_blocks: HashSet<String>,
     emitted_blocks: HashSet<String>,
     skipped_by_type: BTreeMap<String, usize>,
@@ -348,6 +351,18 @@ impl EmitCtx {
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
+    }
+
+    fn record_extended_losses(&mut self, losses: super::decompiler_ext::ExtLosses) {
+        for (reason, count) in [
+            ("Table(formula_as_value)", losses.formula_cells),
+            ("Table(numeric_as_text)", losses.numeric_cells),
+        ] {
+            if count > 0 {
+                *self.skipped_by_type.entry(reason.to_owned()).or_default() += count;
+                self.skipped_count += count;
+            }
+        }
     }
 
     fn safe_layer(&self, raw: &str) -> String {
@@ -762,23 +777,10 @@ fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    let ctrl_bit = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let mut pts = Vec::with_capacity(p2.vertices.len());
-    let mut bulges = Vec::with_capacity(p2.vertices.len());
-    for v in &p2.vertices {
-        if v.flags.bits() & ctrl_bit != 0 {
-            continue;
-        }
-        pts.push([sign * v.location.x, v.location.y]);
-        bulges.push(sign * v.bulge);
-    }
-    if pts.is_empty() {
-        for v in &p2.vertices {
-            pts.push([sign * v.location.x, v.location.y]);
-            bulges.push(sign * v.bulge);
-        }
-    }
-    (pts, bulges)
+    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+        .iter()
+        .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
+        .unzip()
 }
 
 fn bulge_polyline_json(
@@ -1749,14 +1751,18 @@ fn emit_block_member(
         let handle = format!("{:X}", ec.handle.value());
         emitted = match super::decompiler_ext::try_emit_extended(
             ent,
-            &handle,
-            &ec.layer,
-            &layer,
+            super::decompiler_ext::ExtSource {
+                doc, handle: &handle, raw_layer: &ec.layer, safe_layer: &layer,
+            },
             &style,
             &mut None,
             body,
         ) {
-            Ok(done) => done,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                true
+            }
+            Ok(None) => false,
             Err(reason) => {
                 refused = Some(reason);
                 false
@@ -1965,16 +1971,17 @@ fn emit_single_entity(
             let stroke = ctx.extended_stroke_opt(doc, other);
             match super::decompiler_ext::try_emit_extended(
             other,
-            &handle,
-            raw_layer,
-            &safe_layer,
+            super::decompiler_ext::ExtSource { doc, handle: &handle, raw_layer, safe_layer: &safe_layer },
             &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
             entities_json,
             code,
         ) {
-            Ok(true) => ctx.emitted_count += 1,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                ctx.emitted_count += 1;
+            }
             Err(reason) => ctx.skip(reason),
-            Ok(false) => {
+            Ok(None) => {
                 ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {
@@ -2045,7 +2052,8 @@ fn attributes_replay(
     let mut derived = BTreeMap::new();
     for (tag, d) in defs {
         let value = values.get(tag.as_str()).map(|v| (*v).to_owned());
-        match crate::drawing::derived_attribute(d, value, base, &replayed, ctx.replay_mirror_text) {
+        let mirror = ctx.replay_mirror_text;
+        match crate::drawing::derived_attribute(d, value, base, &replayed, mirror, ctx.replay_text.source()) {
             Ok(attr) => {
                 derived.insert(tag.as_str(), attr);
             }
@@ -2540,6 +2548,7 @@ pub(super) fn decompile_document_with_opts(
         block_attdefs: HashMap::new(),
         block_bases: HashMap::new(),
         replay_mirror_text: crate::drawing::created_mirror_text(),
+        replay_text: crate::drawing::created_text(),
         bad_attdef_blocks: HashSet::new(),
         emitted_blocks: HashSet::new(),
         skipped_by_type: BTreeMap::new(),
