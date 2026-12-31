@@ -1,9 +1,9 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols, execute_stats, finalize_measure_enrichments, JsonOutput,
-    LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec, MeasureRoomsRequest,
-    MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
+    execute_measure_rooms, execute_measure_symbols_at, execute_stats, finalize_measure_enrichments,
+    JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
+    MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
@@ -32,6 +32,35 @@ pub struct MeasureRegion<'a> {
     pub bbox: Bounds,
 }
 
+/// Page field instances in report order, retaining their original indices and counts.
+/// Unmatched legends have no instances. Give each a trailing summary slot so they
+/// remain reachable without displacing any match or bypassing the output limit.
+pub(super) fn retain_symbol_page(
+    report: &mut crate::symbol_takeoff::SymbolTakeoffReport,
+    offset: usize,
+    limit: usize,
+) -> Option<usize> {
+    let end = if limit == 0 {
+        usize::MAX
+    } else {
+        offset.saturating_add(limit)
+    };
+    // Stable partition keeps legend order within each part, including on a mixed page.
+    report.symbols.sort_by_key(|group| group.instances.is_empty());
+    let mut position = 0;
+    report.symbols.retain_mut(|group| {
+        let start = position;
+        position += group.instances.len().max(1);
+        if position <= offset || start >= end {
+            return false;
+        }
+        group.instances.truncate(end - start);
+        group.instances.drain(..offset.saturating_sub(start));
+        true
+    });
+    (end < position).then_some(end)
+}
+
 impl<'a> MeasureRequest<'a> {
     pub fn rooms(&self, bbox: Bounds) -> Result<MeasureRoomsBody, CadError> {
         let o = &self.options;
@@ -51,7 +80,7 @@ impl<'a> MeasureRequest<'a> {
 
     pub fn symbols(&self, bbox: Bounds) -> Result<MeasureSymbolsBody, CadError> {
         let o = &self.options;
-        execute_measure_symbols(&MeasureSymbolsRequest {
+        let request = MeasureSymbolsRequest {
             file: o.file,
             layout: self.flags.layout,
             auto_rotate: o.auto_rotate,
@@ -61,7 +90,8 @@ impl<'a> MeasureRequest<'a> {
             unit: self.flags.unit,
             scale: o.scale,
             pack: self.finalize.pack,
-        })
+        };
+        execute_measure_symbols_at(&request, self.offset)
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {
