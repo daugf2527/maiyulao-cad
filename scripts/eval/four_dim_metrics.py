@@ -539,8 +539,13 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
     the exports themselves rather than on the allocator: an object the export made moves up with the
     handles the edit took, while one from the source DWG keeps its handle. Every object the before
     export holds from `first_new` up must therefore come back in the after export, in the same order,
-    holding the same, at a higher handle. Objects owned by an added entity are the export's data
-    for it, not one of the before export's.
+    holding the same, at a higher handle.
+
+    The after export may hold objects past `first_new` that are none of the before export's: the
+    export's data for an added entity, and records the edit writes besides the entities its receipt
+    lists, such as the `MAIYULAO_LINEAGE_V1` XRECORD a first edit of an AC1021+ DWG adds to the named
+    objects dictionary (#1306). They take handles among the moved objects, so the before objects are
+    matched in order as a subsequence of the after ones rather than pair by pair.
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
@@ -554,12 +559,16 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
             at = s1["owners"][at]
         return at in added
 
-    before = past(s0)
-    after = [(v, h) for v, h in past(s1) if not owned_by_added(h)]
-    misplaced = abs(len(before) - len(after))
-    for (v0, h0), (v1, h1) in zip(before, after):
-        if v1 <= v0 or s0["contents"][h0] != s1["contents"][h1]:
+    after = [(v, s1["contents"][h]) for v, h in past(s1) if not owned_by_added(h)]
+    misplaced = 0
+    at = 0
+    for v0, h0 in past(s0):
+        # Both lists ascend, so the earliest match leaves the most room for the objects after it.
+        j = next((j for j in range(at, len(after)) if after[j][0] > v0 and after[j][1] == s0["contents"][h0]), None)
+        if j is None:
             misplaced += 1
+        else:
+            at = j + 1
     return misplaced
 
 

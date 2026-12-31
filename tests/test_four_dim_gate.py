@@ -304,6 +304,8 @@ class TestReforgedFourDimGate(unittest.TestCase):
             points_at: int | str = 0,
             circle_data: bool = False,
             stray: bool = False,
+            lineage: str = "",
+            drop_spare: bool = False,
         ) -> Path:
             made = [f"{first + i:X}" for i in range(5)]
             notes, record, spare, other, circle_notes = made
@@ -322,10 +324,11 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + entities
                 + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
+                + (pairs(0, "XRECORD", 5, lineage, 330, "C", 100, "AcDbXrecord", 1, "journal") if lineage else "")
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
-                + pairs(0, "XRECORD", 5, spare, 330, "C", 100, "AcDbXrecord", 1, "spare")
+                + ("" if drop_spare else pairs(0, "XRECORD", 5, spare, 330, "C", 100, "AcDbXrecord", 1, "spare"))
                 + pairs(0, "SCALE", 5, other, 330, "C", 100, "AcDbScale", 300, "1:1")
                 + (pairs(0, "DICTIONARY", 5, circle_notes, 330, "100", 100, "AcDbDictionary") if circle_data else "")
                 + pairs(0, "ENDSEC", 0, "EOF"),
@@ -388,6 +391,33 @@ class TestReforgedFourDimGate(unittest.TestCase):
             text = changed.read_text(encoding="utf-8")
             changed.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
             edited = oda_strict_compare_pair(before, changed, {"100", "101"})
+            self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
+
+            # A first edit of an AC1021+ DWG also writes its lineage XRECORD into the named objects
+            # dictionary, at the handle after the added entities, which no receipt change lists. The
+            # export's objects move past it too, and it is no object of the before export.
+            journal = export(root / "journal.dxf", 0x103, added=True, lineage="102")
+            with_journal = oda_strict_compare_pair(before, journal, {"100", "101"})
+            self.assertTrue(with_journal["strict_clean"], with_journal)
+            self.assertEqual(
+                (with_journal["shared_handles_checked"], with_journal["export_objects_left_in_place"]), (4, 0)
+            )
+            # With it there the audit still sees a source object kept in place, an object of the export
+            # that changed or went missing, and an untouched entity repointed or moved to another layer.
+            for change, field in (
+                ({"stray": True}, "export_objects_left_in_place"),
+                ({"drop_spare": True}, "export_objects_left_in_place"),
+                ({"layer": "A-WALL"}, "untouched_retyped_or_layer_drift"),
+                ({"points_at": 3}, "code_360_dict_drift"),
+            ):
+                with self.subTest(journal=change):
+                    base = stray_before if change.get("stray") else before
+                    moved = export(root / "journal_moved.dxf", 0x103, added=True, lineage="102", **change)
+                    other = oda_strict_compare_pair(base, moved, {"100", "101"})
+                    self.assertEqual((other["strict_clean"], other[field]), (False, 1), other)
+            text = journal.read_text(encoding="utf-8")
+            journal.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
+            edited = oda_strict_compare_pair(before, journal, {"100", "101"})
             self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
