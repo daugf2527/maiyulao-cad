@@ -452,13 +452,42 @@ fn a_sharp_corner_of_two_lines_still_ignores_layer() {
     }
 }
 
-/// The ARC or LINE a corner adds between two objects goes on the layer `layer` names only when
-/// that layer is unlocked, as the objects themselves must be.
+/// Two LINEs have always put their fillet ARC or chamfer LINE on the layer `layer` names when it
+/// exists, locked or not, as on main. Such requests keep working; an unknown layer is still refused.
 #[test]
-fn the_new_object_never_goes_on_a_locked_layer() {
+fn the_connector_of_two_lines_still_goes_on_a_locked_layer() {
+    let items = json!([line([0., 0.], [10., 0.]), line([12., 2.], [12., 8.])]);
+    for op in [json!({"op": "fillet", "radius": 1}), json!({"op": "chamfer", "distance": 1})] {
+        for ext in ["dxf", "dwg"] {
+            let dir = hermetic_tempdir();
+            let (src, ids) = create(dir.path(), ext, items.clone());
+            let mut doc = read(&src);
+            doc.layers.get_mut("EDGE").unwrap().lock();
+            write(&src, &doc);
+            let mut op = op.clone();
+            op["handles"] = json!(ids);
+            op["layer"] = json!("EDGE");
+            let what = format!("{ext} {op}");
+            let (out, result) = try_edit(&src, &op);
+            assert_eq!(result["ok"], true, "{what}: {result}");
+            let doc = read(&out);
+            let new = entity(&doc, result["changes"][0]["new_handle_hex"].as_str().unwrap()).common();
+            assert_eq!(new.layer, "EDGE", "{what}");
+            assert!(doc.layers.get("EDGE").unwrap().is_locked(), "{what}");
+            assert!(ids.iter().all(|h| entity(&doc, h).common().layer == "0"), "{what}");
+
+            op["layer"] = json!("NO_SUCH_LAYER");
+            assert_refused(&src, &op, "unknown layer NO_SUCH_LAYER");
+        }
+    }
+}
+
+/// The ARC a corner with an ARC adds goes on the layer `layer` names only when that layer is
+/// unlocked, as the objects themselves must be. Corners with an ARC are new and have no requests
+/// to keep.
+#[test]
+fn the_new_arc_of_a_corner_with_an_arc_never_goes_on_a_locked_layer() {
     let cases = [
-        (json!([line([0., 0.], [10., 0.]), line([12., 2.], [12., 8.])]), json!({"op": "fillet", "radius": 1})),
-        (json!([line([0., 0.], [10., 0.]), line([12., 2.], [12., 8.])]), json!({"op": "chamfer", "distance": 1})),
         (json!([line([0., 0.], [10., 0.]), arc([0., 0.], 10., 0., 90.)]), json!({"op": "fillet", "radius": 2, "picks": [[5, 0], [7, 7]]})),
         (json!([arc([0., 0.], 10., 0., 90.), line([0., 0.], [10., 0.])]), json!({"op": "fillet", "radius": 2, "picks": [[7, 7], [5, 0]]})),
         (json!([arc([0., 0.], 10., 10., 160.), arc([14., 3.], 8., 40., 200.)]), json!({"op": "fillet", "radius": 1.5, "picks": [[2., 9.8], [13., 10.9]]})),

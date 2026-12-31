@@ -202,13 +202,17 @@ pub(super) fn connector_common(
     sources: [&EntityType; 2],
     layer: Option<&str>,
 ) -> Result<EntityCommon, CadError> {
-    let target_layer = layer.map(|name| super::writable_layer(doc, name)).transpose()?;
+    let two_lines = sources.iter().all(|e| matches!(e, EntityType::Line(_)));
+    // The connector between two LINEs has always gone on any existing layer, also a locked one,
+    // and requests written for that keep working. A connector with an ARC is new in this series
+    // and refuses a locked layer, as a LINE merged into a polyline does.
+    let resolve = if two_lines { super::existing_layer } else { super::writable_layer };
+    let target_layer = layer.map(|name| resolve(doc, name)).transpose()?;
     if (target_layer.is_none() && sources[0].common().layer != sources[1].common().layer)
         || sources
             .iter()
             .any(|e| crate::geometry_core::extrusion_thickness(e) != 0.)
     {
-        let two_lines = sources.iter().all(|e| matches!(e, EntityType::Line(_)));
         return Err(CadError::invalid_args(if two_lines {
             "connector requires two unextruded lines on the same layer"
         } else {

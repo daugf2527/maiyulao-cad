@@ -230,7 +230,9 @@ For crossing lines use `picks` to select the two **retained** sides in input
 order. Without picks the intersection must be at or beyond both segments'
 endpoints. A connector takes its properties from the first object; both must
 be on the same layer without extrusion, or `layer` names the layer of the
-connector. Its `id` names the connector, not the two modified inputs (see
+connector. That layer must exist; a corner with an ARC, and a polyline that
+takes a LINE in, also refuse a locked one, while two LINEs accept it as they
+always have. Its `id` names the connector, not the two modified inputs (see
 `source_handles`).
 
 An ARC meets a LINE or another ARC in up to eight corners. As with two lines,
