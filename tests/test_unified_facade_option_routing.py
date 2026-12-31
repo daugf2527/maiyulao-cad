@@ -150,6 +150,16 @@ def test_query_instances_accepts_explicit_defaults_of_entity_only_flags(plan):
     assert want["total"] == 3
 
 
+@pytest.mark.parametrize("instances", [True, False])
+def test_query_trims_list_layers_like_the_csv_form(plan, instances):
+    # The old instance route joined a list into CSV and the kernel trimmed it; the shared route must too.
+    by_csv = cadpeek.query(plan, instances=instances, layers="0")
+    assert by_csv["total"] == (3 if instances else 4)
+    for layers in ([" 0"], ["0 ", "  "], [" 0 ", "NOPE"]):
+        assert cadpeek.query(plan, instances=instances, layers=layers)["total"] == by_csv["total"], layers
+    assert cadpeek.query(plan, instances=instances, layers=[" NOPE "])["total"] == 0
+
+
 def test_render_refusals_match_validate_and_route():
     """The facade copies two `validate_and_route` texts; a Rust rewording must fail here, not drift."""
     src = Path(__file__).resolve().parents[1] / "rust" / "cadpeek_rs" / "src" / "command_dispatch.rs"

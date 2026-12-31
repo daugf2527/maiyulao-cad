@@ -16,14 +16,11 @@ def _call_json(fn: Any, *args: Any, **kwargs: Any) -> Any:
 def _csv_layers(layers: str | list[str] | None) -> str | None:
     return layers if layers is None or isinstance(layers, str) else ",".join(layers)
 
-def _list_layers(layers: str | list[str] | None) -> list[str] | None:
-    return layers if layers is None or isinstance(layers, list) else [p.strip() for p in layers.split(",") if p.strip()]
+def _list_layers(layers: str | list[str] | None) -> list[str] | None:  # a list trims like the CSV form (#1303)
+    return layers if layers is None else [p.strip() for p in (layers.split(",") if isinstance(layers, str) else layers) if p.strip()]
 
-# `RenderRequest::validate_and_route` texts; `render_file` has no plot input, so the facade checks
-# them first. tests/test_unified_facade_option_routing.py pins them to the Rust source (#1303).
-_PLOT_NEEDS_PDF = "plot requires full layout PDF output"
-_STB_NEEDS_PLOT = "stb_layers requires plot"
-
+# `RenderRequest::validate_and_route` texts (`render_file` has no plot input); pinned to Rust by a test (#1303).
+_PLOT_NEEDS_PDF, _STB_NEEDS_PLOT = "plot requires full layout PDF output", "stb_layers requires plot"
 def _refuse(route: str, **given: bool) -> None:  # set options a route never reads fail, not vanish (#1303)
     if names := [k for k, v in given.items() if v]: raise ValueError(f"InvalidArgs: {route} does not support {', '.join(names)}")
 def _eval_result(code: str) -> Any:  # a failed script raises the kernel's text, like the bindings
@@ -74,8 +71,7 @@ def query(
         types=types, block_name=block_name, include_points=include_points,
         limit=(500 if instances else 200) if limit is None else limit, auto_rotate=auto_rotate, offset=offset,
         include_occluded=include_occluded, source=source, count_only=count_only, group_by=group_by,
-        suggest_links=suggest_links, dependencies=dependencies, include_blocks=include_blocks,
-        include_properties=include_properties,
+        suggest_links=suggest_links, dependencies=dependencies, include_blocks=include_blocks, include_properties=include_properties,
     )
 
 def measure(
@@ -88,27 +84,24 @@ def measure(
 ) -> dict[str, Any]:
     """Compute BOM/length/area stats, closed ``loops=True``, or room takeoff ``rooms=True``."""
     if rooms:  # every set option goes to the kernel, which refuses what room takeoff cannot use (#1303)
-        opts: dict[str, Any] = {"layout": layout, "rooms": True, "no_rotate": not auto_rotate, "layers": _list_layers(layers),
+        opts = {k: v for k, v in {"layout": layout, "rooms": True, "no_rotate": not auto_rotate, "layers": _list_layers(layers),
                 "bbox": bbox and list(bbox), "unit": unit, "scale": scale, "limit": limit != 200 and limit,
-                "no_vertices": not include_vertices, "loops": loops, "min_area": min_area != 0.0 and min_area,
-                "gap_tol": gap_tol, "source": source, "include_hidden": include_nonplot_layers,
-                "include_occluded": include_occluded}
-        opts = {k: v for k, v in opts.items() if v is not None and v is not False}
+                "no_vertices": not include_vertices, "loops": loops, "min_area": min_area != 0.0 and min_area, "gap_tol": gap_tol,
+                "source": source, "include_hidden": include_nonplot_layers, "include_occluded": include_occluded}.items()
+                if v is not None and v is not False}
         return _eval_result(f"return cad.measure({json.dumps(str(path))}, {json.dumps(opts)});")
     if loops:
         if source is not None: raise ValueError("InvalidArgs: source conflicts with loops")
         return _call_json(
             _rust_core.loops_file, str(path), layout=layout, layers=_list_layers(layers), bbox=bbox,
             min_area=min_area, include_vertices=include_vertices, limit=limit, auto_rotate=auto_rotate,
-            unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol,
-            include_occluded=include_occluded,
+            unit=unit, scale=scale, include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded,
         )
     _refuse("measure without loops/rooms", min_area=min_area != 0.0, include_vertices=not include_vertices, limit=limit != 200)
     return _call_json(
         _rust_core.stats_file, str(path), layout=layout, auto_rotate=auto_rotate,
         layer_filter=_csv_layers(layers), region_bbox=bbox, unit=unit, scale=scale,
-        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol,
-        include_occluded=include_occluded, source=source,
+        include_nonplot_layers=include_nonplot_layers, gap_tol=gap_tol, include_occluded=include_occluded, source=source,
     )
 
 def render(
@@ -181,7 +174,6 @@ def import_pdf(pdf_path: str | Path, out_path: str | Path, **opts: Any) -> dict[
     return _eval_result(f"return cad.importPdf({json.dumps(str(pdf_path))}, {json.dumps(str(out_path))}, {json.dumps(opts)});")
 
 __all__ = [
-    "__version__", "_rust_core", "annotate", "audit", "build_id", "cad_eval", "clear_doc_cache",
-    "create", "diff", "dts", "edit", "help", "import_pdf", "inspect", "measure", "probe", "query",
-    "render", "version",
+    "__version__", "_rust_core", "annotate", "audit", "build_id", "cad_eval", "clear_doc_cache", "create", "diff", "dts",
+    "edit", "help", "import_pdf", "inspect", "measure", "probe", "query", "render", "version",
 ]
