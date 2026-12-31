@@ -355,63 +355,168 @@ fn inspect_and_render_self_referencing_block_on_off_layer() {
     }
 }
 
-/// An external reference on `layer` at x=100 whose drawing has a long line on layer "0" and a
-/// short one on its own layer WALLS, next to two short visible host lines.
-fn write_xref_host(dir: &Path, name: &str, layer: &str) {
-    use acadrust::{
-        entities::{Insert, Line},
-        tables::BlockRecord,
-    };
-    let line = |to: (f64, f64), layer: &str| {
-        let mut l = Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(to.0, to.1, 0.));
-        l.common.layer = layer.to_owned();
-        EntityType::Line(l)
-    };
-    let mut child = CadDocument::new();
-    child.layers.add(Layer::new("WALLS")).expect("add child layer");
-    child.add_entity(line((5000., 0.), "0")).expect("add child layer-0 line");
-    child.add_entity(line((20., 30.), "WALLS")).expect("add child own-layer line");
-    acadrust::DxfWriter::new(&child).write_to_file(dir.join("child.dxf")).expect("write child dxf");
+/// A line from the origin to `to` on `layer`.
+fn origin_line(to: (f64, f64), layer: &str) -> EntityType {
+    let mut l = acadrust::entities::Line::from_points(Vector3::new(0., 0., 0.), Vector3::new(to.0, to.1, 0.));
+    l.common.layer = layer.to_owned();
+    EntityType::Line(l)
+}
 
+/// An external drawing `child` with a short line on its own layer WALLS and, with `zero_line`, a
+/// long line on layer "0". With `shadow_off`, it also has a layer of its own named OFF that is
+/// off, which its layer-0 content inherits under a host layer of that name.
+fn write_xref_child(dir: &Path, child: &str, zero_line: bool, shadow_off: bool) {
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::new("WALLS")).expect("add child layer");
+    if shadow_off {
+        let mut l = Layer::new("OFF");
+        l.flags.off = true;
+        doc.layers.add(l).expect("add child OFF layer");
+    }
+    if zero_line {
+        doc.add_entity(origin_line((5000., 0.), "0")).expect("add child layer-0 line");
+    }
+    doc.add_entity(origin_line((20., 30.), "WALLS")).expect("add child own-layer line");
+    acadrust::DxfWriter::new(&doc).write_to_file(dir.join(format!("{child}.dxf"))).expect("write child dxf");
+}
+
+/// An external reference to `child` on the host layer `layer` at x=100, next to two short
+/// visible host lines.
+fn write_xref_host(dir: &Path, name: &str, layer: &str, child: &str) {
+    use acadrust::{entities::Insert, tables::BlockRecord};
     let mut host = CadDocument::new();
     for n in ["ON", "OFF"] {
         let mut l = Layer::new(n);
         l.flags.off = n == "OFF";
         host.layers.add(l).expect("add layer");
     }
-    let mut block = BlockRecord::new("CHILD");
+    let block_name = child.to_ascii_uppercase();
+    let mut block = BlockRecord::new(&block_name);
     block.flags.is_xref = true;
-    block.xref_path = "child.dxf".into();
+    block.xref_path = format!("{child}.dxf").into();
     host.block_records.add(block).expect("add xref block");
-    host.add_entity(line((10., 10.), "ON")).expect("add host line");
-    host.add_entity(line((4., 8.), "ON")).expect("add host line");
-    let mut ins = Insert::new("CHILD", Vector3::new(100., 0., 0.));
+    host.add_entity(origin_line((10., 10.), "ON")).expect("add host line");
+    host.add_entity(origin_line((4., 8.), "ON")).expect("add host line");
+    let mut ins = Insert::new(&block_name, Vector3::new(100., 0., 0.));
     ins.common.layer = layer.to_owned();
     host.add_entity(EntityType::Insert(ins)).expect("add xref insert");
     acadrust::DxfWriter::new(&host).write_to_file(dir.join(name)).expect("write host dxf");
 }
 
-/// inspect and render agree on an XREF placed on an OFF layer: it is neither counted nor
-/// framed, so its layer-0 line, which inherits OFF, cannot widen the frame (#1444). The same
-/// reference on a visible layer still counts and frames the whole external drawing.
+/// Inspect and render `name`, returning the count and frame inspect reports and the strokes of
+/// the SVG render, after checking that render frames as inspect does.
+fn framed_strokes(dir: &Path, name: &str) -> (Value, [f64; 4], Vec<String>) {
+    let inspect = run_framed(dir, &["inspect", name])["inspect"].clone();
+    let bbox = &inspect["bbox"];
+    let inspected = ["xmin", "ymin", "xmax", "ymax"].map(|k| bbox[k].as_f64().expect("bbox field"));
+    let svg_name = name.replace(".dxf", ".svg");
+    let render = run_framed(dir, &["render", name, "-o", &svg_name]);
+    assert_eq!(render["bbox"], serde_json::json!(inspected), "{name}: render frames as inspect does");
+    let svg = std::fs::read_to_string(dir.join(&svg_name)).expect("read svg");
+    (inspect["visible_entities"].clone(), inspected, svg_strokes(&svg))
+}
+
+/// The strokes an SVG draws, one per subpath, sorted: two renders compare by what they draw
+/// and where, not by how the renderer groups strokes into elements.
+fn svg_strokes(svg: &str) -> Vec<String> {
+    let mut strokes: Vec<String> = svg
+        .split(" d=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .flat_map(|d| d.split('M').map(str::trim).filter(|p| !p.is_empty()).map(|p| format!("M{p}")))
+        .collect();
+    strokes.sort();
+    strokes
+}
+
+/// An XREF on an OFF layer is entered by the scene walker like one on a visible layer: the
+/// content on its own layers is drawn, and so is its layer-0 content, which takes the host layer
+/// OFF as looked up in the external drawing's own layer table, where it does not exist (#1444).
+/// inspect and render count and frame exactly what the SVG draws: the same strokes and frame as
+/// the reference on a visible layer. When the external drawing has its own OFF layer that is
+/// off, the layer-0 line is hidden, and the frame and strokes equal those of a drawing without it.
 #[test]
 fn inspect_and_render_agree_on_xref_on_off_layer() {
     let ws = temp_ws();
-    for (name, layer, count, frame) in [
-        ("xref_off.dxf", "OFF", 2, [0., 0., 10., 10.]),
-        ("xref_on.dxf", "ON", 3, [0., 0., 5100., 30.]),
-    ] {
-        write_xref_host(ws.path(), name, layer);
-        let inspect = run_framed(ws.path(), &["inspect", name])["inspect"].clone();
-        assert_eq!(inspect["visible_entities"], count, "{name}");
-        let bbox = &inspect["bbox"];
-        let inspected = ["xmin", "ymin", "xmax", "ymax"].map(|k| bbox[k].as_f64().expect("bbox field"));
-        assert_eq!(inspected, frame, "{name}");
-        let render = run_framed(ws.path(), &["render", name, "-o", "xref.svg"]);
-        assert_eq!(render["bbox"], serde_json::json!(frame), "{name}");
-    }
+    let dir = ws.path();
+    let case = |name: &str, layer: &str, child: &str| {
+        write_xref_host(dir, name, layer, child);
+        framed_strokes(dir, name)
+    };
+
+    // Two host lines, the WALLS line and the long layer-0 line.
+    write_xref_child(dir, "child", true, false);
+    let (on_count, on_frame, on_strokes) = case("xref_on.dxf", "ON", "child");
+    assert_eq!(on_count, 3);
+    assert_eq!(on_frame, [0., 0., 5100., 30.]);
+    assert_eq!(on_strokes.len(), 4, "{on_strokes:?}");
+    let (off_count, off_frame, off_strokes) = case("xref_off.dxf", "OFF", "child");
+    assert_eq!(off_count, on_count);
+    assert_eq!(off_frame, on_frame);
+    assert_eq!(off_strokes, on_strokes);
+
+    // The external drawing hides its layer-0 line on its own OFF layer: only the WALLS line
+    // stays, so neither the frame nor the strokes reach x=5100.
+    write_xref_child(dir, "bare", false, false);
+    let (bare_count, bare_frame, bare_strokes) = case("xref_bare.dxf", "ON", "bare");
+    assert_eq!(bare_count, 3);
+    assert_eq!(bare_frame, [0., 0., 120., 30.]);
+    assert_eq!(bare_strokes.len(), 3, "{bare_strokes:?}");
+    write_xref_child(dir, "shadow", true, true);
+    let (shadow_count, shadow_frame, shadow_strokes) = case("xref_shadow.dxf", "OFF", "shadow");
+    assert_eq!(shadow_count, bare_count);
+    assert_eq!(shadow_frame, bare_frame);
+    assert_eq!(shadow_strokes, bare_strokes);
 }
 
+/// Inside an external drawing, a block reference on an OFF layer of that drawing still draws
+/// its contents on their own visible layers, while its layer-0 content inherits OFF. Framing
+/// counts exactly those: the same frame and strokes as the visible line placed directly.
+#[test]
+fn xref_frames_visible_children_of_its_own_off_layer_inserts() {
+    use acadrust::{entities::Insert, tables::BlockRecord};
+    let ws = temp_ws();
+    let dir = ws.path();
+
+    let mut nested = CadDocument::new();
+    nested.layers.add(Layer::new("WALLS")).expect("add layer");
+    let mut hid = Layer::new("HID");
+    hid.flags.off = true;
+    nested.layers.add(hid).expect("add OFF layer");
+    let mut block = BlockRecord::new("B");
+    block.handle = nested.allocate_handle();
+    block.block_entity_handle = nested.allocate_handle();
+    block.block_end_handle = nested.allocate_handle();
+    let owner = block.handle;
+    nested.block_records.add(block).expect("add block");
+    for (to, layer) in [((300., 50.), "WALLS"), ((5000., 0.), "0")] {
+        let mut line = origin_line(to, layer);
+        line.common_mut().owner_handle = owner;
+        nested.add_entity(line).expect("add block line");
+    }
+    nested.add_entity(origin_line((20., 30.), "WALLS")).expect("add line");
+    let mut ins = Insert::new("B", Vector3::new(0., 0., 0.));
+    ins.common.layer = "HID".to_owned();
+    nested.add_entity(EntityType::Insert(ins)).expect("add OFF insert");
+    acadrust::DxfWriter::new(&nested).write_to_file(dir.join("nested.dxf")).expect("write nested dxf");
+    write_xref_host(dir, "xref_nested.dxf", "ON", "nested");
+
+    let mut flat = CadDocument::new();
+    flat.layers.add(Layer::new("WALLS")).expect("add layer");
+    flat.add_entity(origin_line((300., 50.), "WALLS")).expect("add line");
+    flat.add_entity(origin_line((20., 30.), "WALLS")).expect("add line");
+    acadrust::DxfWriter::new(&flat).write_to_file(dir.join("flat.dxf")).expect("write flat dxf");
+    write_xref_host(dir, "xref_flat.dxf", "ON", "flat");
+
+    let (flat_count, flat_frame, flat_strokes) = framed_strokes(dir, "xref_flat.dxf");
+    assert_eq!(flat_count, 3);
+    assert_eq!(flat_frame, [0., 0., 400., 50.]);
+    assert_eq!(flat_strokes.len(), 4, "{flat_strokes:?}");
+    let (nested_count, nested_frame, nested_strokes) = framed_strokes(dir, "xref_nested.dxf");
+    assert_eq!(nested_count, flat_count);
+    assert_eq!(nested_frame, flat_frame);
+    assert_eq!(nested_strokes, flat_strokes);
+}
 /// `summary()` follows the same layer rules for blocks as `entities()`: a layer that is off
 /// hides what is drawn on it and the layer "0" content that inherits it, not the whole block.
 #[test]

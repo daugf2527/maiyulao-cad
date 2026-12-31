@@ -156,10 +156,13 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
     ) -> Result<(), crate::CadError> {
         let rot = self.ctx.rotation;
         let bounds = if cad_kernel::is_insert(e) && !crate::doc_loader::entity_is_visible(e, &self.ctx.layer_states) {
-            let Some(b) = self.off.bounds(e, anno_mat, rot.do_rot.then_some((rot.cos_a, rot.sin_a)))? else {
+            let b = self.off.bounds(e, anno_mat, rot.do_rot.then_some((rot.cos_a, rot.sin_a)))?;
+            // An entered external reference counts like one on a visible layer: its drawing is
+            // framed from the resolved file once the layout is walked.
+            if b.is_none() && !self.off.is_entered_xref(e) {
                 return Ok(());
-            };
-            Some(b)
+            }
+            b
         } else {
             annotated_entity_bbox(
                 self.ctx.doc, e, &self.ctx.blk_bboxes, &self.ctx.xclip_index, &anno_mat,

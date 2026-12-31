@@ -468,13 +468,28 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
 }
 
-/// Reuse the visible-layout walk when a top-level INSERT itself is on an OFF layer.
-/// A definition-wide box would include layer-0 geometry that inherits that layer.
+/// Whether `ent` is an external reference the scene walker enters: one on a layer that is off
+/// but not frozen draws its external drawing like a reference on a visible layer.
+pub(crate) fn is_entered_xref(
+    doc: &CadDocument,
+    layers: &HashMap<String, cad_kernel::expander::LayerState>,
+    ent: &EntityType,
+) -> bool {
+    cad_kernel::as_insert(ent).is_some_and(|ins| {
+        !crate::doc_loader::entity_blocks_container(ent, layers)
+            && cad_kernel::resolve_insert_block(doc, ins).is_some_and(crate::fidelity_ext::is_xref_block)
+    })
+}
+
+/// Reuse the visible-layout walk for a block reference on an OFF layer, which the scene walker
+/// still enters to draw the contents on their own visible layers. A definition-wide box would
+/// include the layer-0 geometry that inherits the OFF layer.
 /// Allocate the walk and its per-layer block cache only on the first such reference.
 ///
-/// The reference adds no box, as before this walk existed, when it is an external reference
-/// (its extents are kept per file, so layer 0 inside it cannot inherit this layer) or when its
-/// contents cannot be bounded (too many entities, invalid geometry). Framing never fails on it.
+/// An external reference has an empty block in the drawing that holds it, so only its own
+/// attributes are bounded here; callers frame the external drawing from its resolved file. A
+/// reference adds no box when its contents cannot be bounded (too many entities, invalid
+/// geometry). Framing never fails on it.
 pub(crate) struct OffInsertBounds<'a> {
     doc: &'a CadDocument,
     decode: &'a DocDecodeCtx,
@@ -491,18 +506,39 @@ impl<'a> OffInsertBounds<'a> {
         Self { doc, decode, layers, walk: None }
     }
 
+    pub(crate) fn is_entered_xref(&self, ent: &EntityType) -> bool {
+        is_entered_xref(self.doc, self.layers, ent)
+    }
+
+    /// Bounds of a top-level reference `ent` on an OFF layer, placed by its annotative matrix and
+    /// then by the view `rotation`.
     pub(crate) fn bounds(
         &mut self,
         ent: &EntityType,
         anno: crate::scene_ir::SceneMat2D,
         rotation: Option<(f64, f64)>,
     ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-        let Some(ins) = cad_kernel::as_insert(ent) else {
-            return Ok(None);
-        };
-        if crate::doc_loader::entity_blocks_container(ent, self.layers)
-            || cad_kernel::resolve_insert_block(self.doc, ins).is_some_and(crate::fidelity_ext::is_xref_block)
-        {
+        let mut world = anno.embedded();
+        if let Some((c, s)) = rotation {
+            world = Mat4::from_affine2d([c, -s, s, c, 0., 0.]).mul(&world);
+        }
+        self.placed_bounds(ent, &world, 0, false, &[])
+    }
+
+    /// Bounds of the reference `ent` at nesting `depth`, placed by `world` and cut by `clips`
+    /// (in the coordinates of `world`). `inherited_hidden` says that layer-0 content at this
+    /// depth takes a layer that is off, which is how a layer-0 reference itself becomes hidden.
+    pub(crate) fn placed_bounds(
+        &mut self,
+        ent: &EntityType,
+        world: &Mat4,
+        depth: usize,
+        inherited_hidden: bool,
+        clips: &[ActiveClip],
+    ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+        // The walk itself skips a reference that is invisible or on a frozen layer, judging a
+        // layer-0 one by the layer it inherits.
+        if !cad_kernel::is_insert(ent) {
             return Ok(None);
         }
         let ctx = self.walk.get_or_insert_with(|| {
@@ -511,17 +547,17 @@ impl<'a> OffInsertBounds<'a> {
             ctx
         });
         let mut acc = BlockExtent::default();
-        let mut world = anno.embedded();
-        if let Some((c, s)) = rotation {
-            world = Mat4::from_affine2d([c, -s, s, c, 0., 0.]).mul(&world);
-        }
-        match visit_extent_entity(ent, &world, ctx, &mut acc, 0) {
+        ctx.zero_hidden = inherited_hidden;
+        ctx.clips.clear();
+        ctx.clips.extend_from_slice(clips);
+        let res = visit_extent_entity(ent, world, ctx, &mut acc, depth);
+        ctx.stack.clear();
+        ctx.clips.clear();
+        ctx.zero_hidden = false;
+        match res {
             Ok(()) => Ok(acc.bbox.map(|[l, b, r, t]| (l, b, r, t))),
             Err(error) => {
                 crate::cache_version::check_cancelled_typed()?;
-                ctx.stack.clear();
-                ctx.clips.clear();
-                ctx.zero_hidden = false;
                 if crate::cad_trace::is_enabled() {
                     crate::cad_trace::emit(
                         "draw.extents.off_insert_skipped",
