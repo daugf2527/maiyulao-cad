@@ -406,3 +406,88 @@ return {
   offset: refused({offset: 0}),
 };
 "#;
+
+#[test]
+fn measure_instances_pages_the_selected_layout_on_both_script_entry_points() {
+    let got = eval_plan(
+        r#"
+const opts = {instances:true, block:"DOOR", limit:1};
+const first = cad.measure("plan.dxf", opts);
+const second = doc.measure({...opts, layout:"Model", offset:1});
+const missing = doc.measure({instances:true, block:"ABSENT"});
+const window = cad.measure("plan.dxf", {instances:true, bbox:[4900,-100,6000,1000]});
+return [
+  [first.ok, second.ok, missing.ok],
+  [typeof first.doc_id, first.doc_id === second.doc_id, missing.doc_id === first.doc_id],
+  [typeof first.snapshot_version, first.snapshot_version === doc.query({instances:true}).snapshot_version,
+   second.snapshot_version === first.snapshot_version, missing.snapshot_version === first.snapshot_version],
+  [first.active_layout, first.total, first.returned, first.truncated, first.next_offset],
+  [first.layout_selection_reason, first.overlapping_block_duplicates_count],
+  [second.total, second.offset, second.returned, second.truncated, second.instances[0].x],
+  [missing.total, missing.instances.length],
+  [window.total, window.instances[0].x],
+  doc.measure().total_inserts
+];
+"#,
+    )
+    .expect("measure instances");
+    assert_eq!(
+        got,
+        json!([
+            [true, true, true],
+            ["string", true, true],
+            ["string", true, true, true],
+            ["Model", 2, 1, true, 1],
+            ["measure_defaults_to_model_space", 0],
+            [2, 1, 1, false, 5000],
+            [0, 0],
+            [1, 5000],
+            3
+        ])
+    );
+}
+
+#[test]
+fn script_measure_keeps_calibrated_totals_while_paging_instances_under_a_saved_unit() {
+    // #1321 x #1417: a conflicting saved unit must not override the calibrated
+    // totals, and must not block the unit-free instance page on the same entry point.
+    let ws = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(ws.path().join(".git")).expect("create .git boundary");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/takeoff_bench/01_dimlfac10_unitless.dxf"),
+        ws.path().join("calibrated.dxf"),
+    )
+    .expect("copy calibrated fixture");
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.path().to_path_buf()),
+        filename: "test.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let script = r#"
+const ctx = {context: {base_unit: "inch"}};
+const conflict = (r) => (r.degraded_reasons || []).includes("unit_context_conflicts_with_calibration");
+const totals = cad.measure("calibrated.dxf", ctx);
+const loops = cad.measure("calibrated.dxf", {...ctx, loops: true});
+const pages = cad.measure("calibrated.dxf", {...ctx, instances: true});
+const matched = cad.measure("calibrated.dxf", {context: {base_unit: "cm"}});
+return [
+  [totals.total_net_area_m2, totals.area_m2_confidence, totals.units_source === "context_verified", totals.degraded, conflict(totals)],
+  [loops.total_net_area_m2, loops.area_m2_confidence, loops.units_source === "context_verified", conflict(loops)],
+  [pages.ok, Array.isArray(pages.instances), typeof pages.total, pages.units_source, conflict(pages)],
+  [matched.total_net_area_m2, matched.area_m2_confidence, conflict(matched)],
+];
+"#;
+    let got = eval_cad_script(script, &opts)
+        .map(|out| out["result"].clone())
+        .expect("measure with saved unit");
+    assert_eq!(
+        got,
+        json!([
+            [24.0, "conflicted", false, true, true],
+            [24.0, "conflicted", false, true],
+            [true, true, "number", "context_verified", false],
+            [24.0, "context_verified", false]
+        ])
+    );
+}

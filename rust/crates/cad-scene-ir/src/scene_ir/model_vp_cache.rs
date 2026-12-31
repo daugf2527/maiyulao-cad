@@ -2036,7 +2036,13 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             let sub_mat = SceneMat2D::projected(visit.child_world);
             let sx = sub_mat.a.hypot(sub_mat.c);
             let sy = sub_mat.b.hypot(sub_mat.d);
-            let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
+            // A negative X scale already encodes the reflection. Undo its sign
+            // on the first column before reading the rotation for replay.
+            let (signed_sx, rotation) = if sub_mat.is_mirrored() {
+                (-sx, (-sub_mat.c).atan2(-sub_mat.a))
+            } else {
+                (sx, sub_mat.rotation_rad())
+            };
             self.ctx.block_instances.push(BlockInstanceRow {
                 source_document_id: self.ctx.source_document_id,
                 referenced_document_id: ins_frame.referenced_document_id,
@@ -2046,7 +2052,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 y: wy,
                 scale_x: signed_sx,
                 scale_y: sy,
-                rotation_deg: sub_mat.rotation_rad().to_degrees(),
+                rotation_deg: rotation.to_degrees(),
                 minsert_row: visit.cell.row,
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
