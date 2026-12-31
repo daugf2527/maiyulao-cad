@@ -96,6 +96,10 @@ fn design_note_summary_caps_both_the_sheet_and_its_frame() {
     let frame = &full["frames"]["frames"][0];
     assert_eq!(frame["design_notes"].as_array().unwrap().len(), 85);
     assert_eq!(frame["design_note_indices"].as_array().unwrap().len(), 85);
+    assert_eq!(frame["design_notes_total"], 85);
+    assert_eq!(frame["design_note_indices_total"], 85);
+    assert!(frame.get("design_notes_truncated").is_none());
+    assert!(frame.get("design_note_indices_truncated").is_none());
     for (args, cap) in [
         (&[][..], 80),
         (&["--max-texts", "2"][..], 2),
@@ -110,6 +114,10 @@ fn design_note_summary_caps_both_the_sheet_and_its_frame() {
         let len = |key: &str| frame[key].as_array().map_or(0, Vec::len);
         assert_eq!(len("design_notes"), cap);
         assert_eq!(len("design_note_indices"), cap);
+        assert_eq!(frame["design_notes_total"], 85);
+        assert_eq!(frame["design_notes_truncated"], true);
+        assert_eq!(frame["design_note_indices_total"], 85);
+        assert_eq!(frame["design_note_indices_truncated"], true);
         if cap > 0 {
             assert_eq!(frame["design_notes"], summary["design_notes"]);
             assert_eq!(frame["design_note_indices"][cap - 1], cap - 1);
@@ -147,5 +155,130 @@ fn design_note_summary_caps_both_the_sheet_and_its_frame() {
     assert!(kept < 85);
     if let Some(indices) = budget["frames"]["frames"][0]["design_note_indices"].as_array() {
         assert!(indices.iter().all(|i| i.as_u64().unwrap() < kept as u64));
+    }
+    assert_frame_note_metadata(&budget["frames"]["frames"][0], kept);
+}
+
+/// A frame read on its own must reveal every cut: a list shorter than its total
+/// carries the matching flag, and its indices stay inside the sheet-wide list.
+fn assert_frame_note_metadata(frame: &Value, top_notes: usize) {
+    let len = |key: &str| frame[key].as_array().map_or(0, Vec::len) as u64;
+    let total = |key: &str| frame[key].as_u64().unwrap_or(0);
+    let cut = |key: &str| frame[key].as_bool().unwrap_or(false);
+    assert_eq!(
+        cut("design_notes_truncated"),
+        len("design_notes") < total("design_notes_total"),
+        "{frame}"
+    );
+    assert_eq!(
+        cut("design_note_indices_truncated"),
+        len("design_note_indices") < total("design_note_indices_total"),
+        "{frame}"
+    );
+    if let Some(indices) = frame["design_note_indices"].as_array() {
+        assert!(indices.iter().all(|i| i.as_u64().unwrap() < top_notes as u64), "{frame}");
+    }
+}
+
+/// Two side-by-side A0 sheets holding `counts[f]` design notes each. Each frame
+/// extracts its own notes, while `design_note_indices` index the sheet-wide list.
+fn write_two_sheets(path: &Path, counts: [u32; 2]) {
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    let sheets = [(0.0_f64, counts[0]), (5200.0, counts[1])];
+    for (f, (x0, n)) in sheets.into_iter().enumerate() {
+        let (x1, y1) = (x0 + 4200.0, 2970.0);
+        dxf.push_str("0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n");
+        for (x, y) in [(x0, 0.0), (x1, 0.0), (x1, y1), (x0, y1)] {
+            write!(dxf, "10\n{x:.1}\n20\n{y:.1}\n").unwrap();
+        }
+        for i in 0..n {
+            let x = x0 + 200.0 + f64::from(i % 8) * 450.0;
+            let y = 200.0 + f64::from(i / 8) * 120.0;
+            write!(
+                dxf,
+                "0\nMTEXT\n8\n0\n10\n{x:.1}\n20\n{y:.1}\n40\n10.0\n1\n\
+                 F{f}-{i:03}\\PDesign airflow 680 m3/h, cooling load 3.6 kW\n"
+            )
+            .unwrap();
+        }
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    std::fs::write(path, dxf).expect("two-sheet drawing");
+}
+
+#[test]
+fn each_frame_flags_its_own_design_note_cuts_on_two_sheets() {
+    let dir = tempfile::tempdir().expect("temporary drawing directory");
+    std::fs::create_dir(dir.path().join(".git")).expect("bound rule-pack discovery");
+    let path = dir.path().join("two-sheets.dxf");
+    write_two_sheets(&path, [6, 5]);
+
+    let full = inspect(&path, &["--full", "--max-texts", "0"]);
+    assert_eq!(full["design_notes_total"], 11);
+    let frames = full["frames"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    for (frame, (notes, first)) in frames.iter().zip([(6, 0), (5, 6)]) {
+        assert_eq!(frame["design_notes_total"], notes, "{frame}");
+        assert_eq!(frame["design_note_indices_total"], notes, "{frame}");
+        assert_eq!(frame["design_note_indices"][0], first, "{frame}");
+        assert!(frame.get("design_notes_truncated").is_none(), "{frame}");
+        assert!(frame.get("design_note_indices_truncated").is_none(), "{frame}");
+    }
+
+    // Per frame: notes kept, notes cut, indices kept, indices cut. The second sheet's
+    // indices start at 6, so a cap of 5 keeps all of its notes but none of its indices.
+    for (cap, expected) in [
+        (5, [(5, true, 5, true), (5, false, 0, true)]),
+        (3, [(3, true, 3, true), (3, true, 0, true)]),
+        (0, [(0, true, 0, true), (0, true, 0, true)]),
+        (11, [(6, false, 6, false), (5, false, 5, false)]),
+    ] {
+        let max_texts = cap.to_string();
+        let summary = inspect(&path, &["--max-texts", &max_texts]);
+        assert_eq!(summary["design_notes_truncated"], cap < 11);
+        let frames = summary["frames"]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        for (frame, (notes, notes_cut, indices, indices_cut)) in frames.iter().zip(expected) {
+            let len = |key: &str| frame[key].as_array().map_or(0, Vec::len);
+            let cut = |key: &str| frame[key].as_bool().unwrap_or(false);
+            assert_eq!(len("design_notes"), notes, "cap {cap}: {frame}");
+            assert_eq!(len("design_note_indices"), indices, "cap {cap}: {frame}");
+            assert_eq!(cut("design_notes_truncated"), notes_cut, "cap {cap}: {frame}");
+            assert_eq!(cut("design_note_indices_truncated"), indices_cut, "cap {cap}: {frame}");
+            assert_frame_note_metadata(frame, cap);
+        }
+    }
+
+    // Requested alone, frames carry no sheet-wide note counts, so each frame says it was cut.
+    let alone = inspect(&path, &["--max-texts", "3", "--fields", "frames"]);
+    assert!(alone.get("design_notes_total").is_none());
+    let frames = alone["frames"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    for (frame, notes) in frames.iter().zip([6, 5]) {
+        assert_eq!(frame["design_notes"].as_array().unwrap().len(), 3, "{frame}");
+        assert_eq!(frame["design_notes_total"], notes, "{frame}");
+        assert_eq!(frame["design_notes_truncated"], true, "{frame}");
+        assert_frame_note_metadata(frame, 0);
+    }
+
+    // A token budget trims again after the cap; every frame flag follows the second cut.
+    for args in [
+        &["--full", "--budget-tokens", "900"][..],
+        &["--max-texts", "5", "--budget-tokens", "1"][..],
+    ] {
+        let trimmed = inspect(&path, args);
+        let pruned = trimmed["budget_pruned"].as_array().unwrap();
+        assert!(pruned.iter().any(|p| p.as_str() == Some("design_notes")), "{trimmed}");
+        assert_eq!(trimmed["design_notes_truncated"], true);
+        let kept = trimmed["design_notes"].as_array().map_or(0, Vec::len);
+        assert!(kept < 5, "{args:?}: kept {kept}");
+        let frames = trimmed["frames"]["frames"].as_array().unwrap();
+        assert_eq!(frames.len(), 2);
+        for (frame, notes) in frames.iter().zip([6, 5]) {
+            assert_eq!(frame["design_notes_total"], notes, "{frame}");
+            assert_eq!(frame["design_note_indices_total"], notes, "{frame}");
+            assert_eq!(frame["design_note_indices_truncated"], true, "{frame}");
+            assert_frame_note_metadata(frame, kept);
+        }
     }
 }

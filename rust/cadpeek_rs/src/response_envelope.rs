@@ -19,7 +19,9 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::advanced_tables::{DiagonalHeaderInfo, OleTableItem, StitchedTableItem};
-use crate::batch_frames::{FrameInfo, FrameReviewCandidate, FramesOutput, SubViewRegion};
+use crate::batch_frames::{
+    DesignNoteCounts, FrameInfo, FrameReviewCandidate, FramesOutput, SubViewRegion,
+};
 use crate::block_defs::BlockDefinitionOut;
 use crate::dim_audit::{DimAnchorAnomaly, DimChainAnomaly};
 use crate::dimensions_scale::{
@@ -151,12 +153,20 @@ impl<T: Serialize> ResponseEnvelope<T> {
 impl FramesOutput {
     /// Apply the output cap after frame detection and semantic analysis. Frame notes
     /// are extracted locally, but the indices refer to the sheet-wide note array.
+    /// Each frame records its own totals and whether either list was cut.
     pub fn limit_inspect_notes(&mut self, full: bool, max_texts: usize) {
-        if !full {
-            for frame in &mut self.frames {
-                frame.design_notes.truncate(max_texts);
-                frame.design_note_indices.retain(|&idx| idx < max_texts);
-            }
+        let cap = if full { usize::MAX } else { max_texts };
+        for frame in &mut self.frames {
+            let notes_total = frame.design_notes.len();
+            let indices_total = frame.design_note_indices.len();
+            frame.design_notes.truncate(cap);
+            frame.design_note_indices.retain(|&idx| idx < cap);
+            frame.design_note_counts = DesignNoteCounts {
+                design_notes_total: notes_total,
+                design_notes_truncated: frame.design_notes.len() < notes_total,
+                design_note_indices_total: indices_total,
+                design_note_indices_truncated: frame.design_note_indices.len() < indices_total,
+            };
         }
     }
 }

@@ -181,6 +181,8 @@ pub fn apply_inspect_token_budget_map(
                 if let Some(fm) = f.as_object_mut() {
                     if fm.remove("design_notes").is_some() {
                         stripped_notes = true;
+                        // A reader of this frame alone must still see that its notes are gone.
+                        fm.insert("design_notes_truncated".into(), Value::Bool(true));
                     }
                 }
             }
@@ -332,22 +334,7 @@ pub fn apply_inspect_token_budget_map(
                     }
                 } else if field == "design_notes" {
                     // Synchronize frames[].design_note_indices so zero out-of-bounds indices survive!
-                    if let Some(fr_obj) = obj.get_mut("frames").and_then(|v| v.as_object_mut()) {
-                        if let Some(farr) = fr_obj.get_mut("frames").and_then(|v| v.as_array_mut())
-                        {
-                            for f in farr.iter_mut() {
-                                if let Some(idxs) = f
-                                    .as_object_mut()
-                                    .and_then(|fm| fm.get_mut("design_note_indices"))
-                                    .and_then(|v| v.as_array_mut())
-                                {
-                                    idxs.retain(|v| {
-                                        v.as_u64().is_some_and(|idx| (idx as usize) < target)
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    trim_frame_note_indices(obj, target);
                     if target == 0 {
                         hints.insert(
                             "frames[].design_notes".to_string(),
@@ -637,6 +624,31 @@ pub fn apply_inspect_token_budget_map(
     }
 }
 
+/// Keep `frames[].design_note_indices` inside the first `target` sheet-wide notes and
+/// flag each frame that lost one, so a frame read on its own still shows the cut.
+fn trim_frame_note_indices(obj: &mut Map<String, Value>, target: usize) {
+    let Some(farr) = obj
+        .get_mut("frames")
+        .and_then(|v| v.get_mut("frames"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for fm in farr.iter_mut().filter_map(Value::as_object_mut) {
+        let cut = fm
+            .get_mut("design_note_indices")
+            .and_then(Value::as_array_mut)
+            .is_some_and(|idxs| {
+                let before = idxs.len();
+                idxs.retain(|v| v.as_u64().is_some_and(|idx| (idx as usize) < target));
+                idxs.len() < before
+            });
+        if cut {
+            fm.insert("design_note_indices_truncated".into(), Value::Bool(true));
+        }
+    }
+}
+
 /// Prefer the layout-specific recovery command over redundant text advice.
 /// Keep the advice when it also explains how to recover truncated notes.
 fn make_room_for_text_recovery(
@@ -847,6 +859,59 @@ mod tests {
         assert!(recovery.contains("--layout \"Model\""));
         assert_eq!(val["design_notes_total"], 0);
         assert!(json_byte_len(&val) <= 1200);
+    }
+
+    #[test]
+    fn budget_trims_flag_each_frame_that_loses_notes_or_indices() {
+        let note = |i: usize| json!({"text": format!("NOTE-{i:03} {}", "n".repeat(200))});
+        let frame = |notes: std::ops::Range<usize>| {
+            let total = notes.len();
+            json!({
+                "design_notes": notes.clone().map(note).collect::<Vec<_>>(),
+                "design_notes_total": total,
+                "design_note_indices": notes.collect::<Vec<_>>(),
+                "design_note_indices_total": total,
+            })
+        };
+        let mut val = json!({
+            "design_notes": (0..12).map(note).collect::<Vec<_>>(),
+            "design_notes_total": 12,
+            "design_notes_truncated": false,
+            "frames": {"frames": [frame(0..6), frame(6..12), {"index": 3}]},
+        });
+        apply_token_budget(&mut val, 300, "drawing.dxf", false);
+        let kept = val["design_notes"].as_array().unwrap().len();
+        assert!(kept < 6, "kept {kept}");
+        assert_eq!(val["design_notes_truncated"], true);
+        let frames = val["frames"]["frames"].as_array().unwrap();
+        for frame in &frames[..2] {
+            assert!(frame.get("design_notes").is_none(), "{frame}");
+            assert_eq!(frame["design_notes_total"], 6, "{frame}");
+            assert_eq!(frame["design_notes_truncated"], true, "{frame}");
+            assert_eq!(frame["design_note_indices_total"], 6, "{frame}");
+            assert_eq!(frame["design_note_indices_truncated"], true, "{frame}");
+            let indices = frame["design_note_indices"].as_array().unwrap();
+            assert!(indices.iter().all(|i| i.as_u64().unwrap() < kept as u64));
+        }
+        // A frame that never held notes gains no flags.
+        assert!(frames[2].get("design_notes_truncated").is_none());
+        assert!(frames[2].get("design_note_indices_truncated").is_none());
+    }
+
+    #[test]
+    fn budget_leaves_frame_flags_alone_when_notes_fit() {
+        let mut val = json!({
+            "design_notes": [{"text": "A"}],
+            "frames": {"frames": [{
+                "design_notes": [{"text": "A"}],
+                "design_notes_total": 1,
+                "design_note_indices": [0],
+                "design_note_indices_total": 1,
+            }]},
+        });
+        let before = val.clone();
+        apply_token_budget(&mut val, 300, "drawing.dxf", false);
+        assert_eq!(val, before);
     }
 
     #[test]
