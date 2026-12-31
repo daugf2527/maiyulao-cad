@@ -343,12 +343,17 @@ def test_instance_query_and_mcp_error(tmp_path):
     assert not bad_out.exists()
 
 
-DIMS_THEN_LINE = """const d = new cad.Drawing();
-d.raw({type: "dimension", axis: "x", from: [0, 0], to: [100, 0], offset: 20});
-d.raw({type: "dimension", axis: "x", from: [200, 0], to: [300, 0], offset: 30});
-d.raw({type: "line", from: [0, 0], to: [400, 0]});
-d.raw(%s);
-"""
+DIM_ROWS = (
+    'd.raw({type: "dimension", axis: "x", from: [0, 0], to: [100, 0], offset: 20});',
+    'd.raw({type: "dimension", axis: "x", from: [200, 0], to: [300, 0], offset: 30});',
+)
+LINE_ROW = 'd.raw({type: "line", from: [0, 0], to: [400, 0]});'
+
+
+def dims_and_line(last, line_after):
+    """Two dimensions, then the immediate LINE and `last` in either order."""
+    tail = [f"d.raw({last});", LINE_ROW] if line_after else [LINE_ROW, f"d.raw({last});"]
+    return "\n".join(["const d = new cad.Drawing();", *DIM_ROWS, *tail]) + "\n"
 
 
 def eval_script(ws, code):
@@ -360,6 +365,14 @@ def eval_script(ws, code):
     )
 
 
+# A trailing LINE separates the input index (deferred_after[i] + i) from the
+# old "immediate count + deferred position" numbering, which is one higher.
+LINE_PLACES = pytest.mark.parametrize(
+    "line_after", [False, True], ids=["line_before", "line_after"]
+)
+
+
+@LINE_PLACES
 @pytest.mark.parametrize(
     ("last", "expected"),
     [
@@ -369,34 +382,49 @@ def eval_script(ws, code):
         ('{type: "dimension", baseline_from: 0, to: [500, 0], offset: 60}', (0, 500, 60)),
     ],
 )
-def test_dimension_refs_after_an_immediate_line_follow_input_index(tmp_path, last, expected):
-    """A LINE after the dimensions must not shift what a later reference means (#1227)."""
-    code = DIMS_THEN_LINE % last + 'cad.create(d.toSpec(), "spec.dxf");\nd.save("session.dxf");\n'
+def test_dimension_refs_around_an_immediate_line_follow_input_index(
+    tmp_path, last, expected, line_after
+):
+    """A LINE before or after the referencing dimension never shifts what it refers to (#1227)."""
+    saves = 'cad.create(d.toSpec(), "spec.dxf");\nd.save("session.dxf");\n'
+    code = dims_and_line(last, line_after) + saves
     proc = eval_script(tmp_path, code)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    types = ["DIMENSION", "DIMENSION", "LINE", "DIMENSION"]
+    if line_after:
+        types[2:] = ["DIMENSION", "LINE"]
     for name in ("spec.dxf", "session.dxf"):
         doc = ezdxf.readfile(tmp_path / name)
         entities = list(doc.modelspace())
-        assert [e.dxftype() for e in entities] == ["DIMENSION", "DIMENSION", "LINE", "DIMENSION"]
-        dim = entities[-1].dxf
+        assert [e.dxftype() for e in entities] == types, name
+        dim = [e for e in entities if e.dxftype() == "DIMENSION"][-1].dxf
         got = (dim.defpoint2.x, dim.defpoint3.x, dim.defpoint.y)
         assert got == pytest.approx(expected), name
 
 
+@LINE_PLACES
 @pytest.mark.parametrize(
     ("ref", "message"),
     [
-        ("continue_from: 2", "entities[3]: no preceding dimension to continue"),
-        ("continue_from: 3", "entities[3]: no preceding dimension to continue"),
-        ("baseline_from: 2", "entities[3]: baseline_from needs its own offset"),
-        ("continue_from: -1", "entities[3]: continue_from must be an earlier index"),
+        ("continue_from: 2", "no preceding dimension to continue"),
+        ("continue_from: 3", "no preceding dimension to continue"),
+        ("baseline_from: 2", "baseline_from needs its own offset"),
+        ("continue_from: -1", "continue_from must be an earlier index"),
     ],
 )
 @pytest.mark.parametrize("save", ['cad.create(d.toSpec(), "out.dxf");', 'd.save("out.dxf");'])
-def test_dimension_refs_to_a_line_or_itself_are_rejected_alike(tmp_path, ref, message, save):
-    """Both save paths reject a reference to the LINE, to itself or before 0 (#1227)."""
-    code = DIMS_THEN_LINE % f'{{type: "dimension", {ref}, to: [500, 0]}}' + save + "\n"
+def test_dimension_ref_errors_name_the_input_index_on_both_paths(
+    tmp_path, ref, message, save, line_after
+):
+    """Both save paths reject a reference to the LINE, to itself, to a later entity or before 0,
+    and prefix the error with the referencing entity's input index (#1227, #1237)."""
+    if line_after and ref == "baseline_from: 2":
+        # Index 2 is the entity itself; refer to the dimension chain instead.
+        ref = "baseline_from: 1"
+    code = dims_and_line(f'{{type: "dimension", {ref}, to: [500, 0]}}', line_after) + save + "\n"
     proc = eval_script(tmp_path, code)
     assert proc.returncode != 0
-    assert message in proc.stdout + proc.stderr
+    idx = 2 if line_after else 3
+    assert f"entities[{idx}]: {message}" in proc.stdout + proc.stderr
+    assert f"entities[{idx + 1}]" not in proc.stdout + proc.stderr
     assert not (tmp_path / "out.dxf").exists()
