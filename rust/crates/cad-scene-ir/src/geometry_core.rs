@@ -2145,8 +2145,13 @@ pub fn entity_bbox_rotated_indexed_with_layers(
     };
     match e {
         EntityType::MultiLeader(ml) => {
-            crate::entity_geom::leader::extract_multileader(ml, &decode_ctx, 1.0, apply_r)
-                .map(|ex| (ex.bbox[0], ex.bbox[1], ex.bbox[2], ex.bbox[3]))
+            use crate::entity_geom::leader::{block_content_bounds, extract_multileader};
+            let lines = extract_multileader(ml, &decode_ctx, 1.0, apply_r).map(|ex| ex.bbox);
+            let block = block_content_bounds(doc, ml, blk_bboxes, &rot_mat);
+            match (lines, block) {
+                (Some(a), Some(b)) => Some(cad_kernel::geom2d::union_box(a, b).into()),
+                (a, b) => a.or(b).map(Into::into),
+            }
         }
         EntityType::Dimension(d) => estimated_bounds(dimension_bounds_2d(doc, e, d, apply_r)),
         other if cad_kernel::is_insert(other) => {
