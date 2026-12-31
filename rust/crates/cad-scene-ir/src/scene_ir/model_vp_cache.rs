@@ -1224,6 +1224,25 @@ fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
+/// Decompose a projected INSERT cell matrix into the `(scale_x, scale_y, rotation_deg)`
+/// that replays it as `R(rotation) * diag(scale_x, scale_y)`. A reflection is carried by a
+/// negative `scale_x`, so its sign is undone on the first column before reading the angle.
+///
+/// The angle is canonical in `(-180, 180]`: a signed-zero `atan2` operand (e.g. `-c` of a
+/// mirrored, unrotated insert) must not export as `-0.0` or `-180.0`.
+#[inline]
+fn instance_scale_rotation(m: &SceneMat2D) -> (f64, f64, f64) {
+    let sx = m.a.hypot(m.c);
+    let sy = m.b.hypot(m.d);
+    let (signed_sx, rotation) = if m.is_mirrored() {
+        (-sx, (-m.c).atan2(-m.a))
+    } else {
+        (sx, m.rotation_rad())
+    };
+    let deg = rotation.to_degrees() + 0.0;
+    (signed_sx, sy, if deg == -180.0 { 180.0 } else { deg })
+}
+
 #[inline]
 fn is_axis_aligned_positive_planar(vp_mat: &Mat4) -> bool {
     let a = vp_mat.0[0];
@@ -2033,16 +2052,8 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 Some(cur) => union_box(cur, final_bb),
                 None => final_bb,
             });
-            let sub_mat = SceneMat2D::projected(visit.child_world);
-            let sx = sub_mat.a.hypot(sub_mat.c);
-            let sy = sub_mat.b.hypot(sub_mat.d);
-            // A negative X scale already encodes the reflection. Undo its sign
-            // on the first column before reading the rotation for replay.
-            let (signed_sx, rotation) = if sub_mat.is_mirrored() {
-                (-sx, (-sub_mat.c).atan2(-sub_mat.a))
-            } else {
-                (sx, sub_mat.rotation_rad())
-            };
+            let (signed_sx, sy, rotation_deg) =
+                instance_scale_rotation(&SceneMat2D::projected(visit.child_world));
             self.ctx.block_instances.push(BlockInstanceRow {
                 source_document_id: self.ctx.source_document_id,
                 referenced_document_id: ins_frame.referenced_document_id,
@@ -2052,7 +2063,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 y: wy,
                 scale_x: signed_sx,
                 scale_y: sy,
-                rotation_deg: rotation.to_degrees(),
+                rotation_deg,
                 minsert_row: visit.cell.row,
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
@@ -2638,5 +2649,71 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+}
+
+#[cfg(test)]
+mod instance_rotation_tests {
+    use super::*;
+
+    /// Raw linear part, keeping the caller's signed zeros exactly.
+    fn mat(a: f64, b: f64, c: f64, d: f64) -> SceneMat2D {
+        SceneMat2D { a, b, c, d, tx: 0.0, ty: 0.0 }
+    }
+
+    fn replay(sx: f64, sy: f64, theta_deg: f64) -> SceneMat2D {
+        let (s, c) = theta_deg.to_radians().sin_cos();
+        mat(sx * c, -sy * s, sx * s, sy * c)
+    }
+
+    fn assert_positive_zero(v: f64, label: &str) {
+        assert!(v == 0.0 && v.is_sign_positive(), "{label}: expected +0.0, got {v:?}");
+    }
+
+    #[test]
+    fn mirrored_unrotated_insert_exports_positive_zero_for_either_signed_zero() {
+        // `-c` of `c == +0.0` is `-0.0`, and `atan2(-0.0, +x)` is `-0.0`.
+        for c in [0.0, -0.0] {
+            let (sx, sy, rot) = instance_scale_rotation(&mat(-2.0, 0.0, c, 3.0));
+            assert_eq!((sx, sy), (-2.0, 3.0));
+            assert_positive_zero(rot, &format!("mirrored c={c:?}"));
+        }
+        let (_, _, rot) = instance_scale_rotation(&mat(2.0, 0.0, -0.0, 3.0));
+        assert_positive_zero(rot, "plain c=-0.0");
+    }
+
+    #[test]
+    fn half_turn_on_a_signed_zero_is_plus_180_not_minus_180() {
+        // Plain: atan2(-0.0, -x) = -pi. Mirrored: -c of +0.0 lands on the same branch.
+        for m in [mat(-2.0, 0.0, -0.0, -3.0), mat(2.0, 0.0, 0.0, -3.0)] {
+            let (_, _, rot) = instance_scale_rotation(&m);
+            assert_eq!(rot.to_bits(), 180.0_f64.to_bits(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn negative_angles_keep_their_sign_and_are_not_wrapped_to_360() {
+        let (sx, sy, rot) = instance_scale_rotation(&mat(0.0, 3.0, -2.0, 0.0));
+        assert_eq!((sx, sy, rot), (2.0, 3.0, -90.0));
+    }
+
+    #[test]
+    fn decomposition_replays_the_original_basis_for_signed_scales() {
+        for (sx, sy, theta) in [
+            (-2.0, 3.0, 0.0),
+            (2.0, -3.0, 30.0),
+            (-2.0, -3.0, 45.0),
+            (2.0, 3.0, 90.0),
+            (-2.0, 3.0, 180.0),
+            (-2.0, 3.0, -120.0),
+        ] {
+            let m = replay(sx, sy, theta);
+            let (gx, gy, rot) = instance_scale_rotation(&m);
+            assert!(rot > -180.0 && rot <= 180.0, "{rot}");
+            let got = replay(gx, gy, rot);
+            for (g, w) in [(got.a, m.a), (got.b, m.b), (got.c, m.c), (got.d, m.d)] {
+                assert!((g - w).abs() < 1e-12, "({sx}, {sy}, {theta}): {got:?} != {m:?}");
+            }
+        }
     }
 }

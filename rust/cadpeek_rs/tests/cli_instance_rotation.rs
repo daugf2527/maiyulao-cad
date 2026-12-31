@@ -64,8 +64,15 @@ fn signed_instance_scales_and_rotation_reproduce_both_local_axes() {
         assert_eq!(rows.len(), cases.len());
         for (i, &(sx, sy, angle)) in cases.iter().enumerate() {
             let x = 100. * (i + 1) as f64;
-            let row = rows.iter().find(|r| r["x"].as_f64() == Some(x)).unwrap();
-            let (sin, cos) = row["rotation_deg"].as_f64().unwrap().to_radians().sin_cos();
+            let row = rows
+                .iter()
+                .find(|r| (r["x"].as_f64().unwrap() - x).abs() < 1e-9)
+                .unwrap();
+            let rotation = row["rotation_deg"].as_f64().unwrap();
+            // Canonical (-180, 180]: never `-0.0` (mirrored, unrotated) nor `-180`.
+            assert!(rotation > -180. && rotation <= 180., "{verb}: {row}");
+            assert!(rotation != 0. || rotation.is_sign_positive(), "{verb}: {row}");
+            let (sin, cos) = rotation.to_radians().sin_cos();
             let (a, b) = (
                 row["scale_x"].as_f64().unwrap(),
                 row["scale_y"].as_f64().unwrap(),
