@@ -2147,7 +2147,8 @@ pub fn entity_bbox_rotated_indexed_with_layers(
         EntityType::MultiLeader(ml) => {
             use crate::entity_geom::leader::{block_content_bounds, extract_multileader};
             let lines = extract_multileader(ml, &decode_ctx, 1.0, apply_r).map(|ex| ex.bbox);
-            let block = block_content_bounds(doc, ml, blk_bboxes, &rot_mat);
+            let source = TextSource { doc, decode: &decode_ctx };
+            let block = block_content_bounds(source, ml, blk_bboxes, &rot_mat);
             match (lines, block) {
                 (Some(a), Some(b)) => Some(cad_kernel::geom2d::union_box(a, b).into()),
                 (a, b) => a.or(b).map(Into::into),

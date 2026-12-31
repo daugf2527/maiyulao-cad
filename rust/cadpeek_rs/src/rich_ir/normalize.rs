@@ -8008,6 +8008,8 @@ mod tests {
         DecodedCustomRenderable,
     };
 
+    mod leader_block;
+
     #[test]
     fn hatch_limit_tracks_accepted_paths_and_whole_hatch_skips() {
         use acadrust::entities::hatch::{BoundaryEdge, BoundaryPath, BoundaryPathFlags, LineEdge, PolylineEdge};
@@ -8320,7 +8322,6 @@ mod tests {
         assert!(!off.primitives.iter().any(|p| matches!(p, RichPrimitive::RasterQuad(_))));
     }
 
-    mod leader_block;
     mod proxy_labels;
 
     #[test]

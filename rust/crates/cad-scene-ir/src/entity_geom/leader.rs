@@ -1,8 +1,11 @@
 //! Bind the document decoder to the kernel's multi-leader projection.
 
 use crate::decode_ctx::DocDecodeCtx;
-use acadrust::entities::MultiLeader;
+use crate::geometry_core::{attribute_corners_2d, TextSource};
+use acadrust::entities::{AttributeEntity, MultiLeader};
+use acadrust::{EntityType, Handle};
 pub use cad_kernel::entity_geom::leader::ExtractedMultiLeader;
+use std::collections::HashMap;
 
 /// Extract canonical 2D geometry, bounding box, arrowheads, landings, and content anchor
 /// for a `MultiLeader` entity under an arbitrary planar projection `apply(x, y) -> (wx, wy)`.
@@ -59,22 +62,89 @@ pub fn block_content_placement<'a>(
         .then_some((record.name.as_str(), mat))
 }
 
-/// At the edge of an unframed drawing the anchor alone would clip the outer half
-/// of a balloon. Reuse the prepared block bounds, including their visibility filters.
+/// Resolve instance values the same way for framing and rendering. The last
+/// override for each definition wins.
+pub fn block_attribute_values(ml: &MultiLeader) -> HashMap<Handle, &str> {
+    ml.block_attributes
+        .iter()
+        .filter_map(|a| {
+            let h = a.attribute_definition_handle?;
+            (!h.is_null()).then_some((h, a.text.as_str()))
+        })
+        .collect()
+}
+
+/// Instantiate only direct, nonconstant ATTDEFs of the content block.
+pub fn block_attribute_value(child: &EntityType, value: &str) -> Option<Box<EntityType>> {
+    let EntityType::AttributeDefinition(def) = child else {
+        return None;
+    };
+    if def.flags.constant {
+        return None;
+    }
+    let mut att = AttributeEntity::from_definition(def, Some(value.to_owned()));
+    att.common = def.common.clone();
+    Some(Box::new(EntityType::AttributeEntity(att)))
+}
+
+/// A value can extend beyond the balloon. A block made of only attribute
+/// definitions may not have a cached geometry box at all.
 pub(crate) fn block_content_bounds(
-    doc: &acadrust::CadDocument,
+    source: TextSource<'_>,
     ml: &MultiLeader,
-    blocks: &std::collections::HashMap<String, (f64, f64, f64, f64)>,
+    blocks: &HashMap<String, (f64, f64, f64, f64)>,
     parent: &crate::transform::Mat4,
 ) -> Option<[f64; 4]> {
+    let doc = source.doc;
     let (name, placement) = block_content_placement(doc, ml)?;
-    let &(l, b, r, t) = blocks.get(name)?;
     let base = cad_kernel::block_base_point(doc, name);
     let world = parent
         .mul(&placement)
         .mul(&crate::transform::Mat4::translation(
             -base.x, -base.y, -base.z,
         ));
-    let corners = [(l, b), (l, t), (r, t), (r, b)].map(|(x, y)| world.apply_xy(x, y).into());
-    cad_kernel::geom2d::bbox_from_points(&corners)
+    let bounds = |pts: [(f64, f64); 4]| {
+        let corners = pts.map(|(x, y)| world.apply_xy(x, y).into());
+        cad_kernel::geom2d::bbox_from_points(&corners)
+    };
+    let mut bbox = blocks
+        .get(name)
+        .and_then(|&(l, b, r, t)| bounds([(l, b), (l, t), (r, t), (r, b)]));
+    if ml.block_attributes.is_empty() {
+        return bbox;
+    }
+    let Some(record) = cad_kernel::resolve_block_record(doc, name) else {
+        return bbox;
+    };
+    let mut values = block_attribute_values(ml);
+    for &h in &record.entity_handles {
+        if values.is_empty() {
+            break;
+        }
+        let Some(value) = values.remove(&h) else {
+            continue;
+        };
+        let Some(entity) = doc
+            .get_entity(h)
+            .and_then(|e| block_attribute_value(e, value))
+        else {
+            continue;
+        };
+        let EntityType::AttributeEntity(att) = entity.as_ref() else {
+            continue;
+        };
+        let layer = cad_kernel::effective_child_layer(&att.common.layer, &ml.common.layer, 1);
+        if att.common.invisible
+            || doc
+                .layers
+                .get(layer)
+                .is_some_and(|l| l.is_off() || l.is_frozen() || !l.is_visible())
+        {
+            continue;
+        }
+        if let Some(bb) = attribute_corners_2d(att, source).and_then(bounds) {
+            bbox = Some(bbox.map_or(bb, |b| cad_kernel::geom2d::union_box(b, bb)));
+        }
+    }
+    bbox
 }

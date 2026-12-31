@@ -1,21 +1,8 @@
 //! Block content is an instance attached to the leader. Its overrides belong
 //! only to ATTDEFs directly inside that block, never to nested INSERTs.
 use super::{resolve_entity_color, EmitCtx, RichBuildCtx, WalkCtx};
-use acadrust::entities::{AttributeEntity, MultiLeader};
-use acadrust::{EntityType, Handle};
-use std::collections::HashMap;
-
-pub(super) fn attribute_value(child: &EntityType, value: &str) -> Option<Box<EntityType>> {
-    let EntityType::AttributeDefinition(def) = child else {
-        return None;
-    };
-    if def.flags.constant {
-        return None;
-    }
-    let mut att = AttributeEntity::from_definition(def, Some(value.to_owned()));
-    att.common = def.common.clone();
-    Some(Box::new(EntityType::AttributeEntity(att)))
-}
+pub(super) use crate::entity_geom::leader::block_attribute_value as attribute_value;
+use acadrust::entities::MultiLeader;
 
 impl RichBuildCtx<'_> {
     pub(super) fn emit_leader_block(
@@ -33,14 +20,7 @@ impl RichBuildCtx<'_> {
         if !world.0.iter().all(|v| v.is_finite()) {
             return self.skip_entity(ctx.e, "nonfinite_projection");
         }
-        let values: HashMap<Handle, &str> = ml
-            .block_attributes
-            .iter()
-            .filter_map(|a| {
-                let h = a.attribute_definition_handle?;
-                (!h.is_null()).then_some((h, a.text.as_str()))
-            })
-            .collect();
+        let values = crate::entity_geom::leader::block_attribute_values(ml);
         let parent_color = resolve_entity_color(
             ml.context.block_content_color,
             &ctx.eff_layer_lower,
