@@ -1256,9 +1256,12 @@ pub(crate) fn extract_callout_clusters_rs(
                     push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
                 }
             }
-            EntityType::Polyline2D(p) if p.vertices.len() <= 32 => {
-                for w in p.vertices.windows(2) {
-                    push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+            EntityType::Polyline2D(p) => {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p);
+                if curve.len() <= 32 {
+                    for w in curve.windows(2) {
+                        push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+                    }
                 }
             }
             EntityType::Leader(ld) => {

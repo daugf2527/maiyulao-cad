@@ -32,7 +32,7 @@ pub fn dependencies(file: &str, key: &str, layout: &str, filters: bool) -> Resul
     let c = e.common();
     let scope = reference_scope(doc, e, key, layout)?;
     let mut links = BTreeSet::new();
-    references::visit(doc, &Default::default(), &[h].into(), |from, to, kind| {
+    references::visit_typed(doc, &Default::default(), &[h].into(), |from, to, kind| {
         if (from == h || to == h) && !to.is_null() {
             links.insert((from, to, kind.to_owned()));
             if links.len() > 4096 {

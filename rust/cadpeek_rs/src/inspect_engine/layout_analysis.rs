@@ -350,6 +350,13 @@ pub(crate) struct LayoutAnalysisInput<'a> {
     pub field_needs: LayoutFieldNeeds,
 }
 
+// Allow roundoff from the circular mean, not a range of near-orthogonal slopes.
+fn is_quarter_turn_multiple(angle: f64) -> bool {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let nearest = (angle / FRAC_PI_2).round() * FRAC_PI_2;
+    (angle - nearest).abs() <= PI * f64::EPSILON
+}
+
 fn detect_guarded_layout_rotation(
     ctx: &DocViewContext<'_>,
     input: &LayoutAnalysisInput<'_>,
@@ -363,11 +370,12 @@ fn detect_guarded_layout_rotation(
         ctx.rotation.do_rot,
         ctx.rotation.ucs_deg,
     );
-    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
-    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
+    // PlotSettings can only turn a physical sheet by multiples of 90 degrees.
+    // Oblique text visible through a viewport is not evidence of a tilted sheet.
     let mut layout_rot_rad = if !input.raw_layout.eq_ignore_ascii_case("Model")
         && layout_plot_info.as_ref().is_some_and(|pi| {
-            pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0
+            pi.sheet_dimensions_in_paper_units().is_some()
+                && (pi.plot_rotation_deg == 0.0 || !is_quarter_turn_multiple(cand_rot_rad))
         }) {
         0.0
     } else {
@@ -552,6 +560,29 @@ fn extract_frame_semantics(
     }
 }
 
+// A quarter turn preserves axis-aligned bounds. Use the sheet including plotted
+// viewports, which are absent from the individual entity bounds.
+fn rotated_viewport_sheet_bbox(
+    input: &LayoutAnalysisInput<'_>,
+    layout_rot_rad: f64,
+) -> Option<BBoxDict> {
+    let b = input.bbox?;
+    if input.raw_layout.eq_ignore_ascii_case("Model")
+        || !is_quarter_turn_multiple(layout_rot_rad)
+        || !input.ents.iter().any(|e| {
+            matches!(e, EntityType::Viewport(vp) if scene_ir::is_renderable_ps_viewport(vp))
+        })
+    {
+        return None;
+    }
+    // The two opposite corners stay opposite. Exact coefficients avoid expanding
+    // the box due to a residual cos(pi/2) or sin(pi) at large coordinates.
+    let (sin, cos) = (-layout_rot_rad).sin_cos();
+    let (x0, y0) = rot_xy(b.xmin, b.ymin, cos.round(), sin.round());
+    let (x1, y1) = rot_xy(b.xmax, b.ymax, cos.round(), sin.round());
+    Some(BBoxDict::from_bounds(x0, y0, x1, y1))
+}
+
 /// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
 /// and callout clusters in either the canonical rotated frame or the upright layout frame.
 pub(crate) fn analyze_layout_semantics(
@@ -627,7 +658,9 @@ pub(crate) fn analyze_layout_semantics(
                 (comb_rot.cos_a, comb_rot.sin_a),
             )?);
         }
-        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
+        let canon_bbox = rotated_viewport_sheet_bbox(input, layout_rot_rad)
+            .or_else(|| compute_smart_bbox_rs(&canon_boxes))
+            .or_else(|| input.bbox.cloned());
 
         let out = extract_frame_semantics(
             ctx,

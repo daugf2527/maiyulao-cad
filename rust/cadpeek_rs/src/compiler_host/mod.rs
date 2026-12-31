@@ -4178,11 +4178,18 @@ return dec.code;
             let mut list = Some(Vec::new());
             let mut code = String::new();
             let e = acadrust::EntityType::Ellipse(el.clone());
-            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
+            let doc = acadrust::CadDocument::new();
+            let done = decompiler_ext::try_emit_extended(
+                &e,
+                decompiler_ext::ExtSource { doc: &doc, handle: "1", raw_layer: "0", safe_layer: "0" },
+                &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" },
+                &mut list,
+                &mut code,
+            );
             (done, list.unwrap_or_default(), code)
         };
         let (done, list, code) = emit(&el);
-        assert_eq!(done, Ok(true), "{code}");
+        assert_eq!(done, Ok(Some(decompiler_ext::ExtLosses::default())), "{code}");
         let rec = &list[0];
         let (sp, ep) = (rec["start_parameter"].as_f64().unwrap(), rec["end_parameter"].as_f64().unwrap());
         assert!((sp + std::f64::consts::FRAC_PI_2).abs() < 1e-12 && ep.abs() < 1e-12, "{rec}");
@@ -4249,8 +4256,15 @@ return dec.code;
             let mut list = Some(Vec::new());
             let mut code = String::new();
             let e = acadrust::EntityType::Ellipse(el.clone());
-            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
-            assert_eq!(done, Ok(true), "{code}");
+            let doc = acadrust::CadDocument::new();
+            let done = decompiler_ext::try_emit_extended(
+                &e,
+                decompiler_ext::ExtSource { doc: &doc, handle: "1", raw_layer: "0", safe_layer: "0" },
+                &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" },
+                &mut list,
+                &mut code,
+            );
+            assert_eq!(done, Ok(Some(decompiler_ext::ExtLosses::default())), "{code}");
             code
         };
         for nz in [1.0, -1.0] {

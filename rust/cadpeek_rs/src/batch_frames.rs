@@ -593,8 +593,7 @@ fn block_looks_like_border(
                     self.check_poly_pts(&pts, lp.is_closed);
                 }
                 EntityType::Polyline2D(p2) if p2.vertices.len() >= 4 => {
-                    let pts: Vec<(f64, f64)> = p2
-                        .vertices
+                    let pts: Vec<(f64, f64)> = cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
                         .iter()
                         .map(|v| xf.apply_ocs_xy(p2.normal, v.location.x, v.location.y, p2.elevation))
                         .collect();
@@ -2034,11 +2033,11 @@ fn collect_raw_frame_candidates(
                 }
             }
             EntityType::Polyline2D(p2) => {
-                if p2.vertices.len() < 2 {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p2);
+                if curve.len() < 2 {
                     continue;
                 }
-                let pts: Vec<(f64, f64)> = p2
-                    .vertices
+                let pts: Vec<(f64, f64)> = curve
                     .iter()
                     .map(|v| {
                         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(p2.normal, v.location.x, v.location.y, p2.elevation);
@@ -2046,9 +2045,9 @@ fn collect_raw_frame_candidates(
                     })
                     .collect();
                 let mut matched_rect = false;
-                if p2.vertices.len() >= 4
-                    && p2.vertices.len() <= 6
-                    && !p2.vertices.iter().any(|v| v.bulge.abs() > 0.05)
+                if curve.len() >= 4
+                    && curve.len() <= 6
+                    && !curve.iter().any(|v| v.bulge.abs() > 0.05)
                 {
                     let p_span = poly_span(&pts);
                     let close_tol = cad_kernel::ScaleContext::relative_span_eps(p_span, 0.015);
