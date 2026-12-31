@@ -30,6 +30,8 @@ struct Sheet {
     /// Extra X offset of the attribute relative to its INSERT, before rotation and scale.
     att_dx: f64,
     value: &'static str,
+    /// Marks the attribute invisible, so it must not reach the INSERT digest at all.
+    hidden: bool,
     /// Adds the TEXT landmarks the alignment needs to recover a rotation or scale.
     landmarks: bool,
     /// Sets the model-space UCS X axis to `rot_deg`, so `diff` auto-rotates the sheet back.
@@ -42,6 +44,7 @@ const BASE: Sheet = Sheet {
     scale: 1.,
     att_dx: 0.,
     value: "A1",
+    hidden: false,
     landmarks: false,
     ucs: false,
 };
@@ -105,6 +108,7 @@ fn drawing(path: &Path, s: &Sheet) {
     a.insertion_point = s.point(110. + s.att_dx, 120.);
     a.height = 10. * s.scale;
     a.rotation = rot;
+    a.flags.invisible = s.hidden;
     ins.attributes.push(a);
     ins.seqend_handle = Some(doc.allocate_handle());
     doc.add_entity(EntityType::Insert(ins)).unwrap();
@@ -173,6 +177,31 @@ fn attribute_edits_still_count_after_alignment() {
         (Sheet { dx: 8500., value: "B2", ..BASE }, "attribute value changed"),
     ] {
         let (counts, applied) = diff_counts(&BASE, &after, true);
+        assert!(applied, "{label}: alignment not applied");
+        assert_eq!(counts, [9, 0, 0, 1], "{label}");
+    }
+}
+
+/// #1487 meets #1502: an INSERT whose only attribute is invisible hashes like one with no
+/// attributes, so neither its offset nor its value may leak into the aligned digest, while
+/// showing or hiding it is still one modification.
+#[test]
+fn hidden_attributes_stay_out_of_the_aligned_digest() {
+    let hidden = Sheet { hidden: true, ..BASE };
+    for (after, label) in [
+        (Sheet { dx: 8500., ..hidden }, "hidden, translated"),
+        (Sheet { dx: 8500., att_dx: 30., ..hidden }, "hidden, moved off its INSERT"),
+        (Sheet { dx: 8500., value: "B2", ..hidden }, "hidden, value changed"),
+    ] {
+        let (counts, applied) = diff_counts(&hidden, &after, true);
+        assert!(applied, "{label}: alignment not applied");
+        assert_eq!(counts, [10, 0, 0, 0], "{label}");
+    }
+    for (before, after, label) in [
+        (&BASE, &Sheet { dx: 8500., ..hidden }, "visible -> hidden"),
+        (&hidden, &Sheet { dx: 8500., ..BASE }, "hidden -> visible"),
+    ] {
+        let (counts, applied) = diff_counts(before, after, true);
         assert!(applied, "{label}: alignment not applied");
         assert_eq!(counts, [9, 0, 0, 1], "{label}");
     }

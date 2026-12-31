@@ -2666,9 +2666,6 @@ fn hash_insert_attributes(
     layer_states: &HashMap<String, crate::LayerState>,
     q_offset: impl Fn(f64, f64) -> (i64, i64),
 ) -> (String, u64) {
-    if ins.attributes.is_empty() {
-        return (String::new(), 0);
-    }
     let (ins_x, ins_y, _, _) = insert_ocs_wcs_placement(ins);
     let mut rows: Vec<(String, String, String, i64, i64)> = ins
         .attributes
@@ -2693,6 +2690,10 @@ fn hash_insert_attributes(
             Some((tag, val, eff_ly.to_string(), qx, qy))
         })
         .collect();
+    // No attributes and no visible attributes describe the same placement.
+    if rows.is_empty() {
+        return (String::new(), 0);
+    }
     rows.sort();
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut parts: Vec<String> = Vec::new();
