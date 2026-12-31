@@ -1270,6 +1270,8 @@ pub fn dimension_bounds_2d(
     Ok(point_bounds(points.into_iter().map(|(x, y)| project(x, y))))
 }
 
+mod dimension_graphics;
+
 /// A prefix cannot certify the extent of the whole dimension.
 fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::CadError> {
     if handles.len() > MAX_DIMENSION_GRAPHICS_CHILDREN {
@@ -1359,56 +1361,13 @@ pub fn dimension_bbox_points_2d(
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let bname = base.block_name.trim();
     if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
-        use cad_kernel::transform::Mat4;
-        let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, d);
-        let source = TextSource { doc, decode: &decode_ctx };
-        for &bh in checked_dimension_children(&dbr.entity_handles)? {
-            let Some(be) = doc.get_entity(bh) else {
-                continue;
-            };
-            if be.common().invisible {
-                continue;
-            }
-            let corners = match be {
-                EntityType::Text(t) => {
-                    let font = doc_style_primary_font(doc, &t.style);
-                    text_visual_corners_2d_with_font(t, &decode_ctx, font)
-                }
-                EntityType::MText(m) => {
-                    let font = doc_style_primary_font(doc, &m.style);
-                    mtext_visual_corners_2d_with_font(m, source, font)?
-                }
-                EntityType::Line(line) => {
-                    if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
-                    }
-                    continue;
-                }
-                EntityType::Point(_) => {
-                    // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
-                    continue;
-                }
-                _ => {
-                    if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
-                        be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
-                    )? {
-                        // When only a box is available, keep all four corners for rotation.
-                        push_valid(x0, y1);
-                        push_valid(x1, y0);
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
-                    }
-                    continue;
-                }
-            };
-            if let Some(corners) = corners {
-                for (cx, cy) in corners {
-                    let (x, y) = placement.apply_xy(cx, cy);
-                    push_valid(x, y);
-                }
-            }
-        }
+        dimension_graphics::collect(
+            TextSource { doc, decode: &decode_ctx },
+            dim_ent,
+            d,
+            checked_dimension_children(&dbr.entity_handles)?,
+            &mut push_valid,
+        )?;
     } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {

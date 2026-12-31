@@ -1689,6 +1689,8 @@ struct RichBuildCtx<'a> {
     merged_linetypes: HashMap<String, Vec<f64>>,
     in_xref: bool,
     in_underlay_page: bool,
+    // Set only while expanding local DIMENSION graphics through the fallback walker.
+    dimension_walk_remaining: Option<usize>,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
@@ -3349,6 +3351,13 @@ impl<'a> RichBuildCtx<'a> {
         let ordered = self.sort_index.handle_view(br.handle, &br.entity_handles);
         stack.push(bname.to_string());
         for &h in ordered.iter() {
+            if let Some(remaining) = &mut self.dimension_walk_remaining {
+                if *remaining == 0 {
+                    self.note_walk_limit();
+                    break;
+                }
+                *remaining -= 1;
+            }
             if let Some(be) = self.doc.get_entity(h) {
                 self.visit_entity(
                     be,
@@ -3490,7 +3499,13 @@ impl<'a> RichBuildCtx<'a> {
             if !self
                 .layer_states
                 .get(&eff_layer_lower)
-                .map(|ls| ls.visible)
+                .map(|ls| {
+                    if self.dimension_walk_remaining.is_some() && !self.in_xref && cad_kernel::is_insert(e) {
+                        !cad_kernel::expander::layer_blocks_container(ls)
+                    } else {
+                        ls.visible
+                    }
+                })
                 .unwrap_or(true)
             {
                 self.record_hidden_layer_skip(eff_layer);
@@ -4805,6 +4820,10 @@ impl<'a> RichBuildCtx<'a> {
                     let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
+                    let root = self.dimension_walk_remaining.is_none() && !self.in_xref;
+                    if root {
+                        self.dimension_walk_remaining = Some(crate::doc_loader::walk_entity_cap());
+                    }
                     self.visit_block(
                         bname,
                         WalkCtx {
@@ -4817,6 +4836,9 @@ impl<'a> RichBuildCtx<'a> {
                         },
                         stack,
                     );
+                    if root {
+                        self.dimension_walk_remaining = None;
+                    }
                     self.parent_alpha = prev_alpha;
                 } else {
                     let exploded = explode_bridge::explode_blockless_dimension(self.doc, e);
@@ -5695,6 +5717,10 @@ impl<'a> RichBuildCtx<'a> {
                     .map(|cell| cell.instance_key(ins));
                 let mut attr_path = self.origin_path;
                 for cell in se3_cells {
+                    if self.dimension_walk_remaining == Some(0) {
+                        self.note_walk_limit();
+                        break;
+                    }
                     let sub_mat = world.mul(&cell.mat4);
                     let child_clip = if let Some((clip, base)) = clip_base
                         .and_then(|base| self.xclip_index.get(ins).map(|clip| (clip, base)))
@@ -6398,6 +6424,7 @@ fn normalize_layout<'a>(
         merged_linetypes: linetypes,
         in_xref: false,
         in_underlay_page: false,
+        dimension_walk_remaining: None,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
         layout_font,
@@ -8116,6 +8143,7 @@ mod tests {
             merged_linetypes: HashMap::new(),
             in_xref: false,
             in_underlay_page: false,
+            dimension_walk_remaining: None,
             is_paper_space: false,
             shx_reg: None,
             layout_font: None,
