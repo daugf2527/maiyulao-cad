@@ -1,6 +1,6 @@
 //! Shared document defaults for one-shot drawings and incremental sessions.
 use super::{
-    entities::{point, positive, valid_label, valid_name},
+    entities::{point, positive, valid_name},
     schema::{LayerSpec, TextStyleSpec},
 };
 use crate::CadError;
@@ -133,15 +133,7 @@ pub(super) fn register_text_styles(
     let mut standard_font_set = false;
     for ts in text_styles {
         let name = ts.name.trim().to_string();
-        // Only a style this call creates must use the symbol-record charset
-        // (`valid_name`); a style already in the source keeps the name it has,
-        // so `edit` can still update e.g. `Owner's` from a legacy drawing.
-        let name_ok = if doc.text_styles.get(&name).is_some() {
-            valid_label(&name)
-        } else {
-            valid_name(&name)
-        };
-        if !name_ok {
+        if !valid_name(&name) {
             return Err(CadError::invalid_args(format!(
                 "invalid text style name '{name}'"
             )));

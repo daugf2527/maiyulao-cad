@@ -4,7 +4,7 @@ use super::{
     attributes,
     batch::{handle, hex, Batch},
     dimensions,
-    entities::{point, positive, valid_label},
+    entities::{point, positive, valid_name},
     schema::Point,
     geometry::{coords, xy},
     transforms::validate,
@@ -76,7 +76,7 @@ pub(super) fn driver(doc: &CadDocument, h: Handle) -> Result<&DimensionLinear, S
 }
 
 fn record(doc: &CadDocument, h: Handle, name: &str, links: &Links) -> Result<Record, String> {
-    if !valid_label(name) || name.len() > 64 || !(1..=32).contains(&links.len()) {
+    if !valid_name(name) || name.len() > 64 || !(1..=32).contains(&links.len()) {
         return Err("expected a parameter name and 1..32 targets".into());
     }
     let d = driver(doc, h)?;

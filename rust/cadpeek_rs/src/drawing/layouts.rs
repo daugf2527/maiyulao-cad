@@ -1,6 +1,6 @@
 //! Paper coordinates are millimetres. Model views retain native drawing units.
 use super::{
-    entities::{point, valid_label},
+    entities::{point, valid_name},
     schema::Sheet,
 };
 use acadrust::{entities::Viewport, objects::ObjectType, CadDocument, EntityType};
@@ -12,7 +12,7 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
         if s.plot_scale.as_deref().is_some_and(|scale| scale != "1:1") {
             return Err("paper plot_scale must be 1:1; set model scale on each viewport".into());
         }
-        if !valid_label(&s.name)
+        if !valid_name(&s.name)
             || s.name.eq_ignore_ascii_case("model")
             || !names.insert(s.name.to_lowercase())
             || w <= 0.
@@ -43,7 +43,7 @@ pub(super) fn create(doc: &mut CadDocument, sheets: Vec<Sheet>) -> Result<(), St
         layout.plot_flags.scale_lineweights = false;
         layout.plot_flags.print_lineweights = s.plot_lineweights.unwrap_or(true);
         if let Some(style) = s.plot_style {
-            if !valid_label(&style)
+            if !valid_name(&style)
                 || !matches!(
                     style.to_ascii_lowercase().rsplit_once('.'),
                     Some((_, "ctb" | "stb"))

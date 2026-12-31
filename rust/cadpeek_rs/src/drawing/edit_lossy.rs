@@ -125,17 +125,15 @@ fn validate_request(req: &EditExtendedReq) -> Result<(usize, usize, usize), CadE
 
 fn add_new_layers(doc: &mut CadDocument, layers: Vec<LayerSpec>) -> Result<(), CadError> {
     for layer in layers {
-        // Report a layer the source already has as a duplicate first: its name
-        // is the source's own (e.g. a legacy `Owner's`), not a bad new name.
-        if doc.layers.contains(&layer.name) {
-            return Err(CadError::invalid_args(format!(
-                "duplicate layer '{}' already exists in source drawing",
-                layer.name
-            )));
-        }
         if !valid_name(&layer.name) || (layer.rgb.is_none() && layer.color == 0) {
             return Err(CadError::invalid_args(format!(
                 "invalid layer '{}' (color must be 1..255 or rgb [r, g, b])",
+                layer.name
+            )));
+        }
+        if doc.layers.contains(&layer.name) {
+            return Err(CadError::invalid_args(format!(
+                "duplicate layer '{}' already exists in source drawing",
                 layer.name
             )));
         }

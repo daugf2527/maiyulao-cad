@@ -247,7 +247,7 @@ pub fn compute_relative_xref_path(overlay_out_path: &Path, base_source_path: &Pa
 /// Sanitize a candidate block name so it complies with CAD symbol-table naming constraints.
 ///
 /// Uses the same extended-name character set and UTF-16 length limit that `audit --spec`
-/// enforces, so an overlay built from any source filename (e.g. `Owner's plan.dwg`) never
+/// enforces, so an overlay built from any source filename (e.g. `A,B plan.dwg`) never
 /// fails its own spec audit with a `symbol_name_*` finding.
 pub(crate) fn sanitize_xref_block_name(candidate: Option<&str>, source_path: &Path) -> String {
     let raw = candidate
@@ -560,9 +560,9 @@ mod tests {
     }
 
     #[test]
-    fn apostrophe_filename_overlay_passes_spec_audit_symbol_names_1300() {
+    fn illegal_char_filename_overlay_passes_spec_audit_symbol_names_1300() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let base_path = dir.path().join("Owner's plan.dwg");
+        let base_path = dir.path().join("Owner's A,B=plan.dwg");
         let mut src_doc = CadDocument::with_version(DxfVersion::AC1015);
         src_doc
             .add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 10.0, 5.0, 0.0)))
@@ -574,8 +574,8 @@ mod tests {
         let bundle =
             build_xref_overlay_bundle(&src_doc, &base_path, &out_dwg, None).expect("build overlay");
         // Only the symbol-table name is sanitized; the XREF path keeps the real filename.
-        assert_eq!(bundle.xref_block_name, "Owner_s plan");
-        assert_eq!(bundle.xref_base_path, "Owner's plan.dwg");
+        assert_eq!(bundle.xref_block_name, "Owner's A_B_plan");
+        assert_eq!(bundle.xref_base_path, "Owner's A,B=plan.dwg");
         assert_eq!(symbol_name_findings(&bundle.doc), Vec::<String>::new());
 
         DwgWriter::write_to_file(&out_dwg, &bundle.doc).expect("write overlay dwg");
@@ -583,7 +583,7 @@ mod tests {
             .expect("open overlay dwg")
             .read()
             .expect("read overlay dwg");
-        assert!(reread_dwg.block_records.get("Owner_s plan").is_some());
+        assert!(reread_dwg.block_records.get("Owner's A_B_plan").is_some());
         assert_eq!(symbol_name_findings(&reread_dwg), Vec::<String>::new());
         let statuses = crate::fidelity_ext::collect_xref_status_rs(&reread_dwg, &out_dwg);
         assert_eq!(statuses.len(), 1);
@@ -596,14 +596,14 @@ mod tests {
             .expect("open overlay dxf")
             .read()
             .expect("read overlay dxf");
-        assert!(reread_dxf.block_records.get("Owner_s plan").is_some());
+        assert!(reread_dxf.block_records.get("Owner's A_B_plan").is_some());
         assert_eq!(symbol_name_findings(&reread_dxf), Vec::<String>::new());
 
         // An explicit --base-block-name candidate goes through the same charset.
         let named =
             build_xref_overlay_bundle(&src_doc, &base_path, &out_dwg, Some("Bob's \"A\""))
                 .expect("build named overlay");
-        assert_eq!(named.xref_block_name, "Bob_s _A_");
+        assert_eq!(named.xref_block_name, "Bob's _A_");
         assert_eq!(symbol_name_findings(&named.doc), Vec::<String>::new());
     }
 
@@ -623,14 +623,14 @@ mod tests {
             assert_eq!(sanitize_xref_block_name(Some(name), src), name);
         }
         // Filename fallback, reserved names and empty results.
-        assert_eq!(sanitize_xref_block_name(None, Path::new("dir/O'Neil.dxf")), "O_Neil");
-        assert_eq!(sanitize_xref_block_name(Some("  "), Path::new("x'y.dwg")), "x_y");
+        assert_eq!(sanitize_xref_block_name(None, Path::new("dir/O'Neil.dxf")), "O'Neil");
+        assert_eq!(sanitize_xref_block_name(Some("  "), Path::new("x,y.dwg")), "x_y");
         assert_eq!(sanitize_xref_block_name(Some("*Model_Space"), src), "_Model_Space");
         assert_eq!(sanitize_xref_block_name(Some("Paper_Space"), src), DEFAULT_XREF_BLOCK_NAME);
         assert_eq!(sanitize_xref_block_name(None, Path::new("")), DEFAULT_XREF_BLOCK_NAME);
         // Length is bounded in UTF-16 units at the spec_audit limit.
-        let quotes = "'".repeat(300);
-        assert_eq!(sanitize_xref_block_name(Some(&quotes), src), "_".repeat(255));
+        let commas = ",".repeat(300);
+        assert_eq!(sanitize_xref_block_name(Some(&commas), src), "_".repeat(255));
         let emoji = "😀".repeat(200);
         let got = sanitize_xref_block_name(Some(&emoji), src);
         assert_eq!(got.encode_utf16().count(), 254);

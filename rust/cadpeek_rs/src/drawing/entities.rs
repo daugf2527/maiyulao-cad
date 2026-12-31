@@ -270,34 +270,26 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
     {
         return Err("invalid multiline text".into());
     }
-    Ok(value
+    Ok(escape_mtext_literal(value))
+}
+
+pub(crate) fn escape_mtext_literal(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', "\\P"))
-}
-
-/// Nonempty, no surrounding whitespace, and within the extended-name length.
-fn name_shape_ok(name: &str) -> bool {
-    !name.is_empty()
-        && name.trim() == name
-        && name.encode_utf16().count() <= crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES
+        .replace('\n', "\\P")
 }
 
 /// A name `cad.Drawing` writes as a symbol-table record (layer, block, linetype,
-/// text or dimension style). Uses the extended-name character set that
-/// `audit --spec` checks, so a record the Drawing creates never fails its own audit.
+/// text or dimension style): nonempty, no surrounding whitespace, within the
+/// extended-name length, and free of the characters `audit --spec` checks, so a
+/// record the Drawing creates never fails its own audit.
 pub(crate) fn valid_name(name: &str) -> bool {
-    name_shape_ok(name) && !name.contains(crate::writeback::spec_audit::is_illegal_symbol_char)
-}
-
-/// A name that never becomes a new symbol-table record: an ATTDEF tag, a
-/// parameter name, a batch id, a layout or plot-style name, or a reference to a
-/// block that already exists. The apostrophe, forbidden only in symbol-table
-/// names, stays allowed here as before.
-pub(crate) fn valid_label(name: &str) -> bool {
-    name_shape_ok(name)
-        && !name.contains(|c: char| c != '\'' && crate::writeback::spec_audit::is_illegal_symbol_char(c))
+    !name.is_empty()
+        && name.trim() == name
+        && name.encode_utf16().count() <= crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES
+        && !name.contains(crate::writeback::spec_audit::is_illegal_symbol_char)
 }
 
 pub(super) fn block_record(
@@ -530,7 +522,7 @@ pub(super) fn add_item(
             style,
         } => {
             let in_block = owner.is_some_and(|h| !super::layout_space::is_layout(doc, h));
-            if !in_block || !valid_label(&tag) || tag.contains(char::is_whitespace) {
+            if !in_block || !valid_name(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());
@@ -555,7 +547,7 @@ pub(super) fn add_item(
             scale_x,
             scale_y,
         } => {
-            if !valid_label(&block) {
+            if !valid_name(&block) {
                 return Err(format!("invalid block {block}"));
             }
             if scale.is_some() && (scale_x.is_some() || scale_y.is_some()) {
@@ -810,19 +802,18 @@ impl MtextLayout {
 
 #[cfg(test)]
 mod name_rule_tests {
-    use super::{valid_label, valid_name};
-    use crate::writeback::spec_audit::ILLEGAL_SYMBOL_CHARS;
+    use super::valid_name;
+    use crate::writeback::spec_audit::{audit_dxf_spec, ILLEGAL_SYMBOL_CHARS};
+    use acadrust::{tables::Layer, CadDocument, DxfVersion};
 
     #[test]
     fn symbol_names_follow_the_spec_audit_charset_1300() {
-        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\u{7f}']) {
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\n', '\u{7f}']) {
             let name = format!("A{c}B");
             assert!(!valid_name(&name), "{name:?}");
         }
-        for name in ["Owner's", "'", "A,B"] {
-            assert!(!valid_name(name), "{name}");
-        }
-        for name in ["云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "A-WALL 2", "0", "a.b+c~d"] {
+        // Autodesk allows the apostrophe in extended names (review of #1387).
+        for name in ["Owner's", "'", "OWNER'S", "云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "A-WALL 2", "0", "a.b+c~d"] {
             assert!(valid_name(name), "{name}");
         }
         let (long_ascii, long_emoji) = ("x".repeat(256), "😀".repeat(128));
@@ -833,18 +824,22 @@ mod name_rule_tests {
         assert!(valid_name(&"墙".repeat(255)));
     }
 
+    /// `valid_name` and `audit --spec` agree name by name: what the Drawing
+    /// accepts the audit passes, and what it refuses the audit flags.
     #[test]
-    fn tags_ids_and_references_keep_the_apostrophe_1300() {
-        for name in ["OWNER'S", "'", "Bob's"] {
-            assert!(valid_label(name), "{name}");
-        }
-        for c in ILLEGAL_SYMBOL_CHARS.chars().filter(|&c| c != '\'').chain(['\n']) {
-            let name = format!("A{c}B");
-            assert!(!valid_label(&name), "{name:?}");
-        }
-        let long_ascii = "x".repeat(256);
-        for name in ["", " A", long_ascii.as_str()] {
-            assert!(!valid_label(name), "{name:?}");
+    fn valid_name_agrees_with_the_spec_audit_1300() {
+        let names = ["Owner's", "'", "云 墙-1", "a.b+c~d", "A,B", "x`y", "a;b", "a=b", "A<B"];
+        for name in names {
+            let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+            doc.header.extended_names = true;
+            let mut layer = Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).expect("add layer");
+            let flagged = audit_dxf_spec(&doc)
+                .findings
+                .iter()
+                .any(|f| f.code == "symbol_name_illegal_char");
+            assert_eq!(flagged, !valid_name(name), "{name}");
         }
     }
 }
