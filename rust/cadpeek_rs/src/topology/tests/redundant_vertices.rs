@@ -73,3 +73,72 @@ fn diff_ignores_zero_length_edges_but_preserves_outgoing_bulge_and_width() {
         }
     }
 }
+
+fn planar_spec(
+    closed: bool,
+    raw_vertices: Vec<((f64, f64), f64)>,
+) -> cad_kernel::entity_geom::polyline::PlanarPolylineSpec {
+    cad_kernel::entity_geom::polyline::PlanarPolylineSpec {
+        raw_vertices,
+        closed,
+        plane: cad_kernel::transform::Mat4::IDENTITY,
+    }
+}
+
+#[test]
+fn compact_keeps_widths_in_lockstep_with_kept_vertices() {
+    // Open: the duplicate run at (100, 0) keeps its last vertex, with that vertex's
+    // bulge and widths; the open end carries no outgoing edge.
+    let mut spec = planar_spec(
+        false,
+        vec![((0., 0.), 0.), ((100., 0.), 0.8), ((100., 0.), 0.5), ((100., 60.), 0.3)],
+    );
+    let mut widths = vec![[1., 1.], [7., 7.], [2., 4.], [9., 9.]];
+    compact_diff_polyline(&mut spec, &mut widths);
+    assert_eq!(spec.raw_vertices, vec![((0., 0.), 0.), ((100., 0.), 0.5), ((100., 60.), 0.)]);
+    assert_eq!(widths, vec![[1., 1.], [2., 4.], [0., 0.]]);
+
+    // Closed: a trailing copy of the first vertex is a zero-length closing edge.
+    let mut spec = planar_spec(
+        true,
+        vec![((0., 0.), 0.), ((100., 0.), 0.5), ((100., 60.), 0.), ((0., 0.), 0.2)],
+    );
+    let mut widths = vec![[1., 1.], [2., 4.], [3., 3.], [5., 5.]];
+    compact_diff_polyline(&mut spec, &mut widths);
+    assert_eq!(spec.raw_vertices, vec![((0., 0.), 0.), ((100., 0.), 0.5), ((100., 60.), 0.)]);
+    assert_eq!(widths, vec![[1., 1.], [2., 4.], [3., 3.]]);
+
+    // Closed and fully collapsed: the position survives without a drawn edge.
+    let mut spec = planar_spec(true, vec![((5., 5.), 0.4), ((5., 5.), 0.6)]);
+    let mut widths = vec![[1., 1.], [2., 2.]];
+    compact_diff_polyline(&mut spec, &mut widths);
+    assert_eq!(spec.raw_vertices, vec![((5., 5.), 0.)]);
+    assert_eq!(widths, vec![[0., 0.]]);
+}
+
+#[test]
+fn compact_aligns_absent_widths_to_one_zero_width_per_vertex() {
+    let vertices = vec![((0., 0.), 0.), ((100., 0.), 0.8), ((100., 0.), 0.5), ((100., 60.), 0.3)];
+    let mut spec = planar_spec(false, vertices.clone());
+    let mut widths = Vec::new();
+    compact_diff_polyline(&mut spec, &mut widths);
+    assert_eq!(spec.raw_vertices, vec![((0., 0.), 0.), ((100., 0.), 0.5), ((100., 60.), 0.)]);
+    assert_eq!(widths, vec![[0., 0.]; 3]);
+
+    // The comparison geometry built from it holds one bulge and one width per point,
+    // which `DiffGeom::Polyline` matching indexes by.
+    for closed in [false, true] {
+        let (geom, _) = extract_diff_planar_polyline(
+            planar_spec(closed, vertices.clone()),
+            Vec::new(),
+            &|v: f64| (v * 1e3).round() as i64,
+            "P",
+        );
+        let DiffGeom::Polyline { pts, bulges, widths, .. } = geom else {
+            panic!("planar polyline must yield polyline diff geometry");
+        };
+        assert_eq!(pts.len(), 3, "closed={closed}");
+        assert_eq!(bulges.len(), pts.len(), "closed={closed}");
+        assert_eq!(widths, vec![[0., 0.]; pts.len()], "closed={closed}");
+    }
+}

@@ -2864,12 +2864,24 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
 /// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
 /// vertex of a run of duplicates, before projection or fingerprint rounding:
 /// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
 fn compact_diff_polyline(
     spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
     widths: &mut Vec<[f64; 2]>,
 ) {
     let vertices = &mut spec.raw_vertices;
     let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
     if n == 0 {
         return;
     }
