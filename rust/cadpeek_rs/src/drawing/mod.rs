@@ -21,6 +21,8 @@ mod draw_order;
 mod dyn_block_eval;
 pub(crate) mod edit_lossy;
 mod entities;
+#[cfg(feature = "agent-compiler")]
+pub(crate) use entities::escape_mtext_literal;
 pub(crate) use entities::{valid_name, MTEXT_ATTACH};
 mod erase;
 mod evidence;

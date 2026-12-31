@@ -493,29 +493,31 @@ impl SpatialSource {
                 elevation: a.elevation,
                 thickness: a.thickness,
             },
-            EntityType::Polyline2D(a) => Geometry::Planar {
-                closed: a.flags.is_closed(),
-                attributes: PlanarAttributes::capture(
-                    Widths::Classic { default_widths: [a.start_width, a.end_width] },
-                    a.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0,
-                    a.vertices.iter().map(|v| (v.start_width, v.end_width, v.id)),
-                ),
-                xy_bulge: a
-                    .vertices
-                    .iter()
-                    .map(|v| [v.location.x, v.location.y, v.bulge])
-                    .collect(),
-                normal: xyz(a.normal),
-                elevation: a.elevation,
-                thickness: a.thickness,
-            },
+            EntityType::Polyline2D(a) => {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(a);
+                Geometry::Planar {
+                    closed: a.flags.is_closed(),
+                    attributes: PlanarAttributes::capture(
+                        Widths::Classic { default_widths: [a.start_width, a.end_width] },
+                        a.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0,
+                        curve.iter().map(|v| (v.start_width, v.end_width, v.id)),
+                    ),
+                    xy_bulge: curve.iter().map(|v| [v.location.x, v.location.y, v.bulge]).collect(),
+                    normal: xyz(a.normal),
+                    elevation: a.elevation,
+                    thickness: a.thickness,
+                }
+            }
             EntityType::Polyline(a) => Geometry::Polyline {
                 closed: a.flags.is_closed(),
                 vertices: a.vertices.iter().map(|v| xyz(v.location)).collect(),
             },
             EntityType::Polyline3D(a) => Geometry::Polyline {
                 closed: a.flags.closed,
-                vertices: a.vertices.iter().map(|v| xyz(v.position)).collect(),
+                vertices: cad_kernel::entity_geom::polyline::polyline3d_curve(a)
+                    .iter()
+                    .map(|v| xyz(v.position))
+                    .collect(),
             },
             _ => return None,
         })
