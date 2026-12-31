@@ -343,3 +343,124 @@ fn detected_frames_carry_note_totals_before_any_cap() {
         }
     }
 }
+
+/// A frameless sheet whose only closed box is a schedule table: detection rejects the
+/// table as a frame and reports none, so split-frame export builds its own smart-bbox
+/// fallback frame. That frame carries the sheet's notes and must carry their totals too.
+fn write_frameless_schedule_sheet(path: &Path, notes: u32) {
+    let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n");
+    let mut line = |x0: f64, y0: f64, x1: f64, y1: f64| {
+        write!(
+            dxf,
+            "0\nLINE\n8\n0\n10\n{x0:.1}\n20\n{y0:.1}\n11\n{x1:.1}\n21\n{y1:.1}\n"
+        )
+        .unwrap();
+    };
+    for (x0, y0, x1, y1) in [
+        (0.0, 0.0, 6000.0, 0.0),
+        (0.0, 0.0, 0.0, 5000.0),
+        (1000.0, 6000.0, 9500.0, 6000.0),
+        (9500.0, 6000.0, 9500.0, 2500.0),
+        (1500.0, 1500.0, 4500.0, 4200.0),
+    ] {
+        line(x0, y0, x1, y1);
+    }
+    let (tx, ty, tw, th) = (7000.0_f64, 500.0_f64, 2000.0_f64, 500.0_f64);
+    for k in 1..5 {
+        let y = ty + th * f64::from(k) / 5.0;
+        line(tx, y, tx + tw, y);
+    }
+    for k in 1..3 {
+        let x = tx + tw * f64::from(k) / 3.0;
+        line(x, ty, x, ty + th);
+    }
+    dxf.push_str("0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n");
+    for (x, y) in [(tx, ty), (tx + tw, ty), (tx + tw, ty + th), (tx, ty + th)] {
+        write!(dxf, "10\n{x:.1}\n20\n{y:.1}\n").unwrap();
+    }
+    for r in 0..5 {
+        for c in 0..3 {
+            let x = tx + tw * f64::from(c) / 3.0 + 20.0;
+            let y = ty + th * f64::from(r) / 5.0 + 30.0;
+            write!(
+                dxf,
+                "0\nTEXT\n8\n0\n10\n{x:.1}\n20\n{y:.1}\n40\n30.0\n1\nR{r}C{c}\n"
+            )
+            .unwrap();
+        }
+    }
+    for i in 0..notes {
+        let x = 500.0 + f64::from(i) * 1200.0;
+        write!(
+            dxf,
+            "0\nMTEXT\n8\n0\n10\n{x:.1}\n20\n5500.0\n40\n60.0\n1\n\
+             N{i}\\PDesign airflow 680 m3/h, cooling load 3.6 kW\n"
+        )
+        .unwrap();
+    }
+    dxf.push_str("0\nENDSEC\n0\nEOF\n");
+    std::fs::write(path, dxf).expect("frameless schedule drawing");
+}
+
+fn split_frames(path: &Path, out: &Path) -> (Value, Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+        .arg("render")
+        .arg(path)
+        .arg("-o")
+        .arg(out)
+        .args(["--split-frames", "--format", "png", "--json"])
+        .output()
+        .expect("run split-frames");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout: Value = serde_json::from_slice(&output.stdout).expect("split-frames JSON");
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(out.join("frames.json")).expect("read frames.json"),
+    )
+    .expect("parse frames.json");
+    (stdout, manifest)
+}
+
+#[test]
+fn split_frames_fallback_frame_carries_note_totals() {
+    let dir = tempfile::tempdir().expect("temporary drawing directory");
+    std::fs::create_dir(dir.path().join(".git")).expect("bound rule-pack discovery");
+    for notes in [4_u32, 0] {
+        let path = dir.path().join(format!("schedule-{notes}.dxf"));
+        write_frameless_schedule_sheet(&path, notes);
+
+        // Detection rejects the lone schedule box and reports no frame at all, so the
+        // exported frame below comes from split-frame export's own fallback.
+        let full = inspect(&path, &["--full"]);
+        assert_eq!(full["frames"]["frame_count"], 0, "{}", full["frames"]);
+        assert_eq!(full["design_notes"].as_array().map_or(0, Vec::len), notes as usize);
+
+        let out = dir.path().join(format!("split-{notes}"));
+        let (stdout, manifest) = split_frames(&path, &out);
+        // Both the JSON reply and the frames.json manifest publish the exported frame.
+        let item_frame = |payload: &Value| {
+            let items = payload["items"].as_array().expect("items");
+            assert_eq!(items.len(), 1, "{payload}");
+            items[0]["frame"].clone()
+        };
+        for frame in &[item_frame(&stdout), item_frame(&manifest)] {
+            assert_eq!(frame["source"], "smart_bbox_fallback", "{frame}");
+            let len = |key: &str| frame[key].as_array().map_or(0, Vec::len);
+            assert_eq!(len("design_notes"), notes as usize, "{frame}");
+            assert_eq!(len("design_note_indices"), notes as usize, "{frame}");
+            if notes > 0 {
+                assert_eq!(frame["design_notes_total"], notes, "{frame}");
+                assert_eq!(frame["design_note_indices_total"], notes, "{frame}");
+            } else {
+                assert!(frame.get("design_notes_total").is_none(), "{frame}");
+                assert!(frame.get("design_note_indices_total").is_none(), "{frame}");
+            }
+            assert!(frame.get("design_notes_truncated").is_none(), "{frame}");
+            assert!(frame.get("design_note_indices_truncated").is_none(), "{frame}");
+            assert_frame_note_metadata(frame, notes as usize);
+        }
+    }
+}
