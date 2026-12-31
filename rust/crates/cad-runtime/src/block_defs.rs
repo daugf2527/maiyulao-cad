@@ -118,6 +118,7 @@ pub struct BlockDefinitionOut {
     pub base_point: [f64; 2],
     pub is_anonymous: bool,
     pub is_dynamic_block: bool,
+    /// Source entity count; a nested MINSERT may yield several replay INSERTs.
     pub entity_count: usize,
     pub attdefs: Vec<BlockAttdefOut>,
     pub entities: Vec<BlockEntityOut>,
@@ -130,24 +131,82 @@ pub fn extract_referenced_block_definitions(
     doc: &CadDocument,
     referenced_names: &[String],
 ) -> Vec<BlockDefinitionOut> {
-    let mut visited: HashSet<String> = HashSet::new();
-    let mut stack: Vec<String> = Vec::with_capacity(cad_kernel::MAX_BLOCK_DEPTH + 1);
-    let mut out: Vec<BlockDefinitionOut> = Vec::new();
+    let mut export = BlockExport::default();
     for raw_name in referenced_names {
-        collect_block_def_postorder(doc, raw_name, 0, &mut visited, &mut stack, &mut out);
+        collect_block_def_postorder(doc, raw_name, &mut export);
     }
-    out
+    export.definitions
 }
 
-fn collect_block_def_postorder(
-    doc: &CadDocument,
-    raw_name: &str,
-    depth: usize,
-    visited: &mut HashSet<String>,
-    stack: &mut Vec<String>,
-    out: &mut Vec<BlockDefinitionOut>,
-) {
-    if cad_kernel::check_block_expand(depth, raw_name, stack)
+#[derive(Default)]
+struct BlockExport {
+    visited: HashSet<String>,
+    stack: Vec<String>,
+    definitions: Vec<BlockDefinitionOut>,
+    grid_bytes_left: Option<usize>,
+}
+
+/// The replay schema has ordinary INSERTs only. Keep the source handle on
+/// each placement, and either export the whole grid or report one loss.
+fn append_grid(
+    ins: &acadrust::entities::Insert,
+    template: &BlockEntityOut,
+    entities: &mut Vec<BlockEntityOut>,
+    budget: &mut Option<usize>,
+) -> Option<()> {
+    use acadrust::types::Vector3;
+    use cad_kernel::transform::{is_ocs_normal_standard_z, ocs_normal_is_defined};
+
+    let n = ins.normal;
+    if !ocs_normal_is_defined(&n)
+        || !ins.rotation.to_degrees().is_finite()
+        || !ins.x_scale().is_finite()
+        || !ins.y_scale().is_finite()
+    {
+        return None;
+    }
+    let mirrored = !is_ocs_normal_standard_z(n);
+    if mirrored && !is_ocs_normal_standard_z(Vector3::new(-n.x, -n.y, -n.z)) {
+        return None;
+    }
+
+    // The exported child block already owns its base point. Applying it
+    // here too would shift every instance during reconstruction.
+    let cells = cad_kernel::expander::grid_cells(ins, Vector3::ZERO)?;
+    // Bound copied strings and attributes across all definitions, not just
+    // one array. Leave headroom for the scene, source and serialized result.
+    let left = budget.get_or_insert_with(|| crate::memory_budget::effective_limit() / 8);
+    let mut bytes = size_of::<BlockEntityOut>() + ins.block_name.len() + ins.common.layer.len()
+        + size_of::<u64>() * 2; // hexadecimal source handle
+    for attr in &ins.attributes {
+        bytes = bytes.checked_add(size_of_val(attr) + attr.tag.len() + attr.value.len())?;
+    }
+    let remaining = left.checked_sub(bytes.checked_mul(cells.len())?)?;
+    let start = entities.len();
+    for cell in cells {
+        if !cell.cell_origin.into_iter().all(cad_kernel::coord_is_valid) {
+            entities.truncate(start);
+            return None;
+        }
+        let mut row = template.clone();
+        if let BlockEntityOut::Insert {
+            at, rotation_deg, scale_x, ..
+        } = &mut row
+        {
+            *at = cell.cell_origin;
+            if mirrored {
+                *scale_x = -*scale_x;
+                *rotation_deg = (-*rotation_deg).rem_euclid(360.0);
+            }
+        }
+        entities.push(row);
+    }
+    *left = remaining;
+    Some(())
+}
+
+fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut BlockExport) {
+    if cad_kernel::check_block_expand(export.stack.len(), raw_name, &export.stack)
         != cad_kernel::BlockExpandGuard::Allow
     {
         return;
@@ -158,24 +217,17 @@ fn collect_block_def_postorder(
     let upper = br.name.to_ascii_uppercase();
     if upper == "*MODEL_SPACE"
         || upper.starts_with("*PAPER_SPACE")
-        || visited.contains(&upper)
+        || export.visited.contains(&upper)
     {
         return;
     }
-    stack.push(br.name.clone());
+    export.stack.push(br.name.clone());
 
     // Recurse into nested INSERTs first so child definitions precede parents in `blocks[]`.
     for &h in &br.entity_handles {
         if let Some(ent) = doc.get_entity(h) {
             if let Some(ins) = cad_kernel::expander::as_insert(ent) {
-                collect_block_def_postorder(
-                    doc,
-                    &ins.block_name,
-                    depth + 1,
-                    visited,
-                    stack,
-                    out,
-                );
+                collect_block_def_postorder(doc, &ins.block_name, export);
             }
         }
     }
@@ -338,7 +390,7 @@ fn collect_block_def_postorder(
                     for a in &ins.attributes {
                         attributes.insert(a.tag.clone(), a.value.clone());
                     }
-                    entities.push(BlockEntityOut::Insert {
+                    let row = BlockEntityOut::Insert {
                         handle_hex,
                         layer,
                         block: ins.block_name.clone(),
@@ -347,7 +399,14 @@ fn collect_block_def_postorder(
                         scale_x: ins.x_scale(),
                         scale_y: ins.y_scale(),
                         attributes,
-                    });
+                    };
+                    if cad_kernel::expander::minsert_raw_cell_count(ins) == 1 {
+                        entities.push(row);
+                    } else if append_grid(ins, &row, &mut entities, &mut export.grid_bytes_left)
+                        .is_none()
+                    {
+                        skipped_types.insert("MINSERT".to_owned(), 1);
+                    }
                 } else {
                     let name = other.as_entity().entity_type().to_string();
                     *skipped_types.entry(name).or_insert(0) += 1;
@@ -357,7 +416,7 @@ fn collect_block_def_postorder(
     }
 
     let skipped_entity_types: Vec<String> = skipped_types.into_keys().collect();
-    out.push(BlockDefinitionOut {
+    export.definitions.push(BlockDefinitionOut {
         name: br.name.clone(),
         handle: br.handle.value(),
         handle_hex: format!("{:X}", br.handle.value()),
@@ -370,8 +429,8 @@ fn collect_block_def_postorder(
         skipped_entity_types,
     });
 
-    stack.pop();
-    visited.insert(upper);
+    export.stack.pop();
+    export.visited.insert(upper);
 }
 
 #[cfg(test)]
@@ -430,6 +489,85 @@ mod tests {
         assert_eq!(serialized[0]["entities"][0]["type"], "circle");
         assert_eq!(serialized[1]["entities"][0]["type"], "line");
         assert_eq!(serialized[1]["entities"][1]["type"], "insert");
+    }
+
+    fn nested_grid(ins: Insert) -> BlockDefinitionOut {
+        let mut doc = CadDocument::new();
+        let mut child = BlockRecord::new("ARM");
+        child.base_point = Vector3::new(7.0, -8.0, 0.0);
+        child.handle = doc.allocate_handle();
+        doc.block_records.add(child).unwrap();
+        let handle = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let mut parent = BlockRecord::new("PAIR");
+        parent.handle = doc.allocate_handle();
+        parent.entity_handles.push(handle);
+        doc.block_records.add(parent).unwrap();
+        extract_referenced_block_definitions(&doc, &["PAIR".into()])
+            .pop()
+            .unwrap()
+    }
+
+    fn array_insert() -> Insert {
+        let mut ins = Insert::new("ARM", Vector3::new(50.0, 60.0, 0.0));
+        ins.row_count = 2;
+        ins.column_count = 3;
+        ins.row_spacing = -40.0;
+        ins.column_spacing = 50.0;
+        ins.set_x_scale(-2.0);
+        ins.set_y_scale(3.0);
+        ins.rotation = std::f64::consts::FRAC_PI_2;
+        ins
+    }
+
+    #[test]
+    fn nested_grid_preserves_all_local_insertions_in_row_major_order() {
+        for sign in [1.0, -1.0] {
+            let mut ins = array_insert();
+            ins.normal = Vector3::new(0.0, 0.0, sign);
+            let def = nested_grid(ins);
+            assert_eq!(def.entity_count, 1);
+            assert!(def.skipped_entity_types.is_empty());
+            let expected = [
+                (50., 60.), (50., 110.), (50., 160.),
+                (90., 60.), (90., 110.), (90., 160.),
+            ];
+            assert_eq!(def.entities.len(), expected.len());
+            for (row, (x, y)) in def.entities.iter().zip(expected) {
+                let BlockEntityOut::Insert {
+                    block, at, scale_x, scale_y, rotation_deg, ..
+                } = row else {
+                    panic!("expected an INSERT");
+                };
+                assert_eq!(block, "ARM");
+                assert!((at[0] - sign * x).abs() < 1e-9 && (at[1] - y).abs() < 1e-9);
+                assert_eq!((*scale_x, *scale_y), (-2.0 * sign, 3.0));
+                assert_eq!(*rotation_deg, (90.0 * sign).rem_euclid(360.0));
+            }
+        }
+    }
+
+    #[test]
+    fn nested_grid_does_not_pass_off_a_prefix_as_the_whole_array() {
+        let mut oversized = array_insert();
+        oversized.row_count = cad_kernel::MAX_MINSERT_DIM + 1;
+        let mut invalid = array_insert();
+        invalid.column_spacing = cad_kernel::geom2d::MAX_SAFE_COORD;
+        let mut tilted = array_insert();
+        tilted.normal = Vector3::new(0.0, 0.8, 0.6);
+        let mut overflow = array_insert();
+        overflow.rotation = f64::MAX;
+        for ins in [oversized, invalid, tilted, overflow] {
+            let def = nested_grid(ins);
+            assert!(def.entities.is_empty());
+            assert_eq!(def.skipped_entity_types, ["MINSERT"]);
+        }
+    }
+
+    #[test]
+    fn nested_grid_respects_tight_expansion_budget() {
+        let def = crate::memory_budget::with_test_limit(1, || nested_grid(array_insert()));
+        assert!(def.entities.is_empty());
+        assert_eq!(def.skipped_entity_types, ["MINSERT"]);
     }
 
     fn mtext_rotation_in_block(rotation_deg: f64, axis: Option<Vector3>) -> f64 {
