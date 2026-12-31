@@ -2810,7 +2810,7 @@ pub fn execute_measure_rooms(
     })
 }
 
-/// Strongly-typed request for `measure --symbols` / `cad_measure(symbols=true)`.
+/// Strongly-typed request for `measure --symbols`.
 #[derive(Debug, Clone)]
 pub struct MeasureSymbolsRequest<'a> {
     pub file: &'a str,
@@ -2825,10 +2825,16 @@ pub struct MeasureSymbolsRequest<'a> {
     pub pack: &'a RulePack,
 }
 
-/// Execute legend-guided and unsupervised 0-layer exploded-symbol takeoff, shared identically
-/// by CLI `measure --symbols` and MCP `cad_measure(symbols=true)`.
+/// Return the first page of exploded-symbol evidence.
 pub fn execute_measure_symbols(
     req: &MeasureSymbolsRequest<'_>,
+) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
+    execute_measure_symbols_at(req, 0)
+}
+
+fn execute_measure_symbols_at(
+    req: &MeasureSymbolsRequest<'_>,
+    offset: usize,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
     let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
     let cached = load_cad_doc_cached(req.file)?;
@@ -2857,12 +2863,7 @@ pub fn execute_measure_symbols(
     )
     .map_err(CadError::runtime)?;
 
-    let total = rep.symbols.len();
-    let truncated = req.limit > 0 && total > req.limit;
-    if truncated {
-        rep.symbols.truncate(req.limit);
-    }
-    let returned = rep.symbols.len();
+    let next_offset = measure::retain_symbol_page(&mut rep, offset, req.limit);
     let mut degraded_reasons = rep.degradation.degraded_reasons.clone();
     // An all-pages cache entry serves this sheet too; report the sheet's own scale evidence.
     crate::dimensions_scale::append_pdf_degraded_reasons(
@@ -2875,9 +2876,11 @@ pub fn execute_measure_symbols(
 
     Ok(crate::response_envelope::MeasureSymbolsBody {
         active_layout: rep.active_layout,
-        total,
-        returned,
-        truncated,
+        total: rep.total_symbol_groups,
+        returned: rep.symbols.len(),
+        returned_field_instances: rep.symbols.iter().map(|group| group.instances.len()).sum(),
+        truncated: next_offset.is_some(),
+        next_offset,
         legend_tables_found: rep.legend_tables_found,
         legend_templates_count: rep.legend_templates_count,
         unlabeled_clusters_count: rep.unlabeled_clusters_count,
