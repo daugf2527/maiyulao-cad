@@ -8,7 +8,9 @@ single-line plan to double-line closure: the 80 m2 hall of T3A-03 vanished with
 `degraded=false`. Pairs now count as double-line evidence only when both faces are mostly
 wall faces and the pairs join into a network that can enclose a room. Free-floating symbol
 strokes shorter than a doorway are no longer single-line walls, so they cannot be bridged
-into 2 m x 2 m ghost rooms. A plan that names a room but closes none is reported degraded.
+into 2 m x 2 m ghost rooms, while a pier floating between two doorways on the wall line
+stays a wall under every rule pack. A plan that names a room but closes none is reported
+degraded.
 """
 
 from __future__ import annotations
@@ -112,7 +114,9 @@ def test_t3a03_layer0_hall_survives_wall_touching_symbols() -> None:
 def test_layer0_clutter_neither_empties_nor_splits_the_hall(tmp_path: Path, name: str, extra) -> None:
     out = _measure(_hall(tmp_path, name, extra))
     assert out["rooms_meta"]["wall_pairs_detected"] == 0, out["rooms_meta"]
-    assert [(n, a) for n, a in _rooms_in(out, HALL)] == [("大厅", 80.0)], out["rooms"]
+    inside = _rooms_in(out, HALL)
+    assert [n for n, _ in inside] == ["大厅"], out["rooms"]
+    assert inside[0][1] == pytest.approx(80.0, abs=0.01), out["rooms"]
     assert not out["degraded"], out["degraded_reasons"]
 
 
@@ -155,6 +159,60 @@ def test_layer0_double_line_plan_still_pairs_its_walls(tmp_path: Path) -> None:
         assert area == pytest.approx(side * side, abs=0.01), got
 
 
+INDUSTRIAL_RULES = "[takeoff.room_closure]\ndoor_min_mm = 2500.0\ndoor_max_mm = 6000.0\n"
+
+
+def _hall_with_doorways(tmp_path: Path, name: str, bottom, rules: str | None = None, layer: str = "0") -> Path:
+    """10 m x 8 m single-line hall whose bottom wall is the runs `bottom` (x0, x1) on y = 0."""
+    d = tmp_path / name
+    d.mkdir()
+    if rules:
+        (d / ".maiyulao-context.toml").write_text(rules, encoding="utf-8")
+    doc = ezdxf.new("R2010")
+    doc.header["$INSUNITS"] = 4
+    m = doc.modelspace()
+    m.add_lwpolyline([(10000, 0), (10000, 8000), (0, 8000), (0, 0)], dxfattribs={"layer": layer})
+    for x0, x1 in bottom:
+        m.add_line((x0, 0), (x1, 0), dxfattribs={"layer": layer})
+    m.add_text("大厅", dxfattribs={"layer": "0", "height": 300}).set_placement((4600, 3900))
+    path = d / "hall.dxf"
+    doc.saveas(path)
+    return path
+
+
+@pytest.mark.parametrize(
+    "name, bottom, rules, layer",
+    [
+        # door 1500 / pier 400 / door 1500: wall ends 3400 apart without the pier.
+        ("default_layer0", [(0, 3000), (4500, 4900), (6400, 10000)], None, "0"),
+        # door 3000 / pier 1000 / door 3000 under g_min 2500: ends 7000 apart without it.
+        ("industrial_layer0", [(0, 1000), (4000, 5000), (8000, 10000)], INDUSTRIAL_RULES, "0"),
+        # Explicit wall layer: only wall-layer strokes are candidates there.
+        ("default_wall_layer", [(0, 3000), (4500, 4900), (6400, 10000)], None, "A-WALL"),
+        ("industrial_wall_layer", [(0, 1000), (4000, 5000), (8000, 10000)], INDUSTRIAL_RULES, "A-WALL"),
+    ],
+)
+def test_pier_between_two_doorways_closes_the_hall(tmp_path: Path, name: str, bottom, rules, layer) -> None:
+    """A floating pier on the wall line between two doorways is a wall, not a symbol stroke."""
+    out = _measure(_hall_with_doorways(tmp_path, name, bottom, rules, layer))
+    inside = _rooms_in(out, HALL)
+    assert [n for n, _ in inside] == ["大厅"], out["rooms"]
+    assert inside[0][1] == pytest.approx(80.0, abs=0.01), out["rooms"]
+    assert out["rooms_meta"]["virtual_bridges_inserted"] >= 2, out["rooms_meta"]
+    assert not any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
+
+
+def test_floating_stroke_off_the_wall_line_bridges_no_doorway(tmp_path: Path) -> None:
+    """Counter-case: the same 400 mm stroke 1 m inside the hall is no pier, so the 3400 gap stays open."""
+    path = _hall_with_doorways(tmp_path, "off_line", [(0, 3000), (6400, 10000)])
+    doc = ezdxf.readfile(path)
+    doc.modelspace().add_line((4500, 1000), (4900, 1000), dxfattribs={"layer": "0"})
+    doc.saveas(path)
+    out = _measure(path)
+    assert _rooms_in(out, HALL) == [], out["rooms"]
+    assert any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
+
+
 # An open outline with too few strokes to attempt closure (3, the early exit) and one with
 # enough strokes to attempt it and fail (4): both must report the named-but-unclosed plan.
 OPEN_OUTLINES = {
@@ -191,3 +249,4 @@ def test_unnamed_open_linework_stays_undegraded(tmp_path: Path, outline: list) -
     out = _measure(path)
     assert out["rooms_count"] == 0, out["rooms"]
     assert not any(r.startswith("virtual_rooms_named_plan_closed_no_room") for r in out["degraded_reasons"]), out
+

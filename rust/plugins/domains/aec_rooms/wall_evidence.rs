@@ -7,16 +7,17 @@
 //! or radiator outline. One such pair used to switch the whole drawing to double-line
 //! closure, which cannot close single-line rooms, so every room vanished without a
 //! degradation reason. This module decides from the pairs themselves whether they show a
-//! double-line plan, and keeps free-floating symbol strokes out of single-line walls.
+//! double-line plan, and keeps free-floating symbol strokes out of single-line walls
+//! while keeping the doorway piers between two openings in them.
 //!
 //! Strictly domain-lexicon-free: only lengths, offsets and endpoint contacts are read, and
 //! every length comes from `RoomClosureRules` through the caller.
 
 use super::{room_label_score, LabelUse, RoomText, VirtualRoom};
-use crate::domains::aec_rooms_bridges::{dist_pt_seg, RawSeg};
+use crate::domains::aec_rooms_bridges::{dist_pt_seg, single_line_door_bridges, RawSeg};
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// One accepted Step 1 pair: its two faces, the pair axis, and the overlap on that axis.
 pub(super) type PairSpan = (usize, usize, [f64; 2], f64, f64);
@@ -150,25 +151,95 @@ fn seg_tree(segs: &[RawSeg], idx: &[usize], pad: f64) -> SegTree {
     )
 }
 
+/// The doorway rules single-line closure bridges with, all in drawing units.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Doorway {
+    pub snap: f64,
+    pub g_min: f64,
+    pub g_max: f64,
+    pub cos_face: f64,
+}
+
 /// Drops free-floating strokes from single-line wall candidates.
 ///
 /// A stroke that touches no other candidate at either end and is shorter than the
-/// narrowest doorway (`g_min`) cannot be a wall: it encloses nothing by itself, and the
-/// doorway bridges it would need to reach a wall are each longer than the stroke. This is
-/// the signature of an exploded symbol's strokes (the arms of a smoke detector cross).
-pub(super) fn drop_floating_strokes(segs: &[RawSeg], sl: &[usize], snap: f64, g_min: f64) -> Vec<usize> {
-    let tree = seg_tree(segs, sl, snap);
+/// narrowest doorway (`g_min`) encloses nothing by itself: on a layer-0 plan it is the
+/// signature of an exploded symbol's strokes (the arms of a smoke detector cross). Two
+/// kinds of floating stroke stay walls:
+///
+/// - strokes on an explicit wall layer, which the drafter declared as walls;
+/// - doorway piers: a pier between two openings floats too, but each of its ends faces
+///   another candidate's free end across a doorway. That is decided by the very facing
+///   test `single_line_door_bridges` closes the plan with, so a stroke is kept exactly when
+///   both of its ends are bridged to a wall end, never by a second set of tolerances.
+pub(super) fn drop_floating_strokes(segs: &[RawSeg], sl: &[usize], door: Doorway) -> Vec<usize> {
+    let tree = seg_tree(segs, sl, door.snap);
     let touches = |k: usize, pt: [f64; 2]| {
         tree.locate_in_envelope_intersecting(AABB::from_point(pt))
-            .any(|nb| nb.data != k && dist_pt_seg(pt, segs[nb.data].a, segs[nb.data].b) <= snap)
+            .any(|nb| nb.data != k && dist_pt_seg(pt, segs[nb.data].a, segs[nb.data].b) <= door.snap)
     };
-    sl.iter()
+    let floating: HashSet<usize> = sl
+        .iter()
         .copied()
         .filter(|&k| {
             let s = &segs[k];
-            (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) >= g_min || touches(k, s.a) || touches(k, s.b)
+            !s.is_wall_layer
+                && (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1]) < door.g_min
+                && !touches(k, s.a)
+                && !touches(k, s.b)
         })
-        .collect()
+        .collect();
+    if floating.is_empty() {
+        return sl.to_vec();
+    }
+    let piers = doorway_piers(segs, sl, &floating, door);
+    sl.iter().copied().filter(|k| !floating.contains(k) || piers.contains(k)).collect()
+}
+
+/// The floating strokes whose two ends are each bridged across a doorway to the end of a
+/// wall, as `single_line_door_bridges` bridges all of `sl`. A wall here is a candidate that
+/// is not floating or is itself a pier, so a run of piers between doorways stays when it is
+/// anchored to walls at both ends, while a row of symbols facing each other peels away from
+/// its free ends.
+fn doorway_piers(segs: &[RawSeg], sl: &[usize], floating: &HashSet<usize>, door: Doorway) -> HashSet<usize> {
+    let key = |p: [f64; 2]| (p[0].to_bits(), p[1].to_bits());
+    let mut bridges = Vec::new();
+    single_line_door_bridges(segs, sl, door.snap, door.g_min, door.g_max, door.cos_face, &mut bridges);
+    let mut partner: HashMap<(u64, u64), Vec<[f64; 2]>> = HashMap::new();
+    for &(a, b) in &bridges {
+        partner.entry(key(a)).or_default().push(b);
+        partner.entry(key(b)).or_default().push(a);
+    }
+    // A bridge landing on another candidate's end faces a wall end; a corner ray-cast lands
+    // inside a wall and makes no pier.
+    let mut end_owners: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    for &k in sl {
+        for p in [segs[k].a, segs[k].b] {
+            end_owners.entry(key(p)).or_default().push(k);
+        }
+    }
+    let mut piers = floating.clone();
+    loop {
+        let is_wall = |x: usize| !floating.contains(&x) || piers.contains(&x);
+        let bridged_to_wall = |k: usize, p: [f64; 2]| {
+            partner.get(&key(p)).is_some_and(|qs| {
+                qs.iter().any(|&q| {
+                    end_owners.get(&key(q)).is_some_and(|o| o.iter().any(|&x| x != k && is_wall(x)))
+                })
+            })
+        };
+        let lost: Vec<usize> = piers
+            .iter()
+            .copied()
+            .filter(|&k| !(bridged_to_wall(k, segs[k].a) && bridged_to_wall(k, segs[k].b)))
+            .collect();
+        if lost.is_empty() {
+            return piers;
+        }
+        for k in lost {
+            piers.remove(&k);
+        }
+    }
 }
 
 /// Records when a plan that names rooms closes none, so an empty result is never silent.
@@ -301,6 +372,89 @@ mod tests {
             seg([3000.0, 5000.0], [3500.0, 5000.0]),
         ];
         let sl: Vec<usize> = (0..segs.len()).collect();
-        assert_eq!(drop_floating_strokes(&segs, &sl, 10.0, 500.0), vec![0, 1, 2, 3, 6, 7]);
+        assert_eq!(drop_floating_strokes(&segs, &sl, door(500.0, 2600.0)), vec![0, 1, 2, 3, 6, 7]);
+    }
+
+    /// Default rule pack: 500 mm narrowest doorway, 2600 mm widest, 15 degree facing cone.
+    fn door(g_min: f64, g_max: f64) -> Doorway {
+        Doorway { snap: 10.0, g_min, g_max, cos_face: 15.0_f64.to_radians().cos() }
+    }
+
+    /// 10 m x 8 m single-line hall whose bottom wall is the runs `bottom` along y = 0.
+    fn hall_with_bottom(bottom: &[(f64, f64)]) -> Vec<RawSeg> {
+        let mut segs = vec![
+            seg([10000.0, 0.0], [10000.0, 8000.0]),
+            seg([10000.0, 8000.0], [0.0, 8000.0]),
+            seg([0.0, 8000.0], [0.0, 0.0]),
+        ];
+        segs.extend(bottom.iter().map(|&(x0, x1)| seg([x0, 0.0], [x1, 0.0])));
+        segs
+    }
+
+    fn kept(segs: &[RawSeg], door: Doorway) -> Vec<usize> {
+        let sl: Vec<usize> = (0..segs.len()).collect();
+        drop_floating_strokes(segs, &sl, door)
+    }
+
+    #[test]
+    fn pier_between_two_doorways_stays_a_wall_under_default_and_industrial_rules() {
+        // Default: door 1500 / pier 400 / door 1500. Without the pier the wall ends are
+        // 3400 apart, wider than any doorway, and the hall cannot close.
+        let segs = hall_with_bottom(&[(0.0, 3000.0), (4500.0, 4900.0), (6400.0, 10000.0)]);
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 4, 5]);
+        // Industrial: door 3000 / pier 1000 / door 3000, pier far shorter than g_min 2500.
+        let segs = hall_with_bottom(&[(0.0, 1000.0), (4000.0, 5000.0), (8000.0, 10000.0)]);
+        assert_eq!(kept(&segs, door(2500.0, 6000.0)), vec![0, 1, 2, 3, 4, 5]);
+        // Doorways at the narrow (430) and wide (2600) ends of the band still make a pier.
+        let segs = hall_with_bottom(&[(0.0, 3000.0), (3430.0, 3830.0), (6430.0, 10000.0)]);
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn run_of_piers_anchored_to_walls_stays_but_a_row_of_facing_symbols_peels_away() {
+        // door / pier / door / pier / door between two wall ends.
+        let segs = hall_with_bottom(&[
+            (0.0, 2000.0),
+            (3000.0, 3400.0),
+            (4400.0, 4800.0),
+            (5800.0, 10000.0),
+        ]);
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 4, 5, 6]);
+        // Three 300 mm symbol arms 2 m apart in the hall: the middle one faces both
+        // neighbours across a doorway width, but the row reaches no wall.
+        let mut segs = hall_with_bottom(&[(0.0, 10000.0)]);
+        for x in [2000.0, 4300.0, 6600.0] {
+            segs.push(seg([x - 150.0, 4000.0], [x + 150.0, 4000.0]));
+        }
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn stroke_facing_a_doorway_on_one_side_only_is_no_pier() {
+        // The far side is 4100 away, wider than any doorway: one bridge is not a pier.
+        let segs = hall_with_bottom(&[(0.0, 3000.0), (4500.0, 4900.0), (9000.0, 10000.0)]);
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 5]);
+        // Same stroke 1 m inside the hall, off the wall line: a ray-cast into a wall face
+        // lands inside the wall, not on a wall end, so it is no doorway.
+        let mut segs = hall_with_bottom(&[(0.0, 3000.0), (6400.0, 10000.0)]);
+        segs.push(seg([4500.0, 1000.0], [4900.0, 1000.0]));
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn symbol_strokes_still_leave_under_industrial_rules() {
+        let mut segs = hall_with_bottom(&[(0.0, 10000.0)]);
+        segs.push(seg([1850.0, 2000.0], [2150.0, 2000.0]));
+        segs.push(seg([2000.0, 1850.0], [2000.0, 2150.0]));
+        assert_eq!(kept(&segs, door(2500.0, 6000.0)), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn floating_stroke_on_an_explicit_wall_layer_stays() {
+        let mut segs = hall_with_bottom(&[(0.0, 10000.0)]);
+        let mut stub = seg([4000.0, 3000.0], [4400.0, 3000.0]);
+        stub.is_wall_layer = true;
+        segs.push(stub);
+        assert_eq!(kept(&segs, door(500.0, 2600.0)), vec![0, 1, 2, 3, 4]);
     }
 }

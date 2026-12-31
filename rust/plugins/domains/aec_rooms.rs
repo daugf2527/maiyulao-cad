@@ -3027,7 +3027,8 @@ fn extract_rooms_on_layers_with_budget(
                 let grid_overhang = (300.0 * mm_to_unit).max(w_min);
                 sl_indices =
                     filter_overhanging_gridlines(&cand_segs, &sl_indices, snap_tol, grid_overhang);
-                sl_indices = wall_evidence::drop_floating_strokes(&cand_segs, &sl_indices, snap_tol, g_min);
+                let door = wall_evidence::Doorway { snap: snap_tol, g_min, g_max, cos_face: sl_cos_face };
+                sl_indices = wall_evidence::drop_floating_strokes(&cand_segs, &sl_indices, door);
             }
         }
         if sl_indices.len() >= 3 || cand_segs.iter().filter(|s| s.curved_wall).count() >= 3 {
