@@ -328,8 +328,9 @@ tx.commit("edited.dwg");
 
 One operation moves first, then removes and inserts, then sets bulges and widths,
 then closes or opens, then reverses. Moves, widths, bulges and `closed` are
-final values: sending them again changes nothing. `insert`,
-`remove` and `reverse` act each time they are sent.
+final values: sending them again changes nothing, unless closing dropped a
+repeated vertex and an entry still names it. `insert`, `remove` and `reverse`
+act each time they are sent.
 
 A removed vertex leaves a straight segment with the outer widths of the two it
 joins. An inserted vertex divides a straight segment and its taper; on an arc
@@ -348,7 +349,7 @@ associative hatch along where possible; a link that cannot follow, such as a
 dimension on a polyline, is detached and reported in `degraded_reasons`, and
 `commit(out, { strict: true })` refuses instead. Objects in blocks or on locked
 layers are refused, as are 3D polylines, meshes, the vertices of curve-fit or
-spline-fit polylines, PEDIT smoothing and any edit of a SPLINE.
+spline-fit polylines, PEDIT smoothing and any of these shape fields on a SPLINE.
 
 ### Split or rejoin an associated straight support
 

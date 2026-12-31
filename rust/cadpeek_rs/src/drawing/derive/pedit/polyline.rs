@@ -461,17 +461,13 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
         ));
     }
     // Vertices that were one place before, joined by segments of no length, may stay so, even
-    // with one of their copies taken out; the request makes no new segment of no length. A
+    // moved together or with one of their copies taken out; the request makes no new segment of no length. A
     // count would let one taken out hide one made.
     let runs = original.runs(same);
-    let kept = |v: &Vert| {
-        v.origin
-            .filter(|&i| original.verts.get(i).is_some_and(|o| o.at == v.at))
-    };
     let made = outline
         .zero_segments(same)
         .iter()
-        .any(|(a, b)| match (kept(a), kept(b)) {
+        .any(|(a, b)| match (a.origin, b.origin) {
             (Some(i), Some(j)) => runs[i] != runs[j],
             _ => true,
         });

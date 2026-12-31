@@ -410,7 +410,7 @@ fn a_2d_polyline_takes_the_same_edits() {
 }
 
 #[test]
-fn a_2d_polyline_with_default_widths_takes_a_width_of_its_own() {
+fn a_2d_polyline_of_one_width_takes_another_for_one_segment() {
     let dir = tempfile::tempdir().unwrap();
     let mut doc = CadDocument::new();
     let h = heavy_path(&mut doc);
@@ -1039,6 +1039,43 @@ fn a_point_moved_far_away_leaves_the_rest_judged_at_its_own_size_at_any_size_and
             p.vertices[3].location,
             Vector2::new(points[3][0], points[3][1])
         );
+    }
+}
+
+/// More than round-off and less than a billionth of the size: only the share of the size decides.
+#[test]
+fn a_last_vertex_within_a_billionth_of_the_size_repeats_the_first() {
+    for (share, repeats) in [(1e-10, true), (1e-8, false)] {
+        for format in FORMATS {
+            let p = back_to_start((1., 0.), |x| x + share * 100.);
+            let (doc, h) = one(EntityType::LwPolyline(p));
+            let dir = tempfile::tempdir().unwrap();
+            let src = save(dir.path(), doc, format);
+            let (out, _) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+            let left = light(&read(&out), h).vertices.len();
+            assert_eq!(left, if repeats { 3 } else { 4 }, "{format:?} {share:e}");
+        }
+    }
+}
+
+#[test]
+fn two_copies_of_a_vertex_may_move_together_or_by_round_off() {
+    let doubled = [[0., 0.], [10., 0.], [10., 0.], [10., 10.]];
+    for format in FORMATS {
+        let p = LwPolyline::from_points(doubled.map(|[x, y]| Vector2::new(x, y)).to_vec());
+        let (doc, h) = one(EntityType::LwPolyline(p));
+        let dir = tempfile::tempdir().unwrap();
+        let src = save(dir.path(), doc, format);
+        for (name, edits) in [
+            ("round_off", json!([{"index": 2, "move": [ulps(10., 1), 0]}])),
+            (
+                "together",
+                json!([{"index": 1, "move": [11, 1]}, {"index": 2, "move": [11, 1]}]),
+            ),
+        ] {
+            let (out, _) = edit(&src, name, json!([set(h, json!({"vertex_edits": edits}))]));
+            assert_eq!(light(&read(&out), h).vertices.len(), 4, "{format:?} {name}");
+        }
     }
 }
 

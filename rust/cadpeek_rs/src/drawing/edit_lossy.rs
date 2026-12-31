@@ -1083,10 +1083,13 @@ fn keeps_geometry(op: &Value) -> bool {
     ];
     // Widths and linetype generation leave the curve in place.
     const SHAPE_KEPT: [&str; 2] = ["constant_width", "plinegen"];
-    let kept = |k: &str| {
-        LOOKS.contains(&k) || SHAPE_KEPT.contains(&k) || super::derive::FILL_FIELDS.contains(&k)
+    let kept = |k: &str, v: &Value| {
+        LOOKS.contains(&k)
+            || SHAPE_KEPT.contains(&k)
+            || super::derive::FILL_FIELDS.contains(&k)
+            || k == "vertex_edits" && super::derive::pedit::only_widths(v)
     };
-    op["op"] == "set" && op.as_object().is_some_and(|o| o.keys().all(|k| kept(k)))
+    op["op"] == "set" && op.as_object().is_some_and(|o| o.iter().all(|(k, v)| kept(k, v)))
 }
 
 fn collect_op_target_handles(ops: &[Value]) -> BTreeSet<Handle> {

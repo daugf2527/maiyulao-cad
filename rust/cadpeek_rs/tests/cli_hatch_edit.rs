@@ -851,6 +851,10 @@ fn an_operation_that_needs_a_detach_does_not_detach_a_hatch_whose_outline_keeps_
         for (name, fields) in [
             ("width", json!({"constant_width": 2})),
             ("generation", json!({"plinegen": true})),
+            (
+                "one_width",
+                json!({"vertex_edits": [{"index": 0, "width": [2, 1]}]}),
+            ),
         ] {
             let mut op = json!({"op": "set", "handle_hex": hex(outline)});
             op.as_object_mut()

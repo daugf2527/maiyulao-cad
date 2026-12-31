@@ -48,9 +48,9 @@ const FACT_LIMIT: usize = 32;
 /// whether two places of one drawing are meant as one, so it follows the size of the object:
 /// 1e-9 of the coordinate would be 0.1 unit at 1e8, more than a small curve there.
 const SAME: f64 = 1e-9;
-/// The floor for that, the round-off `writeback::close` allows a value of its magnitude: far from
-/// the origin it is 1.4e-6 at 1e8, below which two places cannot be told apart. A solve can be
-/// off by more, which matters only where a stored solve is compared.
+/// The floor for that: 64 ULP of the coordinate, the round-off `writeback::close` allows too,
+/// but without its least magnitude of 1, so a tiny polyline near the origin is not judged at the
+/// size of one unit. At 1e8 it is 1.4e-6, and places closer than that count as one there.
 const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
 
 /// Sameness of the coordinates of one polyline. The tolerance follows the extent of what is
@@ -158,6 +158,16 @@ fn finite(values: &[f64]) -> Result<(), CadError> {
     }
 }
 
+/// Whether these `vertex_edits` change widths alone, so every point and bulge stays.
+pub(in crate::drawing) fn only_widths(edits: &Value) -> bool {
+    edits.as_array().is_some_and(|edits| {
+        edits.iter().all(|edit| {
+            edit.as_object()
+                .is_some_and(|e| e.keys().all(|k| k == "index" || k == "width"))
+        })
+    })
+}
+
 /// Whether this `set` names a field of a polyline shape, or of a spline shape to refuse it.
 pub(super) fn requested(raw: &Value) -> bool {
     raw["op"] == "set"
@@ -207,7 +217,7 @@ struct Splice<T> {
     inserts: BTreeMap<usize, Vec<T>>,
 }
 
-/// One entry of `vertex_edits` or `fit_point_edits`.
+/// One entry of `vertex_edits`.
 struct Action {
     index: usize,
     moved: bool,
