@@ -74,6 +74,10 @@ fn union_bbox(acc: &mut Option<[f64; 4]>, b: (f64, f64, f64, f64)) {
 const EXTENTS_MAX_EXPANDED: usize = cad_kernel::expander::DEFAULT_MAX_EXPANDED_ENTITIES;
 const EXTENTS_MAX_MEMO_ENTRIES: usize = 50_000;
 
+/// A subtree cut at a cycle or the depth limit, by what the cut depends on: the layer-0 variant,
+/// the nesting depth of the reference, the blocks being walked above it (sorted) and its block.
+type PrunedExtentKey = (usize, usize, Vec<String>, String);
+
 #[derive(Clone, Copy, Default)]
 struct BlockExtent {
     bbox: Option<[f64; 4]>,
@@ -96,6 +100,14 @@ struct ExtentsCtx<'a> {
     zero_hidden: bool,
     /// Block extents by lowercase name, one map for each value of `zero_hidden`.
     memo: [HashMap<String, BlockExtent>; 2],
+    /// Extents of subtrees cut at a cycle or the depth limit, which only hold where the same
+    /// blocks are being walked at the same depth.
+    pruned_memo: HashMap<PrunedExtentKey, BlockExtent>,
+    /// Entities walked for the current reference, cached subtrees counted once. Skipping makes
+    /// subtrees depend on where they are placed, so it bounds the real work by this, as the
+    /// scene walker bounds its block visits, and not only by the expanded entities in `visited`.
+    walked: usize,
+    max_walked: usize,
     /// XCLIP boundaries by insert; empty unless only visible geometry counts.
     clip_index: XClipIndex,
     /// Boundaries of the clipped inserts being walked, in the coordinates of the walk.
@@ -120,6 +132,9 @@ impl<'a> ExtentsCtx<'a> {
             stack: Vec::new(),
             zero_hidden: false,
             memo: Default::default(),
+            pruned_memo: HashMap::new(),
+            walked: 0,
+            max_walked: EXTENTS_MAX_EXPANDED,
             clip_index: if clipped { build_xclip_index(doc) } else { XClipIndex::default() },
             clips: Vec::new(),
             skip_unexpandable: false,
@@ -193,6 +208,18 @@ fn get_or_compute_block_extent(
             return Ok(cached);
         }
     }
+    // Only skipping cuts a subtree, and a cut one is the same wherever the same blocks are being
+    // walked at the same depth, since that decides each cut. Sharing it keeps a block reached
+    // again and again under a cycle from being walked once per path to it.
+    let pruned_key = ctx.skip_unexpandable.then(|| {
+        let mut walking = ctx.stack.clone();
+        walking.sort_unstable();
+        walking.dedup();
+        (variant, depth, walking, b_low.to_owned())
+    });
+    if let Some(&cached) = pruned_key.as_ref().and_then(|key| ctx.pruned_memo.get(key)) {
+        return Ok(cached);
+    }
     let mut local = BlockExtent::default();
     ctx.stack.push(b_low.to_owned());
     // The extent is shared by every insert of the block, so no outer boundary applies to it.
@@ -201,8 +228,14 @@ fn get_or_compute_block_extent(
     ctx.clips = outer_clips;
     ctx.stack.pop();
     res?;
-    if !local.pruned && ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
-        ctx.memo[variant].insert(b_low.to_owned(), local);
+    if !local.pruned {
+        if ctx.memo[variant].len() < EXTENTS_MAX_MEMO_ENTRIES {
+            ctx.memo[variant].insert(b_low.to_owned(), local);
+        }
+    } else if let Some(key) = pruned_key {
+        if ctx.pruned_memo.len() < EXTENTS_MAX_MEMO_ENTRIES {
+            ctx.pruned_memo.insert(key, local);
+        }
     }
     Ok(local)
 }
@@ -429,6 +462,10 @@ fn walk_extents_recursive(
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
         }
+        ctx.walked = ctx.walked.saturating_add(1);
+        if ctx.skip_unexpandable && ctx.walked > ctx.max_walked {
+            return Err(format!("extents walk exceeded {} walked entities", ctx.max_walked));
+        }
         let Some(ent) = ctx.doc.get_entity(h) else {
             continue;
         };
@@ -563,6 +600,7 @@ impl<'a> OffInsertBounds<'a> {
             ctx
         });
         let mut acc = BlockExtent::default();
+        ctx.walked = 0;
         ctx.zero_hidden = inherited_hidden;
         ctx.clips.clear();
         ctx.clips.extend_from_slice(clips);
@@ -1948,9 +1986,22 @@ mod tests {
 
     /// Bounds of the OFF references `refs`, framed in order by one walk that shares its cache.
     fn off_reference_bounds(doc: &CadDocument, refs: &[Handle]) -> Vec<Option<(f64, f64, f64, f64)>> {
+        off_reference_bounds_within(doc, refs, EXTENTS_MAX_EXPANDED)
+    }
+
+    /// `off_reference_bounds` with a walk that gives up past `max_walked` entities a reference.
+    fn off_reference_bounds_within(
+        doc: &CadDocument,
+        refs: &[Handle],
+        max_walked: usize,
+    ) -> Vec<Option<(f64, f64, f64, f64)>> {
         let decode = DocDecodeCtx::from_doc(doc, None);
         let layers = cad_kernel::expander::build_layer_states(doc);
         let mut off = OffInsertBounds::new(doc, &decode, &layers);
+        let mut walk = ExtentsCtx::new(doc, &decode, Some(&layers));
+        walk.skip_unexpandable = true;
+        walk.max_walked = max_walked;
+        off.walk = Some(walk);
         refs.iter()
             .map(|&h| {
                 let ent = doc.get_entity(h).unwrap();
@@ -2008,5 +2059,59 @@ mod tests {
         assert_eq!(off_reference_bounds(&doc, &refs), [shallow, deep]);
         // A cut P is not cached either, so P at the top stays whole after it.
         assert_eq!(off_reference_bounds(&doc, &[refs[1], refs[0]]), [deep, shallow]);
+    }
+
+    /// Leave in `block` only the references moved into it by `off_reference_doc`.
+    fn keep_only_moved(doc: &mut CadDocument, block: &str) {
+        doc.block_records.get_mut(block).unwrap().entity_handles.remove(0);
+    }
+
+    fn line_at_origin() -> Value {
+        json!({"type": "line", "layer": "SHOWN", "from": [0.0, 0.0], "to": [1.0, 1.0]})
+    }
+
+    fn insert_of(block: &str) -> Value {
+        json!({"type": "insert", "block": block, "at": [0.0, 0.0]})
+    }
+
+    #[test]
+    fn off_reference_bounds_walk_a_subtree_cut_at_a_cycle_once_per_context() {
+        // L0 refers to itself and each Lk refers to Lk-1 twice, down 40 levels below T. Every Lk
+        // is cut at the same cycle, so it is walked once rather than once for each of 2^k paths.
+        let mut blocks = vec![json!({"name": "L0", "entities": [line_at_origin()]})];
+        blocks.extend((1..=40).map(|k| json!({"name": format!("L{k}"), "entities": [insert_of(&format!("L{}", k - 1))]})));
+        blocks.push(json!({"name": "T", "entities": [line_at_origin(), insert_of("L40")]}));
+        let (mut doc, refs) = off_reference_doc(blocks, vec![insert_of("L0"), insert_of("T")], &[(0, "L0")]);
+        keep_only_moved(&mut doc, "L0");
+        for k in 1..=40 {
+            let block = doc.block_records.get_mut(&format!("L{k}")).unwrap();
+            let child = block.entity_handles[0];
+            block.entity_handles.push(child);
+        }
+        let line = Some((0.0, 0.0, 1.0, 1.0));
+        assert_eq!(off_reference_bounds_within(&doc, &refs, 1_000), [line]);
+        assert_eq!(off_reference_bounds(&doc, &[refs[0], refs[0]]), [line, line]);
+    }
+
+    #[test]
+    fn off_reference_bounds_give_up_on_a_walk_past_its_budget() {
+        // Each Lk reaches Lk-1 through both Ak and Bk, and L0 refers back to T at the top, so each
+        // of the 2^12 paths walks the cut subtree with other blocks above it.
+        let mut blocks = vec![json!({"name": "L0", "entities": [line_at_origin()]})];
+        for k in 1..=12 {
+            let below = format!("L{}", k - 1);
+            blocks.push(json!({"name": format!("A{k}"), "entities": [insert_of(&below)]}));
+            blocks.push(json!({"name": format!("B{k}"), "entities": [insert_of(&below)]}));
+            blocks.push(json!({"name": format!("L{k}"), "entities": [insert_of(&format!("A{k}")), insert_of(&format!("B{k}"))]}));
+        }
+        blocks.push(json!({"name": "T", "entities": [line_at_origin(), insert_of("L12")]}));
+        let (mut doc, refs) = off_reference_doc(blocks, vec![insert_of("T"), insert_of("T")], &[(0, "L0")]);
+        keep_only_moved(&mut doc, "L0");
+        let line = Some((0.0, 0.0, 1.0, 1.0));
+        assert_eq!(off_reference_bounds(&doc, &refs), [line]);
+        // Past the budget the reference adds no box, each time it is framed, instead of walking
+        // every path; a budget above the real walk frames it.
+        assert_eq!(off_reference_bounds_within(&doc, &[refs[0], refs[0]], 1_000), [None, None]);
+        assert_eq!(off_reference_bounds_within(&doc, &refs, 100_000), [line]);
     }
 }
