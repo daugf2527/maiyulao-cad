@@ -11,7 +11,7 @@ use super::decompiler::{
     fmt_num, fmt_num_roundtrip, js_str, finite_parameter, ocs_mirrored, sanitize_single_line_text, wrap_deg,
     Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style, accepts_table_grid};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -754,11 +754,12 @@ pub(super) fn try_emit_extended(
         EntityType::Table(tb) => {
             let nrows = tb.rows.len();
             let ncols = tb.columns.len();
-            if nrows.saturating_mul(ncols) > crate::drawing::MAX_TABLE_CELLS {
-                return Err("Table(too_many_cells)");
-            }
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
+            }
+            // The grid below is exactly nrows × ncols, the shape `d.table` checks on replay.
+            if !accepts_table_grid(nrows, ncols) {
+                return Err("Table(too_many_cells)");
             }
             let mut cells = Vec::with_capacity(nrows);
             for r in 0..nrows {

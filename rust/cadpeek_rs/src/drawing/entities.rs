@@ -144,14 +144,18 @@ impl TableBuildSpec {
     }
 }
 
+/// Whether [`build_table_entity`] takes a `rows` × `cols` grid: no empty side and at most
+/// [`MAX_TABLE_CELLS`](super::MAX_TABLE_CELLS) cells. `decompile()` asks the same question of
+/// each ACAD_TABLE before replaying it, so both sides count cells one way (#1448).
+pub(crate) fn accepts_table_grid(rows: usize, cols: usize) -> bool {
+    rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n <= super::MAX_TABLE_CELLS)
+}
+
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
     use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
 
     let cols = spec.cells.first().map_or(0, Vec::len);
-    if cols == 0
-        || spec.cells.len().saturating_mul(cols) > super::MAX_TABLE_CELLS
-        || spec.cells.iter().any(|r| r.len() != cols)
-    {
+    if !accepts_table_grid(spec.cells.len(), cols) || spec.cells.iter().any(|r| r.len() != cols) {
         return Err(format!("expected rectangular table up to {} cells", super::MAX_TABLE_CELLS));
     }
     let rows = spec.cells.len();

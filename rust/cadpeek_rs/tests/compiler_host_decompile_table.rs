@@ -93,16 +93,33 @@ fn replay_obeys_the_drawing_cell_limit_without_losing_other_entities() {
         CadDocument, DxfWriter, EntityType, Vector3,
     };
 
-    for rows in [64, 65] {
+    // Square and one-sided grids on both sides of 4096 cells: the decompiler must skip exactly
+    // the shapes `d.table` refuses, counting rows × columns the way the writer does.
+    for (rows, cols) in [(64, 64), (65, 64), (1, 4096), (1, 4097), (4096, 1), (4097, 1)] {
+        let fits = rows * cols <= 4096;
         let ws = hermetic_tempdir();
+        let grid = format!("Array.from({{ length: {rows} }}, () => Array({cols}).fill(\"v\"))");
+        let write = format!(
+            "const d = new cad.Drawing({{ units: \"mm\" }});\n\
+             try {{ d.table([0, 0], {grid}, {{ row_height: 10, column_width: 30 }});\n\
+             return d.save(\"direct.dxf\").ok; }} catch (e) {{ return String(e); }}"
+        );
+        let direct = eval(ws.path(), &write);
+        if fits {
+            assert_eq!(direct, true, "{rows}x{cols}");
+        } else {
+            let err = direct.as_str().unwrap_or_else(|| panic!("{rows}x{cols} accepted: {direct}"));
+            assert!(err.contains("up to 4096 cells"), "{rows}x{cols}: {err}");
+        }
+
         let mut doc = CadDocument::new();
         let line = Line::from_points(Vector3::ZERO, Vector3::new(14.0, 15.0, 0.0));
         doc.add_entity(EntityType::Line(line)).unwrap();
-        let table = TableBuilder::new(rows, 64)
+        let table = TableBuilder::new(rows, cols)
             .column_width(30.0)
             .row_height(10.0)
             .cell_text(0, 0, "first")
-            .cell_text(rows - 1, 63, "last")
+            .cell_text(rows - 1, cols - 1, "last")
             .build();
         doc.add_entity(EntityType::Table(Box::new(table))).unwrap();
         DxfWriter::new(&doc).write_to_file(ws.path().join("input.dxf")).unwrap();
@@ -111,11 +128,15 @@ fn replay_obeys_the_drawing_cell_limit_without_losing_other_entities() {
         let report = &dec["loss_report"];
         let code = dec["code"].as_str().expect("code");
         assert_eq!(report["replayable"], true);
-        assert_eq!(report["lossy"], rows > 64);
-        assert_eq!(code.contains("d.table("), rows == 64);
-        if rows == 64 {
+        assert_eq!(report["lossy"], !fits, "{rows}x{cols}");
+        assert_eq!(code.contains("d.table("), fits, "{rows}x{cols}");
+        if fits {
             assert_eq!(report["skipped_count"], 0);
-            assert_eq!(tables(&dec)[0]["cells"][63][63], "last");
+            let cells = tables(&dec)[0]["cells"].as_array().expect("cells").clone();
+            assert_eq!(cells.len(), rows);
+            assert!(cells.iter().all(|r| r.as_array().is_some_and(|r| r.len() == cols)));
+            assert_eq!(cells[0][0], "first");
+            assert_eq!(cells[rows - 1][cols - 1], "last");
         } else {
             assert_eq!(report["skipped_count"], 1);
             assert_eq!(report["skipped_by_type"], json!({"Table(too_many_cells)": 1}));
