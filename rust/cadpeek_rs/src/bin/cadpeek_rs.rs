@@ -3072,10 +3072,12 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 if let Some(next) = body.next_offset {
                     println!("  More symbol results available with --offset {next}");
                 }
+                print_unit_provenance(&body.degraded_reasons);
             } else if rooms {
                 let body = request.rooms(bb)?;
                 persist()?;
                 print!("{}", body.human_summary);
+                print_unit_provenance(&body.degraded_reasons);
             } else {
                 if loops {
                     print_loops_result(&request.region_loops(&region)?, false)?;

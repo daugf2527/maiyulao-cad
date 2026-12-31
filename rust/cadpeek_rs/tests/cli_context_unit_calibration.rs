@@ -253,11 +253,25 @@ fn multi_layout_summary_names_the_conflict() {
 fn text_output_warns_for_regions_and_all_layouts() {
     let tmp = project();
     let path = calibrated(tmp.path());
-    for mode in [&[][..], &["--loops"], &[REGION], &[REGION, "--loops"], &["--layout", "all"]] {
+    for mode in [
+        &[][..],
+        &["--loops"],
+        &[REGION],
+        &[REGION, "--loops"],
+        &["--layout", "all"],
+        &["--rooms"],
+        &["--symbols"],
+    ] {
         let err = stderr(&path, mode);
         assert!(err.contains(&format!("warning: {CONFLICT}")), "{mode:?}: {err}");
     }
-    for mode in [&["--unit", "inch"][..], &[REGION, "--unit", "inch"], &["--layout", "all", "--unit", "inch"]] {
+    for mode in [
+        &["--unit", "inch"][..],
+        &[REGION, "--unit", "inch"],
+        &["--layout", "all", "--unit", "inch"],
+        &["--rooms", "--unit", "inch"],
+        &["--symbols", "--unit", "inch"],
+    ] {
         let err = stderr(&path, mode);
         assert!(!err.contains(CONFLICT), "{mode:?}: {err}");
     }
