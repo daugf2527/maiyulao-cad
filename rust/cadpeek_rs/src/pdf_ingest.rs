@@ -5251,12 +5251,19 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
                 .map(|f| f.message)
                 .collect()
         };
+        // `add_layout` gives each `Page N` sheet its overall paper-space
+        // viewport (id 1) on layer 0. It is the sheet, not PDF content, so it
+        // is counted apart and every OCG layer count stays exact.
+        let is_sheet_viewport = |e: &EntityType| matches!(e, EntityType::Viewport(v) if v.id == 1);
         let layer_counts = |doc: &CadDocument| {
             let mut counts = std::collections::BTreeMap::<String, usize>::new();
-            for e in doc.entities() {
+            for e in doc.entities().filter(|e| !is_sheet_viewport(*e)) {
                 *counts.entry(e.common().layer.clone()).or_default() += 1;
             }
             counts
+        };
+        let sheet_viewport_layers = |doc: &CadDocument| -> Vec<String> {
+            doc.entities().filter(|e| is_sheet_viewport(*e)).map(|e| e.common().layer.clone()).collect()
         };
         let want = |pairs: &[(&str, usize)]| {
             pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<std::collections::BTreeMap<_, _>>()
@@ -5268,6 +5275,8 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             layer_counts(&page.doc),
             want(&[("A_B", 1), ("A_B_2", 1), ("WALL_2", 1), ("Wall", 1)])
         );
+        // One page goes to Model, so there is no sheet and no sheet viewport.
+        assert_eq!(sheet_viewport_layers(&page.doc), Vec::<String>::new());
         for name in ["A_B", "A_B_2", "Wall", "WALL_2"] {
             assert!(page.doc.layers.iter().any(|l| l.name == name), "{name}");
         }
@@ -5287,6 +5296,10 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             layer_counts(&all.doc),
             want(&[("A_B", 1), ("A_B_2", 2), ("A_B_3", 1), ("WALL_2", 1), ("Wall", 2)])
         );
+        // Page 2 is a sheet with exactly its own viewport on layer 0; no OCG
+        // content falls back to layer 0.
+        assert_eq!(sheet_viewport_layers(&all.doc), vec!["0".to_owned()]);
+        assert!(!all.doc.entities().any(|e| !is_sheet_viewport(e) && e.common().layer == "0"));
         for name in ["A_B", "A_B_2", "A_B_3", "Wall", "WALL_2"] {
             assert!(all.doc.layers.iter().any(|l| l.name == name), "{name}");
         }
