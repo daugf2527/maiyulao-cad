@@ -1959,10 +1959,7 @@ fn render_prepared_into_pdf_doc(
             emitter.draw_coord_grid(target_bbox, 4);
         }
 
-        (
-            emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes,
-            emitter.fill_fallbacks, emitter.pending_links,
-        )
+        (emitter.drawn, emitter.text_drawn, emitter.lossy_closed_shapes, emitter.fill_fallbacks, emitter.pending_links)
     };
 
     surface.finish();
