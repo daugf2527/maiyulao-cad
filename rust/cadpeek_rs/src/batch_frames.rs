@@ -96,8 +96,10 @@ pub struct FrameInfo {
     pub title_block: Option<TitleBlockInfo>,
 }
 
-/// Inspect output caps: a frame's own note and index counts before any cap, so a
-/// `--fields frames` reader can tell a short list from a cut one.
+/// A frame's own note and index counts before any output cap, so a `--fields frames`
+/// reader can tell a short list from a cut one. Detection records the totals, so every
+/// consumer of [`FramesOutput`] (CLI, MCP, PyO3, in-process) reports the same counts;
+/// the inspect output cap only sets the `*_truncated` flags.
 #[derive(Serialize, Clone, Default)]
 pub struct DesignNoteCounts {
     #[serde(skip_serializing_if = "is_zero_usize")]
@@ -108,6 +110,17 @@ pub struct DesignNoteCounts {
     pub design_note_indices_total: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub design_note_indices_truncated: bool,
+}
+
+impl DesignNoteCounts {
+    /// Totals of a frame's lists as detected, with nothing cut yet.
+    fn uncapped(frame: &FrameInfo) -> Self {
+        Self {
+            design_notes_total: frame.design_notes.len(),
+            design_note_indices_total: frame.design_note_indices.len(),
+            ..Self::default()
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -2871,6 +2884,7 @@ pub fn detect_frames_from_loaded(
     if sub_views_geom_capped {
         degradation.push("sub_views_geom_budget_capped".to_string());
     }
+    frames.iter_mut().for_each(|f| f.design_note_counts = DesignNoteCounts::uncapped(f));
     Ok(FramesOutput {
         ok: true,
         file: path_str.to_string(),

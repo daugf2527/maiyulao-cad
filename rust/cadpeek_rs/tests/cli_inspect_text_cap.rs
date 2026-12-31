@@ -282,3 +282,64 @@ fn each_frame_flags_its_own_design_note_cuts_on_two_sheets() {
         }
     }
 }
+
+/// Detection records each frame's note totals, so an in-process caller that never
+/// applies the inspect cap (PyO3, `detect_frames_rs` + `attach_frames_to_inspect_obj`)
+/// reports the same per-frame counts as CLI inspect, and capping only adds the flags.
+#[test]
+fn detected_frames_carry_note_totals_before_any_cap() {
+    use _rust_core::attach_frames_to_inspect_obj;
+    use _rust_core::batch_frames::detect_frames_rs;
+
+    let dir = tempfile::tempdir().expect("temporary drawing directory");
+    std::fs::create_dir(dir.path().join(".git")).expect("bound rule-pack discovery");
+    let path = dir.path().join("two-sheets.dxf");
+    write_two_sheets(&path, [6, 5]);
+    let ps = path.to_str().expect("utf-8 temp path");
+
+    let detected = detect_frames_rs(ps, "Model", true).expect("in-process frames");
+    let mut obj = serde_json::Map::new();
+    attach_frames_to_inspect_obj(&mut obj, &detected);
+    let frames = obj["frames"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 2);
+    for (frame, notes) in frames.iter().zip([6, 5]) {
+        assert_eq!(frame["design_notes"].as_array().unwrap().len(), notes, "{frame}");
+        assert_eq!(frame["design_notes_total"], notes, "{frame}");
+        assert_eq!(frame["design_note_indices_total"], notes, "{frame}");
+        assert!(frame.get("design_notes_truncated").is_none(), "{frame}");
+        assert!(frame.get("design_note_indices_truncated").is_none(), "{frame}");
+    }
+    // Uncapped in-process frames match CLI `--full` frames value for value.
+    let full = inspect(&path, &["--full"]);
+    let round_trip: Value =
+        serde_json::from_str(&obj["frames"]["frames"].to_string()).expect("parse frames");
+    assert_eq!(round_trip, full["frames"]["frames"]);
+
+    // The cap keeps detection's totals and flags each cut; capping again changes nothing.
+    let mut capped = detected.clone();
+    capped.limit_inspect_notes(false, 3);
+    let once: Value = serde_json::from_str(&serde_json::to_string(&capped.frames).unwrap())
+        .expect("parse capped frames");
+    capped.limit_inspect_notes(false, 3);
+    assert_eq!(serde_json::to_value(&capped.frames).unwrap(), once);
+    let cli = inspect(&path, &["--max-texts", "3"]);
+    let cli_frames = cli["frames"]["frames"].as_array().unwrap();
+    for (i, (frame, notes)) in once.as_array().unwrap().iter().zip([6, 5]).enumerate() {
+        assert_eq!(frame["design_notes"].as_array().unwrap().len(), 3, "{frame}");
+        assert_eq!(frame["design_notes_total"], notes, "{frame}");
+        assert_eq!(frame["design_notes_truncated"], true, "{frame}");
+        assert_eq!(frame["design_note_indices_total"], notes, "{frame}");
+        assert_eq!(frame["design_note_indices_truncated"], true, "{frame}");
+        assert_frame_note_metadata(frame, 3);
+        for key in [
+            "design_notes",
+            "design_notes_total",
+            "design_notes_truncated",
+            "design_note_indices",
+            "design_note_indices_total",
+            "design_note_indices_truncated",
+        ] {
+            assert_eq!(frame.get(key), cli_frames[i].get(key), "frame {i} {key}");
+        }
+    }
+}

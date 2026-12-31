@@ -153,12 +153,15 @@ impl<T: Serialize> ResponseEnvelope<T> {
 impl FramesOutput {
     /// Apply the output cap after frame detection and semantic analysis. Frame notes
     /// are extracted locally, but the indices refer to the sheet-wide note array.
-    /// Each frame records its own totals and whether either list was cut.
+    /// Each frame keeps the totals detection recorded and flags whether either list was cut.
     pub fn limit_inspect_notes(&mut self, full: bool, max_texts: usize) {
         let cap = if full { usize::MAX } else { max_texts };
         for frame in &mut self.frames {
-            let notes_total = frame.design_notes.len();
-            let indices_total = frame.design_note_indices.len();
+            // A frame built outside detection carries no totals yet; its lists are uncut.
+            let counts = &frame.design_note_counts;
+            let notes_total = counts.design_notes_total.max(frame.design_notes.len());
+            let indices_total =
+                counts.design_note_indices_total.max(frame.design_note_indices.len());
             frame.design_notes.truncate(cap);
             frame.design_note_indices.retain(|&idx| idx < cap);
             frame.design_note_counts = DesignNoteCounts {
