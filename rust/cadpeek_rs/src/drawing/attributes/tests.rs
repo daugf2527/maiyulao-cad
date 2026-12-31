@@ -419,6 +419,25 @@ fn hidden_and_blank_attributes_mirror_like_shown_ones() {
     }
 }
 
+// Display policy belongs to the caller: a hidden multiline ATTRIB is measured by
+// its laid-out label exactly as when shown, so editing and `$ATTMODE=2` agree.
+#[test]
+fn hidden_multiline_attribute_is_measured_like_a_shown_one() {
+    use acadrust::entities::MText;
+    let created = created_text();
+    let text = created.source();
+    let mut shown = label("A", HorizontalAlignment::Left, VerticalAlignment::Baseline);
+    let rows = MText::with_value(r"WIDE ROW\PB", Vector3::new(60., 100., 0.)).with_height(120.);
+    shown.embedded_mtext = Some(Box::new(rows));
+    let mut hidden = shown.clone();
+    hidden.flags.invisible = true;
+    let width = readable_width(&shown, text).expect("laid-out label");
+    let single = readable_width(&label("A", HorizontalAlignment::Left, VerticalAlignment::Baseline), text);
+    assert!(width > single.expect("single-line label"), "{width} vs {single:?}");
+    assert_eq!(readable_width(&hidden, text), Some(width));
+    assert_eq!(styled_extent(&hidden, text), styled_extent(&shown, text));
+}
+
 // `attach` reflects the ATTRIBs of a negatively scaled INSERT with the same
 // measurement: under MIRRTEXT=0 each box is the reflection of the box the
 // unreflected INSERT places, about the INSERT's reflected axis.
