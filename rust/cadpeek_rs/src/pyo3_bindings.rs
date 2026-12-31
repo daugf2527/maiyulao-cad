@@ -78,13 +78,14 @@ fn compute(
     run: impl FnOnce() -> Result<String, String> + Send,
 ) -> Result<String, String> {
     py.detach(move || {
-        check_process()?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
         // Keep outer orchestration, blocking KeyLocks, and ScopedThreadSlot state on the
         // caller's OS thread; pure-CPU parallel phases enter `python_pool` via `cad_runtime::compute_pool`.
         context.run(move || {
             let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", verb);
-            let res = python_pool().and_then(|_| run());
+            // Process guards (a forked child reusing the parent's workers, pool setup) are part
+            // of the call: their failure closes this span as failed instead of leaving no trace.
+            let res = check_process().and_then(|()| python_pool()).and_then(|_| run());
             if let Err(ref e) = res {
                 // Same classification Python sees via `map_err`, so the span carries a stable code.
                 crate::cad_trace::mark_outcome(false, CadError::from_message(e).code().as_str());
@@ -100,11 +101,13 @@ fn compute_typed(
     run: impl FnOnce() -> Result<String, CadError> + Send,
 ) -> Result<String, CadError> {
     py.detach(move || {
-        check_process().map_err(CadError::runtime)?;
         let context = cad_kernel::request_ctx::RequestContext::capture();
         context.run(move || {
             let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", verb);
-            let res = python_pool().map_err(CadError::runtime).and_then(|_| run());
+            let res = check_process()
+                .and_then(|()| python_pool())
+                .map_err(CadError::runtime)
+                .and_then(|_| run());
             if let Err(ref e) = res {
                 crate::cad_trace::mark_outcome(false, e.code().as_str());
             }

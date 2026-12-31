@@ -240,6 +240,45 @@ print(json.dumps([[r["ok"], r.get("error_code")] for r in results]))
 
 
 @pytest.mark.skipif(not CLI, reason="CLI required")
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="fork required")
+def test_forked_child_refusal_closes_trace_as_failed(tmp_path):
+    pytest.importorskip("cadpeek")
+    trace = tmp_path / "fork.jsonl"
+    code = r"""
+import cadpeek, os, sys, warnings
+warnings.simplefilter("ignore", DeprecationWarning)  # fork with live worker threads is the case
+p, svg = sys.argv[1], sys.argv[2]
+cadpeek.probe(p)  # the parent now owns the CAD worker threads
+pid = os.fork()
+if pid == 0:
+    status = 0
+    for call in (lambda: cadpeek.probe(p), lambda: cadpeek.render(p, svg)):
+        try:
+            call()
+        except RuntimeError as exc:
+            status |= 0 if "cannot survive fork" in str(exc) else 2
+        else:
+            status |= 4
+    os._exit(status)
+_, raw = os.waitpid(pid, 0)
+sys.exit(os.waitstatus_to_exitcode(raw))
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(DRAWING), str(tmp_path / "tiny.svg")],
+        env=dict(os.environ, MAIYULAO_TRACE_JSONL=str(trace)), check=True, timeout=60,
+    )
+    # The parent's call succeeds; both refused child calls still leave a closed, failed span.
+    verbs, _ = check_replay(trace, "pyo3")
+    assert sorted(verbs) == ["export_svg", "probe", "probe"]
+    assert sorted(outcomes(trace), key=str) == sorted(
+        [("probe", True, None), ("probe", False, "RUNTIME_ERROR"),
+         ("export_svg", False, "RUNTIME_ERROR")],
+        key=str,
+    )
+    assert not (tmp_path / "tiny.svg").exists()
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
 def test_python_pool_init_failure_closes_trace_as_failed(tmp_path):
     pytest.importorskip("cadpeek")
     trace = tmp_path / "pool.jsonl"
