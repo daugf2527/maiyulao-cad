@@ -666,16 +666,21 @@ pub(crate) fn find_table_title_rs(texts: &[TextItem], bbox: [f64; 4], row_h: f64
     best.map(|(_, s)| s)
 }
 
+/// An angular dimension shows an angle, not a length, so it never witnesses a
+/// length scale. The subtype is the protocol fact; the degree glyph covers rows
+/// whose subtype was not recovered.
+pub(crate) fn is_angular_dim(d: &DimItem) -> bool {
+    d.dim_type
+        .as_deref()
+        .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
+        || d.shown.contains('°')
+        || d.shown.to_ascii_lowercase().contains("%%d")
+}
+
 pub(crate) fn compute_calibrated_scale_from_dims(dims: &[DimItem]) -> Option<CalibratedScale> {
     let mut ratios = Vec::new();
     for d in dims {
-        if d.dim_type
-            .as_deref()
-            .is_some_and(|dt| dt.to_ascii_lowercase().contains("angular"))
-        {
-            continue;
-        }
-        if d.shown.contains('°') || d.shown.to_ascii_lowercase().contains("%%d") {
+        if is_angular_dim(d) {
             continue;
         }
         let ov = d.override_txt.trim();

@@ -1482,6 +1482,11 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
     let enlargements = [0.001, 0.01, 0.1, 0.5];
     let mut counts: Vec<(f64, usize)> = Vec::new();
     for d in sub_dims {
+        // An angle is not a length. Its degrees over its measurement would
+        // still vote as a scale, so skip it as `calibrated_scale` does.
+        if crate::dimensions_scale::is_angular_dim(d) {
+            continue;
+        }
         let Some(m) = d
             .measured_cad
             .filter(|v| v.is_finite() && v.abs() > f64::MIN_POSITIVE * 1e16)
@@ -7621,6 +7626,34 @@ mod tests {
         assert_eq!(scale("100", 0.0, 1.0), None);
         assert_eq!(scale("-100", 10.0, 1.0), None);
         assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_sub_views_ignore_angular_dimensions_when_voting() {
+        let dim = |kind: Option<&str>, shown: &str, measured: f64| DimItem {
+            dim_type: kind.map(str::to_string),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..Default::default()
+        };
+        // Three angles in radians agree on 180/pi and would outvote two
+        // full-scale lengths.
+        let dims = [
+            dim(Some("linear"), "300", 300.0),
+            dim(Some("aligned"), "300", 300.0),
+            dim(Some("angular_3pt"), "90", std::f64::consts::FRAC_PI_2),
+            dim(Some("angular_2ln"), "45", std::f64::consts::FRAC_PI_4),
+            dim(None, "30°", std::f64::consts::FRAC_PI_6),
+        ];
+        let refs: Vec<&DimItem> = dims.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        assert_eq!(infer_subview_scale(&refs[2..]), None);
+
+        // Degree text marks an angle even without the subtype.
+        let marked = dim(None, "%%D45", 45.0);
+        assert_eq!(infer_subview_scale(&[&marked]), None);
+        let length = dim(Some("linear"), "4500", 90.0);
+        assert_eq!(infer_subview_scale(&[&length]), Some(50.0));
     }
 
     #[test]
