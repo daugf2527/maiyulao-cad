@@ -49,6 +49,8 @@ pub struct VirtualRoom {
     pub name: Option<String>,
     pub labels: Vec<String>,
     pub area_cad: f64,
+    /// Sum of the final exterior areas, before deducting enclosed holes. An embedded
+    /// column changes an exterior, while a freestanding column only changes net area.
     pub gross_area_cad: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub area_m2: Option<f64>,
@@ -4204,7 +4206,6 @@ fn extract_rooms_on_layers_with_budget(
         pts: &'a [[f64; 2]],
         vcount: usize,
         net_area: f64,
-        gross_area: f64,
         bb: [f64; 4],
         centroid: [f64; 2],
         net: BooleanPolygonsResult,
@@ -4425,7 +4426,6 @@ fn extract_rooms_on_layers_with_budget(
             pts: &cf.pts,
             vcount: cf.vcount,
             net_area: net_area_cad,
-            gross_area: cf.gross_area,
             bb,
             centroid,
             net,
@@ -4467,6 +4467,12 @@ fn extract_rooms_on_layers_with_budget(
         let canonical_polygons = geometry
             .polygon_components()
             .ok_or_else(|| "room overlay did not produce polygon geometry".to_string())?;
+
+        // The candidate face predates all wall and island clipping. Follow the same
+        // placed contours as net area, including every component, but leave holes filled.
+        let gross_area_cad = canonical_polygons.iter()
+            .map(|part| cad_kernel::geom2d::contour_signed_area(&part.exterior).abs())
+            .sum::<f64>();
 
         // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
@@ -4557,7 +4563,7 @@ fn extract_rooms_on_layers_with_budget(
             name,
             labels,
             area_cad: r2(area_cad),
-            gross_area_cad: r2(kr.gross_area),
+            gross_area_cad: r2(gross_area_cad),
             area_m2,
             perimeter_cad: r2(perimeter_cad),
             centroid: [r2(centroid[0]), r2(centroid[1])],
