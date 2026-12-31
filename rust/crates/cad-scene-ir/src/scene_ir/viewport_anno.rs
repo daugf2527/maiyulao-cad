@@ -46,9 +46,10 @@ pub(super) fn resolve_style_font<'a>(style_fonts: &'a HashMap<String, String>, s
 /// SHX fonts next to the drawing).
 pub fn decoded_text_value(doc: &CadDocument, t: &acadrust::entities::Text) -> String {
     let style_fonts = build_style_font_map(doc);
-    crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
-        .decode_text(&t.value, resolve_style_font(&style_fonts, &t.style))
-        .trim()
+    let decoded = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None)
+        .decode_text(&t.value, resolve_style_font(&style_fonts, &t.style));
+    crate::decode_ctx::single_line_visible_text(&decoded)
+        .unwrap_or_default()
         .to_string()
 }
 

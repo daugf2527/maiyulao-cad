@@ -64,12 +64,10 @@ pub(crate) fn extract_text_entity(
             sfont,
             crate::decode_ctx::HostTextSyntax::SingleLine,
         )
-        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont))
-        .trim()
-        .to_string();
-    if txt.is_empty() {
+        .unwrap_or_else(|| ctx.decode_ctx.decode_text(&t.value, sfont));
+    let Some(txt) = crate::decode_ctx::single_line_visible_text(&txt).map(str::to_string) else {
         return;
-    }
+    };
     let (ox, oy) = text_anchor_ocs(t);
     let (wx, wy) = placement.mat.apply(ox, oy);
     if !placement.in_clip(wx, wy) {

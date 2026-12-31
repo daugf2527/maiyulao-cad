@@ -5023,11 +5023,9 @@ impl<'a> RichBuildCtx<'a> {
                     crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
-                let txt = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont))
-                    .trim()
-                    .to_string();
-                if !txt.is_empty() {
+                let decoded = field_txt.unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont));
+                if let Some(txt) = crate::decode_ctx::single_line_visible_text(&decoded) {
+                    let txt = txt.to_string();
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
                         TextVerticalAlignment::Middle => 0.5f32,

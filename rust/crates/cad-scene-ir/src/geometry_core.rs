@@ -656,12 +656,9 @@ pub fn text_visual_corners_2d_with_font(
         Some(&decode_ctx.shx_registry),
     )
     .0;
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let visible = crate::decode_ctx::single_line_visible_text(&txt)?;
     let h = t.height.abs().max(1e-12);
-    let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
+    let est_w = estimate_cad_text_width(visible, h, t.width_factor).max(h * 0.25);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
         TextVerticalAlignment::Middle => 0.5,

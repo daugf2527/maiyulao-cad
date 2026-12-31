@@ -391,10 +391,8 @@ impl<'a> BuildCtx<'a> {
                 crate::decode_ctx::HostTextSyntax::SingleLine,
             )
             .filter(|s| s != "####")
-            .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font).trim().to_string());
-        if txt.is_empty() {
-            return None;
-        }
+            .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, font));
+        let txt = crate::decode_ctx::single_line_visible_text(&txt)?.to_string();
         let (ox, oy) = crate::text_anchor_ocs(t);
         let (wx, wy) = leaf.mat.apply(ox, oy);
         if !wx.is_finite() || !wy.is_finite() {
