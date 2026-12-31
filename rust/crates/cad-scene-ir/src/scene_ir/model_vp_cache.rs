@@ -1586,6 +1586,7 @@ pub(super) fn try_materialize_from_snapshot(
                     is_dynamic_block: src.is_dynamic_block,
                     layer: src.layer.clone(),
                     space: vp_space.to_string(),
+                    attrib_entries: Arc::clone(&src.attrib_entries),
                 })
             })
             .clone();
@@ -1896,15 +1897,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             }
         }
 
-        let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
-            let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
-            let tag = att.tag.trim().to_string();
-            if !tag.is_empty() {
-                attribs_map.insert(tag, val);
-            }
-        }
+        let cad_kernel::FoldedAttribs { map: mut attribs_map, entries, .. } =
+            cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
+                let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
+                let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
+                cad_kernel::AttribEntry::new(att.tag.as_str(), val, att.common.handle.value())
+            }));
         if ins.attributes.len() >= 2 {
             for (merged_tag, merged_val) in
                 crate::host_merge_legacy_multiline_attribs(&ins.attributes, visit.doc)
@@ -1921,6 +1919,12 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         } else {
             Arc::new(attribs_map)
         };
+        let attrib_entries: Arc<[cad_kernel::AttribEntry]> = if entries.is_empty() {
+            static EMPTY: OnceLock<Arc<[cad_kernel::AttribEntry]>> = OnceLock::new();
+            Arc::clone(EMPTY.get_or_init(|| Arc::from(Vec::new())))
+        } else {
+            Arc::from(entries)
+        };
         let handle = ins.common.handle.value();
         let (block_name, is_dynamic_block) =
             crate::resolve_effective_block_name_rs(visit.doc, ins);
@@ -1934,6 +1938,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             is_dynamic_block,
             layer: eff_layer.to_string(),
             space: visit.space.to_string(),
+            attrib_entries,
         });
         let next_block_path: Arc<[String]> = self
             .current_block_path()

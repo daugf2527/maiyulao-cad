@@ -2188,7 +2188,9 @@ fn emit_insert_or_skip(
         {
             attrs_valid = false;
         }
-        attrs.insert(a.tag.clone(), a.value.clone());
+        // Same first-wins rule as `cad_kernel::fold_insert_attribs`; a repeated tag already
+        // cleared `attrs_valid`, so replay refuses it and reports the loss.
+        attrs.entry(a.tag.clone()).or_insert_with(|| a.value.clone());
     }
     if *is_top_level {
         if let Some(list) = target.entities_json.as_mut() {

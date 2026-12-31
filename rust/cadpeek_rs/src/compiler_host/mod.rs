@@ -4751,6 +4751,63 @@ return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
     }
 
     #[test]
+    fn js_inserts_keep_every_value_of_a_repeated_attrib_tag() {
+        // #1360: `attrs` keeps the first ATTRIB of a repeated tag, `attrib_entries` keeps them all.
+        let dir = std::env::temp_dir().join(format!("cadpeek_dup_attrib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut doc = acadrust::CadDocument::new();
+        let mut blk = acadrust::tables::BlockRecord::new("REVTB".to_owned());
+        blk.handle = doc.allocate_handle();
+        let blk_h = blk.handle;
+        doc.block_records.add(blk).expect("add block");
+        let mut ln = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        ln.common.owner_handle = blk_h;
+        doc.add_entity(acadrust::EntityType::Line(ln)).expect("add block line");
+        let rows = [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "A"), ("DATE", "2026-12-31")];
+        for (block, attribs) in [("REVTB", &rows[..]), ("REVTB", &rows[2..])] {
+            let mut ins = acadrust::entities::Insert::new(block, acadrust::Vector3::new(0.0, 0.0, 0.0));
+            for (i, &(tag, value)) in attribs.iter().enumerate() {
+                let mut att = acadrust::entities::AttributeEntity::default();
+                att.common.handle = doc.allocate_handle();
+                att.tag = tag.to_owned();
+                att.value = value.to_owned();
+                att.insertion_point = acadrust::Vector3::new(0.0, i as f64, 0.0);
+                att.height = 1.0;
+                ins.attributes.push(att);
+            }
+            doc.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        }
+        acadrust::DwgWriter::write_to_file(&dir.join("dup_attrib.dwg"), &doc).expect("write dwg");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let out = eval_cad_script(
+            r#"
+const od = cad.open("dup_attrib.dwg", { layout: "Model", auto_rotate: false });
+const ins = od.inserts();
+od.close();
+return ins.map(i => ({ attrs: i.attrs, entries: i.attrib_entries || null }));
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("inserts failed: {e}"));
+        let rows_out = out["result"].as_array().expect("rows");
+        assert_eq!(rows_out.len(), 2, "{out}");
+        let dup = rows_out.iter().find(|r| r["attrs"].get("NAME").is_some()).expect("dup row");
+        assert_eq!(dup["attrs"], json!({"NAME": "ALICE", "REV": "A", "DATE": "2026-12-31"}), "{out}");
+        let values: Vec<_> = dup["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing attrib_entries: {out}"))
+            .iter()
+            .map(|e| (e["tag"].as_str().unwrap(), e["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(values, rows);
+        let plain = rows_out.iter().find(|r| r["attrs"].get("NAME").is_none()).expect("plain row");
+        assert_eq!(plain["entries"], Value::Null, "{out}");
+        assert_eq!(plain["attrs"], json!({"REV": "A", "DATE": "2026-12-31"}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decompiler_roundtrips_formatted_multileader_and_clamped_duplicate_cv_spline() {
         let dir = std::env::temp_dir().join(format!(
             "cadpeek_mleader_spline_rt_{}",
