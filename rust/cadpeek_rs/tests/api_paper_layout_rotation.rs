@@ -5,7 +5,7 @@ use _rust_core::{
 use acadrust::entities::{Text, Viewport};
 use acadrust::objects::ObjectType;
 use acadrust::{CadDocument, EntityType, Vector3};
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::path::Path;
 
 fn sheet(plot_rotation: i16, width: f64, angle: f64) -> CadDocument {
@@ -52,16 +52,20 @@ fn physical_paper_rejects_oblique_votes_but_model_and_unsized_layouts_still_rota
 
 #[test]
 fn quarter_turn_preserves_the_viewport_in_the_canonical_frame() {
-    let doc = sheet(1, 210., FRAC_PI_2);
-    let out = inspect_doc_rs("sheet.dxf", &doc, ProbeInfo::default(), "Print", false).unwrap();
-    assert!((out.layout_rot_rad - FRAC_PI_2).abs() < 1e-12);
-    let b = out.sheet_bbox.unwrap();
-    assert!(b.width >= 180. && b.height >= 120.);
-    let c = out.layout_canon_bbox.unwrap();
-    assert_eq!(
-        [c.xmin, c.ymin, c.xmax, c.ymax],
-        [b.ymin, -b.xmax, b.ymax, -b.xmin]
-    );
+    for (plot, angle) in [(1, FRAC_PI_2), (2, PI), (3, -FRAC_PI_2)] {
+        let doc = sheet(plot, 210., angle);
+        let out = inspect_doc_rs("sheet.dxf", &doc, ProbeInfo::default(), "Print", false).unwrap();
+        assert!((out.layout_rot_rad - angle).cos() > 1. - f64::EPSILON);
+        let b = out.sheet_bbox.unwrap();
+        assert!(b.width >= 180. && b.height >= 120.);
+        let c = out.layout_canon_bbox.unwrap();
+        let expected = match plot {
+            1 => [b.ymin, -b.xmax, b.ymax, -b.xmin],
+            2 => [-b.xmax, -b.ymax, -b.xmin, -b.ymin],
+            _ => [-b.ymax, b.xmin, -b.ymin, b.xmax],
+        };
+        assert_eq!([c.xmin, c.ymin, c.xmax, c.ymax], expected);
+    }
 }
 
 #[test]

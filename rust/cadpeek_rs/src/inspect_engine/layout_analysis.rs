@@ -563,48 +563,27 @@ fn extract_frame_semantics(
     }
 }
 
-fn canonical_layout_bbox(
-    ctx: &DocViewContext<'_>,
+// A quarter turn preserves axis-aligned bounds. Use the sheet including plotted
+// viewports, which are absent from the individual entity bounds.
+fn rotated_viewport_sheet_bbox(
     input: &LayoutAnalysisInput<'_>,
     layout_rot_rad: f64,
-    comb_rot: super::context::Rotation2D,
 ) -> Option<BBoxDict> {
-    // A quarter turn preserves axis-aligned bounds exactly. Rotate the sheet that
-    // already accounts for plotted viewports: per-entity bounds omit VIEWPORT.
-    if !input.raw_layout.eq_ignore_ascii_case("Model")
-        && is_quarter_turn_multiple(layout_rot_rad)
-        && input.ents.iter().any(|e| matches!(e, EntityType::Viewport(_)))
+    let b = input.bbox?;
+    if input.raw_layout.eq_ignore_ascii_case("Model")
+        || !is_quarter_turn_multiple(layout_rot_rad)
+        || !input.ents.iter().any(|e| {
+            matches!(e, EntityType::Viewport(vp) if scene_ir::is_renderable_ps_viewport(vp))
+        })
     {
-        if let Some(b) = input.bbox {
-            let (sin, cos) = (-layout_rot_rad).sin_cos();
-            let [x0, y0, x1, y1] = rot_bbox_aabb(
-                [b.xmin, b.ymin, b.xmax, b.ymax],
-                cos.round(),
-                sin.round(),
-            );
-            return Some(BBoxDict::from_bounds(x0, y0, x1, y1));
-        }
+        return None;
     }
-
-    let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
-        Vec::with_capacity(input.visible_entities.min(65536));
-    for &e in input.ents {
-        if !entity_is_visible(e, &ctx.layer_states) {
-            continue;
-        }
-        if let Some(eb) = entity_bbox_rotated_indexed(
-            ctx.doc,
-            e,
-            &ctx.blk_bboxes,
-            Some(&ctx.xclip_index),
-            comb_rot.cos_a,
-            comb_rot.sin_a,
-            true,
-        ) {
-            canon_boxes.push(eb);
-        }
-    }
-    compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned())
+    // The two opposite corners stay opposite. Exact coefficients avoid expanding
+    // the box due to a residual cos(pi/2) or sin(pi) at large coordinates.
+    let (sin, cos) = (-layout_rot_rad).sin_cos();
+    let (x0, y0) = rot_xy(b.xmin, b.ymin, cos.round(), sin.round());
+    let (x1, y1) = rot_xy(b.xmax, b.ymax, cos.round(), sin.round());
+    Some(BBoxDict::from_bounds(x0, y0, x1, y1))
 }
 
 /// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
@@ -669,7 +648,27 @@ pub(crate) fn analyze_layout_semantics(
                 c
             })
             .collect();
-        let canon_bbox = canonical_layout_bbox(ctx, input, layout_rot_rad, comb_rot);
+        let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
+            Vec::with_capacity(input.visible_entities.min(65536));
+        for &e in input.ents {
+            if !entity_is_visible(e, &ctx.layer_states) {
+                continue;
+            }
+            if let Some(eb) = entity_bbox_rotated_indexed(
+                ctx.doc,
+                e,
+                &ctx.blk_bboxes,
+                Some(&ctx.xclip_index),
+                comb_rot.cos_a,
+                comb_rot.sin_a,
+                true,
+            ) {
+                canon_boxes.push(eb);
+            }
+        }
+        let canon_bbox = rotated_viewport_sheet_bbox(input, layout_rot_rad)
+            .or_else(|| compute_smart_bbox_rs(&canon_boxes))
+            .or_else(|| input.bbox.cloned());
 
         let out = extract_frame_semantics(
             ctx,
