@@ -40,7 +40,8 @@ before(async () => {
 
 after(() => {
   vite.kill('SIGKILL')
-  rmSync(temp, { recursive: true, force: true })
+  // When a test failed, programs that the helper started may still write into the folder for a moment, as in `cleanUp`.
+  rmSync(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 })
 })
 
 async function ask(url: string, init: RequestInit = {}) {
@@ -278,7 +279,10 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
   const answer = await post(`/docs/${id}/ask`, { chat: randomUUID(), turn: randomUUID(), after: [], question: 'FOREVER', layout: 'Model', selected: [], service: 'Anthropic' })
   await answer.body!.getReader().read()
   const log = () => readFileSync(aiLog, 'utf8').trim().split('\n').map((entry) => JSON.parse(entry) as { pid?: number; cwd?: string; purge?: string })
-  const { pid, cwd } = log().findLast((entry) => entry.pid)!
+  const { pid } = log().findLast((entry) => entry.pid)!
+  // Every chat of this run is forgotten when the helper stops, not only the last one. Each purge is a program of its own
+  // that goes on after the helper and writes to the log, so the folder may only be deleted once all of them are done.
+  const chats = [...new Set(log().flatMap(({ cwd }) => (cwd ? [cwd] : [])))]
   vite.kill('SIGTERM')
   await once(vite, 'exit')
   await Promise.all(busy)
@@ -293,8 +297,12 @@ test('every drawing is deleted when the program is stopped', { timeout: 20_000, 
       return true
     }
   }
-  const purged = () => log().some(({ purge }) => purge === cwd)
+  const unpurged = () => {
+    const purges = new Set(log().map(({ purge }) => purge))
+    return chats.filter((cwd) => !purges.has(cwd))
+  }
+  const purged = () => unpurged().length === 0
   for (let i = 0; i < 50 && !(gone() && purged()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
   assert.ok(gone(), 'AI helper still running after shutdown')
-  assert.ok(purged(), 'chat purge missing after shutdown')
+  assert.deepEqual(unpurged(), [], 'chat purge missing after shutdown')
 })
