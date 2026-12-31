@@ -1,4 +1,5 @@
 import { blankBox } from '../../shared/blankSheet.ts'
+import { isSameName } from '../../shared/names.ts'
 import { STEP_KINDS, type Drawn, type PersonQuestion, type Reply, type Shown, type Step } from '../../shared/chat.ts'
 import type { Entity } from '../../shared/types.ts'
 import { CliError, parseJson, type Json } from '../cli/run.ts'
@@ -74,7 +75,7 @@ async function look({ doc, layout, selected, signal }: View) {
     objectsByType: info.entity_types,
     layers: first(Object.entries(counts).map(([name, objects]) => ({ name, objects })), MAX_LAYERS),
     emptyLayers: layerList && first(layerList.filter(({ name, hidden }) => !hidden && !(name in counts)).map(({ name }) => name), MAX_LAYERS),
-    dimensionStyles: properties && first(properties.dimStyles.map(({ name, height }) => ({ name, textHeight: short(height), ...(name === properties.dimStyle && { inUse: true }) })), MAX_LAYERS),
+    dimensionStyles: properties && first(properties.dimStyles.map(({ name, height }) => ({ name, textHeight: short(height), ...(isSameName(name, properties.dimStyle) && { inUse: true }) })), MAX_LAYERS),
     tileScale: tileScale(units as Parameters<typeof tileScale>[0], properties?.inchPatterns),
     ...(properties && hasLevelNumbers(properties, textHeight) && { levelNumbers: true }),
     blocks: first(list(measure.by_block).map(({ block, count, layers }) => ({ name: block, count, layers })), MAX_BLOCKS),

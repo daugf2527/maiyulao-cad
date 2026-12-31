@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { named as namedIn } from '../../../shared/names'
 import type { DimStyle, OwnLook, Settings } from '../../../shared/types'
 import { BY_LAYER, type Look } from './look'
 
@@ -11,7 +12,8 @@ type Options = { layer: string; dimStyles: DimStyle[]; /** The one that the draw
 export function useNewLook({ layer, dimStyles, dimStyle }: Options) {
   const [own, setOwn] = useState<OwnLook>({})
   const [style, setStyle] = useState<string | null>(null)
-  const named = (name: string | null | undefined) => dimStyles.find((known) => known.name === name)
+  // The drawing may write the name of the style it uses in another case than its table.
+  const named = (name: string | null | undefined) => namedIn(dimStyles, name)
   const look: Look = { layer, color: own.color ?? BY_LAYER.color, lineType: own.linetype ?? BY_LAYER.lineType, weight: own.lineweight ?? BY_LAYER.weight }
   return {
     look,

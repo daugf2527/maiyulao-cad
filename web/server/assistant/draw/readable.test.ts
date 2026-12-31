@@ -40,6 +40,14 @@ test('a new style takes the look of "Standard" in whatever case the drawing writ
   assert.deepEqual(readable(paper, 4000, { dimStyles: [paper, { ...upper, name: 'Standard 2' }], textHeight: 300 }).style, { name: 'DIM_300', height: 300, decimals: 0, comma: false })
 })
 
+test('the AI hears of level numbers when the drawing writes the name of its style in another case', () => {
+  const level: DimStyle = { ...style('Standard', 300), isLevel: true }
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: 'STANDARD' }, 300), true)
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: 'Standard 2' }, 300), false)
+  // A paper style that is too small takes the look of "STANDARD" for its new one.
+  assert.equal(hasLevelNumbers({ dimStyles: [style('paper', 2.5), { ...level, name: 'STANDARD', height: 2.5 }], dimStyle: 'PAPER' }, 300), true)
+})
+
 test('the AI hears of level numbers for the style that a size really gets', () => {
   const level = (one: DimStyle): DimStyle => ({ ...one, isLevel: true })
   const isLevel = (textHeight: number, ...dimStyles: DimStyle[]) => hasLevelNumbers({ dimStyles, dimStyle: dimStyles[0]?.name ?? '' }, textHeight)

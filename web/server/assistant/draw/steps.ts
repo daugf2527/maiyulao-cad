@@ -1,3 +1,4 @@
+import { named } from '../../../shared/names.ts'
 import { distance, straightSize, toPoint } from '../../../shared/sizes.ts'
 import { HATCH_PATTERNS, type DimStyle, type LayerInfo, type Shape, type Vec } from '../../../shared/types.ts'
 import type { Json } from '../../cli/run.ts'
@@ -92,7 +93,7 @@ function shapeOf(given: Json): Shape | null {
 }
 
 function dimensionOf({ from, to, axis, line_at: at, style }: Json, known: Known): Omit<DrawStep, 'layer'> | null {
-  const wanted = known.dimStyles.find(({ name }) => name === (style ?? known.dimStyle))
+  const wanted = named(known.dimStyles, style ?? known.dimStyle)
   if (!wanted || !isVec(from) || !isVec(to) || !isVec(at) || (axis !== undefined && !isOneOf(axis, ['x', 'y']))) return null
   const [a, b] = [toPoint(from), toPoint(to)]
   const size = axis === 'x' ? Math.abs(b.x - a.x) : axis === 'y' ? Math.abs(b.y - a.y) : distance(a, b)
@@ -101,15 +102,23 @@ function dimensionOf({ from, to, axis, line_at: at, style }: Json, known: Known)
   return shape && { shape, ...(isNew && { newStyle: used }) }
 }
 
+/** Why a dimension has no style, so that the AI does not move its points instead. */
+function missingStyle(style: unknown, { dimStyles, dimStyle }: Known): string {
+  if (style !== undefined) return `There is no dimension style ${JSON.stringify(style)}. "look" lists them.`
+  if (dimStyles.length === 0) return 'No dimension style of this drawing could be read, so a dimension cannot be drawn in it.'
+  return `The dimension style ${JSON.stringify(dimStyle)} that the drawing uses is not among its styles, so give one as style. "look" lists them.`
+}
+
 /** A step that can be drawn, or in words for the AI why not. */
 export function readStep(raw: unknown, known: Known): DrawStep | string {
   if (!isRaw(raw) || !isOneOf(raw.type, TYPES)) return `Each step needs a type: ${TYPES.join(', ')}.`
   if (!isNear(raw)) return `A number is further out than ${FARTHEST}.`
   const { layer = '0', style } = raw
-  const on = known.layers.find(({ name }) => name === layer)
+  // The CLI finds layers and styles in any case, and the drawing gets them as it writes them.
+  const on = named(known.layers, layer)
   if (!on) return `There is no layer ${JSON.stringify(layer)}. "look" lists them.`
   if (on.hidden) return `The layer ${JSON.stringify(layer)} is hidden, so nobody would see it.`
-  if (raw.type === 'dimension' && style !== undefined && !known.dimStyles.some(({ name }) => name === style)) return `There is no dimension style ${JSON.stringify(style)}. "look" lists them.`
+  if (raw.type === 'dimension' && !named(known.dimStyles, style ?? known.dimStyle)) return missingStyle(style, known)
   const plain = raw.type === 'dimension' ? null : shapeOf(raw)
   const found = raw.type === 'dimension' ? dimensionOf(raw, known) : plain && { shape: plain }
   return found ? { layer: on.name, ...found } : `A ${raw.type} needs ${NEEDS[raw.type]}.`

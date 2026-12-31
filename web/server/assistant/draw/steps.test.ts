@@ -26,6 +26,27 @@ test('a dimension gets its line and its number where the page would put them', (
   assert.match(String(read({ type: 'dimension', from: [0, 0], to: [9, 0], line_at: [5, 5], style: 'Nope' })), /no dimension style "Nope"/)
 })
 
+test('styles and layers are found in any case, as the CLI finds them, and keep the name the drawing gives them', () => {
+  const upper: Known = { ...known, dimStyles: [{ ...style, name: 'Standard' }], dimStyle: 'STANDARD' }
+  const step = { type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x' }
+  for (const [given, steps] of [[upper, step], [known, { ...step, style: 'plan' }], [{ ...upper, dimStyle: 'Nope' }, { ...step, style: 'STANDARD' }]] as const) {
+    const found = readStep(steps, given)
+    assert.ok(typeof found !== 'string' && found.shape.type === 'dimension' && found.shape.style === given.dimStyles[0]!.name, JSON.stringify(found))
+  }
+  assert.deepEqual(read({ type: 'line', layer: 'WALL', from: [0, 0], to: [5, 0] }), { layer: 'Wall', shape: { type: 'line', from: [0, 0], to: [5, 0] } })
+  assert.match(String(read({ type: 'line', layer: 'off', from: [0, 0], to: [5, 0] })), /The layer "off" is hidden/)
+})
+
+test('a dimension without its style says so, and not that its points are wrong', () => {
+  const step = { type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x' }
+  const lost = readStep(step, { ...known, dimStyle: 'Gone' })
+  assert.match(String(lost), /^The dimension style "Gone" that the drawing uses is not among its styles, so give one as style/)
+  assert.doesNotMatch(String(lost), /needs from, to and line_at/)
+  assert.match(String(readStep(step, { ...known, dimStyles: [], dimStyle: '' })), /^No dimension style of this drawing could be read/)
+  assert.match(String(read({ ...step, style: 'Plan 2' })), /^There is no dimension style "Plan 2"/)
+  assert.match(String(read({ ...step, style: 7 })), /^There is no dimension style 7/)
+})
+
 test('a line that comes back to its first point is a closed one, as the CLI wants it', () => {
   const back = shape({ type: 'polyline', points: [[0, 0], [5, 0], [5, 5], [0, 0]], bulges: [1, 0, 0, 0] })
   assert.deepEqual(back, { type: 'polyline', points: [[0, 0], [5, 0], [5, 5]], bulges: [1, 0, 0], closed: true })
