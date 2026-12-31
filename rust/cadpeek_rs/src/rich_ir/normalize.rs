@@ -5334,7 +5334,7 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
+                let gdt_rows = crate::protocol::parse_gdt_tolerance_with_ctx(&self.decode_ctx, &tol.text);
                 let base_rot = tol.direction.y.atan2(tol.direction.x);
                 let cr = base_rot.cos();
                 let sr = base_rot.sin();
@@ -5359,25 +5359,25 @@ impl<'a> RichBuildCtx<'a> {
 
                         let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
                         cells.push(row.symbol.clone());
-                        let mut tol_str = String::new();
-                        if row.diameter_zone {
-                            tol_str.push('⌀');
-                        }
-                        if let Some(v) = row.tolerance_value {
+                        let tol_str = if let Some(v) = row.tolerance_value {
+                            let mut value = String::new();
+                            if row.diameter_zone {
+                                value.push('⌀');
+                            }
                             let s = format!("{v:.4}");
-                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                        } else if !row.raw_tolerance.is_empty() {
-                            tol_str.push_str(&row.raw_tolerance);
-                        }
-                        if let Some(ref mmod) = row.material_modifier {
-                            match mmod.as_str() {
-                                "MMC" => tol_str.push('Ⓜ'),
-                                "LMC" => tol_str.push('Ⓛ'),
-                                "RFS" => tol_str.push('Ⓢ'),
-                                "P" => tol_str.push('Ⓟ'),
+                            value.push_str(s.trim_end_matches('0').trim_end_matches('.'));
+                            match row.material_modifier.as_deref() {
+                                Some("MMC") => value.push('Ⓜ'),
+                                Some("LMC") => value.push('Ⓛ'),
+                                Some("RFS") => value.push('Ⓢ'),
+                                Some("P") => value.push('Ⓟ'),
                                 _ => {}
                             }
-                        }
+                            value
+                        } else {
+                            // A compound value already includes its diameter and modifier.
+                            row.raw_tolerance.clone()
+                        };
                         cells.push(tol_str);
                         for d in &row.datums {
                             cells.push(d.clone());

@@ -543,6 +543,12 @@ pub fn resolve_dwg_percent_code_page(code_page: &str) -> DwgPercentCodePage {
 /// - Undefined single-byte slots or C1 control code points (`U+0080..=U+009F`) are NEVER emitted;
 ///   they preserve literal `%%nnn` and increment `undecodable_percent_code`.
 pub fn decode_dxf_percent_codepoints_cp(s: &str, code_page: &str) -> (String, usize) {
+    decode_percent_with_diameter(s, code_page, 'Ø')
+}
+
+// The diameter control code has a distinct glyph in a GD&T frame. Select it
+// at the token, without replacing literal Ø characters in the same cell.
+pub(crate) fn decode_percent_with_diameter(s: &str, code_page: &str, diameter: char) -> (String, usize) {
     if !s.contains("%%") {
         return (s.to_string(), 0);
     }
@@ -568,7 +574,7 @@ pub fn decode_dxf_percent_codepoints_cp(s: &str, code_page: &str) -> (String, us
             if i + 2 < n {
                 match chars[i + 2] {
                     'c' | 'C' => {
-                        out.push('Ø');
+                        out.push(diameter);
                         i += 3;
                         continue;
                     }
