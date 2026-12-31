@@ -31,7 +31,7 @@ pub(crate) fn close(a: f64, b: f64) -> bool {
         && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
 }
 
-pub(crate) fn close_tol(a: f64, b: f64, rel: f64) -> bool {
+pub(super) fn close_tol(a: f64, b: f64, rel: f64) -> bool {
     a.is_finite() && b.is_finite() && (a - b).abs() <= rel * a.abs().max(b.abs()).max(1.0)
 }
 

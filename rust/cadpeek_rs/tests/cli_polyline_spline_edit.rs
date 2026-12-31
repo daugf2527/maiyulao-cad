@@ -1401,7 +1401,13 @@ fn a_control_point_that_a_wrapped_spline_stores_twice_moves_with_its_copy() {
             )])
         };
         // Seven stored points, four of the curve: 0, 1 and 2 are stored again as 4, 5 and 6.
-        let cases = [(0, Some(4)), (2, Some(6)), (4, Some(0)), (6, Some(2)), (3, None)];
+        let cases = [
+            (0, Some(4)),
+            (2, Some(6)),
+            (4, Some(0)),
+            (6, Some(2)),
+            (3, None),
+        ];
         for (index, copy) in cases {
             let (out, report) = edit(&src, &format!("cv{index}"), edits(index));
             assert_eq!(degraded(&report), "[]", "{format:?} {index}");
@@ -1783,8 +1789,15 @@ fn a_seam_that_differs_by_round_off_moves_as_one_point_at_any_size_and_place() {
                 assert!(s.flags.closed, "{case} {index}");
                 assert_eq!(xy(&s.control_points)[index], to, "{case} {index}");
                 // Both ends move: the curve is still closed, exactly.
-                assert_eq!(s.control_points[copy], s.control_points[index], "{case} {index}");
-                assert_eq!(s.control_points[1..4], before.control_points[1..4], "{case}");
+                assert_eq!(
+                    s.control_points[copy], s.control_points[index],
+                    "{case} {index}"
+                );
+                assert_eq!(
+                    s.control_points[1..4],
+                    before.control_points[1..4],
+                    "{case}"
+                );
             }
             refused_with(
                 &src,
@@ -1796,7 +1809,11 @@ fn a_seam_that_differs_by_round_off_moves_as_one_point_at_any_size_and_place() {
                 "is changed twice",
                 true,
             );
-            refused(&src, json!([set(h, json!({"closed": false}))]), "still meet");
+            refused(
+                &src,
+                json!([set(h, json!({"closed": false}))]),
+                "still meet",
+            );
         }
     }
 }
@@ -1921,7 +1938,10 @@ fn fit_ends_that_differ_by_round_off_are_one_point_at_any_size_and_place() {
         // between its ends.
         refused(
             &src,
-            json!([set(h, json!({"fit_point_edits": [{"index": 1, "move": at([50., 90.], extreme)}]}))]),
+            json!([set(
+                h,
+                json!({"fit_point_edits": [{"index": 1, "move": at([50., 90.], extreme)}]})
+            )]),
             "cannot end where it starts",
         );
         // Closed, the last point is the repeat: an edit of point 0 moves both ends, and no
@@ -1931,12 +1951,18 @@ fn fit_ends_that_differ_by_round_off_are_one_point_at_any_size_and_place() {
         let (doc, h) = one(EntityType::Spline(closed));
         let dir = tempfile::tempdir().unwrap();
         let src = save(dir.path(), doc, DXF);
-        assert_ne!(spline(&read(&src), h).fit_points[0], spline(&read(&src), h).fit_points[4]);
+        assert_ne!(
+            spline(&read(&src), h).fit_points[0],
+            spline(&read(&src), h).fit_points[4]
+        );
         let to = at([0., 0.], extreme);
         let (out, _) = edit(
             &src,
             "moved",
-            json!([set(h, json!({"fit_point_edits": [{"index": 0, "move": to}]}))]),
+            json!([set(
+                h,
+                json!({"fit_point_edits": [{"index": 0, "move": to}]})
+            )]),
         );
         let s = spline(&read(&out), h);
         assert!(s.flags.closed, "{extreme:?}");
@@ -1955,8 +1981,7 @@ fn back_to_start(extreme: (f64, f64), last: impl Fn(f64) -> f64) -> LwPolyline {
 }
 
 #[test]
-fn a_last_vertex_that_repeats_the_first_up_to_round_off_goes_away_on_close_at_any_size_and_place(
-) {
+fn a_last_vertex_that_repeats_the_first_up_to_round_off_goes_away_on_close_at_any_size_and_place() {
     for extreme in EXTREMES {
         for format in FORMATS {
             let case = format!("{format:?} {extreme:?}");
@@ -1991,8 +2016,8 @@ fn a_last_vertex_that_repeats_the_first_up_to_round_off_goes_away_on_close_at_an
 }
 
 #[test]
-fn a_last_vertex_apart_from_the_first_by_more_than_round_off_stays_on_close_at_any_size_and_place(
-) {
+fn a_last_vertex_apart_from_the_first_by_more_than_round_off_stays_on_close_at_any_size_and_place()
+{
     for extreme in EXTREMES {
         // A millionth of the size of the polyline: far more than round-off, so a real segment.
         let gap = 1e-6 * 100. * extreme.0;
@@ -2043,7 +2068,10 @@ fn a_point_moved_far_away_leaves_the_rest_judged_at_its_own_size_at_any_size_and
         let p = light(&read(&out), h);
         assert!(p.is_closed, "{extreme:?}");
         assert_eq!(p.vertices.len(), 4, "{extreme:?}");
-        assert_eq!(p.vertices[3].location, Vector2::new(points[3][0], points[3][1]));
+        assert_eq!(
+            p.vertices[3].location,
+            Vector2::new(points[3][0], points[3][1])
+        );
         // A fit spline whose last point is near its first one.
         let mut fit = placed(&loop_points, extreme);
         fit.push(Vector3::new(fit[0].x + gap, fit[0].y, 0.));
@@ -2080,7 +2108,13 @@ fn a_point_moved_far_away_leaves_the_rest_judged_at_its_own_size_at_any_size_and
 
 #[test]
 fn a_segment_of_no_length_taken_out_does_not_hide_one_made_in_dwg_and_dxf() {
-    let doubled = [[10., 10.], [110., 10.], [110., 10.], [110., 110.], [210., 110.]];
+    let doubled = [
+        [10., 10.],
+        [110., 10.],
+        [110., 10.],
+        [110., 110.],
+        [210., 110.],
+    ];
     for format in FORMATS {
         let p = LwPolyline::from_points(doubled.map(|[x, y]| Vector2::new(x, y)).to_vec());
         let (doc, h) = one(EntityType::LwPolyline(p));
@@ -2099,13 +2133,19 @@ fn a_segment_of_no_length_taken_out_does_not_hide_one_made_in_dwg_and_dxf() {
         let (out, _) = edit(
             &src,
             "moved",
-            json!([set(h, json!({"vertex_edits": [{"index": 4, "move": [220, 120]}]}))]),
+            json!([set(
+                h,
+                json!({"vertex_edits": [{"index": 4, "move": [220, 120]}]})
+            )]),
         );
         assert_eq!(light(&read(&out), h).vertices.len(), 5, "{format:?}");
         let (out, _) = edit(
             &src,
             "removed",
-            json!([set(h, json!({"vertex_edits": [{"index": 2, "remove": true}]}))]),
+            json!([set(
+                h,
+                json!({"vertex_edits": [{"index": 2, "remove": true}]})
+            )]),
         );
         assert_eq!(light(&read(&out), h).vertices.len(), 4, "{format:?}");
     }
@@ -2121,18 +2161,135 @@ fn a_vertex_moved_onto_its_neighbour_up_to_round_off_is_refused_at_any_size_and_
         let dir = tempfile::tempdir().unwrap();
         let src = save(dir.path(), doc, DXF);
         let [x, y] = points[1];
-        let move_to = |to: [f64; 2]| {
-            json!([set(
-                h,
-                json!({"vertex_edits": [{"index": 2, "move": to}]})
-            )])
-        };
+        let move_to =
+            |to: [f64; 2]| json!([set(h, json!({"vertex_edits": [{"index": 2, "move": to}]}))]);
         refused(&src, move_to([ulps(x, 3), y]), "zero length");
         // A millionth of the size of the polyline away, it is a segment of its own.
         let gap = 1e-6 * 100. * extreme.0;
         let (out, _) = edit(&src, "near", move_to([x + gap, y]));
         let p = light(&read(&out), h);
         assert_eq!(p.vertices.len(), 4, "{extreme:?}");
-        assert_eq!(p.vertices[2].location, Vector2::new(x + gap, y), "{extreme:?}");
+        assert_eq!(
+            p.vertices[2].location,
+            Vector2::new(x + gap, y),
+            "{extreme:?}"
+        );
+    }
+}
+
+/// Closed fit splines whose control points the DXF writer can only compute roughly: two fit
+/// points close together, and a long way from the origin. Each is a grid of a twentieth of the
+/// size, the offset and the size. The writer's two end controls come out about 1000 and 1800
+/// units in the last place of the coordinate apart, far more than round-off of a read back.
+const ROUGH_SOLVES: [([[u32; 2]; 4], (f64, f64)); 2] = [
+    ([[12, 4], [14, 20], [10, 2], [13, 4]], (1., 1e6)),
+    ([[12, 20], [11, 0], [5, 11], [11, 20]], (0.01, 1e8)),
+];
+
+fn rough_fit_spline(grid: [[u32; 2]; 4], extreme: (f64, f64)) -> Spline {
+    let points = grid.map(|p| p.map(|v| f64::from(v) / 20.));
+    let mut fit = placed(&points, extreme);
+    fit.push(fit[0]);
+    let mut sp = Spline::from_fit_points(fit);
+    sp.flags.closed = true;
+    sp
+}
+
+#[test]
+fn a_refit_of_a_curve_the_dxf_writer_solved_far_from_the_origin_loses_nothing() {
+    for (grid, extreme) in ROUGH_SOLVES {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(rough_fit_spline(grid, extreme)));
+        let src = save(dir.path(), doc, DXF);
+        let to = at([0.9, 0.9], extreme);
+        let fit = json!([set(
+            h,
+            json!({"fit_point_edits": [{"index": 1, "move": to}]})
+        )]);
+        let (_, report) = edit(&src, "moved", fit.clone());
+        assert_eq!(degraded(&report), "[]", "{extreme:?}");
+        let (_, result) = run_with(&src, "strict", fit.clone(), true);
+        ok(result);
+        // A control point a millionth of the size off is another curve, and is still reported.
+        let mut sp = spline(&read(&src), h);
+        sp.control_points[2].y += 1e-6 * 1000. * extreme.0;
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(sp));
+        let src = save(dir.path(), doc, DXF);
+        let fit = json!([set(
+            h,
+            json!({"fit_point_edits": [{"index": 1, "move": to}]})
+        )]);
+        refused_with(&src, fit, "spline_refit_replaced_stored_curve", true);
+    }
+}
+
+#[test]
+fn both_ends_of_a_closed_fit_spline_the_dxf_writer_solved_move_together() {
+    for (grid, extreme) in ROUGH_SOLVES {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(rough_fit_spline(grid, extreme)));
+        let src = save(dir.path(), doc, DXF);
+        let before = spline(&read(&src), h);
+        let last = before.control_points.len() - 1;
+        let to = at([-0.5, -0.5], extreme);
+        for (index, copy) in [(0, last), (last, 0)] {
+            let (out, _) = edit(&src, &format!("cv{index}"), move_control(h, index, to));
+            let s = spline(&read(&out), h);
+            assert_eq!(xy(&s.control_points)[index], to, "{extreme:?}");
+            assert_eq!(
+                s.control_points[copy], s.control_points[index],
+                "{extreme:?}"
+            );
+        }
+    }
+}
+
+/// A clamped spline with the closed flag whose controls are not the ones closing writes.
+fn flagged_closed(extreme: (f64, f64), weights: Vec<f64>) -> Spline {
+    let points = [
+        [0., 0.],
+        [20., 60.],
+        [60., 80.],
+        [100., 20.],
+        [140., 90.],
+        [180., 0.],
+        [90., -40.],
+    ];
+    let mut sp = Spline::from_control_points(3, placed(&points, extreme));
+    sp.flags.closed = true;
+    sp.flags.rational = !weights.is_empty();
+    sp.weights = weights;
+    sp
+}
+
+#[test]
+fn a_tiny_spline_is_not_taken_for_one_closing_wrote() {
+    // At this size every point is within the round-off of the value 1 of every other.
+    for extreme in [(1e-17, 0.), (1., 0.)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(flagged_closed(extreme, Vec::new())));
+        let src = save(dir.path(), doc, DXF);
+        let before = spline(&read(&src), h);
+        let (out, _) = edit(&src, "open", json!([set(h, json!({"closed": false}))]));
+        let s = spline(&read(&out), h);
+        assert_eq!(s.control_points, before.control_points, "{extreme:?}");
+    }
+}
+
+#[test]
+fn weights_are_compared_at_their_own_size() {
+    // Weights that are all scaled alike give the same curve, so tiny ones mean no less.
+    for unit in [1e-12, 1.] {
+        let mut sp = wrapped([1.; 4]);
+        sp.weights = [1., 1., 1., 1., 3., 1., 1.].map(|w| w * unit).to_vec();
+        sp.flags.rational = true;
+        let dir = tempfile::tempdir().unwrap();
+        let (doc, h) = one(EntityType::Spline(sp));
+        let src = save(dir.path(), doc, DXF);
+        let (out, _) = edit(&src, "cv", move_control(h, 0, [-20., -20.]));
+        let s = spline(&read(&out), h);
+        // The point stored as 4 has another weight, so it is not the copy of point 0.
+        assert_eq!(xy(&s.control_points)[4], [0., 0.], "{unit}");
     }
 }

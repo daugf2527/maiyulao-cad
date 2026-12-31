@@ -164,7 +164,9 @@ impl Outline {
         }
         if self.closed && n > 1 && same.at(self.verts[n - 1].at, self.verts[0].at) {
             let (last, first) = (run[n - 1], run[0]);
-            run.iter_mut().filter(|r| **r == last).for_each(|r| *r = first);
+            run.iter_mut()
+                .filter(|r| **r == last)
+                .for_each(|r| *r = first);
         }
         run
     }
@@ -720,24 +722,40 @@ mod tests {
             let far = [1e6 * scale + offset, 10.0 * scale + offset];
             // A short last segment stays a segment.
             let mut route = outline(
-                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [110.0 + gap, 110.0]],
+                &[
+                    [10.0, 10.0],
+                    [110.0, 10.0],
+                    [110.0, 110.0],
+                    [110.0 + gap, 110.0],
+                ],
                 false,
                 extreme,
             );
-            transform(&mut route, &set(serde_json::json!(
-                {"vertex_edits": [{"index": 0, "move": far}]}
-            )))
+            transform(
+                &mut route,
+                &set(serde_json::json!(
+                    {"vertex_edits": [{"index": 0, "move": far}]}
+                )),
+            )
             .unwrap();
             assert_eq!(route.verts.len(), 4, "{extreme:?}");
             // A last vertex near the first but not on it stays on close.
             let mut square = outline(
-                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [10.0 + gap, 10.0]],
+                &[
+                    [10.0, 10.0],
+                    [110.0, 10.0],
+                    [110.0, 110.0],
+                    [10.0 + gap, 10.0],
+                ],
                 false,
                 extreme,
             );
-            let outcome = transform(&mut square, &set(serde_json::json!(
-                {"closed": true, "vertex_edits": [{"index": 1, "move": far}]}
-            )))
+            let outcome = transform(
+                &mut square,
+                &set(serde_json::json!(
+                    {"closed": true, "vertex_edits": [{"index": 1, "move": far}]}
+                )),
+            )
             .unwrap();
             assert!(!outcome.removed_closing_vertex, "{extreme:?}");
             assert_eq!(square.verts.len(), 4, "{extreme:?}");
@@ -780,9 +798,12 @@ mod tests {
             // The copy that was there may stay while another vertex moves.
             let mut route = outline(&doubled, false, extreme);
             let to = route.verts[4].at.map(|v| v + extreme.0);
-            transform(&mut route, &set(serde_json::json!(
-                {"vertex_edits": [{"index": 4, "move": to}]}
-            )))
+            transform(
+                &mut route,
+                &set(serde_json::json!(
+                    {"vertex_edits": [{"index": 4, "move": to}]}
+                )),
+            )
             .unwrap();
             assert_eq!(route.verts.len(), 5, "{extreme:?}");
         }
@@ -800,9 +821,12 @@ mod tests {
                 [110.0, 110.0],
             ];
             let mut route = outline(&tripled, false, extreme);
-            transform(&mut route, &set(serde_json::json!(
-                {"vertex_edits": [{"index": 2, "remove": true}]}
-            )))
+            transform(
+                &mut route,
+                &set(serde_json::json!(
+                    {"vertex_edits": [{"index": 2, "remove": true}]}
+                )),
+            )
             .unwrap();
             assert_eq!(route.verts.len(), 4, "{extreme:?}");
             // A path back to its start: taking out the vertex between makes a new one.

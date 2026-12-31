@@ -1,10 +1,10 @@
 //! SPLINEDIT on a SPLINE. Fit points are interpolated by the same kernel code that `add` uses.
 //! A spline keeps its storage form: control points are computed again only if it has some.
 use super::{
-    check_actions, finite, invalid, Action, Coincide, ControlEdit, FitEdit, Outcome, Request, SAME,
+    check_actions, finite, invalid, Action, Coincide, ControlEdit, FitEdit, Outcome, Request,
 };
 use crate::{
-    writeback::{close, close_tol},
+    writeback::{dxf_spline_from_fit, same_spline_shape},
     CadError,
 };
 use acadrust::{entities::Spline, Vector3};
@@ -28,11 +28,12 @@ fn same_knots(a: &[f64], b: &[f64]) -> bool {
             .map(move |v| (v - first) / span)
             .collect::<Vec<_>>()
     };
+    let same = Coincide::over(1.0);
     a.len() == b.len()
         && unit(a)
             .iter()
             .zip(&unit(b))
-            .all(|(&x, &y)| close_tol(x, y, SAME))
+            .all(|(&x, &y)| same.value(x, y))
 }
 
 /// Whether the last fit point repeats the first one, which is how a closed spline states it.
@@ -171,23 +172,39 @@ fn check_fit(points: &[Vector3], closed: bool, same: Coincide) -> Result<(), Cad
     Ok(())
 }
 
-/// Whether the stored curve is something else than the one `interpolate` gives for the fit
-/// points (other parameterisation, tolerance or weights), so computing it again loses it.
-fn holds_another_curve(sp: &Spline) -> bool {
-    if sp.control_points.is_empty() {
-        return false;
-    }
-    let Ok((controls, knots)) = interpolate(sp, &sp.fit_points) else {
-        return true;
-    };
-    let same = Coincide::of(sp.control_points.iter().chain(&controls));
-    sp.weights.iter().any(|&w| w != 1.0)
-        || controls.len() != sp.control_points.len()
-        || !controls
+/// Whether the stored control points and knots are those, with no weights.
+fn stores(sp: &Spline, controls: &[Vector3], knots: &[f64]) -> bool {
+    let same = Coincide::of(sp.control_points.iter().chain(controls));
+    sp.weights.iter().all(|&w| w == 1.0)
+        && controls.len() == sp.control_points.len()
+        && controls
             .iter()
             .zip(&sp.control_points)
             .all(|(a, b)| same.point(a, b))
-        || !same_knots(&knots, &sp.knots)
+        && same_knots(knots, &sp.knots)
+}
+
+/// Whether the DXF writer computed the stored curve from the fit data. Its solve can be off by
+/// more than round-off far from the origin, so its net is computed again rather than compared
+/// with ours at a wider tolerance, which would hide a curve that was changed. The net also has
+/// to be our curve as far as writing back asks (`same_spline_shape`).
+fn solved_by_writer(sp: &Spline) -> bool {
+    !sp.control_points.is_empty()
+        && !sp.fit_points.is_empty()
+        && dxf_spline_from_fit(sp).is_some_and(|(fit, written)| {
+            stores(sp, &written.control_points, &written.knots)
+                && same_spline_shape(&fit, sp, |p| p)
+        })
+}
+
+/// Whether the stored curve is something else than the one `interpolate` or the DXF writer
+/// gives for the fit points (other parameterisation, tolerance or weights), so computing it
+/// again loses it.
+fn holds_another_curve(sp: &Spline) -> bool {
+    !sp.control_points.is_empty()
+        && !interpolate(sp, &sp.fit_points)
+            .is_ok_and(|(controls, knots)| stores(sp, &controls, &knots))
+        && !solved_by_writer(sp)
 }
 
 /// Run the stored curve and the fit data the other way, without computing the curve again.
@@ -280,10 +297,14 @@ fn drop_fit_data(sp: &mut Spline) {
 fn seam_twins(sp: &Spline) -> impl Fn(usize) -> Option<usize> {
     let m = sp.control_points.len();
     let wrapped = unwrapped(sp);
+    // The DXF writer's solve can leave the two ends of a closed fit spline apart by more than
+    // round-off. They are one point if it wrote them and the fit data closes there.
+    let smooth = sp.begin_tangent == Vector3::ZERO && sp.end_tangent == Vector3::ZERO;
     let joined = wrapped.is_none()
         && (sp.flags.closed || sp.flags.periodic)
         && m > 1
-        && ends_meet(&sp.control_points);
+        && (ends_meet(&sp.control_points)
+            || ((smooth || ends_meet(&sp.fit_points)) && solved_by_writer(sp)));
     move |i| match wrapped {
         // `unwrapped` gives n > degree, so the copies at the start and the end never overlap.
         Some(n) if i < m - n => Some(i + n),
@@ -430,18 +451,26 @@ fn periodic_controls(sp: &Spline) -> Option<Vec<Vector3>> {
     probe.control_points = points.clone();
     probe.knots = sp.knots[3..=n + 3].to_vec();
     let (again, knots) = probe.periodic_to_clamped_cubic()?;
-    let same = |a: &Vector3, b: &Vector3| close(a.x, b.x) && close(a.y, b.y) && close(a.z, b.z);
+    let same = Coincide::of(c);
+    let span = sp.knots.last()? - sp.knots.first()?;
+    let spacing = Coincide::over(span);
     (again.len() == m
-        && again.iter().zip(c).all(|(a, b)| same(a, b))
-        && knots.iter().zip(&sp.knots).all(|(&a, &b)| close(a, b)))
+        && again.iter().zip(c).all(|(a, b)| same.point(a, b))
+        && knots
+            .iter()
+            .zip(&sp.knots)
+            .all(|(&a, &b)| spacing.value(a, b)))
     .then_some(points)
 }
 
-/// Whether control points `i` and `j` have the same weight. Weights have no unit, so they are
-/// compared relative to 1.
+/// Whether control points `i` and `j` have the same weight. Scaling all weights leaves the curve
+/// as it is, so they are compared at the size of the largest one.
 fn same_weight(sp: &Spline, i: usize, j: usize) -> bool {
     match (sp.weights.get(i), sp.weights.get(j)) {
-        (Some(&a), Some(&b)) => close_tol(a, b, SAME),
+        (Some(&a), Some(&b)) => {
+            let largest = sp.weights.iter().fold(0.0_f64, |m, w| m.max(w.abs()));
+            Coincide::over(largest).value(a, b)
+        }
         (a, b) => a == b,
     }
 }

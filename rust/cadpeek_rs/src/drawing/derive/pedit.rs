@@ -41,11 +41,17 @@ const UNSUPPORTED: [&str; 5] = [
 /// Arrays longer than this are cut short in the before and after facts of the impact report.
 const FACT_LIMIT: usize = 32;
 
-/// Values that agree this far, relative to the extent of what is compared, are the same after
-/// another program wrote them.
+/// The share of the extent of a curve within which two places of it count as one.
+///
+/// This is not the read-back bound of `writeback::conservation`. `close` there asks whether one
+/// stored number came back (64 ULP of the value, at least of 1), and `SPLINE_SOLVE_REL` (the same
+/// 1e-9, but of the absolute coordinate) whether two solves of one fit gave one curve. This asks
+/// whether two places of one drawing are meant as one, so it follows the size of the object:
+/// 1e-9 of the coordinate would be 0.1 unit at 1e8, more than a small curve there.
 const SAME: f64 = 1e-9;
-/// Values that differ by no more than the round-off `writeback::close` allows for their own
-/// magnitude are the same however small the curve: the last bits a read back may change.
+/// The floor for that, the round-off `writeback::close` allows a value of its magnitude: far from
+/// the origin it is 1.4e-6 at 1e8, below which two places cannot be told apart. A solve can be
+/// off by more, see `spline::solved_by_writer`.
 const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
 
 /// Sameness of the coordinates of one curve or polyline, or of the values of one knot vector.
