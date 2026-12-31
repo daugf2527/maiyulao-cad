@@ -52,7 +52,8 @@ pub use mat2d::{
     KernelMat2D, ReadableTextBaseline,
 };
 pub use mtext::{
-    cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
+    cad_char_em_advance, clamp_cad_width_factor, clamp_mtext_line_spacing_factor,
+    decode_mif_and_unicode_escapes,
     estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
     is_cjk_break_char, map_unicode_subscript, map_unicode_superscript, mtext_rotation,
     mtext_rotation_deg, parse_mtext_keeping_carets,

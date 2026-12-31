@@ -133,6 +133,37 @@ def test_line_pitch_follows_the_leader_line_spacing_factor(tmp_path):
     assert two[0] == pytest.approx(one[0], abs=0.05)
 
 
+def test_line_pitch_holds_an_out_of_range_factor_to_autocad_limits(tmp_path):
+    doc = ezdxf.new("R2018", setup=True)
+    msp = doc.modelspace()
+    notes = {
+        "four": 4.0,
+        "huge": 1e300,
+        "quarter": 0.25,
+        "tiny": 1e-300,
+    }
+    for i, (tag, spacing) in enumerate(notes.items()):
+        _leader(msp, "\\P".join(f"{tag.upper()} {c}" for c in "ABC"), 200 * i, spacing=spacing)
+    src = tmp_path / "mleader_spacing_range.dxf"
+    doc.saveas(src)
+    # A damaged file's raw factors reach the reader as stored (context DXF 45).
+    assert "\n 45\n1e+300\n" in src.read_text()
+    svg = tmp_path / "spacing_range.svg"
+    _run("render", src, "-o", svg, "--json")
+    texts = _svg_texts(svg)
+    lines = {tag: [f"{tag.upper()} {c}" for c in "ABC"] for tag in notes}
+    missing = [line for group in lines.values() for line in group if line not in texts]
+    assert not missing, f"lost lines {missing}; drawn {sorted(texts)}"
+    step = {tag: texts[group[1]][1] - texts[group[0]][1] for tag, group in lines.items()}
+    # A huge factor steps like the largest valid one, not by an overflowing distance.
+    assert step["huge"] == pytest.approx(step["four"], abs=0.05)
+    # A tiny positive factor steps like the smallest valid one; lines stay apart.
+    assert step["tiny"] == pytest.approx(step["quarter"], abs=0.05)
+    assert step["tiny"] > 0
+    # Positive: the valid ends keep their own ratio of 16.
+    assert step["four"] == pytest.approx(16.0 * step["quarter"], rel=1e-2)
+
+
 @pytest.mark.skipif(not shutil.which("pdftotext"), reason="pdftotext not installed")
 def test_real_drawing_pdf_keeps_every_multileader_line(tmp_path):
     rows = json.loads(

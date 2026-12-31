@@ -9,6 +9,8 @@ use acadrust::entities::{
 };
 use serde::Serialize;
 
+use crate::mtext::clamp_mtext_line_spacing_factor;
+
 /// Structured geometry for one `MULTILEADER` root (shared landing + 1..N leader lines).
 #[derive(Debug, Clone, Serialize)]
 pub struct MultiLeaderRootGeometry {
@@ -86,11 +88,12 @@ pub const LEADER_TEXT_ONE_LINE_BOX: f64 = 1.7;
 ///
 /// The note is MTEXT content, so its lines step as MTEXT lines do: the leader's own line
 /// spacing factor (context DXF 45) times the MTEXT default pitch, through acadrust's
-/// [`MTextLineSpacing::line_pitch`]. A factor that is not a finite positive number counts as
-/// 1, as for an MTEXT entity in `cad_scene_ir::mtext_layout::layout_mtext`.
+/// [`MTextLineSpacing::line_pitch`]. The factor goes through
+/// [`clamp_mtext_line_spacing_factor`], as for an MTEXT entity in
+/// `cad_scene_ir::mtext_layout::layout_mtext`: held to AutoCAD's 0.25 to 4, and 1 when it is
+/// not a finite positive number.
 pub fn leader_text_line_pitch(ml: &MultiLeader) -> f64 {
-    let factor = ml.context.line_spacing_factor;
-    let factor = if factor.is_finite() && factor > 0.0 { factor } else { 1.0 };
+    let factor = clamp_mtext_line_spacing_factor(ml.context.line_spacing_factor);
     MTextLineSpacing::Default.line_pitch(1.0, factor)
 }
 
@@ -531,6 +534,49 @@ mod tests {
             assert!((leader_text_line_pitch(&ml) - 5.0 / 3.0).abs() < 1e-12, "{bad}");
             assert!((tall(leader_text_box(&ml, "ONE\nTWO").unwrap()) - base).abs() < 1e-9, "{bad}");
         }
+    }
+
+    #[test]
+    fn leader_line_pitch_holds_an_out_of_range_factor_to_autocad_limits() {
+        use TextAttachmentPointType as Corner;
+        let h = 2.5;
+        let mut ml = MultiLeader::new();
+        ml.context.text_height = h;
+        ml.context.text_location = Vector3::new(1.0e6, -2.0e6, 0.0);
+        let text = "ONE\nTWO\nTHREE";
+        let mut at = |factor: f64| {
+            ml.context.line_spacing_factor = factor;
+            let offs: Vec<f64> = leader_text_line_offsets(&ml, 0.0, 10_000).collect();
+            (leader_text_line_pitch(&ml), leader_text_box(&ml, text).unwrap(), offs)
+        };
+        let (top, top_box, top_offs) = at(4.0);
+        let (low, low_box, low_offs) = at(0.25);
+        assert_eq!(top, 4.0 * MTextLineSpacing::DEFAULT_PITCH_FACTOR);
+        assert_eq!(low, 0.25 * MTextLineSpacing::DEFAULT_PITCH_FACTOR);
+        // A damaged file's huge factor lays out as the largest valid one: every offset and
+        // box edge stays finite instead of overflowing to inf.
+        for huge in [4.5, 1e6, 1e300, f64::MAX] {
+            let (pitch, bx, offs) = at(huge);
+            assert_eq!(pitch, top, "{huge}");
+            assert_eq!(bx, top_box, "{huge}");
+            assert_eq!(offs, top_offs, "{huge}");
+            assert!(offs.iter().all(|o| o.is_finite()), "{huge}");
+            assert!(bx.iter().all(|(x, y)| x.is_finite() && y.is_finite()), "{huge}");
+        }
+        // A tiny positive factor lays out as the smallest valid one, so lines never collapse
+        // onto each other.
+        for tiny in [f64::MIN_POSITIVE, 1e-300, 0.1] {
+            let (pitch, bx, offs) = at(tiny);
+            assert_eq!(pitch, low, "{tiny}");
+            assert_eq!(bx, low_box, "{tiny}");
+            assert_eq!(offs, low_offs, "{tiny}");
+        }
+        // The clamped block still sits on the stored point by its corner.
+        ml.context.line_spacing_factor = f64::MAX;
+        ml.context.text_attachment_point = Corner::BottomLeft;
+        let last: Vec<f64> = leader_text_line_offsets(&ml, 0.0, 3).collect();
+        assert_eq!(last[2], 0.0);
+        assert_eq!(last[0], 2.0 * top);
     }
 
     #[test]

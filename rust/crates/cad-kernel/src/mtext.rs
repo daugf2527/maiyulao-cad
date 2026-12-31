@@ -111,6 +111,25 @@ pub fn clamp_cad_width_factor(width_factor: f64) -> f64 {
     }
 }
 
+/// Smallest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MIN: f64 = 0.25;
+/// Largest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MAX: f64 = 4.0;
+
+/// The line spacing factor an MTEXT note is laid out at, from the one stored in the file.
+///
+/// The DXF reference allows 0.25 to 4.00 times the default pitch. A finite positive factor is
+/// held to that range, so a damaged file cannot step lines by an overflowing distance; one
+/// that is not a finite positive number lays out at the default 1, never as a refusal.
+#[inline]
+pub fn clamp_mtext_line_spacing_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor.clamp(MTEXT_LINE_SPACING_FACTOR_MIN, MTEXT_LINE_SPACING_FACTOR_MAX)
+    } else {
+        1.0
+    }
+}
+
 /// Return whether `ch` breaks between individual characters rather than staying inside a word
 /// token (CJK ideographs, Kana, Hangul, and fullwidth forms — matching AutoCAD Web).
 #[inline]
@@ -612,6 +631,26 @@ pub fn strip_mtext_codes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtext_line_spacing_factor_keeps_the_valid_range_and_holds_the_rest_to_it() {
+        // Every factor AutoCAD accepts lays out as stored, both ends included.
+        for f in [0.25, 0.5, 1.0, 1.5, 2.5, 4.0] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), f, "{f}");
+        }
+        // A finite positive factor outside the range is held to its nearest end, so a
+        // damaged file cannot step lines by an overflowing distance.
+        for f in [f64::MIN_POSITIVE, 5e-324, 1e-9, 0.1, 0.249_999] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 0.25, "{f}");
+        }
+        for f in [4.000_001, 9.0, 1e6, 1e300, f64::MAX] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 4.0, "{f}");
+        }
+        // No finite positive number: the default, not a refusal.
+        for f in [0.0, -0.0, -1.5, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 1.0, "{f}");
+        }
+    }
 
     #[test]
     fn strip_mtext_codes_handles_paragraphs_styles_and_color_digit_guard() {
