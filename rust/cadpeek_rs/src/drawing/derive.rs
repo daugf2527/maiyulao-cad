@@ -426,10 +426,12 @@ fn dispatch_corner(
             };
             let pair = corner_pair(doc, ids, req.bevel.is_some())?;
             // `layer` names the layer of the new connector, or of the polyline that takes a LINE in.
-            // A sharp corner between two objects that stay adds nothing, so it would be ignored.
-            if req.radius == 0. && req.layer.is_some() && !matches!(pair, CornerPair::Merge(_)) {
+            // A sharp corner between two objects that stay adds nothing. Two LINEs have always
+            // ignored `layer` there (unchecked, even an unknown name), so requests written for
+            // them keep working; a corner with an ARC is new and refuses it instead of ignoring it.
+            if req.radius == 0. && req.layer.is_some() && matches!(pair, CornerPair::Arcs) {
                 return Err(crate::CadError::invalid_args(
-                    "layer names the layer of the new ARC or LINE; a sharp corner (radius 0) adds none, so leave layer out",
+                    "layer names the layer of the new ARC; a sharp corner (radius 0) adds none, so leave layer out",
                 ));
             }
             let connector = match pair {

@@ -394,13 +394,14 @@ fn a_tilted_arc_is_still_refused() {
     assert_refused(&src, &op, "XY");
 }
 
-/// `layer` names the layer of the new ARC or LINE. A sharp corner between two objects adds none,
-/// so the request is refused instead of ignoring it. Without `layer` the same corner is made.
+/// `layer` names the layer of the new ARC. A sharp corner between a LINE and an ARC, or two ARCs,
+/// adds none, so the request is refused instead of ignoring it. Without `layer` the same corner is
+/// made.
 #[test]
-fn a_sharp_corner_between_two_objects_takes_no_layer() {
+fn a_sharp_corner_with_an_arc_takes_no_layer() {
     let cases = [
         (json!([line([0., 0.], [7., 0.]), arc([0., 0.], 10., -30., 90.)]), json!([[5, 0], [7, 7]])),
-        (json!([line([0., 0.], [7., 0.]), line([10., 3.], [10., 9.])]), json!([[5, 0], [10, 7]])),
+        (json!([arc([0., 0.], 10., -30., 90.), line([0., 0.], [7., 0.])]), json!([[7, 7], [5, 0]])),
     ];
     for (items, picks) in cases {
         let dir = hermetic_tempdir();
@@ -413,6 +414,41 @@ fn a_sharp_corner_between_two_objects_takes_no_layer() {
         let doc = read(&out);
         assert!(ids.iter().all(|h| entity(&doc, h).common().layer == "0"), "{op}");
         assert_eq!(result["impact"]["added"], json!([]), "{result}");
+    }
+}
+
+/// Two LINEs have always taken a sharp corner (radius 0) with `layer`, which names nothing there
+/// and is not checked, not even for an unknown name. Such requests keep working: the corner is
+/// the one made without `layer`, both LINEs keep their layer and nothing is added.
+#[test]
+fn a_sharp_corner_of_two_lines_still_ignores_layer() {
+    let items = json!([line([0., 0.], [7., 0.]), line([10., 3.], [10., 9.])]);
+    for ext in ["dxf", "dwg"] {
+        let dir = hermetic_tempdir();
+        let (src, ids) = create(dir.path(), ext, items.clone());
+        let plain = json!({"op": "fillet", "radius": 0, "handles": ids, "picks": [[5, 0], [10, 7]]});
+        let (out, result) = try_edit(&src, &plain);
+        assert_eq!(result["ok"], true, "{ext} {plain}: {result}");
+        let reference = read(&out);
+        let corner = |doc: &CadDocument| -> Vec<P> {
+            ids.iter().flat_map(|h| ends(entity(doc, h)).map(|(p, _)| p)).collect()
+        };
+        let expected = corner(&reference);
+        assert!(expected.iter().any(|p| distance(*p, [10., 0.]) < 1e-9), "{ext}: {expected:?}");
+        for layer in ["EDGE", "NO_SUCH_LAYER"] {
+            let mut op = plain.clone();
+            op["layer"] = json!(layer);
+            let what = format!("{ext} {op}");
+            let (out, result) = try_edit(&src, &op);
+            assert_eq!(result["ok"], true, "{what}: {result}");
+            assert_eq!(result["impact"]["added"], json!([]), "{what}: {result}");
+            assert!(result["changes"][0]["new_handle_hex"].is_null(), "{what}: {result}");
+            let doc = read(&out);
+            assert!(ids.iter().all(|h| entity(&doc, h).common().layer == "0"), "{what}");
+            for (p, q) in expected.iter().zip(&corner(&doc)) {
+                assert!(distance(*p, *q) < 1e-9, "{what}: {p:?} instead of {q:?}");
+            }
+        }
     }
 }
 

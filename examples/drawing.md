@@ -257,7 +257,8 @@ LINE, ARC and LWPOLYLINE objects with the extrusion (0,0,-1) get the same
 corner as they show in the drawing and keep their extrusion.
 
 For a sharp corner between two separate objects `id.0` and `id.1` refer to
-these two; nothing is added, so `layer` is refused there. Mirror and array accept LINE, ARC,
+these two. Nothing is added, so `layer` names nothing there: two LINEs ignore it as
+they always have, and a corner with an ARC refuses it. Mirror and array accept LINE, ARC,
 CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
 multiple results use `id.0`, `id.1`, etc. Arrays count against the batch's
 entity and expanded geometry limits.
