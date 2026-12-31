@@ -162,9 +162,9 @@ if (question.includes('AT ONCE')) {
   const codes = [...question.matchAll(/`(.*?)`/gs)].map(([, code]) => code)
   const all = await Promise.all(codes.map((code) => tools('tools/call', { name: 'ask', arguments: { code } })))
   for (const result of all) log({ tool: 'ask', result })
-} else for (const [, name, code] of question.matchAll(/USE (look|ask)(?: `(.*?)`)?/gs)) {
+} else for (const [, name, code] of question.matchAll(/USE (look|ask|show)(?: `(.*?)`)?/gs)) {
   say({ type: 'assistant', message: { id: `m${messages}`, content: [{ type: 'tool_use', name: `mcp__drawing__${name}`, input: {} }] } })
-  const result = await tools('tools/call', { name, arguments: code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
+  const result = await tools('tools/call', { name, arguments: name === 'show' ? JSON.parse(code) : code ? { code, ...(code.includes('TITLE') && { kind: 'count', title: ' Count\nthe doors ' }) } : {} })
   log({ tool: name, result })
   start()
 }

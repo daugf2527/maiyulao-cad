@@ -289,6 +289,7 @@ impl SpatialOrderIndex {
 /// Built once per PaperSpace layout in O(N) arithmetic (zero `i_overlay`, zero font decoding)
 /// and shared read-only across all viewports in both `scene_ir` and `rich_ir`.
 pub struct ModelBBoxIndex {
+    attribute_visibility: i16,
     block_bounds: HashMap<String, BlockBoundsEntry>,
 }
 
@@ -319,7 +320,10 @@ impl ModelBBoxIndex {
                 );
             }
         }
-        Self { block_bounds: memo }
+        Self {
+            block_bounds: memo,
+            attribute_visibility: doc.header.attribute_visibility,
+        }
     }
 
     /// Return conservative bounds, sub-pixel safety, and leaf count for a named block definition.
@@ -338,7 +342,7 @@ impl ModelBBoxIndex {
             let has_visible_attr = ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, self.attribute_visibility));
             if has_visible_attr {
                 return false;
             }
@@ -420,7 +424,7 @@ impl ModelBBoxIndex {
         {
             return true;
         }
-        match conservative_attribs_bounds(ins, cell_mat) {
+        match conservative_attribs_bounds(ins, self.attribute_visibility, cell_mat) {
             ConservativeBounds::Unbounded => true,
             ConservativeBounds::Empty => false,
             ConservativeBounds::Finite(bb) => cull_boxes.intersects(bb),
@@ -573,7 +577,7 @@ fn compute_block_bounds_rec(
             let has_visible_attr = sub_ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible);
+                .any(|a| cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility));
             if has_visible_attr {
                 subpixel_safe = false;
             }
@@ -726,7 +730,7 @@ fn transform_insert_conservative(
     // in (row, col), so the copies of the corner cells bound every cell's copy.
     for cell in &corners {
         let cell_mat = parent_mat.minsert_cell_attrib_matrix(ins, cell.row, cell.col);
-        match conservative_attribs_bounds(ins, &cell_mat) {
+        match conservative_attribs_bounds(ins, doc.header.attribute_visibility, &cell_mat) {
             ConservativeBounds::Unbounded => return ConservativeBounds::Unbounded,
             ConservativeBounds::Empty => {}
             ConservativeBounds::Finite(abb) => {
@@ -828,10 +832,16 @@ where
 
 /// Conservative union of the visible attached `ATTRIB`s one `INSERT` / `MINSERT` cell shows,
 /// placed by `cell_mat` (the parent matrix moved by the cell offset).
-fn conservative_attribs_bounds(ins: &Insert, cell_mat: &Mat4) -> ConservativeBounds {
+/// `attribute_visibility` is the drawing's `$ATTMODE`: the copies bounded here are exactly the
+/// ATTRIBs the walker draws, so `ATTMODE=2` attributes flagged invisible still count.
+fn conservative_attribs_bounds(
+    ins: &Insert,
+    attribute_visibility: i16,
+    cell_mat: &Mat4,
+) -> ConservativeBounds {
     let mut acc = ConservativeBounds::Empty;
     for att in &ins.attributes {
-        if att.flags.invisible || att.common.invisible {
+        if !cad_kernel::attrib_display_visible(att, attribute_visibility) {
             continue;
         }
         if att.common.xdictionary_handle.is_some() {
@@ -2074,7 +2084,13 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             let sub_mat = SceneMat2D::projected(visit.child_world);
             let sx = sub_mat.a.hypot(sub_mat.c);
             let sy = sub_mat.b.hypot(sub_mat.d);
-            let signed_sx = if sub_mat.is_mirrored() { -sx } else { sx };
+            // A negative X scale already encodes the reflection. Undo its sign
+            // on the first column before reading the rotation for replay.
+            let (signed_sx, rotation) = if sub_mat.is_mirrored() {
+                (-sx, (-sub_mat.c).atan2(-sub_mat.a))
+            } else {
+                (sx, sub_mat.rotation_rad())
+            };
             self.ctx.block_instances.push(BlockInstanceRow {
                 source_document_id: self.ctx.source_document_id,
                 referenced_document_id: ins_frame.referenced_document_id,
@@ -2084,7 +2100,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 y: wy,
                 scale_x: signed_sx,
                 scale_y: sy,
-                rotation_deg: sub_mat.rotation_rad().to_degrees(),
+                rotation_deg: rotation.to_degrees(),
                 minsert_row: visit.cell.row,
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
@@ -2178,7 +2194,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 EntityType::AttributeDefinition(a) => {
                     attdef_value(a, !block_path.is_empty()).err().unwrap_or("empty_text")
                 }
-                EntityType::AttributeEntity(a) if a.flags.invisible => "attribute_hidden",
+                EntityType::AttributeEntity(a)
+                    if !cad_kernel::attrib_display_visible(a, self.ctx.doc.header.attribute_visibility) =>
+                {
+                    "attribute_hidden"
+                }
                 EntityType::Text(_) | EntityType::MText(_) | EntityType::AttributeEntity(_) => {
                     "empty_text_or_invalid_anchor"
                 }
@@ -2696,6 +2716,30 @@ mod bounds_3d_tests {
         assert!(
             idx.should_visit_attribs_under(&field, &cell(0), &boxes),
             "a FIELD ATTRIB of unknown length is never culled"
+        );
+
+        // $ATTMODE decides which copies exist (#1482): ON (2) draws the flagged-invisible ATTRIB
+        // in every cell and OFF (0) draws none, so the bounds follow it rather than the flag.
+        let hidden_ent = EntityType::Insert(hidden.clone());
+        for (mode, shown) in [(0_i16, false), (1, false), (2, true)] {
+            doc.header.attribute_visibility = mode;
+            let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+            assert_eq!(
+                idx.should_visit_attribs_under(&hidden, &cell(9), &boxes),
+                shown,
+                "ATTMODE={mode}: cell 9 copy of a flagged-invisible ATTRIB"
+            );
+            assert_eq!(
+                idx.should_visit_under(&doc, &hidden_ent, &Mat4::IDENTITY, "", &boxes),
+                shown,
+                "ATTMODE={mode}: MINSERT bounds over every cell's flagged-invisible ATTRIB"
+            );
+        }
+        doc.header.attribute_visibility = 0;
+        let off = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        assert!(
+            !off.should_visit_attribs_under(&ins, &cell(9), &boxes),
+            "ATTMODE=0 draws no copy even of a visible ATTRIB"
         );
     }
 

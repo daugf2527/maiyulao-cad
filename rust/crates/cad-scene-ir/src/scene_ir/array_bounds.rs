@@ -139,6 +139,9 @@ impl Envelope {
                     }
                 }
                 for a in &ins.attributes {
+                    if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
+                        continue;
+                    }
                     if a.common.xdictionary_handle.is_some() || a.is_multiline {
                         return None;
                     }
@@ -278,7 +281,7 @@ fn attrib_points(doc: &CadDocument, decode: &DocDecodeCtx, ins: &Insert) -> Opti
     let first = Mat4::from_insert_cell(ins, base, 0, 0, None);
     let inv = cad_kernel::KernelMat2D::projected(first).try_inverse()?;
     for a in &ins.attributes {
-        if a.flags.invisible || a.common.invisible || a.value.is_empty() {
+        if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) || a.value.is_empty() {
             continue;
         }
         let font = crate::geometry_core::doc_style_primary_font(doc, &a.text_style);

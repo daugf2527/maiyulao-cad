@@ -24,8 +24,11 @@ def run(*args):
     return proc.stdout
 
 
-def build(path, *, rows=ROWS, cols=COLS, rotation=0.0, scale=1.0, invisible=False, origin=(0.0, 0.0)):
+def build(path, *, rows=ROWS, cols=COLS, rotation=0.0, scale=1.0, invisible=False, origin=(0.0, 0.0),
+          attmode=None):
     doc = ezdxf.new("R2018", units=4)
+    if attmode is not None:
+        doc.header["$ATTMODE"] = attmode
     blk = doc.blocks.new("FIXTURE")
     blk.add_circle((0, 0), 3)
     blk.add_attdef("NO", (5, 0), dxfattribs={"height": 2.5})
@@ -142,6 +145,23 @@ def test_invisible_attrib_stays_hidden_in_every_cell(tmp_path):
     svg = tmp_path / "hidden.svg"
     run("render", path, "-o", str(svg), "--json")
     assert ">L-01<" not in svg.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("attmode", "invisible", "shown"),
+    [(2, True, ROWS * COLS), (1, True, 0), (0, False, 0), (1, False, ROWS * COLS)],
+)
+def test_attmode_decides_every_cell_copy_and_the_extents(tmp_path, attmode, invisible, shown):
+    # $ATTMODE overrides the ATTRIB flag for every cell's copy alike: ON shows a flagged-invisible
+    # ATTRIB in all cells, OFF hides even a visible one, and the extents follow what is drawn.
+    path = str(tmp_path / "attmode.dxf")
+    build(path, invisible=invisible, attmode=attmode)
+    assert len(attrib_rows(path)) == shown
+    svg = tmp_path / "attmode.svg"
+    out = json.loads(run("render", path, "-o", str(svg), "--no-rotate", "--json"))
+    assert svg.read_text(encoding="utf-8").count(">L-01<") == shown
+    # The last cell's ATTRIB starts at x = 65, right of every circle (x <= 63).
+    assert (out["bbox"][2] > 65.0) == bool(shown), out["bbox"]
 
 
 def _far_attrib_viewport(path, target_x):
