@@ -2506,11 +2506,16 @@ mod tests {
             layouts_data: vec![],
             total_net_area_unavailable_reason: Some("mixed_layout_coordinate_systems"),
             total_linear_length_unavailable_reason: Some("not_computed_in_loops_mode"),
+            degraded_reasons: vec![],
+            degraded_hints: vec![],
             units_source: None,
             native: None,
         };
         let env = ResponseEnvelope::new(Some("doc-42".to_string()), body);
         let mut val = serde_json::to_value(&env).expect("serialize measure body");
+        // Without a summary-level reason the multi-layout body keeps its old shape.
+        assert!(val.get("degraded_reasons").is_none(), "{val}");
+        assert!(val.get("degraded_hints").is_none(), "{val}");
         let before = serde_json::to_string(&val).unwrap();
         crate::doc_identity::attach_agent_fields(&mut val, Some("doc-42"));
         let after = serde_json::to_string(&val).unwrap();

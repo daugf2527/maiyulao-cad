@@ -4055,4 +4055,30 @@ mod tests {
         raster_req.out = regular_file.to_str().unwrap();
         assert_eq!(raster_req.validate_and_route().unwrap(), RenderRoute::Raster);
     }
+
+    #[test]
+    fn multi_layout_summary_carries_unit_context_conflict_with_adjacent_hint() {
+        let clean = serde_json::to_value(
+            MultiLayoutMeasureAggregator::new(false).into_body::<Value>(vec![]),
+        )
+        .unwrap();
+        assert!(clean.get("degraded_reasons").is_none(), "{clean}");
+        assert!(clean.get("degraded_hints").is_none(), "{clean}");
+
+        let mut agg = MultiLayoutMeasureAggregator::new(false);
+        agg.push_layout("Model", Some(1.0), Some(2.0));
+        agg.context_conflict = true;
+        let val = serde_json::to_value(agg.into_body::<Value>(vec![])).unwrap();
+        assert_eq!(
+            val["degraded_reasons"],
+            json!([crate::scene_ir::UNIT_CONTEXT_CONFLICT]),
+            "{val}"
+        );
+        let hints = val["degraded_hints"].as_array().expect("hints mirror reasons");
+        assert_eq!(hints.len(), 1, "{val}");
+        assert_eq!(hints[0]["reason_code"], crate::scene_ir::UNIT_CONTEXT_CONFLICT, "{val}");
+        let keys: Vec<&str> = val.as_object().unwrap().keys().map(String::as_str).collect();
+        let at = |k: &str| keys.iter().position(|x| *x == k).unwrap();
+        assert_eq!(at("degraded_hints"), at("degraded_reasons") + 1, "{keys:?}");
+    }
 }
