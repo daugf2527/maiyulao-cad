@@ -386,6 +386,9 @@ impl<'a> LabelMeasurer<'a> {
             return None;
         }
         let h_abs = height_world.abs();
+        let greeked = crate::render::raster_greeks_text(
+            crate::rich_ir::text_layout::screen_em_px(h_abs, self.vp.scale),
+        );
         if !primary_font.is_empty() || !big_font.is_empty() {
             let expanded_shx: String = crate::render::expand_single_line_tabs(text, 512)
                 .into_iter()
@@ -397,6 +400,9 @@ impl<'a> LabelMeasurer<'a> {
                 h_abs,
                 width_factor,
             ) {
+                if greeked {
+                    return self.greeking_bar_screen_bbox(placement, total_w);
+                }
                 let dx = -total_w * (align_x as f64);
                 let dy = -h_abs * (align_y as f64);
                 let cr = rot_rad.cos();
@@ -444,6 +450,10 @@ impl<'a> LabelMeasurer<'a> {
         }
 
         let font = Arc::clone(self.font.as_ref()?);
+        if greeked {
+            let total_w = crate::render::greeking_ttf_width_world(&font, text, h_abs, width_factor);
+            return self.greeking_bar_screen_bbox(placement, total_w);
+        }
         let px_h = (crate::rich_ir::text_layout::screen_em_px(h_abs, self.vp.scale) as f32).clamp(3.0, 112.0);
         let quant_h = (px_h.round() as u16).clamp(3, 112);
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
@@ -537,6 +547,25 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
+    /// Box of the greeking bar the raster strokes for a sub-legibility run, or `None`
+    /// when the raster draws nothing for it (cap < 0.15 px, run < 1 px wide, alpha 0),
+    /// so a label exists exactly when the PNG has ink for it (#1366).
+    fn greeking_bar_screen_bbox(
+        &self,
+        placement: &TextPlacement<'_>,
+        total_w_world: f64,
+    ) -> Option<(f64, f64, f64, f64)> {
+        let (p0, p1, bar_w_px, _) =
+            crate::render::compute_text_greeking_bar(placement, total_w_world, self.vp.scale)?;
+        let (x0, y0) = self.vp.to_svg_px(p0[0], p0[1]);
+        let (x1, y1) = self.vp.to_svg_px(p1[0], p1[1]);
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return None;
+        }
+        let pad = f64::from(bar_w_px);
+        Some((x0.min(x1) - pad, y0.min(y1) - pad, x0.max(x1) + pad, y0.max(y1) + pad))
+    }
+
     fn build_item(
         &self,
         cand: LabelCandidate<'_>,
@@ -578,7 +607,9 @@ impl<'a> LabelMeasurer<'a> {
         }
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
         let r4 = |v: f64| (v * 10_000.0).round() / 10_000.0;
-        let h_px = (height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT).clamp(3.0, 112.0);
+        // Glyph runs are rasterised at no less than 3 px; greeked runs keep their true em height.
+        let em_px = crate::rich_ir::text_layout::screen_em_px(height_world, self.vp.scale);
+        let h_px = if crate::render::raster_greeks_text(em_px) { em_px } else { em_px.clamp(3.0, 112.0) };
         Some(PixelLabelItem {
             text,
             etype: etype.to_string(),
@@ -2553,7 +2584,7 @@ mod tests {
 
     #[test]
     fn test_labels_keep_sub_1_5px_text_like_the_renderers() {
-        // #1366: 400 units at 1200 px -> 3 px/unit; 0.3 -> 1.15 px, 0.1 -> 0.38 px em height.
+        // #1366: 400 units at 1200 px -> 2.85 px/unit; 0.3 -> 1.09 px, 0.1 -> 0.36 px em height.
         let dir = std::env::temp_dir().join(format!("cadpeek_labels_small_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2564,7 +2595,15 @@ mod tests {
         frame.start = Vector3::new(0.0, 0.0, 0.0);
         frame.end = Vector3::new(400.0, 200.0, 0.0);
         doc.add_entity(EntityType::Line(frame)).unwrap();
-        for (value, y, h) in [("EL+12.30", 150.0, 0.3), ("P-01", 100.0, 0.1), ("BIG", 50.0, 10.0)] {
+        // Negatives: 0.04 -> 0.12 px cap (< 0.15 px) and a lone "1" at 0.2 (0.77 px em, < 1 px wide)
+        // get no greeking bar in the PNG, so they must get no label either.
+        for (value, y, h) in [
+            ("EL+12.30", 150.0, 0.3),
+            ("EQUIP-TAG-P-01", 100.0, 0.1),
+            ("BIG", 50.0, 10.0),
+            ("NOINK", 120.0, 0.04),
+            ("1", 80.0, 0.2),
+        ] {
             let mut t = Text::default();
             t.value = value.to_string();
             t.insertion_point = Vector3::new(20.0, y, 0.0);
@@ -2587,10 +2626,28 @@ mod tests {
             shx_dir: None,
         })
         .unwrap();
-        for want in ["BIG", "EL+12.30", "P-01"] {
+        let get = |want: &str| {
             let l = out.labels.iter().find(|l| l.text == want);
-            let l = l.unwrap_or_else(|| panic!("{want} missing from labels"));
-            assert!(l.height_px >= 3.0, "{want} height_px {}", l.height_px);
+            l.unwrap_or_else(|| panic!("{want} missing from labels")).clone()
+        };
+        assert!(get("BIG").height_px >= 3.0);
+        let vp = SvgViewport::new((0.0, 0.0, 400.0, 200.0), 1200, 0.0);
+        for (want, y, h) in [("EL+12.30", 150.0, 0.3), ("EQUIP-TAG-P-01", 100.0, 0.1)] {
+            let l = get(want);
+            // Greeked runs report their true em height, not the 3 px glyph floor.
+            let em = crate::rich_ir::text_layout::screen_em_px(h, vp.scale);
+            assert!((l.height_px - em).abs() < 0.01, "{want} height_px {}", l.height_px);
+            // The box is the PNG's greeking bar (anchor -> run end at mid cap height)
+            // padded by the bar width, not a 3 px glyph measurement.
+            let [x0, y0, x1, y1] = l.pixel_bbox;
+            let bar_w = f64::from((h * vp.scale).clamp(0.55, 1.5) as f32);
+            let (ax, ay) = vp.to_svg_px(20.0, y + 0.5 * h);
+            assert!((x0 - (ax - bar_w)).abs() < 0.02, "{want} x0 {x0} vs {}", ax - bar_w);
+            assert!((y0 - (ay - bar_w)).abs() < 0.02 && (y1 - (ay + bar_w)).abs() < 0.02, "{want} bbox {:?}", l.pixel_bbox);
+            assert!(x1 > ax + bar_w + 1.0, "{want} bbox {:?}", l.pixel_bbox);
+        }
+        for absent in ["NOINK", "1"] {
+            assert!(out.labels.iter().all(|l| l.text != absent), "{absent} has no ink but got a label");
         }
         let _ = fs::remove_dir_all(&dir);
     }

@@ -58,6 +58,22 @@ pub struct MissingGlyphsReport {
 
 pub(crate) const RASTER_MIN_TEXT_PX_H: f64 = 1.5;
 
+/// `true` when the full-image raster replaces a run's glyphs with a greeking bar
+/// (`draw_text_styled_u` / `draw_text_with_shx` compare the same f32 em height).
+#[inline]
+pub(crate) fn raster_greeks_text(em_px: f64) -> bool {
+    (em_px as f32) < RASTER_MIN_TEXT_PX_H as f32
+}
+
+/// World width of a greeked TTF run: the primary font's em advances, the same estimate
+/// the raster strokes its greeking bar with, so the labels sidecar boxes that bar (#1366).
+pub(crate) fn greeking_ttf_width_world(font: &Font, text: &str, height_world: f64, width_factor: f64) -> f64 {
+    height_world.abs()
+        * crate::rich_ir::text_layout::EM_PER_HEIGHT
+        * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
+        * text.chars().map(|ch| font.advance_width(ch, 1.0) as f64).sum::<f64>()
+}
+
 pub(crate) const MISSING_GLYPHS_REMEDIATION: &str =
     "install a font covering these characters or pass --font / set MAIYULAO_CAD_FONT";
 
@@ -2342,13 +2358,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         if text.is_empty() || text_alpha == 0 { return; }
         let px_h = (height_world.abs() * self.proj.px_scale() * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
         if px_h < self.min_text_px_h {
-            let est_w = height_world.abs()
-                * crate::rich_ir::text_layout::EM_PER_HEIGHT
-                * f64::from(crate::rich_ir::text_layout::horizontal_scale(width_factor))
-                * text
-                    .chars()
-                    .map(|ch| font.advance_width(ch, 1.0) as f64)
-                    .sum::<f64>();
+            let est_w = greeking_ttf_width_world(font, text, height_world, width_factor);
             self.emit_text_greeking_bar(placement, est_w, rgb, clip_mask);
             return;
         }
