@@ -57,7 +57,8 @@ fn xlsx_text(path: &Path) -> String {
     let mut text = String::new();
     for i in 0..zip.len() {
         let mut part = zip.by_index(i).unwrap();
-        if part.name().ends_with(".xml") {
+        // zip 9 returns the entry name as a Result; a bad name must fail, not be skipped.
+        if part.name().expect("xlsx entry name").ends_with(".xml") {
             part.read_to_string(&mut text).unwrap();
         }
     }
