@@ -653,17 +653,32 @@ impl SceneScaleEvidence {
     }
 }
 
+/// `$INSUNITS` codes a template often leaves on millimetre drawings: the header's metres per
+/// unit, the source tag, how many millimetre door arcs it takes, and whether cues must be strict.
+const FAKE_HEADER_RULES: &[(i16, f64, &str, usize, bool)] = &[
+    (1, 0.0254, "physical_sanity_fake_inches_to_mm", 1, false),
+    (2, 0.3048, "physical_sanity_fake_feet_to_mm", 3, true),
+    (5, 0.01, "physical_sanity_fake_cm_to_mm", 3, true),
+    (6, 1.0, "physical_sanity_fake_meters_to_mm", 3, true),
+];
+
+/// Whether the physical-sanity rule can read this header as a template on a millimetre drawing.
+/// Any other header is final, so callers need no scene evidence for it.
+pub fn header_may_be_fake_mm(header_insunits: i16) -> bool {
+    FAKE_HEADER_RULES.iter().any(|rule| rule.0 == header_insunits)
+}
+
+/// Whether a resolver source is the physical-sanity verdict that the header was a template.
+pub fn is_fake_header_mm_source(source: &str) -> bool {
+    FAKE_HEADER_RULES.iter().any(|rule| rule.2 == source)
+}
+
 fn detect_fake_header_mm_override(
     header_insunits: i16,
     evidence: &SceneScaleEvidence,
 ) -> Option<&'static str> {
-    let (hdr_m, source_tag, min_mm_door_arcs, require_strict_cues) = match header_insunits {
-        1 => (0.0254, "physical_sanity_fake_inches_to_mm", 1usize, false),
-        2 => (0.3048, "physical_sanity_fake_feet_to_mm", 3usize, true),
-        5 => (0.01, "physical_sanity_fake_cm_to_mm", 3usize, true),
-        6 => (1.0, "physical_sanity_fake_meters_to_mm", 3usize, true),
-        _ => return None,
-    };
+    let &(_, hdr_m, source_tag, min_mm_door_arcs, require_strict_cues) =
+        FAKE_HEADER_RULES.iter().find(|rule| rule.0 == header_insunits)?;
 
     let (door_min_m, door_max_m) = evidence.effective_door_width_range_m();
     let implausible_header_m = (door_max_m * 1.85).max(DOOR_IMPLAUSIBLE_HEADER_M);
@@ -1749,5 +1764,27 @@ mod tests {
         assert!(resolve_m_per_cad_with_scene_evidence(
             None, None, 0, None, None, &vote_mm, &[], None, &bad_paper,
         ).0.is_none());
+    }
+
+    #[test]
+    fn fake_header_queries_follow_the_rule_table() {
+        for code in [1, 2, 5, 6] {
+            assert!(header_may_be_fake_mm(code), "{code}");
+        }
+        // Millimetres, unitless, miles, decimetres and garbage are never re-read.
+        for code in [0, 3, 4, 14, 24, -1, i16::MAX] {
+            assert!(!header_may_be_fake_mm(code), "{code}");
+        }
+        for tag in [
+            "physical_sanity_fake_inches_to_mm",
+            "physical_sanity_fake_feet_to_mm",
+            "physical_sanity_fake_cm_to_mm",
+            "physical_sanity_fake_meters_to_mm",
+        ] {
+            assert!(is_fake_header_mm_source(tag), "{tag}");
+        }
+        for tag in ["insunits", "dimension_consensus", "physical_sanity_fake", ""] {
+            assert!(!is_fake_header_mm_source(tag), "{tag}");
+        }
     }
 }

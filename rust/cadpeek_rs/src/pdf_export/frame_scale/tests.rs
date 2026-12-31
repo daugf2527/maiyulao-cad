@@ -150,6 +150,51 @@ fn assert_detail_extents(pdf: &std::path::Path) {
 }
 
 #[test]
+fn sheet_scale_uses_the_millimetres_measure_reads_under_a_template_inch_header() {
+    let fixture = super::super::tests::fake_inch_fixture();
+    let (mut doc, _) = crate::doc_loader::load_cad_doc(&fixture).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut vp = Viewport::with_size(Vector3::new(420., 300., 0.), 600., 400.);
+    vp.id = 2;
+    vp.view_center = Vector3::new(2500., 1500., 0.);
+    vp.view_height = 8000.;
+    doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("fake_inch_sheet.dxf");
+    let pdf = tmp.path().join("fake_inch_sheet.pdf");
+    DxfWriter::new(&doc).write_to_file(&src).unwrap();
+    super::super::export_pdf_frames(
+        src.to_str().unwrap(),
+        pdf.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        &[("sheet".to_string(), (0., 0., 841., 594.))],
+        None,
+        None,
+    )
+    .unwrap();
+    let back =
+        load_single_pdf_page_for_export(&pdf, 1, PdfScaleMode::Auto, PdfCurveMode::Native).unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    assert_eq!(back.doc.header.insertion_units, 4);
+    // The 5000 mm wall, not 127 000 mm as the inch header would make it.
+    let mut lengths = Vec::new();
+    for entity in back.doc.entities() {
+        match entity {
+            EntityType::Line(l) => lengths.push((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            EntityType::LwPolyline(p) => lengths.extend(p.vertices.windows(2).map(|w| {
+                (w[1].location.x - w[0].location.x).hypot(w[1].location.y - w[0].location.y)
+            })),
+            _ => {}
+        }
+    }
+    assert!(lengths.iter().any(|l| (l - 5000.).abs() < 1.), "{lengths:?}");
+    assert!(lengths.iter().all(|l| *l < 10000.), "{lengths:?}");
+}
+
+#[test]
 fn sheet_scale_split_pdf_survives_page_fit_and_honours_explicit_import() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("two.dxf");
