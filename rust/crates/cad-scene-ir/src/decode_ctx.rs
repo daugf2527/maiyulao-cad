@@ -383,7 +383,9 @@ impl DocDecodeCtx {
     }
 
     /// The embedded MTEXT already lives in the INSERT's parent coordinates. Only
-    /// legacy flag-only records need an anchor and baseline reconstructed from OCS.
+    /// legacy flag-only records need an anchor and baseline reconstructed from OCS:
+    /// see [`flag_only_attrib_placement`] for how the ATTRIB justification maps
+    /// onto the MTEXT attachment.
     pub fn attrib_mtext(
         &self,
         doc: &CadDocument,
@@ -396,14 +398,17 @@ impl DocDecodeCtx {
         let mut m = if let Some(embedded) = att.embedded_mtext.as_deref() {
             embedded.clone()
         } else {
-            let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
             let mut m = acadrust::entities::MText::new();
-            m.insertion_point = acadrust::Vector3::new(x, y, 0.);
             m.style.clone_from(&att.text_style);
             m.height = att.height;
             m.rotation = cad_kernel::effective_text_rotation_wcs_rad(
                 &cad_kernel::KernelMat2D::identity(), att.normal, att.rotation,
             );
+            let (attachment, (x, y)) = flag_only_attrib_placement(att, m.rotation);
+            m.attachment_point = attachment;
+            // Like the single-line value, only `\P` breaks a line: no wrapping box.
+            m.rectangle_width = 0.0;
+            m.insertion_point = acadrust::Vector3::new(x, y, 0.);
             m
         };
         // Keep the raw field for layout: reparsing the decoded text would turn
@@ -417,7 +422,10 @@ impl DocDecodeCtx {
                 return Some(m);
             }
         }
-        if m.value.trim().is_empty() {
+        // Same emptiness test as `extract_attrib_text`: an embedded value of bare
+        // control codes (`{}`, `\P`) draws nothing, so labels and layout both
+        // fall back to the host value instead of disagreeing.
+        if self.strip_mtext(&m.value, embedded_mtext_font(doc, &m, font_name)).trim().is_empty() {
             m.value.clone_from(&att.value);
         }
         Some(m)
@@ -445,13 +453,7 @@ impl DocDecodeCtx {
         }
         if let Some(mt) = att.embedded_mtext.as_deref() {
             if !mt.value.trim().is_empty() {
-                let mt_font = doc
-                    .text_styles
-                    .get(&mt.style)
-                    .map(|s| s.font_file.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(font_name);
-                let s = self.strip_mtext(&mt.value, mt_font);
+                let s = self.strip_mtext(&mt.value, embedded_mtext_font(doc, mt, font_name));
                 if !s.trim().is_empty() {
                     return s.trim().to_string();
                 }
@@ -584,6 +586,54 @@ pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding)
     cad_kernel::mtext::preprocess_mtext_for_acadrust(raw, legacy_encoding)
 }
 
+/// The font an embedded MTEXT is decoded with: its own style's, else the host's.
+fn embedded_mtext_font<'a>(doc: &'a CadDocument, mt: &acadrust::entities::MText, host: &'a str) -> &'a str {
+    doc.text_styles
+        .get(&mt.style)
+        .map(|s| s.font_file.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host)
+}
+
+/// MTEXT attachment and WCS insertion point for a multiline ATTRIB that has no
+/// embedded MTEXT, so that its first line sits where the single-line ATTRIB
+/// would put it.
+///
+/// The column follows the horizontal justification (Aligned/Fit run from the
+/// insertion point, so they are left; Middle is centred both ways). Top, Middle
+/// and Bottom map to the MTEXT row of the same name. MTEXT has no baseline
+/// row: a Baseline ATTRIB hangs from the top row with the anchor raised by the
+/// first line's baseline offset (one text height under the default line
+/// spacing a fresh MTEXT gets), so the first baseline stays on the anchor and
+/// further lines run downward, as in AutoCAD.
+fn flag_only_attrib_placement(
+    att: &AttributeEntity,
+    rotation_wcs: f64,
+) -> (acadrust::entities::AttachmentPoint, (f64, f64)) {
+    use acadrust::entities::{AttachmentPoint as A, HorizontalAlignment as H, VerticalAlignment as V};
+    let (x, y) = crate::geometry_core::attrib_anchor_xy(att);
+    let (col, middle): (i16, bool) = match att.horizontal_alignment {
+        H::Center => (1, false),
+        H::Right => (2, false),
+        H::Middle => (1, true),
+        H::Left | H::Aligned | H::Fit => (0, false),
+    };
+    let (row, baseline) = match att.vertical_alignment {
+        _ if middle => (1, false),
+        V::Top => (0, false),
+        V::Middle => (1, false),
+        V::Bottom => (2, false),
+        V::Baseline => (0, true),
+    };
+    let attachment = A::from(row * 3 + col + 1);
+    if !baseline {
+        return (attachment, (x, y));
+    }
+    let rise = acadrust::entities::mtext_format::MTextLineSpacing::Default.baseline_offset(att.height);
+    let (s, c) = rotation_wcs.sin_cos();
+    (attachment, (x - rise * s, y + rise * c))
+}
+
 #[cfg(test)]
 mod host_text_syntax_tests {
     use super::*;
@@ -673,6 +723,59 @@ mod host_text_syntax_tests {
             assert_eq!(note.value, expected);
             assert_eq!(c.strip_mtext(&note.value, ""), c.extract_attrib_text(&doc, &att, ""));
         }
+    }
+
+    #[test]
+    fn flag_only_placement_maps_justification_to_attachment() {
+        use acadrust::entities::{AttachmentPoint as A, HorizontalAlignment as H, VerticalAlignment as V};
+        let mut att = AttributeEntity::simple("NOTE", "A");
+        att.height = 2.;
+        att.insertion_point = acadrust::Vector3::new(5., 7., 0.);
+        att.alignment_point = acadrust::Vector3::new(9., 3., 0.);
+        let close = |(x, y): (f64, f64), (ex, ey): (f64, f64)| (x - ex).abs() < 1e-12 && (y - ey).abs() < 1e-12;
+        // Baseline: top row, anchor raised one text height along the text's up direction.
+        let (a, p) = flag_only_attrib_placement(&att, 0.);
+        assert!(a == A::TopLeft && close(p, (5., 9.)), "{a:?} {p:?}");
+        let (a, p) = flag_only_attrib_placement(&att, std::f64::consts::FRAC_PI_2);
+        assert!(a == A::TopLeft && close(p, (3., 7.)), "{a:?} {p:?}");
+        for (h, v, want) in [
+            (H::Center, V::Middle, A::MiddleCenter),
+            (H::Middle, V::Baseline, A::MiddleCenter),
+            (H::Right, V::Top, A::TopRight),
+            (H::Left, V::Bottom, A::BottomLeft),
+            (H::Center, V::Bottom, A::BottomCenter),
+        ] {
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            let (a, p) = flag_only_attrib_placement(&att, 0.);
+            assert!(a == want && close(p, (9., 3.)), "{h:?}/{v:?}: {a:?} {p:?}");
+        }
+        // Aligned/Fit run from the insertion point, so they keep the Baseline-left placement.
+        att.horizontal_alignment = H::Fit;
+        att.vertical_alignment = V::Baseline;
+        let (a, p) = flag_only_attrib_placement(&att, 0.);
+        assert!(a == A::TopLeft && close(p, (5., 9.)), "{a:?} {p:?}");
+    }
+
+    #[test]
+    fn control_code_only_embedded_value_falls_back_like_the_labels() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        for empty in ["{}", r"\P", r"{\C1;}\P"] {
+            let mut att = AttributeEntity::simple("NOTE", "HOST");
+            let mut m = acadrust::entities::MText::new();
+            m.value = empty.into();
+            att.embedded_mtext = Some(Box::new(m));
+            let note = c.attrib_mtext(&doc, &att, "").unwrap();
+            assert_eq!(note.value, "HOST", "{empty:?}");
+            assert_eq!(c.strip_mtext(&note.value, "").trim(), c.extract_attrib_text(&doc, &att, ""));
+        }
+        // A real embedded value still wins over the host value.
+        let mut att = AttributeEntity::simple("NOTE", "HOST");
+        let mut m = acadrust::entities::MText::new();
+        m.value = r"{\C1;X}".into();
+        att.embedded_mtext = Some(Box::new(m));
+        assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, r"{\C1;X}");
     }
 
     #[test]

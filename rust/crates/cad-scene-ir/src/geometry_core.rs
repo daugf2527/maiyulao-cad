@@ -2023,6 +2023,10 @@ pub fn expand_insert_boxes_rec(
         {
             continue;
         }
+        // Deliberately the lossy `attribute_corners_2d`, not the checked variant: an
+        // attribute whose layout fails is dropped and the rest of the box stays, the
+        // same smart-bbox policy as the leaves' `estimated_bounds` in this function.
+        // The other INSERT bbox entry points withdraw the whole box on such an error.
         if let Some(corners) = attribute_corners_2d(att, TextSource { doc, decode: leaf.decode }) {
             let mut xmin = f64::INFINITY;
             let mut ymin = f64::INFINITY;
