@@ -1558,6 +1558,26 @@ pub fn block_child_shown(
     }
 }
 
+/// The `parent_off` of a top-level `INSERT`: its own layer is OFF but not frozen, so it hands OFF
+/// to its layer-`"0"` children. Nothing owns a top-level `INSERT`, so its layer `"0"` is a real
+/// layer, which [`block_child_shown`] would read as inherited from an owner handing nothing on.
+pub fn top_level_insert_off(
+    doc: &CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    layer_states: Option<&HashMap<String, LayerState>>,
+) -> bool {
+    let layer = if common.layer.is_empty() { "0" } else { common.layer.as_str() };
+    match layer_states {
+        Some(ls_map) => {
+            crate::doc_loader::get_ascii_ci(ls_map, layer).is_some_and(|ls| !ls.frozen && !ls.visible)
+        }
+        None => doc
+            .layers
+            .get(layer)
+            .is_some_and(|ly| !ly.is_frozen() && !(ly.is_visible() && !ly.is_off())),
+    }
+}
+
 /// [`block_child_shown`] for an entity of a block definition.
 pub fn block_entity_shown(
     doc: &CadDocument,
@@ -1569,7 +1589,8 @@ pub fn block_entity_shown(
 }
 
 /// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
-/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
+/// (`block_child_shown`); [`top_level_insert_off`] for a top-level `INSERT`. `blk_box` must be
+/// measured under the same rule (`compute_block_bbox_rec` with what `ins` hands on).
 #[allow(clippy::too_many_arguments)]
 pub fn transform_insert_local_box_rotated_with_layers(
     doc: &CadDocument,
@@ -1914,6 +1935,45 @@ pub fn compute_block_bboxes_with_shown(
     out
 }
 
+/// Bounds of block `block_name` placed by a top-level `INSERT` that hands an OFF layer to its
+/// layer-`"0"` children ([`top_level_insert_off`]), which hide. [`compute_block_bboxes_with_shown`]
+/// keeps one box per block, for an `INSERT` that hands nothing on, so the rare OFF placement too
+/// large for the exact walk is measured here. No `shown` leaves: the callers that measure them
+/// skip a top-level `INSERT` on an OFF layer before asking for its bounds.
+fn off_placed_block_bbox(
+    doc: &CadDocument,
+    decode: &crate::decode_ctx::DocDecodeCtx,
+    block_name: &str,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+) -> Option<(f64, f64, f64, f64)> {
+    let built;
+    let layer_states = match layer_states {
+        Some(states) => states,
+        None => {
+            built = build_layer_states(doc);
+            &built
+        }
+    };
+    let leaf = BlockLeafBounds { decode, shown: None };
+    let mut memo = HashMap::new();
+    let mut stack = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    let mut step_budget = BLOCK_BBOX_STEPS;
+    let result = compute_block_bbox_rec(
+        doc,
+        &leaf,
+        block_name,
+        layer_states,
+        xclip_index,
+        0,
+        true,
+        &mut stack,
+        &mut memo,
+        &mut step_budget,
+    );
+    estimated_bounds(result.map(|(bounds, _, _)| bounds))
+}
+
 pub fn compute_block_bboxes(
     doc: &CadDocument,
     layer_states: &HashMap<String, LayerState>,
@@ -2219,6 +2279,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             // falling back to cached block AABBs only for giant blocks.
             let mut visited_leaf_budget = 2048usize;
             let mut exact_stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+            let top_off = top_level_insert_off(doc, &ins.common, layer_states);
             match exact_insert_bbox_mat4_with_clips(
                 doc,
                 ins,
@@ -2229,19 +2290,24 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 &mut exact_stack,
                 &mut visited_leaf_budget,
                 0,
-                false,
+                top_off,
             ) {
                 ExactInsertBbox::Computed(opt) => return opt,
                 ExactInsertBbox::Fallback => {}
             }
-            let blk_box_opt = blk_bboxes
-                .get(&ins.block_name)
-                .or_else(|| {
-                    blk_bboxes
-                        .iter()
-                        .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
-                })
-                .copied();
+            let blk_box_opt = if top_off {
+                // `blk_bboxes` holds each block as placed by an INSERT that hands nothing on.
+                off_placed_block_bbox(doc, &decode_ctx, &ins.block_name, layer_states, xclip_index)
+            } else {
+                blk_bboxes
+                    .get(&ins.block_name)
+                    .or_else(|| {
+                        blk_bboxes
+                            .iter()
+                            .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
+                    })
+                    .copied()
+            };
             transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
@@ -2251,7 +2317,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 cos_a,
                 sin_a,
                 do_rot,
-                false,
+                top_off,
             )
         }
         _ => {
@@ -2813,7 +2879,7 @@ pub enum ExactInsertBbox {
 
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 /// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
-/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
+/// (`block_child_shown`); [`top_level_insert_off`] for a top-level `INSERT`.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,

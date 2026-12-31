@@ -47,6 +47,19 @@ fn add_mark(doc: &mut CadDocument, edit: &str, delta: f64) {
     }
 }
 
+/// Pads `MARK` past the 2048 leaves the exact INSERT walk measures, so its bounds come from the
+/// block bounds instead. Every pad line is on layer `"0"`, reaching y = 100 like the hidden line.
+fn pad_mark(doc: &mut CadDocument) {
+    let mark = doc.block_records.get("MARK").unwrap().handle;
+    for i in 0..2048u32 {
+        let x = f64::from(i) / 64.;
+        let mut line = Line::from_coords(x, 0., 0., x, 100., 0.);
+        line.common.layer = "0".into();
+        line.common.owner_handle = mark;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+}
+
 fn finish(doc: &mut CadDocument, path: &Path) {
     doc.add_entity(EntityType::Line(Line::from_coords(
         -5000., 0., 0., -4000., 0., 0.,
@@ -58,17 +71,28 @@ fn finish(doc: &mut CadDocument, path: &Path) {
 fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
     let mut doc = new_doc();
     add_mark(&mut doc, edit, delta);
+    if placement.ends_with("large") {
+        pad_mark(&mut doc);
+    }
     let parent = add_block(&mut doc, "PARENT");
     let x = if edit == "move" { delta } else { 0. };
     let mut child = Insert::new("MARK", Vector3::new(x, 0., 0.));
-    child.common.layer = if placement == "frozen" {
-        "FROZEN"
-    } else {
-        "OFF"
+    child.common.layer = match placement {
+        "frozen" => "FROZEN",
+        // At the top level layer "0" is a real layer, not one inherited from an owner.
+        "top-zero" => "0",
+        _ => "OFF",
     }
     .into();
+    if placement == "top-zero" {
+        doc.layers.get_mut("0").unwrap().flags.off = true;
+    }
     child.common.invisible = placement == "invisible";
-    if matches!(placement, "top" | "mixed") {
+    if placement == "top-grid" {
+        // 25 coincident cells: more than the exact INSERT walk measures, the same bounds as one.
+        (child.row_count, child.column_count) = (5, 5);
+    }
+    if placement.starts_with("top") || placement == "mixed" {
         doc.add_entity(EntityType::Insert(child)).unwrap();
         if placement == "mixed" {
             let mut other = Insert::new("MARK", Vector3::new(2000., 0., 0.));
@@ -79,7 +103,7 @@ fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
         // Keep the outer bounds fixed so only the nested fingerprint can detect the edit.
         // `only` leaves the OFF child as the parent's sole content, so its bounds come
         // entirely from what the OFF child shows.
-        if placement != "only" {
+        if !placement.starts_with("only") {
             let mut span = Line::from_coords(-100., -100., 0., 500., 500., 0.);
             span.common.owner_handle = parent;
             span.common.layer = "ON".into();
@@ -147,10 +171,11 @@ fn diff_expands_off_references_but_hides_inherited_leaves() {
 }
 
 /// The bounds of an OFF reference, and of a parent holding nothing but one, cover the children
-/// it shows on other layers and none of the layer-"0" children that inherit OFF.
+/// it shows on other layers and none of the layer-"0" children that inherit OFF, also when the
+/// reference is too large to walk exactly (a MINSERT grid, a block of more than 2048 objects).
 #[test]
 fn off_reference_bounds_cover_only_what_it_shows() {
-    for placement in ["top", "only"] {
+    for placement in ["top", "only", "top-grid", "top-large", "only-large", "top-zero"] {
         let tmp = hermetic_tempdir();
         let a = tmp.path().join("old.dxf");
         let b = tmp.path().join("new.dxf");
