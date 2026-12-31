@@ -1,1 +1,6 @@
-{"homepage":"https://maiyulaocad.com","identifier":"daugf2527-maiyulao-cad","name":"Maiyulao CAD","repository":"https://github.com/daugf2527/maiyulao-cad","version":"14.0.0"}
+{
+  "homepage": "https://github.com/maiyulao-collective/maiyulao-cad",
+  "identifier": "daugf2527-maiyulao-cad",
+  "name": "Maiyulao CAD (卖鱼佬看图王)",
+  "version": "14.0.0"
+}

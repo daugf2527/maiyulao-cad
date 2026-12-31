@@ -25,6 +25,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "ci"))
 import sync_versions  # single source of truth for SemVer parsing/precedence
 
 REPO = "daugf2527/maiyulao-cad"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+# The owner manifest `lhm plugin claim/update` publishes is the single source of
+# the LobeHub listing identifier; the probe below reads the same listing back.
+LHM_MANIFEST = REPO_ROOT / "lhm.plugin.json"
+LOBEHUB_PLUGIN_API = "https://market.lobehub.com/api/v1/plugins/{}"
 UA = {"User-Agent": "maiyulao-cad-channel-watchdog/1.0"}
 
 
@@ -152,6 +157,30 @@ def probe_winget():
         raise
 
 
+def lobehub_identifier(manifest=LHM_MANIFEST):
+    return json.loads(Path(manifest).read_text(encoding="utf-8"))["identifier"]
+
+
+def probe_lobehub(identifier=None, get_json=None):
+    """Latest version of the LobeHub listing bound to lhm.plugin.json.
+
+    Reads the marketplace's structured plugin API rather than scraping the
+    listing page (the page carries no structured version, so the old scrape
+    always reported "?" and never flagged the 9.0.0 lag). A response for a
+    different identifier is a binding error, never a version.
+    """
+    identifier = identifier or lobehub_identifier()
+    try:
+        d = (get_json or fetch_json)(LOBEHUB_PLUGIN_API.format(identifier))
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None  # identifier not listed (or delisted)
+        raise
+    if d.get("identifier") != identifier:
+        raise ValueError(f"LobeHub returned {d.get('identifier')!r} for {identifier!r}")
+    return norm(d.get("version"))
+
+
 def probe_page_version(url):
     """Best-effort: first x.y.z near the product name on a directory page."""
     _, body = fetch(url)
@@ -171,7 +200,7 @@ CHANNELS = [
     ("winget", probe_winget, "等 PR #508056 合并，之后 winget-releaser 自动"),
     ("Homebrew tap", probe_homebrew, "tap 定时同步 workflow（PR-B）"),
     ("MCP Registry", probe_mcp_registry, "release 后自动发布（PR-A），勿手动跑旧 server.json"),
-    ("LobeHub", lambda: probe_page_version("https://lobehub.com/mcp/daugf2527-maiyulao-cad"), "站内 refresh/重新提交"),
+    ("LobeHub", probe_lobehub, "owner 认领后按 lhm.plugin.json 发版：lhm plugin claim <identifier> && lhm plugin update --dir ."),
     ("mcprush", lambda: probe_page_version("https://mcprush.com/daugf2527/cad-dwg-dxf-viewer-bom-audit-maiyulao-cad-mcp"), "站内 rescan"),
 ]
 

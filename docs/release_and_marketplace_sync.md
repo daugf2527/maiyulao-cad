@@ -69,6 +69,10 @@
      3. 运行 `gh workflow run mcp-registry.yml`（通过 GitHub OIDC 免密发布到 Official MCP Registry）。
 3. **GitHub Copilot / VS Code MCP Gallery**
    - **机制**：首次通过 `partnerships@github.com` 人工审核收录后，后续新版本会**自动从 Official MCP Registry 同步**，无需重复发邮件。
+4. **LobeHub MCP Marketplace（`lobehub.com/mcp/daugf2527-maiyulao-cad`）**
+   - **绑定**：根目录 `lhm.plugin.json` 是 owner 清单，`identifier` 固定为现有上架标识 `daugf2527-maiyulao-cad`（README 徽章与 `channel_version_watch.py` 探针同源读取）。仓库迁到 `maiyulao-collective` 后也**不能**改标识：LobeHub 更新必须精确匹配原标识，改名会新开一条重复上架而旧条目继续停在 9.0.0。`version` 属 Tier-A，随 `sync_versions.py --bump` 自动同步。
+   - **发布链**（owner 本人，需浏览器，Node.js ≥ 22）：`npx -y @lobehub/market-cli login` → `github connect`（组织仓库需先在 GitHub 组织设置里批准 LobeHub OAuth App）→ 首次 `plugin claim daugf2527-maiyulao-cad`（按上架时记录的仓库校验 push 权限，旧地址已 301 到新组织）→ 每次发版在仓库根目录 `plugin update --dir .`。
+   - **验证**：`python3 scripts/channel_version_watch.py --tag vX.Y.Z` 读取 `https://market.lobehub.com/api/v1/plugins/daugf2527-maiyulao-cad` 的结构化 `version`（返回标识不一致即判探针失败），落后即报 ⚠️ 过期。
 
 ### 3. 人工后台更新渠道（仅在功能/卖点/大版本变更时操作）
 

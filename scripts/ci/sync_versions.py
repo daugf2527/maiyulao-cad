@@ -24,6 +24,7 @@ Tier A (Source & Plugin Manifests — MUST all equal `rust/cadpeek_rs/Cargo.toml
   20. .claude-plugin/marketplace.json (`plugins[0].version`)
   21. .codex-plugin/plugin.json
   22. .cursor-plugin/plugin.json
+  23. lhm.plugin.json (LobeHub Marketplace owner manifest)
 
 Tier B (Published Release Binary Installers & Pinned SHA-256 Checksums):
   1. Formula/maiyulao-cad.rb

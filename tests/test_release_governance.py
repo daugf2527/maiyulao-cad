@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -263,3 +264,102 @@ def test_main_tag_equals_whitespace_and_missing_value() -> None:
 
     assert cvw.main(["--tag= v13.5.0"], channels=_channels(npm="13.5.0"), github_latest=github_must_not_be_called) == 0
     assert cvw.main(["--tag"], channels=_channels(npm="13.5.0"), github_latest=github_must_not_be_called) == 2
+
+
+# --- LobeHub Marketplace binding (lhm.plugin.json, PR #1449) ---------------------------------------------
+
+LHM = "lhm.plugin.json"
+# Fields `lhm plugin publish/update` accept; anything else is silently stripped by the server.
+LHM_SCHEMA_FIELDS = {
+    "identifier", "name", "version", "artifacts", "author", "authorUrl", "category", "cloudEndpoint",
+    "deploymentOptions", "description", "homepage", "icon", "localizations", "prompts", "resources", "tags", "tools",
+}
+
+
+def _lhm(root: Path = REPO_ROOT) -> dict:
+    return json.loads((root / LHM).read_text(encoding="utf-8"))
+
+
+def test_lhm_manifest_is_a_valid_owner_declaration() -> None:
+    m = _lhm()
+    for key in ("identifier", "name", "version"):
+        assert isinstance(m.get(key), str) and m[key].strip(), key
+    assert re.fullmatch(r"[\da-z][\d_a-z-]*", m["identifier"])
+    stripped = set(m) - LHM_SCHEMA_FIELDS
+    assert not stripped, f"fields LobeHub silently drops (dead config): {sorted(stripped)}"
+    assert m["homepage"].startswith("https://github.com/") and m["homepage"].endswith("/maiyulao-cad")
+
+
+def test_lhm_identifier_is_the_live_listing_the_readme_badge_and_watchdog_point_at() -> None:
+    # Update requires the exact existing identifier: re-deriving it from the new org
+    # (maiyulao-collective-...) would fork a second listing instead of refreshing 9.0.0.
+    ident = _lhm()["identifier"]
+    badge = set(re.findall(r"lobehub\.com/(?:badge/)?mcp/([\w-]+)", (REPO_ROOT / "README.md").read_text(encoding="utf-8")))
+    assert badge == {ident}
+    assert cvw.lobehub_identifier() == ident
+    assert cvw.LOBEHUB_PLUGIN_API.format(ident) == f"https://market.lobehub.com/api/v1/plugins/{ident}"
+
+
+def test_lhm_manifest_is_tier_a_and_tracks_the_canonical_version() -> None:
+    assert LHM in sv.JSON_TOP_VERSION_MANIFESTS
+    assert _lhm()["version"] == _cargo_version(REPO_ROOT)
+
+
+def test_bump_rewrites_lhm_version_but_keeps_the_listing_identifier(sandbox: Path) -> None:
+    before = _lhm(sandbox)
+    expected = sv.next_semver(_cargo_version(sandbox), "patch")
+    res = _bump(sandbox, "patch")
+    assert res.returncode == 0, res.stderr
+    after = _lhm(sandbox)
+    assert after["version"] == expected
+    assert {k: v for k, v in after.items() if k != "version"} == {k: v for k, v in before.items() if k != "version"}
+
+
+def test_check_rejects_a_lagging_lhm_manifest(sandbox: Path) -> None:
+    m = _lhm(sandbox)
+    m["version"] = "9.0.0"
+    (sandbox / LHM).write_text(json.dumps(m, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, str(sandbox / "scripts/ci/sync_versions.py"), "--check"],
+        cwd=sandbox, capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 1
+    assert "Tier-A mismatch: lhm.plugin.json has '9.0.0'" in res.stderr
+
+
+def _lobehub_api(payload_or_exc, seen: list[str]):
+    def get_json(url: str):
+        seen.append(url)
+        if isinstance(payload_or_exc, Exception):
+            raise payload_or_exc
+        return payload_or_exc
+
+    return get_json
+
+
+def test_lobehub_probe_reads_the_bound_listing_and_flags_the_9_0_0_lag() -> None:
+    ident = cvw.lobehub_identifier()
+    seen: list[str] = []
+    v = cvw.probe_lobehub(get_json=_lobehub_api({"identifier": ident, "version": "9.0.0", "isClaimed": False}, seen))
+    assert seen == [f"https://market.lobehub.com/api/v1/plugins/{ident}"]
+    assert v == "9.0.0"
+    assert cvw.classify(v, _lhm()["version"]) == "stale"
+    assert cvw.classify(cvw.probe_lobehub(get_json=_lobehub_api({"identifier": ident, "version": _lhm()["version"]}, [])), _lhm()["version"]) == "ok"
+
+
+def test_lobehub_probe_missing_listing_and_binding_mismatch() -> None:
+    import urllib.error
+
+    gone = urllib.error.HTTPError("u", 404, "Not Found", None, None)
+    assert cvw.probe_lobehub("daugf2527-maiyulao-cad", _lobehub_api(gone, [])) is None
+    with pytest.raises(ValueError, match="maiyulao-collective-maiyulao-cad"):
+        cvw.probe_lobehub("daugf2527-maiyulao-cad", _lobehub_api({"identifier": "maiyulao-collective-maiyulao-cad", "version": "14.0.0"}, []))
+    boom = urllib.error.HTTPError("u", 503, "Unavailable", None, None)
+    with pytest.raises(urllib.error.HTTPError):
+        cvw.probe_lobehub("daugf2527-maiyulao-cad", _lobehub_api(boom, []))
+
+
+def test_watchdog_lobehub_channel_uses_the_structured_probe_not_a_page_scrape() -> None:
+    (entry,) = [c for c in cvw.CHANNELS if c[0] == "LobeHub"]
+    assert entry[1] is cvw.probe_lobehub
+    assert "lhm plugin claim" in entry[2] and "lhm plugin update" in entry[2]
