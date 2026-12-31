@@ -5,6 +5,8 @@
 //! zero duplicated CAD entity walkers, automatically inheriting `SORTENTSTABLE` draw order,
 //! XREF, XCLIP, non-rectangular VPCLIP, complex linetypes, `explode()`, and SHX font styles.
 
+mod wipeout;
+
 use crate::render::{
     clamp_wide_stroke_mul, load_cached_doc, load_font, resolve_linetype_dash_vector,
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
@@ -847,12 +849,12 @@ pub(crate) fn export_labels_from_scene_opts(
     }
 
     let clipper = LabelClipper::new(&vp, &ir.clips);
-    let mut raw_items: Vec<PixelLabelItem> = Vec::with_capacity(ir.visible_texts);
+    let mut raw_items = wipeout::DrawnLabels::new(ir);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
     let flush_group = |pending: Option<(u32, PendingGroup)>,
                        measurer: &LabelMeasurer<'_>,
-                       out: &mut Vec<PixelLabelItem>| {
+                       out: &mut wipeout::DrawnLabels| {
         if let Some((_, g)) = pending {
             if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
                 if let Some(item) = measurer.build_item(
@@ -868,13 +870,18 @@ pub(crate) fn export_labels_from_scene_opts(
                     },
                     &clipper,
                 ) {
-                    out.push(item);
+                    out.push(item, g.clip_id);
                 }
             }
         }
     };
 
     for prim in &ir.primitives {
+        if let RichPrimitive::WipeoutMask { polygon, clip_id, .. } = prim {
+            flush_group(active_group.take(), &measurer, &mut raw_items);
+            raw_items.mask(polygon, *clip_id, &vp);
+            continue;
+        }
         let RichPrimitive::PositionedText(pt_data) = prim else {
             continue;
         };
@@ -945,10 +952,11 @@ pub(crate) fn export_labels_from_scene_opts(
             },
             &clipper,
         ) {
-            raw_items.push(item);
+            raw_items.push(item, *clip_id);
         }
     }
     flush_group(active_group.take(), &measurer, &mut raw_items);
+    let raw_items = raw_items.visible();
 
     // Deduplicate identical overlapping labels (within 0.5 px)
     let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());

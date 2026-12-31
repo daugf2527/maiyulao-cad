@@ -1481,7 +1481,9 @@ fn collect_prepared_xref_insert_boxes(
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
-        EntityType::Text(_)
+        // Label-only exports still need the masks in draw order.
+        EntityType::Wipeout(_)
+            | EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
             | EntityType::Dimension(_)
