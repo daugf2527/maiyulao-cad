@@ -1234,13 +1234,43 @@ fn suggest_gauge(category: &str, tol_width: Option<f64>, is_hole: Option<bool>) 
     }
 }
 
+/// A GD&T frame candidate before it is bound to a feature.
+struct RawGdt {
+    handle: String,
+    layer: String,
+    /// Reported anchor (`points[0]`, the insertion point for a `TOLERANCE`).
+    anchor: [f64; 2],
+    /// Scene extent of the annotation, grown to include `anchor`. A leader may attach to any
+    /// edge of a feature control frame, so binding measures to this box, not to the anchor.
+    footprint: [f64; 4],
+    raw_text: String,
+    rows: Vec<GdtRow>,
+}
+
+/// The scene extent of a PMI annotation grown to include its anchor, or the anchor alone when
+/// the extent is not a finite, ordered box.
+fn annotation_footprint(bbox: [f64; 4], anchor: [f64; 2]) -> [f64; 4] {
+    let [x0, y0, x1, y1] = bbox;
+    if !(bbox.iter().all(|v| v.is_finite()) && x0 <= x1 && y0 <= y1) {
+        return [anchor[0], anchor[1], anchor[0], anchor[1]];
+    }
+    [x0.min(anchor[0]), y0.min(anchor[1]), x1.max(anchor[0]), y1.max(anchor[1])]
+}
+
+/// Euclidean gap from `p` to the closed box `r`; zero on or inside it.
+fn point_rect_gap(p: [f64; 2], r: [f64; 4]) -> f64 {
+    let dx = (r[0] - p[0]).max(p[0] - r[2]).max(0.0);
+    let dy = (r[1] - p[1]).max(p[1] - r[3]).max(0.0);
+    dx.hypot(dy)
+}
+
 #[derive(Default)]
 struct McadLayoutSpace {
     source_layout: Option<String>,
     geom_meta: Vec<(&'static str, String, [f64; 2])>,
     geom_nodes: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     leaders: Vec<([f64; 2], [f64; 2])>,
-    raw_gdt: Vec<(String, String, [f64; 2], String, Vec<GdtRow>)>,
+    raw_gdt: Vec<RawGdt>,
     text_items: Vec<(String, [f64; 2], String, bool, bool)>,
     stroke_segs: Vec<McadStrokeSeg>,
     extracted_dims: Vec<ExtractedDimInfo>,
@@ -1287,6 +1317,7 @@ fn collect_mcad_space_from_scene(
             0.5 * (ent.bbox[0] + ent.bbox[2]),
             0.5 * (ent.bbox[1] + ent.bbox[3]),
         ]);
+        let footprint = annotation_footprint(ent.bbox, anchor_xy);
 
         if ent.representation == Representation::Tolerance || ent.etype == "TOLERANCE" {
             if skip_viewport_pmi && in_viewport {
@@ -1300,13 +1331,14 @@ fn collect_mcad_space_from_scene(
             let norm_tol = normalize_gdt_diameter_signs(raw_str);
             let rows = parse_gdt_tolerance_text(&norm_tol);
             if !rows.is_empty() {
-                space.raw_gdt.push((
-                    ent.handle_hex.clone(),
-                    ent.layer.clone(),
-                    anchor_xy,
-                    raw_str.to_string(),
+                space.raw_gdt.push(RawGdt {
+                    handle: ent.handle_hex.clone(),
+                    layer: ent.layer.clone(),
+                    anchor: anchor_xy,
+                    footprint,
+                    raw_text: raw_str.to_string(),
                     rows,
-                ));
+                });
             }
             continue;
         }
@@ -1326,13 +1358,14 @@ fn collect_mcad_space_from_scene(
                 let norm_raw = normalize_gdt_diameter_signs(gdt_src);
                 let rows = parse_gdt_tolerance_text(&norm_raw);
                 if !rows.is_empty() {
-                    space.raw_gdt.push((
-                        ent.handle_hex.clone(),
-                        ent.layer.clone(),
-                        anchor_xy,
-                        gdt_src.to_string(),
+                    space.raw_gdt.push(RawGdt {
+                        handle: ent.handle_hex.clone(),
+                        layer: ent.layer.clone(),
+                        anchor: anchor_xy,
+                        footprint,
+                        raw_text: gdt_src.to_string(),
                         rows,
-                    ));
+                    });
                 }
             }
             if !display_txt.is_empty() {
@@ -1558,13 +1591,14 @@ fn collect_mcad_space_from_scene(
                     let norm_txt = normalize_gdt_diameter_signs(txt);
                     let rows = parse_gdt_tolerance_text(&norm_txt);
                     if !rows.is_empty() {
-                        space.raw_gdt.push((
-                            ent.handle_hex.clone(),
-                            ent.layer.clone(),
-                            anchor_xy,
-                            txt.to_string(),
+                        space.raw_gdt.push(RawGdt {
+                            handle: ent.handle_hex.clone(),
+                            layer: ent.layer.clone(),
+                            anchor: anchor_xy,
+                            footprint,
+                            raw_text: txt.to_string(),
                             rows,
-                        ));
+                        });
                     }
                     space
                         .text_items
@@ -1581,13 +1615,14 @@ fn collect_mcad_space_from_scene(
                     let norm_raw = normalize_gdt_diameter_signs(gdt_src);
                     let rows = parse_gdt_tolerance_text(&norm_raw);
                     if !rows.is_empty() {
-                        space.raw_gdt.push((
-                            ent.handle_hex.clone(),
-                            ent.layer.clone(),
-                            anchor_xy,
-                            gdt_src.to_string(),
+                        space.raw_gdt.push(RawGdt {
+                            handle: ent.handle_hex.clone(),
+                            layer: ent.layer.clone(),
+                            anchor: anchor_xy,
+                            footprint,
+                            raw_text: gdt_src.to_string(),
                             rows,
-                        ));
+                        });
                     }
                 }
                 if !display_txt.is_empty() {
@@ -1816,18 +1851,22 @@ fn extract_pmi_from_scene_with_harvester(
     for mut space in spaces {
         let src_lay = space.source_layout.clone();
         let geom_tree = RTree::bulk_load(space.geom_nodes);
-        for (handle, layer, xy, raw_text, rows) in space.raw_gdt {
-            // If a Leader's tail is close to the FCF, bind from the Leader's arrow tip; else from FCF xy
+        for gdt in space.raw_gdt {
+            let RawGdt { handle, layer, anchor: xy, footprint, raw_text, rows } = gdt;
+            // Bind from the arrow tip of the leader whose tail is nearest the frame outline (any
+            // edge, not only the insertion point); ties go to the tail nearest the anchor. Else
+            // bind from the FCF anchor. The footprint contains the anchor, so a leader that
+            // reached the anchor within `leader_bind_r` still reaches the frame.
             let query_pt = space
                 .leaders
                 .iter()
-                .min_by(|a, b| {
-                    let da = (a.1[0] - xy[0]).hypot(a.1[1] - xy[1]);
-                    let db = (b.1[0] - xy[0]).hypot(b.1[1] - xy[1]);
-                    da.total_cmp(&db)
+                .map(|l| {
+                    let to_anchor = (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]);
+                    (point_rect_gap(l.1, footprint), to_anchor, l)
                 })
-                .filter(|l| (l.1[0] - xy[0]).hypot(l.1[1] - xy[1]) <= leader_bind_r)
-                .map(|l| l.0)
+                .filter(|(gap, _, _)| *gap <= leader_bind_r)
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
+                .map(|(_, _, l)| l.0)
                 .unwrap_or(xy);
 
             let env = AABB::from_corners(
@@ -2736,6 +2775,76 @@ mod tests {
         assert_eq!(pmi.thread_count, 1);
         assert_eq!(pmi.chamfer_count, 2);
         assert_eq!(pmi.roughness_count, 1);
+    }
+
+    /// One `TOLERANCE` at the origin plus leaders `(tip, tail)` and features (layer, circle
+    /// centre); returns the layer of the feature the frame binds to.
+    fn bound_gdt_layer(
+        direction: Vector3,
+        leaders: &[([f64; 2], [f64; 2])],
+        features: &[(&str, [f64; 2])],
+    ) -> Option<String> {
+        let mut doc = CadDocument::new();
+        doc.header.dim_text_height = 2.5;
+        doc.header.dim_scale = 1.0;
+        let mut tol = Tolerance::new();
+        tol.insertion_point = Vector3::new(0.0, 0.0, 0.0);
+        tol.direction = direction;
+        tol.text = r"{\Fgdt;j}%%v{\Fgdt;n}0.05%%vA%%vB%%vC".to_string();
+        doc.add_entity(EntityType::Tolerance(tol)).unwrap();
+        for &(tip, tail) in leaders {
+            let mut ld = Leader::new();
+            ld.vertices =
+                vec![Vector3::new(tip[0], tip[1], 0.0), Vector3::new(tail[0], tail[1], 0.0)];
+            doc.add_entity(EntityType::Leader(ld)).unwrap();
+        }
+        for &(layer, c) in features {
+            let mut circle = Circle::from_coords(c[0], c[1], 0.0, 2.0);
+            circle.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Circle(circle)).unwrap();
+        }
+        // Fix the median text height (2.5) so the bind radius is 37.5 in every case.
+        doc.add_entity(EntityType::Text(
+            Text::with_value("NOTE".to_string(), Vector3::new(0.0, -45.0, 0.0)).with_height(2.5),
+        ))
+        .unwrap();
+        let pmi = extract_pmi_from_doc(&doc, "fcf.dxf", "Model", false).unwrap();
+        assert_eq!(pmi.gdt_count, 1);
+        // The reported anchor stays the insertion point.
+        assert_eq!(pmi.gdt_frames[0].xy, [0.0, 0.0]);
+        pmi.gdt_frames[0].bound_feature_layer.clone()
+    }
+
+    #[test]
+    fn gdt_frame_binds_the_leader_on_its_far_edge_over_a_stray_tail_near_its_anchor() {
+        // The frame spans about 27.2 units along its direction. Its own leader leaves the far
+        // end (0.3 past it); a stray tail ends 4 units behind the insertion point. Measured from
+        // `points[0]` the stray tail is nearer (4 < 27.5); measured to the frame it is not.
+        let flat = bound_gdt_layer(
+            Vector3::UNIT_X,
+            &[([60.0, -30.0], [27.5, 0.0]), ([-40.0, 30.0], [-4.0, 0.0])],
+            &[("BORE", [60.0, -30.0]), ("STRAY", [-40.0, 30.0])],
+        );
+        assert_eq!(flat.as_deref(), Some("BORE"));
+        // At 90 degrees the far end is +Y, so an axis-aligned anchor shortcut cannot pass this.
+        let turned = bound_gdt_layer(
+            Vector3::UNIT_Y,
+            &[([30.0, 60.0], [0.0, 27.5]), ([-40.0, -30.0], [0.0, -4.0])],
+            &[("BORE", [30.0, 60.0]), ("STRAY", [-40.0, -30.0])],
+        );
+        assert_eq!(turned.as_deref(), Some("BORE"));
+    }
+
+    #[test]
+    fn gdt_frame_ignores_a_leader_beyond_the_bind_radius_of_its_outline() {
+        // Control: the tail is 62.8 past the frame's far edge (radius 37.5), so the frame keeps
+        // binding from its anchor to the nearby feature instead of jumping along the leader.
+        let layer = bound_gdt_layer(
+            Vector3::UNIT_X,
+            &[([150.0, 0.0], [90.0, 0.0])],
+            &[("NEAR", [-8.0, 0.0]), ("FAR", [150.0, 0.0])],
+        );
+        assert_eq!(layer.as_deref(), Some("NEAR"));
     }
 
     #[test]

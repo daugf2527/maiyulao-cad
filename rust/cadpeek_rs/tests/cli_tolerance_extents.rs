@@ -34,6 +34,24 @@ fn drawing(direction: Vector3, text: &str, count: usize) -> tempfile::TempDir {
     dir
 }
 
+/// `inspect` and `render` publish extents rounded outward on a decimal grid of at least two
+/// decimals (`BBoxDict::from_bounds`): a published edge never cuts into the exact edge and lies
+/// at most one such step outside it. Re-publishing is a fixed point, so two reports of one edge
+/// agree within the same step.
+const PUBLISHED_STEP: f64 = 0.01;
+
+fn assert_published_max(published: &Value, exact: f64) {
+    let published = published.as_f64().unwrap();
+    let outward = published - exact;
+    assert!((0.0..=PUBLISHED_STEP).contains(&outward), "{published} vs exact {exact}");
+}
+
+fn assert_published_min(published: &Value, exact: f64) {
+    let published = published.as_f64().unwrap();
+    let outward = exact - published;
+    assert!((0.0..=PUBLISHED_STEP).contains(&outward), "{published} vs exact {exact}");
+}
+
 #[test]
 fn auto_fit_includes_the_last_datum_of_each_aligned_frame() {
     let dir = drawing(Vector3::UNIT_X, r"{\Fgdt;j}%%v{\Fgdt;n}0.05%%vA%%vB%%vC", 4);
@@ -60,12 +78,16 @@ fn auto_fit_includes_the_last_datum_of_each_aligned_frame() {
     let bbox = &inspect["inspect"]["bbox"];
     let query = cli(root, &["query", "frames.dxf", "--type", "TOLERANCE"]);
     let frame = &query["entities"][0]["bbox"];
-    assert!(frame[2].as_f64().unwrap() > 20.0);
-    assert_eq!(bbox["xmax"], render["bbox"][2]);
+    let right = frame[2].as_f64().unwrap();
+    assert!(right > 20.0);
+    // Both reports contain the exact right edge of the frame and round it outward by at most
+    // one grid step, so they also agree with each other within that step.
+    assert_published_max(&bbox["xmax"], right);
+    assert_published_max(&render["bbox"][2], right);
+    let agree = bbox["xmax"].as_f64().unwrap() - render["bbox"][2].as_f64().unwrap();
+    assert!(agree.abs() <= PUBLISHED_STEP, "inspect and render disagree by {agree}");
     assert!(bbox["ymin"].as_f64().unwrap() < 0.0);
     assert!(bbox["ymax"].as_f64().unwrap() > 60.0);
-    let right = frame[2].as_f64().unwrap();
-    assert!((bbox["xmax"].as_f64().unwrap() - right).abs() < 0.01);
 }
 
 #[test]
@@ -74,10 +96,8 @@ fn rotated_continuation_row_extends_to_the_right_of_the_anchor() {
     let query = cli(dir.path(), &["query", "frames.dxf", "--type", "TOLERANCE"]);
     let bbox = &query["entities"][0]["bbox"];
     let render = cli(dir.path(), &["render", "frames.dxf", "-o", "turned.png"]);
-    for index in [0, 2] {
-        let x = render["bbox"][index].as_f64().unwrap();
-        assert!((x - bbox[index].as_f64().unwrap()).abs() < 0.01);
-    }
+    assert_published_min(&render["bbox"][0], bbox[0].as_f64().unwrap());
+    assert_published_max(&render["bbox"][2], bbox[2].as_f64().unwrap());
     // At 90 degrees the second row adds a full cell height along +X.
     let half = 2.5 * 1.95 / 2.0;
     assert!((bbox[0].as_f64().unwrap() + half).abs() < 0.01);
