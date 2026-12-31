@@ -303,7 +303,7 @@ fn export_pdf_file(
     let theme_owned = theme.to_string();
     let out = compute(py, "export_pdf", || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            pdf_export::export_pdf(&pdf_export::PdfExportOpts {
+            let opts = pdf_export::PdfExportOpts {
                 path: &path,
                 out_path: &out_path,
                 layout: &layout_owned,
@@ -318,7 +318,9 @@ fn export_pdf_file(
                 stb_layers: stb_layers.as_deref(),
                 shx_dir: None,
                 lines_merge: false,
-            })
+            };
+            // Unedited drawings need the request's host version to identify placed blocks.
+            crate::with_request_layout_snapshot(&path, &layout_owned, || pdf_export::export_pdf(&opts))
         }));
         match res {
             Err(_) => Err("Rust PDF exporter panicked safely inside catch_unwind".to_string()),
