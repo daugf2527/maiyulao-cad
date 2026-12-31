@@ -48,9 +48,14 @@ impl RepLimitHits {
 #[derive(Debug, Clone)]
 pub struct ComplexLinetypeText {
     pub text: String,
+    /// Text origin: the end of the carrying element plus the `X=`/`Y=` offset.
     pub anchor: [f64; 2],
     pub height: f64,
     pub rotation_rad: f64,
+    /// Horizontal alignment of `anchor` within the run (`0` = left/start, `1` = right/end).
+    pub align_x: f32,
+    /// Vertical alignment of `anchor` within the run (`0` = baseline, `1` = top).
+    pub align_y: f32,
 }
 
 /// Output of expanding a complex linetype along a polyline.
@@ -75,6 +80,12 @@ pub fn is_complex_linetype(lt: &LineType) -> bool {
 /// honoring `ltscale` (`entity_ltscale * global_ltscale`), `complex.absolute_rotation`,
 /// `complex.upright` (`U=` auto-flip when angle in `(PI/2, 3*PI/2)`), and `complex.offset`
 /// (`[along, perp]`). Caps total emitted repetitions per polyline (`4096`) to prevent DoS.
+///
+/// Embedded text and shapes follow AutoCAD's "Text in Custom Linetypes" semantics: the
+/// descriptor belongs to the element that precedes it, its origin is that element's *end*
+/// (`A,.5,-.2,["GAS",…,X=-.1],-.25` puts the origin at `0.5 + 0.2 - 0.1 = 0.6`), and text is
+/// laid out from its lower-left baseline corner. A mark whose origin lies past the end of the
+/// path is not drawn, so it never overhangs the last segment.
 pub fn expand_complex_linetype(
     pts: &[[f64; 2]],
     closed: bool,
@@ -153,8 +164,26 @@ pub fn expand_complex_linetype(
                 break 'outer;
             }
 
+            let seg_len = if elem.length.is_finite() {
+                elem.length * eff_scale
+            } else {
+                0.0
+            };
+            // Dots and other sub-threshold elements do not advance the cursor.
+            let advance = if seg_len.abs() > DOT_THRESHOLD {
+                seg_len.abs()
+            } else {
+                0.0
+            };
+
             if let Some(cx) = &elem.complex {
-                if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
+                let origin_s = cursor + advance;
+                let sample = if origin_s <= total_len + 1e-9 {
+                    sample_along_path(&path, &cum_len, origin_s)
+                } else {
+                    None
+                };
+                if let Some((pos, tangent)) = sample {
                     let raw_rot = if cx.absolute_rotation {
                         cx.rotation
                     } else {
@@ -165,8 +194,13 @@ pub fn expand_complex_linetype(
                     } else {
                         0.0
                     });
+                    // `U=` turns the text half a revolution about the middle of its box, so it
+                    // reads upright yet still fills the same gap: the opposite corner (right/top)
+                    // takes the origin instead of the baseline start.
+                    let mut flipped = false;
                     if cx.upright && rot.abs() > FRAC_PI_2 + 1e-9 {
                         rot = if rot > 0.0 { rot - PI } else { rot + PI };
+                        flipped = true;
                     }
 
                     let (sin_t, cos_t) = tangent.sin_cos();
@@ -199,6 +233,8 @@ pub fn expand_complex_linetype(
                                     anchor,
                                     height: elem_height,
                                     rotation_rad: rot,
+                                    align_x: if flipped { 1.0 } else { 0.0 },
+                                    align_y: if flipped { 1.0 } else { 0.0 },
                                 });
                             }
                         }
@@ -242,12 +278,6 @@ pub fn expand_complex_linetype(
                     }
                 }
             }
-
-            let seg_len = if elem.length.is_finite() {
-                elem.length * eff_scale
-            } else {
-                0.0
-            };
 
             if seg_len > DOT_THRESHOLD {
                 let end_s = (cursor + seg_len).min(total_len);
@@ -462,23 +492,26 @@ mod tests {
         let out = expand_complex_linetype(&pts, false, &lt, 1.0, None);
 
         assert_eq!(out.dashes.len(), 3);
-        // Texts at cursor=2.0 and cursor=6.0 (cursor=10.0 is exact endpoint -> skipped to avoid overhang)
+        // The text rides on the 0.5 gap, so its origin is that gap's end: s=2.5 and s=6.5.
+        // The third cycle's gap starts at the path end (s=10.0), so it draws no text.
         assert_eq!(out.texts.len(), 2);
         assert_eq!(out.texts[0].text, "GAS");
-        // First dash [0..2], complex at cursor=2.0 on horizontal segment with perp=-0.2 -> (2.0, -0.2)
-        assert!((out.texts[0].anchor[0] - 2.0).abs() < 1e-6);
+        // First gap [2..2.5] on the horizontal segment with perp=-0.2 -> (2.5, -0.2)
+        assert!((out.texts[0].anchor[0] - 2.5).abs() < 1e-6);
         assert!((out.texts[0].anchor[1] - (-0.2)).abs() < 1e-6);
         assert!((out.texts[0].rotation_rad - 0.0).abs() < 1e-6);
         assert!((out.texts[0].height - 0.4).abs() < 1e-6);
+        assert_eq!((out.texts[0].align_x, out.texts[0].align_y), (0.0, 0.0));
 
         // Second pattern dash spans [4..6], crossing corner (5,0)!
         assert!(out.dashes[1].len() == 3);
         assert!((out.dashes[1][1][0] - 5.0).abs() < 1e-6);
         assert!((out.dashes[1][1][1] - 0.0).abs() < 1e-6);
 
-        // Second text at cursor=6.0 on vertical segment (5, 1), tangent=+PI/2, perp=-0.2 => x=5.2, y=1.0
+        // Second text at s=6.5 on the vertical segment (5, 1.5), tangent=+PI/2, perp=-0.2
+        // => x=5.2, y=1.5
         assert!((out.texts[1].anchor[0] - 5.2).abs() < 1e-6);
-        assert!((out.texts[1].anchor[1] - 1.0).abs() < 1e-6);
+        assert!((out.texts[1].anchor[1] - 1.5).abs() < 1e-6);
         assert!((out.texts[1].rotation_rad - FRAC_PI_2).abs() < 1e-6);
     }
 
@@ -563,6 +596,127 @@ mod tests {
         assert!(closed.shape_strokes.is_empty());
     }
 
+    /// `A,.5,<gap1>,["GAS",STANDARD,S=.1,U=<upright>,X=<x>,Y=-.05],<gap2>` as AutoCAD writes it:
+    /// the descriptor sits on the gap that precedes it.
+    fn autocad_gas_linetype(gap1: f64, x: f64, gap2: f64, upright: bool) -> LineType {
+        let mut lt = LineType::new("GAS_LINE");
+        lt.add_element(LineTypeElement::dash(0.5));
+        let mut gap = LineTypeElement::space(gap1);
+        gap.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Text {
+                text: "GAS".to_string(),
+            },
+            scale: 0.1,
+            upright,
+            offset: [x, -0.05],
+            ..LineTypeComplexData::default()
+        });
+        lt.add_element(gap);
+        lt.add_element(LineTypeElement::space(gap2));
+        lt.pattern_length = 0.5 + gap1 + gap2;
+        lt
+    }
+
+    fn anchors(out: &ComplexLinetypeOutput) -> Vec<[f64; 2]> {
+        out.texts.iter().map(|t| t.anchor).collect()
+    }
+
+    fn assert_close(actual: [f64; 2], expected: [f64; 2]) {
+        assert!(
+            (actual[0] - expected[0]).abs() < 1e-9 && (actual[1] - expected[1]).abs() < 1e-9,
+            "{actual:?} != {expected:?}"
+        );
+    }
+
+    #[test]
+    fn text_origin_is_the_end_of_its_carrying_gap_and_the_baseline_start() {
+        let lt = autocad_gas_linetype(0.2, -0.1, 0.25, false);
+        let out = expand_complex_linetype(&[[0.0, 0.0], [4.75, 0.0]], false, &lt, 1.0, None);
+        assert_eq!(out.texts.len(), 5);
+        for (i, text) in out.texts.iter().enumerate() {
+            // 0.5 + 0.2 - 0.1: the text starts inside the 0.5..0.95 gap, clear of the dash.
+            assert_close(text.anchor, [0.6 + 0.95 * i as f64, -0.05]);
+            assert_eq!((text.align_x, text.align_y), (0.0, 0.0));
+        }
+
+        // The Autodesk reference pair: `-.2,[X=-.1],-.2` and `-.1,[X=0],-.3` draw the same text.
+        let shifted = autocad_gas_linetype(0.1, 0.0, 0.3, false);
+        let pts = [[0.0, 0.0], [3.0, 4.0], [9.0, 4.0]];
+        let reference = autocad_gas_linetype(0.2, -0.1, 0.2, false);
+        let a = expand_complex_linetype(&pts, false, &reference, 1.0, None);
+        let b = expand_complex_linetype(&pts, false, &shifted, 1.0, None);
+        assert_eq!(a.texts.len(), b.texts.len());
+        for (pa, pb) in anchors(&a).into_iter().zip(anchors(&b)) {
+            assert_close(pa, pb);
+        }
+
+        // LTSCALE scales the gap and the offsets alike.
+        let scaled = expand_complex_linetype(&[[0.0, 0.0], [9.5, 0.0]], false, &lt, 2.0, None);
+        assert_close(scaled.texts[0].anchor, [1.2, -0.1]);
+        assert!((scaled.texts[0].height - 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn upright_text_turns_about_its_box_and_keeps_its_gap() {
+        // Drawn right to left, the line's tangent is PI.
+        let pts = [[4.75, 0.0], [0.0, 0.0]];
+        let upright = autocad_gas_linetype(0.2, -0.1, 0.25, true);
+        let up = expand_complex_linetype(&pts, false, &upright, 1.0, None);
+        // Origin at s=0.6 from the start, i.e. x=4.15; Y=-.05 is the +y side of a reversed line.
+        assert_close(up.texts[0].anchor, [4.15, 0.05]);
+        assert!(up.texts[0].rotation_rad.abs() < 1e-9);
+        // Turned half a revolution, the right/top corner holds the origin, so the box still spans
+        // x <= 4.15 and y in [-0.05, 0.05], the same gap the unturned text fills.
+        assert_eq!((up.texts[0].align_x, up.texts[0].align_y), (1.0, 1.0));
+
+        let free = autocad_gas_linetype(0.2, -0.1, 0.25, false);
+        let raw = expand_complex_linetype(&pts, false, &free, 1.0, None);
+        assert_close(raw.texts[0].anchor, [4.15, 0.05]);
+        assert!((raw.texts[0].rotation_rad.abs() - PI).abs() < 1e-9);
+        assert_eq!((raw.texts[0].align_x, raw.texts[0].align_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn text_whose_origin_falls_past_the_path_end_is_not_drawn() {
+        let lt = autocad_gas_linetype(0.2, -0.1, 0.25, false);
+        // The path stops inside the carrying gap (0.5..0.7): no text to overhang the end.
+        let short = expand_complex_linetype(&[[0.0, 0.0], [0.65, 0.0]], false, &lt, 1.0, None);
+        assert!(short.texts.is_empty());
+        assert_eq!(short.dashes.len(), 1);
+        // Once the gap is complete, the text is drawn.
+        let full = expand_complex_linetype(&[[0.0, 0.0], [0.75, 0.0]], false, &lt, 1.0, None);
+        assert_eq!(full.texts.len(), 1);
+        assert_close(full.texts[0].anchor, [0.6, -0.05]);
+    }
+
+    #[test]
+    fn shape_on_a_gap_matches_the_same_shape_on_a_dot_after_it() {
+        // `A,1,-.5,[ZIG],-.5` and `A,1,-.5,0,[ZIG],-.5`: both put the shape at s=1.5.
+        let mut on_gap = LineType::new("ZIG_GAP");
+        on_gap.add_element(LineTypeElement::dash(1.0));
+        let mut gap = LineTypeElement::space(0.5);
+        gap.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Shape { shape_number: 131 },
+            scale: 0.5,
+            ..LineTypeComplexData::default()
+        });
+        on_gap.add_element(gap);
+        on_gap.add_element(LineTypeElement::space(0.5));
+        on_gap.pattern_length = 2.0;
+
+        let pts = [[0.0, 0.0], [4.0, 0.0]];
+        let a = expand_complex_linetype(&pts, false, &on_gap, 1.0, None);
+        let b = expand_complex_linetype(&pts, false, &make_shape_linetype(131), 1.0, None);
+        assert!(!a.shape_strokes.is_empty());
+        assert_eq!(a.shape_strokes.len(), b.shape_strokes.len());
+        for (sa, sb) in a.shape_strokes.iter().zip(&b.shape_strokes) {
+            assert_eq!(sa.len(), sb.len());
+            for (pa, pb) in sa.iter().zip(sb) {
+                assert_close(*pa, *pb);
+            }
+        }
+    }
+
     #[test]
     fn rep_limit_counts_sources_once_across_pages() {
         let mut hits = RepLimitHits::default();
@@ -582,3 +736,4 @@ mod tests {
         );
     }
 }
+
