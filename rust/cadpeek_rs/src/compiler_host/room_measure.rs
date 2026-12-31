@@ -1,5 +1,6 @@
 //! Expose the CLI's room candidates, including provenance and uncertainty.
-use super::{parse_bbox_opt, parse_string_list};
+use super::parse_string_list;
+use super::region::Region;
 use crate::command_dispatch::{
     execute_measure_rooms, finalize_measure_enrichments, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest,
@@ -18,7 +19,12 @@ struct Options {
     no_rotate: Option<bool>,
     #[serde(alias = "layers")]
     layer: Option<Value>,
-    bbox: Option<Value>,
+    /// `bbox` and `norm` are read by [`Region`], which projects `norm` on the measured layout
+    /// exactly as `measure --rooms --norm` does.
+    #[serde(rename = "bbox")]
+    _bbox: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "norm")]
+    _norm: Option<serde::de::IgnoredAny>,
     unit: Option<String>,
     scale: Option<f64>,
     /// Checked with the other counts by `count_options::page_cursor`, which hands the
@@ -67,7 +73,8 @@ pub(super) fn measure(
             return Err(CadError::invalid_args("rooms expects nonempty layer names"));
         }
     }
-    let bbox = parse_bbox_opt(opts.bbox.as_ref()).map_err(CadError::from)?;
+    let auto_rotate = !opts.no_rotate.unwrap_or(false);
+    let region = Region::parse(path, Some(args), auto_rotate)?;
     let context =
         rule_pack_ctx::extract_mcp_context_arg(&serde_json::json!({"context":opts.context}))?;
     let (file, pack) =
@@ -75,10 +82,12 @@ pub(super) fn measure(
     let (_, scale, unit_from_context) =
         rule_pack_ctx::resolve_measure_priors(flags.unit, flags.scale, &pack);
     crate::with_request_layout_snapshot(path, layout, || {
+        // Project inside the snapshot the rooms are read from, so both see one file version.
+        let bbox = region.measurement(layout)?;
         let body = execute_measure_rooms(&MeasureRoomsRequest {
             file: path,
             layout,
-            auto_rotate: !opts.no_rotate.unwrap_or(false),
+            auto_rotate,
             layers: &layers,
             bbox: bbox.map(Into::into),
             include_vertices: !opts.no_vertices.unwrap_or(false),

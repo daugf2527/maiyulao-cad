@@ -675,6 +675,8 @@ fn cad_eval_norm_rejects_invalid_regions_instead_of_returning_full_totals() {
         ("measure", "[0,0,0,1]"),
         ("audit", "[0,0,1]"),
         ("audit", "[0,0,0.5,1],layout:'all'"),
+        ("measure", "[0,0,0,1],rooms:true"),
+        ("measure", "[0,0,1.1,1],rooms:true"),
         ("query", "[0,0,1,1],source:'42'"),
         ("measure", "[0,0,1,1],source:'42'"),
     ] {
@@ -716,6 +718,11 @@ fn audit_all_layouts_does_not_add_paper_area_to_a_model_area_rule() {
 
 /// A 4 x 3 m room with 200 mm walls and a 900 mm door opening, `k` drawing units to the metre.
 fn write_room_fixture(path: &Path, insunits: i16, k: f64) {
+    write_rooms_fixture(path, insunits, k, &[0.0]);
+}
+
+/// One such room at each `x` offset in metres.
+fn write_rooms_fixture(path: &Path, insunits: i16, k: f64, offsets: &[f64]) {
     use acadrust::entities::{Line, LwPolyline, LwVertex, Text};
     use acadrust::{CadDocument, DxfWriter, EntityType, Vector2, Vector3};
 
@@ -723,21 +730,56 @@ fn write_room_fixture(path: &Path, insunits: i16, k: f64) {
     doc.header.insertion_units = insunits;
     let inner = [(1.5, 0.0), (0.0, 0.0), (0.0, 3.0), (4.0, 3.0), (4.0, 0.0), (2.4, 0.0)];
     let outer = [(1.5, -0.2), (-0.2, -0.2), (-0.2, 3.2), (4.2, 3.2), (4.2, -0.2), (2.4, -0.2)];
-    for face in [inner, outer] {
-        let mut poly = LwPolyline::new();
-        poly.common.layer = "WALL".into();
-        poly.vertices =
-            face.map(|(x, y)| LwVertex::new(Vector2::new(x * k, y * k))).to_vec();
-        doc.add_entity(EntityType::LwPolyline(poly)).expect("wall face");
+    for &dx in offsets {
+        for face in [inner, outer] {
+            let mut poly = LwPolyline::new();
+            poly.common.layer = "WALL".into();
+            poly.vertices = face
+                .map(|(x, y)| LwVertex::new(Vector2::new((x + dx) * k, y * k)))
+                .to_vec();
+            doc.add_entity(EntityType::LwPolyline(poly)).expect("wall face");
+        }
+        for x in [1.5 + dx, 2.4 + dx] {
+            let mut jamb = Line::from_coords(x * k, -0.2 * k, 0.0, x * k, 0.0, 0.0);
+            jamb.common.layer = "WALL".into();
+            doc.add_entity(EntityType::Line(jamb)).expect("jamb");
+        }
+        let at = Vector3::new((2.2 + dx) * k, 1.6 * k, 0.0);
+        let label = Text::with_value("OFFICE".to_string(), at);
+        doc.add_entity(EntityType::Text(label.with_height(0.18 * k))).expect("label");
     }
-    for x in [1.5, 2.4] {
-        let mut jamb = Line::from_coords(x * k, -0.2 * k, 0.0, x * k, 0.0, 0.0);
-        jamb.common.layer = "WALL".into();
-        doc.add_entity(EntityType::Line(jamb)).expect("jamb");
-    }
-    let label = Text::with_value("OFFICE".to_string(), Vector3::new(2.2 * k, 1.6 * k, 0.0));
-    doc.add_entity(EntityType::Text(label.with_height(0.18 * k))).expect("label");
     DxfWriter::new(&doc).write_to_file(path).expect("write room fixture");
+}
+
+/// Script room takeoff projects `norm` on the measured layout exactly as `measure --rooms --norm`
+/// does, instead of refusing the region the CLI accepts.
+#[test]
+fn cad_eval_measure_rooms_projects_norm_like_the_cli() {
+    let tmp = hermetic_tempdir();
+    let file = tmp.path().join("rooms.dxf");
+    // Two 4 x 3 m rooms 10 m apart: each side of the sheet holds exactly one of them.
+    write_rooms_fixture(&file, 4, 1000.0, &[0.0, 10.0]);
+    let file_s = file.to_str().unwrap();
+    let ws = tmp.path().to_str().unwrap();
+    for (norm, rooms) in [("0,0,0.45,1", 1), ("0.55,0,1,1", 1), ("0,0,1,1", 2), ("1,1,0,0", 2)] {
+        let (rc, cli) = run_cli_json(&[
+            "measure", file_s, "--rooms", "--no-vertices", "--norm", norm, "--json",
+        ]);
+        assert_eq!(rc, 0, "CLI {norm}: {cli}");
+        let code = format!(
+            "const m = cad.measure('rooms.dxf', {{rooms:true, no_vertices:true, norm:'{norm}'}});
+             return [m.rooms_count, m.rooms_total_area_m2];"
+        );
+        let (rc, out) = run_cli_json(&["eval", "--workspace", ws, "--code", &code]);
+        assert_eq!(rc, 0, "eval {norm}: {out}");
+        let script = &out["result"];
+        assert_eq!(cli["rooms_count"], rooms, "CLI {norm}: {cli}");
+        assert_eq!(script[0], rooms, "eval {norm}: {out}");
+        let cli_area = cli["rooms_total_area_m2"].as_f64().expect("CLI area");
+        let script_area = script[1].as_f64().expect("script area");
+        assert_eq!(cli_area.to_bits(), script_area.to_bits(), "{norm}: {cli_area} {script_area}");
+        assert!((script_area - 12.0 * f64::from(rooms)).abs() < 0.01, "{norm}: {script_area}");
+    }
 }
 
 /// Run `measure <file> <mode>` and the same MCP call, each with the unit and scale if given.
