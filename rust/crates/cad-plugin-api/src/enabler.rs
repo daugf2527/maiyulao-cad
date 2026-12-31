@@ -431,6 +431,12 @@ pub struct DynamicBomVariant {
     pub variant_signature: String,
     pub count: usize,
     pub insert_handles: Vec<String>,
+    /// Placement-scoped callers only: the scene `insert_handle_path` of each counted placement,
+    /// index-aligned with `insert_handles`. Nested or MINSERT placements share their source
+    /// INSERT handle, so only the path tells them apart. Empty (and omitted) for source-level
+    /// grouping, which counts INSERT entities rather than expanded placements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insert_handle_paths: Vec<Vec<String>>,
 }
 
 fn format_canonical_float(v: f64) -> String {

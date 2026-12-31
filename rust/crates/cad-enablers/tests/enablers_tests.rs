@@ -376,6 +376,14 @@ fn dynamic_block_lookup_evaluates_uncached_rows_and_bom_variants_split_by_dimens
     let counts: Vec<usize> = variants.iter().map(|v| v.count).collect();
     assert!(counts.contains(&2));
     assert!(counts.contains(&1));
+    // Source-level grouping counts INSERT entities, not expanded placements: it has no
+    // placement path to report, and its wire shape stays exactly as before.
+    for variant in &variants {
+        assert!(variant.insert_handle_paths.is_empty());
+        let wire = serde_json::to_value(variant).unwrap();
+        assert!(wire.get("insert_handle_paths").is_none(), "{wire}");
+        assert_eq!(wire["insert_handles"].as_array().unwrap().len(), variant.count);
+    }
 }
 
 #[test]
