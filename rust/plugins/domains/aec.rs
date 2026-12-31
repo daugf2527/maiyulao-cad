@@ -1166,7 +1166,9 @@ impl AxisGrid {
     }
 
     fn locate_1d(axes: &[AxisLine], val: f64, snap_tol: f64) -> Option<(String, String, f64)> {
-        if axes.is_empty() {
+        // A non-finite coordinate matches no snap/side branch and would fall through to the
+        // interval branch, indexing `axes[i + 1]` past the end of a single-axis grid.
+        if axes.is_empty() || !val.is_finite() {
             return None;
         }
         // `axes` is sorted ascending by `coord` -> O(log A) binary search for both snap and interval.
@@ -1211,9 +1213,26 @@ impl AxisGrid {
         ))
     }
 
+    /// Why [`Self::locate_point`] cannot resolve `(x, y)` on this grid, if it structurally
+    /// cannot: a non-finite query point, or no Cartesian (X/Y) axis to measure against.
+    /// `None` means the point is locatable.
+    pub fn locate_unresolved_reason(&self, x: f64, y: f64) -> Option<&'static str> {
+        if !x.is_finite() || !y.is_finite() {
+            Some("坐标非有限值")
+        } else if !self.x_axes.is_empty() || !self.y_axes.is_empty() {
+            None
+        } else if self.has_grid() {
+            Some("无正交轴，仅有斜轴或弧形轴")
+        } else {
+            Some("未识别到轴网")
+        }
+    }
+
     /// Locate any CAD `(x, y)` point on the extracted structural grid.
     pub fn locate_point(&self, x: f64, y: f64) -> Option<AxisLocation> {
-        if !self.has_grid() {
+        // Reject the whole query point, not just one direction: a NaN/inf X must not still
+        // yield a Y-only location on a grid that happens to lack X axes.
+        if self.locate_unresolved_reason(x, y).is_some() {
             return None;
         }
         let coord_span = self
@@ -2890,5 +2909,63 @@ mod tests {
             located_desc(&both, -250.0, 3500.0).as_deref(),
             Some("<1轴交>B轴 (距1轴 -250, 距B轴 +500)")
         );
+    }
+
+    /// PR #1109 review: a NaN query on a single-axis grid used to fall through every snap/side
+    /// branch into the interval branch and index `axes[i + 1]` out of bounds (panic).
+    #[test]
+    fn test_locate_point_non_finite_query_is_none_not_panic() {
+        let single = locator_grid(vec![locator_axis("1", "vertical", 0.0)], vec![]);
+        let x_only = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![],
+        );
+        let both = locator_grid(
+            vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
+            vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
+        );
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        for grid in [&single, &x_only, &both] {
+            for v in bad {
+                assert!(grid.locate_point(v, 5.0).is_none(), "x={v}");
+                assert!(grid.locate_point(5.0, v).is_none(), "y={v}");
+                assert!(grid.locate_point(v, v).is_none(), "xy={v}");
+                assert_eq!(grid.locate_unresolved_reason(v, 5.0), Some("坐标非有限值"));
+                assert_eq!(grid.locate_unresolved_reason(5.0, v), Some("坐标非有限值"));
+            }
+        }
+        // A non-finite coordinate in the *missing* direction still invalidates the whole point:
+        // an X-only grid must not report an X location for a query whose Y is NaN.
+        assert!(x_only.locate_point(3240.0, f64::NAN).is_none());
+        // Finite neighbours are unaffected, including extreme-but-finite magnitudes.
+        assert_eq!(located_desc(&single, 0.0, 5.0).as_deref(), Some("1轴"));
+        assert_eq!(located_desc(&x_only, 3240.0, f64::MAX).as_deref(), Some("1-2轴 (距1轴 +3240)"));
+        assert_eq!(single.locate_unresolved_reason(0.0, f64::MAX), None);
+        assert_eq!(located_desc(&both, 4000.0, 0.0).as_deref(), Some("2轴交A轴"));
+    }
+
+    /// PR #1109 review: when `axes --locate` cannot place the point, the reason is reported
+    /// (the JSON omits `located`), distinguishing oblique/arc-only grids from no grid at all.
+    #[test]
+    fn test_locate_unresolved_reason_explains_missing_cartesian_axes() {
+        let mut oblique_only = locator_grid(vec![], vec![]);
+        oblique_only.oblique_axes.push(ObliqueAxisLine {
+            label: "1/A".to_string(),
+            angle_deg: 30.0,
+            p0: [0.0, 0.0],
+            p1: [3000.0, 1732.0],
+            layer: "AXIS".to_string(),
+        });
+        assert!(oblique_only.locate_point(100.0, 100.0).is_none());
+        assert_eq!(
+            oblique_only.locate_unresolved_reason(100.0, 100.0),
+            Some("无正交轴，仅有斜轴或弧形轴")
+        );
+        let empty = locator_grid(vec![], vec![]);
+        assert_eq!(empty.locate_unresolved_reason(0.0, 0.0), Some("未识别到轴网"));
+        // Any single Cartesian direction is enough to locate: no reason reported.
+        let y_only = locator_grid(vec![], vec![locator_axis("A", "horizontal", 0.0)]);
+        assert_eq!(y_only.locate_unresolved_reason(-1e9, 1e9), None);
+        assert!(y_only.locate_point(-1e9, 1e9).is_some());
     }
 }
