@@ -3,7 +3,7 @@
 //! are its feet on the supports, so nothing here is approximated with chords.
 use super::super::geometry::{Span, EPS};
 use super::construction::{connector_common, CornerOpts};
-use super::{coords, insert, point, replace, segment, target, Batch, Path};
+use super::{below, coords, corner_target, insert, point, replace, segment, Batch, Path};
 use crate::CadError;
 use acadrust::{entities::Arc, CadDocument, EntityType, Handle};
 use kurbo::{Line, Point as P, Vec2};
@@ -361,27 +361,44 @@ impl Pair {
                     continue;
                 }
                 let centers = first.span.support_intersections(second.span, true).map_err(CadError::invalid_args)?;
-                for center in centers.into_iter().filter(|c| c.is_finite()) {
+                let centers: Vec<_> = centers.into_iter().filter(|c| c.is_finite()).collect();
+                // Moved supports that only touch have one center. Both tangent points are on one
+                // line through it, so the fillet is half a circle or nothing. The sweep of a
+                // rounded center leans to one side by chance, and so would the way round.
+                let tangent = centers.len() == 1;
+                for center in centers {
                     let touch = [a.foot(center, first.sign), b.foot(center, second.sign)];
                     let [n, m] = touch.map(|p| p - center);
                     let sweep = n.cross(m).atan2(n.dot(m));
-                    if sweep.abs() * radius <= self.resolution {
+                    let empty = if tangent { n.dot(m) > 0. } else { sweep.abs() * radius <= self.resolution };
+                    if empty {
                         continue;
                     }
                     // The longer way round would cross the sources, as with two LINEs. A half
                     // circle has two equal ways.
-                    let half = (PI - sweep.abs()) * radius <= self.resolution;
+                    let half = tangent || (PI - sweep.abs()) * radius <= self.resolution;
                     for ccw in [true, false] {
                         if half || ccw == (sweep > 0.) {
                             let turn = |v: Vec2| if ccw { v.turn_90() } else { -v.turn_90() };
                             let after = self.smooth(touch, [turn(n), turn(m)]);
-                            out.push(Corner { center, touch, after, ccw, vertex: self.vertex(touch, after) });
+                            let corner = Corner { center, touch, after, ccw, vertex: self.vertex(touch, after) };
+                            if !out.iter().any(|c| self.same(c, &corner)) {
+                                out.push(corner);
+                            }
                         }
                     }
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Supports that nearly touch give two centers next to each other. Where they are one corner
+    /// within the rounding, they are not two choices.
+    fn same(&self, c: &Corner, d: &Corner) -> bool {
+        let near = |p: P, q: P| p.distance(q) <= self.resolution;
+        let touch = (0..2).all(|i| near(c.touch[i], d.touch[i]));
+        c.ccw == d.ccw && c.after == d.after && near(c.center, d.center) && touch
     }
 
     fn choose(&self, radius: f64) -> Result<Corner, CadError> {
@@ -436,10 +453,21 @@ impl Pair {
 }
 
 /// The source with one end moved to the tangent point. The other end stays exactly as it was.
-fn cut(source: &EntityType, touch: P, angle: f64, after: bool) -> Result<EntityType, CadError> {
+/// `seen` is the source seen from above, in which `angle` and `after` are given; `turned` tells
+/// that it is not the drawn source itself.
+fn cut(
+    source: &EntityType,
+    seen: &EntityType,
+    turned: bool,
+    touch: P,
+    angle: f64,
+    after: bool,
+) -> Result<EntityType, CadError> {
     match source {
         EntityType::Arc(a) => {
             let mut next = a.clone();
+            // Seen from below, the start of the ARC seen from above is its end.
+            let (angle, after) = if turned { (below::turned_angle(angle), !after) } else { (angle, after) };
             if after {
                 next.start_angle = angle
             } else {
@@ -448,7 +476,7 @@ fn cut(source: &EntityType, touch: P, angle: f64, after: bool) -> Result<EntityT
             Ok(EntityType::Arc(next))
         }
         _ => {
-            let mut l = super::line(source).map_err(CadError::invalid_args)?;
+            let mut l = super::line(seen).map_err(CadError::invalid_args)?;
             if after {
                 l.p0 = touch
             } else {
@@ -473,10 +501,12 @@ pub(super) fn fillet(
     if !radius.is_finite() || radius < 0. {
         return Err(CadError::invalid_args("invalid corner radius"));
     }
-    let sources = [
-        target(doc, ids[0]).map_err(CadError::invalid_args)?,
-        target(doc, ids[1]).map_err(CadError::invalid_args)?,
+    let drawn = [
+        corner_target(doc, ids[0])?,
+        corner_target(doc, ids[1])?,
     ];
+    let turned = drawn.map(below::from_above);
+    let sources = [0, 1].map(|i| turned[i].as_ref().unwrap_or(drawn[i]));
     let (pair, origin) = Pair::new(sources, opts)?;
     if radius > 0. && radius <= pair.resolution {
         return Err(CadError::invalid_args("corner radius is below the coordinate precision"));
@@ -504,10 +534,11 @@ pub(super) fn fillet(
         connector = Some(EntityType::Arc(arc));
     }
     let mut parts = vec![];
-    for (i, source) in sources.into_iter().enumerate() {
+    for (i, seen) in sources.into_iter().enumerate() {
         let touch = corner.touch[i];
         let from = pair.supports[i].frame().0;
-        parts.push(cut(source, origin + touch.to_vec2(), angle(touch - from), corner.after[i])?);
+        let at = origin + touch.to_vec2();
+        parts.push(cut(drawn[i], seen, turned[i].is_some(), at, angle(touch - from), corner.after[i])?);
     }
     if connector.is_some() {
         batch.reserve(1, 1).map_err(CadError::invalid_args)?;

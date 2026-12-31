@@ -1,6 +1,6 @@
 //! Group placements and two-line corners, working only on native XY sources.
 use super::super::geometry::{crossing, translated};
-use super::{coords, insert, line, point, replace, segment, target, Batch, Op, Point};
+use super::{below, coords, corner_target, insert, line, point, replace, segment, Batch, Op, Point};
 use crate::{
     decode_ctx::DocDecodeCtx, expander::as_insert_mut, geometry_core::TextSource, CadError,
 };
@@ -240,8 +240,11 @@ pub(super) fn corner(
     opts: CornerOpts<'_>,
 ) -> Result<Option<Handle>, String> {
     let CornerOpts { picks, radius, bevel, layer } = opts;
-    let sources = [target(doc, ids[0])?, target(doc, ids[1])?];
-    let lines = [line(sources[0])?, line(sources[1])?];
+    let source = |h: Handle| corner_target(doc, h).map_err(|e| e.message().to_owned());
+    let sources = [source(ids[0])?, source(ids[1])?];
+    // A LINE is stored in drawing coordinates, also with the extrusion (0,0,-1).
+    let line_of = |e: &EntityType| line(below::from_above(e).as_ref().unwrap_or(e));
+    let lines = [line_of(sources[0])?, line_of(sources[1])?];
     let vertex = crossing(lines[0], lines[1]).ok_or("no unique corner")?;
     let (u, first) = ray(lines[0], vertex, picks.map(|p| p[0]))?;
     let (v, second) = ray(lines[1], vertex, picks.map(|p| p[1]))?;

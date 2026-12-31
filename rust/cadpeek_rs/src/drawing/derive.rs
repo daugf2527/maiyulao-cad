@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod arc_corner;
+mod below;
 mod construction;
 pub(super) mod cut;
 mod endpoint;
@@ -193,6 +194,16 @@ fn target(doc: &CadDocument, h: Handle) -> Result<&EntityType, String> {
     Ok(e)
 }
 
+/// A source of a corner between two objects. One drawn seen from below (see `below`) passes the
+/// same checks as the object seen from above: only its object coordinates differ.
+fn corner_target(doc: &CadDocument, h: Handle) -> Result<&EntityType, crate::CadError> {
+    use crate::CadError;
+    let e = doc.get_entity(h).ok_or_else(|| CadError::invalid_args("unknown edit target"))?;
+    let Some(up) = below::from_above(e) else { return target(doc, h).map_err(CadError::invalid_args) };
+    validate(doc, &up, up.as_entity().entity_type(), None).map_err(CadError::invalid_args)?;
+    Ok(e)
+}
+
 pub(super) fn replace(doc: &mut CadDocument, h: Handle, mut e: EntityType) -> Result<(), String> {
     e.common_mut().raw_record = None;
     super::leaders::drop_stored_graphics(&mut e);
@@ -330,8 +341,8 @@ enum CornerPair {
 fn corner_pair(doc: &CadDocument, ids: [Handle; 2], chamfer: bool) -> Result<CornerPair, crate::CadError> {
     use EntityType::{Arc, Line, LwPolyline};
     let refuse = |message: String| Err(crate::CadError::invalid_args(message));
-    let a = target(doc, ids[0]).map_err(crate::CadError::invalid_args)?;
-    let b = target(doc, ids[1]).map_err(crate::CadError::invalid_args)?;
+    let a = corner_target(doc, ids[0])?;
+    let b = corner_target(doc, ids[1])?;
     if let Some(e) = [a, b].into_iter().find(|e| !matches!(e, Line(_) | Arc(_) | LwPolyline(_))) {
         return refuse(format!(
             "fillet/chamfer works on LINE, ARC and LWPOLYLINE objects, not on {}",
@@ -396,7 +407,15 @@ fn dispatch_corner(
                 bevel: req.bevel,
                 layer: req.layer.as_deref(),
             };
-            let connector = match corner_pair(doc, ids, req.bevel.is_some())? {
+            let pair = corner_pair(doc, ids, req.bevel.is_some())?;
+            // `layer` names the layer of the new connector, or of the polyline that takes a LINE in.
+            // A sharp corner between two objects that stay adds nothing, so it would be ignored.
+            if req.radius == 0. && req.layer.is_some() && !matches!(pair, CornerPair::Merge(_)) {
+                return Err(crate::CadError::invalid_args(
+                    "layer names the layer of the new ARC or LINE; a sharp corner (radius 0) adds none, so leave layer out",
+                ));
+            }
+            let connector = match pair {
                 CornerPair::Lines => construction::corner(doc, batch, ids, opts)
                     .map_err(crate::CadError::invalid_args)?,
                 CornerPair::Arcs => arc_corner::fillet(doc, batch, ids, &opts)?,

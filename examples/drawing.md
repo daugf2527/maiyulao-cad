@@ -244,7 +244,8 @@ own circle to reach the corner next to the pick, but only at its end nearer to
 the tangent point. The request is refused if that corner needs the other end or
 would leave nothing of an object. A farther corner is never used instead. If
 another corner fits the picks with both objects as they are, the request is
-refused too: use `extend` first, or pick next to that corner.
+refused too: use `extend` first, or pick next to that corner. Where the fillet
+is half a circle, both ways round are corners, so picks choose between them.
 
 A LINE and an open LWPOLYLINE become one polyline. It keeps its handle and
 extended data in either input order, and the LINE is removed
@@ -252,8 +253,11 @@ extended data in either input order, and the LINE is removed
 data; only a different layer can be settled, with `layer` as the layer of the
 result. The pick on the polyline must be on its first or last segment.
 
+LINE, ARC and LWPOLYLINE objects with the extrusion (0,0,-1) get the same
+corner as they show in the drawing and keep their extrusion.
+
 For a sharp corner between two separate objects `id.0` and `id.1` refer to
-these two. Mirror and array accept LINE, ARC,
+these two; nothing is added, so `layer` is refused there. Mirror and array accept LINE, ARC,
 CIRCLE, LWPOLYLINE or independent static INSERT. One output uses `id`;
 multiple results use `id.0`, `id.1`, etc. Arrays count against the batch's
 entity and expanded geometry limits.

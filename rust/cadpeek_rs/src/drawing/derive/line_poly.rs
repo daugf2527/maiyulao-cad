@@ -3,11 +3,11 @@
 use super::super::geometry::{coords, crossing, translated, EPS};
 use super::construction::{ray, CornerOpts};
 use super::poly_corner::{corner_frame, cut_corner};
-use super::{cut, join, line, replace, target, Batch, Path, Point};
+use super::{below, corner_target, cut, join, line, replace, Batch, Path, Point};
 use crate::{geometry_core::extrusion_thickness, CadError};
 use acadrust::{
     entities::{EntityCommon, LwVertex},
-    CadDocument, EntityType, Handle, LwPolyline, Vector2,
+    CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 use kurbo::{Line, Point as P, Vec2};
 
@@ -275,15 +275,18 @@ pub(super) fn merge(
     {
         return Err(CadError::invalid_args("invalid corner radius or chamfer distance"));
     }
-    let source = target(doc, poly_id).map_err(CadError::invalid_args)?;
-    let added = target(doc, line_id).map_err(CadError::invalid_args)?;
-    let poly = check_polyline(source)?;
+    let source = corner_target(doc, poly_id)?;
+    let added = corner_target(doc, line_id)?;
+    // Both are worked out seen from above. The polyline goes back to its own side at the end.
+    let (turned, turned_line) = (below::from_above(source), below::from_above(added));
+    let seen = turned.as_ref().unwrap_or(source);
+    let poly = check_polyline(seen)?;
     if [source, added].into_iter().any(|e| extrusion_thickness(e) != 0.) {
         return Err(CadError::invalid_args("cannot join a LINE and a polyline with thickness"));
     }
     let common = merged_common(doc, &poly.common, added, opts.layer)?;
-    let path = Path::new(source).map_err(CadError::invalid_args)?;
-    let drawn = line(added).map_err(CadError::invalid_args)?;
+    let path = Path::new(seen).map_err(CadError::invalid_args)?;
+    let drawn = line(turned_line.as_ref().unwrap_or(added)).map_err(CadError::invalid_args)?;
     let origin = drawn.p0;
     let local = |l: Line| translated(l, -origin.to_vec2());
     let size_of = |l: &Line| [l.p0.x, l.p0.y, l.p1.x, l.p1.y].into_iter().fold(0_f64, |m, v| m.max(v.abs()));
@@ -311,8 +314,12 @@ pub(super) fn merge(
     let corner = find(&shapes, ends.map(|s| s.arc.is_some()), &size, picks.as_ref())?;
     let mut next = grown(poly, &corner, shapes.drawn);
     next.common = common;
-    let next = EntityType::LwPolyline(next);
+    let mut next = EntityType::LwPolyline(next);
     Path::new(&next).map_err(CadError::invalid_args)?;
+    if let (Some(_), EntityType::LwPolyline(p)) = (&turned, &mut next) {
+        below::turn_vertices(p);
+        p.normal = -Vector3::UNIT_Z;
+    }
     replace(doc, poly_id, next).map_err(CadError::invalid_args)?;
     batch.modified.insert(poly_id);
     doc.remove_entity(line_id).ok_or_else(|| CadError::invalid_args("missing corner source"))?;

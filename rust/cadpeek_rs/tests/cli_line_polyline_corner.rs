@@ -547,10 +547,10 @@ fn shapes_that_only_other_programs_write_are_refused() {
         ("vertex identifiers", 0, |e| if let EntityType::LwPolyline(p) = e { p.vertices[1].vertex_id = 7 }),
         ("XY entity", 0, |e| if let EntityType::LwPolyline(p) = e { p.elevation = 3. }),
         ("thickness", 0, |e| if let EntityType::LwPolyline(p) = e { p.thickness = 3. }),
-        ("XY entity", 0, |e| if let EntityType::LwPolyline(p) = e { p.normal = -Vector3::UNIT_Z }),
+        ("XY entity", 0, |e| if let EntityType::LwPolyline(p) = e { p.normal = Vector3::new(0., 0.6, -0.8) }),
         ("thickness", 1, |e| if let EntityType::Line(l) = e { l.thickness = 3. }),
         ("XY entity", 1, |e| if let EntityType::Line(l) = e { l.end.z = 3. }),
-        ("XY entity", 1, |e| if let EntityType::Line(l) = e { l.normal = -Vector3::UNIT_Z }),
+        ("XY entity", 1, |e| if let EntityType::Line(l) = e { l.normal = Vector3::new(0.6, 0., 0.8) }),
     ];
     for (reason, owner, change) in set {
         let dir = hermetic_tempdir();
@@ -559,6 +559,46 @@ fn shapes_that_only_other_programs_write_are_refused() {
         change(entity_mut(&mut doc, &ids[owner]));
         write(&src, &doc);
         assert_refused(&src, json!({"op": "fillet", "radius": 5, "handles": ids}), reason);
+    }
+}
+
+/// With the extrusion (0,0,-1), the point (x, y) of a polyline is (-x, y) in the drawing and its
+/// bulges turn the other way; a LINE is stored in drawing coordinates either way. Such objects
+/// join as they are seen in the drawing, and the polyline keeps its extrusion.
+#[test]
+fn objects_seen_from_below_join_as_they_are_seen() {
+    let left = [[0., 0., 0.], [60., 0., 0.], [60., 30., ROUND], [50., 40., 0.], [20., 40., 0.]];
+    for ext in ["dxf", "dwg"] {
+        for which in [vec![0], vec![1], vec![0, 1]] {
+            let dir = hermetic_tempdir();
+            let (src, ids) = create(dir.path(), ext, json!([path(), line([60., 40.], [20., 40.])]));
+            let mut doc = read(&src);
+            for &i in &which {
+                match entity_mut(&mut doc, &ids[i]) {
+                    EntityType::LwPolyline(p) => {
+                        for v in &mut p.vertices {
+                            (v.location.x, v.bulge) = (-v.location.x, -v.bulge);
+                        }
+                        p.normal = -Vector3::UNIT_Z;
+                    }
+                    EntityType::Line(l) => l.normal = -Vector3::UNIT_Z,
+                    other => panic!("{other:?}"),
+                }
+            }
+            write(&src, &doc);
+            let what = format!("{ext} {which:?}");
+            let op = json!({"op": "fillet", "radius": 10, "handles": ids, "picks": [[60., 20.], [30., 40.]]});
+            let (out, result) = try_edit(&src, json!({"operations": [op]}));
+            assert_eq!(result["ok"], true, "{what}: {result}");
+            let after = read(&out);
+            let below = which.contains(&0);
+            let Some(EntityType::LwPolyline(p)) = entity(&after, &ids[0]) else { panic!("{what}") };
+            assert_eq!(p.normal, if below { -Vector3::UNIT_Z } else { Vector3::UNIT_Z }, "{what}");
+            let mirror = if below { -1. } else { 1. };
+            let seen: Vec<V> = vertices(&after, &ids[0]).iter().map(|v| [mirror * v[0], v[1], mirror * v[2]]).collect();
+            assert_vertices(&seen, &left, &what);
+            assert!(entity(&after, &ids[1]).is_none(), "{what}");
+        }
     }
 }
 
