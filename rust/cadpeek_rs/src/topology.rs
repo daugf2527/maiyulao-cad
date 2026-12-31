@@ -3019,6 +3019,7 @@ fn hash_curve_samples_canonical(
 #[derive(Clone, Copy)]
 struct CachedBlockDigest {
     digest: u64,
+    has_content: bool,
     subtree_inserts: usize,
 }
 
@@ -3040,9 +3041,27 @@ impl Default for BlockDigests {
 
 impl BlockDigests {
     #[inline]
+    // A layer-zero child inherits this particular instance's effective layer.
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    // Only complete traversals enter the cache. An OFF placement with no
+    // visible contents must not become a change just because it moved.
+    fn empty_off_insert(
+        &self,
+        ins: &acadrust::entities::Insert,
+        layer: &str,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        self.hashes.get(&Self::key(&ins.block_name, layer)).is_some_and(|c| !c.has_content)
+            && !ins.attributes.iter().any(|a| {
+                let effective = cad_kernel::effective_child_layer(&a.common.layer, layer, 1);
+                !a.flags.invisible && !a.common.invisible
+                    && !states.get(&effective.to_ascii_lowercase())
+                        .is_some_and(cad_kernel::expander::layer_hides_leaf)
+            })
     }
 }
 
@@ -3350,12 +3369,15 @@ fn compute_block_hash_rec(
             let raw_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
             let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
-            let vis = layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true);
-            if vis {
-                item_hashes.push(hash_entity_local_content(
+            let state = layer_states.get(&eff_ly.to_ascii_lowercase());
+            let insert = cad_kernel::as_insert(be);
+            let blocked = if insert.is_some() {
+                state.is_some_and(cad_kernel::expander::layer_blocks_container)
+            } else {
+                state.is_some_and(cad_kernel::expander::layer_hides_leaf)
+            };
+            if !blocked {
+                let digest = hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
@@ -3366,7 +3388,13 @@ fn compute_block_hash_rec(
                     q_step,
                     &mut max_sub_inserts,
                     &mut incomplete,
-                ));
+                );
+                if state.is_some_and(|ls| ls.off)
+                    && insert.is_some_and(|ins| cache.empty_off_insert(ins, eff_ly, layer_states))
+                {
+                    continue;
+                }
+                item_hashes.push(digest);
             }
         }
     }
@@ -3378,6 +3406,7 @@ fn compute_block_hash_rec(
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
+    let has_content = !item_hashes.is_empty();
     for ih in item_hashes {
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
@@ -3387,6 +3416,7 @@ fn compute_block_hash_rec(
             cache_key,
             CachedBlockDigest {
                 digest,
+                has_content,
                 subtree_inserts: max_sub_inserts,
             },
         );
@@ -3405,7 +3435,7 @@ fn compute_block_content_hashes_for_ents(
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            if entity_is_visible(e, layer_states) {
+            if !crate::doc_loader::entity_blocks_container(e, layer_states) {
                 let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
                 let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
@@ -3492,7 +3522,14 @@ fn extract_diff_entities_aligned(
     let q = |v: f64| (v * q_step).round() as i64;
     for &e in &ents {
         if !entity_is_visible(e, &layer_states) {
-            continue;
+            let Some(ins) = cad_kernel::as_insert(e) else {
+                continue;
+            };
+            if crate::doc_loader::entity_blocks_container(e, &layer_states)
+                || blk_hashes.empty_off_insert(ins, &ins.common.layer, &layer_states)
+            {
+                continue;
+            }
         }
         let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
