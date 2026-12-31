@@ -1,5 +1,8 @@
 """Issue #1370 A. Replay live Web requests and named Python calls without leaking request data."""
 
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import http.client
 import json
 import os
@@ -16,8 +19,12 @@ DRAWING = ROOT / "tests/fixtures/synthetic_refactor/tiny.dxf"
 CLI = os.environ.get("MAIYULAO_CAD_BIN") or os.environ.get("CAD_BIN")
 
 
+def read_rows(trace):
+    return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+
+
 def check_replay(trace, transport):
-    rows = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    rows = read_rows(trace)
     assert rows and all(row.get("trace_id") for row in rows)
     starts = [row for row in rows if row["node"] == "trace.begin"]
     assert all(row["data"]["transport"] == transport for row in starts)
@@ -27,6 +34,12 @@ def check_replay(trace, transport):
     ends = [row for row in rows if row["node"] == "trace.end"]
     assert len(ends) == len(ids)
     assert {row["trace_id"] for row in ends} == ids
+    # Each scope is self-contained even when scopes interleave in the journal.
+    for trace_id in ids:
+        own = [row for row in rows if row["trace_id"] == trace_id]
+        assert own[0]["node"] == "trace.begin" and own[-1]["node"] == "trace.end"
+        seqs = [row["seq"] for row in own]
+        assert seqs == sorted(set(seqs)) and seqs[0] == 1
     replay = json.loads(subprocess.check_output(
         [CLI, "doctor", "--replay", str(trace), "--json"], timeout=30
     ))
@@ -35,15 +48,20 @@ def check_replay(trace, transport):
     return [row["data"]["verb"] for row in starts], [row["data"]["ok"] for row in ends]
 
 
-@pytest.mark.skipif(not CLI, reason="CLI required")
-def test_live_web_requests_have_independent_scopes(tmp_path):
-    trace = tmp_path / "web.jsonl"
+def end_by_verb(trace):
+    rows = read_rows(trace)
+    verbs = {row["trace_id"]: row["data"]["verb"] for row in rows if row["node"] == "trace.begin"}
+    return [(verbs[row["trace_id"]], row["data"]) for row in rows if row["node"] == "trace.end"]
+
+
+@contextlib.contextmanager
+def web_server(tmp_path, trace):
     env = dict(os.environ, MAIYULAO_WEB_WORK_DIR=str(tmp_path), MAIYULAO_TRACE_JSONL=str(trace))
     server = subprocess.Popen(
         [CLI, "web", str(DRAWING), "--json", "--no-open", "--host", "127.0.0.1", "--port", "0"],
         env=env, cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
     )
-    watchdog = threading.Timer(60, server.kill)
+    watchdog = threading.Timer(90, server.kill)
     watchdog.start()
     try:
         banner = json.loads(server.stdout.readline())
@@ -61,6 +79,21 @@ def test_live_web_requests_have_independent_scopes(tmp_path):
             finally:
                 conn.close()
 
+        yield banner, get
+    finally:
+        watchdog.cancel()
+        server.terminate()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait(timeout=10)
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_live_web_requests_have_independent_scopes(tmp_path):
+    trace = tmp_path / "web.jsonl"
+    with web_server(tmp_path, trace) as (banner, get):
         get("/api/session", 403, authorized=False)
         doc = get("/api/session")
         prefix = f"/api/docs/{doc['id']}/"
@@ -75,14 +108,39 @@ def test_live_web_requests_have_independent_scopes(tmp_path):
         assert success == [True] * 6 + [False]
         text = trace.read_text(encoding="utf-8")
         assert not any(secret in text for secret in (banner["token"], "private-route", "private-input"))
-    finally:
-        watchdog.cancel()
-        server.terminate()
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            server.wait(timeout=10)
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_concurrent_web_requests_replay_independently(tmp_path):
+    trace = tmp_path / "web-concurrent.jsonl"
+    with web_server(tmp_path, trace) as (banner, get):
+        doc = get("/api/session")
+        prefix = f"/api/docs/{doc['id']}/"
+        plan = [("inspect", 200), ("measure", 200), ("rooms", 200), ("private-route", 404)] * 6
+        start = threading.Barrier(8, timeout=30)
+
+        def hit(index):
+            route, status = plan[index]
+            if index < 8:
+                start.wait()  # release the first wave together so request scopes overlap
+            get(prefix + route, status)
+            return route
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            done = list(pool.map(hit, range(len(plan))))
+        assert len(done) == len(plan)
+        verbs, success = check_replay(trace, "web")
+        assert verbs[:2] == ["startup", "session"]
+        assert Counter(verbs[2:]) == Counter(
+            "unknown" if route == "private-route" else route for route, _ in plan
+        )
+        # Every request closes with its own status: concurrent failures never leak into successes.
+        outcomes = Counter((verb, data["ok"]) for verb, data in end_by_verb(trace))
+        assert outcomes == Counter(
+            {("startup", True): 1, ("session", True): 1, ("inspect", True): 6,
+             ("measure", True): 6, ("rooms", True): 6, ("unknown", False): 6}
+        )
+        assert sum(success) == len(success) - 6
 
 
 @pytest.mark.skipif(not CLI, reason="CLI required")
@@ -97,3 +155,51 @@ def test_python_calls_use_operation_names(tmp_path):
     verbs, success = check_replay(trace, "pyo3")
     assert verbs == ["probe", "inspect", "measure", "export_svg"]
     assert all(success)
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_failed_python_eval_closes_trace_as_failed(tmp_path):
+    pytest.importorskip("cadpeek")
+    trace = tmp_path / "eval.jsonl"
+    code = r"""
+import cadpeek, json
+results = [cadpeek.cad_eval(src) for src in ("return (", 'throw new Error("boom");', "return 1;")]
+print(json.dumps([[r["ok"], r.get("error_code")] for r in results]))
+"""
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=dict(os.environ, MAIYULAO_TRACE_JSONL=str(trace)),
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    # The Python contract is unchanged: a failed script is returned as data, not raised.
+    assert json.loads(out.stdout) == [[False, "SYNTAX_ERROR"], [False, "RUNTIME_ERROR"], [True, None]]
+    verbs, success = check_replay(trace, "pyo3")
+    assert verbs == ["eval", "eval", "eval"]
+    assert success == [False, False, True]
+    assert [data["error_code"] for _, data in end_by_verb(trace)] == ["SYNTAX_ERROR", "RUNTIME_ERROR", None]
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_python_pool_init_failure_closes_trace_as_failed(tmp_path):
+    pytest.importorskip("cadpeek")
+    trace = tmp_path / "pool.jsonl"
+    code = r"""
+import cadpeek, sys
+p, svg = sys.argv[1], sys.argv[2]
+for call in (lambda: cadpeek.probe(p), lambda: cadpeek.render(p, svg)):
+    try:
+        call()
+    except RuntimeError as exc:
+        assert "Invalid CADPEEK_PYTHON_THREADS" in str(exc)
+    else:
+        raise AssertionError("invalid pool configuration was accepted")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(DRAWING), str(tmp_path / "tiny.svg")],
+        env=dict(os.environ, MAIYULAO_TRACE_JSONL=str(trace), CADPEEK_PYTHON_THREADS="0"),
+        check=True, timeout=60,
+    )
+    verbs, success = check_replay(trace, "pyo3")
+    assert verbs == ["probe", "export_svg"]
+    assert success == [False, False]
+    assert [data["error_code"] for _, data in end_by_verb(trace)] == ["RUNTIME_ERROR", "RUNTIME_ERROR"]
+    assert not (tmp_path / "tiny.svg").exists()

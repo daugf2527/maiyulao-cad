@@ -2144,8 +2144,9 @@ fn run_cli() -> Result<(), CadError> {
             None
         };
         if let Err(err) = configure_global_rayon_pool() {
-            _rust_core::cad_trace::mark_outcome(false, "RUNTIME_ERROR");
-            return Err(err.into());
+            let err: CadError = err.into();
+            _rust_core::cad_trace::mark_outcome(false, err.code().as_str());
+            return Err(err);
         }
     }
     if cli.allow_external_xrefs {
@@ -3955,10 +3956,7 @@ fn run_eval_cmd(args: EvalCmdArgs) -> Result<bool, CadError> {
                 Ok(true)
             }
             Err(err_val) => {
-                let code = err_val
-                    .get("error_code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("EVAL_ERROR");
+                let code = _rust_core::compiler_host::eval_error_code(&err_val);
                 _rust_core::cad_trace::mark_outcome(false, code);
                 _rust_core::cad_trace::record_step("cli.exit", "eval", &format!("ERR:{code}"));
                 print_json_pretty(&err_val)?;

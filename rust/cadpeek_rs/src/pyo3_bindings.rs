@@ -86,7 +86,8 @@ fn compute(
             let _trace = crate::cad_trace::IdentityTrace::begin("pyo3", verb);
             let res = python_pool().and_then(|_| run());
             if let Err(ref e) = res {
-                crate::cad_trace::mark_outcome(false, e);
+                // Same classification Python sees via `map_err`, so the span carries a stable code.
+                crate::cad_trace::mark_outcome(false, CadError::from_message(e).code().as_str());
             }
             res
         })
@@ -502,9 +503,12 @@ fn eval_cad_json(
         if let Some(budget) = max_instructions {
             opts.max_instructions = budget;
         }
-        let val = match crate::compiler_host::eval_cad_script(&code, &opts) {
-            Ok(v) | Err(v) => v,
-        };
+        // Python receives a failed script as structured data, not an exception; the span must
+        // still close as failed with the same code the CLI records.
+        let val = crate::compiler_host::eval_cad_script(&code, &opts).unwrap_or_else(|err| {
+            crate::cad_trace::mark_outcome(false, crate::compiler_host::eval_error_code(&err));
+            err
+        });
         serde_json::to_string(&val).map_err(|e| e.to_string())
     });
     out.map_err(map_err)
