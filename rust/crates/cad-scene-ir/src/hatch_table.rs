@@ -576,23 +576,27 @@ pub fn generate_hatch_pattern_or_coverage(
         return (cov > 0.0).then_some(HatchPatternOutput::SolidCoverage(cov));
     }
 
-    const MAX_HATCH_PATTERN_FAMILIES: usize = 64;
+    // Every family is judged by the same line budget, in definition order: one that is
+    // sub-Nyquist or no longer fits folds into `unfilled` instead of being dropped. A kept family
+    // always costs at least one line, so the budget also bounds how many families reach
+    // `explode()`; no separate family-count cap may silently discard custom .pat families.
+    let line_budget = (params.max_segs as f64).max(1000.0);
     let diag = bw.hypot(bh);
-    let mut kept_lines = Vec::with_capacity(lines.len().min(MAX_HATCH_PATTERN_FAMILIES));
+    let mut kept_lines = Vec::new();
     let mut unfilled = 1.0f64;
     let mut est_total_lines = 0.0f64;
-    for mut pl in lines.into_iter().take(MAX_HATCH_PATTERN_FAMILIES) {
+    for mut pl in lines {
         let dir_x = pl.angle.cos();
         let dir_y = pl.angle.sin();
         let step_perp = (pl.offset.x * -dir_y + pl.offset.y * dir_x).abs();
-        if !step_perp.is_finite() || step_perp < 1e-9 {
+        let step_perp_w = step_perp * world_scale;
+        if !step_perp_w.is_finite() || step_perp < 1e-9 {
             continue;
         }
-        let step_perp_w = step_perp * world_scale;
         let d_px = step_perp_w * params.px_per_unit;
         let cov_k = (w_px / d_px).clamp(0.0, 1.0) * hatch_dash_duty_cycle(&pl.dash_lengths);
-        let est_lines = (diag / step_perp_w).ceil();
-        if d_px < 2.0 * w_px || est_total_lines + est_lines > (params.max_segs as f64).max(1000.0) {
+        let est_lines = (diag / step_perp_w).ceil().max(1.0);
+        if d_px < 2.0 * w_px || est_total_lines + est_lines > line_budget {
             unfilled *= 1.0 - cov_k;
             continue;
         }
@@ -1243,5 +1247,146 @@ mod tests {
             matches!(scaled_out, HatchPatternOutput::Segments(_)),
             "1000x scaled INSERT hatch must use world spacing, not collapse to SolidCoverage: {scaled_out:?}"
         );
+    }
+
+    /// An 8x8 square HATCH carrying `lines` as its decoded custom pattern families.
+    fn custom_pattern_square(lines: Vec<HatchPatternLine>) -> Hatch {
+        let mut h = Hatch::default();
+        h.is_solid = false;
+        h.pattern.name = "USER_MANY".to_string();
+        h.pattern.lines = lines;
+        let mut lp = acadrust::entities::BoundaryPath::new();
+        for (a, b) in [
+            ((0.0, 0.0), (8.0, 0.0)),
+            ((8.0, 0.0), (8.0, 8.0)),
+            ((8.0, 8.0), (0.0, 8.0)),
+            ((0.0, 8.0), (0.0, 0.0)),
+        ] {
+            lp.edges.push(acadrust::entities::BoundaryEdge::Line(
+                acadrust::entities::LineEdge {
+                    start: Vector2::new(a.0, a.1),
+                    end: Vector2::new(b.0, b.1),
+                },
+            ));
+        }
+        h.paths.push(lp);
+        h
+    }
+
+    /// `n` horizontal families, each contributing exactly one line inside the square.
+    fn stacked_families(n: usize, offset_y: f64) -> Vec<HatchPatternLine> {
+        (0..n)
+            .map(|i| HatchPatternLine {
+                angle: 0.0,
+                base_point: Vector2::new(0.0, (i as f64 + 0.5) * 8.0 / n as f64),
+                offset: Vector2::new(0.0, offset_y),
+                dash_lengths: Vec::new(),
+            })
+            .collect()
+    }
+
+    fn square_params(px_per_unit: f64, max_segs: usize) -> HatchRenderParams {
+        HatchRenderParams {
+            wcs_bbox: (0.0, 0.0, 8.0, 8.0),
+            px_per_unit,
+            max_segs,
+            stroke_px: 0.95,
+        }
+    }
+
+    #[test]
+    fn custom_pattern_families_past_64_are_all_drawn() {
+        // Landscape / vegetation .pat files ship 69..232 families; 64 is the old cut-off control.
+        for n in [64usize, 65, 80, 232] {
+            let h = custom_pattern_square(stacked_families(n, 8.0));
+            let out = generate_hatch_pattern_or_coverage(
+                &h,
+                square_params(200.0, 3500),
+                &crate::transform::Mat4::IDENTITY,
+            )
+            .expect("resolvable custom pattern");
+            let segs = match out {
+                HatchPatternOutput::Segments(segs) => segs,
+                other => panic!("{n} families at 1600 px spacing must stay vector: {other:?}"),
+            };
+            let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+            ys.sort_unstable();
+            ys.dedup();
+            assert_eq!(ys.len(), n, "{n} families must give {n} distinct lines");
+            let top = ((n as f64 - 0.5) * 8.0 / n as f64 * 1e6).round() as i64;
+            assert_eq!(ys.last().copied(), Some(top), "the last family ({n}) must be drawn");
+        }
+    }
+
+    #[test]
+    fn sub_nyquist_custom_families_past_64_still_count_toward_coverage() {
+        // 80 equally dense families: every one must darken the fill, not only the first 64.
+        let n = 80usize;
+        // 1 px spacing (< 2 * stroke) with a 10% dash duty cycle: each family covers 9.5%.
+        let dotted = |n| {
+            let mut lines = stacked_families(n, 0.1);
+            lines.iter_mut().for_each(|pl| pl.dash_lengths = vec![0.01, -0.09]);
+            lines
+        };
+        let h = custom_pattern_square(dotted(n));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(10.0, 3500),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("sub-Nyquist custom pattern");
+        let cov = match out {
+            HatchPatternOutput::SolidCoverage(cov) => cov,
+            other => panic!("1 px spacing must fold into coverage: {other:?}"),
+        };
+        let cov_k = 0.1 * 0.95;
+        let expected = 1.0 - (1.0 - cov_k).powi(n as i32);
+        let first_64 = 1.0 - (1.0 - cov_k).powi(64);
+        assert!(
+            (cov - expected).abs() < 1e-9,
+            "coverage {cov} must include all {n} families ({expected})"
+        );
+        assert!(
+            cov - first_64 > 1e-4,
+            "families 65..{n} must darken the fill: {cov} vs {first_64}"
+        );
+        assert!((cov - analytical_hatch_coverage(&dotted(n), 10.0, 0.95)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn family_count_is_bounded_by_the_line_budget_not_by_definition_order() {
+        // A hostile pattern: many families whose spacing exceeds the hatch, so each yields one line.
+        // The kept families must stop at the line budget, never at a fixed family count.
+        let n = 1500usize;
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 5000),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        let mut ys: Vec<i64> = segs.iter().map(|(a, _)| (a[1] * 1e6).round() as i64).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        // max(5000, 1000) lines of budget, one line per family: all 1500 fit, 65th onward included.
+        assert_eq!(ys.len(), n, "every family within the line budget must be drawn");
+
+        let h = custom_pattern_square(stacked_families(n, 100.0));
+        let out = generate_hatch_pattern_or_coverage(
+            &h,
+            square_params(200.0, 10),
+            &crate::transform::Mat4::IDENTITY,
+        )
+        .expect("budgeted custom pattern");
+        let segs = match out {
+            HatchPatternOutput::Segments(segs) => segs,
+            other => panic!("budgeted families must still draw the ones that fit: {other:?}"),
+        };
+        // The floor budget of 1000 lines keeps the first 1000 families; `max_segs` caps the output.
+        assert_eq!(segs.len(), 10, "max_segs must cap emitted segments");
     }
 }
