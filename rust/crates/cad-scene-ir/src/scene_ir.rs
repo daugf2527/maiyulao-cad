@@ -918,6 +918,14 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
         }
         .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
         let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
+        // An instance row is bounded by its cell content and that cell's ATTRIB copy together,
+        // so an instance window must test their joint envelope: a window between the two parts
+        // still hits the row (#1371). Entity rows bound each part on its own.
+        let (points, attrib_points): (Vec<_>, Vec<_>) = if window.instances {
+            (points.into_iter().chain(attrib_points).collect(), Vec::new())
+        } else {
+            (points, attrib_points)
+        };
         let cells = cad_kernel::expander::placed_window_cells_with_attribs(
             ins,
             base_pt,

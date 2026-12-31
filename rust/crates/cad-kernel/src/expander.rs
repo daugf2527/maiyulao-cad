@@ -456,7 +456,9 @@ impl GridWindowSearch<'_> {
             if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
                 continue;
             }
-            if (end_r - r).max(end_c - c) <= 3
+            // Split down to single cells: a leaf block admitted whole would let one long
+            // envelope (a cell plus its far ATTRIB copy, #1371) pull in its unrelated neighbours.
+            if (r == end_r && c == end_c)
                 || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
             {
                 for row in r..=end_r {
@@ -2123,6 +2125,34 @@ mod tests {
                     .expect("planar grid");
                 if (r, c) != (9, 9) {
                     assert!(got.len() < merged.len(), "{label}: {} vs merged {}", got.len(), merged.len());
+                }
+            }
+            // Joint envelope (#1371 instance rows): a window in the gap between cell (5, 5)'s
+            // content and its ATTRIB copy still finds that cell, and single-cell leaves keep the
+            // search exact below an identity parent (conservative below a placed one).
+            let mut joint_points = merged_points.clone();
+            joint_points.push(base);
+            let at = parent.mul(&Mat4::from_insert_cell(&ins, base, 5, 5, None));
+            let (gx, gy) = at.apply_xy(250.0, 0.5);
+            let gap = [gx - 0.5, gy - 0.5, gx + 0.5, gy + 0.5];
+            let joint: Vec<(u16, u16)> = placed_window_cells(&ins, base, &merged_points, gap, 1e12, parent)
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+            assert!(joint.contains(&(5, 5)), "gap window lost its cell: {joint:?}");
+            for row in 0..10u16 {
+                for col in 0..10u16 {
+                    let m = parent.mul(&Mat4::from_insert_cell(&ins, base, row, col, None));
+                    let b = placed_box(&m, &joint_points);
+                    if hits(b, gap) {
+                        assert!(joint.contains(&(row, col)), "joint search lost ({row},{col})");
+                    } else if parent == Mat4::IDENTITY {
+                        let grown = [b[0] - 1e-6, b[1] - 1e-6, b[2] + 1e-6, b[3] + 1e-6];
+                        if !hits(grown, gap) {
+                            assert!(!joint.contains(&(row, col)), "joint search kept ({row},{col})");
+                        }
+                    }
                 }
             }
             // No ATTRIBs: identical to the plain content-only search.
