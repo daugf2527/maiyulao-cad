@@ -53,8 +53,8 @@ use crate::pdf_curves::{
 use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
-// sanitize_layer_name removes control characters. This internal key can
-// never alias a PDF layer, even during overprint removal or glyph merging.
+// OCG keys never contain NUL (see `extract_ocg_name`), so this internal key
+// can never alias a PDF layer, even during overprint removal or glyph merging.
 const DIMENSION_PREFIX: char = '\0';
 
 #[derive(Default)]
@@ -959,6 +959,70 @@ fn sanitize_layer_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
+/// Layer names for the OCG keys of one import, shared by all of its pages so
+/// an OCG keeps one layer across them. Distinct OCG names stay distinct layers
+/// even when sanitizing (`A,B` and `A_B`) or the case-insensitive layer table
+/// (`Wall` and `WALL`) would fold them together: the later one gets the `_2`,
+/// `_3`, ... suffix `sanitize_cad_name` uses. Pages resolve in page order, so
+/// the suffixes are deterministic.
+#[derive(Default)]
+struct PdfLayerNames {
+    by_key: HashMap<String, String>,
+    used: HashSet<String>,
+}
+
+impl PdfLayerNames {
+    fn resolve(&mut self, key: &str) -> String {
+        if let Some(name) = self.by_key.get(key) {
+            return name.clone();
+        }
+        // Layer 0 is the default for unlayered content; an OCG named 0 joins it.
+        let name = match sanitize_layer_name(key) {
+            Some(base) if base != "0" => self.unique(base),
+            _ => "0".to_owned(),
+        };
+        self.by_key.insert(key.to_owned(), name.clone());
+        name
+    }
+
+    fn unique(&mut self, base: String) -> String {
+        use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
+        use acadrust::tables::normalize_name;
+        if self.used.insert(normalize_name(&base)) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let suffix = format!("_{n}");
+            let mut units = suffix.len();
+            let head: String = base
+                .chars()
+                .take_while(|c| {
+                    units += c.len_utf16();
+                    units <= SYMBOL_LEN_EXTNAMES
+                })
+                .collect();
+            let candidate = format!("{}{suffix}", head.trim_end());
+            if self.used.insert(normalize_name(&candidate)) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+}
+
+/// Replace every OCG key on `page` with its layer name, keeping the dimension marker.
+fn resolve_layer_names(page: &mut DecodedPdfPage, names: &mut PdfLayerNames) {
+    for layer in page.paths.iter_mut().map(|p| &mut p.layer)
+        .chain(page.texts.iter_mut().map(|t| &mut t.layer))
+        .chain(page.images.iter_mut().map(|i| &mut i.layer))
+    {
+        let marked = layer.starts_with(DIMENSION_PREFIX);
+        let name = names.resolve(layer.strip_prefix(DIMENSION_PREFIX).unwrap_or(layer.as_str()));
+        *layer = if marked { format!("{DIMENSION_PREFIX}{name}") } else { name };
+    }
+}
+
 fn normalize_ps_font_key(raw: &str) -> String {
     let s = raw.trim().trim_start_matches('/');
     let s = if s.len() > 7
@@ -1021,10 +1085,16 @@ fn collect_font_descriptor_caps(fonts: &Dict<'_>, out: &mut HashMap<String, f64>
     }
 }
 
+/// The key an OCG is layered by: its decoded name, trimmed, or `None` when no
+/// character of it survives into a layer name. OCGs share a layer only when
+/// their keys match; [`PdfLayerNames`] turns keys into layer names.
 fn extract_ocg_name(dict: &Dict<'_>) -> Option<String> {
     let name = |d: &Dict<'_>| {
         let bytes = d.get::<PdfString<'_>>(NAME)?;
-        sanitize_layer_name(&decode_pdf_text_bytes(&bytes)?)
+        let raw = decode_pdf_text_bytes(&bytes)?;
+        sanitize_layer_name(&raw)?;
+        // NUL marks dimension layers; U+0001 sanitizes to the same layer name.
+        Some(raw.trim().replace(DIMENSION_PREFIX, "\u{1}"))
     };
     name(dict).or_else(|| name(&dict.get::<Dict<'_>>(b"OCG")?))
 }
@@ -2870,6 +2940,7 @@ fn decode_all_pdf_pages_parallel(
     settings: &InterpreterSettings,
     doc: &mut CadDocument,
     known_layers: &mut HashSet<String>,
+    layer_names: &mut PdfLayerNames,
     has_dashed: &mut bool,
 ) -> Result<PdfParallelFoldResult, CadError> {
     let total_pages = pages.len();
@@ -2924,7 +2995,7 @@ fn decode_all_pdf_pages_parallel(
             });
 
         for decoded_res in batch_decoded {
-            let decoded = decoded_res?;
+            let mut decoded = decoded_res?;
             if decoded.page_idx == 0 {
                 out.primary_scale = decoded.scale.clone();
             } else {
@@ -2939,6 +3010,7 @@ fn decode_all_pdf_pages_parallel(
                 out.total_short_strokes.saturating_add(decoded.short_strokes);
             out.total_rasters = out.total_rasters.saturating_add(decoded.raster_images);
             out.truncated_entities |= decoded.truncated_entities;
+            resolve_layer_names(&mut decoded, layer_names);
             append_decoded_page_to_doc(doc, known_layers, has_dashed, decoded, None);
         }
         page_start = page_end;
@@ -2953,6 +3025,7 @@ fn decode_all_pdf_pages_parallel(
 struct SinglePageFoldOut<'a> {
     doc: &'a mut CadDocument,
     known_layers: &'a mut HashSet<String>,
+    layer_names: &'a mut PdfLayerNames,
     has_dashed: &'a mut bool,
 }
 
@@ -2982,7 +3055,7 @@ fn decode_single_pdf_page_fold(
     };
     if let Some(page) = pages.get(target_idx) {
         crate::cache_version::check_cancelled_typed()?;
-        let decoded = decode_single_pdf_page(
+        let mut decoded = decode_single_pdf_page(
             pdf,
             page,
             &PdfDecodeOpts {
@@ -3002,6 +3075,7 @@ fn decode_single_pdf_page_fold(
         single.total_rasters = decoded.raster_images;
         single.truncated_entities = decoded.truncated_entities;
         single.primary_scale = decoded.scale.clone();
+        resolve_layer_names(&mut decoded, out.layer_names);
         append_decoded_page_to_doc(
             out.doc,
             out.known_layers,
@@ -3063,6 +3137,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
     let mut has_dashed = false;
     let mut known_layers: HashSet<String> = HashSet::new();
     known_layers.insert("0".to_string());
+    let mut layer_names = PdfLayerNames::default();
 
     let fold = match scope {
         PdfLoadScope::SinglePage(target_idx) => decode_single_pdf_page_fold(
@@ -3074,6 +3149,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
             &mut SinglePageFoldOut {
                 doc: &mut doc,
                 known_layers: &mut known_layers,
+                layer_names: &mut layer_names,
                 has_dashed: &mut has_dashed,
             },
         )?,
@@ -3084,6 +3160,7 @@ pub(crate) fn load_pdf_as_cad_document_scoped(
             &settings,
             &mut doc,
             &mut known_layers,
+            &mut layer_names,
             &mut has_dashed,
         )?,
     };
@@ -3294,6 +3371,7 @@ pub(crate) fn load_single_pdf_page_for_export_with_mode(
         ..PdfDecodeOpts::single(page_idx, entity_budget, &settings)
     };
     let mut decoded = decode_single_pdf_page(&pdf, &pages[page_idx], &options)?;
+    resolve_layer_names(&mut decoded, &mut PdfLayerNames::default());
 
     let placement_paths = if recover_placements {
         let paths = crate::pdf_origin::read_placements(&pages[page_idx], entity_budget)?;
@@ -5117,6 +5195,105 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
     }
 
     #[test]
+    fn pdf_layer_names_keep_distinct_ocgs_apart_after_sanitizing_1581() {
+        use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
+        let mut names = PdfLayerNames::default();
+        // Sanitizing folds these onto one name; each OCG keeps its own layer,
+        // and a key seen again maps to the layer it got first.
+        for (key, want) in [
+            ("A,B", "A_B"),
+            ("A;B", "A_B_2"),
+            ("A_B", "A_B_3"),
+            ("A,B", "A_B"),
+            ("A_B", "A_B_3"),
+            // The layer table ignores case the way acadrust compares names.
+            ("Wall", "Wall"),
+            ("WALL", "WALL_2"),
+            ("wall", "wall_3"),
+            ("ölçü", "ölçü"),
+            ("ÖLÇÜ", "ÖLÇÜ_2"),
+            // Dotless i is not I, so these are two layers without a suffix.
+            ("YAZI", "YAZI"),
+            ("Yazı", "Yazı"),
+            // A suffixed name never collides with a later literal one.
+            ("A_B_2", "A_B_2_2"),
+            // Layer 0 is shared by unlayered content and an OCG named 0;
+            // a name with nothing legal in it falls back to it as well.
+            ("0", "0"),
+            (" 0 ", "0"),
+            (",=", "0"),
+            ("", "0"),
+        ] {
+            assert_eq!(names.resolve(key), want, "key={key:?}");
+            assert!(crate::drawing::valid_name(want), "{want:?}");
+        }
+        // A suffix on a full-length name still fits the UTF-16 limit.
+        let long = "a".repeat(SYMBOL_LEN_EXTNAMES);
+        assert_eq!(names.resolve(&long), long);
+        let twin = names.resolve(&format!("{long},"));
+        assert_eq!(twin, format!("{}_2", "a".repeat(SYMBOL_LEN_EXTNAMES - 2)));
+        assert_eq!(twin.encode_utf16().count(), SYMBOL_LEN_EXTNAMES);
+        assert!(crate::drawing::valid_name(&twin));
+        let astral = "\u{1F600}".repeat(127);
+        assert_eq!(names.resolve(&astral), astral);
+        let astral_twin = names.resolve(&format!("{astral},"));
+        assert_eq!(astral_twin, format!("{}_2", "\u{1F600}".repeat(126)));
+        assert!(astral_twin.encode_utf16().count() <= SYMBOL_LEN_EXTNAMES);
+    }
+
+    #[test]
+    fn pdf_ocgs_with_colliding_sanitized_names_import_as_separate_layers_1581() {
+        let audit_symbol_findings = |doc: &CadDocument| -> Vec<String> {
+            crate::writeback::spec_audit::audit_dxf_spec(doc)
+                .findings
+                .into_iter()
+                .filter(|f| f.code.starts_with("symbol_name"))
+                .map(|f| f.message)
+                .collect()
+        };
+        let layer_counts = |doc: &CadDocument| {
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            for e in doc.entities() {
+                *counts.entry(e.common().layer.clone()).or_default() += 1;
+            }
+            counts
+        };
+        let want = |pairs: &[(&str, usize)]| {
+            pairs.iter().map(|(n, c)| ((*n).to_owned(), *c)).collect::<std::collections::BTreeMap<_, _>>()
+        };
+
+        // One page through the cad.importPdf path.
+        let page = export_page(build_ocg_book_pdf(&[&["A,B", "A_B", "Wall", "WALL"]]), 1);
+        assert_eq!(
+            layer_counts(&page.doc),
+            want(&[("A_B", 1), ("A_B_2", 1), ("WALL_2", 1), ("Wall", 1)])
+        );
+        for name in ["A_B", "A_B_2", "Wall", "WALL_2"] {
+            assert!(page.doc.layers.iter().any(|l| l.name == name), "{name}");
+        }
+        assert_eq!(audit_symbol_findings(&page.doc), Vec::<String>::new());
+
+        // Every page of a book shares one naming: an OCG name keeps its layer
+        // on each page, and surrounding spaces are not part of the name.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ocg_book.pdf");
+        std::fs::write(
+            &path,
+            build_ocg_book_pdf(&[&["A,B", "A_B", "Wall"], &["WALL", "A_B", "A;B", " Wall "]]),
+        )
+        .unwrap();
+        let all = load_pdf_as_cad_document_scoped(&path, PdfLoadScope::AllPages).unwrap();
+        assert_eq!(
+            layer_counts(&all.doc),
+            want(&[("A_B", 1), ("A_B_2", 2), ("A_B_3", 1), ("WALL_2", 1), ("Wall", 2)])
+        );
+        for name in ["A_B", "A_B_2", "A_B_3", "Wall", "WALL_2"] {
+            assert!(all.doc.layers.iter().any(|l| l.name == name), "{name}");
+        }
+        assert_eq!(audit_symbol_findings(&all.doc), Vec::<String>::new());
+    }
+
+    #[test]
     fn pdf_unicode_preserves_text_around_isolated_utf16_surrogates() {
         let name = b"\xFE\xFF\x00A\xD8\x00\x00B\xDC\x00\x00C";
         assert_eq!(decode_pdf_text_bytes(name).as_deref(), Some("A\u{FFFD}B\u{FFFD}C"));
@@ -5408,6 +5585,34 @@ q 0 0 0 rg BT /F1 12 Tf 10 160 Td (OPAQUE) Tj ET Q\n";
             objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
         }
         objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        pdf_from_objects(&objs)
+    }
+
+    /// Pages whose strokes each sit on their own OCG, named as given.
+    fn build_ocg_book_pdf(pages: &[&[&str]]) -> Vec<u8> {
+        let mut objs = vec!["<< /Type /Catalog /Pages 2 0 R >>".to_string(), String::new()];
+        let mut kids = Vec::new();
+        for ocgs in pages {
+            let (mut props, mut stream) = (String::new(), String::new());
+            for (i, name) in ocgs.iter().enumerate() {
+                objs.push(format!("<< /Type /OCG /Name ({name}) >>"));
+                props.push_str(&format!(" /L{i} {} 0 R", objs.len()));
+                let y = 20 + 10 * i;
+                stream.push_str(&format!("/OC /L{i} BDC 20 {y} m 120 {y} l S EMC\n"));
+            }
+            let page_id = objs.len() + 1;
+            kids.push(format!("{page_id} 0 R"));
+            objs.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Properties <<{props} >> >> /Contents {} 0 R >>",
+                page_id + 1
+            ));
+            objs.push(format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()));
+        }
+        objs[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), pages.len());
+        pdf_from_objects(&objs)
+    }
+
+    fn pdf_from_objects(objs: &[String]) -> Vec<u8> {
         let mut buf: Vec<u8> = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
         let mut offsets = Vec::new();
         for (idx, body) in objs.iter().enumerate() {
