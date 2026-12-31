@@ -1523,6 +1523,14 @@ pub struct DiffOutcome {
     pub file_a: String,
     pub file_b: String,
     pub layout: String,
+    /// How `layout` was chosen, in the vocabulary of `measure` / `audit` (Scheme A, #1351).
+    pub layout_selection_reason: String,
+    /// Drawing B's layout under its `$TILEMODE`, reported beside the Scheme A choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_layout_per_tilemode: Option<String>,
+    /// Drawing B's compared layout. The redline and `--with-axes` are drawn on B.
+    #[serde(skip)]
+    pub target_layout: String,
     pub total_a: usize,
     pub total_b: usize,
     pub unresolved_a: usize,
@@ -3424,6 +3432,57 @@ fn compute_block_content_hashes_for_ents(
     cache
 }
 
+/// The layouts one `diff` request compares, one per revision.
+#[derive(Debug)]
+struct DiffLayouts {
+    a: String,
+    b: String,
+    reason: String,
+    active_layout_per_tilemode: Option<String>,
+}
+
+/// `diff` chooses its layout with the measure/audit rule (`resolve_measure_layout_with_reason`,
+/// Scheme A): `auto` compares Model whenever Model holds visible entities, so an edit to model
+/// geometry of a drawing saved on a sheet tab is compared instead of the sheet's top-level
+/// VIEWPORT / title block (#1351). Both revisions compare the same space: when only one has a
+/// non-empty Model, the other compares its (empty) Model too, so erasing or first drawing every
+/// model entity is reported rather than one revision's Model being compared with the other's sheet.
+/// An explicit `--layout` resolves to that layout in each revision. `measure_*` are the
+/// `(layout, reason, active_layout_per_tilemode)` that rule gives for each revision.
+fn pick_diff_layouts(
+    doc_a: &CadDocument,
+    doc_b: &CadDocument,
+    measure_a: (String, String, Option<String>),
+    measure_b: (String, String, Option<String>),
+) -> DiffLayouts {
+    const MODEL: &str = "measure_defaults_to_model_space";
+    let ((raw_a, reason_a, _), (raw_b, reason_b, active_b)) = (measure_a, measure_b);
+    if reason_a != MODEL && reason_b != MODEL {
+        return DiffLayouts {
+            a: raw_a,
+            b: raw_b,
+            reason: reason_b,
+            active_layout_per_tilemode: active_b,
+        };
+    }
+    let model_of = |doc: &CadDocument, resolved: String, reason: &str| {
+        if reason == MODEL {
+            return resolved;
+        }
+        crate::collect_layouts(doc)
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|name| crate::is_model_layout(doc, name))
+            .unwrap_or(resolved)
+    };
+    DiffLayouts {
+        a: model_of(doc_a, raw_a, &reason_a),
+        b: model_of(doc_b, raw_b, &reason_b),
+        reason: MODEL.to_string(),
+        active_layout_per_tilemode: active_b,
+    }
+}
+
 fn probe_diff_scale_ctx(
     doc: &CadDocument,
     layout_arg: &str,
@@ -3984,8 +4043,13 @@ pub fn diff_impl_opts_with_theme(
     let xref_b = crate::fidelity_ext::collect_xref_status_rs(&doc_b, pb_path);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_a, &xref_a);
     crate::append_doc_degraded_reasons(&mut diff_degraded_reasons, &probe_b, &xref_b);
+    let measure_b =
+        crate::resolve_measure_layout_with_reason(&doc_b, layout_arg, &build_layer_states(&doc_b))?;
+    let measure_a =
+        crate::resolve_measure_layout_with_reason(&doc_a, layout_arg, &build_layer_states(&doc_a))?;
+    let layouts = pick_diff_layouts(&doc_a, &doc_b, measure_a, measure_b);
     // Lightweight scale probe on doc_b (avoids extracting & hashing doc_b twice!)
-    let scale_b_probe = probe_diff_scale_ctx(&doc_b, layout_arg)?;
+    let scale_b_probe = probe_diff_scale_ctx(&doc_b, &layouts.b)?;
     let q_bin = (scale_b_probe.sheet_diag * 1e-6).max(scale_b_probe.coincident_tol());
     let q_step = {
         let inv = 1.0 / q_bin;
@@ -3996,9 +4060,9 @@ pub fn diff_impl_opts_with_theme(
         }
     };
     let (layout_name, mut ents_a, _scale_a, mut unresolved_a) =
-        extract_diff_entities_aligned(&doc_a, Some(pa_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_a, Some(pa_path), &layouts.a, auto_rotate, None, q_step)?;
     let (_layout_b, ents_b, scale_b, unresolved_b) =
-        extract_diff_entities_aligned(&doc_b, Some(pb_path), layout_arg, auto_rotate, None, q_step)?;
+        extract_diff_entities_aligned(&doc_b, Some(pb_path), &layouts.b, auto_rotate, None, q_step)?;
     let tol = tol_opt
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or_else(|| scale_b.default_diff_tol());
@@ -4017,7 +4081,7 @@ pub fn diff_impl_opts_with_theme(
             let (_la, aligned_a, _, unresolved) = extract_diff_entities_aligned(
                 &doc_a,
                 Some(pa_path),
-                layout_arg,
+                &layouts.a,
                 auto_rotate,
                 Some(sim),
                 q_step,
@@ -4411,7 +4475,7 @@ pub fn diff_impl_opts_with_theme(
         export_diff_redline_pdf(
             path_b,
             pdf_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             &revclouds,
@@ -4425,7 +4489,7 @@ pub fn diff_impl_opts_with_theme(
         render_file_with_revclouds(
             path_b,
             jpg_p,
-            layout_arg,
+            &layouts.b,
             auto_rotate,
             theme,
             None,
@@ -4465,6 +4529,9 @@ pub fn diff_impl_opts_with_theme(
         file_a: path_a.to_string(),
         file_b: path_b.to_string(),
         layout: layout_name,
+        layout_selection_reason: layouts.reason,
+        active_layout_per_tilemode: layouts.active_layout_per_tilemode,
+        target_layout: layouts.b,
         total_a: total_a + unresolved_a,
         total_b: total_b + unresolved_b,
         unresolved_a,
@@ -5803,5 +5870,95 @@ mod tests {
         // Real measurable dimensions alongside parenthesized detail/grid callouts
         assert!(!is_descriptive_or_range_dim("3600 (B/2)"));
         assert!(!is_descriptive_or_range_dim("2400 (A/3)"));
+    }
+
+    /// A drawing saved on its sheet tab (`$TILEMODE=0`): a sheet border on Layout1 plus,
+    /// when given, one model LINE on `model_layer`, and the border on `border_layer`.
+    fn tilemode0_sheet_doc(model_layer: Option<&str>, border_layer: &str) -> acadrust::CadDocument {
+        use acadrust::entities::{Line, LwPolyline};
+        use acadrust::types::Vector2;
+        let mut doc = acadrust::CadDocument::new();
+        doc.header.show_model_space = false;
+        if let Some(layer) = model_layer {
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 40.0, 0.0, 0.0);
+            line.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+        let mut border = LwPolyline::from_points(vec![
+            Vector2::new(0.0, 0.0),
+            Vector2::new(841.0, 0.0),
+            Vector2::new(841.0, 594.0),
+            Vector2::new(0.0, 594.0),
+        ]);
+        border.close();
+        border.common.layer = border_layer.to_string();
+        doc.add_entity_to_layout(EntityType::LwPolyline(border), "Layout1").unwrap();
+        doc
+    }
+
+    fn diff_tilemode0_pair(
+        a: &acadrust::CadDocument,
+        b: &acadrust::CadDocument,
+        layout: &str,
+    ) -> DiffOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, pb) = (dir.path().join("a.dxf"), dir.path().join("b.dxf"));
+        acadrust::DxfWriter::new(a).write_to_file(&pa).unwrap();
+        acadrust::DxfWriter::new(b).write_to_file(&pb).unwrap();
+        diff_impl_opts(pa.to_str().unwrap(), pb.to_str().unwrap(), layout, false, None, None, None, false)
+            .unwrap()
+    }
+
+    #[test]
+    fn diff_auto_compares_model_space_of_a_drawing_saved_on_its_sheet() {
+        let a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert!(crate::is_model_layout(&b, &out.target_layout), "{}", out.target_layout);
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some("Layout1"));
+        assert_eq!((out.modified, out.total_changes), (1, 1), "{:?}", out.changes.iter().map(|c| &c.detail).collect::<Vec<_>>());
+        assert_eq!(out.changes[0].detail, "layer: 'Deck' -> 'Stairs'");
+
+        // An explicit sheet is still honoured: its only entity, the border, did not change.
+        let sheet = diff_tilemode0_pair(&a, &b, "Layout1");
+        assert_eq!(sheet.layout_selection_reason, "explicit_arg");
+        assert_eq!(sheet.target_layout, "Layout1");
+        assert!(sheet.total_a >= 1, "the border is compared");
+        assert_eq!(sheet.total_changes, 0);
+    }
+
+    #[test]
+    fn diff_auto_keeps_both_revisions_in_model_when_one_model_is_empty() {
+        let drawn = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let erased = tilemode0_sheet_doc(None, "FRAME");
+        let removed = diff_tilemode0_pair(&drawn, &erased, "auto");
+        assert_eq!(removed.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!((removed.removed, removed.added, removed.total_changes), (1, 0, 1));
+        let added = diff_tilemode0_pair(&erased, &drawn, "auto");
+        assert_eq!((added.removed, added.added, added.total_changes), (0, 1, 1));
+        assert!(crate::is_model_layout(&erased, &added.layout), "{}", added.layout);
+    }
+
+    #[test]
+    fn diff_auto_falls_back_to_the_sheet_when_both_models_are_empty() {
+        let a = tilemode0_sheet_doc(None, "FRAME");
+        let b = tilemode0_sheet_doc(None, "TITLE");
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_fallback_empty_model");
+        assert_eq!(out.target_layout, "Layout1");
+        assert_eq!((out.modified, out.total_changes), (1, 1));
+    }
+
+    #[test]
+    fn diff_auto_on_a_model_tab_drawing_is_unchanged_by_scheme_a() {
+        let mut a = tilemode0_sheet_doc(Some("Deck"), "FRAME");
+        let mut b = tilemode0_sheet_doc(Some("Stairs"), "FRAME");
+        a.header.show_model_space = true;
+        b.header.show_model_space = true;
+        let out = diff_tilemode0_pair(&a, &b, "auto");
+        assert_eq!(out.layout_selection_reason, "measure_defaults_to_model_space");
+        assert_eq!(out.active_layout_per_tilemode.as_deref(), Some(out.layout.as_str()));
+        assert_eq!(out.modified, 1);
     }
 }

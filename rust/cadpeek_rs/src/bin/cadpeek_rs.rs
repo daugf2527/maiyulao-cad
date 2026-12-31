@@ -992,7 +992,7 @@ AI AGENT NOTES:
         file_a: String,
         /// Revised (new) .dwg or .dxf file
         file_b: String,
-        /// Layout name (default: auto)
+        /// Layout name (default: auto = Model whenever Model has visible entities, as in measure/audit)
         #[arg(long, default_value = "auto")]
         layout: String,
         /// Disable automatic UCS rotation normalization

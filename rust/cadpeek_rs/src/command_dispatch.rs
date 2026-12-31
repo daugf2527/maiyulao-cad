@@ -3004,7 +3004,7 @@ pub fn execute_diff(req: DiffRequest<'_>) -> Result<(DiffOutcome, Value), CadErr
             attach_axis_locations_to_json_with_pack(
                 &mut v,
                 req.file_b,
-                req.layout,
+                &res.target_layout,
                 req.auto_rotate,
                 Some(&pack),
             )?;
