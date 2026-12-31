@@ -1,7 +1,7 @@
 //! A printed 1:N describes the original sheet, before fitting a crop to PDF.
 use super::{PdfViewport, PreparedLayout, RichPrimitive, RichSceneIR};
 use crate::frame_viewports::FrameView;
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleText};
 use acadrust::CadDocument;
 
 #[cfg(test)]
@@ -132,10 +132,23 @@ fn unitless_witness(
             })
         })
         .collect();
-    let witness = resolve_pdf_paper_scale(&texts);
+    // The labels sit on the original sheet, so `1:100 @ A1 / 1:200 @ A3` is chosen by the
+    // layout's paper, never by the PDF page this frame was fitted to (always A3 here).
+    let sheet = layout_sheet_mm(doc, &layout.raw_layout);
+    let witness = resolve_pdf_paper_scale_on_sheet(&texts, sheet);
     crate::cad_trace!("pdf.frame_scale", "paper_mm" => mm, "viewport_ratio" => ratio,
-        "witness" => witness.source, "printed_ratio" => witness.ratio);
+        "sheet_mm" => sheet, "witness" => witness.source, "printed_ratio" => witness.ratio);
     (witness.source == "printed_scale"
         && crate::pdf_ingest::viewport_scales_agree(witness.ratio?, ratio))
     .then_some(mm)
+}
+
+/// Paper size of `raw_layout` in millimetres (DXF 44/45 are millimetres whatever the plot paper
+/// units), or `None` when the layout records no usable paper.
+fn layout_sheet_mm(doc: &CadDocument, raw_layout: &str) -> Option<(f64, f64)> {
+    let l = crate::scene_ir::layout_for_plot(doc, raw_layout)?;
+    [l.paper_width, l.paper_height]
+        .iter()
+        .all(|n| n.is_finite() && *n > 0.0)
+        .then_some((l.paper_width, l.paper_height))
 }

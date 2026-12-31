@@ -472,6 +472,61 @@ fn whole_sheet_export_without_views_is_left_as_it_was() {
     assert!(!page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
 }
 
+/// #1535: the unitless sheet of [`whole_sheet`] with one 1:100 view, whose title block lists the
+/// drawing per plot size (the tagged lines outrank its stray untagged 1:50). `paper` is what
+/// the layout's plot settings record, in millimetres.
+fn sheet_with_alternatives(paper: (f64, f64)) -> CadDocument {
+    let mut doc = whole_sheet(0, &[40000.]);
+    for (y, line) in [(40., "SCALE 1:100 @ A1 / 1:200 @ A3"), (60., "SCALE 1:100")] {
+        let text = Text::with_value(line.to_string(), Vector3::new(600., y, 0.)).with_height(5.);
+        doc.add_entity_to_layout(EntityType::Text(text), "Layout1")
+            .unwrap();
+    }
+    for object in doc.objects.values_mut() {
+        if let acadrust::objects::ObjectType::Layout(l) = object {
+            if l.name == "Layout1" {
+                (l.paper_width, l.paper_height) = paper;
+                l.plot_paper_units = 1;
+            }
+        }
+    }
+    doc
+}
+
+#[test]
+fn unitless_sheet_picks_its_printed_alternative_by_the_layout_paper() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The page is fitted to A3 either way, so only the layout's own paper can pick `@ A1`.
+    let (pdf, page, info) =
+        export_whole(&tmp, "alt-a1", &sheet_with_alternatives((841., 594.)), "Layout1");
+    assert_eq!((info.width_pt, info.height_pt), (1190.55, 841.89));
+    assert!(!info.ambiguous_frame_scale);
+    assert!(info.model_mm_per_paper_mm.is_some());
+    assert!(!page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"));
+    let back =
+        load_single_pdf_page_for_export(&pdf, page, PdfScaleMode::Auto, PdfCurveMode::Native)
+            .unwrap();
+    assert_eq!(back.scale_source, "pdf_vp_measure");
+    let lines: Vec<_> = back
+        .doc
+        .entities()
+        .filter_map(|e| match e {
+            EntityType::Line(l) => Some((l.end.x - l.start.x).hypot(l.end.y - l.start.y)),
+            _ => None,
+        })
+        .collect();
+    assert!(lines.iter().any(|l| (l - 20000.).abs() < 1.), "{lines:?}");
+    // The 1:200 an A3 sheet carries, or paper the line does not list, cannot vouch for the view.
+    for (name, paper) in [("alt-a3", (420., 297.)), ("alt-a4", (210., 297.)), ("alt-none", (0., 0.))]
+    {
+        let (pdf, page, info) =
+            export_whole(&tmp, name, &sheet_with_alternatives(paper), "Layout1");
+        assert!(info.ambiguous_frame_scale, "{name}");
+        assert_eq!(info.model_mm_per_paper_mm, None, "{name}");
+        assert!(page_dict_has(&pdf, page, b"MaiyulaoUncalibratedFrame"), "{name}");
+    }
+}
+
 /// #1308: a VIEWPORT left in Model (a malformed or converted file) shows nothing on the Model
 /// page, so neither the whole Model page nor a --bbox crop of it may take that view's ratio.
 fn model_with_stray_view(stray: bool) -> CadDocument {

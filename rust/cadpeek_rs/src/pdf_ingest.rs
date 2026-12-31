@@ -12,8 +12,9 @@
 //!   explicitly as `is_raster_only = true` with `$INSUNITS = 0` so downstream takeoff fails closed.
 //! - Pages are classified by [`PdfPageContent`]; blank pages and pages whose only paint cannot be
 //!   materialized are never written as zero-entity drawings reported as success (#919).
-//! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale` (`graphic_scale_bar`,
-//!   `NTS` abstention, metric `1:N`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
+//! - Scale calibration reuses `scale_consensus::resolve_pdf_paper_scale_on_sheet` with the page
+//!   size (`graphic_scale_bar`, `NTS` abstention, metric `1:N`, sheet-bound `1:100 @ A1 /
+//!   1:200 @ A3`, imperial `1/8" = 1'-0"` / `1" = 20'`). Uncalibrated or NTS
 //!   PDFs keep `$INSUNITS = 0` (unitless paper mm) and never invent real-world metres/m².
 
 use std::collections::{HashMap, HashSet};
