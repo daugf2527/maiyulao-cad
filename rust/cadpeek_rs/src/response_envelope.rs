@@ -2506,15 +2506,51 @@ mod tests {
             layouts_data: vec![],
             total_net_area_unavailable_reason: Some("mixed_layout_coordinate_systems"),
             total_linear_length_unavailable_reason: Some("not_computed_in_loops_mode"),
+            degraded_reasons: vec![],
+            degraded_hints: vec![],
             units_source: None,
             native: None,
         };
         let env = ResponseEnvelope::new(Some("doc-42".to_string()), body);
         let mut val = serde_json::to_value(&env).expect("serialize measure body");
+        for key in ["degraded_reasons", "degraded_hints", "units_source"] {
+            assert!(
+                val.get(key).is_none(),
+                "empty summary provenance `{key}` must be omitted: {val}"
+            );
+        }
         let before = serde_json::to_string(&val).unwrap();
         crate::doc_identity::attach_agent_fields(&mut val, Some("doc-42"));
         let after = serde_json::to_string(&val).unwrap();
         assert_eq!(before, after, "ResponseEnvelope must be attach_agent_fields fixed point");
+    }
+
+    #[test]
+    fn multi_layout_measure_body_serializes_summary_unit_conflict() {
+        let reasons = vec![Value::from(crate::scene_ir::UNIT_CONTEXT_CONFLICT)];
+        let hints = crate::agent_hints::degraded_hints(&reasons);
+        assert_eq!(hints.len(), reasons.len(), "hints must mirror reasons one-to-one");
+        assert_eq!(hints[0]["reason_code"], crate::scene_ir::UNIT_CONTEXT_CONFLICT);
+        let body = MultiLayoutMeasureBody::<Value> {
+            multi_layout: true,
+            active_layout: "all",
+            layout_count: 2,
+            total_net_area: Some(12.5),
+            total_linear_length: Some(3.0),
+            layouts_data: vec![],
+            total_net_area_unavailable_reason: None,
+            total_linear_length_unavailable_reason: None,
+            degraded_reasons: reasons.clone(),
+            degraded_hints: hints.clone(),
+            units_source: None,
+            native: None,
+        }
+        // A conflicted summary must not claim the saved unit.
+        .with_measure_finalize(false, None);
+        let val = serde_json::to_value(&body).expect("serialize measure body");
+        assert_eq!(val["degraded_reasons"], Value::Array(reasons));
+        assert_eq!(val["degraded_hints"], Value::Array(hints));
+        assert!(val.get("units_source").is_none(), "conflict must not claim units_source: {val}");
     }
 
     #[test]
