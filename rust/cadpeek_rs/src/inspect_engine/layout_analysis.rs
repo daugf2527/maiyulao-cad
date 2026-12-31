@@ -353,6 +353,13 @@ pub(crate) struct LayoutAnalysisInput<'a> {
     pub field_needs: LayoutFieldNeeds,
 }
 
+// Allow roundoff from the circular mean, not a range of near-orthogonal slopes.
+fn is_quarter_turn_multiple(angle: f64) -> bool {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let nearest = (angle / FRAC_PI_2).round() * FRAC_PI_2;
+    (angle - nearest).abs() <= PI * f64::EPSILON
+}
+
 fn detect_guarded_layout_rotation(
     ctx: &DocViewContext<'_>,
     input: &LayoutAnalysisInput<'_>,
@@ -366,11 +373,12 @@ fn detect_guarded_layout_rotation(
         ctx.rotation.do_rot,
         ctx.rotation.ucs_deg,
     );
-    // Authoritative PaperSpace PlotSettings orientation: if the PaperSpace layout explicitly
-    // specifies sheet dimensions and 0-deg plot rotation, inner oblique texts must not tilt the sheet.
+    // PlotSettings can only turn a physical sheet by multiples of 90 degrees.
+    // Oblique text visible through a viewport is not evidence of a tilted sheet.
     let mut layout_rot_rad = if !input.raw_layout.eq_ignore_ascii_case("Model")
         && layout_plot_info.as_ref().is_some_and(|pi| {
-            pi.sheet_dimensions_in_paper_units().is_some() && pi.plot_rotation_deg.abs() < 1.0
+            pi.sheet_dimensions_in_paper_units().is_some()
+                && (pi.plot_rotation_deg == 0.0 || !is_quarter_turn_multiple(cand_rot_rad))
         }) {
         0.0
     } else {
@@ -555,6 +563,50 @@ fn extract_frame_semantics(
     }
 }
 
+fn canonical_layout_bbox(
+    ctx: &DocViewContext<'_>,
+    input: &LayoutAnalysisInput<'_>,
+    layout_rot_rad: f64,
+    comb_rot: super::context::Rotation2D,
+) -> Option<BBoxDict> {
+    // A quarter turn preserves axis-aligned bounds exactly. Rotate the sheet that
+    // already accounts for plotted viewports: per-entity bounds omit VIEWPORT.
+    if !input.raw_layout.eq_ignore_ascii_case("Model")
+        && is_quarter_turn_multiple(layout_rot_rad)
+        && input.ents.iter().any(|e| matches!(e, EntityType::Viewport(_)))
+    {
+        if let Some(b) = input.bbox {
+            let (sin, cos) = (-layout_rot_rad).sin_cos();
+            let [x0, y0, x1, y1] = rot_bbox_aabb(
+                [b.xmin, b.ymin, b.xmax, b.ymax],
+                cos.round(),
+                sin.round(),
+            );
+            return Some(BBoxDict::from_bounds(x0, y0, x1, y1));
+        }
+    }
+
+    let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
+        Vec::with_capacity(input.visible_entities.min(65536));
+    for &e in input.ents {
+        if !entity_is_visible(e, &ctx.layer_states) {
+            continue;
+        }
+        if let Some(eb) = entity_bbox_rotated_indexed(
+            ctx.doc,
+            e,
+            &ctx.blk_bboxes,
+            Some(&ctx.xclip_index),
+            comb_rot.cos_a,
+            comb_rot.sin_a,
+            true,
+        ) {
+            canon_boxes.push(eb);
+        }
+    }
+    compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned())
+}
+
 /// Run reading-order row grouping, vertical labels, grid tables, title block, design notes,
 /// and callout clusters in either the canonical rotated frame or the upright layout frame.
 pub(crate) fn analyze_layout_semantics(
@@ -617,25 +669,7 @@ pub(crate) fn analyze_layout_semantics(
                 c
             })
             .collect();
-        let mut canon_boxes: Vec<(f64, f64, f64, f64)> =
-            Vec::with_capacity(input.visible_entities.min(65536));
-        for &e in input.ents {
-            if !entity_is_visible(e, &ctx.layer_states) {
-                continue;
-            }
-            if let Some(eb) = entity_bbox_rotated_indexed(
-                ctx.doc,
-                e,
-                &ctx.blk_bboxes,
-                Some(&ctx.xclip_index),
-                comb_rot.cos_a,
-                comb_rot.sin_a,
-                true,
-            ) {
-                canon_boxes.push(eb);
-            }
-        }
-        let canon_bbox = compute_smart_bbox_rs(&canon_boxes).or_else(|| input.bbox.cloned());
+        let canon_bbox = canonical_layout_bbox(ctx, input, layout_rot_rad, comb_rot);
 
         let out = extract_frame_semantics(
             ctx,
