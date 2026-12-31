@@ -43,9 +43,11 @@ fn drawing(dir: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(&spec, json!({"units": "mm", "entities": entities}).to_string()).unwrap();
     run(&["annotate", "--create", path_str(&spec), "-o", path_str(&cad)]);
     let dxf = std::fs::read_to_string(&cad).unwrap();
-    let stored = format!("\n{WHITESPACE_PLACEHOLDER}\n");
+    // DXF lines end in CRLF as AutoCAD writes them; keep whichever ending the writer used.
+    let eol = if dxf.contains("\r\n") { "\r\n" } else { "\n" };
+    let stored = format!("{eol}{WHITESPACE_PLACEHOLDER}{eol}");
     assert_eq!(dxf.matches(&stored).count(), 1, "the placeholder is stored once as a TEXT value");
-    std::fs::write(&cad, dxf.replace(&stored, &format!("\n{WHITESPACE_ONLY}\n"))).unwrap();
+    std::fs::write(&cad, dxf.replace(&stored, &format!("{eol}{WHITESPACE_ONLY}{eol}"))).unwrap();
     cad
 }
 
