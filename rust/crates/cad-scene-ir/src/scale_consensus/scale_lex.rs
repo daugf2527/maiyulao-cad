@@ -102,41 +102,31 @@ pub(super) fn has_nts_cue(s: &str) -> bool {
     })
 }
 
-/// Denominators captured by `(?:^|[^0-9])1\s*[:：]\s*(\d{1,5})(?:[^0-9]|$)` over the
-/// non-overlapping matches (each match consumes its surrounding boundary characters).
-pub(super) fn printed_ratio_denominators(s: &str) -> Vec<&str> {
-    let ratio_at = |one: usize| -> Option<(usize, usize, usize)> {
-        if char_at(s, one) != Some('1') {
+/// Read both integer sides without consuming separators between adjacent scale labels.
+/// A decimal fragment or a component of a chained ratio must not become a standalone vote.
+pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = (&str, &str)> {
+    s.match_indices([':', '\u{ff1a}']).filter_map(move |(at, colon)| {
+        let left = s[..at].trim_end();
+        let right = s[at + colon.len()..].trim_start();
+        let before = left.trim_end_matches(|c: char| c.is_ascii_digit());
+        let after = right.trim_start_matches(|c: char| c.is_ascii_digit());
+        let numerator = &left[before.len()..];
+        let denominator = &right[..right.len() - after.len()];
+        if !(1..=5).contains(&numerator.len()) || !(1..=5).contains(&denominator.len()) {
             return None;
         }
-        let colon = skip_ws(s, one + 1);
-        let c = char_at(s, colon).filter(|c| matches!(c, ':' | '：'))?;
-        let digits = skip_ws(s, colon + c.len_utf8());
-        digit_ends(s, digits).into_iter().take(5).rev().find_map(|end| match char_at(s, end) {
-            None => Some((digits, end, end)),
-            Some(n) if !n.is_ascii_digit() => Some((digits, end, end + n.len_utf8())),
-            Some(_) => None,
-        })
-    };
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < s.len() {
-        let mut found = None;
-        for (st, c) in s[pos..].char_indices().map(|(o, c)| (pos + o, c)) {
-            let at_start = if st == 0 { ratio_at(0) } else { None };
-            let after_sep = if c.is_ascii_digit() { None } else { ratio_at(st + c.len_utf8()) };
-            if let Some(m) = at_start.or(after_sep) {
-                found = Some(m);
-                break;
-            }
+        let preceding = before.trim_end();
+        let chained = preceding.strip_suffix([':', '\u{ff1a}'])
+            .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit));
+        if chained || after.trim_start().starts_with([':', '\u{ff1a}'])
+            || before.ends_with(['.', '-', '+'])
+            || after.strip_prefix('.').is_some_and(|suffix| suffix.starts_with(is_digit))
+            || before.ends_with(is_digit) || after.starts_with(is_digit)
+        {
+            return None;
         }
-        let Some((digits, end, match_end)) = found else {
-            break;
-        };
-        out.push(&s[digits..end]);
-        pos = match_end;
-    }
-    out
+        Some((numerator, denominator))
+    })
 }
 
 /// Groups of one imperial printed-scale match: `(whole, num, den, feet)`.

@@ -184,14 +184,19 @@ fn parse_nts_cue(raw: &str) -> bool {
 }
 
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
-    for m in scale_lex::printed_ratio_denominators(raw) {
-        if let Ok(denom) = m.parse::<f64>() {
-            if PREFERRED_SCALE_DENOMS
-                .iter()
-                .any(|&p| (denom - p).abs() <= 1e-6)
-            {
-                out.push(denom);
-            }
+    extract_ratio_votes(raw, false, out);
+}
+
+fn extract_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<f64>) {
+    for (left, right) in scale_lex::printed_ratios(raw) {
+        let (value, enlargement) = match (left, right) {
+            ("1", denominator) => (denominator, false),
+            (numerator, "1") if allow_enlargement => (numerator, true),
+            _ => continue,
+        };
+        let Ok(n) = value.parse::<f64>() else { continue };
+        if PREFERRED_SCALE_DENOMS.contains(&n) {
+            out.push(if enlargement { n.recip() } else { n });
         }
     }
 
@@ -1112,7 +1117,7 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
     let mut ticks: Vec<ScaleTickToken> = Vec::new();
     let mut unit_tokens: Vec<StandaloneUnitToken> = Vec::new();
     let mut tagged_ratios: Vec<f64> = Vec::new();
-    let mut all_ratios: Vec<f64> = Vec::new();
+    let mut untagged_ratios: Vec<f64> = Vec::new();
 
     for t in texts {
         let s = t.text.trim();
@@ -1137,13 +1142,10 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
                 cy: t.cy_mm,
             });
         }
-        let before = all_ratios.len();
-        extract_printed_scale_ratios(s, &mut all_ratios);
-        if all_ratios.len() > before {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("scale") || s.contains("比例") {
-                tagged_ratios.extend_from_slice(&all_ratios[before..]);
-            }
+        if s.to_ascii_lowercase().contains("scale") || s.contains("比例") {
+            extract_ratio_votes(s, true, &mut tagged_ratios);
+        } else {
+            extract_printed_scale_ratios(s, &mut untagged_ratios);
         }
     }
 
@@ -1188,14 +1190,22 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
             None
         }
     };
-    let untagged_drawing_ratios: Vec<f64> = all_ratios
-        .iter()
-        .copied()
-        .filter(|&r| r > 5.0)
-        .collect();
-    if let Some(r) =
-        pick_consensus(&tagged_ratios).or_else(|| pick_consensus(&untagged_drawing_ratios))
-    {
+    // Never let the slope filter remove one side of an explicit conflict. In particular
+    // 1:100 + 1:5 and 20:1 + an imperial 1:48 sheet must not scale the whole page.
+    let ratio = if tagged_ratios.is_empty() {
+        untagged_ratios.retain(|&r| r > 5.0);
+        pick_consensus(&untagged_ratios)
+    } else {
+        let Some(agreed) = pick_consensus(&tagged_ratios) else {
+            return PdfScaleResolution {
+                ratio: None,
+                is_nts: false,
+                source: "multi_scale_pdf_uncalibrated",
+            };
+        };
+        Some(agreed)
+    };
+    if let Some(r) = ratio {
         return PdfScaleResolution {
             ratio: Some(r),
             is_nts: false,

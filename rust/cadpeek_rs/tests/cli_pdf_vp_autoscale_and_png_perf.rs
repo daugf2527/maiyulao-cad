@@ -40,11 +40,16 @@ fn write_synthetic_vp_pdf(out_path: &Path, vp_array_pdf: &str, text_line: &str) 
     let stream = format!(
         "0 0 0 RG 1 w 50 50 200 100 re S BT /F1 12 Tf 60 180 Td ({text_line}) Tj ET"
     );
+    let viewport = if vp_array_pdf.is_empty() {
+        String::new()
+    } else {
+        format!(" /VP {vp_array_pdf}")
+    };
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /VP {vp_array_pdf} >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R{viewport} >>"
         ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
         format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), stream),
@@ -68,6 +73,44 @@ fn write_synthetic_vp_pdf(out_path: &Path, vp_array_pdf: &str, text_line: &str) 
         .as_bytes(),
     );
     fs::write(out_path, pdf).expect("write synthetic pdf");
+}
+
+#[test]
+fn printed_scale_respects_enlargements_and_conflicting_votes_on_reopened_geometry() {
+    let td = tempfile::tempdir().expect("workspace");
+    // The PDF contains a 200 pt rectangle. Reopen the DXF to check the actual model width.
+    for (i, (label, expected, source)) in [
+        ("SCALE 20:1", Some(0.05), "printed_scale"),
+        ("SCALE: 2 : 1", Some(0.5), "printed_scale"),
+        ("SCALE 1:100 SCALE 1:5", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:1 2:1", None, "multi_scale_pdf_uncalibrated"),
+        (r#"SCALE 20:1 SCALE 1/4" = 1'-0""#, None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:50 SCALE 1:100", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100", Some(100.0), "printed_scale"),
+        ("SCALE 20:1 20:1", Some(0.05), "printed_scale"),
+        ("SCALE 20:1 NTS", None, "nts_abstained"),
+        ("2:1", None, "uncalibrated"),
+        ("SCALE 2.5:1", None, "uncalibrated"),
+        ("SCALE 20:10", None, "uncalibrated"),
+        ("SCALE 1:100.5", None, "uncalibrated"),
+        ("SCALE 1:100.", Some(100.0), "printed_scale"),
+        ("SCALE 20:1:50", None, "uncalibrated"),
+    ].into_iter().enumerate() {
+        write_synthetic_vp_pdf(&td.path().join(format!("{i}.pdf")), "", label);
+        let out = eval_js(td.path(), &format!(r#"
+            const imp = cad.importPdf("{i}.pdf", "{i}.dxf");
+            const poly = cad.query("{i}.dxf", {{ type: "LWPOLYLINE" }}).entities[0];
+            return {{ imp, width: poly.bbox[2] - poly.bbox[0] }};
+        "#));
+        let result = &out["result"];
+        let imp = &result["imp"];
+        assert_eq!(imp["scale_source"], source, "{label}");
+        assert_eq!(imp["scale_ratio"].as_f64(), expected, "{label}");
+        assert_eq!(imp["insertion_units"], if expected.is_some() { 4 } else { 0 }, "{label}");
+        let width = result["width"].as_f64().expect("reopened rectangle width");
+        let model_mm = 200.0 * 25.4 / 72.0 * expected.unwrap_or(1.0);
+        assert!((width / model_mm - 1.0).abs() < 1e-6, "{label}: {width} vs {model_mm}");
+    }
 }
 
 #[test]

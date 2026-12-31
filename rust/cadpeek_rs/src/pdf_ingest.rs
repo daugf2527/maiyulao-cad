@@ -2436,7 +2436,11 @@ fn resolve_pdf_page_vp_scale(
 
 /// A viewport conflict cannot be resolved by sampling dimensions from just one detail.
 pub(crate) fn allows_dimension_scale(source: &str) -> bool {
-    !matches!(source, "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated" | "anisotropic_vp_uncalibrated")
+    !matches!(
+        source,
+        "frame_viewport_uncalibrated" | "multi_viewport_uncalibrated"
+            | "anisotropic_vp_uncalibrated" | "multi_scale_pdf_uncalibrated"
+    )
 }
 
 /// Compact, thread-transferable decoded payload for one PDF page.
