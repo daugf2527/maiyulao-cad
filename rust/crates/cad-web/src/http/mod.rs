@@ -312,9 +312,24 @@ fn process_single_request(ctx: &mut ConnCtx<'_>, head: &ParsedHead) -> HttpRespo
     };
     let response = dispatch_authorized(ctx, head, is_api);
     if trace.is_some() && response.status >= 400 {
-        cad_runtime::cad_trace::mark_outcome(false, "HTTP_ERROR");
+        // OpenTelemetry HTTP server spans: a 5xx is the server's failure; a 4xx is the client's,
+        // so the span stays ok and keeps the code only as the reply note.
+        let code = response_error_code(&response);
+        let code = code.as_deref().unwrap_or("HTTP_ERROR");
+        cad_runtime::cad_trace::mark_outcome(response.status < 500, code);
     }
     response
+}
+
+/// Stable `code` of a JSON error body, such as `NOT_FOUND` or `SERVER_ERROR`. Anything else
+/// (no JSON, no code, or free text that could carry request data) yields `None`.
+fn response_error_code(response: &HttpResponse) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    let code = body.get("code").or_else(|| body.get("error_code"))?.as_str()?;
+    let stable = !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    stable.then(|| code.to_owned())
 }
 
 fn dispatch_authorized(ctx: &mut ConnCtx<'_>, head: &ParsedHead, is_api: bool) -> HttpResponse {

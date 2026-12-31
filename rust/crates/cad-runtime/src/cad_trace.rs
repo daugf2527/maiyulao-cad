@@ -128,6 +128,13 @@ fn active_flow_tracker() -> Option<Arc<Mutex<FlowTracker>>> {
     }
     let mtx = ACTIVE_FLOW.get_or_init(|| Mutex::new(None));
     let guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+    // Work on a thread without a request scope belongs to a request only when exactly one is
+    // live. With overlapping requests (concurrent Web calls) the newest is a guess, so such work
+    // is left unattributed rather than counted in another request's steps and drops. The count
+    // only changes under this lock, so it matches `guard`.
+    if ACTIVE_FLOW_SCOPES.load(Ordering::Relaxed) != 1 {
+        return None;
+    }
     guard.as_ref().and_then(Weak::upgrade)
 }
 
@@ -706,10 +713,14 @@ impl IdentityTrace {
         let prev_active = {
             let mtx = ACTIVE_FLOW.get_or_init(|| Mutex::new(None));
             let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-            guard.replace(Arc::downgrade(&flow))
+            let prev = guard.replace(Arc::downgrade(&flow));
+            // A fresh process-wide window only for the first live request: resetting it for an
+            // overlapping one would lift the limits another request is still counting against.
+            if ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed) == 0 {
+                clear_global_node_emits();
+            }
+            prev
         };
-        ACTIVE_FLOW_SCOPES.fetch_add(1, Ordering::Relaxed);
-        clear_global_node_emits();
         let scope = enter_identity_stats(Some(Arc::clone(&stats)));
         let entity_limit = flow.lock().unwrap_or_else(|e| e.into_inner()).entity_limit;
         emit(
@@ -820,12 +831,11 @@ impl Drop for IdentityTrace {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&self.stats_key);
         }
-        if let Some(mtx) = ACTIVE_FLOW.get() {
-            let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
-            let self_weak = Arc::downgrade(&self.flow);
-            if guard.as_ref().is_some_and(|w| w.ptr_eq(&self_weak)) {
-                *guard = self.prev_active.take().filter(|w| w.strong_count() > 0);
-            }
+        let mtx = ACTIVE_FLOW.get_or_init(|| Mutex::new(None));
+        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        let self_weak = Arc::downgrade(&self.flow);
+        if guard.as_ref().is_some_and(|w| w.ptr_eq(&self_weak)) {
+            *guard = self.prev_active.take().filter(|w| w.strong_count() > 0);
         }
         ACTIVE_FLOW_SCOPES.fetch_sub(1, Ordering::Relaxed);
     }
@@ -835,6 +845,9 @@ impl Drop for IdentityTrace {
 mod tests {
     use super::*;
     use crate::runtime_config::DEFAULT_TRACE_ENTITY_LIMIT;
+
+    /// Tests that open request scopes share the process-wide active flow and node window.
+    static SCOPE_TESTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn trace_destination_rejects_partial_lines_and_non_logs() -> io::Result<()> {
@@ -998,6 +1011,7 @@ mod tests {
 
     #[test]
     fn two_tier_limits_and_cross_thread_active_request_attribution() {
+        let _serial = SCOPE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(node_emit_limit("render.visit"), MAX_HOT_NODE_EMITS);
         assert_eq!(node_emit_limit("text.decode"), MAX_HOT_NODE_EMITS);
         assert_eq!(node_emit_limit("topo.spline_fallback"), MAX_HOT_NODE_EMITS);
@@ -1060,5 +1074,55 @@ mod tests {
         let snap2 = trace2.snapshot_flow();
         assert_eq!(snap2.suppressed_by_node.get("render.visit"), Some(&2));
         drop(trace2);
+    }
+
+    /// Overlapping requests (concurrent Web calls) never adopt work from a thread without a
+    /// scope, and a later request never resets the shared window an earlier one counts against.
+    #[test]
+    fn overlapping_requests_leave_unscoped_work_unattributed() {
+        use std::sync::mpsc;
+        let _serial = SCOPE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let first = IdentityTrace::begin_scoped("test", "first");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let second = std::thread::spawn(move || {
+            let trace = IdentityTrace::begin_scoped("test", "second");
+            // This request's own thread still records into its own scope.
+            record_step("second.own", "in", "out");
+            ready_tx.send(()).expect("main thread waits");
+            go_rx.recv().expect("main thread releases");
+            trace.snapshot_flow()
+        });
+        ready_rx.recv().expect("second request opened");
+
+        let stray = std::thread::spawn(|| {
+            record_step("stray.stage", "in", "out");
+            (0..10).filter(|_| allow_or_suppress_node("render.visit")).count() as u64
+        });
+        let stray_allowed = stray.join().expect("unscoped worker");
+        // Limited by the shared window, never by (and never counted in) a request.
+        assert_eq!(stray_allowed, MAX_HOT_NODE_EMITS);
+
+        let window_started = || {
+            GLOBAL_NODE_EMITS
+                .get()
+                .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()).started)
+        };
+        let before = window_started();
+        let third = IdentityTrace::begin_scoped("test", "third");
+        assert!(before.is_some());
+        assert_eq!(window_started(), before, "an overlapping request reset the shared window");
+        drop(third);
+
+        go_tx.send(()).expect("second request waits");
+        let snap2 = second.join().expect("second request thread");
+        let snap1 = first.snapshot_flow();
+        drop(first);
+        for snap in [&snap1, &snap2] {
+            assert!(!snap.steps.iter().any(|s| s.contains("stray.stage")), "{:?}", snap.steps);
+            assert_eq!(snap.suppressed_by_node.get("render.visit"), None);
+        }
+        assert!(snap2.steps.iter().any(|s| s.contains("second.own")));
+        assert!(!snap1.steps.iter().any(|s| s.contains("second.own")));
     }
 }

@@ -197,9 +197,9 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
     }
 }
 
-/// Stable error code of a failed [`eval_cad_script`] result. Every transport (CLI, PyO3) closes
-/// its trace with this code, so a script failure is never recorded as a successful span even
-/// when the transport returns the structured failure as data.
+/// Stable error code of a failed [`eval_cad_script`] result. The CLI `eval`, PyO3 `cad_eval` and
+/// MCP `cad_eval` close their traces with this code, so a script failure is recorded as a failed
+/// span with the same code whether the transport returns it as data or as a tool error.
 pub fn eval_error_code(err: &Value) -> &str {
     err.get("error_code")
         .and_then(Value::as_str)

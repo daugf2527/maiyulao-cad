@@ -2134,21 +2134,12 @@ fn run_cli() -> Result<(), CadError> {
         configure_mimalloc_defaults();
         _rust_core::register_heap_collector(purge_mimalloc_heap);
     }
+    // `web` sets up its pool inside its own startup span (see `run_web_cmd`).
     if !matches!(
         cli.command,
-        Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. }
+        Commands::Doctor(DoctorArgs { .. }) | Commands::Eval { dts: true, .. } | Commands::Web(_)
     ) {
-        // A Web server outlives requests. Close its initialization scope before serving.
-        let _startup = if matches!(cli.command, Commands::Web(_)) {
-            _rust_core::cad_trace::IdentityTrace::begin("web", "startup")
-        } else {
-            None
-        };
-        if let Err(err) = configure_global_rayon_pool() {
-            let err: CadError = err.into();
-            _rust_core::cad_trace::mark_outcome(false, err.code().as_str());
-            return Err(err);
-        }
+        configure_global_rayon_pool()?;
     }
     if cli.allow_external_xrefs {
         _rust_core::fidelity_ext::set_allow_external_xrefs(true);
@@ -2163,7 +2154,8 @@ fn run_cli() -> Result<(), CadError> {
     }
     _rust_core::cad_trace::check_sink()
         .map_err(|e| CadError::runtime(format!("Cannot open trace output: {e}")))?;
-    // One identity.summary per CLI command (MCP emits per tools/call); re-parse only when tracing.
+    // One identity.summary per CLI command (MCP emits per tools/call, Web per startup and request);
+    // re-parse only when tracing.
     let _identity_trace = if _rust_core::cad_trace::is_enabled()
         && !matches!(cli.command, Commands::Mcp { .. } | Commands::Web(_))
     {
@@ -3859,7 +3851,7 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
 fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
     #[cfg(feature = "web")]
     {
-        _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
+        let opts = _rust_core::web_host::WebCliOptions {
             file: args.file,
             host: args.host,
             port: args.port,
@@ -3869,7 +3861,8 @@ fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
             samples_dir: args.samples_dir,
             dev_proxy: args.dev_proxy,
             json: args.json,
-        })
+        };
+        _rust_core::web_host::run_web_cli(opts, || configure_global_rayon_pool().map_err(CadError::from))
     }
     #[cfg(not(feature = "web"))]
     {

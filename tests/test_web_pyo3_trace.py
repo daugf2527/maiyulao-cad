@@ -23,8 +23,9 @@ def read_rows(trace):
     return [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
 
 
-def check_replay(trace, transport):
-    rows = read_rows(trace)
+def check_replay(trace, transport, process_nodes=()):
+    """`process_nodes` are records a process makes before any request scope opens."""
+    rows = [row for row in read_rows(trace) if row["node"] not in process_nodes]
     assert rows and all(row.get("trace_id") for row in rows)
     starts = [row for row in rows if row["node"] == "trace.begin"]
     assert all(row["data"]["transport"] == transport for row in starts)
@@ -54,25 +55,36 @@ def end_by_verb(trace):
     return [(verbs[row["trace_id"]], row["data"]) for row in rows if row["node"] == "trace.end"]
 
 
+def outcomes(trace):
+    return [(verb, data["ok"], data["error_code"]) for verb, data in end_by_verb(trace)]
+
+
+def web_args(port=0, host="127.0.0.1"):
+    return [CLI, "web", str(DRAWING), "--json", "--no-open", "--host", host, "--port", str(port)]
+
+
+def web_env(tmp_path, trace):
+    return dict(os.environ, MAIYULAO_WEB_WORK_DIR=str(tmp_path), MAIYULAO_TRACE_JSONL=str(trace))
+
+
 @contextlib.contextmanager
 def web_server(tmp_path, trace):
-    env = dict(os.environ, MAIYULAO_WEB_WORK_DIR=str(tmp_path), MAIYULAO_TRACE_JSONL=str(trace))
     server = subprocess.Popen(
-        [CLI, "web", str(DRAWING), "--json", "--no-open", "--host", "127.0.0.1", "--port", "0"],
-        env=env, cwd=tmp_path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        web_args(), env=web_env(tmp_path, trace), cwd=tmp_path,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
     )
     watchdog = threading.Timer(90, server.kill)
     watchdog.start()
     try:
         banner = json.loads(server.stdout.readline())
 
-        def get(route, status=200, authorized=True):
+        def get(route, status=200, authorized=True, method="GET"):
             conn = http.client.HTTPConnection("127.0.0.1", banner["port"], timeout=30)
             try:
                 headers = {"Sec-Fetch-Site": "same-origin"}
                 if authorized:
                     headers["Authorization"] = "Bearer " + banner["token"]
-                conn.request("GET", route, headers=headers)
+                conn.request(method, route, headers=headers)
                 res = conn.getresponse()
                 assert res.status == status
                 return json.loads(res.read())
@@ -102,10 +114,16 @@ def test_live_web_requests_have_independent_scopes(tmp_path):
         get(prefix + "measure")
         get(prefix + "rooms")
         get(prefix + "private-route?input=private-input", 404)
+        get(prefix + "ask", 503, method="POST")
         # Replay while the server is alive. No server-lifetime CLI trace may remain open.
-        verbs, success = check_replay(trace, "web")
-        assert verbs == ["startup", "session", "inspect", "inspect", "measure", "rooms", "unknown"]
-        assert success == [True] * 6 + [False]
+        verbs, _ = check_replay(trace, "web")
+        assert verbs == ["startup", "session", "inspect", "inspect", "measure", "rooms", "unknown", "ask"]
+        # OpenTelemetry server spans: a 4xx stays ok with the body's code, a 5xx fails with it.
+        assert outcomes(trace) == [
+            ("startup", True, None), ("session", True, None), ("inspect", True, None),
+            ("inspect", True, None), ("measure", True, None), ("rooms", True, None),
+            ("unknown", True, "NOT_FOUND"), ("ask", False, "ASSISTANT_UNAVAILABLE"),
+        ]
         text = trace.read_text(encoding="utf-8")
         assert not any(secret in text for secret in (banner["token"], "private-route", "private-input"))
 
@@ -116,14 +134,15 @@ def test_concurrent_web_requests_replay_independently(tmp_path):
     with web_server(tmp_path, trace) as (banner, get):
         doc = get("/api/session")
         prefix = f"/api/docs/{doc['id']}/"
-        plan = [("inspect", 200), ("measure", 200), ("rooms", 200), ("private-route", 404)] * 6
+        plan = [("inspect", 200), ("measure", 200), ("ask", 503), ("rooms", 200),
+                ("private-route", 404)] * 6
         start = threading.Barrier(8, timeout=30)
 
         def hit(index):
             route, status = plan[index]
             if index < 8:
                 start.wait()  # release the first wave together so request scopes overlap
-            get(prefix + route, status)
+            get(prefix + route, status, method="POST" if route == "ask" else "GET")
             return route
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -135,12 +154,54 @@ def test_concurrent_web_requests_replay_independently(tmp_path):
             "unknown" if route == "private-route" else route for route, _ in plan
         )
         # Every request closes with its own status: concurrent failures never leak into successes.
-        outcomes = Counter((verb, data["ok"]) for verb, data in end_by_verb(trace))
-        assert outcomes == Counter(
-            {("startup", True): 1, ("session", True): 1, ("inspect", True): 6,
-             ("measure", True): 6, ("rooms", True): 6, ("unknown", False): 6}
+        assert Counter(outcomes(trace)) == Counter(
+            {("startup", True, None): 1, ("session", True, None): 1, ("inspect", True, None): 6,
+             ("measure", True, None): 6, ("rooms", True, None): 6,
+             ("unknown", True, "NOT_FOUND"): 6, ("ask", False, "ASSISTANT_UNAVAILABLE"): 6}
         )
         assert sum(success) == len(success) - 6
+
+
+def failed_startup(tmp_path, trace, args):
+    run = subprocess.run(args, env=web_env(tmp_path, trace), cwd=tmp_path, stdin=subprocess.DEVNULL,
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode != 0, run.stdout
+    verbs, _ = check_replay(trace, "web")
+    assert verbs == ["startup"]
+    return outcomes(trace)
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_web_startup_failure_closes_startup_span_as_failed(tmp_path):
+    bad_host = failed_startup(tmp_path, tmp_path / "bad-host.jsonl", web_args(host="not-a-host"))
+    assert bad_host == [("startup", False, "INVALID_ARGS")]
+    trace = tmp_path / "taken.jsonl"
+    with web_server(tmp_path, tmp_path / "owner.jsonl") as (banner, _):
+        taken = failed_startup(tmp_path, trace, web_args(port=banner["port"]))
+    assert taken == [("startup", False, "RUNTIME_ERROR")]
+
+
+@pytest.mark.skipif(not CLI, reason="CLI required")
+def test_mcp_eval_trace_uses_the_script_error_code(tmp_path):
+    trace = tmp_path / "mcp.jsonl"
+    calls = ["return (", 'throw new Error("boom");', "return 1;"]
+    requests = b"".join(
+        json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                    "params": {"name": "cad_eval", "arguments": {"code": code}}}).encode() + b"\n"
+        for i, code in enumerate(calls, 1)
+    )
+    env = dict(os.environ, CADPEEK_MCP_WORKERS="1", MAIYULAO_TRACE_JSONL=str(trace))
+    run = subprocess.run([CLI, "mcp"], input=requests, env=env, cwd=tmp_path,
+                         capture_output=True, timeout=60)
+    replies = {reply["id"]: reply for reply in map(json.loads, run.stdout.splitlines())}
+    assert [replies[i]["result"].get("isError", False) for i in (1, 2, 3)] == [True, True, False]
+    verbs, _ = check_replay(trace, "mcp", process_nodes={"runtime.rayon"})
+    assert verbs == ["eval"] * 3
+    # Same codes the CLI and PyO3 record, not the MCP reply's generic runtime error.
+    assert sorted(outcomes(trace), key=str) == sorted(
+        [("eval", False, "SYNTAX_ERROR"), ("eval", False, "RUNTIME_ERROR"), ("eval", True, None)],
+        key=str,
+    )
 
 
 @pytest.mark.skipif(not CLI, reason="CLI required")
