@@ -113,17 +113,23 @@ impl VirtualRoom {
         if polygons.is_empty() || polygons != self.net_polygons {
             return false;
         }
-        let Some(primary) = geometry.polygon_components().and_then(|p| p.first()) else {
+        let Some(components) = geometry.polygon_components() else {
+            return false;
+        };
+        let Some(primary) = components.first() else {
             return false;
         };
         if primary.exterior != self.vertices || primary.holes != self.holes {
             return false;
         }
         let (perimeter, area) = cad_kernel::canonical_geometry_metrics(geometry);
+        let gross = canonical_gross_area(components);
         if !area.is_finite()
             || !perimeter.is_finite()
+            || !gross.is_finite()
             || r2(area) != self.area_cad
             || r2(perimeter) != self.perimeter_cad
+            || r2(gross) != self.gross_area_cad
         {
             return false;
         }
@@ -188,6 +194,16 @@ fn r2(v: f64) -> f64 {
 
 fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// Gross area of a room's canonical net geometry: every component's exterior contour with its
+/// enclosed holes filled. An embedded column notches an exterior and reduces it; a freestanding
+/// column only opens a hole, so it changes the net area and leaves the gross area unchanged.
+fn canonical_gross_area(polygons: &[cad_kernel::CanonicalPolygon]) -> f64 {
+    polygons
+        .iter()
+        .map(|polygon| cad_kernel::geom2d::contour_signed_area(&polygon.exterior).abs())
+        .sum()
 }
 
 #[derive(Clone)]
@@ -4468,11 +4484,9 @@ fn extract_rooms_on_layers_with_budget(
             .polygon_components()
             .ok_or_else(|| "room overlay did not produce polygon geometry".to_string())?;
 
-        // The candidate face predates all wall and island clipping. Follow the same
-        // placed contours as net area, including every component, but leave holes filled.
-        let gross_area_cad = canonical_polygons.iter()
-            .map(|part| cad_kernel::geom2d::contour_signed_area(&part.exterior).abs())
-            .sum::<f64>();
+        // The candidate face predates all wall and island clipping; gross follows the same
+        // canonical contours as net area (checked by `validate_geometry_contract`).
+        let gross_area_cad = canonical_gross_area(canonical_polygons);
 
         // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
@@ -5907,7 +5921,32 @@ mod tests {
                 assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
                 assert_holes_conserve_area(r);
                 assert_island_evidence(r, n, n, 360_000.0 * u * u);
+                // Gross follows the notched exterior and keeps only enclosed holes filled.
+                let want_gross = want + if holes == 0 { 0.0 } else { 0.36 };
+                let gross_m2 = r.gross_area_cad / (1.0e6 * u * u);
+                assert!((gross_m2 - want_gross).abs() < 0.005, "{ctx}: gross={gross_m2} room={r:?}");
+                if holes == 0 {
+                    assert_eq!(r.gross_area_cad, r.area_cad, "{ctx}");
+                }
+                assert!(r.validate_geometry_contract(), "{ctx}: {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn geometry_contract_rejects_gross_area_detached_from_canonical_exteriors() {
+        // A freestanding column (hole) and a column centred on the west wall face (notch).
+        let rep = wall_column_room(1.0, 4, 0.0, &[(1000.0, 3000.0), (-300.0, 5000.0)]);
+        assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
+        let mut room = rep.virtual_rooms[0].clone();
+        assert_eq!(room.holes.len(), 1, "{room:?}");
+        assert!((room.gross_area_cad - (80_000_000.0 - 300.0 * 600.0)).abs() < 0.01, "{room:?}");
+        assert!((room.gross_area_cad - room.area_cad - 600.0 * 600.0).abs() < 0.01, "{room:?}");
+        assert!(room.validate_geometry_contract(), "{room:?}");
+        // The pre-clip candidate face, and the net area, are both detached from the exteriors.
+        for stale in [80_000_000.0, room.area_cad] {
+            room.gross_area_cad = stale;
+            assert!(!room.validate_geometry_contract(), "gross={stale} must be rejected");
         }
     }
 
