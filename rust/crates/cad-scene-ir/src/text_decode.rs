@@ -370,7 +370,8 @@ pub fn resolve_effective_block_name_rs(
         }
     }
     if let Some(br) = cad_kernel::resolve_insert_block(doc, ins) {
-        if let Some(def_h) = doc.dynamic_block_definition(br.handle) {
+        if let Some(def_h) = cad_kernel::expander::resolve_dynamic_block_definition(doc, br.handle)
+        {
             if let Some(name) = find_name_by_handle(def_h) {
                 return (name, true);
             }

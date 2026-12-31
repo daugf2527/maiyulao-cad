@@ -202,6 +202,33 @@ pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'
     resolve_block_record(doc, &ins.block_name)
 }
 
+// With no representation records, dynamic_definition_for_insert can only return the
+// referenced block itself. acadrust's final DXF entity walk discards exactly that result.
+// Keep native handling of DWG and both BTag sources: registered EED (even for a newly
+// evaluated, unsaved block) and object XDATA (which need not have a registered APPID).
+fn needs_native_block_lookup(doc: &CadDocument, block: acadrust::Handle) -> bool {
+    const TAG: &str = "AcDbBlockRepBTag";
+    doc.dwg_source_version.is_some()
+        || !doc.block_representations.is_empty()
+        || doc.app_ids.iter().any(|app| app.name == TAG)
+        || doc
+            .object_xdata(block)
+            .is_some_and(|data| data.get_record(TAG).is_some())
+}
+
+/// Resolve like [`CadDocument::dynamic_block_definition`] without scanning all entities
+/// on each lookup of an ordinary static DXF block.
+pub fn resolve_dynamic_block_definition(
+    doc: &CadDocument,
+    block: acadrust::Handle,
+) -> Option<acadrust::Handle> {
+    if needs_native_block_lookup(doc, block) {
+        doc.dynamic_block_definition(block)
+    } else {
+        doc.is_dynamic_block(block).then_some(block)
+    }
+}
+
 /// Canonical block `base_point` lookup (`Vector3::ZERO` when block is missing).
 ///
 /// Mirrors `acadrust/src/document/explode.rs`: prefers `EntityType::Block::base_point`
@@ -1906,6 +1933,87 @@ mod tests {
     use super::*;
     use acadrust::entities::Line;
     use acadrust::types::Vector3;
+
+    fn add_block(doc: &mut CadDocument, name: &str) -> acadrust::Handle {
+        let handle = doc.allocate_handle();
+        let mut record = BlockRecord::new(name);
+        record.handle = handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    #[test]
+    fn static_insert_first_lookups_skip_the_native_entity_walk() {
+        let mut doc = CadDocument::new();
+        for i in 0..64 {
+            let name = format!("B{i}");
+            let block = add_block(&mut doc, &name);
+            doc.add_entity(insert_entity(Insert::new(name, Vector3::ZERO))).unwrap();
+            assert!(!needs_native_block_lookup(&doc, block));
+            assert_eq!(resolve_dynamic_block_definition(&doc, block), None);
+        }
+    }
+
+    #[test]
+    fn static_insert_fast_path_preserves_graphs_xdata_and_unsaved_eed() {
+        use acadrust::objects::{Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType};
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+        let mut doc = CadDocument::new();
+        let parent = add_block(&mut doc, "Parent");
+        let graph = doc.allocate_handle();
+        let mut dict = Dictionary::new();
+        dict.handle = doc.allocate_handle();
+        dict.owner = parent;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", graph);
+        doc.objects.insert(
+            graph,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: graph,
+                owner: dict.handle,
+                data: DynamicBlockData::EvaluationGraph(Default::default()),
+                ..Default::default()
+            }),
+        );
+        doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
+        assert_eq!(resolve_dynamic_block_definition(&doc, parent), Some(parent));
+
+        let tagged = add_block(&mut doc, "*U1");
+        doc.set_object_xdata_record(
+            tagged,
+            ExtendedDataRecord {
+                application_name: "AcDbBlockRepBTag".into(),
+                values: vec![XDataValue::Handle(parent)],
+            },
+        );
+        assert!(!doc.app_ids.contains("AcDbBlockRepBTag"));
+        assert_eq!(resolve_dynamic_block_definition(&doc, tagged), Some(parent));
+
+        let evaluated = doc.create_evaluated_block(parent).unwrap();
+        assert!(doc.object_xdata(evaluated).is_none());
+        assert_eq!(resolve_dynamic_block_definition(&doc, evaluated), Some(parent));
+    }
+
+    #[test]
+    fn static_insert_fast_path_preserves_a_sibling_representation() {
+        use acadrust::objects::{Dictionary, ObjectType};
+
+        let mut doc = CadDocument::new();
+        let parent = add_block(&mut doc, "Parent");
+        let raw = add_block(&mut doc, "*U1");
+        doc.add_entity(insert_entity(Insert::new("*U1", Vector3::ZERO))).unwrap();
+        assert_eq!(resolve_dynamic_block_definition(&doc, raw), None);
+
+        let mut sibling = Insert::new("*U1", Vector3::ZERO);
+        let mut dict = Dictionary::new();
+        dict.handle = doc.allocate_handle();
+        sibling.common.xdictionary_handle = Some(dict.handle);
+        dict.owner = doc.add_entity(insert_entity(sibling)).unwrap();
+        doc.block_representations.insert(dict.handle, parent);
+        doc.objects.insert(dict.handle, ObjectType::Dictionary(dict));
+        assert_eq!(doc.dynamic_block_definition(raw), Some(parent));
+        assert_eq!(resolve_dynamic_block_definition(&doc, raw), Some(parent));
+    }
 
     #[test]
     fn test_as_insert_and_minsert_cell_expansion() {
