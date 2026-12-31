@@ -1426,8 +1426,10 @@ pub fn transform_scene_entity_similarity(
                 }
             }
             for ah in &mut ml.arrowheads {
-                ah.tip[0] = ah.tip[0] * s + tx;
-                ah.tip[1] = ah.tip[1] * s + ty;
+                for p in [&mut ah.tip, &mut ah.next] {
+                    p[0] = p[0] * s + tx;
+                    p[1] = p[1] * s + ty;
+                }
                 if is_scale {
                     ah.size *= s;
                 }

@@ -4739,8 +4739,7 @@ impl<'a> RichBuildCtx<'a> {
                             }
                         }
                         for ah in &ex.geom.arrowheads {
-                            let nxt = [ah.tip[0] + ah.direction[0], ah.tip[1] + ah.direction[1]];
-                            self.emit_leader_head(ah.tip, nxt, ah.size, style_id, clip_id);
+                            self.emit_leader_head(ah.tip, ah.next, ah.size, style_id, clip_id);
                         }
                     }
                     if ex.has_text && !ex.text.is_empty() {
@@ -8087,6 +8086,8 @@ mod tests {
         assert_eq!(closed[..2], open[..]);
         assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
     }
+
+    mod leader_head;
 
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();

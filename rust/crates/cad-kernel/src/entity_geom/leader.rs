@@ -24,6 +24,10 @@ pub struct MultiLeaderRootGeometry {
 #[derive(Debug, Clone, Serialize)]
 pub struct MultiLeaderArrowhead {
     pub tip: [f64; 2],
+    /// End of the first segment in scene coordinates. Rendering limits the head
+    /// by its actual length. Query already exposes the vertex in the leader line.
+    #[serde(skip)]
+    pub next: [f64; 2],
     pub direction: [f64; 2],
     pub size: f64,
 }
@@ -244,6 +248,7 @@ pub fn extract_multileader_with_decoder(
                     };
                     arrowheads.push(MultiLeaderArrowhead {
                         tip,
+                        next: nxt,
                         direction: [dx / dlen, dy / dlen],
                         size: line_arrow_size,
                     });
