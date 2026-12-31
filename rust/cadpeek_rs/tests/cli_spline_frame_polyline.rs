@@ -204,7 +204,7 @@ fn frame_variants_2d(case: Case) -> [EntityType; 3] {
     let (mut moved, mut bare) = (drawn.clone(), drawn.clone());
     moved.vertices[1].location.y += 10.;
     bare.vertices.drain(..FRAME.len());
-    [drawn, moved, bare].map(EntityType::Polyline2D)
+    [drawn, moved, bare].map(|p| EntityType::Polyline2D(Box::new(p)))
 }
 
 fn frame_variants_3d(closed: bool) -> [EntityType; 3] {
@@ -212,7 +212,7 @@ fn frame_variants_3d(closed: bool) -> [EntityType; 3] {
     let (mut moved, mut bare) = (drawn.clone(), drawn.clone());
     moved.vertices[1].position.y += 10.;
     bare.vertices.drain(..FRAME.len());
-    [drawn, moved, bare].map(EntityType::Polyline3D)
+    [drawn, moved, bare].map(|p| EntityType::Polyline3D(Box::new(p)))
 }
 
 /// Each pair of variants has one visible curve, so nothing is modified, and a frame that
