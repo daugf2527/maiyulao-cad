@@ -259,6 +259,9 @@ struct FastEntityStats {
     visible: usize,
     solid_3d: usize,
     ole2frame: usize,
+    /// Every direct text with a usable height; `heights` keeps the first
+    /// `DEFAULT_INSPECT_MAX_TEXTS` of them.
+    texts_total: usize,
     heights: Vec<f64>,
 }
 
@@ -273,13 +276,14 @@ fn push_fast_leaf_stats(e: &acadrust::EntityType, out: &mut FastEntityStats) {
         acadrust::EntityType::Ole2Frame(_) => out.ole2frame = out.ole2frame.saturating_add(1),
         _ => {}
     }
-    if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
-        let ht = match e {
-            acadrust::EntityType::Text(t) => Some(t.height),
-            acadrust::EntityType::MText(m) => Some(m.height),
-            _ => None,
-        };
-        if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+    let ht = match e {
+        acadrust::EntityType::Text(t) => Some(t.height),
+        acadrust::EntityType::MText(m) => Some(m.height),
+        _ => None,
+    };
+    if let Some(v) = ht.filter(|v| v.is_finite() && *v > 0.0) {
+        out.texts_total = out.texts_total.saturating_add(1);
+        if out.heights.len() < DEFAULT_INSPECT_MAX_TEXTS {
             out.heights.push(v);
         }
     }
@@ -317,45 +321,43 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
         .collect();
     let (expanded, _, clamped) = doc_loader::estimate_expanded_entities_with_clamped(&cached.doc);
     ensure_not_cancelled()?;
-    if clamped == 0
-        && expanded <= MAX_PINNED_SCENE_ENTITIES as u64
-        && ents.len() <= MAX_PINNED_SCENE_ENTITIES
-    {
+    // Both summaries report the same depth/cycle guard hits as the shared inspect diagnostics.
+    let (block_depth_truncated, block_cycle_refs) =
+        crate::inspect_engine::count_block_limits(&cached.doc, &ents, cached.layer_states());
+    let mut deferred_reason = if clamped > 0 {
+        Some("minsert_clamped")
+    } else if expanded > MAX_PINNED_SCENE_ENTITIES as u64 || ents.len() > MAX_PINNED_SCENE_ENTITIES {
+        Some("entity_budget")
+    } else {
+        None
+    };
+    if deferred_reason.is_none() {
         // Use the resolved tab rather than "auto": do not scan other paper layouts for
         // title blocks. Field projection skips frames, row retention and table extraction.
-        let (mut info, _) = crate::inspect_engine::inspect_for_output(
+        // The entity count above cannot predict the walker's working-set admission
+        // (768 B per expanded entity against the live budget): a refused admission or
+        // expansion budget degrades to the summary below instead of failing the opening.
+        match crate::inspect_engine::inspect_for_output(
             file, &cached, &raw_layout, true, false,
             Some("visible_entities,bbox,texts,needs_oda_fallback,oda_fallback_reason"), false,
-        ).map_err(CadError::from)?;
-        ensure_not_cancelled()?;
-        let texts_total = info.texts.len();
-        info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
-        return Ok(json!({
-            "doc_id": doc_id,
-            "snapshot_version": doc_id,
-            "inspect": {
-                "doc_id": doc_id,
-                "active_layout": info.active_layout,
-                "layouts": info.layouts,
-                "other_layouts": other_layouts,
-                "visible_entities": info.visible_entities,
-                "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
-                "probe": cached.probe,
-                "bbox": info.bbox,
-                "extents_bbox": info.extents_bbox,
-                "texts": info.texts,
-                "texts_total": texts_total,
-                "texts_truncated": texts_total > DEFAULT_INSPECT_MAX_TEXTS,
-                "missing_shx_fonts": [],
-                "missing_shx_fonts_deferred": true,
-                "xrefs": info.xrefs,
-                "needs_oda_fallback": info.needs_oda_fallback,
-                "oda_fallback_reason": info.oda_fallback_reason,
-                "oda_fallback_provisional": true,
-                "expansion_deferred": false,
+        ) {
+            Ok((info, _)) => {
+                ensure_not_cancelled()?;
+                return Ok(expanded_opening_summary(
+                    info,
+                    &doc_id,
+                    other_layouts,
+                    &cached,
+                    (block_depth_truncated, block_cycle_refs),
+                ));
             }
-        }));
+            Err(err) => match CadError::from(err) {
+                CadError::ResourceLimit { .. } => deferred_reason = Some("resource_limit"),
+                other => return Err(other),
+            },
+        }
     }
+    ensure_not_cancelled()?;
     // Never interpret definition-space coordinates as placed geometry. For a deferred
     // sheet only top-level visible objects and their direct text samples are available.
     let mut totals = FastEntityStats::default();
@@ -397,9 +399,14 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             "other_layouts": other_layouts,
             "visible_entities": totals.visible,
             "expansion_deferred": true,
+            "expansion_deferred_reason": deferred_reason,
             "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
             "probe": cached.probe,
             "texts": text_heights,
+            "texts_total": totals.texts_total,
+            "texts_truncated": totals.texts_total > DEFAULT_INSPECT_MAX_TEXTS,
+            "block_depth_truncated": block_depth_truncated,
+            "block_cycle_refs": block_cycle_refs,
             "missing_shx_fonts": [],
             "missing_shx_fonts_deferred": true,
             "xrefs": xrefs,
@@ -408,6 +415,45 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
             "oda_fallback_provisional": true,
         }
     }))
+}
+
+/// Opening summary from the shared inspect walker, with placed texts and bbox.
+fn expanded_opening_summary(
+    mut info: crate::dimensions_scale::InspectOutput,
+    doc_id: &str,
+    other_layouts: Vec<Value>,
+    cached: &doc_loader::CachedCadDoc,
+    (block_depth_truncated, block_cycle_refs): (usize, usize),
+) -> Value {
+    let texts_total = info.texts.len();
+    info.texts.truncate(DEFAULT_INSPECT_MAX_TEXTS);
+    json!({
+        "doc_id": doc_id,
+        "snapshot_version": doc_id,
+        "inspect": {
+            "doc_id": doc_id,
+            "active_layout": info.active_layout,
+            "layouts": info.layouts,
+            "other_layouts": other_layouts,
+            "visible_entities": info.visible_entities,
+            "mega_sheet_entities": MAX_PINNED_SCENE_ENTITIES,
+            "probe": cached.probe,
+            "bbox": info.bbox,
+            "extents_bbox": info.extents_bbox,
+            "texts": info.texts,
+            "texts_total": texts_total,
+            "texts_truncated": texts_total > DEFAULT_INSPECT_MAX_TEXTS,
+            "block_depth_truncated": block_depth_truncated,
+            "block_cycle_refs": block_cycle_refs,
+            "missing_shx_fonts": [],
+            "missing_shx_fonts_deferred": true,
+            "xrefs": info.xrefs,
+            "needs_oda_fallback": info.needs_oda_fallback,
+            "oda_fallback_reason": info.oda_fallback_reason,
+            "oda_fallback_provisional": true,
+            "expansion_deferred": false,
+        }
+    })
 }
 
 fn inspect_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
