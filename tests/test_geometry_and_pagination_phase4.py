@@ -942,7 +942,14 @@ def test_viewport_single_projection_with_z_target(tmp_path, direction):
     doc.modelspace().add_line(a, b, dxfattribs={"color": 1})
     file = tmp_path / "side.dxf"
     doc.saveas(file)
-    expected = [(p.rotate_deg(-30) - Vec3(1, 2, 0)) * 2 + Vec3(100, 100, 0) for p in raw]
+    # VIEWPORT group 12 (view center) lives in the twisted DCS: paper = center + s * (Rz(+twist) *
+    # dcs(P - target) - view_center), i.e. content turns counter-clockwise by the twist on paper.
+    expected = [(p.rotate_deg(30) - Vec3(1, 2, 0)) * 2 + Vec3(100, 100, 0) for p in raw]
+    if direction == (0, 0, 1):
+        # ezdxf's top-view model->paper matrix is an independent oracle for the same convention.
+        oracle = vp.get_transformation_matrix()
+        for wcs, point in zip((a, b), expected, strict=True):
+            assert oracle.transform(wcs).isclose(point, abs_tol=1e-9)
     def call(action, *args):
         rc, data, err = _run_cli(action, str(file), "--layout", "Layout1", "--no-rotate", "--json", *args)
         assert rc == 0 and data["ok"], (data, err)
@@ -983,9 +990,20 @@ def test_viewport_twist_inverse_moves_clip_with_view_center(tmp_path, angle):
     vp.dxf.id = vp.dxf.status = 2
     vp.dxf.view_target_point = target
     vp.dxf.view_twist_angle = angle
-    point = target + center.rotate_deg(angle)
-    doc.modelspace().add_lwpolyline([(point.x+x, point.y+y) for x,y in
+    # The DCS view center maps back to model space through Rz(-twist); ezdxf's model->paper
+    # matrix must land that model point on the viewport centre.
+    point = target + center.rotate_deg(-angle)
+    assert vp.get_transformation_matrix().transform(point).isclose((100, 100, 0), abs_tol=1e-9)
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(point.x+x, point.y+y) for x,y in
         [(-2,-1), (2,-1), (2,1), (-2,1)]], close=True)
+    if angle:
+        # Negative control: the mirrored-twist position lands far outside the 100x100 clip
+        # (|R(2*twist)*c - c| * 10 >= 418 paper units) and must contribute nothing. It is a
+        # 2x2 square (area 4), so a sign flip shows up as 4 instead of 8.
+        decoy = target + center.rotate_deg(angle)
+        msp.add_lwpolyline([(decoy.x+x, decoy.y+y) for x,y in
+            [(-1,-1), (1,-1), (1,1), (-1,1)]], close=True)
     file = tmp_path / "inverse.dxf"
     doc.saveas(file)
     rc, data, err = _run_cli("measure", str(file), "--layout", "Layout1", "--no-rotate", "--json")
