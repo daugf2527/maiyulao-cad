@@ -286,25 +286,84 @@ def test_every_provenance_manifest_registers_each_path_once(manifest: str) -> No
     assert not dupes, f"{manifest} registers paths more than once: {dupes}"
 
 
+def _git_blob_sha1(data: bytes) -> str:
+    """Git blob id of ``data`` with CRLF folded to LF (immune to ``core.autocrlf``)."""
+    lf = data.replace(b"\r\n", b"\n")
+    return hashlib.sha1(b"blob %d\0" % len(lf) + lf).hexdigest()
+
+
+def _workflow_snapshot_provenance_errors(data: bytes, source: str, blob_pin: str, commit: str) -> list[str]:
+    """Check that a frozen workflow snapshot's provenance row, its bytes and the
+    git blob pinned by its consuming test all describe one and the same file."""
+    errors: list[str] = []
+    actual = _git_blob_sha1(data)
+    if actual != blob_pin:
+        errors.append(f"git blob of the snapshot is {actual}, but the consuming test pins {blob_pin}")
+    if f"`{blob_pin}`" not in source:
+        errors.append(f"provenance source does not cite the pinned git blob `{blob_pin}`")
+    if f"`{commit}`" not in source or ".github/workflows/ci.yml" not in source:
+        errors.append(f"provenance source does not cite `{commit}` and .github/workflows/ci.yml")
+    return errors
+
+
 def test_frozen_pre_993_workflow_provenance_agrees_with_its_blob_pin() -> None:
     """The frozen workflow snapshot is pinned twice (sha256 here, git blob in
-    test_ci_path_filters.py); both pins and the cited commit must describe one file."""
-    rel = "tests/fixtures/ci_path_filters/ci_pre_993_fe153e8.yml"
+    test_ci_path_filters.py); both pins and the cited commit must describe one file.
+
+    The path and blob are imported from the consuming test rather than scraped from
+    its source text, so the two cannot drift and a cosmetic rewrite of that
+    assignment (annotation, quoting, wrapping) cannot break this gate.
+    """
+    from test_ci_path_filters import PRE_993_WORKFLOW, PRE_993_WORKFLOW_BLOB
+
+    rel = PRE_993_WORKFLOW.relative_to(REPO_ROOT).as_posix()
     rows = _parse_markdown_provenance_table(REPO_ROOT / "tests" / "fixtures" / "PROVENANCE.md")
     assert rel in rows, f"{rel} must be registered in tests/fixtures/PROVENANCE.md"
-    data = (REPO_ROOT / rel).read_bytes()
+    data = PRE_993_WORKFLOW.read_bytes()
     assert _fixture_provenance_errors(rel, data, rows[rel]) == []
-    source = rows[rel]["source"]
-    assert "`fe153e8`" in source and ".github/workflows/ci.yml" in source
-    lf = data.replace(b"\r\n", b"\n")
-    blob = hashlib.sha1(b"blob %d\0" % len(lf) + lf).hexdigest()
-    assert blob in source
-    pin = re.search(
-        r'^PRE_993_WORKFLOW_BLOB = "([0-9a-f]{40})"$',
-        (REPO_ROOT / "tests" / "test_ci_path_filters.py").read_text(encoding="utf-8"),
-        re.M,
-    )
-    assert pin and pin.group(1) == blob
+    assert _workflow_snapshot_provenance_errors(data, rows[rel]["source"], PRE_993_WORKFLOW_BLOB, "fe153e8") == []
+
+
+_SNAPSHOT = b"name: CI\non: [push]\n"
+_SNAPSHOT_BLOB = _git_blob_sha1(_SNAPSHOT)
+_SNAPSHOT_SOURCE = f"Verbatim `.github/workflows/ci.yml` at commit `fe153e8` (git blob `{_SNAPSHOT_BLOB}`)"
+
+
+def test_git_blob_sha1_matches_git_and_folds_crlf() -> None:
+    # `printf 'name: CI\n' | git hash-object --stdin`
+    assert _git_blob_sha1(b"name: CI\n") == "58439813fe88d3d045a3093999f382522a7a7327"
+    assert _git_blob_sha1(b"name: CI\r\n") == _git_blob_sha1(b"name: CI\n")
+    assert _git_blob_sha1(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_workflow_snapshot_provenance_accepts_consistent_pins() -> None:
+    assert _workflow_snapshot_provenance_errors(_SNAPSHOT, _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "fe153e8") == []
+    # A CRLF checkout of the same snapshot is the same git blob.
+    crlf = _SNAPSHOT.replace(b"\n", b"\r\n")
+    assert _workflow_snapshot_provenance_errors(crlf, _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "fe153e8") == []
+
+
+@pytest.mark.parametrize(
+    ("data", "source", "pin", "needle"),
+    [
+        # Snapshot edited by one byte: bytes no longer match the pinned blob.
+        (_SNAPSHOT.replace(b"push", b"pull"), _SNAPSHOT_SOURCE, _SNAPSHOT_BLOB, "consuming test pins"),
+        # Consuming test re-pinned to another blob while PROVENANCE.md still cites the old one.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE, "0" * 40, "consuming test pins"),
+        # PROVENANCE.md cites a different blob than the one pinned.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace(_SNAPSHOT_BLOB, "f" * 40), _SNAPSHOT_BLOB, "does not cite the pinned git blob"),
+        # Pin only appears as a prefix of a longer token, not as the cited blob.
+        (_SNAPSHOT, f"commit `fe153e8` .github/workflows/ci.yml blob `{_SNAPSHOT_BLOB}0`", _SNAPSHOT_BLOB,
+         "does not cite the pinned git blob"),
+        # Wrong commit / wrong workflow file cited.
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace("`fe153e8`", "`abc1234`"), _SNAPSHOT_BLOB, "does not cite `fe153e8`"),
+        (_SNAPSHOT, _SNAPSHOT_SOURCE.replace("ci.yml", "release.yml"), _SNAPSHOT_BLOB, "does not cite `fe153e8`"),
+    ],
+    ids=["edited-bytes", "repinned-test", "stale-provenance-blob", "blob-prefix-only", "wrong-commit", "wrong-file"],
+)
+def test_workflow_snapshot_provenance_rejects_drift(data: bytes, source: str, pin: str, needle: str) -> None:
+    errors = _workflow_snapshot_provenance_errors(data, source, pin, "fe153e8")
+    assert any(needle in e for e in errors), errors
 
 
 # Exact per-job GITHUB_TOKEN scopes allowed above the read-only baseline (Issue #36).
