@@ -781,6 +781,7 @@ impl OpenDocHandle {
         let (bbox, bbox_unavailable_reason) =
             match crate::drawing::session::fast_visible_layout_extents(
                 &self.cached.doc,
+                &active_layout,
                 &top_ents,
                 layer_states,
             ) {
