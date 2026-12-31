@@ -26,7 +26,11 @@ pub struct MultiLeaderArrowhead {
     pub tip: [f64; 2],
     /// End of the first segment in scene coordinates. Rendering limits the head
     /// by its actual length. Query already exposes the vertex in the leader line.
-    #[serde(skip)]
+    ///
+    /// Only serialization skips it. A future `Deserialize` must then fail on a
+    /// missing `next` instead of defaulting it to `[0, 0]` and drawing the head
+    /// toward the origin.
+    #[serde(skip_serializing)]
     pub next: [f64; 2],
     pub direction: [f64; 2],
     pub size: f64,
@@ -391,10 +395,53 @@ mod tests {
         assert_eq!(ex.geom.roots[0].landing_end, Some([56.0, 40.0]));
         assert_eq!(ex.geom.arrowheads.len(), 1);
         assert_eq!(ex.geom.arrowheads[0].tip, [0.0, 0.0]);
+        assert_eq!(ex.geom.arrowheads[0].next, [20.0, 20.0]);
+        assert_eq!(ex.geom.arrowheads[0].next, ex.geom.roots[0].lines[0][1]);
+        let r = std::f64::consts::FRAC_1_SQRT_2;
+        let [dx, dy] = ex.geom.arrowheads[0].direction;
+        assert!((dx - r).abs() < 1e-12 && (dy - r).abs() < 1e-12, "{dx}, {dy}");
         assert!((ex.geom.arrowheads[0].size - 5.0).abs() < 1e-9);
         // Text box extends bbox beyond leader points
         assert!(ex.bbox[2] > 60.0);
         assert!(ex.total_length > 0.0);
+    }
+
+    #[test]
+    fn multileader_arrowhead_next_is_each_line_own_first_segment_end() {
+        let mut ml = MultiLeader::new();
+        ml.context.arrowhead_size = 2.5;
+        let line = |index, pts: &[(f64, f64)]| {
+            let mut line = LeaderLine::new(index);
+            line.points = pts.iter().map(|&(x, y)| Vector3::new(x, y, 0.0)).collect();
+            line
+        };
+        let mut root = LeaderRoot::new(0);
+        root.connection_point = Vector3::new(40.0, 30.0, 0.0);
+        root.lines = vec![
+            // A repeated first vertex has no first segment, so it gets no head.
+            line(0, &[(1.0, 1.0), (1.0, 1.0), (9.0, 9.0)]),
+            // A lone vertex ends its first segment at the appended connection point.
+            line(1, &[(24.0, 18.0)]),
+            line(2, &[(-5.0, 2.0), (-5.0, 12.0), (0.0, 30.0)]),
+        ];
+        ml.context.leader_roots = vec![root];
+
+        let ex = extract_multileader(&ml, 3.0, |x, y| (x * 3.0 - 7.0, y * 3.0 + 4.0)).unwrap();
+        let lines = &ex.geom.roots[0].lines;
+        assert_eq!(lines.len(), 3);
+        let heads = &ex.geom.arrowheads;
+        let expected = [
+            ([65.0, 58.0], [113.0, 94.0], [0.8, 0.6]),
+            ([-22.0, 10.0], [-22.0, 40.0], [0.0, 1.0]),
+        ];
+        assert_eq!(heads.len(), expected.len());
+        for ((head, line), (tip, next, [ux, uy])) in heads.iter().zip(&lines[1..]).zip(expected) {
+            assert_eq!([head.tip, head.next], [tip, next]);
+            assert_eq!([head.tip, head.next], [line[0], line[1]]);
+            let [dx, dy] = head.direction;
+            assert!((dx - ux).abs() < 1e-12 && (dy - uy).abs() < 1e-12, "{dx}, {dy}");
+        }
+        assert!(ex.geom.arrowheads.iter().all(|a| (a.size - 7.5).abs() < 1e-12));
     }
 
     #[test]
