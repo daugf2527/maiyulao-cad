@@ -341,6 +341,8 @@ reason_codes! {
         "Unprojected TArch entities were excluded from layout room extraction.";
     VirtualRoomsExtractionFailed => "virtual_rooms_extraction_failed", Other,
         "Room extraction failed. Room measurements may be unavailable.";
+    VirtualRoomsNamedFacesBelowMinPartArea => "virtual_rooms_named_faces_below_min_part_area", Topology,
+        "Some named rooms were dropped because every connected part was below the minimum room area.";
 }
 
 /// Frozen prefixes of the independent V5 snapshot. Keep the lengths fixed.
@@ -501,6 +503,7 @@ pub const FROZEN_V12: &[&str] = &[
     "virtual_rooms_geometry_contract_invalid",
     "virtual_rooms_unprojected_tarch_excluded",
     "virtual_rooms_extraction_failed",
+    "virtual_rooms_named_faces_below_min_part_area",
 ];
 
 /// Map a raw `degraded_reasons` entry to its code. Irregular families are matched

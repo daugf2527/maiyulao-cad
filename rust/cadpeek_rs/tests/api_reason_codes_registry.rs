@@ -208,6 +208,7 @@ fn families_are_closed() {
     assert_eq!(ReasonCode::VirtualRoomsGeometryContractInvalid.family().as_str(), "topology");
     assert_eq!(ReasonCode::VirtualRoomsUnprojectedTarchExcluded.family().as_str(), "unsupported");
     assert_eq!(ReasonCode::VirtualRoomsExtractionFailed.family().as_str(), "other");
+    assert_eq!(ReasonCode::VirtualRoomsNamedFacesBelowMinPartArea.family().as_str(), "topology");
     assert_eq!(ReasonCode::Unclassified.family().as_str(), "other");
 }
 
@@ -285,6 +286,7 @@ fn version_matches_frozen_snapshots() {
             "virtual_rooms_geometry_contract_invalid",
             "virtual_rooms_unprojected_tarch_excluded",
             "virtual_rooms_extraction_failed",
+            "virtual_rooms_named_faces_below_min_part_area",
         ]
     );
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
@@ -385,6 +387,10 @@ fn classify_known_templates() {
             "virtual_rooms_extraction_failed",
         ),
         ("virtual_rooms_unprojected_tarch_excluded", "virtual_rooms_unprojected_tarch_excluded"),
+        (
+            "virtual_rooms_named_faces_below_min_part_area(count=1,min_room_area_m2=0.5)",
+            "virtual_rooms_named_faces_below_min_part_area",
+        ),
         ("dwg_version_upgrade(AC1015->AC1027)", "dwg_version_upgrade"),
         ("with_axes_layout_unavailable(Layout1: no grid)", "with_axes_layout_unavailable"),
         ("  unknown_entities(4)  ", "unknown_entities"),
@@ -407,6 +413,8 @@ fn classify_unknown_is_unclassified() {
         "hatch_path_limit_extra(2)",
         "virtual_rooms_step1_budget_exceeded_extra(checks=1)",
         "virtual_rooms_extraction(failed)",
+        "virtual_rooms_named_faces_below_min_part(count=1)",
+        "virtual_rooms_named_faces_below_min_part_area_m2(count=1)",
         "Virtual_Rooms_Extraction_Failed(io)",
         "virtual_rooms_(1)",
         "top1_text_height",
@@ -495,12 +503,14 @@ fn virtual_room_reasons_surface_in_degraded_hints() {
     let reasons = [
         serde_json::json!("virtual_rooms_face_clip_cap_skipped(skipped=1,max_clips=140,cap=128)"),
         serde_json::json!("virtual_rooms_geometry_contract_invalid(rooms=2)"),
+        serde_json::json!("virtual_rooms_named_faces_below_min_part_area(count=1,min_room_area_m2=0.5)"),
         serde_json::json!("virtual_rooms_new_unknown(limit=1)"),
     ];
     let hints = _rust_core::agent_hints::degraded_hints(&reasons);
     let expected = [
         ReasonCode::VirtualRoomsFaceClipCapSkipped,
         ReasonCode::VirtualRoomsGeometryContractInvalid,
+        ReasonCode::VirtualRoomsNamedFacesBelowMinPartArea,
         ReasonCode::Unclassified,
     ];
     assert_eq!(hints.len(), expected.len());
