@@ -125,10 +125,11 @@ fn estimate_scene_diag_and_unit_to_mm(
     let local_dim_samples = scene.dim_samples_view(None);
     let scene_evidence =
         scene.host_scale_evidence(None, false);
-    let (resolved, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
         units.to_m,
         context_to_m,
         units.scale,
+        units.scale_from_context,
         |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             unit,
             scale,
@@ -146,7 +147,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         degradation.push(crate::scene_ir::UNIT_CONTEXT_CONFLICT);
     }
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (sheet_diag, m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (sheet_diag, m * 1000.0 * applied_scale.unwrap_or(1.0), false);
     }
     let note_to_m = declared_unit_vote
         .verified_len_to_m()

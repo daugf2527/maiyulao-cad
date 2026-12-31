@@ -14,7 +14,24 @@ pub(crate) struct UnitScope<'a> {
 pub(crate) struct UnitDecision<'a> {
     pub unit: Option<&'a str>,
     pub from_context: bool,
+    /// Linear scale to apply with `unit`. A scale saved with a conflicting unit is
+    /// part of the same prior and is dropped with it; a caller's scale is kept.
+    pub scale: Option<f64>,
     conflict: bool,
+}
+
+/// The effective linear scale and whether it came from the saved project context.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScalePrior {
+    pub value: Option<f64>,
+    pub from_context: bool,
+}
+
+impl ScalePrior {
+    /// `explicit` is the caller's own scale, `effective` the one after the context fallback.
+    pub fn new(explicit: Option<f64>, effective: Option<f64>) -> Self {
+        Self { value: effective, from_context: explicit.is_none() && effective.is_some() }
+    }
 }
 
 impl UnitScope<'_> {
@@ -22,9 +39,10 @@ impl UnitScope<'_> {
         &self,
         unit: Option<&'a str>,
         from_context: bool,
+        scale: ScalePrior,
         lengths_only: bool,
     ) -> Result<UnitDecision<'a>, CadError> {
-        let unchanged = UnitDecision::unchanged(unit, from_context);
+        let unchanged = UnitDecision::unchanged(unit, from_context, scale.value);
         if !from_context {
             return Ok(unchanged);
         }
@@ -72,12 +90,14 @@ impl UnitScope<'_> {
             )
             .0
         };
-        if scene_ir::context_unit_conflicts(saved, calibrated) {
+        // The saved unit is per unit of the scaled geometry; the calibration is per CAD unit.
+        if scene_ir::context_unit_conflicts(saved * scale.value.unwrap_or(1.0), calibrated) {
             // Leave the actual conversion, manual-scale guard and scale source
             // to the regular auto path, including per-loop areas and exports.
             Ok(UnitDecision {
                 unit: None,
                 from_context: false,
+                scale: scale.value.filter(|_| !scale.from_context),
                 conflict: true,
             })
         } else {
@@ -87,10 +107,11 @@ impl UnitScope<'_> {
 }
 
 impl<'a> UnitDecision<'a> {
-    pub fn unchanged(unit: Option<&'a str>, from_context: bool) -> Self {
+    pub fn unchanged(unit: Option<&'a str>, from_context: bool, scale: Option<f64>) -> Self {
         Self {
             unit,
             from_context,
+            scale,
             conflict: false,
         }
     }

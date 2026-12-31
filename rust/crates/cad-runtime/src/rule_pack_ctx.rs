@@ -396,6 +396,9 @@ pub struct MeasureUnits {
     /// Metres per given unit; `None` for no unit or `auto`.
     pub to_m: Option<f64>,
     pub scale: Option<f64>,
+    /// `scale` was saved in the drawing context together with its unit, so it is
+    /// part of that prior rather than a scale the caller gave.
+    pub scale_from_context: bool,
 }
 
 impl MeasureUnits {
@@ -403,7 +406,23 @@ impl MeasureUnits {
         Ok(Self {
             to_m: cad_kernel::format_units::parse_explicit_unit_to_meters(unit)?,
             scale: validate_scale_typed(scale)?,
+            scale_from_context: false,
         })
+    }
+
+    /// The caller's own unit and scale; without a scale, the one saved in `ctx` applies
+    /// (as [`resolve_measure_priors`] does) and is marked as coming from the context.
+    pub fn with_context(
+        unit: Option<&str>,
+        scale: Option<f64>,
+        ctx: &ProjectContext,
+    ) -> Result<Self, CadError> {
+        let mut units = Self::new(unit, scale)?;
+        if units.scale.is_none() {
+            units.scale = validate_scale_typed(ctx.scale)?;
+            units.scale_from_context = units.scale.is_some();
+        }
+        Ok(units)
     }
 }
 
@@ -506,5 +525,18 @@ mod tests {
         assert_eq!(model_unit_mm(Some(&pack), 0), Some(1000.0));
         assert_eq!(model_unit_mm(None, 0), None);
         assert_eq!(model_unit_mm(None, 4), Some(1.0));
+    }
+
+    #[test]
+    fn measure_units_mark_only_a_saved_scale_as_context() {
+        let pack = RulePack::from_json_str(r#"{"base_unit":"mm","scale":100.0}"#).expect("parse pack");
+        let saved = MeasureUnits::with_context(None, None, &pack.context).unwrap();
+        assert_eq!((saved.to_m, saved.scale, saved.scale_from_context), (None, Some(100.0), true));
+        // A caller's scale wins and is never treated as part of the saved prior.
+        let given = MeasureUnits::with_context(Some("m"), Some(100.0), &pack.context).unwrap();
+        assert_eq!((given.to_m, given.scale, given.scale_from_context), (Some(1.0), Some(100.0), false));
+        let none = MeasureUnits::with_context(None, None, &ProjectContext::default()).unwrap();
+        assert_eq!(none, MeasureUnits::default());
+        assert!(MeasureUnits::with_context(None, Some(0.0), &pack.context).is_err());
     }
 }

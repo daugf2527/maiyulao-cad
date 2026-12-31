@@ -49,19 +49,29 @@ pub fn context_unit_conflicts(saved: f64, calibrated: Option<f64>) -> bool {
 
 /// Keep caller-specified units authoritative. A project default is only a prior:
 /// test the unscaled drawing first, before applying a manual scale guard.
+///
+/// `scale` is applied on top of the unit, so the saved prior is `context × scale`
+/// metres per CAD unit. A scale saved with that unit (`scale_from_context`) belongs
+/// to the same prior and is set aside with it; a caller's own scale still meets the
+/// manual-scale guard. Returns the resolution, the scale it applies to the geometry
+/// and whether the saved unit conflicted.
 pub fn resolve_with_unit_context(
     explicit: Option<f64>,
     context: Option<f64>,
     scale: Option<f64>,
+    scale_from_context: bool,
     resolve: impl Fn(Option<f64>, Option<f64>) -> crate::scale_metrics::ScaleResolution,
-) -> (crate::scale_metrics::ScaleResolution, bool) {
+) -> (crate::scale_metrics::ScaleResolution, Option<f64>, bool) {
     if let (None, Some(saved)) = (explicit, context) {
         let baseline = resolve(None, None);
-        if context_unit_conflicts(saved, baseline.0) {
-            return (if scale.is_none() { baseline } else { resolve(None, scale) }, true);
+        if context_unit_conflicts(saved * scale.unwrap_or(1.0), baseline.0) {
+            return match scale.filter(|_| !scale_from_context) {
+                None => (baseline, None, true),
+                given => (resolve(None, given), given, true),
+            };
         }
     }
-    (resolve(explicit.or(context), scale), false)
+    (resolve(explicit.or(context), scale), scale, false)
 }
 
 impl NormalizedScene {
@@ -148,5 +158,40 @@ mod tests {
         reasons.push("missing_xrefs(1)".into());
         assert_eq!(loop_area_unavailable_reason(&reasons, None), "missing_xrefs");
         assert_eq!(loop_area_unavailable_reason(&[], Some("uncalibrated".into())), "uncalibrated");
+    }
+
+    /// The drawing calibrates itself to 0.01 m per CAD unit; a manual scale needs a unit.
+    fn calibrated(unit: Option<f64>, scale: Option<f64>) -> crate::scale_metrics::ScaleResolution {
+        match (unit, scale) {
+            (Some(u), _) => (Some(u), None, "explicit_override".into(), None, false),
+            (None, None) => (Some(0.01), None, "dimlfac".into(), None, false),
+            (None, Some(_)) => (
+                None, None, "uncalibrated".into(),
+                Some("manual_scale_requires_explicit_unit".into()), false,
+            ),
+        }
+    }
+
+    #[test]
+    fn saved_unit_is_compared_after_its_scale() {
+        // mm x 10 is the drawing's own 0.01 m, so the saved pair applies unchanged.
+        let (r, s, conflict) = resolve_with_unit_context(None, Some(0.001), Some(10.0), true, calibrated);
+        assert_eq!((r.0, s, conflict), (Some(0.001), Some(10.0), false));
+        // A disagreeing saved pair is set aside together: the drawing's calibration applies.
+        let (r, s, conflict) = resolve_with_unit_context(None, Some(0.0254), Some(2.0), true, calibrated);
+        assert_eq!((r.0, r.3, s, conflict), (Some(0.01), None, None, true));
+        // A scale the caller gave stays with the call and still meets the manual-scale guard.
+        let (r, s, conflict) = resolve_with_unit_context(None, Some(0.0254), Some(2.0), false, calibrated);
+        assert_eq!((r.0, s, conflict), (None, Some(2.0), true));
+        assert_eq!(r.3.as_deref(), Some("manual_scale_requires_explicit_unit"));
+        // Even a caller's scale that makes the saved unit agree keeps the saved unit.
+        let (r, s, conflict) = resolve_with_unit_context(None, Some(0.001), Some(10.0), false, calibrated);
+        assert_eq!((r.0, s, conflict), (Some(0.001), Some(10.0), false));
+        // An explicit unit is never second-guessed, and keeps the saved scale.
+        let (r, s, conflict) = resolve_with_unit_context(Some(0.0254), Some(0.001), Some(2.0), true, calibrated);
+        assert_eq!((r.0, s, conflict), (Some(0.0254), Some(2.0), false));
+        // Without a scale the saved unit is compared as is.
+        let (r, s, conflict) = resolve_with_unit_context(None, Some(0.001), None, false, calibrated);
+        assert_eq!((r.0, s, conflict), (Some(0.01), None, true));
     }
 }

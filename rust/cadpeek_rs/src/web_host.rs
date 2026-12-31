@@ -590,6 +590,7 @@ fn measure_in_request(
             gap_tol: None,
             include_occluded: false,
             unit_from_context,
+            scale_from_context: eff_scale.is_some(),
             skip_closed_loops: fast,
         },
         finalize: MeasureFinalizeOpts {

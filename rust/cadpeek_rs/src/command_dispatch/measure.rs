@@ -75,7 +75,7 @@ impl<'a> MeasureRequest<'a> {
             include_vertices: o.include_vertices,
             limit: o.limit,
             unit: self.flags.unit,
-            scale: o.scale,
+            scale: self.flags.scale,
             pack: self.finalize.pack,
         })
     }
@@ -90,7 +90,7 @@ impl<'a> MeasureRequest<'a> {
             bbox,
             limit: o.limit,
             unit: self.flags.unit,
-            scale: o.scale,
+            scale: self.flags.scale,
             pack: self.finalize.pack,
         };
         execute_measure_symbols_at(&request, self.offset)
@@ -101,7 +101,11 @@ impl<'a> MeasureRequest<'a> {
     pub fn region_loops(&self, region: &MeasureRegion<'_>) -> Result<ClosedLoopsResult, CadError> {
         let o = &self.options;
         let decision = o.decide_unit(region.layout, region.bbox, false)?;
-        let mut res = execute_loops(&LoopsRequest { unit: decision.unit, ..self.loops(region.bbox) })?;
+        let mut res = execute_loops(&LoopsRequest {
+            unit: decision.unit,
+            scale: decision.scale,
+            ..self.loops(region.bbox)
+        })?;
         decision.report(&mut res.degraded, &mut res.degraded_reasons);
         apply_measure_context_verified_to_loops(&mut res, o.unit_from_context);
         Ok(res)
@@ -112,7 +116,8 @@ impl<'a> MeasureRequest<'a> {
     pub fn region_stats(&self, region: &MeasureRegion<'_>) -> Result<StatsOutput, CadError> {
         let o = &self.options;
         let decision = o.decide_unit(region.layout, region.bbox, false)?;
-        execute_stats_annotated(&StatsRequest { unit: decision.unit, ..self.stats(region.bbox) }, |res| {
+        let request = StatsRequest { unit: decision.unit, scale: decision.scale, ..self.stats(region.bbox) };
+        execute_stats_annotated(&request, |res| {
             decision.report(&mut res.degraded, &mut res.degraded_reasons);
             apply_measure_context_verified_to_stats(res, o.unit_from_context);
         })
@@ -235,7 +240,7 @@ impl<'a> MeasureRequest<'a> {
             let decision = if mode == "lengths" {
                 o.decide_unit(region.layout, bbox, true)?
             } else {
-                super::unit_prior::UnitDecision::unchanged(o.unit, o.unit_from_context)
+                super::unit_prior::UnitDecision::unchanged(o.unit, o.unit_from_context, o.scale)
             };
             let mut result = crate::measure_only_typed(
                 o.file,
@@ -245,7 +250,7 @@ impl<'a> MeasureRequest<'a> {
                     layers: o.layers,
                     bbox,
                     unit: decision.unit,
-                    scale: o.scale,
+                    scale: decision.scale,
                     include_nonplot_layers: o.include_nonplot_layers,
                     include_occluded: o.include_occluded,
                     only: mode,

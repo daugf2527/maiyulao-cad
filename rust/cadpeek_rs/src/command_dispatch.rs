@@ -1408,7 +1408,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         auto_rotate: opts.auto_rotate,
         bounds: opts.region_bbox.map(Into::into),
         include_occluded: opts.include_occluded,
-    }.decide(eff_unit, unit_from_context, false)?;
+    }.decide(eff_unit, unit_from_context, unit_prior::ScalePrior::new(opts.scale, eff_scale), false)?;
     let mut res = stats_impl_with_all_opts(
         opts.path,
         opts.layout,
@@ -1416,7 +1416,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         opts.layer_filter,
         opts.region_bbox,
         decision.unit,
-        eff_scale,
+        decision.scale,
         opts.include_nonplot_layers,
         opts.gap_tol,
         opts.include_occluded,
@@ -2738,6 +2738,7 @@ pub struct MeasureRoomsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2772,6 +2773,7 @@ pub struct MeasureSymbolsRequest<'a> {
     pub limit: usize,
     /// Unit given for this call; without one, the unit in the context of `pack` applies.
     pub unit: Option<&'a str>,
+    /// Scale given for this call; without one, the scale in the context of `pack` applies.
     pub scale: Option<f64>,
     pub pack: &'a RulePack,
 }
@@ -2787,7 +2789,7 @@ fn execute_measure_symbols_at(
     req: &MeasureSymbolsRequest<'_>,
     offset: usize,
 ) -> Result<crate::response_envelope::MeasureSymbolsBody, CadError> {
-    let units = rule_pack_ctx::MeasureUnits::new(req.unit, req.scale)?;
+    let units = rule_pack_ctx::MeasureUnits::with_context(req.unit, req.scale, &req.pack.context)?;
     let cached = load_cad_doc_cached(req.file)?;
     let layer_states = crate::build_layer_states(&cached.doc);
     let (active_layout, _, _) =
@@ -3172,6 +3174,8 @@ pub struct LayoutMeasureRequest<'a> {
     pub gap_tol: Option<f64>,
     pub include_occluded: bool,
     pub unit_from_context: bool,
+    /// `scale` is the one saved in the drawing context, not one the caller gave.
+    pub scale_from_context: bool,
     pub skip_closed_loops: bool,
 }
 
@@ -3188,7 +3192,12 @@ impl<'a> LayoutMeasureRequest<'a> {
             auto_rotate: self.auto_rotate,
             bounds: bbox.map(Into::into),
             include_occluded: self.include_occluded,
-        }.decide(self.unit, self.unit_from_context, lengths_only)
+        }.decide(
+            self.unit,
+            self.unit_from_context,
+            unit_prior::ScalePrior { value: self.scale, from_context: self.scale_from_context },
+            lengths_only,
+        )
     }
 }
 
@@ -3215,7 +3224,7 @@ impl MultiLayoutMeasureAggregator {
             let mut res = extract_closed_loops_rs_with_all_opts(
                 req.file, layout, req.auto_rotate, req.layers,
                 bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]),
-                req.min_area, req.include_vertices, req.limit, decision.unit, req.scale,
+                req.min_area, req.include_vertices, req.limit, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             decision.report(&mut res.degraded, &mut res.degraded_reasons);
@@ -3224,7 +3233,7 @@ impl MultiLayoutMeasureAggregator {
             LayoutMeasurement::Loops(res)
         } else {
             let mut res = stats_impl_with_all_opts(
-                req.file, layout, req.auto_rotate, req.layer_csv, bbox, decision.unit, req.scale,
+                req.file, layout, req.auto_rotate, req.layer_csv, bbox, decision.unit, decision.scale,
                 req.include_nonplot_layers, req.gap_tol, req.include_occluded,
             )?;
             decision.report(&mut res.degraded, &mut res.degraded_reasons);

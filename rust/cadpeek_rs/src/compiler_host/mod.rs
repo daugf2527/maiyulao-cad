@@ -1390,10 +1390,21 @@ fn resolve_measure_priors_opt(
     let (_source_file, pack) =
         crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
     let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
-    let explicit_scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
     let (eff_unit, eff_scale, unit_from_context) =
-        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale(opts), &pack);
     Ok((eff_unit.map(str::to_string), eff_scale, unit_from_context))
+}
+
+/// The scale the caller gave, before the saved context fills one in.
+fn explicit_scale(opts: Option<&Map<String, Value>>) -> Option<f64> {
+    opts.and_then(|o| o.get("scale")).and_then(Value::as_f64)
+}
+
+fn scale_prior(
+    opts: Option<&Map<String, Value>>,
+    effective: Option<f64>,
+) -> crate::command_dispatch::unit_prior::ScalePrior {
+    crate::command_dispatch::unit_prior::ScalePrior::new(explicit_scale(opts), effective)
 }
 
 fn measure_all_layouts_in_process(
@@ -1472,6 +1483,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        scale_from_context: scale_prior(opts, priors.1).from_context,
         skip_closed_loops: false,
     };
     let bb_tuple = bbox.map(|[a, b, c, d]| (a, b, c, d));
@@ -1588,7 +1600,7 @@ pub(super) fn call_measure_in_process(
         auto_rotate,
         bounds: bbox,
         include_occluded,
-    }.decide(eff_unit.as_deref(), unit_from_context, false).map_err(String::from)?;
+    }.decide(eff_unit.as_deref(), unit_from_context, scale_prior(opts, eff_scale), false).map_err(String::from)?;
     if loops_mode {
         let min_area = opts
             .and_then(|o| o.get("min_area"))
@@ -1608,7 +1620,7 @@ pub(super) fn call_measure_in_process(
             include_vertices,
             cursor.limit,
             decision.unit,
-            eff_scale,
+            decision.scale,
             include_nonplot,
             gap_tol,
             include_occluded,
@@ -1625,7 +1637,7 @@ pub(super) fn call_measure_in_process(
         layer_csv.as_deref(),
         bbox.map(|[a, b, c, d]| (a, b, c, d)),
         decision.unit,
-        eff_scale,
+        decision.scale,
         include_nonplot,
         gap_tol,
         include_occluded,

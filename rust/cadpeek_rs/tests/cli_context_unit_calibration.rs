@@ -66,14 +66,31 @@ fn xlsx_text(path: &Path) -> String {
 }
 
 fn project() -> tempfile::TempDir {
+    project_with("base_unit = \"inch\"")
+}
+
+fn project_with(context: &str) -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::create_dir(tmp.path().join(".git")).unwrap();
     std::fs::write(
         tmp.path().join(".maiyulao-context.toml"),
-        "[context]\nbase_unit = \"inch\"\n",
+        format!("[context]\n{context}\n"),
     )
     .unwrap();
     tmp
+}
+
+fn approx(v: &Value, want: f64) -> bool {
+    v.as_f64().is_some_and(|x| (x - want).abs() <= want.abs() * 1e-9)
+}
+
+/// Single-layout rows are the output itself; `--layout all` rows are its first layout.
+fn row<'a>(out: &'a Value, mode: &[&str]) -> &'a Value {
+    if mode.contains(&"all") {
+        &out["layouts_data"][0]
+    } else {
+        out
+    }
 }
 
 fn calibrated(dir: &Path) -> std::path::PathBuf {
@@ -172,6 +189,70 @@ fn saved_prior_does_not_bypass_manual_scale_guard() {
     assert!(!has_conflict(&forced));
 }
 
+/// A saved unit applies on top of the saved scale: `mm x 10` is the drawing's own
+/// 0.01 m per CAD unit, so it agrees with the calibration instead of conflicting.
+#[test]
+fn saved_unit_and_scale_agree_as_one_prior() {
+    let tmp = project_with("base_unit = \"mm\"\nscale = 10.0");
+    let path = calibrated(tmp.path());
+    let modes: [&[&str]; 5] = [&[], &["--loops"], &[REGION], &[REGION, "--loops"], &["--layout", "all"]];
+    for mode in modes {
+        let out = measure(&path, mode);
+        let r = row(&out, mode);
+        assert!(approx(&r["total_net_area_m2"], 24.0), "{mode:?}: {}", r["total_net_area_m2"]);
+        assert!(!has_conflict(r), "{mode:?}");
+        assert!(!has_conflict_hint(&out), "{mode:?}");
+        assert_eq!(out["units_source"], "context_verified", "{mode:?}");
+    }
+    let lengths = measure(&path, &["--only", "lengths"]);
+    assert!(!has_conflict(&lengths));
+    let rooms = measure(&path, &["--rooms"]);
+    assert!(approx(&rooms["rooms_total_area_m2"], 24.0), "{}", rooms["rooms_total_area_m2"]);
+    assert!(!has_conflict(&rooms));
+    assert!(!has_conflict(&measure(&path, &["--symbols"])));
+}
+
+/// A scale saved with a conflicting unit is part of the same prior and goes with it,
+/// so the drawing's calibration still yields an area instead of the manual-scale guard.
+#[test]
+fn saved_scale_leaves_with_a_conflicting_saved_unit() {
+    let tmp = project_with("base_unit = \"inch\"\nscale = 2.0");
+    let path = calibrated(tmp.path());
+    let modes: [&[&str]; 6] = [
+        &[],
+        &["--loops"],
+        &[REGION],
+        &[REGION, "--loops"],
+        &["--layout", "all"],
+        &["--layout", "all", "--loops"],
+    ];
+    for mode in modes {
+        let out = measure(&path, mode);
+        let r = row(&out, mode);
+        assert_eq!(r["total_net_area_m2"], 24.0, "{mode:?}");
+        assert_eq!(r["meters_per_scaled_unit"], 0.01, "{mode:?}");
+        assert_eq!(r["area_m2_confidence"], "conflicted", "{mode:?}");
+        assert_ne!(r["units_source"], "context_verified", "{mode:?}");
+        assert!(has_conflict(r), "{mode:?}");
+        assert!(has_conflict_hint(&out), "{mode:?}");
+    }
+    let lengths = measure(&path, &["--only", "lengths"]);
+    assert_eq!(lengths["meters_per_scaled_unit"], 0.01);
+    assert!(has_conflict(&lengths));
+    let rooms = measure(&path, &["--rooms"]);
+    assert_eq!(rooms["rooms_total_area_m2"], 24.0);
+    assert!(has_conflict(&rooms));
+    assert!(has_conflict(&measure(&path, &["--symbols"])));
+    // A scale the caller gives stays theirs and still meets the manual-scale guard.
+    let given = measure(&path, &["--scale", "2"]);
+    assert!(given["total_net_area_m2"].is_null());
+    assert_eq!(given["area_m2_unavailable_reason"], "manual_scale_requires_explicit_unit");
+    assert!(has_conflict(&given));
+    // An explicit unit is authoritative and keeps the saved scale (inch x 2).
+    let forced = measure(&path, &["--unit", "inch"]);
+    assert_eq!(forced["total_net_area_m2"], 619.3536);
+    assert!(!has_conflict(&forced));
+}
 #[test]
 fn agreement_band_is_inclusive_and_needs_an_independent_vote() {
     use _rust_core::scene_ir::context_unit_conflicts;

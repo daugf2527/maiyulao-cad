@@ -748,10 +748,11 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
         units.to_m,
         context_to_m,
         units.scale,
+        units.scale_from_context,
         |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             unit,
             scale,
@@ -766,7 +767,7 @@ fn resolve_scene_unit_to_mm(
     );
     let (resolved_to_m, _, _, reason, emit_conflict) = resolved;
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false, context_conflict);
+        return (m * 1000.0 * applied_scale.unwrap_or(1.0), false, context_conflict);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
