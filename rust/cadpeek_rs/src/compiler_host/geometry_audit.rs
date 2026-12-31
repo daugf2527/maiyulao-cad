@@ -208,7 +208,8 @@ pub(super) fn extract_inserts(
             continue;
         }
         if let Some(ref pat) = blk_pat {
-            if !ins.block_name.to_ascii_lowercase().contains(pat) {
+            let (effective, _) = crate::resolve_effective_block_name_rs(doc, ins);
+            if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
                 continue;
             }
         }

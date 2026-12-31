@@ -347,6 +347,15 @@ fn resolve_field_object_text_with_ctx_rec(
     res
 }
 
+/// Block filter of the raw INSERT listings (`inserts`, `rawEntities`), matching what
+/// `block_instance_page` does for placements: a case-insensitive substring of the effective name
+/// (a dynamic block's parent, `Window`) or of the raw definition name (`*U48`).
+/// `pat_lower` must already be ASCII-lowercased.
+pub fn block_name_filter_matches(effective: &str, raw: &str, pat_lower: &str) -> bool {
+    effective.to_ascii_lowercase().contains(pat_lower)
+        || raw.to_ascii_lowercase().contains(pat_lower)
+}
+
 /// Resolve an `INSERT`'s effective block definition name, recovering the parent
 /// dynamic block name for anonymous `*U...` instances via `AcDbBlockRepBTag` /
 /// `dynamic_definition_for_insert` / `dynamic_block_definition`.
