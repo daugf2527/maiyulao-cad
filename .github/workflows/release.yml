@@ -1151,6 +1151,8 @@ jobs:
     # exact release commit plus this tag's published SHA256SUMS.txt, never from
     # a moving `main`, so it cannot lag behind or race ahead of the tag. With
     # skip_macos the release has no darwin assets, so there is no Formula for it.
+    # The tap is a stable channel: SemVer prerelease tags (v14.1.0-rc.1) are
+    # skipped with a notice so `brew install` never lands on an rc.
     # Every failure path warns and leaves the release green.
     if: ${{ !cancelled() && vars.ENABLE_HOMEBREW_TAP_SYNC == 'true' && !inputs.python_only && !inputs.skip_macos && needs.release-target.result == 'success' && needs.publish-github-release.result == 'success' }}
     runs-on: ubuntu-latest
@@ -1174,6 +1176,7 @@ jobs:
           python3 scripts/ci/sync_versions.py --sync-release-sha256 SHA256SUMS.txt --version "${TAG#v}"
       - name: Gate the rendered Formula on this tag and its checksums
         id: gate
+        continue-on-error: true
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -1184,7 +1187,11 @@ jobs:
         run: |
           FORMULA=Formula/maiyulao-cad.rb
           proceed=false
-          if [ "$TAP_TOKEN_SET" != "true" ]; then
+          # SemVer: a '-' in the version core (before any '+build') marks a prerelease.
+          core="${TAG#v}"; core="${core%%+*}"
+          if [ "$core" != "${core#*-}" ]; then
+            echo "::notice::$TAG is a prerelease; the Homebrew tap only tracks stable releases, tap sync skipped."
+          elif [ "$TAP_TOKEN_SET" != "true" ]; then
             echo "::warning::HOMEBREW_TAP_TOKEN secret not configured; tap sync for $TAG skipped."
           elif [ "$RENDERED" != "success" ] || [ ! -s "$FORMULA" ] || [ ! -s SHA256SUMS.txt ]; then
             echo "::warning::Could not render the Formula from $TAG's SHA256SUMS.txt; tap sync for $TAG skipped."
@@ -1233,6 +1240,7 @@ jobs:
       - name: Push the Formula to the tap if it changed
         id: push
         if: ${{ steps.gate.outputs.proceed == 'true' && steps.tap.outcome == 'success' }}
+        continue-on-error: true
         shell: bash
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -1267,15 +1275,26 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -q -m "maiyulao-cad $TAG"
-          for attempt in 1 2 3; do
+          attempts=3
+          for attempt in $(seq 1 "$attempts"); do
             if git push origin HEAD:main; then
               echo "Tap Formula synced to $TAG."
               exit 0
             fi
+            # No rebase after the last rejected push: nothing would push it.
+            [ "$attempt" -lt "$attempts" ] || break
             echo "Attempt $attempt: tap push rejected; rebasing onto its main."
             if ! git pull --rebase origin main; then
               git rebase --abort || true
               break
             fi
           done
-          echo "::warning::Tap push for $TAG failed; sync the Formula manually."
+          echo "::warning::Tap push for $TAG failed after $attempt attempt(s); sync the Formula manually."
+      # gate/push run with continue-on-error so an unexpected failure (cp,
+      # git commit, a runner hiccup) still leaves the release run green; this
+      # step turns that hidden failure into a visible warning.
+      - name: Warn when a tap sync step failed unexpectedly
+        if: ${{ steps.gate.outcome == 'failure' || steps.push.outcome == 'failure' }}
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: echo "::warning::Homebrew tap sync for $TAG failed unexpectedly (see the failed step above); sync the Formula manually."

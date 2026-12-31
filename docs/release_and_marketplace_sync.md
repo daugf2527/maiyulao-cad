@@ -111,7 +111,7 @@ Settings → Secrets and variables → Actions 里设：
 | ENABLE_NPM_PUBLISH | true | NPM_TOKEN（npm 账号 maiyulaocad 的 publish token） |
 | ENABLE_SYNC_BACK | true | 无（GITHUB_TOKEN 写 main） |
 | ENABLE_MCP_REGISTRY_PUBLISH | true | 无（GitHub OIDC） |
-| ENABLE_HOMEBREW_TAP_SYNC | true | HOMEBREW_TAP_TOKEN（只授权 daugf2527/homebrew-tap、仅 Contents 读写的 fine-grained PAT；Formula 由发版提交 + 本 tag 的 SHA256SUMS.txt 生成，`skip_macos` 发版不同步，tap 已是更新版本时不回退） |
+| ENABLE_HOMEBREW_TAP_SYNC | true | HOMEBREW_TAP_TOKEN（只授权 daugf2527/homebrew-tap、仅 Contents 读写的 fine-grained PAT；Formula 由发版提交 + 本 tag 的 SHA256SUMS.txt 生成，`skip_macos` 发版与预发布 tag（如 `v14.1.0-rc.1`）不同步，tap 已是更新版本时不回退） |
 | ENABLE_WINGET_RELEASE | 首个 winget-pkgs PR 合并后再开 | WINGET_TOKEN（public_repo PAT） |
 | ENABLE_CRATES_PUBLISH | 暂不开 | acadrust git 依赖未发布到 crates.io，开了必失败 |
 

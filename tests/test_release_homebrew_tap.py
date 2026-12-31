@@ -136,6 +136,26 @@ def test_gate_rejects_formula_that_does_not_match_the_tag(job, tmp_path, formula
 
 
 @pytest.mark.parametrize(
+    "tag", ["v14.1.0-rc.1", "v14.1.0-beta", "v14.1.0-rc.1+build.7"]
+)
+def test_gate_skips_prerelease_tags_with_notice(job, tmp_path, tag):
+    version = tag[1:]
+    lines, stdout, staged = run_gate(job, tmp_path, formula(version=version, tag=tag), sums(), TAG=tag)
+    assert lines == ["proceed=false"]
+    assert f"::notice::{tag} is a prerelease" in stdout
+    assert not staged.exists()
+
+
+def test_gate_treats_build_metadata_as_stable(job, tmp_path):
+    # `+build` is not a prerelease marker: the gate still checks the Formula
+    # (and here rejects it, since the Formula is for the plain tag).
+    lines, stdout, _ = run_gate(job, tmp_path, formula(), sums(), TAG=f"{TAG}+build.7")
+    assert lines == ["proceed=false"]
+    assert "prerelease" not in stdout
+    assert "::warning::Rendered Formula does not match" in stdout
+
+
+@pytest.mark.parametrize(
     "env", [pytest.param({"TAP_TOKEN_SET": "false"}, id="no_token"), pytest.param({"RENDERED": "failure"}, id="render_failed")]
 )
 def test_gate_skips_with_warning(job, tmp_path, env):
@@ -233,12 +253,27 @@ def test_push_rebases_when_the_tap_moved(job, tap):
 
 
 def test_push_rejection_warns_without_failing(job, tap):
+    pushes = tap["remote"].parent / "pushes.log"
     hook = tap["remote"] / "hooks" / "pre-receive"
-    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.write_text(f"#!/bin/sh\necho push >> '{pushes}'\nexit 1\n")
     hook.chmod(0o755)
     stdout = run_push(job, tap)
-    assert "::warning::Tap push" in stdout
+    assert "::warning::Tap push" in stdout and "after 3 attempt(s)" in stdout
     assert remote_log(tap) == ["init"]
+    # Three pushes, and a rebase only between them, never after the last one.
+    assert pushes.read_text().splitlines() == ["push"] * 3
+    assert re.findall(r"Attempt (\d): tap push rejected; rebasing", stdout) == ["1", "2"]
+
+
+def test_unexpected_step_failures_only_warn(job):
+    # A failing cp / git commit inside gate or push must not turn the release red.
+    for step_id in ("gate", "push"):
+        assert step(job, step_id)["continue-on-error"] is True, step_id
+    warn = next(s for s in job["steps"] if s.get("name") == "Warn when a tap sync step failed unexpectedly")
+    assert warn["if"] == "${{ steps.gate.outcome == 'failure' || steps.push.outcome == 'failure' }}"
+    assert "::warning::" in warn["run"] and "secrets." not in yaml.safe_dump(warn)
+    ids = [s.get("id") for s in job["steps"]]
+    assert job["steps"].index(warn) > ids.index("push")
 
 
 def test_job_binds_to_release_commit_and_pins_actions(job):
