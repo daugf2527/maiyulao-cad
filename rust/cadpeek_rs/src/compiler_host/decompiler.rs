@@ -353,6 +353,18 @@ impl EmitCtx {
         self.skipped_count += 1;
     }
 
+    fn record_extended_losses(&mut self, losses: super::decompiler_ext::ExtLosses) {
+        for (reason, count) in [
+            ("Table(formula_as_value)", losses.formula_cells),
+            ("Table(numeric_as_text)", losses.numeric_cells),
+        ] {
+            if count > 0 {
+                *self.skipped_by_type.entry(reason.to_owned()).or_default() += count;
+                self.skipped_count += count;
+            }
+        }
+    }
+
     fn safe_layer(&self, raw: &str) -> String {
         self.layer_map
             .get(&raw.to_ascii_lowercase())
@@ -1752,14 +1764,18 @@ fn emit_block_member(
         let handle = format!("{:X}", ec.handle.value());
         emitted = match super::decompiler_ext::try_emit_extended(
             ent,
-            &handle,
-            &ec.layer,
-            &layer,
+            super::decompiler_ext::ExtSource {
+                doc, handle: &handle, raw_layer: &ec.layer, safe_layer: &layer,
+            },
             &style,
             &mut None,
             body,
         ) {
-            Ok(done) => done,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                true
+            }
+            Ok(None) => false,
             Err(reason) => {
                 refused = Some(reason);
                 false
@@ -1968,16 +1984,17 @@ fn emit_single_entity(
             let stroke = ctx.extended_stroke_opt(doc, other);
             match super::decompiler_ext::try_emit_extended(
             other,
-            &handle,
-            raw_layer,
-            &safe_layer,
+            super::decompiler_ext::ExtSource { doc, handle: &handle, raw_layer, safe_layer: &safe_layer },
             &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
             entities_json,
             code,
         ) {
-            Ok(true) => ctx.emitted_count += 1,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                ctx.emitted_count += 1;
+            }
             Err(reason) => ctx.skip(reason),
-            Ok(false) => {
+            Ok(None) => {
                 ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {

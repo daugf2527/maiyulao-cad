@@ -175,3 +175,37 @@ return d.save("bad.dxf");"#
         assert!(err.contains(expected), "{opts}: {err}");
     }
 }
+
+#[test]
+fn field_totals_are_replayed_as_display_text_and_reported_as_lossy() {
+    let ws = hermetic_tempdir();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/public_dwgs/blocks_and_tables_-_metric.dwg");
+    std::fs::copy(src, ws.path().join("tables.dwg")).unwrap();
+    let dec = decompile(ws.path(), "tables.dwg");
+    let original = tables(&dec);
+    assert_eq!(original.len(), 2);
+    let nonempty = original.iter()
+        .flat_map(|t| t["cells"].as_array().unwrap())
+        .flat_map(|row| row.as_array().unwrap())
+        .filter(|value| !value.as_str().unwrap().is_empty())
+        .count();
+    assert_eq!(nonempty, 141);
+    let doors = original.iter().find(|t| t["handle"] == "2856E").unwrap();
+    assert_eq!(doors["cells"][2][8], "$378.00");
+    assert_eq!(doors["cells"][3][8], "$1323.00");
+    assert_eq!(doors["cells"][4][8], "$329.00");
+    let values = |tables: &[Value]| {
+        let mut rows: Vec<_> = tables.iter().map(|t| t["cells"].to_string()).collect();
+        rows.sort();
+        rows
+    };
+    let code = dec["code"].as_str().unwrap();
+    assert!(code.contains("$3024.00"));
+    assert_eq!(dec["loss_report"]["lossy"], true);
+    assert_eq!(dec["loss_report"]["skipped_by_type"]["Table(formula_as_value)"], 15);
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(values(&tables(&again)), values(&original));
+    assert!(again["loss_report"]["skipped_by_type"]["Table(formula_as_value)"].is_null());
+}
