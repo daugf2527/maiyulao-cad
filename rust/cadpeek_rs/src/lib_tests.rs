@@ -222,7 +222,7 @@ fn test_phase1_consistency_determinism_stitch_depth_and_instances() {
 #[test]
 fn test_single_text_and_mtext_visual_bbox() {
     let doc = CadDocument::new();
-    let blk_bboxes = HashMap::new();
+    let blk_bboxes = geometry_core::BlockBounds::default();
 
     let mut t = Text::default();
     t.value = "SHX_TITLE_123".to_string();
@@ -287,7 +287,7 @@ fn test_decode_cad_text_with_font_and_mtext_strip() {
 fn test_mirrored_arc_bbox_no_double_negation() {
     use acadrust::entities::Arc;
     let doc = CadDocument::new();
-    let blk_bboxes = HashMap::new();
+    let blk_bboxes = geometry_core::BlockBounds::default();
     let mut a = Arc::default();
     a.center = Vector3::new(100.0, 20.0, 0.0);
     a.radius = 10.0;
@@ -1364,7 +1364,7 @@ fn test_oracle_fixes_hatch_acis_nested_ocs_proxy_and_text_bbox() {
 
     let ls = build_layer_states(&doc);
     let blk_bb = compute_block_bboxes(&doc, &ls);
-    let pbb = blk_bb.get("PARENT_WRAP").copied().expect("parent block bbox");
+    let pbb = blk_bb.boxes.get("PARENT_WRAP").copied().expect("parent block bbox");
     assert!(
         (pbb.0 - 100.0).abs() < 1e-3 && (pbb.2 - 150.0).abs() < 1e-3,
         "nested insert / empty region polluted block bbox: {pbb:?}"
@@ -2209,7 +2209,7 @@ fn test_audit_fixes_scale_date_horizontal_tb_upright_guard_and_geometry_invarian
     sp.knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     let sp_ent = EntityType::Spline(sp);
     let doc_empty = CadDocument::new();
-    let blk_empty = HashMap::new();
+    let blk_empty = geometry_core::BlockBounds::default();
     let bb_norot = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, false)
         .expect("spline bbox !do_rot");
     let bb_rot0 = entity_bbox_rotated_indexed(&doc_empty, &sp_ent, &blk_empty, None, 1.0, 0.0, true)

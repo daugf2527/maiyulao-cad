@@ -17,7 +17,7 @@ use crate::render::{
     LinetypeScaleCtx, MissingGlyphsReport, PaletteLut, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    normalize::{build_for_pdf, PdfPrimitives}, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    normalize::{build_for_pdf, PdfPrimitives}, ClipRegion, DrawingFiles, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
@@ -2301,7 +2301,7 @@ fn render_all_layouts_into_pdf(
         let unused = shows_only_viewports(&ents, &layer_states);
         let prepared = PreparedLayout::prepare_for_block(
             ctx.doc,
-            ctx.path,
+            DrawingFiles { path: ctx.path, shx_dir: ctx.shx_dir },
             raw_name,
             br_h,
             ents,
@@ -2453,7 +2453,7 @@ fn build_pdf_document_with_scale(
     } else {
         let mut prepared = PreparedLayout::prepare(
             &doc,
-            path,
+            DrawingFiles { path, shx_dir: opts.shx_dir },
             opts.layout,
             auto_rotate,
             opts.bbox_opt.is_none(),
@@ -2718,7 +2718,7 @@ pub(crate) fn export_pdf_frame_crops(
         resolve_active_layout(&doc, opts.layout_arg, &layer_states)?;
     let prepared = PreparedLayout::prepare_for_block(
         &doc,
-        path,
+        DrawingFiles { path, shx_dir: opts.shx_dir },
         raw_layout,
         br_h,
         ents,

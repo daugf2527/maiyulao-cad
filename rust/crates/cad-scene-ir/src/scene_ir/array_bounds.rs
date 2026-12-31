@@ -1,7 +1,7 @@
 //! Bound a whole nested definition once, without creating any placed rows.
 //! Instance queries prune only outer grids to keep each public bbox complete.
 use super::{BuildCtx, CadDocument, EntityType, Insert, Mat4};
-use crate::decode_ctx::DocDecodeCtx;
+use crate::TextSource;
 use acadrust::entities::BoundaryEdge;
 use acadrust::tables::BlockRecord;
 use acadrust::Vector3;
@@ -89,12 +89,12 @@ impl Envelope {
 
     fn block(
         &mut self,
-        doc: &CadDocument,
-        decode: &DocDecodeCtx,
+        source: TextSource<'_>,
         br: &BlockRecord,
         depth: usize,
         left: &mut usize,
     ) -> Option<()> {
+        let TextSource { doc, decode, .. } = source;
         if depth > 8 || br.entity_handles.is_empty() || br.flags.is_xref || br.flags.is_xref_overlay
         {
             return None;
@@ -121,7 +121,7 @@ impl Envelope {
                 }
                 let mut inner = Self::new();
                 inner.add(child_base.x, child_base.y)?;
-                inner.block(doc, decode, child, depth + 1, left)?;
+                inner.block(source, child, depth + 1, left)?;
                 for cell in cells {
                     let m = cell.mat4;
                     if !m.0.iter().all(|v| v.is_finite()) {
@@ -155,7 +155,6 @@ impl Envelope {
                 EntityType::MText(t) => {
                     // Abandon the whole window optimization on incomplete bounds.
                     // The ordinary walk reports the limit for visible cells only.
-                    let source = crate::TextSource { doc, decode };
                     let Ok(Some(corners)) = crate::mtext_visual_corners_2d(t, source) else {
                         return None;
                     };
@@ -237,7 +236,12 @@ pub(super) fn points(
     let mut budget = 4096;
     if let Some(xr) = ctx.xrefs.get(&ins.block_name.to_ascii_lowercase()) {
         let model = xr.doc.block_records.get("*Model_Space")?;
-        env.block(&xr.doc, &xr.decode_ctx, model, 1, &mut budget)?;
+        let source = TextSource {
+            doc: &xr.doc,
+            decode: &xr.decode_ctx,
+            linked_columns: &xr.text_tables.linked_columns,
+        };
+        env.block(source, model, 1, &mut budget)?;
         let base = xr.doc.header.model_space_insertion_base;
         for corner in [&mut env.lo, &mut env.hi] {
             corner[0] -= base.x;
@@ -245,7 +249,7 @@ pub(super) fn points(
         }
         env.magnitude = env.magnitude.max(base.x.abs()).max(base.y.abs());
     } else {
-        env.block(ctx.doc, &ctx.decode_ctx, br, 1, &mut budget)?;
+        env.block(ctx.text_source(), br, 1, &mut budget)?;
     }
     // Reject extreme inputs rather than prune away invalid-metric diagnostics.
     let scale = ins.x_scale().abs().max(ins.y_scale().abs())

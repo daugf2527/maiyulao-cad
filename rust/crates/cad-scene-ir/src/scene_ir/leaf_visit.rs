@@ -4,6 +4,7 @@
 //! a pre-resolved [`LeafVisitCtx`] and emits normalized [`SceneEntity`] rows into `BuildCtx`.
 
 use super::*;
+use crate::entity_geom::shape::shape_bounds;
 use crate::explode::LocalGeometry;
 use cad_kernel::mat2d::effective_text_height_wcs;
 
@@ -381,7 +382,7 @@ impl<'a> BuildCtx<'a> {
     }
 
     pub(super) fn visit_text(&mut self, t: &Text, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
-        let font = resolve_style_font(self.style_fonts, &t.style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &t.style);
         let txt = self
             .decode_ctx
             .resolve_entity_field_text(
@@ -438,8 +439,17 @@ impl<'a> BuildCtx<'a> {
         Some(bbox)
     }
 
+    /// Document that owns the entities being visited: the host, or the XREF the walk is in.
+    pub(super) fn text_source(&self) -> crate::TextSource<'_> {
+        crate::TextSource {
+            doc: self.doc,
+            decode: &self.decode_ctx,
+            linked_columns: &self.text_tables.linked_columns,
+        }
+    }
+
     pub(super) fn visit_mtext(&mut self, m: &MText, leaf: LeafVisitCtx<'_>) -> Option<[f64; 4]> {
-        let font = resolve_style_font(self.style_fonts, &m.style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &m.style);
         let field = self
             .decode_ctx
             .resolve_entity_field_text(
@@ -450,7 +460,7 @@ impl<'a> BuildCtx<'a> {
             )
             .filter(|s| s != "####");
         let value = field.as_deref().unwrap_or(&m.value);
-        let source = crate::TextSource { doc: self.doc, decode: &self.decode_ctx };
+        let source = self.text_source();
         let bounds = self.require_layout(crate::checked_mtext_value_corners_2d(m, value, source, font))?;
         let txt = field.unwrap_or_else(|| self.decode_ctx.strip_mtext(&m.value, font));
         if txt.is_empty() {
@@ -521,7 +531,7 @@ impl<'a> BuildCtx<'a> {
         if att.flags.invisible {
             return None;
         }
-        let font = resolve_style_font(self.style_fonts, &att.text_style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &att.text_style);
         let txt = self.decode_ctx.extract_attrib_text(self.doc, att, font);
         if txt.is_empty() {
             return None;
@@ -579,7 +589,7 @@ impl<'a> BuildCtx<'a> {
             Ok(value) => value,
             Err(_) => return None,
         };
-        let font = resolve_style_font(self.style_fonts, &attdef.text_style);
+        let font = resolve_style_font(&self.text_tables.style_fonts, &attdef.text_style);
         let txt = self
             .decode_ctx
             .extract_attdef_text(self.doc, attdef, font, raw_val);
@@ -630,25 +640,36 @@ impl<'a> BuildCtx<'a> {
         shp: &acadrust::entities::Shape,
         leaf: LeafVisitCtx<'_>,
     ) -> Option<[f64; 4]> {
-        let r = (shp.size.abs() * 0.5).max(1e-12);
-        let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
-            .into_iter()
-            .map(|[dx, dy]| {
-                let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
-                    shp.normal,
-                    shp.insertion_point.x + dx,
-                    shp.insertion_point.y + dy,
-                    shp.insertion_point.z,
-                );
-                leaf.mat.apply(wx, wy).into()
-            })
-            .collect();
-        let bbox = [
-            pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
-            pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
-            pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
-        ];
+        let fonts = &self.text_tables.shape_fonts;
+        let drawn = shape_bounds(self.doc, shp, fonts, |x, y| leaf.mat.apply(x, y)).map(<[f64; 4]>::from);
+        let (bbox, pts) = match drawn {
+            Some(bbox) => {
+                let [cx, cy] = [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5];
+                (bbox, vec![[cx, bbox[1]], [bbox[2], cy], [cx, bbox[3]], [bbox[0], cy]])
+            }
+            None => {
+                let r = (shp.size.abs() * 0.5).max(1e-12);
+                let pts: Vec<[f64; 2]> = [[0.0, -r], [r, 0.0], [0.0, r], [-r, 0.0]]
+                    .into_iter()
+                    .map(|[dx, dy]| {
+                        let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
+                            shp.normal,
+                            shp.insertion_point.x + dx,
+                            shp.insertion_point.y + dy,
+                            shp.insertion_point.z,
+                        );
+                        leaf.mat.apply(wx, wy).into()
+                    })
+                    .collect();
+                let bbox = [
+                    pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min),
+                    pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min),
+                    pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max),
+                    pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max),
+                ];
+                (bbox, pts)
+            }
+        };
         let lbl = shp.shape_name.trim();
         self.push_entity(
             SceneEntity {
@@ -1665,7 +1686,7 @@ mod tests {
         let layers = LayerTable::from_layer_states(&layer_states);
         let xclip = build_xclip_index(&doc);
         let sort_index = cad_kernel::SortOrderIndex::build(&doc);
-        let style_fonts = HashMap::new();
+        let text_tables = TextTables::default();
         let xrefs = HashMap::new();
         let mut surfaces = crate::explode::SurfaceCache::new();
         let mut definitions = spatial::Definitions::default();
@@ -1691,7 +1712,7 @@ mod tests {
             xclip: &xclip,
             model_clips: &mut model_clips,
             sort_index: &sort_index,
-            style_fonts: &style_fonts,
+            text_tables: &text_tables,
             xrefs: &xrefs,
             xref_failures: None,
             xref_issues: &mut xref_issues,

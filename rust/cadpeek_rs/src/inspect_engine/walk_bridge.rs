@@ -316,7 +316,8 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, &self.ctx.blk_bboxes.linked_columns, e, d)
+                .map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;
@@ -584,7 +585,8 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, &self.ctx.blk_bboxes.linked_columns, e, d)
+                .map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;

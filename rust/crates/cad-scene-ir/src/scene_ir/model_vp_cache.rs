@@ -1683,7 +1683,7 @@ struct SavedXrefCtx<'a> {
     layer_states: &'a HashMap<String, crate::LayerState>,
     xclip: &'a XClipIndex,
     sort_index: &'a cad_kernel::SortOrderIndex<'a>,
-    style_fonts: &'a HashMap<String, String>,
+    text_tables: &'a TextTables,
     xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
     proxy_banners: super::ProxyBannerRegistry,
@@ -1800,7 +1800,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             layer_states: std::mem::replace(&mut self.ctx.layer_states, &prep.layer_states),
             xclip: std::mem::replace(&mut self.ctx.xclip, &prep.xclip),
             sort_index: std::mem::replace(&mut self.ctx.sort_index, &prep.sort_index),
-            style_fonts: std::mem::replace(&mut self.ctx.style_fonts, &prep.style_fonts),
+            text_tables: std::mem::replace(&mut self.ctx.text_tables, &prep.text_tables),
             xrefs: std::mem::replace(&mut self.ctx.xrefs, &prep.children),
             xref_failures: std::mem::replace(&mut self.ctx.xref_failures, child_failures),
             proxy_banners: std::mem::replace(
@@ -1828,7 +1828,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.ctx.layer_states = saved.layer_states;
         self.ctx.xclip = saved.xclip;
         self.ctx.sort_index = saved.sort_index;
-        self.ctx.style_fonts = saved.style_fonts;
+        self.ctx.text_tables = saved.text_tables;
         self.ctx.xrefs = saved.xrefs;
         self.ctx.xref_failures = saved.xref_failures;
         self.ctx.proxy_banners = saved.proxy_banners;
@@ -1898,7 +1898,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 
         let mut attribs_map: BTreeMap<String, String> = BTreeMap::new();
         for att in &ins.attributes {
-            let font = resolve_style_font(self.ctx.style_fonts, &att.text_style);
+            let font = resolve_style_font(&self.ctx.text_tables.style_fonts, &att.text_style);
             let val = self.ctx.decode_ctx.extract_attrib_text(visit.doc, att, font);
             let tag = att.tag.trim().to_string();
             if !tag.is_empty() {

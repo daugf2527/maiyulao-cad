@@ -448,6 +448,89 @@ fn query_and_inspect_resolve_configured_and_bundled_shx_fonts() {
     check(None, json!([]));
 }
 
+/// A line and one shape: in a complex linetype, or as a SHAPE object.
+fn drawing_with_shape(font: &str, number: i16, name: &str, user: &str) -> CadDocument {
+    let mut doc = CadDocument::new();
+    let mut style = TextStyle::new("");
+    style.handle = doc.allocate_handle();
+    style.font_file = font.into();
+    style.is_shape_file = true;
+    let mut gap = LineTypeElement::space(10.0);
+    let mark = gap.complex_mut();
+    mark.style_handle = style.handle;
+    mark.content = LineTypeComplexContent::Shape { shape_number: number };
+    let mut linetype = LineType::new("FENCE");
+    linetype.add_element(LineTypeElement::dash(10.0));
+    linetype.add_element(gap);
+    doc.line_types.add(linetype).unwrap();
+    let mut line = Line::from_coords(0.0, 0.0, 0.0, 100.0, 0.0, 0.0);
+    if user == "linetype" {
+        line.common.linetype = "FENCE".into();
+    }
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    if user == "object" {
+        let mut shape = Shape::new();
+        shape.shape_number = number.into();
+        shape.shape_name = name.into();
+        shape.style_handle = Some(style.handle);
+        doc.add_entity(EntityType::Shape(shape)).unwrap();
+    }
+    doc.text_styles.add_allow_duplicate(style);
+    doc
+}
+
+/// A shape is complete only with its own file or an exact built-in outline (#803).
+#[test]
+fn every_placeholder_shape_is_reported_and_built_in_shapes_are_not() {
+    let ws = hermetic_tempdir();
+    let mut wrong = Vec::new();
+    for (font, number, name, user, placeholder) in [
+        ("ltypeshp.shx", 200, "", "nothing", false),
+        ("absent_803.shx", 132, "BOX", "nothing", false),
+        ("ltypeshp.shx", 132, "BOX", "linetype", false),
+        ("ltypeshp.shx", 200, "S200", "linetype", true),
+        ("absent_803.shx", 132, "BOX", "linetype", true),
+        ("ltypeshp.shx", 134, "BAT", "object", false),
+        ("ltypeshp.shx", 135, "S135", "object", true),
+        ("absent_803.shx", 132, "BOX", "object", true),
+    ] {
+        let doc = drawing_with_shape(font, number, name, user);
+        for ext in ["dwg", "dxf"] {
+            let case = format!("{user}_{font}_{number}.{ext}");
+            let path = ws.path().join(&case);
+            if ext == "dwg" {
+                DwgWriter::write_to_file(&path, &doc).unwrap();
+            } else {
+                DxfWriter::new(&doc).write_to_file(&path).unwrap();
+            }
+            let svg = ws.path().join("out.svg");
+            let inspected = inspect(&path);
+            let queried = run(&["query", path_str(&path), "--json"]);
+            let rendered = run(&["render", path_str(&path), "-o", path_str(&svg), "--json"]);
+            let fonts = if placeholder { json!([font]) } else { json!([]) };
+            let reasons = if placeholder { vec!["missing_shx_fonts(1)"] } else { vec![] };
+            let kinds = if placeholder { json!(["SHAPE"]) } else { json!([]) };
+            if inspected["missing_shx_fonts"] != fonts
+                || queried["missing_shx_fonts"] != fonts
+                || missing_font_reasons(&inspected) != reasons
+                || missing_font_reasons(&rendered) != reasons
+                || rendered["degraded"] != placeholder
+                || rendered["unsupported_kinds"] != kinds
+            {
+                wrong.push(format!(
+                    "{case}: {} {} {} {} {}",
+                    inspected["missing_shx_fonts"],
+                    queried["missing_shx_fonts"],
+                    inspected["degraded_reasons"],
+                    rendered["degraded_reasons"],
+                    rendered["unsupported_kinds"]
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// `linetype_counts` shows what each object is drawn with, like `aci_counts` for color (#741).
 #[test]
 fn inspect_counts_effective_linetypes() {

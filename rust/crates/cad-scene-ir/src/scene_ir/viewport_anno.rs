@@ -1,5 +1,25 @@
 //! Extracted from `scene_ir.rs` — pure mechanical move, no behavior change.
 use super::*;
+use crate::mtext_layout::{collect_linked_mtext_column_widths, LinkedColumnWidths};
+
+/// What the text and shapes of one document need from its tables, its other entities and its
+/// folder. An XREF has its own.
+#[derive(Default)]
+pub(super) struct TextTables {
+    pub(super) style_fonts: HashMap<String, String>,
+    pub(super) linked_columns: LinkedColumnWidths,
+    pub(super) shape_fonts: Arc<cad_shx::ShxFontRegistry>,
+}
+
+impl TextTables {
+    pub(super) fn from_doc(doc: &CadDocument, shape_fonts: Arc<cad_shx::ShxFontRegistry>) -> Self {
+        Self {
+            style_fonts: build_style_font_map(doc),
+            linked_columns: collect_linked_mtext_column_widths(doc),
+            shape_fonts,
+        }
+    }
+}
 
 pub(super) fn build_style_font_map(doc: &CadDocument) -> HashMap<String, String> {
     let mut map = HashMap::with_capacity(doc.text_styles.len() + 1);

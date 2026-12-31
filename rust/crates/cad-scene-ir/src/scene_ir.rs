@@ -105,7 +105,7 @@ struct PreparedSceneXref<'a> {
     layers: LayerTable,
     xclip: XClipIndex,
     sort_index: cad_kernel::SortOrderIndex<'a>,
-    style_fonts: HashMap<String, String>,
+    text_tables: TextTables,
     proxy_banners: ProxyBannerRegistry,
     anno_active_scale_name: String,
     children: HashMap<String, PreparedSceneXref<'a>>,
@@ -126,6 +126,7 @@ impl<'a> PreparedSceneXref<'a> {
         resolved: &'a [crate::fidelity_ext::ResolvedXref],
         document_ids: &BTreeMap<&'a Path, usize>,
         next_prep_id: &mut usize,
+        parent_fonts: &Arc<cad_shx::ShxFontRegistry>,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
@@ -137,8 +138,9 @@ impl<'a> PreparedSceneXref<'a> {
                 .unwrap_or(0);
             let eff_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let sort_index = cad_kernel::SortOrderIndex::build(&xr.doc);
+            let fonts = cad_shx::shx_registry_for_xref(parent_fonts, &xr.resolved_path);
             let children =
-                Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id);
+                Self::build_map(&eff_states, &xr.children, document_ids, next_prep_id, &fonts);
             out.insert(
                 xr.block_name.to_ascii_lowercase(),
                 Self {
@@ -149,7 +151,7 @@ impl<'a> PreparedSceneXref<'a> {
                     layer_states: eff_states,
                     xclip: build_xclip_index(&xr.doc),
                     sort_index,
-                    style_fonts: build_style_font_map(&xr.doc),
+                    text_tables: TextTables::from_doc(&xr.doc, fonts),
                     proxy_banners: ProxyBannerRegistry::from_doc(&xr.doc),
                     anno_active_scale_name: crate::host_active_annotation_scale_name(&xr.doc),
                     children,
@@ -205,7 +207,7 @@ struct BuildCtx<'a> {
     xclip: &'a XClipIndex,
     model_clips: &'a mut BTreeMap<Arc<[String]>, ActiveClip>,
     sort_index: &'a cad_kernel::SortOrderIndex<'a>,
-    style_fonts: &'a HashMap<String, String>,
+    text_tables: &'a TextTables,
     xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     xref_failures: Option<&'a crate::fidelity_ext::XrefFailures>,
     xref_issues: &'a mut Vec<XrefIssue>,
@@ -636,7 +638,7 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let points = crate::dimension_bbox_points_2d(self.doc, &self.text_tables.linked_columns, dim_ent, d);
         let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()
@@ -752,7 +754,7 @@ struct SceneIrWalkHooks<'a, 'b> {
     root_layer_states: &'a HashMap<String, crate::LayerState>,
     root_xclip: &'a XClipIndex,
     root_sort_index: &'a cad_kernel::SortOrderIndex<'a>,
-    root_style_fonts: &'a HashMap<String, String>,
+    root_text_tables: &'a TextTables,
     root_xrefs: &'a HashMap<String, PreparedSceneXref<'a>>,
     root_anno_scale: &'b str,
     xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
@@ -885,7 +887,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             xclip: cur.map(|p| &p.xclip).unwrap_or(self.root_xclip),
             model_clips: &mut probe_clips,
             sort_index: cur.map(|p| &p.sort_index).unwrap_or(self.root_sort_index),
-            style_fonts: cur.map(|p| &p.style_fonts).unwrap_or(self.root_style_fonts),
+            text_tables: cur.map(|p| &p.text_tables).unwrap_or(self.root_text_tables),
             xrefs: cur.map(|p| &p.children).unwrap_or(self.root_xrefs),
             xref_failures: None,
             xref_issues: &mut probe_issues,
@@ -1335,7 +1337,7 @@ fn build_scene_with_diagnostics(
     let missing_shx_fonts = crate::shx_font::find_missing_render_shx_fonts_with_dirs(
         doc, &decode_ctx.shx_registry, shx_dirs,
     );
-    let style_fonts = build_style_font_map(doc);
+    let text_tables = TextTables::from_doc(doc, Arc::clone(&decode_ctx.shx_registry));
     // Delegate layout auto-resolution to the single canonical `crate::resolve_active_layout`
     // so inspect / search / crop / query / loops / stats / annotate always pick the exact same layout.
     let (raw_layout, br_h, ents, _summaries) =
@@ -1377,6 +1379,7 @@ fn build_scene_with_diagnostics(
         resolved_xrefs,
         &document_ids,
         &mut next_prep_id,
+        &decode_ctx.shx_registry,
     );
     PreparedSceneXref::merge_canonical_layer_names(&prepared_xrefs, &mut layers.canonical_names);
     let mut xref_by_id: Vec<Option<&PreparedSceneXref<'_>>> = Vec::new();
@@ -1407,7 +1410,7 @@ fn build_scene_with_diagnostics(
         current_entity_inherited_parent_layer: false,
         xclip: &xclip,
         sort_index: &sort_index,
-        style_fonts: &style_fonts,
+        text_tables: &text_tables,
         xrefs: &prepared_xrefs,
         xref_failures,
         xref_issues: &mut xref_issues,
@@ -1472,7 +1475,7 @@ fn build_scene_with_diagnostics(
             root_layer_states: &canonical_layer_states,
             root_xclip: &xclip,
             root_sort_index: &sort_index,
-            root_style_fonts: &style_fonts,
+            root_text_tables: &text_tables,
             root_xrefs: &prepared_xrefs,
             root_anno_scale: &root_anno_scale,
             xref_by_id: &xref_by_id,
@@ -1644,7 +1647,7 @@ fn build_scene_with_diagnostics(
                                     root_layer_states: &canonical_layer_states,
                                     root_xclip: &xclip,
                                     root_sort_index: &sort_index,
-                                    root_style_fonts: &style_fonts,
+                                    root_text_tables: &text_tables,
                                     root_xrefs: &prepared_xrefs,
                                     root_anno_scale: &root_anno_scale,
                                     xref_by_id: &xref_by_id,
@@ -1728,7 +1731,7 @@ fn build_scene_with_diagnostics(
                                 root_layer_states: &canonical_layer_states,
                                 root_xclip: &xclip,
                                 root_sort_index: &sort_index,
-                                root_style_fonts: &style_fonts,
+                                root_text_tables: &text_tables,
                                 root_xrefs: &prepared_xrefs,
                                 root_anno_scale: &root_anno_scale,
                                 xref_by_id: &xref_by_id,
@@ -1800,7 +1803,7 @@ fn build_scene_with_diagnostics(
                 root_layer_states: &canonical_layer_states,
                 root_xclip: &xclip,
                 root_sort_index: &sort_index,
-                root_style_fonts: &style_fonts,
+                root_text_tables: &text_tables,
                 root_xrefs: &prepared_xrefs,
                 root_anno_scale: &root_anno_scale,
                 xref_by_id: &xref_by_id,

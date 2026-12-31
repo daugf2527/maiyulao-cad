@@ -404,7 +404,7 @@ fn prepared_layout_tracks_only_in_request_scope() {
     let stats = Arc::new(IdentityStats::default());
     let scope = enter_identity_stats(Some(stats.clone()));
     let (doc, _) = load_cad_doc(&host).unwrap();
-    let prepared = PreparedLayout::prepare(&doc, &host, "Model", false, false).unwrap();
+    let prepared = PreparedLayout::prepare(&doc, host.as_path(), "Model", false, false).unwrap();
     drop(scope);
     assert_eq!(prepared.resolved_xrefs.len(), 1);
     assert_eq!(stats.get(IdentityCounter::ChildParses), 1);

@@ -4,8 +4,10 @@
 //! or embedded shapes (`ZIG`, `BOX`, `CIRC1`, `TRACK1`, `BAT`) into world-space dash
 //! polylines, positioned/rotated text anchors, and world-space shape stroke polylines.
 
-use acadrust::tables::{LineType, LineTypeComplexContent};
-use acadrust::Handle;
+use acadrust::tables::{LineType, LineTypeComplexContent, LineTypeElement};
+use acadrust::{CadDocument, Handle};
+use cad_kernel::ScaleContext;
+use cad_shx::{shape_refs::ShapeRef, ShxFontRegistry, ShxStroke};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::path::{Path, PathBuf};
@@ -48,9 +50,28 @@ impl RepLimitHits {
 #[derive(Debug, Clone)]
 pub struct ComplexLinetypeText {
     pub text: String,
+    /// An end of the baseline: the left one for `align_x` 0, the right one for 1.
     pub anchor: [f64; 2],
+    pub align_x: f32,
     pub height: f64,
     pub rotation_rad: f64,
+}
+
+impl ComplexLinetypeText {
+    /// The mark leads to the left end of the baseline of a text turned by `rotation_rad`.
+    fn new(text: &str, anchor: [f64; 2], height: f64, rotation_rad: f64) -> Self {
+        Self { text: text.to_string(), anchor, align_x: 0.0, height, rotation_rad }
+    }
+
+    /// The text upside down in the same place: its baseline ends where its top left corner was.
+    fn flipped(mut self, rotation_rad: f64) -> Self {
+        let (sin, cos) = self.rotation_rad.sin_cos();
+        self.anchor[0] -= self.height * sin;
+        self.anchor[1] += self.height * cos;
+        self.align_x = 1.0;
+        self.rotation_rad = rotation_rad;
+        self
+    }
 }
 
 /// Output of expanding a complex linetype along a polyline.
@@ -64,6 +85,51 @@ pub struct ComplexLinetypeOutput {
     pub texts: Vec<ComplexLinetypeText>,
     /// Embedded shape stroke polylines (in world coords, e.g. ZIG/BOX/CIRC1/TRACK1).
     pub shape_strokes: Vec<Vec<[f64; 2]>>,
+    /// Some of the strokes are placeholders for a shape whose file is missing.
+    pub placeholder_shapes: bool,
+}
+
+/// Where the shapes of a linetype come from: the styles of its document and the loaded files.
+#[derive(Clone, Copy)]
+pub struct ShapeFonts<'a> {
+    pub doc: &'a CadDocument,
+    pub registry: Option<&'a ShxFontRegistry>,
+}
+
+/// The strokes of one pattern element before they are placed on the path.
+#[derive(Default)]
+struct MarkGlyph {
+    strokes: Vec<ShxStroke>,
+    placeholder: bool,
+}
+
+impl MarkGlyph {
+    fn of(element: &LineTypeElement, eff_scale: f64, fonts: ShapeFonts<'_>) -> Self {
+        let Some(mark) = &element.complex else {
+            return Self::default();
+        };
+        let LineTypeComplexContent::Shape { shape_number } = mark.content else {
+            return Self::default();
+        };
+        if shape_number <= 0 {
+            return Self::default();
+        }
+        let height = mark_height(mark.scale, eff_scale);
+        let shape = ShapeRef::of_linetype_mark(fonts.doc, mark, shape_number);
+        if let Some(strokes) = shape.strokes(fonts.registry, height) {
+            return Self { strokes, placeholder: false };
+        }
+        let r = 0.5 * height;
+        Self {
+            strokes: vec![vec![(-r, 0.0), (0.0, r), (r, 0.0), (0.0, -r), (-r, 0.0)]],
+            placeholder: true,
+        }
+    }
+}
+
+fn mark_height(scale: f64, eff_scale: f64) -> f64 {
+    let scale = if scale.is_finite() { scale.abs() } else { 1.0 };
+    (scale * eff_scale).max(1e-3)
 }
 
 /// Returns true if `lt` contains at least one element with `complex.is_some()`.
@@ -80,7 +146,7 @@ pub fn expand_complex_linetype(
     closed: bool,
     lt: &LineType,
     ltscale: f64,
-    shx_reg: Option<&crate::shx_font::ShxFontRegistry>,
+    fonts: ShapeFonts<'_>,
 ) -> ComplexLinetypeOutput {
     if pts.len() < 2 {
         return ComplexLinetypeOutput {
@@ -145,29 +211,39 @@ pub fn expand_complex_linetype(
 
     let reps = (total_len / pattern_len).ceil() as usize;
     let mut out = ComplexLinetypeOutput::default();
+    let glyphs: Vec<MarkGlyph> =
+        lt.elements.iter().map(|e| MarkGlyph::of(e, eff_scale, fonts)).collect();
     let mut cursor = 0.0f64;
 
+    let end = total_len + ScaleContext::coord_eq_eps(total_len, 0.0);
     'outer: for _ in 0..reps {
-        for elem in &lt.elements {
-            if cursor >= total_len - 1e-9 {
+        let start = cursor;
+        for (elem, glyph) in lt.elements.iter().zip(&glyphs) {
+            let seg_len = if elem.length.is_finite() {
+                elem.length * eff_scale
+            } else {
+                0.0
+            };
+            // A mark without length still belongs to the pattern that ends with the path.
+            let marks_the_end =
+                elem.complex.is_some() && seg_len.abs() <= DOT_THRESHOLD && cursor > start;
+            if cursor >= total_len - 1e-9 && !marks_the_end {
                 break 'outer;
             }
 
-            if let Some(cx) = &elem.complex {
-                if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, cursor) {
+            // The offset of a mark starts where its own element ends.
+            let mark_s = cursor + seg_len.abs();
+            if let Some(cx) = elem.complex.as_ref().filter(|_| mark_s <= end) {
+                if let Some((pos, tangent)) = sample_along_path(&path, &cum_len, mark_s) {
                     let raw_rot = if cx.absolute_rotation {
                         cx.rotation
                     } else {
                         tangent + cx.rotation
                     };
-                    let mut rot = normalize_angle_neg_pi_pi(if raw_rot.is_finite() {
-                        raw_rot
-                    } else {
-                        0.0
-                    });
-                    if cx.upright && rot.abs() > FRAC_PI_2 + 1e-9 {
-                        rot = if rot > 0.0 { rot - PI } else { rot + PI };
-                    }
+                    let path_rot =
+                        normalize_angle_neg_pi_pi(if raw_rot.is_finite() { raw_rot } else { 0.0 });
+                    let flip = cx.upright && path_rot.abs() > FRAC_PI_2 + 1e-9;
+                    let rot = if flip { path_rot - PI.copysign(path_rot) } else { path_rot };
 
                     let (sin_t, cos_t) = tangent.sin_cos();
                     let along = if cx.offset[0].is_finite() {
@@ -184,70 +260,30 @@ pub fn expand_complex_linetype(
                         pos[0] + along * cos_t - perp * sin_t,
                         pos[1] + along * sin_t + perp * cos_t,
                     ];
-                    let cx_scale = if cx.scale.is_finite() {
-                        cx.scale.abs()
-                    } else {
-                        1.0
-                    };
-                    let elem_height = (cx_scale * eff_scale).max(1e-3);
-
                     match &cx.content {
                         LineTypeComplexContent::Text { text } => {
                             if !text.trim().is_empty() {
-                                out.texts.push(ComplexLinetypeText {
-                                    text: text.clone(),
-                                    anchor,
-                                    height: elem_height,
-                                    rotation_rad: rot,
-                                });
+                                let height = mark_height(cx.scale, eff_scale);
+                                let txt = ComplexLinetypeText::new(text, anchor, height, path_rot);
+                                out.texts.push(if flip { txt.flipped(rot) } else { txt });
                             }
                         }
-                        LineTypeComplexContent::Shape { shape_number } => {
-                            let strokes = if *shape_number > 0 {
-                                shx_reg
-                                    .and_then(|reg| reg.get("ltypeshp"))
-                                    .and_then(|font| {
-                                        font.decode_glyph(*shape_number as u16, elem_height, 1.0)
-                                    })
-                                    .filter(|s| !s.polylines.is_empty())
-                                    .or_else(|| {
-                                        super::builtin_shx::decode_builtin_ltype_shape(
-                                            *shape_number,
-                                            elem_height,
-                                        )
-                                    })
-                            } else {
-                                None
-                            };
-
-                            if let Some(glyph) = strokes {
-                                let (sin_r, cos_r) = rot.sin_cos();
-                                for pl in glyph.polylines {
-                                    if pl.len() < 2 {
-                                        continue;
-                                    }
-                                    let world_pl: Vec<[f64; 2]> = pl
-                                        .into_iter()
-                                        .map(|(lx, ly)| {
-                                            [
-                                                anchor[0] + lx * cos_r - ly * sin_r,
-                                                anchor[1] + lx * sin_r + ly * cos_r,
-                                            ]
-                                        })
-                                        .collect();
-                                    out.shape_strokes.push(world_pl);
-                                }
+                        LineTypeComplexContent::Shape { .. } => {
+                            out.placeholder_shapes |= glyph.placeholder;
+                            let (sin_r, cos_r) = rot.sin_cos();
+                            for stroke in glyph.strokes.iter().filter(|pl| pl.len() >= 2) {
+                                let placed = stroke.iter().map(|&(lx, ly)| {
+                                    [
+                                        anchor[0] + lx * cos_r - ly * sin_r,
+                                        anchor[1] + lx * sin_r + ly * cos_r,
+                                    ]
+                                });
+                                out.shape_strokes.push(placed.collect());
                             }
                         }
                     }
                 }
             }
-
-            let seg_len = if elem.length.is_finite() {
-                elem.length * eff_scale
-            } else {
-                0.0
-            };
 
             if seg_len > DOT_THRESHOLD {
                 let end_s = (cursor + seg_len).min(total_len);
@@ -412,7 +448,7 @@ fn extract_polyline_interval(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use acadrust::tables::{LineTypeComplexData, LineTypeElement};
+    use acadrust::tables::{LineTypeComplexData, TextStyle};
 
     fn make_gas_linetype(upright: bool, absolute_rotation: bool, rotation: f64) -> LineType {
         let mut lt = LineType::new("GAS_LINE");
@@ -435,38 +471,63 @@ mod tests {
         lt
     }
 
-    fn make_shape_linetype(shape_number: i16) -> LineType {
-        let mut lt = LineType::new("FENCE");
-        lt.add_element(LineTypeElement::dash(1.0));
-        lt.add_element(LineTypeElement::space(0.5));
-        let mut shp = LineTypeElement::dot();
-        shp.complex = Some(LineTypeComplexData {
-            content: LineTypeComplexContent::Shape { shape_number },
-            scale: 0.5,
-            offset: [0.0, 0.0],
+    fn no_fonts(doc: &CadDocument) -> ShapeFonts<'_> {
+        ShapeFonts { doc, registry: None }
+    }
+
+    /// `length` of the element that carries the shape, `x` and `rotation` of the mark, at scale 1.
+    fn shape_element(font: Handle, number: i16, [length, x, rotation]: [f64; 3]) -> LineTypeElement {
+        let mut element = LineTypeElement::space(length);
+        element.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Shape { shape_number: number },
+            style_handle: font,
+            offset: [x, 0.0],
+            rotation,
             ..LineTypeComplexData::default()
         });
-        lt.add_element(shp);
-        lt.add_element(LineTypeElement::space(0.5));
-        lt.pattern_length = 2.0;
+        element
+    }
+
+    fn doc_with_shape_file(font_file: &str) -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        let mut style = TextStyle::new("");
+        style.handle = doc.allocate_handle();
+        style.font_file = font_file.into();
+        style.is_shape_file = true;
+        let handle = style.handle;
+        doc.text_styles.add_allow_duplicate(style);
+        (doc, handle)
+    }
+
+    fn linetype_of(elements: Vec<LineTypeElement>) -> LineType {
+        let mut lt = LineType::new("FENCE");
+        lt.elements = elements;
         lt
+    }
+
+    fn assert_near(points: &[[f64; 2]], expected: &[[f64; 2]]) {
+        assert_eq!(points.len(), expected.len(), "{points:?}");
+        for (p, e) in points.iter().zip(expected) {
+            assert!((p[0] - e[0]).hypot(p[1] - e[1]) < 1e-9, "{points:?} != {expected:?}");
+        }
     }
 
     #[test]
     fn test_horizontal_and_corner_gas_linetype() {
+        let doc = CadDocument::new();
         let lt = make_gas_linetype(true, false, 0.0);
         assert!(is_complex_linetype(&lt));
 
         // 10-unit L-shaped polyline: (0,0) -> (5,0) -> (5,5)
         let pts = [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0]];
-        let out = expand_complex_linetype(&pts, false, &lt, 1.0, None);
+        let out = expand_complex_linetype(&pts, false, &lt, 1.0, no_fonts(&doc));
 
         assert_eq!(out.dashes.len(), 3);
-        // Texts at cursor=2.0 and cursor=6.0 (cursor=10.0 is exact endpoint -> skipped to avoid overhang)
+        // Texts at the ends of their gap elements, 2.5 and 6.5; the third pattern has no room left.
         assert_eq!(out.texts.len(), 2);
         assert_eq!(out.texts[0].text, "GAS");
-        // First dash [0..2], complex at cursor=2.0 on horizontal segment with perp=-0.2 -> (2.0, -0.2)
-        assert!((out.texts[0].anchor[0] - 2.0).abs() < 1e-6);
+        // First dash [0..2], text at 2.5 on the horizontal segment with perp=-0.2 -> (2.5, -0.2)
+        assert!((out.texts[0].anchor[0] - 2.5).abs() < 1e-6);
         assert!((out.texts[0].anchor[1] - (-0.2)).abs() < 1e-6);
         assert!((out.texts[0].rotation_rad - 0.0).abs() < 1e-6);
         assert!((out.texts[0].height - 0.4).abs() < 1e-6);
@@ -476,91 +537,212 @@ mod tests {
         assert!((out.dashes[1][1][0] - 5.0).abs() < 1e-6);
         assert!((out.dashes[1][1][1] - 0.0).abs() < 1e-6);
 
-        // Second text at cursor=6.0 on vertical segment (5, 1), tangent=+PI/2, perp=-0.2 => x=5.2, y=1.0
+        // Second text at 6.5 on the vertical segment (5, 1.5), tangent=+PI/2, perp=-0.2 => x=5.2, y=1.5
         assert!((out.texts[1].anchor[0] - 5.2).abs() < 1e-6);
-        assert!((out.texts[1].anchor[1] - 1.0).abs() < 1e-6);
+        assert!((out.texts[1].anchor[1] - 1.5).abs() < 1e-6);
         assert!((out.texts[1].rotation_rad - FRAC_PI_2).abs() < 1e-6);
     }
 
     #[test]
     fn test_slanted_and_upright_flip() {
+        let doc = CadDocument::new();
         // Reverse horizontal line: tangent = PI
         let pts_rev = [[10.0, 0.0], [0.0, 0.0]];
         let lt_upright = make_gas_linetype(true, false, 0.0);
-        let out_up = expand_complex_linetype(&pts_rev, false, &lt_upright, 1.0, None);
+        let out_up = expand_complex_linetype(&pts_rev, false, &lt_upright, 1.0, no_fonts(&doc));
         assert!(!out_up.texts.is_empty());
         assert!(out_up.texts[0].rotation_rad.abs() < 1e-6);
 
         let lt_raw = make_gas_linetype(false, false, 0.0);
-        let out_raw = expand_complex_linetype(&pts_rev, false, &lt_raw, 1.0, None);
+        let out_raw = expand_complex_linetype(&pts_rev, false, &lt_raw, 1.0, no_fonts(&doc));
         assert!((out_raw.texts[0].rotation_rad.abs() - PI).abs() < 1e-6);
 
         // Reverse diagonal (-1, -1) -> tangent = -3*PI/4 -> upright flips to +PI/4
         let pts_diag = [[10.0, 10.0], [0.0, 0.0]];
-        let out_diag = expand_complex_linetype(&pts_diag, false, &lt_upright, 1.0, None);
+        let out_diag = expand_complex_linetype(&pts_diag, false, &lt_upright, 1.0, no_fonts(&doc));
         assert!((out_diag.texts[0].rotation_rad - std::f64::consts::FRAC_PI_4).abs() < 1e-6);
 
         // Absolute rotation ignores segment tangent
         let lt_abs = make_gas_linetype(false, true, 0.5);
-        let out_abs = expand_complex_linetype(&pts_diag, false, &lt_abs, 1.0, None);
+        let out_abs = expand_complex_linetype(&pts_diag, false, &lt_abs, 1.0, no_fonts(&doc));
         assert!((out_abs.texts[0].rotation_rad - 0.5).abs() < 1e-6);
     }
 
-    #[test]
-    fn test_shape_linetypes_zig_and_box_and_closed() {
-        let lt_zig = make_shape_linetype(131);
-        let pts = [[0.0, 0.0], [4.0, 0.0]];
-        let out_zig = expand_complex_linetype(&pts, false, &lt_zig, 1.0, None);
-        assert_eq!(out_zig.dashes.len(), 2);
-        assert_eq!(out_zig.shape_strokes.len(), 2);
-        assert!(out_zig.shape_strokes[0].len() == 4);
+    /// The four corners of a text of the given width.
+    fn corners(text: &ComplexLinetypeText, width: f64) -> [[f64; 2]; 4] {
+        let (sin, cos) = text.rotation_rad.sin_cos();
+        let left = -width * f64::from(text.align_x);
+        let mut corners = [(0.0, 0.0), (width, 0.0), (0.0, text.height), (width, text.height)].map(
+            |(x, y)| {
+                let x = x + left;
+                [text.anchor[0] + x * cos - y * sin, text.anchor[1] + x * sin + y * cos]
+                    .map(|v| (v * 1e9).round() / 1e9 + 0.0)
+            },
+        );
+        corners.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        corners
+    }
 
-        let lt_box = make_shape_linetype(132);
-        let rect = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
-        let out_box = expand_complex_linetype(&rect, true, &lt_box, 1.0, None);
-        // Perimeter = 16, pattern_len = 2 => 8 cycles
-        assert_eq!(out_box.shape_strokes.len(), 8);
+    /// Upright text is only turned around, it does not leave the gap (#803).
+    #[test]
+    fn a_flipped_text_covers_the_same_place() {
+        let doc = CadDocument::new();
+        let text_on = |pts: [[f64; 2]; 2], upright| {
+            let linetype = make_gas_linetype(upright, false, 0.0);
+            expand_complex_linetype(&pts, false, &linetype, 1.0, no_fonts(&doc)).texts.remove(0)
+        };
+        for start in [[10.0, 0.0], [10.0, 10.0], [6.0, 10.0], [10.0, -7.0]] {
+            let (raw, upright) = (text_on([start, [0.0; 2]], false), text_on([start, [0.0; 2]], true));
+            assert!((raw.rotation_rad - upright.rotation_rad).abs() > 3.0, "{start:?} is not flipped");
+            assert_eq!(corners(&raw, 0.9), corners(&upright, 0.9), "{start:?}");
+        }
+        let forward = text_on([[0.0; 2], [10.0, 0.0]], true);
+        assert_eq!(corners(&forward, 0.9), [[2.5, -0.2], [2.5, 0.2], [3.4, -0.2], [3.4, 0.2]]);
+    }
+
+    /// The standard box fence: the box fills the gap, on every side of a closed path (#803).
+    #[test]
+    fn a_box_fills_the_gap_of_its_linetype() {
+        let (doc, font) = doc_with_shape_file("ltypeshp.shx");
+        let lt = linetype_of(vec![
+            LineTypeElement::dash(3.0),
+            shape_element(font, 132, [1.0, -1.0, 0.0]),
+            LineTypeElement::space(1.0),
+            LineTypeElement::dash(5.0),
+        ]);
+        let square = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let out = expand_complex_linetype(&square, true, &lt, 1.0, no_fonts(&doc));
+        assert!(!out.placeholder_shapes);
+        assert_eq!(out.shape_strokes.len(), 4);
+        assert_near(
+            &out.shape_strokes[0],
+            &[[3.0, 0.0], [3.0, 1.0], [5.0, 1.0], [5.0, -1.0], [3.0, -1.0], [3.0, 0.0]],
+        );
+        assert_near(
+            &out.shape_strokes[1],
+            &[[10.0, 3.0], [9.0, 3.0], [9.0, 5.0], [11.0, 5.0], [11.0, 3.0], [10.0, 3.0]],
+        );
+        assert_near(&out.dashes[0], &[[0.0, 0.0], [3.0, 0.0]]);
+        assert_near(&out.dashes[1], &[[5.0, 0.0], [10.0, 0.0]]);
+    }
+
+    /// The mark of the last element belongs to the path when that element ends with it (#803).
+    #[test]
+    fn a_mark_at_the_very_end_of_the_path_is_drawn() {
+        let (doc, font) = doc_with_shape_file("ltypeshp.shx");
+        let gap = |length, x| shape_element(font, 132, [length, x, 0.0]);
+        let marked_gap = linetype_of(vec![LineTypeElement::dash(10.0), gap(5.0, -4.0)]);
+        let marked_dot =
+            linetype_of(vec![LineTypeElement::dash(10.0), LineTypeElement::space(5.0), gap(0.0, -4.0)]);
+        let square = [[0.0, 0.0], [15.0, 0.0], [15.0, 15.0], [0.0, 15.0]];
+        // The lengths of a slanted line add up with rounding errors that grow with the scale.
+        for scale in [1e-3, 1.0, 0.1 + 0.2, 1e6 / 3.0] {
+            for lt in [&marked_gap, &marked_dot] {
+                let marks = |points: &[[f64; 2]], closed| {
+                    let points: Vec<_> = points.iter().map(|p| p.map(|v| v * scale)).collect();
+                    let out = expand_complex_linetype(&points, closed, lt, scale, no_fonts(&doc));
+                    out.shape_strokes.len()
+                };
+                let start = |length: f64| [[0.0, 0.0], [length * 0.6, length * 0.8]];
+                assert_eq!(marks(&start(30.0), false), 2, "{scale}");
+                assert_eq!(marks(&start(300.0), false), 20, "{scale}");
+                assert_eq!(marks(&start(29.0), false), 1, "{scale}: the second one is beyond the end");
+                assert_eq!(marks(&square, true), 4, "{scale}");
+            }
+        }
+        let line = [[0.0, 0.0], [30.0, 0.0]];
+        let out = expand_complex_linetype(&line, false, &marked_gap, 1.0, no_fonts(&doc));
+        assert_eq!(out.shape_strokes[1][0], [26.0, 0.0]);
+    }
+
+    /// The standard zigzag: each half turn joins the peak before it, at any scale (#803).
+    #[test]
+    fn zigzag_marks_join_into_one_line() {
+        let (doc, font) = doc_with_shape_file("ltypeshp.shx");
+        let lt = linetype_of(vec![
+            shape_element(font, 131, [1.0, -1.0, 0.0]),
+            shape_element(font, 131, [2.0, 1.0, PI]),
+            LineTypeElement::space(1.0),
+        ]);
+        for scale in [1.0, 250.0] {
+            let line = [[0.0, 0.0], [8.0 * scale, 0.0]];
+            let out = expand_complex_linetype(&line, false, &lt, scale, no_fonts(&doc));
+            let at = |x: f64, y: f64| [x * scale, y * scale];
+            assert_eq!(out.shape_strokes.len(), 4);
+            assert_near(&out.shape_strokes[0], &[at(0.0, 0.0), at(1.0, 1.0), at(2.0, 0.0)]);
+            assert_near(&out.shape_strokes[1], &[at(4.0, 0.0), at(3.0, -1.0), at(2.0, 0.0)]);
+            assert_near(&out.shape_strokes[2], &[at(4.0, 0.0), at(5.0, 1.0), at(6.0, 0.0)]);
+        }
+    }
+
+    /// Only the shapes of `ltypeshp.shx` have a built-in outline (#803).
+    #[test]
+    fn a_shape_of_another_file_is_a_placeholder() {
+        let line = [[0.0, 0.0], [10.0, 0.0]];
+        for (font_file, number, known) in
+            [("ltypeshp.shx", 132, true), ("ltypeshp.shx", 135, false), ("other.shx", 132, false)]
+        {
+            let (doc, font) = doc_with_shape_file(font_file);
+            for (style, known) in [(font, known), (Handle::NULL, false)] {
+                let mark = shape_element(style, number, [4.0, 0.0, 0.0]);
+                let lt = linetype_of(vec![mark, LineTypeElement::space(6.0)]);
+                let out = expand_complex_linetype(&line, false, &lt, 1.0, no_fonts(&doc));
+                assert_eq!(out.placeholder_shapes, !known, "{font_file} {number} {style:?}");
+                assert_eq!(out.shape_strokes.len(), 1);
+                if !known {
+                    let diamond = [[3.5, 0.0], [4.0, 0.5], [4.5, 0.0], [4.0, -0.5], [3.5, 0.0]];
+                    assert_near(&out.shape_strokes[0], &diamond);
+                }
+            }
+        }
     }
 
     #[test]
     fn test_fallback_and_dos_cap() {
+        let doc = CadDocument::new();
         let simple = LineType::dashed();
         assert!(!is_complex_linetype(&simple));
         let pts = [[0.0, 0.0], [10.0, 0.0]];
-        let out_simple = expand_complex_linetype(&pts, false, &simple, 1.0, None);
+        let out_simple = expand_complex_linetype(&pts, false, &simple, 1.0, no_fonts(&doc));
         assert_eq!(out_simple.dashes.len(), 1);
         assert!(out_simple.texts.is_empty());
 
         let lt = make_gas_linetype(true, false, 0.0);
         let at_limit = [[0.0, 0.0], [MAX_REPS as f64 * lt.pattern_length, 0.0]];
-        let exact = expand_complex_linetype(&at_limit, false, &lt, 1.0, None);
+        let exact = expand_complex_linetype(&at_limit, false, &lt, 1.0, no_fonts(&doc));
         assert!(!exact.rep_limited);
         assert_eq!(exact.texts.len(), MAX_REPS);
         assert_eq!(exact.dashes.len(), MAX_REPS);
 
         let huge = [[0.0, 0.0], [1e8, 0.0]];
-        let fallback = expand_complex_linetype(&huge, false, &lt, 1.0, None);
+        let fallback = expand_complex_linetype(&huge, false, &lt, 1.0, no_fonts(&doc));
         assert!(fallback.rep_limited);
         assert_eq!(fallback.dashes, [huge]);
         assert!(fallback.texts.is_empty());
 
         let over = [at_limit[0], at_limit[1], [at_limit[1][0], 1.0]];
-        let solid = expand_complex_linetype(&over, false, &lt, 1.0, None);
+        let solid = expand_complex_linetype(&over, false, &lt, 1.0, no_fonts(&doc));
         assert!(solid.rep_limited);
         assert_eq!(solid.dashes, [over]);
         assert!(solid.texts.is_empty());
-        assert!(!expand_complex_linetype(&over, false, &lt, 2.0, None).rep_limited);
+        assert!(!expand_complex_linetype(&over, false, &lt, 2.0, no_fonts(&doc)).rep_limited);
 
         // The closing edge alone puts this shape pattern over budget.
-        let shape = make_shape_linetype(131);
+        let shape = linetype_of(vec![
+            LineTypeElement::dash(1.0),
+            LineTypeElement::space(0.5),
+            shape_element(Handle::NULL, 131, [0.0; 3]),
+            LineTypeElement::space(0.5),
+        ]);
         let triangle = [[0.0, 0.0], [3000.0, 0.0], [3000.0, 4000.0]];
-        let closed = expand_complex_linetype(&triangle, true, &shape, 1.0, None);
+        let closed = expand_complex_linetype(&triangle, true, &shape, 1.0, no_fonts(&doc));
         assert!(closed.rep_limited);
         assert_eq!(
             closed.dashes,
             [[triangle[0], triangle[1], triangle[2], triangle[0]]]
         );
         assert!(closed.shape_strokes.is_empty());
+        assert!(!closed.placeholder_shapes, "no mark is drawn, so none is a placeholder");
     }
 
     #[test]

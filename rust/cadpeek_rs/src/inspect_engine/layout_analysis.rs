@@ -411,7 +411,7 @@ fn detect_guarded_layout_rotation(
                     ents: input.ents,
                     layer_states: &ctx.layer_states,
                     text_style_fonts: &ctx.text_style_fonts,
-                    blk_bboxes: &ctx.blk_bboxes,
+                    blk_bboxes: &ctx.blk_bboxes.boxes,
                     texts: input.dedup_texts,
                     grid_tables: &z_gt,
                     native_tables: input.native_tables,
@@ -527,7 +527,7 @@ fn extract_frame_semantics(
                     &TitleBlockLayeredInput {
                         doc: ctx.doc, decode_ctx: &ctx.decode_ctx, ents: opts.ents,
                         layer_states: &ctx.layer_states, text_style_fonts: &ctx.text_style_fonts,
-                        blk_bboxes: &ctx.blk_bboxes, texts: opts.texts, grid_tables: &gt,
+                        blk_bboxes: &ctx.blk_bboxes.boxes, texts: opts.texts, grid_tables: &gt,
                         native_tables: opts.native_tables, bbox: opts.bbox,
                         do_rot: opts.rotation.do_rot, cos_a: opts.rotation.cos_a, sin_a: opts.rotation.sin_a,
                     },

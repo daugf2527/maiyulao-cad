@@ -530,7 +530,7 @@ fn collect_paper_layouts_summary(
                 ents: &ps_ents,
                 layer_states: &ctx.layer_states,
                 text_style_fonts: &ctx.text_style_fonts,
-                blk_bboxes: &ctx.blk_bboxes,
+                blk_bboxes: &ctx.blk_bboxes.boxes,
                 texts: &ps_texts,
                 grid_tables: &ps_grid_tables,
                 native_tables: &ps_native_tables,

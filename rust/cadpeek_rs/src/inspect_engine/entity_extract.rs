@@ -121,7 +121,8 @@ pub(crate) fn extract_mtext_entity(
         sfont,
         crate::decode_ctx::HostTextSyntax::MText,
     );
-    let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx };
+    let linked_columns = &ctx.blk_bboxes.linked_columns;
+    let source = TextSource { doc: ctx.doc, decode: &ctx.decode_ctx, linked_columns };
     let corners = checked_mtext_value_corners_2d(m, field.as_deref().unwrap_or(&m.value), source, sfont)?;
     let txt = field.unwrap_or_else(|| ctx.decode_ctx.strip_mtext(&m.value, sfont));
     if txt.is_empty() {

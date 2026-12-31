@@ -22,6 +22,7 @@ use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{
     attribute_corners_2d, dimension_bounds_2d, leaf_entity_bbox_mat4_scaled, TextSource,
 };
+use cad_scene_ir::mtext_layout::{collect_linked_mtext_column_widths, LinkedColumnWidths};
 use cad_scene_ir::scene_ir::{build_xclip_index, ActiveClip, XClipIndex, XClipPoly};
 use cad_scene_ir::transform::Mat4;
 use crate::CadError;
@@ -84,8 +85,7 @@ struct BlockExtent {
 }
 
 struct ExtentsCtx<'a> {
-    doc: &'a CadDocument,
-    decode: &'a DocDecodeCtx,
+    source: TextSource<'a>,
     layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
     stack: Vec<String>,
     /// Whether layer "0" content of the block being walked is hidden: it takes the layer of
@@ -101,15 +101,14 @@ struct ExtentsCtx<'a> {
 
 impl<'a> ExtentsCtx<'a> {
     fn new(
-        doc: &'a CadDocument,
-        decode: &'a DocDecodeCtx,
+        source: TextSource<'a>,
         layer_states: Option<&'a HashMap<String, cad_kernel::expander::LayerState>>,
     ) -> Self {
+        let doc = source.doc;
         let clipped = layer_states.is_some()
             && doc.objects.values().any(|o| matches!(o, ObjectType::SpatialFilter(_)));
         Self {
-            doc,
-            decode,
+            source,
             layer_states,
             stack: Vec::new(),
             zero_hidden: false,
@@ -210,7 +209,7 @@ fn expand_insert_extents(
             return Err("nested block exceeds geometry budget or depth".into())
         }
     }
-    let Some(br) = cad_kernel::resolve_insert_block(ctx.doc, ins) else {
+    let Some(br) = cad_kernel::resolve_insert_block(ctx.source.doc, ins) else {
         return Ok(());
     };
     if crate::fidelity_ext::is_xref_block(br) {
@@ -297,15 +296,16 @@ fn expand_insert_extents(
 }
 
 fn leaf_extent(
-    doc: &CadDocument,
+    source: TextSource<'_>,
     ent: &EntityType,
     world: &Mat4,
     is_identity: bool,
-    decode: &DocDecodeCtx,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     match ent {
-        EntityType::Dimension(d) => dimension_bounds_2d(doc, ent, d, |x, y| world.apply_xy(x, y)),
-        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, TextSource { doc, decode }, 1.0),
+        EntityType::Dimension(d) => {
+            dimension_bounds_2d(source.doc, source.linked_columns, ent, d, |x, y| world.apply_xy(x, y))
+        }
+        _ => leaf_entity_bbox_mat4_scaled(ent, world, is_identity, source, 1.0),
     }
 }
 
@@ -316,7 +316,7 @@ fn clipped_leaf_extent(
     is_identity: bool,
     ctx: &ExtentsCtx<'_>,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
-    let Some(bounds) = leaf_extent(ctx.doc, ent, world, is_identity, ctx.decode)? else {
+    let Some(bounds) = leaf_extent(ctx.source, ent, world, is_identity)? else {
         return Ok(None);
     };
     Ok(match ent {
@@ -342,8 +342,7 @@ fn add_attribute_extents(
         if hidden || layer_effect_for_extents(&att.common.layer, ctx, depth + 1).1 {
             continue;
         }
-        let source = TextSource { doc: ctx.doc, decode: ctx.decode };
-        let Some(corners) = attribute_corners_2d(att, source) else {
+        let Some(corners) = attribute_corners_2d(att, ctx.source) else {
             continue;
         };
         acc.any_entity = true;
@@ -406,7 +405,7 @@ fn walk_extents_recursive(
         if acc.visited % 2048 == 0 {
             crate::cache_version::check_cancelled()?;
         }
-        let Some(ent) = ctx.doc.get_entity(h) else {
+        let Some(ent) = ctx.source.doc.get_entity(h) else {
             continue;
         };
         visit_extent_entity(ent, world, ctx, acc, depth)?;
@@ -425,8 +424,10 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
         return Err("missing *Model_Space block".into());
     };
     let decode = DocDecodeCtx::from_doc(doc, None);
+    let linked_columns = collect_linked_mtext_column_widths(doc);
     let t0 = std::time::Instant::now();
-    let mut ctx = ExtentsCtx::new(doc, &decode, None);
+    let source = TextSource { doc, decode: &decode, linked_columns: &linked_columns };
+    let mut ctx = ExtentsCtx::new(source, None);
     let mut acc = BlockExtent::default();
     walk_extents_recursive(&ms.entity_handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     if !acc.any_entity {
@@ -453,9 +454,13 @@ pub(crate) fn fast_model_extents(doc: &CadDocument) -> Result<[f64; 4], String> 
 }
 
 /// Bounds of the listed objects, including the contents of block references.
-pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option<[f64; 4]>, String> {
+pub(super) fn extents_of(
+    doc: &CadDocument,
+    linked_columns: &LinkedColumnWidths,
+    handles: &[Handle],
+) -> Result<Option<[f64; 4]>, String> {
     let decode = DocDecodeCtx::from_doc(doc, None);
-    let mut ctx = ExtentsCtx::new(doc, &decode, None);
+    let mut ctx = ExtentsCtx::new(TextSource { doc, decode: &decode, linked_columns }, None);
     let mut acc = BlockExtent::default();
     walk_extents_recursive(handles, &Mat4::IDENTITY, &mut ctx, &mut acc, 0)?;
     Ok(acc.bbox.filter(|b| b.iter().all(|v| v.is_finite())))
@@ -465,11 +470,13 @@ pub(super) fn extents_of(doc: &CadDocument, handles: &[Handle]) -> Result<Option
 /// visibility/frozen rules without allocating a `NormalizedScene`.
 pub(crate) fn fast_visible_layout_extents(
     doc: &CadDocument,
+    decode: &DocDecodeCtx,
     top_ents: &[&EntityType],
     layer_states: &HashMap<String, cad_kernel::expander::LayerState>,
 ) -> Result<[f64; 4], String> {
-    let decode = DocDecodeCtx::from_doc(doc, None);
-    let mut ctx = ExtentsCtx::new(doc, &decode, Some(layer_states));
+    let linked_columns = collect_linked_mtext_column_widths(doc);
+    let source = TextSource { doc, decode, linked_columns: &linked_columns };
+    let mut ctx = ExtentsCtx::new(source, Some(layer_states));
     let mut acc = BlockExtent::default();
     for &ent in top_ents {
         if acc.visited % 2048 == 0 {
@@ -1008,6 +1015,13 @@ impl NativeDrawingBuilder {
         let Some(ent) = self.doc.get_entity(h) else {
             return;
         };
+        // Runs for every object of a drawing being created, and none of those has linked columns.
+        let linked_columns = LinkedColumnWidths::new();
+        let source = TextSource {
+            doc: &self.doc,
+            decode: &self.decode_ctx,
+            linked_columns: &linked_columns,
+        };
         match ent {
             EntityType::Line(ln) => {
                 if self.obstacle_segments.len() < MAX_OBSTACLES
@@ -1041,7 +1055,7 @@ impl NativeDrawingBuilder {
                 let Some(ins) = cad_kernel::as_insert(other) else {
                     return;
                 };
-                let mut ctx = ExtentsCtx::new(&self.doc, &self.decode_ctx, None);
+                let mut ctx = ExtentsCtx::new(source, None);
                 let mut acc = BlockExtent::default();
                 if expand_insert_extents(ins, &Mat4::IDENTITY, &mut ctx, &mut acc, 0).is_ok() {
                     if let Some(b) = acc.bbox {
@@ -1052,7 +1066,7 @@ impl NativeDrawingBuilder {
             _ => {
                 if self.obstacles.len() < MAX_OBSTACLES {
                     if let Ok(Some((x0, y0, x1, y1))) =
-                        leaf_extent(&self.doc, ent, &Mat4::IDENTITY, true, &self.decode_ctx)
+                        leaf_extent(source, ent, &Mat4::IDENTITY, true)
                     {
                         self.obstacles.push([x0, y0, x1, y1]);
                     }
@@ -1337,8 +1351,8 @@ mod tests {
         let layers = cad_kernel::expander::build_layer_states(doc);
         for actual in [
             fast_model_extents(doc).unwrap(),
-            fast_visible_layout_extents(doc, &top, &layers).unwrap(),
-            extents_of(doc, handles).unwrap().unwrap(),
+            fast_visible_layout_extents(doc, &DocDecodeCtx::from_doc(doc, None), &top, &layers).unwrap(),
+            extents_of(doc, &collect_linked_mtext_column_widths(doc), handles).unwrap().unwrap(),
         ] {
             for (a, b) in actual.into_iter().zip(expected) {
                 assert!(
@@ -1679,7 +1693,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states).unwrap()
+        fast_visible_layout_extents(&doc, &DocDecodeCtx::from_doc(&doc, None), &top, &states).unwrap()
     }
 
     #[test]
@@ -1723,7 +1737,7 @@ mod tests {
         let states = cad_kernel::expander::build_layer_states(&doc);
         let model = doc.block_records.get("*Model_Space").unwrap();
         let top: Vec<_> = model.entity_handles.iter().filter_map(|h| doc.get_entity(*h)).collect();
-        fast_visible_layout_extents(&doc, &top, &states)
+        fast_visible_layout_extents(&doc, &DocDecodeCtx::from_doc(&doc, None), &top, &states)
     }
 
     #[test]

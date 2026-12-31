@@ -190,8 +190,9 @@ pub(super) fn expand_extents(
     touched: &BTreeMap<Handle, Vec<Handle>>,
 ) -> Result<(), String> {
     let model = model(doc);
+    let linked_columns = cad_scene_ir::mtext_layout::collect_linked_mtext_column_widths(doc);
     for (&space, changed) in touched.iter().filter(|(space, _)| Some(**space) != model) {
-        let Some([x0, y0, x1, y1]) = super::session::extents_of(doc, changed)? else {
+        let Some([x0, y0, x1, y1]) = super::session::extents_of(doc, &linked_columns, changed)? else {
             continue;
         };
         for object in doc.objects.values_mut() {

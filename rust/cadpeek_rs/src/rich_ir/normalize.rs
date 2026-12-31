@@ -48,7 +48,7 @@ use crate::{
 };
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
-    is_text_like_entity,
+    is_text_like_entity, BlockBounds, TextSource,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -61,6 +61,7 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
+use cad_scene_ir::entity_geom::shape::{shape_strokes, ShapePlacement};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
@@ -93,7 +94,7 @@ pub struct PreparedLayout<'a> {
     pub block_record_handle: Handle,
     pub ucs_deg: f64,
     pub layer_states: HashMap<String, LayerState>,
-    pub blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    pub blk_bboxes: BlockBounds,
     pub xclip_index: crate::scene_ir::XClipIndex,
     pub resolved_xrefs: Vec<ResolvedXref>,
     pub sort_index: SortOrderIndex<'a>,
@@ -108,9 +109,36 @@ pub struct PreparedLayout<'a> {
     spatial_cache: Arc<std::sync::OnceLock<PreparedSpatialCache>>,
 }
 
+/// A drawing and the font folder that a request adds to those of the drawing.
+#[derive(Clone, Copy)]
+pub struct DrawingFiles<'p> {
+    pub path: &'p Path,
+    pub shx_dir: Option<&'p str>,
+}
+
+impl<'p> From<&'p Path> for DrawingFiles<'p> {
+    fn from(path: &'p Path) -> Self {
+        Self { path, shx_dir: None }
+    }
+}
+
+impl<'p> From<&'p PathBuf> for DrawingFiles<'p> {
+    fn from(path: &'p PathBuf) -> Self {
+        Self::from(path.as_path())
+    }
+}
+
+impl DrawingFiles<'_> {
+    fn shx_registry(&self) -> Arc<crate::shx_font::ShxFontRegistry> {
+        let extra = self.shx_dir.filter(|dir| !dir.trim().is_empty()).map(Path::new);
+        crate::render::cached_shx_registry_for_drawing(extra, Some(self.path))
+    }
+}
+
 struct CachedPreparedArtifact {
     doc_weak: std::sync::Weak<CadDocument>,
     path_key: String,
+    shx_dir: String,
     layout_lower: String,
     auto_rotate: bool,
     smart_bbox_computed: bool,
@@ -119,7 +147,7 @@ struct CachedPreparedArtifact {
     block_record_handle: Handle,
     ucs_deg: f64,
     layer_states: HashMap<String, LayerState>,
-    blk_bboxes: HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: BlockBounds,
     xclip_index: crate::scene_ir::XClipIndex,
     resolved_xrefs: Vec<ResolvedXref>,
     visible_entities: usize,
@@ -138,18 +166,20 @@ impl<'a> PreparedLayout<'a> {
     /// Prepare the active layout using an in-process LRU cache keyed by live `Arc<CadDocument>`,
     /// sharing `blk_bboxes`, `xclip_index`, `smart_bbox`, and `rstar::RTree` spatial structures
     /// across repeated zoom/crop requests in long-lived hosts (MCP, PyO3, Web, batch crops).
-    pub fn prepare_cached(
+    pub fn prepare_cached<'p>(
         doc: &'a Arc<CadDocument>,
-        path: &Path,
+        files: impl Into<DrawingFiles<'p>>,
         layout_arg: &str,
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, crate::CadError> {
-        let key_path = path.to_string_lossy();
+        let files = files.into();
+        let shx_dir = files.shx_dir.unwrap_or_default();
+        let key_path = files.path.to_string_lossy();
         let req_pending = crate::doc_loader::request_host_version(&key_path).is_some()
             && crate::doc_loader::request_identity(&key_path).is_none();
         if req_pending {
-            return Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
+            return Self::prepare(doc.as_ref(), files, layout_arg, auto_rotate, need_bbox)
                 .map_err(crate::CadError::from);
         }
         let path_key = key_path.into_owned();
@@ -164,6 +194,7 @@ impl<'a> PreparedLayout<'a> {
                     .upgrade()
                     .is_some_and(|alive| Arc::ptr_eq(&alive, doc))
                     && e.path_key == path_key
+                    && e.shx_dir == shx_dir
                     && e.layout_lower == layout_lower
                     && e.auto_rotate == auto_rotate
                     && (!need_bbox || e.smart_bbox_computed)
@@ -207,7 +238,7 @@ impl<'a> PreparedLayout<'a> {
                 });
             }
         }
-        let prep = Self::prepare(doc.as_ref(), path, layout_arg, auto_rotate, need_bbox)
+        let prep = Self::prepare(doc.as_ref(), files, layout_arg, auto_rotate, need_bbox)
             .map_err(crate::CadError::from)?;
         if !prep.underlay_pages.is_empty() {
             // Attached files change without the drawing, or turn up later.
@@ -216,6 +247,7 @@ impl<'a> PreparedLayout<'a> {
         let stored = Arc::new(CachedPreparedArtifact {
             doc_weak: Arc::downgrade(doc),
             path_key,
+            shx_dir: shx_dir.to_string(),
             layout_lower,
             auto_rotate,
             smart_bbox_computed: need_bbox,
@@ -243,9 +275,9 @@ impl<'a> PreparedLayout<'a> {
     }
 
     /// Prepare the active layout resolved from `layout_arg`.
-    pub fn prepare(
+    pub fn prepare<'p>(
         doc: &'a CadDocument,
-        path: &Path,
+        files: impl Into<DrawingFiles<'p>>,
         layout_arg: &str,
         auto_rotate: bool,
         need_bbox: bool,
@@ -256,7 +288,7 @@ impl<'a> PreparedLayout<'a> {
             resolve_active_layout(doc, layout_arg, &layer_states)?;
         Self::prepare_for_block(
             doc,
-            path,
+            files,
             raw_layout,
             br_h,
             ents,
@@ -273,9 +305,9 @@ impl<'a> PreparedLayout<'a> {
     /// identity is recorded (an identity already recorded for the request wins). Otherwise
     /// XREFs resolve from `path` without tracking, so no child file is hashed.
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_for_block(
+    pub fn prepare_for_block<'p>(
         doc: &'a CadDocument,
-        path: &Path,
+        files: impl Into<DrawingFiles<'p>>,
         raw_layout: String,
         block_record_handle: Handle,
         ents: Vec<&'a EntityType>,
@@ -283,6 +315,8 @@ impl<'a> PreparedLayout<'a> {
         auto_rotate: bool,
         need_bbox: bool,
     ) -> Result<Self, String> {
+        let files = files.into();
+        let (path, fonts) = (files.path, files.shx_registry());
         let sort_index = SortOrderIndex::build(doc);
         let ucs_deg = if auto_rotate {
             detect_ucs_deg(doc, &raw_layout, &ents, &layer_states)
@@ -315,9 +349,9 @@ impl<'a> PreparedLayout<'a> {
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
         let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
         let shown = |e: &EntityType| local.of(e);
-        let blk_bboxes = compute_block_bboxes_with_shown(doc, &layer_states, Some(&xclip_index), Some(&shown));
+        let blk_bboxes = compute_block_bboxes_with_shown(doc, &fonts, &layer_states, Some(&xclip_index), Some(&shown));
         let prepared_xref_boxes = if need_bbox && !resolved_xrefs.is_empty() {
-            PreparedXrefBboxNode::build_map(&layer_states, &resolved_xrefs, &underlay_pages)
+            PreparedXrefBboxNode::build_map(&fonts, &layer_states, &resolved_xrefs, &underlay_pages)
         } else {
             HashMap::new()
         };
@@ -622,7 +656,7 @@ struct BboxScanCtx<'a> {
     doc: &'a CadDocument,
     layer_states: &'a HashMap<String, LayerState>,
     xclip_index: &'a crate::scene_ir::XClipIndex,
-    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: &'a BlockBounds,
     xref_names_lower: &'a HashSet<String>,
     rot: Rotation2D,
     /// Measures the leaves whose extent the drawing does not store, such as attached PDF pages.
@@ -652,8 +686,12 @@ fn expand_sparse_inserts_into_boxes(
         rot: Rotation2D { do_rot, cos_a, sin_a },
         shown,
     } = *ctx;
-    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = crate::geometry_core::BlockLeafBounds { decode: &decode, shown };
+    let decode = blk_bboxes.decode_ctx(doc);
+    let leaf = crate::geometry_core::BlockLeafBounds {
+        decode: &decode,
+        linked_columns: &blk_bboxes.linked_columns,
+        shown,
+    };
     let mut expanded = Vec::new();
     let mut replaced = Vec::new();
     let scale = cad_enablers::document_annotation_scale(doc).name;
@@ -873,8 +911,8 @@ struct InspectOverlayCtx<'a> {
     doc: &'a CadDocument,
     path: &'a Path,
     layer_states: &'a HashMap<String, LayerState>,
-    blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
-    eff_blk_bboxes: &'a HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: &'a BlockBounds,
+    eff_blk_bboxes: &'a BlockBounds,
     xclip_index: &'a crate::scene_ir::XClipIndex,
     underlay_pages: &'a UnderlayPages,
     prepared_xref_boxes: &'a HashMap<String, PreparedXrefBboxNode<'a>>,
@@ -983,7 +1021,7 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     raw_layout: &str,
     ents: &[&'a EntityType],
     layer_states: &HashMap<String, LayerState>,
-    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    blk_bboxes: &BlockBounds,
     xclip_index: &crate::scene_ir::XClipIndex,
     cos_a: f64,
     sin_a: f64,
@@ -998,8 +1036,11 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
     let shown = |e: &EntityType| local.of(e);
     let owned_blk_bboxes;
     let eff_blk_bboxes = if !underlay_pages.is_empty() {
+        // The fonts that measured `blk_bboxes`, so only the pages can tell the two apart.
+        let fonts = Arc::clone(&blk_bboxes.decode_ctx(doc).shx_registry);
         owned_blk_bboxes = compute_block_bboxes_with_shown(
             doc,
+            &fonts,
             layer_states,
             Some(xclip_index),
             Some(&shown),
@@ -1009,7 +1050,8 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         blk_bboxes
     };
     let prepared_xref_boxes = if !resolved_xrefs.is_empty() {
-        PreparedXrefBboxNode::build_map(layer_states, &resolved_xrefs, &underlay_pages)
+        let fonts = DrawingFiles::from(path).shx_registry();
+        PreparedXrefBboxNode::build_map(&fonts, layer_states, &resolved_xrefs, &underlay_pages)
     } else {
         HashMap::new()
     };
@@ -1142,6 +1184,7 @@ enum XrefModelBboxEntry<'a> {
 struct PreparedXrefBboxNode<'a> {
     xref: &'a ResolvedXref,
     eff_layer_states: HashMap<String, LayerState>,
+    blk_bboxes: BlockBounds,
     xclip_index: crate::scene_ir::XClipIndex,
     local_entries: Vec<XrefModelBboxEntry<'a>>,
     children: HashMap<String, PreparedXrefBboxNode<'a>>,
@@ -1151,23 +1194,26 @@ impl<'a> PreparedXrefBboxNode<'a> {
     /// `pages` holds the attached PDF pages, so a page inside an external reference, or inside a
     /// block of one, counts with its whole outline.
     fn build_map(
+        fonts: &Arc<crate::shx_font::ShxFontRegistry>,
         parent_layer_states: &HashMap<String, LayerState>,
         resolved: &'a [ResolvedXref],
         pages: &UnderlayPages,
     ) -> HashMap<String, Self> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
+            let fonts = &cad_shx::shx_registry_for_xref(fonts, &xr.resolved_path);
             let eff_layer_states = crate::effective_xref_layer_states(parent_layer_states, xr);
             let xclip_index = crate::scene_ir::build_xclip_index(&xr.doc);
             let local = underlay::LocalBounds::new(pages, &xr.doc, &xr.resolved_path);
             let shown = |e: &EntityType| local.of(e);
             let blk_bboxes = compute_block_bboxes_with_shown(
                 &xr.doc,
+                fonts,
                 &eff_layer_states,
                 Some(&xclip_index),
                 Some(&shown),
             );
-            let children = Self::build_map(&eff_layer_states, &xr.children, pages);
+            let children = Self::build_map(fonts, &eff_layer_states, &xr.children, pages);
             let anno_scale = cad_enablers::document_annotation_scale(&xr.doc).name;
             let mut local_entries = Vec::new();
             if let Some(model) = xr.doc.block_records.get("*Model_Space") {
@@ -1257,6 +1303,7 @@ impl<'a> PreparedXrefBboxNode<'a> {
                 Self {
                     xref: xr,
                     eff_layer_states,
+                    blk_bboxes,
                     xclip_index,
                     local_entries,
                     children,
@@ -1394,8 +1441,13 @@ fn collect_prepared_xref_insert_boxes(
                     if !next_clips.is_empty() || node.xclip_index.get(sub_ins).is_some() {
                         let mut budget = 2048usize;
                         let mut stack = Vec::new();
+                        let source = TextSource {
+                            doc: &node.xref.doc,
+                            decode: &node.blk_bboxes.decode_ctx(&node.xref.doc),
+                            linked_columns: &node.blk_bboxes.linked_columns,
+                        };
                         match crate::geometry_core::exact_insert_bbox_mat4_with_clips(
-                            &node.xref.doc,
+                            source,
                             sub_ins,
                             &rx_mat,
                             Some(&node.eff_layer_states),
@@ -1574,6 +1626,7 @@ struct PreparedRichXref<'a> {
     lt_by_handle: Arc<HashMap<Handle, String>>,
     linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
+    shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     children: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
 }
@@ -1584,20 +1637,24 @@ impl<'a> PreparedRichXref<'a> {
         resolved: &'a [ResolvedXref],
         merged_linetypes: &mut HashMap<String, Vec<f64>>,
         next_prep_id: &mut usize,
+        parent_fonts: Option<&Arc<crate::shx_font::ShxFontRegistry>>,
     ) -> Arc<HashMap<String, Arc<Self>>> {
         let mut out = HashMap::with_capacity(resolved.len());
         for xr in resolved {
-            let prep = Self::build(parent_layer_states, xr, merged_linetypes, next_prep_id);
+            let prep = Self::build(parent_layer_states, xr, merged_linetypes, next_prep_id, parent_fonts);
             out.insert(xr.block_name.to_ascii_lowercase(), Arc::new(prep));
         }
         Arc::new(out)
     }
 
+    /// `parent_fonts` are the shape fonts of the drawing that attaches `xr`; the folder of `xr`
+    /// comes first for its own shapes.
     fn build(
         parent_layer_states: &HashMap<String, LayerState>,
         xr: &'a ResolvedXref,
         merged_linetypes: &mut HashMap<String, Vec<f64>>,
         next_prep_id: &mut usize,
+        parent_fonts: Option<&Arc<crate::shx_font::ShxFontRegistry>>,
     ) -> Self {
         let prep_id = *next_prep_id;
         *next_prep_id += 1;
@@ -1607,8 +1664,14 @@ impl<'a> PreparedRichXref<'a> {
             merged_linetypes.entry(k).or_insert(v);
         }
         let child_complex_lt = build_complex_linetype_map(&xr.doc);
-        let children =
-            Self::build_map(&eff_layer_states, &xr.children, merged_linetypes, next_prep_id);
+        let shx_reg = parent_fonts.map(|fonts| cad_shx::shx_registry_for_xref(fonts, &xr.resolved_path));
+        let children = Self::build_map(
+            &eff_layer_states,
+            &xr.children,
+            merged_linetypes,
+            next_prep_id,
+            shx_reg.as_ref(),
+        );
         Self {
             prep_id,
             xref: xr,
@@ -1623,6 +1686,7 @@ impl<'a> PreparedRichXref<'a> {
                 super::text_layout::collect_linked_mtext_column_widths(&xr.doc),
             ),
             complex_linetypes: Arc::new(child_complex_lt),
+            shx_reg,
             proxy_banners: crate::cad_protocol::ProxyBannerRegistry::from_doc(&xr.doc),
             children,
         }
@@ -1633,11 +1697,13 @@ impl<'a> PreparedRichXref<'a> {
         pages: &'a UnderlayPages,
         merged_linetypes: &mut HashMap<String, Vec<f64>>,
         next_prep_id: &mut usize,
+        parent_fonts: Option<&Arc<crate::shx_font::ShxFontRegistry>>,
     ) -> HashMap<PageKey, (&'a UnderlayPage, Arc<Self>)> {
         let mut out = HashMap::new();
         for (key, page) in pages {
             let Some(page) = page else { continue };
-            let prep = Self::build(&HashMap::new(), &page.content, merged_linetypes, next_prep_id);
+            let prep =
+                Self::build(&HashMap::new(), &page.content, merged_linetypes, next_prep_id, parent_fonts);
             out.insert(key.clone(), (page, Arc::new(prep)));
         }
         out
@@ -2115,7 +2181,7 @@ impl<'a> RichBuildCtx<'a> {
                         closed,
                         lt,
                         eff_scale,
-                        self.shx_reg.as_deref(),
+                        linetype::ShapeFonts { doc: self.doc, registry: self.shx_reg.as_deref() },
                     );
                     if expanded.rep_limited {
                         self.linetype_rep_limits.record(self.parent_path, self.linetype_source);
@@ -2135,6 +2201,9 @@ impl<'a> RichBuildCtx<'a> {
                             clip_id,
                         });
                         return;
+                    }
+                    if expanded.placeholder_shapes {
+                        self.note_unsupported("SHAPE");
                     }
                     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(
                         expanded.dashes.len() + expanded.shape_strokes.len(),
@@ -2168,8 +2237,8 @@ impl<'a> RichBuildCtx<'a> {
                             height_world: txt.height,
                             width_factor: 0.85,
                             rotation_rad: txt.rotation_rad,
-                            align_x: 0.5,
-                            align_y: 0.5,
+                            align_x: txt.align_x,
+                            align_y: 0.0,
                             underlined: false,
                             primary_font: String::new(),
                             big_font: String::new(),
@@ -3402,6 +3471,7 @@ impl<'a> RichBuildCtx<'a> {
         );
         let old_complex_lt =
             std::mem::replace(&mut self.complex_linetypes, Arc::clone(&prep.complex_linetypes));
+        let old_shx_reg = std::mem::replace(&mut self.shx_reg, prep.shx_reg.clone());
         let old_xref_map = std::mem::replace(&mut self.xref_map, Arc::clone(&prep.children));
         let old_xclip_index = std::mem::replace(&mut self.xclip_index, Arc::clone(&prep.xclip_index));
         let old_anno_scale = std::mem::replace(
@@ -3443,6 +3513,7 @@ impl<'a> RichBuildCtx<'a> {
         self.lt_by_handle = old_lt_h;
         self.linked_mtext_col_widths = old_linked_col_w;
         self.complex_linetypes = old_complex_lt;
+        self.shx_reg = old_shx_reg;
         self.xref_map = old_xref_map;
         self.xclip_index = old_xclip_index;
         self.anno_active_scale_name = old_anno_scale;
@@ -6030,59 +6101,27 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::Shape(shp) => {
-                let sz = shp.size.abs().max(1e-4);
-                let wf = if shp.relative_x_scale.is_finite() && shp.relative_x_scale > 0.05 {
-                    shp.relative_x_scale
-                } else {
-                    1.0
-                };
-                let (cr, sr) = (shp.rotation.cos(), shp.rotation.sin());
+                let placement = ShapePlacement::of(shp);
                 let xf_shape = |lx: f64, ly: f64| -> [f64; 2] {
-                    let sx = lx * sz * wf;
-                    let sy = ly * sz;
-                    // Shape offsets live in OCS: apply the arbitrary-axis basis before the parent matrix.
-                    let (wx, wy) = cad_kernel::transform::ocs_to_wcs_2d(
-                        shp.normal,
-                        shp.insertion_point.x + sx * cr - sy * sr,
-                        shp.insertion_point.y + sx * sr + sy * cr,
-                        shp.insertion_point.z,
-                    );
-                    mat.apply(wx, wy).into()
+                    let (x, y) = placement.apply(lx, ly);
+                    mat.apply(x, y).into()
                 };
-                // Resolve SHAPE via the actual SHX shape font referenced by its text style;
-                // never guess an unrelated built-in ltypeshp glyph for positive shape numbers.
-                // When the SHX file or glyph is missing, draw a placeholder diamond + shape name
-                // label AND record `note_unsupported("SHAPE")` so render reports degradation (#5.19).
-                let (pf, bf) = self.style_font_pair(&shp.style_name);
-                let resolved_shx_glyph = self.shx_reg.as_ref().and_then(|reg| {
-                    let font = reg
-                        .get(&pf)
-                        .or_else(|| reg.get(&shp.style_name))
-                        .or_else(|| if !bf.is_empty() { reg.get(&bf) } else { None })?;
-                    let code = if shp.shape_number > 0 && shp.shape_number <= u16::MAX as i32 {
-                        Some(shp.shape_number as u16)
-                    } else if !shp.shape_name.trim().is_empty() {
-                        font.code_by_name(shp.shape_name.trim())
-                    } else {
-                        None
-                    }?;
-                    font.decode_glyph(code, 1.0, 1.0)
-                });
-                if let Some(glyph) = resolved_shx_glyph {
-                    for poly in glyph.polylines {
-                        let pts: Vec<[f64; 2]> = poly.into_iter().map(|(lx, ly)| xf_shape(lx, ly)).collect();
-                        if pts.len() >= 2 {
-                            self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts,
-                                closed: false,
-                                style: style_id,
-                                width_mul: 1.0,
-                                constant_width_world: 0.0,
-                                force_solid: false,
-                                explicit_dash_px: None,
-                                bezier_cubics: None, clip_id,
-                            });
-                        }
+                // Resolve SHAPE via the actual SHX shape font referenced by its text style, or the
+                // built-in outline of that very shape; never guess an unrelated ltypeshp glyph.
+                // Otherwise draw a placeholder diamond + shape name label AND record
+                // `note_unsupported("SHAPE")` so render reports degradation (#5.19).
+                if let Some(strokes) = shape_strokes(self.doc, shp, self.shx_reg.as_deref()) {
+                    for stroke in strokes {
+                        self.primitives.push(RichPrimitive::StrokePolyline {
+                            pts: stroke.into_iter().map(|(x, y)| mat.apply(x, y).into()).collect(),
+                            closed: false,
+                            style: style_id,
+                            width_mul: 1.0,
+                            constant_width_world: 0.0,
+                            force_solid: false,
+                            explicit_dash_px: None,
+                            bezier_cubics: None, clip_id,
+                        });
                     }
                 } else {
                     self.note_unsupported("SHAPE");
@@ -6104,11 +6143,12 @@ impl<'a> RichBuildCtx<'a> {
                         bezier_cubics: None, clip_id,
                     });
                     if !shp.shape_name.trim().is_empty() {
+                        let (pf, bf) = self.style_font_pair(&shp.style_name);
                         let [wx, wy] = xf_shape(0.0, 0.0);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
                             text: shp.shape_name.trim().to_string(),
                             anchor_world: [wx, wy],
-                            height_world: (sz * mat_scale * 0.7).max(1e-9),
+                            height_world: (placement.size * mat_scale * 0.7).max(1e-9),
                             width_factor: 0.85,
                             rotation_rad: effective_text_rot_wcs(shp.rotation, shp.normal, &mat),
                             align_x: 0.5,
@@ -6354,28 +6394,26 @@ fn normalize_layout<'a>(
     let complex_linetypes = build_complex_linetype_map(doc);
     let global_lt_scale = doc.header.linetype_scale.abs().max(1e-4);
     let mut next_prep_id = 1usize;
+    let files = DrawingFiles { path: parent_path, shx_dir: opts.shx_dir.as_deref() };
+    // `SHAPE` objects draw from these fonts whether or not complex linetypes are expanded, so every
+    // output draws the strokes that the bounds measure (#803).
+    let shx_reg = Some(files.shx_registry());
     let xref_map = PreparedRichXref::build_map(
         &prepared.layer_states,
         &prepared.resolved_xrefs,
         &mut linetypes,
         &mut next_prep_id,
+        shx_reg.as_ref(),
     );
-    let underlay_pages =
-        PreparedRichXref::build_pages(&prepared.underlay_pages, &mut linetypes, &mut next_prep_id);
+    let underlay_pages = PreparedRichXref::build_pages(
+        &prepared.underlay_pages,
+        &mut linetypes,
+        &mut next_prep_id,
+        shx_reg.as_ref(),
+    );
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let shx_reg = if opts.expand_complex_linetypes {
-        Some(crate::render::cached_shx_registry_for_drawing(
-            opts.shx_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new),
-            Some(parent_path),
-        ))
-    } else {
-        None
-    };
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);
     let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
@@ -6393,7 +6431,7 @@ fn normalize_layout<'a>(
         xclip_index: Arc::new(prepared.xclip_index.clone()),
         anno_active_scale_name: cad_enablers::document_annotation_scale(doc).name,
         lt_by_handle: Arc::new(lt_by_handle),
-        linked_mtext_col_widths: Arc::new(super::text_layout::collect_linked_mtext_column_widths(doc)),
+        linked_mtext_col_widths: Arc::clone(&prepared.blk_bboxes.linked_columns),
         complex_linetypes: Arc::new(complex_linetypes),
         merged_linetypes: linetypes,
         in_xref: false,
@@ -7378,6 +7416,7 @@ struct SavedRichXrefCtx<'a> {
     lt_by_handle: Arc<HashMap<Handle, String>>,
     linked_mtext_col_widths: Arc<HashMap<Handle, f64>>,
     complex_linetypes: Arc<HashMap<String, &'a LineType>>,
+    shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
     xref_map: Arc<HashMap<String, Arc<PreparedRichXref<'a>>>>,
     xclip_index: Arc<crate::scene_ir::XClipIndex>,
     anno_active_scale_name: String,
@@ -7746,6 +7785,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 &mut self.ctx.complex_linetypes,
                 Arc::clone(&prep.complex_linetypes),
             ),
+            shx_reg: std::mem::replace(&mut self.ctx.shx_reg, prep.shx_reg.clone()),
             xref_map: std::mem::replace(&mut self.ctx.xref_map, Arc::clone(&prep.children)),
             xclip_index: std::mem::replace(
                 &mut self.ctx.xclip_index,
@@ -7785,6 +7825,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
         self.ctx.lt_by_handle = saved.lt_by_handle;
         self.ctx.linked_mtext_col_widths = saved.linked_mtext_col_widths;
         self.ctx.complex_linetypes = saved.complex_linetypes;
+        self.ctx.shx_reg = saved.shx_reg;
         self.ctx.xref_map = saved.xref_map;
         self.ctx.xclip_index = saved.xclip_index;
         self.ctx.anno_active_scale_name = saved.anno_active_scale_name;

@@ -2391,7 +2391,7 @@ pub fn detect_frames_from_loaded(
         doc,
         &ents,
         &layer_states,
-        &blk_bboxes,
+        &blk_bboxes.boxes,
         cos_a,
         sin_a,
         do_rot,
@@ -2533,7 +2533,7 @@ pub fn detect_frames_from_loaded(
             &ents,
             &layer_states,
             &text_style_fonts,
-            &blk_bboxes,
+            &blk_bboxes.boxes,
             &frame_texts,
             &frame_grid_tables,
             &frame_native_tables,
@@ -4153,7 +4153,7 @@ pub fn write_frame_cad_files(
             rot_b
         };
         // An attached attribute can provide a box even when the block body failed.
-        if cad_kernel::as_insert(e).is_some_and(|ins| !blk_bboxes.contains_key(&ins.block_name))
+        if cad_kernel::as_insert(e).is_some_and(|ins| !blk_bboxes.boxes.contains_key(&ins.block_name))
             || (rot_b.is_none() && matches!(e, EntityType::MText(_) | EntityType::Dimension(_)))
         {
             unresolved.push(e);

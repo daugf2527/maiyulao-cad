@@ -6,3 +6,4 @@
 
 pub use cad_kernel::entity_geom::{conic, dimension, hatch, polyline, solid_mask};
 pub mod leader;
+pub mod shape;

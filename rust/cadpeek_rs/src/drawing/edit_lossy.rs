@@ -20,6 +20,7 @@ use crate::{cache_version::check_cancelled, writeback, CadError};
 use acadrust::{CadDocument, EntityType, Handle, Layer};
 use cad_scene_ir::decode_ctx::DocDecodeCtx;
 use cad_scene_ir::geometry_core::{leaf_entity_bbox_mat4, TextSource};
+use cad_scene_ir::mtext_layout::collect_linked_mtext_column_widths;
 use cad_scene_ir::transform::Mat4;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -382,12 +383,14 @@ fn verify_untouched_cow(
 
 fn expand_extents_incremental(doc: &mut CadDocument, handles: &[Handle]) {
     let decode = DocDecodeCtx::from_doc(doc, None);
+    let linked_columns = collect_linked_mtext_column_widths(doc);
+    let source = TextSource { doc, decode: &decode, linked_columns: &linked_columns };
     let mut acc: Option<[f64; 4]> = None;
     for &h in handles {
         let Some(ent) = doc.get_entity(h) else {
             continue;
         };
-        if let Some(b) = leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, TextSource { doc, decode: &decode }) {
+        if let Some(b) = leaf_entity_bbox_mat4(ent, &Mat4::IDENTITY, true, source) {
             if b.0.is_finite() && b.1.is_finite() && b.2.is_finite() && b.3.is_finite() {
                 acc = Some(match acc {
                     Some(a) => [a[0].min(b.0), a[1].min(b.1), a[2].max(b.2), a[3].max(b.3)],
