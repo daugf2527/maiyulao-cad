@@ -59,11 +59,11 @@ export function SetUp({ state, program = 'claude', signIn, checking, onCheck, ot
       </>
     )
   }
-  if (state === 'failed' || state === 'old') {
+  if (state === 'failed' || state === 'old' || state === 'new') {
     return (
       <>
-        <Heading>{state === 'old' ? ai.tooOld(name) : ai.noAnswer(name)}</Heading>
-        <p>{state === 'old' ? ai.howToUpdate : ai.checkConnection}</p>
+        <Heading>{state === 'old' ? ai.tooOld(name) : state === 'new' ? ai.tooNew(name) : ai.noAnswer(name)}</Heading>
+        <p>{state === 'old' ? ai.howToUpdate : state === 'new' ? t.errors.AI_TOO_NEW : ai.checkConnection}</p>
         <div className="flex flex-wrap gap-2">
           {state === 'old' && <a className="primary" href={GUIDES[program]} target="_blank" rel="noreferrer">{ai.states.old}</a>}
           {again}

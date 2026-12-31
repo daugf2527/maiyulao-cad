@@ -29,7 +29,7 @@ if (args.includes('--login')) {
 
 const geminiDir = after('--gemini-dir')
 const agent = after('--agent')
-log({ agyStart: true, args, cwd: process.cwd(), pid: process.pid, env: Object.keys(env) })
+log({ agyStart: true, args, cwd: process.cwd(), isRepo: existsSync('.git/HEAD'), pid: process.pid, env: Object.keys(env) })
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`)
 const pending = new Map()
@@ -169,6 +169,7 @@ function writeSessionLog(method) {
   const file = after('--log-file')
   if (!file) return
   appendFileSync(file, `I server.go:230] ACP Request received: ${method}\n`)
+  if (env.STAND_IN_AGY_LOG_LINE) appendFileSync(file, `W server.go:1] ${env.STAND_IN_AGY_LOG_LINE}\n`)
   if (agent && env.STAND_IN_AGY_NO_AGENT === '1') appendFileSync(file, `W session_handlers.go:91] Agent "${agent}" not found, falling back to default\n`)
 }
 
@@ -189,6 +190,16 @@ async function handle(msg) {
       agentInfo: { name: 'Antigravity ACP Server', version: env.STAND_IN_AGY_VERSION || '1.5.25' },
     })
   }
+  // What a copy of a session can fail with. Only the first of these is what `agy` says of a session that it does not have.
+  const forkFailures = {
+    gone: [-32002, `Session not found: ${params.sessionId}`],
+    quota: [-32603, 'RESOURCE_EXHAUSTED (code 429): quota reached'],
+    offline: [-32603, 'dial tcp: network is unreachable'],
+  }
+  if (method === 'session/fork' && env.STAND_IN_AGY_FORK) {
+    log({ agyForkFailed: params.sessionId })
+    return fail(...forkFailures[env.STAND_IN_AGY_FORK])
+  }
   if (method === 'session/new' || method === 'session/fork') {
     const signedIn = Boolean(logFile && existsSync(`${logFile}.agy-signed-in`))
     if (env.STAND_IN_AGY_SIGNED_OUT === '1' && !signedIn) return fail(-32000, 'Authentication required')
@@ -201,6 +212,7 @@ async function handle(msg) {
     return ok({ sessionId, models: { availableModels: MODELS, currentModelId: 'gemini-4-neon-high' } })
   }
   if (method === 'session/set_config_option') {
+    if (env.STAND_IN_AGY_REFUSE === params.configId) return fail(-32602, `Unknown model ID: ${params.value}`)
     const sess = sessions.get(params.sessionId)
     if (sess && params.configId === 'model') sess.model = params.value
     if (sess && params.configId === 'thought_level') sess.effort = params.value

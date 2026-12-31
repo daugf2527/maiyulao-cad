@@ -114,6 +114,17 @@ test('AiMenu lists registered programs and switches between Claude Code and Anti
     assert.equal(radios.length, 2)
     assert.match(radios[0]!.textContent ?? '', /Claude Code/)
     assert.match(radios[1]!.textContent ?? '', /Antigravity/)
+    // One stop for Tab, and every arrow chooses the other one.
+    assert.deepEqual(radios.map((radio) => (radio as HTMLButtonElement).tabIndex), [0, -1])
+    const press = (key: string) => act(() => void (window.document.activeElement as Element).dispatchEvent(new window.KeyboardEvent('keydown', { key, bubbles: true })))
+    ;(radios[0] as HTMLButtonElement).focus()
+    for (const [key, to] of [['ArrowRight', 1], ['ArrowLeft', 0], ['ArrowDown', 1], ['ArrowUp', 0]] as const) {
+      press(key)
+      await act(settle)
+      assert.equal(window.document.activeElement, radios[to], key)
+      assert.equal(radios[to]!.getAttribute('aria-checked'), 'true', key)
+    }
+    posted.length = 0
     act(() => (radios[1] as HTMLButtonElement).click())
     await act(settle)
     assert.deepEqual(posted, [{ program: 'agy' }])

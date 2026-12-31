@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { ANTIGRAVITY, type DraftResult } from '../../../shared/chat.ts'
+import type { Json } from '../../cli/run.ts'
 import { agyTest, problemOf, textOf } from './testing.ts'
 
 const { logs, chatAbout, post, request, usedChats, eventsOf } = await agyTest()
@@ -179,4 +180,71 @@ test('what agy goes on with by itself after a stopped answer never reaches the m
   assert.equal(problemOf(events), undefined)
   assert.match(textOf(events), /^agy-reply:/, 'the question itself is answered')
   assert.equal(logs().filter((entry) => entry.agyResumed).length, 0)
+})
+
+const sessions = () => logs().filter((entry) => entry.agySession && entry.mcpCount)
+const sent = (question: string) => prompts().some((text) => text.includes(question))
+
+test('a copy that fails for another reason than a lost session keeps the memory of the chat', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  for (const [why, code] of [['quota', 'AI_LIMIT'], ['offline', 'AI_FAILED']] as const) {
+    const { ask } = await chatAbout()
+    await ask('First')
+    const first = sessions().at(-1)!.sessionId
+    process.env.STAND_IN_AGY_FORK = why
+    assert.equal(problemOf(await ask('Second'))?.code, code)
+    delete process.env.STAND_IN_AGY_FORK
+    assert.equal(problemOf(await ask('Third')), undefined)
+    assert.deepEqual([sessions().at(-1)!.agySession, sessions().at(-1)!.forkedFrom], ['session/fork', first], why)
+  }
+})
+
+test('a session that agy no longer has is told as lost, and the next question starts again', async () => {
+  const { ask } = await chatAbout()
+  await ask('First')
+  process.env.STAND_IN_AGY_FORK = 'gone'
+  assert.equal(problemOf(await ask('Second'))?.code, 'AI_CHAT_LOST')
+  delete process.env.STAND_IN_AGY_FORK
+  assert.equal(problemOf(await ask('Third')), undefined)
+  assert.equal(sessions().at(-1)!.agySession, 'session/new')
+})
+
+test('on Auto, the variant that agy has for the model stays', async () => {
+  const { ask } = await chatAbout()
+  const count = logs().filter((entry) => entry.agyConfig).length
+  assert.equal(problemOf(await ask('Hello', { model: 'gemini-4-neon' })), undefined)
+  const set = logs().filter((entry) => entry.agyConfig).slice(count).map((entry) => entry.agyConfig as Json)
+  assert.deepEqual(set.filter(({ configId }) => configId !== 'mode'), [])
+})
+
+test('a model or level that agy refuses ends the answer, and nothing is sent', async () => {
+  for (const [refused, more] of [['model', { model: 'claude-sonnet-5-5' }], ['thought_level', { model: 'gemini-4-neon', effort: 'low' }]] as const) {
+    process.env.STAND_IN_AGY_REFUSE = refused
+    const { ask } = await chatAbout()
+    assert.equal(problemOf(await ask(`REFUSED-${refused}`, more))?.code, 'AI_MODEL', refused)
+    assert.ok(!sent(`REFUSED-${refused}`))
+  }
+})
+
+test('only the words for our agent or folder count as not used', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  process.env.STAND_IN_AGY_LOG_LINE = 'project: resuming conversation has no project ID, falling back to default project'
+  assert.equal(problemOf(await (await chatAbout()).ask('Hello')), undefined)
+  for (const line of ['Resumed agent "maiyulao-cad" not found, falling back to default', 'Failed to resolve GeminiDir "/x": no, falling back to default']) {
+    process.env.STAND_IN_AGY_LOG_LINE = line
+    assert.equal(problemOf(await (await chatAbout()).ask('Hello'))?.code, 'AI_CHECK_FAILED', line)
+  }
+})
+
+test('the working folder is a repository of its own, so agy reads nothing from the folders above', async () => {
+  const { ask } = await chatAbout()
+  await ask('Hello')
+  assert.equal(starts().at(-1)!.isRepo, true)
+})
+
+test('a newer version of agy than the checked line gets nothing', async () => {
+  process.env.STAND_IN_AGY_VERSION = '1.6.0'
+  const { ask } = await chatAbout()
+  assert.equal(problemOf(await ask('NEWER-QUESTION'))?.code, 'AI_TOO_NEW')
+  assert.ok(!sent('NEWER-QUESTION'))
 })

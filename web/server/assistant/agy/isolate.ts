@@ -10,7 +10,7 @@ export const MCP_TOOL = 'call_mcp_tool'
 /** A copy of an earlier session has each tool of the server by itself, under this name. */
 export const eagerName = (tool: string) => `mcp_${AGY_MCP_SERVER}_${tool}`
 
-const DENIED_PERMISSIONS = ['command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)']
+const DENIED_PERMISSIONS = ['command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'execute_url(*)', 'download_url(*)']
 
 /**
  * The first layer: an agent of our own with `tools: []`. The model then gets none of the tools that act on this
@@ -83,6 +83,17 @@ export const sandboxFiles = (geminiDir: string) => ({
   open: path.join(geminiDir, 'config', 'open'),
   log: path.join(geminiDir, 'agy.log'),
 })
+
+/**
+ * Makes the working folder a repository of its own. Inside a repository, `agy` reads hooks, tool servers and agents from
+ * every folder up to its root. A `.git` above a shared temporary folder could so run commands, or put another agent in
+ * the place of ours. `agy` only takes a `.git` with all three of these for a repository.
+ */
+export async function ownRepository(folder: string) {
+  const git = path.join(folder, '.git')
+  await Promise.all(['objects', 'refs'].map((name) => mkdir(path.join(git, name), { recursive: true })))
+  await writeFile(path.join(git, 'HEAD'), 'ref: refs/heads/main\n')
+}
 
 /**
  * Writes an own `--gemini-dir` with strict settings, our agent and the hook. Never reads or changes `~/.gemini`.

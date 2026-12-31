@@ -92,7 +92,7 @@ export const CAN: Record<ProgramId, { search: boolean; pdf: boolean }> = {
  * `unchecked` is installed, but not asked yet, because asking goes to its service. `failed` could not be asked, and
  * `old` is too old for this page.
  */
-export type AiState = 'ready' | 'missing' | 'signed-out' | 'unchecked' | 'failed' | 'old'
+export type AiState = 'ready' | 'missing' | 'signed-out' | 'unchecked' | 'failed' | 'old' | 'new'
 
 export type ProgramStatus = {
   id: ProgramId

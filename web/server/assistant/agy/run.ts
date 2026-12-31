@@ -9,9 +9,9 @@ import { object } from '../json.ts'
 import { AcpClient } from './acp.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
-import { isTooOld, problemOf } from './errors.ts'
-import { AGY_AGENT, AGY_MCP_SERVER, prepareAgySandbox, sandboxFiles } from './isolate.ts'
-import { resolveAgyModelId } from './models.ts'
+import { isNoSession, isRefusedChoice, isTooNew, isTooOld, problemOf } from './errors.ts'
+import { AGY_AGENT, AGY_MCP_SERVER, ownRepository, prepareAgySandbox, sandboxFiles } from './isolate.ts'
+import { agyModelChoice } from './models.ts'
 import { findAgy, startAgyProgram } from './program.ts'
 import { checkAgent, checkSeal } from './seal.ts'
 import { signInAgy } from './signIn.ts'
@@ -30,21 +30,27 @@ async function signIn(_way: SignIn, signal: AbortSignal) {
 }
 
 /** A new session, or a copy of the one before, with our tools and words. */
-async function openSession(client: AcpClient, { session, folder, instructions, tools, signal }: Turn) {
+async function openSession(client: AcpClient, { session, folder, instructions, tools }: Turn) {
   const mcpServers = [{ name: AGY_MCP_SERVER, type: 'http', url: tools.url, headers: [{ name: 'Authorization', value: `Bearer ${tools.key}` }] }]
   const about = { cwd: folder, mcpServers, _meta: { antigravity: { systemPrompt: { append: `${instructions}\n\n${await toolGuide(tools)}` } } } }
   if (!session) return client.rpc('session/new', about, INIT_MS)
   return client.rpc('session/fork', { sessionId: session.id, ...about }, INIT_MS).catch((error: unknown) => {
-    if (signal.aborted) throw error
+    // Quota, sign-out or the network must not cost the chat its memory.
+    if (!isNoSession(error)) throw error
     throw new AiError('AI_CHAT_LOST', 'Antigravity no longer has the earlier part of this chat.')
   })
 }
 
-async function choose(client: AcpClient, sess: Json, sessionId: string, { model, effort }: Turn) {
+/** `own` is the model that a new session starts with. A choice that `agy` refuses ends the answer, before anything is sent. */
+async function choose(client: AcpClient, sess: Json, own: string | undefined, sessionId: string, { model, effort }: Turn) {
   const set = (configId: string, value: string) => client.rpc('session/set_config_option', { sessionId, configId, value }, INIT_MS)
-  const modelId = resolveAgyModelId(model, effort, rawModelsOf(sess).available)
-  if (modelId) await set('model', modelId).catch(() => client.rpc('session/set_model', { sessionId, modelId }, INIT_MS).catch(() => {}))
-  if (effort) await set('thought_level', effort).catch(() => {})
+  const picked = (configId: string, value: string) => set(configId, value).catch((error: unknown) => {
+    if (!isRefusedChoice(error)) throw error
+    throw new AiError('AI_MODEL', 'Antigravity does not take this model or thinking level.')
+  })
+  const { available, current } = rawModelsOf(sess)
+  for (const value of agyModelChoice(model, effort, available, current, own)) await picked('model', value)
+  if (effort) await picked('thought_level', effort)
   // Never `auto` or `turbo`.
   await set('mode', 'default').catch(() => {})
 }
@@ -58,7 +64,7 @@ async function answer(turn: Turn) {
   // One folder for the whole chat, beside the secret file, so a later answer finds the earlier sessions.
   const sandbox = path.join(path.dirname(turn.secretFile), 'agy')
   const word = `maiyulao-check ${randomUUID()}`
-  await prepareAgySandbox(sandbox, tools.names, word)
+  await Promise.all([prepareAgySandbox(sandbox, tools.names, word), ownRepository(turn.folder)])
   signal.throwIfAborted()
 
   let sessionId: string | undefined
@@ -100,14 +106,16 @@ async function answer(turn: Turn) {
 
   try {
     const hello = await client.rpc('initialize', CLIENT, INIT_MS)
-    if (isTooOld(object(hello.agentInfo).version)) throw new AiError('AI_TOO_OLD', 'This Antigravity is too old.')
-    await checkSeal(client, sandbox, turn.folder, word)
+    const { version } = object(hello.agentInfo)
+    if (isTooOld(version)) throw new AiError('AI_TOO_OLD', 'This Antigravity is too old.')
+    if (isTooNew(version)) throw new AiError('AI_TOO_NEW', 'This version of Antigravity has not been checked yet.')
+    const own = rawModelsOf(await checkSeal(client, sandbox, turn.folder, word)).current
     const sess = await openSession(client, turn)
     await checkAgent(sandbox)
     sessionId = typeof sess.sessionId === 'string' ? sess.sessionId : undefined
     if (!sessionId) throw new AiError('AI_FAILED', 'Antigravity did not return a session ID.')
     turn.onSession({ id: sessionId })
-    await choose(client, sess, sessionId, turn)
+    await choose(client, sess, own, sessionId, turn)
     // From here on the model may be asked, and only about this session.
     await writeFile(sandboxFiles(sandbox).open, sessionId, { mode: 0o600 })
     await client.rpc('session/prompt', { sessionId, prompt })

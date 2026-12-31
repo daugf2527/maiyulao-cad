@@ -20,6 +20,8 @@ export function cleanAgyEnv(source: NodeJS.ProcessEnv = process.env): Record<str
     const upper = name.toUpperCase()
     if (value !== undefined && (NAMES.has(upper) || PREFIXES.some((prefix) => upper.startsWith(prefix)))) env[name] = value
   }
+  // An answer must not change the person's program, and a new version has not been checked. Homebrew sets this too.
+  env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true'
   // Our tools are on this computer, so no proxy may see the way to them.
   if (Object.keys(env).some((name) => /^(?:https?|all)_proxy$/i.test(name))) {
     env.NO_PROXY = env.no_proxy = [env.NO_PROXY ?? env.no_proxy, '127.0.0.1'].filter(Boolean).join(',')

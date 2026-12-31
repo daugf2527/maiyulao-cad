@@ -14,17 +14,21 @@ function refuse(why: string): never {
 export async function checkAgent(geminiDir: string) {
   const log = await readFile(sandboxFiles(geminiDir).log, 'utf8').catch(() => '')
   if (!log.includes('ACP Request received: session/')) refuse('its log could not be read')
-  if (log.includes('falling back to default') || log.includes(`Agent "${AGY_AGENT}" not found`)) refuse('it did not take our agent')
+  // These two only: it also "falls back to default" for things that have nothing to do with us, such as a project.
+  if (log.toLowerCase().includes(`agent "${AGY_AGENT}" not found`)) refuse('it did not take our agent')
+  if (log.includes('Failed to resolve GeminiDir ')) refuse('it did not take our folder')
 }
 
 /**
  * Before anything of the person goes out: in a session of its own, `agy` gets only `word`. Our hook must run then,
- * which ends the turn before the model is asked, and `agy` must have taken our agent.
+ * which ends the turn before the model answers it, and `agy` must have taken our agent. Gives the new session.
  */
 export async function checkSeal(client: AcpClient, geminiDir: string, cwd: string, word: string) {
-  const { sessionId } = await client.rpc('session/new', { cwd, mcpServers: [] }, CHECK_MS)
+  const session = await client.rpc('session/new', { cwd, mcpServers: [] }, CHECK_MS)
+  const { sessionId } = session
   await checkAgent(geminiDir)
   await client.rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: word }] }, CHECK_MS)
   await access(sandboxFiles(geminiDir).checked).catch(() => refuse('it did not run our hook'))
   await client.rpc('session/close', { sessionId }, 3000).catch(() => {})
+  return session
 }

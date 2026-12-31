@@ -38,26 +38,16 @@ export function groupAgyModels(raw: RawAgyModel[], currentModelId?: string): { m
   return { models, ...(model && { model }) }
 }
 
-const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[A-Za-z]`, 'g')
-
-/** Parses `agy models` plain-text lines (`<id>   <Display Name>`). */
-export function parseAgyModelsOutput(output: string): RawAgyModel[] {
-  const clean = output.replace(ANSI_ESCAPE, '')
-  const found: RawAgyModel[] = []
-  for (const line of clean.split(/\r?\n/)) {
-    const trimmed = line.slice(line.lastIndexOf('\r') + 1).trim()
-    if (!trimmed || trimmed.startsWith('Fetching')) continue
-    const match = /^([a-z0-9][a-z0-9._-]+)\s{2,}(.+)$/.exec(trimmed)
-    if (match) found.push({ modelId: match[1]!, name: match[2]!.trim() })
-  }
-  return found
-}
-
-/** Resolves a grouped `(model, effort)` choice to a concrete `agy` model ID when `availableModels` lists variants. */
-export function resolveAgyModelId(model: string | undefined, effort: string | undefined, available: RawAgyModel[]): string | undefined {
-  if (!model) return undefined
-  const ids = new Set(available.map(({ modelId }) => modelId))
-  if (effort && ids.has(`${model}-${effort}`)) return `${model}-${effort}`
-  if (ids.has(model)) return model
-  return available.find(({ modelId }) => modelId.startsWith(`${model}-`))?.modelId ?? model
+/**
+ * The values to give `agy` as its `model`, in order. Only the exact model counts, alone or with a known effort ending.
+ * Without an effort, `agy` chooses: a session that has the model keeps its variant, and else `agy` gets the model without
+ * an ending. `current` is what the session has, and `own` what a new one starts with. A copy of an earlier session still
+ * has what was chosen then, so it gets `own` back first.
+ */
+export function agyModelChoice(model: string | undefined, effort: string | undefined, available: RawAgyModel[], current?: string, own?: string): string[] {
+  if (!model) return []
+  if (effort) return [available.some(({ modelId }) => modelId === `${model}-${effort}`) ? `${model}-${effort}` : model]
+  const back = own && own !== current ? [own] : []
+  const now = own ?? current
+  return now === model || now?.replace(EFFORT_SUFFIX, '') === model ? back : [...back, model]
 }

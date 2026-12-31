@@ -14,6 +14,10 @@ test('the page load does not start Antigravity, and only asking for it does', as
   assert.equal(first.programs?.find(({ id }) => id === 'agy')?.state, 'unchecked')
   assert.equal((await status('?program=agy')).state, 'ready')
   assert.ok(starts() > count)
+  const { cwd, isRepo } = logs().findLast((entry) => entry.agyStart)!
+  // A folder of the helper, which counts it and deletes it when it stops.
+  assert.ok(!String(cwd).includes('maiyulao-agy-status-'), String(cwd))
+  assert.equal(isRepo, true)
 })
 
 test('a status that failed is not "signed out"', async (t) => {
@@ -22,6 +26,9 @@ test('a status that failed is not "signed out"', async (t) => {
     ['STAND_IN_AGY_STATUS', 'offline', 'failed'],
     ['STAND_IN_AGY_STATUS', 'crash', 'failed'],
     ['STAND_IN_AGY_VERSION', '1.4.0', 'old'],
+    ['STAND_IN_AGY_VERSION', '1.6.0', 'new'],
+    ['STAND_IN_AGY_VERSION', '2.0.0', 'new'],
+    ['STAND_IN_AGY_VERSION', '1.5.99', 'ready'],
     ['STAND_IN_AGY_SIGNED_OUT', '1', 'signed-out'],
   ] as const) {
     process.env[name] = value

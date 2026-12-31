@@ -1,7 +1,10 @@
 import { AiError } from '../adapter.ts'
 import { AcpRpcError } from './acp.ts'
 
-/** The oldest version that was checked to have our agent and hooks. */
+/**
+ * The oldest version that was checked to have our agent and hooks. Its first two numbers are the line that was checked,
+ * which the texts of `AI_TOO_NEW` name.
+ */
 const OLDEST = [1, 5, 25] as const
 
 export function isTooOld(version: unknown): boolean {
@@ -9,6 +12,21 @@ export function isTooOld(version: unknown): boolean {
   const at = OLDEST.findIndex((least, i) => parts[i] !== least)
   return at >= 0 && !((parts[at] ?? 0) > OLDEST[at]!)
 }
+
+/**
+ * A newer first or second number is not taken until `seal.real.ts` passed with it, because no answer can check on its
+ * own that the hook before a tool still holds. A newer third number of the same line is taken.
+ */
+export function isTooNew(version: unknown): boolean {
+  const [major = 0, minor = 0] = typeof version === 'string' ? version.split('.').map(Number) : []
+  return major > OLDEST[0] || (major === OLDEST[0] && minor > OLDEST[1])
+}
+
+/** What `agy` 1.5.25 answers to `session/fork` of a session that it does not have. Only that means the chat is lost. */
+export const isNoSession = (error: unknown) => error instanceof AcpRpcError && error.code === -32002 && error.message.startsWith('Session not found: ')
+
+/** How `agy` refuses a model or a thinking level. */
+export const isRefusedChoice = (error: unknown) => error instanceof AcpRpcError && error.code === -32602
 
 const textOf = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
@@ -19,7 +37,9 @@ export const isSignedOut = (error: unknown) =>
 /** An `agy` that does not know the flags that we start it with. */
 export const lacksFlags = (stderr: string) => /flags? provided but not defined/.test(stderr)
 
-const isLimit = (error: unknown) => /\b(?:quota|rate limit|resource_exhausted|too many requests|429)\b/i.test(textOf(error))
+/** 429 only as a status: a bare one is also in the time of a log line, such as `12:00:01.429`. */
+const LIMIT = /\b(?:quota|rate limit|resource_exhausted|too many requests)\b|\b(?:error|status|code|http)["']?(?: code)?\s*[:=]?\s*429\b/i
+const isLimit = (error: unknown) => LIMIT.test(textOf(error))
 const isTooMuch = (error: unknown) => /\b(?:context length|token limit|payload too large|maximum context)\b/i.test(textOf(error))
 
 /** What the page can say about a failed answer. The program's own words stay in the terminal. */

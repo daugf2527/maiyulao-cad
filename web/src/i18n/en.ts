@@ -84,7 +84,7 @@ export const en = {
     ai: {
       programs: 'AI programs',
       label: (name: string, state: string) => `AI program: ${name}, ${state}`,
-      states: { ready: 'Ready', 'signed-out': 'Sign in', missing: 'Install', waiting: 'Waiting', unchecked: 'Checking…', failed: 'No answer', old: 'Update' },
+      states: { ready: 'Ready', 'signed-out': 'Sign in', missing: 'Install', waiting: 'Waiting', unchecked: 'Checking…', failed: 'No answer', old: 'Update', new: 'Too new' },
       missing: 'Claude Code is not installed',
       missingProgram: (name: string) => `${name} is not installed`,
       howToInstall: 'The chat runs on it. Install it, then come back.',
@@ -96,6 +96,7 @@ export const en = {
       useOther: (name: string) => `Use ${name}`,
       /** The program did not say in time whether it is ready, or is older than the page needs. */
       tooOld: (name: string) => `${name} is too old`,
+      tooNew: (name: string) => `${name} is too new`,
       howToUpdate: 'Update it, then check again.',
       noAnswer: (name: string) => `${name} did not answer`,
       checkConnection: 'Check your internet connection, then check again.',
@@ -843,6 +844,7 @@ export const en = {
     AI_LIMIT: 'You have reached the limit of your Claude plan.',
     AI_BILLING: 'Anthropic could not take the payment. Check your account, then try again.',
     AI_TOO_OLD: 'Your Claude Code is too old for this. Run "claude update" in a terminal, then try again.',
+    AI_TOO_NEW: 'This version of Antigravity has not been checked here yet, so nothing is sent to it. Install version 1.5, or update this program.',
     AI_QUIET: 'Claude did not answer for three minutes, so it was stopped.',
     AI_CHAT_LOST: 'Claude Code no longer has the earlier part of this chat. Try again to go on without it.',
     AI_NOT_SEALED: 'Claude Code started with tools that it must not have here, so it was stopped. Update Claude Code, then try again.',

@@ -7,7 +7,7 @@ import { after, test } from 'node:test'
 import type { Json } from '../../cli/run.ts'
 import { permissionReply, toolWatch } from './calls.ts'
 import { cleanAgyEnv } from './env.ts'
-import { isSignedOut, isTooOld } from './errors.ts'
+import { isSignedOut, isTooNew, isTooOld, problemOf } from './errors.ts'
 import { prepareAgySandbox, sandboxFiles } from './isolate.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'agy sandbox’s '))
@@ -34,7 +34,7 @@ test('the agent has no tools of its own, and the settings refuse the rest', asyn
   assert.equal(settings.toolPermission, 'strict')
   assert.equal(settings.allowNonWorkspaceAccess, false)
   assert.deepEqual((settings.permissions as Json).allow, ['mcp(cad/*)'])
-  for (const rule of ['command(*)', 'read_file(*)', 'write_file(*)']) assert.ok(((settings.permissions as Json).deny as string[]).includes(rule))
+  for (const rule of ['command(*)', 'unsandboxed(*)', 'read_file(*)', 'write_file(*)', 'read_url(*)', 'download_url(*)']) assert.ok(((settings.permissions as Json).deny as string[]).includes(rule))
 })
 
 test('the hook command runs as agy runs it, and lets only our tools through', async () => {
@@ -103,9 +103,22 @@ test('only the words of a missing sign-in count as signed out, and only an older
   }
   assert.deepEqual(['1.5.24', '1.4.99', '0.9', '', undefined].map(isTooOld), [true, true, true, true, true])
   assert.deepEqual(['1.5.25', '1.6.0', '2.0.0'].map(isTooOld), [false, false, false])
+  assert.deepEqual(['1.5.25', '1.5.99', '1.6.0', '2.0.0'].map(isTooNew), [false, false, true, true])
 })
 
 test('the environment is an allowlist', () => {
   const env = cleanAgyEnv({ PATH: '/bin', LC_ALL: 'C', https_proxy: 'http://p', CLOUDSDK_CONFIG: 'x', OPENAI_API_KEY: 'x', AGY_X: 'x', GOOGLE_CLOUD_PROJECT: 'x' })
-  assert.deepEqual(Object.keys(env).sort(), ['LC_ALL', 'NO_PROXY', 'PATH', 'https_proxy', 'no_proxy'])
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, 'true')
+  assert.deepEqual(Object.keys(env).sort(), ['AGY_CLI_DISABLE_AUTO_UPDATE', 'LC_ALL', 'NO_PROXY', 'PATH', 'https_proxy', 'no_proxy'])
+})
+
+test('429 is a limit only as a status, not as the milliseconds of a log time', (t) => {
+  t.mock.method(console, 'error', () => {})
+  const code = (words: string) => problemOf(new Error(words), '').code
+  for (const words of ['Error 429, Message: slow down', 'HTTP 429', 'status: 429', '{"code": 429}', 'got status code 429', 'RESOURCE_EXHAUSTED']) {
+    assert.equal(code(words), 'AI_LIMIT', words)
+  }
+  for (const words of ['E1231 12:00:01.429 1 main.go:12] panic: nil map', 'at error.go:429', 'request 429 bytes long']) {
+    assert.equal(code(words), 'AI_FAILED', words)
+  }
 })

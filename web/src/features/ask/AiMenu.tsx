@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type KeyboardEvent } from 'react'
 import { BotIcon, CheckIcon, SparklesIcon } from 'lucide-react'
 import type { ProgramId, ProgramStatus } from '../../../shared/chat'
 import claude from '../../assets/ai/claude.svg?raw'
@@ -49,6 +49,17 @@ export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled:
     change({ program: id })
     choose(id)
   }
+  /** One stop for Tab, and the arrows choose, as in a group of radios. */
+  const onRadioKey = (event: KeyboardEvent<HTMLElement>) => {
+    const way = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? 1 : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? -1 : 0
+    if (way === 0 || locked !== undefined) return
+    // The menu would move on by itself too.
+    event.preventDefault()
+    event.stopPropagation()
+    const to = (programs.findIndex(({ id }) => id === active.id) + way + programs.length) % programs.length
+    event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[to]?.focus()
+    switchProgram(programs[to]!.id)
+  }
   return (
     <Menu
       dialog
@@ -74,7 +85,7 @@ export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled:
     >
       <div ref={fluidHeight} className="flex flex-col items-start gap-2 p-2">
         {programs.length > 1 && (
-          <div className="flex w-full flex-col gap-0.5 border-b border-line pb-2" role="radiogroup" aria-label={ai.programs}>
+          <div className="flex w-full flex-col gap-0.5 border-b border-line pb-2" role="radiogroup" aria-label={ai.programs} onKeyDown={onRadioKey}>
             {programs.map((one) => {
               const isSelected = one.id === active.id
               return (
@@ -83,6 +94,7 @@ export function AiMenu({ signIn, enabled, asRow }: { signIn: SigningIn; enabled:
                   type="button"
                   role="radio"
                   aria-checked={isSelected}
+                  tabIndex={isSelected ? 0 : -1}
                   disabled={locked !== undefined}
                   className={`row w-full px-2 text-xs ${isSelected ? 'bg-accent-soft text-accent-ink' : 'text-ink'}`}
                   onClick={() => switchProgram(one.id)}
