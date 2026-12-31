@@ -150,6 +150,87 @@ fn a_table_d_table_cannot_draw_again_is_reported() {
     }
 }
 
+/// A LINE and a plain-text ACAD_TABLE of `rows` by 64 cells, written by acadrust itself:
+/// `d.table` cannot draw more than 4096 cells. The first cell reads `first`, the last `last`.
+fn line_and_table_of_64_columns(file: &Path, rows: usize) {
+    use acadrust::entities::{Line, TableBuilder};
+    use acadrust::types::Vector3;
+    use acadrust::{CadDocument, DxfWriter, EntityType};
+    const COLS: usize = 64;
+    let mut table = TableBuilder::new(rows, COLS).at(Vector3::ZERO).column_width(30.0).row_height(10.0);
+    for r in 0..rows {
+        for c in 0..COLS {
+            let text = match (r, c) {
+                (0, 0) => "first",
+                _ if r + 1 == rows && c + 1 == COLS => "last",
+                _ => "X",
+            };
+            table = table.cell_text(r, c, text);
+        }
+    }
+    let mut doc = CadDocument::new();
+    let line = Line::from_points(Vector3::new(0.0, 10.0, 0.0), Vector3::new(14.0, 15.0, 0.0));
+    doc.add_entity(EntityType::Line(line)).expect("add line");
+    doc.add_entity(EntityType::Table(Box::new(table.build()))).expect("add table");
+    DxfWriter::new(&doc).write_to_file(file).expect("write dxf");
+}
+
+fn of_type(dec: &Value, kind: &str) -> usize {
+    dec["entities"].as_array().expect("entities").iter().filter(|e| e["type"] == kind).count()
+}
+
+#[test]
+fn a_table_at_the_cell_limit_is_drawn_again_whole() {
+    let ws = hermetic_tempdir();
+    line_and_table_of_64_columns(&ws.path().join("full.dxf"), 64);
+    let dec = decompile(ws.path(), "full.dxf");
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], false, "{report}");
+    assert_eq!(report["replayable"], true, "{report}");
+    assert_eq!(report["emitted_entity_count"], 2, "{report}");
+    let table = &tables(&dec)[0];
+    let cells = table["cells"].as_array().expect("cells");
+    assert_eq!(cells.len(), 64);
+    assert!(cells.iter().all(|row| row.as_array().is_some_and(|r| r.len() == 64)), "{table}");
+    assert_eq!(table["cells"][0][0], "first");
+    assert_eq!(table["cells"][63][63], "last");
+
+    let code = dec["code"].as_str().expect("code");
+    assert_eq!(eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;")), true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(tables(&again)[0]["cells"], table["cells"]);
+    assert_eq!(of_type(&again, "line"), 1);
+}
+
+#[test]
+fn a_table_past_the_cell_limit_is_reported_once_and_the_rest_is_saved() {
+    let ws = hermetic_tempdir();
+    // 65 x 64 = 4160 cells, one row more than `d.table` writes (#1448).
+    line_and_table_of_64_columns(&ws.path().join("over.dxf"), 65);
+    let dec = decompile(ws.path(), "over.dxf");
+    let report = &dec["loss_report"];
+    assert_eq!(report["lossy"], true, "{report}");
+    assert_eq!(report["skipped_by_type"], json!({ "Table(too_many_cells)": 1 }), "{report}");
+    assert_eq!(report["emitted_entity_count"], 1, "{report}");
+    assert_eq!(report["replayable"], true, "{report}");
+    assert!(tables(&dec).is_empty());
+    let code = dec["code"].as_str().expect("code");
+    assert!(!code.contains(".table("), "{code}");
+
+    let saved = eval(ws.path(), &format!("{code}\nreturn d.save(\"again.dxf\").ok;"));
+    assert_eq!(saved, true);
+    let again = decompile(ws.path(), "again.dxf");
+    assert_eq!(of_type(&again, "line"), 1);
+    assert!(tables(&again).is_empty());
+
+    // The same report without the code or the entity list.
+    let quiet = eval(
+        ws.path(),
+        r#"const doc = cad.open("over.dxf"); const r = doc.decompile({ include_code: false, include_entities: false }); doc.close(); return r.loss_report;"#,
+    );
+    assert_eq!(&quiet, report);
+}
+
 #[test]
 fn row_heights_are_checked_when_the_table_is_drawn() {
     let ws = hermetic_tempdir();

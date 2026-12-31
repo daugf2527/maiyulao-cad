@@ -144,15 +144,21 @@ impl TableBuildSpec {
     }
 }
 
+/// The most cells one `d.table` call writes.
+const MAX_TABLE_CELLS: usize = 4096;
+
+/// Whether `d.table` writes a table of `rows` by `cols` cells. The decompiler asks the same
+/// question before it emits `d.table`, so the code it writes is never refused on save (#1448).
+pub(crate) fn accepts_table_size(rows: usize, cols: usize) -> bool {
+    rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n <= MAX_TABLE_CELLS)
+}
+
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
     use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
 
     let cols = spec.cells.first().map_or(0, Vec::len);
-    if cols == 0
-        || spec.cells.len().saturating_mul(cols) > 4096
-        || spec.cells.iter().any(|r| r.len() != cols)
-    {
-        return Err("expected rectangular table up to 4096 cells".into());
+    if !accepts_table_size(spec.cells.len(), cols) || spec.cells.iter().any(|r| r.len() != cols) {
+        return Err(format!("expected rectangular table up to {MAX_TABLE_CELLS} cells"));
     }
     let rows = spec.cells.len();
     let heights = match (spec.row_height, spec.row_heights) {
@@ -789,5 +795,21 @@ impl MtextLayout {
             m.line_spacing_factor = f;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accepts_table_size;
+
+    #[test]
+    fn table_size_stops_at_the_cell_limit() {
+        for (rows, cols) in [(1, 1), (64, 64), (4096, 1), (1, 4096), (2, 2048)] {
+            assert!(accepts_table_size(rows, cols), "{rows} x {cols}");
+        }
+        let refused = [(0, 1), (1, 0), (65, 64), (64, 65), (4097, 1), (1, 4097), (usize::MAX, 2)];
+        for (rows, cols) in refused {
+            assert!(!accepts_table_size(rows, cols), "{rows} x {cols}");
+        }
     }
 }

@@ -11,7 +11,7 @@ use super::decompiler::{
     fmt_num, fmt_num_roundtrip, js_str, finite_parameter, ocs_mirrored, sanitize_single_line_text, wrap_deg,
     Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style, accepts_table_size};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -756,6 +756,11 @@ pub(super) fn try_emit_extended(
             let ncols = tb.columns.len();
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
+            }
+            // `d.table` refuses a table past its cell limit when the drawing is saved, which
+            // would lose every other entity too. Skip the table once instead (#1448).
+            if !accepts_table_size(nrows, ncols) {
+                return Err("Table(too_many_cells)");
             }
             let mut cells = Vec::with_capacity(nrows);
             for r in 0..nrows {
