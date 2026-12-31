@@ -130,6 +130,7 @@ fn estimate_scene_diag_and_unit_to_mm(
         context_to_m,
         units.scale,
         units.scale_from_context,
+        scene.is_model_space,
         |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             unit,
             scale,

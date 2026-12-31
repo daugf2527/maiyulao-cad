@@ -17,6 +17,17 @@ fn measure(path: &Path, args: &[&str]) -> Value {
 }
 
 fn cli(path: &Path, args: &[&str]) -> std::process::Output {
+    let out = run(path, args);
+    assert!(
+        out.status.success(),
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Run `measure` without requiring success.
+fn run(path: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CADPEEK_")
@@ -25,19 +36,12 @@ fn cli(path: &Path, args: &[&str]) -> std::process::Output {
             cmd.env_remove(k);
         }
     }
-    let out = cmd
-        .current_dir(path.parent().unwrap())
+    cmd.current_dir(path.parent().unwrap())
         .arg("measure")
         .arg(path)
         .args(args)
         .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{args:?} {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
+        .unwrap()
 }
 
 fn stderr(path: &Path, args: &[&str]) -> String {
@@ -253,6 +257,96 @@ fn saved_scale_leaves_with_a_conflicting_saved_unit() {
     assert_eq!(forced["total_net_area_m2"], 619.3536);
     assert!(!has_conflict(&forced));
 }
+/// The WALL room's raw area in CAD units squared (400 x 600 at DIMLFAC 10's 0.01 m).
+const WALL_CAD_AREA: f64 = 240_000.0;
+
+fn layer_area<'a>(out: &'a Value, layer: &str) -> &'a Value {
+    out["by_layer"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|r| r["layer"] == layer))
+        .map(|r| &r["closed_area"])
+        .unwrap_or_else(|| panic!("no {layer} row in {out}"))
+}
+
+/// `--only layer-areas` squares the scale into each layer's area and reports the unit,
+/// so a saved pair is checked against the calibration like every other area.
+#[test]
+fn layer_areas_check_the_saved_unit_and_scale() {
+    let tmp = project_with("base_unit = \"inch\"\nscale = 2.0");
+    let path = calibrated(tmp.path());
+    let out = measure(&path, &["--only", "layer-areas"]);
+    assert!(has_conflict(&out), "{out}");
+    assert!(has_conflict_hint(&out));
+    assert_eq!(out["degraded"], true);
+    assert_ne!(out["units_source"], "context_verified");
+    // The saved scale leaves with its unit: the area is not inflated by 2 squared.
+    assert_eq!(out["measure_scale"], 1.0);
+    assert!(out["measure_unit"].is_null());
+    assert!(approx(layer_area(&out, "WALL"), WALL_CAD_AREA));
+    // A scale the caller gives stays theirs; only the saved unit is set aside.
+    let given = measure(&path, &["--only", "layer-areas", "--scale", "2"]);
+    assert!(has_conflict(&given));
+    assert_eq!(given["measure_scale"], 2.0);
+    assert!(given["measure_unit"].is_null());
+    assert!(approx(layer_area(&given, "WALL"), WALL_CAD_AREA * 4.0));
+    // An explicit unit is authoritative and keeps the saved scale.
+    let forced = measure(&path, &["--only", "layer-areas", "--unit", "inch"]);
+    assert!(!has_conflict(&forced));
+    assert_eq!(forced["measure_scale"], 2.0);
+    assert_eq!(forced["measure_unit"], "inch");
+    // Block counts carry no unit or scale, so nothing is compared for them.
+    assert!(!has_conflict(&measure(&path, &["--only", "blocks"])));
+}
+
+#[test]
+fn layer_areas_keep_an_agreeing_saved_pair() {
+    let tmp = project_with("base_unit = \"mm\"\nscale = 10.0");
+    let path = calibrated(tmp.path());
+    let out = measure(&path, &["--only", "layer-areas"]);
+    assert!(!has_conflict(&out), "{out}");
+    assert!(!has_conflict_hint(&out));
+    assert_eq!(out["units_source"], "context_verified");
+    assert_eq!(out["measure_scale"], 10.0);
+    assert_eq!(out["measure_unit"], "mm");
+    assert!(approx(layer_area(&out, "WALL"), WALL_CAD_AREA * 100.0));
+}
+
+/// A saved scale that is zero, negative or not finite is rejected like a given one,
+/// never dropped as a unit conflict (its product always falls outside the band).
+#[test]
+fn invalid_saved_scale_is_rejected_not_dropped_as_a_conflict() {
+    for scale in ["0.0", "-0.0", "-2.0", "nan", "inf"] {
+        let tmp = project_with(&format!("base_unit = \"inch\"\nscale = {scale}"));
+        let path = calibrated(tmp.path());
+        let modes: [&[&str]; 7] = [
+            &[],
+            &["--loops"],
+            &[REGION],
+            &["--layout", "all"],
+            &["--only", "lengths"],
+            &["--only", "layer-areas"],
+            &["--rooms"],
+        ];
+        for mode in modes {
+            let mut args = vec!["--json"];
+            args.extend_from_slice(mode);
+            let out = run(&path, &args);
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "scale={scale} {mode:?}: {text}");
+            assert!(text.contains("InvalidScale"), "scale={scale} {mode:?}: {text}");
+            assert!(!text.contains(CONFLICT), "scale={scale} {mode:?}: {text}");
+        }
+    }
+    // The smallest positive saved scale is legal and still compared, not rejected.
+    let tmp = project_with("base_unit = \"inch\"\nscale = 1e-300");
+    let path = calibrated(tmp.path());
+    assert!(has_conflict(&measure(&path, &[])));
+}
+
 #[test]
 fn agreement_band_is_inclusive_and_needs_an_independent_vote() {
     use _rust_core::scene_ir::context_unit_conflicts;

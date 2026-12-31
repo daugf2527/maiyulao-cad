@@ -236,9 +236,10 @@ impl<'a> MeasureRequest<'a> {
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if let Some(mode) = self.only {
-            // Block counts and raw layer areas have no physical conversion.
-            let decision = if mode == "lengths" {
-                o.decide_unit(region.layout, bbox, true)?
+            // Block counts carry no unit or scale. Layer areas apply the scale squared
+            // and report the unit, so a saved pair is checked like any other area.
+            let decision = if mode != "blocks" {
+                o.decide_unit(region.layout, bbox, mode == "lengths")?
             } else {
                 super::unit_prior::UnitDecision::unchanged(o.unit, o.unit_from_context, o.scale)
             };

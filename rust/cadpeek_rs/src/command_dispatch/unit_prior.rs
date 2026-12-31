@@ -42,6 +42,10 @@ impl UnitScope<'_> {
         scale: ScalePrior,
         lengths_only: bool,
     ) -> Result<UnitDecision<'a>, CadError> {
+        // A saved scale is not validated where the context is read. Reject it here,
+        // as `MeasureUnits::with_context` does for rooms and symbols: an invalid
+        // product would always fall outside the band and be dropped as a "conflict".
+        crate::error_classify::validate_scale_typed(scale.value)?;
         let unchanged = UnitDecision::unchanged(unit, from_context, scale.value);
         if !from_context {
             return Ok(unchanged);
