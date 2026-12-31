@@ -917,7 +917,7 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
         }
         .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
         let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-        let mut cells = cad_kernel::expander::placed_window_cells(
+        let cells = cad_kernel::expander::placed_window_cells(
             ins,
             base_pt,
             &points,
@@ -925,9 +925,6 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             crate::MAX_SAFE_COORD,
             parent_mat,
         )?;
-        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row, c.col) != (0, 0)) {
-            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, base_pt, None, 0, 0));
-        }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
             crate::cad_trace!(

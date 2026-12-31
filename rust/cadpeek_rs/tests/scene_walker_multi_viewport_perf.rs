@@ -338,16 +338,17 @@ fn test_six_viewport_paperspace_conservation_vpfrozen_vpclip_minsert_and_noise()
     assert_eq!(texts_in("Layout1:VP5"), vec!["REG_A_WALL"]);
     // VP6 triangular VPCLIP -> REG_C_IN_TRI survives, REG_C_OUT_TRI is clipped out!
     assert_eq!(texts_in("Layout1:VP6"), vec!["REG_C_IN_TRI"]);
-    // VP7 rotated twist -> all 12 MINSERT CELL_TXT + 1 MINSERT_ATTRIB_D survive!
+    // VP7 rotated twist -> all 12 MINSERT CELL_TXT + 12 per-cell MINSERT_ATTRIB_D survive!
     let vp7_texts = texts_in("Layout1:VP7");
     assert_eq!(
         vp7_texts.iter().filter(|t| t.as_str() == "CELL_TXT").count(),
         12,
         "VP7 must preserve all 12 MINSERT cell texts"
     );
-    assert!(
-        vp7_texts.iter().any(|t| t == "MINSERT_ATTRIB_D"),
-        "VP7 must preserve attached MINSERT ATTRIB"
+    assert_eq!(
+        vp7_texts.iter().filter(|t| t.as_str() == "MINSERT_ATTRIB_D").count(),
+        12,
+        "VP7 must show the attached MINSERT ATTRIB in every cell (#1371)"
     );
 
     // 3. Exact 100% conservation vs independent single-viewport builds (zero cache drift!).
@@ -422,7 +423,7 @@ fn test_six_viewport_paperspace_conservation_vpfrozen_vpclip_minsert_and_noise()
         "RichSceneIR must prune off-viewport noise texts"
     );
     assert!(rich_texts.iter().any(|t| t == "SHEET_TITLE_L1"));
-    assert!(rich_texts.iter().any(|t| t == "MINSERT_ATTRIB_D"));
+    assert_eq!(rich_texts.iter().filter(|t| t.as_str() == "MINSERT_ATTRIB_D").count(), 12);
     // Verify lazy cached canonical_scene() works on both NormalizedScene and RichSceneIR.
     assert!(!scene_multi.canonical_scene().entities.is_empty());
     assert!(!rich_multi.canonical_scene().entities.is_empty());

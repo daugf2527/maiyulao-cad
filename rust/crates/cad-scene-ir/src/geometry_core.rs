@@ -613,7 +613,7 @@ pub fn aabb_of_4(pts: &[(f64, f64); 4]) -> Option<(f64, f64, f64, f64)> {
     if is_finite_box(b) { Some(b) } else { None }
 }
 
-fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
+pub(crate) fn doc_style_primary_font<'a>(doc: &'a CadDocument, style_name: &str) -> &'a str {
     let style_name = entity_text_style_name(style_name);
     doc.text_styles
         .iter()
@@ -1594,6 +1594,15 @@ pub fn transform_insert_local_box_rotated_with_layers(
 
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        // A MINSERT shows its ATTRIBs in every cell moved by the cell offset (#1371); the
+        // offset is affine in (row, col), so the corner cells bound every cell exactly.
+        let (corner_cells, _) = cad_kernel::expand_insert_corner_cells_se3(
+            ins,
+            acadrust::types::Vector3::ZERO,
+            None,
+            cad_kernel::MAX_MINSERT_DIM,
+        );
+        let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
         for att in &ins.attributes {
             if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
                 continue;
@@ -1603,7 +1612,10 @@ pub fn transform_insert_local_box_rotated_with_layers(
                 &decode_ctx,
                 doc_style_primary_font(doc, &att.text_style),
             ) {
-                for (ax, ay) in pts {
+                let shown = pts
+                    .iter()
+                    .flat_map(|&(ax, ay)| offsets.iter().map(move |&(dx, dy)| (ax + dx, ay + dy)));
+                for (ax, ay) in shown {
                     let (rx, ry) = apply_rot(ax, ay);
                     if rx.is_finite() && ry.is_finite() {
                         xmin = xmin.min(rx);
@@ -1907,6 +1919,7 @@ pub fn expand_insert_boxes_rec(
         None,
         cad_kernel::MAX_MINSERT_DIM,
     );
+    let attrib_offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &corner_cells);
     stack.push(ins.block_name.clone());
     for cell in corner_cells {
         let cur = parent_mat.mul(&cell.mat2d());
@@ -1994,20 +2007,23 @@ pub fn expand_insert_boxes_rec(
             leaf.decode,
             doc_style_primary_font(doc, &att.text_style),
         ) {
-            let mut xmin = f64::INFINITY;
-            let mut ymin = f64::INFINITY;
-            let mut xmax = f64::NEG_INFINITY;
-            let mut ymax = f64::NEG_INFINITY;
-            for (cx, cy) in corners {
-                let (wx, wy) = parent_mat.apply(cx, cy);
-                let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
-                xmin = xmin.min(rx);
-                ymin = ymin.min(ry);
-                xmax = xmax.max(rx);
-                ymax = ymax.max(ry);
-            }
-            if is_finite_box((xmin, ymin, xmax, ymax)) {
-                out.push((xmin, ymin, xmax, ymax));
+            // One box per (corner) cell showing the attribute (#1371).
+            for &(dx, dy) in &attrib_offsets {
+                let mut xmin = f64::INFINITY;
+                let mut ymin = f64::INFINITY;
+                let mut xmax = f64::NEG_INFINITY;
+                let mut ymax = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let (wx, wy) = parent_mat.apply(cx + dx, cy + dy);
+                    let (rx, ry) = if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) };
+                    xmin = xmin.min(rx);
+                    ymin = ymin.min(ry);
+                    xmax = xmax.max(rx);
+                    ymax = ymax.max(ry);
+                }
+                if is_finite_box((xmin, ymin, xmax, ymax)) {
+                    out.push((xmin, ymin, xmax, ymax));
+                }
             }
         }
     }
@@ -2739,6 +2755,48 @@ pub enum ExactInsertBbox {
     Fallback,
 }
 
+/// Boxes of the visible attached `ATTRIB`s of `ins` placed by `parent_mat`, one per displayed
+/// grid cell at its MINSERT offset (#1371), so clipping each box matches what each cell shows.
+fn attached_attrib_cell_boxes(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    parent_mat: &crate::transform::Mat4,
+    layer_states: Option<&HashMap<String, LayerState>>,
+) -> Vec<(f64, f64, f64, f64)> {
+    let mut out = Vec::new();
+    if ins.attributes.is_empty() {
+        return out;
+    }
+    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let (cells, _) = cad_kernel::expand_insert_cells_se3(
+        ins,
+        acadrust::types::Vector3::ZERO,
+        None,
+        cad_kernel::MAX_MINSERT_DIM,
+    );
+    let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &cells);
+    for att in &ins.attributes {
+        if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            continue;
+        }
+        let font = doc_style_primary_font(doc, &att.text_style);
+        let Some(pts) = attrib_visual_corners_2d_with_font(att, &decode_ctx, font) else {
+            continue;
+        };
+        for &(dx, dy) in &offsets {
+            let mut b = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+            for (ax, ay) in pts {
+                let (wx, wy) = parent_mat.apply_xy(ax + dx, ay + dy);
+                if wx.is_finite() && wy.is_finite() {
+                    b = (b.0.min(wx), b.1.min(wy), b.2.max(wx), b.3.max(wy));
+                }
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
@@ -2931,33 +2989,8 @@ pub fn exact_insert_bbox_mat4_with_clips(
     }
 
     // Include attached attributes (in parent space OCS; NOT clipped by local_clip, only ancestor `clips`)
-    if !ins.attributes.is_empty() {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-        for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
-                continue;
-            }
-            if let Some(pts) = attrib_visual_corners_2d_with_font(
-                att,
-                &decode_ctx,
-                doc_style_primary_font(doc, &att.text_style),
-            ) {
-                let mut ax0 = f64::INFINITY;
-                let mut ay0 = f64::INFINITY;
-                let mut ax1 = f64::NEG_INFINITY;
-                let mut ay1 = f64::NEG_INFINITY;
-                for (ax, ay) in pts {
-                    let (wx, wy) = parent_mat.apply_xy(ax, ay);
-                    if wx.is_finite() && wy.is_finite() {
-                        ax0 = ax0.min(wx);
-                        ay0 = ay0.min(wy);
-                        ax1 = ax1.max(wx);
-                        ay1 = ay1.max(wy);
-                    }
-                }
-                push_clipped_box!((ax0, ay0, ax1, ay1), clips);
-            }
-        }
+    for b in attached_attrib_cell_boxes(doc, ins, parent_mat, layer_states) {
+        push_clipped_box!(b, clips);
     }
 
     ExactInsertBbox::Computed(

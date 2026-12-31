@@ -547,6 +547,22 @@ fn xclip_per_cell_and_insert_attribs_unclipped_autocad_protocol_parity() {
         (attr_item.x - 500.0).abs() < 1e-6 && (attr_item.y - 500.0).abs() < 1e-6,
         "ATTRIB must stay in parent WCS (500, 500)"
     );
+    // #1371: each of the 4 cells shows the unclipped ATTRIB at its (100 c, 100 r) offset, and
+    // inspect agrees with scene_ir on count and placement.
+    let mut inspect_attr: Vec<(i64, i64)> = inspect
+        .texts
+        .iter()
+        .filter(|t| t.text == "OUTER_ATTR_UNCLIPPED")
+        .map(|t| (t.x.round() as i64, t.y.round() as i64))
+        .collect();
+    inspect_attr.sort_unstable();
+    assert_eq!(inspect_attr, vec![(500, 500), (500, 600), (600, 500), (600, 600)]);
+    let scene_attr = scene
+        .entities
+        .iter()
+        .filter(|e| e.text.as_deref() == Some("OUTER_ATTR_UNCLIPPED"))
+        .count();
+    assert_eq!(scene_attr, 4, "scene_ir must show the ATTRIB in all 4 MINSERT cells");
 }
 
 #[test]
