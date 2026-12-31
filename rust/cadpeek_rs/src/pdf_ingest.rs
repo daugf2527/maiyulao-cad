@@ -50,7 +50,7 @@ use crate::pdf_curves::{
     fit_circle_or_arc_exact, fit_ellipse_exact, FittedCurve, PdfCurveMode,
     BIARC_MAX_ERROR_PAPER_MM,
 };
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleResolution, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleResolution, PdfScaleText};
 
 pub(crate) const DIMENSION_TAG: &[u8] = b"MaiyulaoDimensionV1";
 // sanitize_layer_name removes control characters. This internal key can
@@ -2617,7 +2617,8 @@ fn decode_single_pdf_page(
             height_mm: t.height_mm,
         })
         .collect();
-    let text_scale = resolve_pdf_paper_scale(&scale_inputs);
+    // The page size picks among sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`).
+    let text_scale = resolve_pdf_paper_scale_on_sheet(&scale_inputs, Some((w_mm, h_mm)));
     let scale = resolve_pdf_page_vp_scale(page, user_unit, (w_pt as f64, h_pt as f64), text_scale);
 
     Ok(DecodedPdfPage {

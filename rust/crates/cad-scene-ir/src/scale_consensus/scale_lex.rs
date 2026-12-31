@@ -4,6 +4,7 @@
 //! keywords compare case-insensitively with the `ſ` / Kelvin-sign folds the old `(?i)`
 //! patterns applied.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 
 fn is_digit(c: char) -> bool {
@@ -113,29 +114,38 @@ pub(super) fn has_scale_tag(s: &str) -> bool {
     })
 }
 
-/// One `a:b` candidate: the integer digit runs on both sides of a colon. `fragment` marks a
+const COLONS: [char; 2] = [':', '\u{ff1a}'];
+const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
+
+/// One `a:b` candidate: the integer digit runs on both sides of a colon, with a
+/// thousands-grouped denominator joined (`1:1,000`, `1:1 000`, `1:2.500`). `fragment` marks a
 /// candidate that must not vote on its own: a side longer than five digits, a decimal
-/// (`2.5:1`, `1:100.5`), a fraction (`1/2:1`, `1:2/3`), a signed number, or one component of
-/// a chained ratio (`20:1:50`). Adjacent labels never share a separator.
+/// (`2.5:1`, `1:100.5`, `1:1,5`), a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`,
+/// but not the hyphenated label `DETAIL A-1:50`), or one component of a chained ratio
+/// (`20:1:50`). `sheet` is the ISO A size the ratio is printed for (`1:100 @ A1`). Adjacent
+/// labels never share a separator.
 pub(super) struct PrintedRatio<'a> {
     pub left: &'a str,
-    pub right: &'a str,
+    pub right: Cow<'a, str>,
     pub fragment: bool,
+    pub sheet: Option<u8>,
 }
 
 pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> {
-    const COLONS: [char; 2] = [':', '\u{ff1a}'];
-    const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
     s.match_indices(COLONS).filter_map(move |(at, colon)| {
         let left = s[..at].trim_end();
         let right = s[at + colon.len()..].trim_start();
         let before = left.trim_end_matches(|c: char| c.is_ascii_digit());
         let after = right.trim_start_matches(|c: char| c.is_ascii_digit());
         let numerator = &left[before.len()..];
-        let denominator = &right[..right.len() - after.len()];
-        if numerator.is_empty() || denominator.is_empty() {
+        let lead = &right[..right.len() - after.len()];
+        if numerator.is_empty() || lead.is_empty() {
             return None;
         }
+        let (denominator, after) = match thousands_groups(lead, after) {
+            Some((joined, rest)) => (Cow::Owned(joined), rest),
+            None => (Cow::Borrowed(lead), after),
+        };
         let chained = before
             .trim_end()
             .strip_suffix(COLONS)
@@ -144,14 +154,75 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
         let fragment = numerator.len() > 5
             || denominator.len() > 5
             || chained
-            || before.ends_with(['.', '-', '+'])
-            || before.ends_with(SLASHES)
+            || before.ends_with('.')
+            || signed(before)
+            || fraction_numerator(before)
             || after.starts_with(SLASHES)
-            || after.strip_prefix('.').is_some_and(|suffix| suffix.starts_with(is_digit))
+            || after.strip_prefix(['.', ',']).is_some_and(|suffix| suffix.starts_with(is_digit))
             || before.ends_with(is_digit)
             || after.starts_with(is_digit);
-        Some(PrintedRatio { left: numerator, right: denominator, fragment })
+        Some(PrintedRatio { left: numerator, right: denominator, fragment, sheet: iso_sheet(after) })
     })
+}
+
+/// `1,000`, `1.000`, `1 000` (also with a no-break or thin space): a one-to-three-digit lead
+/// and groups of exactly three digits, one separator kind throughout. Returns the joined digits
+/// and the text after the last group. Three digits that start the next ratio (`1:5 100:1`) are
+/// not a group.
+fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)> {
+    const SEPARATORS: [char; 6] = [',', '.', ' ', '\u{a0}', '\u{2009}', '\u{202f}'];
+    if lead.len() > 3 || lead.starts_with('0') {
+        return None;
+    }
+    let mut joined = lead.to_owned();
+    let mut sep: Option<char> = None;
+    let mut rest = after;
+    while let Some(c) = rest
+        .chars()
+        .next()
+        .filter(|c| SEPARATORS.contains(c) && (sep.is_none() || sep == Some(*c)))
+    {
+        let tail = &rest[c.len_utf8()..];
+        let group = tail.len() - tail.trim_start_matches(|d: char| d.is_ascii_digit()).len();
+        let next = &tail[group..];
+        if group != 3 || next.trim_start().starts_with(COLONS) {
+            break;
+        }
+        joined.push_str(&tail[..group]);
+        sep = Some(c);
+        rest = next;
+    }
+    sep.map(|_| (joined, rest))
+}
+
+/// `-1:50` / `+1:50` is a signed number; in `DETAIL A-1:50` or `SCALE-1:50` the hyphen only
+/// joins a label to the ratio.
+fn signed(before: &str) -> bool {
+    before
+        .strip_suffix(['-', '+'])
+        .is_some_and(|head| !head.chars().next_back().is_some_and(char::is_alphabetic))
+}
+
+/// `1/2:1`: a slash right before the numerator. The one exception separates sheet-bound
+/// alternatives, `1:100 @A1/1:200 @A3`, where the slash follows the sheet name `@A1`.
+fn fraction_numerator(before: &str) -> bool {
+    before.strip_suffix(SLASHES).is_some_and(|head| {
+        !head
+            .strip_suffix(|c: char| c.is_ascii_digit())
+            .and_then(|name| name.strip_suffix(['A', 'a']))
+            .is_some_and(|at| at.trim_end().ends_with(['@', '\u{ff20}']))
+    })
+}
+
+/// `@ A1` right after a ratio: the ISO 216 A size (`A0`..`A4`) the ratio is printed for.
+fn iso_sheet(after: &str) -> Option<u8> {
+    let rest = after.trim_start().strip_prefix(['@', '\u{ff20}'])?.trim_start();
+    let mut chars = rest.strip_prefix(['A', 'a'])?.chars();
+    let size = chars.next()?.to_digit(10).filter(|&n| n <= 4)?;
+    if chars.next().is_some_and(is_word) {
+        return None;
+    }
+    u8::try_from(size).ok()
 }
 
 /// Groups of one imperial printed-scale match: `(whole, num, den, feet)`.
