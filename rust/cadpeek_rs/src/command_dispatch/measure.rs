@@ -1,10 +1,11 @@
 //! Typed measurement requests shared by CLI and MCP after transport-specific validation.
 use super::{
     apply_measure_context_verified_to_loops, apply_measure_context_verified_to_stats, execute_loops,
-    execute_measure_rooms, execute_measure_symbols, execute_stats, finalize_measure_enrichments, JsonOutput,
+    execute_measure_rooms, execute_measure_symbols, execute_stats, finalize_scoped_measure, JsonOutput,
     LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec, MeasureRoomsRequest,
     MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
+use super::measure_bom::PlacementScope;
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
 use crate::response_envelope::{
@@ -152,6 +153,17 @@ impl<'a> MeasureRequest<'a> {
         })
     }
 
+    fn placements<'b>(&'b self, layouts: &'b [(&'b str, Option<[f64; 4]>)]) -> PlacementScope<'b> {
+        let instances = self.flags.instances && !self.flags.loops;
+        PlacementScope {
+            layouts,
+            auto_rotate: self.options.auto_rotate,
+            layers: self.options.layers,
+            instances,
+            block: if instances { self.block } else { None },
+        }
+    }
+
     pub fn write_single<O: JsonOutput>(
         &self,
         region: &MeasureRegion<'_>,
@@ -161,8 +173,16 @@ impl<'a> MeasureRequest<'a> {
         let o = &self.options;
         let bbox = region.bbox;
         let arr = bbox.map(Into::into);
-        let finish =
-            |layout: &str, unit: Option<&str>, skip| self.finalize.finish(Some(layout), unit, arr, skip);
+        let finish = |layout: &str, unit: Option<&str>, skip| {
+            let opts = MeasureFinalizeOpts {
+                active_layout: Some(layout),
+                unit_name: unit,
+                region_bbox: arr,
+                skip_block_enrichments: skip,
+                ..self.finalize
+            };
+            finalize_scoped_measure(&opts, Some(&self.placements(&[(layout, arr)])))
+        };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
@@ -248,9 +268,19 @@ impl<'a> MeasureRequest<'a> {
         output: O,
     ) -> Result<O::Output, CadError> {
         let o = &self.options;
+        let regions = layouts
+            .iter()
+            .map(|name| Ok((name.as_str(), bounds(name)?.map(Into::into))))
+            .collect::<Result<Vec<_>, CadError>>()?;
+        let scope = self.placements(&regions);
         if self.flags.instances && !self.flags.loops {
-            let val = self.all_instances(layouts, bounds)?;
-            let (a, b) = finalize_measure_enrichments(&self.finalize)?;
+            let by_layout: std::collections::HashMap<_, _> = regions.iter().copied().collect();
+            let val = self.all_instances(layouts, |name| {
+                by_layout.get(name)
+                    .map(|bbox| bbox.map(Into::into))
+                    .ok_or_else(|| CadError::runtime("missing layout bounds"))
+            })?;
+            let (a, b) = finalize_scoped_measure(&self.finalize, Some(&scope))?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -260,10 +290,10 @@ impl<'a> MeasureRequest<'a> {
         }
         let mut agg = MultiLayoutMeasureAggregator::new(self.flags.loops);
         let mut data = Vec::with_capacity(layouts.len());
-        for layout in layouts {
-            data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
+        for &(layout, bbox) in &regions {
+            data.push(agg.measure_layout(o, layout, bbox.map(Into::into))?);
         }
-        let (native, context) = finalize_measure_enrichments(&self.finalize)?;
+        let (native, context) = finalize_scoped_measure(&self.finalize, Some(&scope))?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
         output.write(
             "multi-layout measure",

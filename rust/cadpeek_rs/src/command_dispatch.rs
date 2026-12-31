@@ -69,6 +69,7 @@ use crate::{
 
 pub mod query;
 pub mod measure;
+mod measure_bom;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
 pub trait JsonOutput: Sized {
@@ -884,12 +885,22 @@ pub fn apply_measure_context_verified_to_loops(
 pub fn finalize_measure_enrichments(
     opts: &MeasureFinalizeOpts<'_>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-    let cached = load_cad_doc_cached(opts.file)?;
-    let native = native_enablers_bridge::build_measure_native_enrichments(
-        &cached.doc,
-        opts.region_bbox,
-        opts.skip_block_enrichments,
-    );
+    finalize_scoped_measure(opts, None)
+}
+
+fn finalize_scoped_measure(
+    opts: &MeasureFinalizeOpts<'_>,
+    selection: Option<&measure_bom::PlacementScope<'_>>,
+) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
+    let (cached, _, version) = crate::doc_loader::load_versioned_doc(opts.file, None)?;
+    let native = if opts.skip_block_enrichments {
+        MeasureNativeEnrichments::default()
+    } else if let Some(scope) = selection {
+        let variants = scope.variants(opts.file, &cached, version)?;
+        native_enablers_bridge::measure_with_variants(&cached.doc, opts.region_bbox, variants)
+    } else {
+        native_enablers_bridge::build_measure_native_enrichments(&cached.doc, opts.region_bbox, false)
+    };
     let signals = SceneSummarySignals::from_measure_units(
         Some(Path::new(opts.file)),
         opts.active_layout,
@@ -1404,7 +1415,7 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
     )?;
     apply_measure_context_verified_to_stats(&mut res, unit_from_context);
     let vis = res.total_visible_entities;
-    let (native, envelope) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+    let finalize = MeasureFinalizeOpts {
         file: opts.path,
         active_layout: Some(&res.active_layout),
         unit_name: Some(&res.units.name),
@@ -1414,7 +1425,16 @@ fn pyo3_stats_in_request(opts: &Pyo3StatsOpts<'_>) -> Result<(String, usize), Ca
         source_file: source_file.as_deref(),
         pack: &pack,
         save_context: false,
-    })?;
+    };
+    let layers = crate::scene_ir::split_layer_filter_csv(opts.layer_filter);
+    let scope = measure_bom::PlacementScope {
+        layouts: &[(&res.active_layout, finalize.region_bbox)],
+        auto_rotate: opts.auto_rotate,
+        layers: &layers,
+        instances: false,
+        block: None,
+    };
+    let (native, envelope) = finalize_scoped_measure(&finalize, Some(&scope))?;
     let doc_id = crate::request_doc_id_or_derive(opts.path);
     let out = pyo3_agent_json(doc_id.as_deref(), &res, Chain2 { a: &native, b: &envelope })?;
     Ok((out, vis))

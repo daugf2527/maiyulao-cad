@@ -242,7 +242,15 @@ pub fn build_measure_native_enrichments(
     if skip_for_lengths {
         return MeasureNativeEnrichments::default();
     }
-    let variants = group_dynamic_bom_variants(doc);
+    measure_with_variants(doc, region_bbox, group_dynamic_bom_variants(doc))
+}
+
+/// Use the same duplicate detector for layout-scoped and document-wide callers.
+pub(crate) fn measure_with_variants(
+    doc: &CadDocument,
+    region_bbox: Option<[f64; 4]>,
+    variants: Vec<DynamicBomVariant>,
+) -> MeasureNativeEnrichments {
     let dynamic_bom_variants = (!variants.is_empty()).then_some(variants);
     let region_poly = region_bbox.map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     let report = match region_poly.as_ref() {
