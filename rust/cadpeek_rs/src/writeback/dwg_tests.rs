@@ -188,6 +188,19 @@ fn dwg_rejects_changed_code_page_even_when_text_decodes_identically() {
     }
 }
 
+/// Every inventory refusal names its stage once and keeps one error class. Returns the cause.
+#[track_caller]
+fn inventory_refusal(result: Result<(), crate::CadError>, stage: &str) -> String {
+    let e = result.unwrap_err();
+    assert_eq!(e.code(), cad_runtime::error_classify::CadErrorCode::LossyWriteRefused);
+    let text = e.to_string();
+    let why = text
+        .strip_prefix(&format!("LOSSY_WRITE_REFUSED: DWG {stage} inventory: "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(!why.is_empty() && !why.contains("LOSSY_WRITE_REFUSED") && !why.contains("inventory: "));
+    why.to_owned()
+}
+
 #[test]
 fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     let dir = tempfile::tempdir().unwrap();
@@ -195,6 +208,7 @@ fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     let mut doc = CadDocument::with_version(acadrust::DxfVersion::AC1024);
     let mut layer = acadrust::tables::Layer::new("Unused @ 1");
     layer.handle = doc.allocate_handle();
+    let layer_id = layer.handle.value();
     doc.layers.add(layer).unwrap();
     let mut block = BlockRecord::new("TAG");
     block.handle = doc.allocate_handle();
@@ -202,7 +216,8 @@ fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     block.block_end_handle = doc.allocate_handle();
     doc.block_records.add(block).unwrap();
     let mut insert = Insert::new("TAG", Vector3::ZERO);
-    insert.seqend_handle = Some(doc.allocate_handle());
+    let end = doc.allocate_handle();
+    insert.seqend_handle = Some(end);
     let owner = doc.add_entity(EntityType::Insert(insert)).unwrap();
     fs::write(&src, DwgWriter::write_to_vec(&doc).unwrap()).unwrap();
     let original = acadrust::DwgReader::from_file(&src).unwrap().read().unwrap();
@@ -210,22 +225,40 @@ fn raw_inventory_detects_loss_even_when_both_high_level_models_agree() {
     let mut changed = original.clone();
     changed.layers.remove("Unused @ 1").unwrap();
     assert!(dwg::verify(&changed, &changed).is_ok());
-    assert!(inventory::source(&src, &changed).is_err());
+    assert_eq!(
+        inventory_refusal(inventory::source(&src, &changed), "source"),
+        format!("LAYER_CONTROL mismatch at {layer_id:X}")
+    );
     let mut changed = original.clone();
     let Some(EntityType::Insert(i)) = changed.get_entity_mut(owner) else {
         panic!("test INSERT missing");
     };
     i.seqend_handle = None;
-    assert!(inventory::source(&src, &changed).is_err());
+    assert_eq!(
+        inventory_refusal(inventory::source(&src, &changed), "source"),
+        format!(
+            "SEQEND mismatch on INSERT {:X}: raw Some({}), model None",
+            owner.value(),
+            end.value()
+        )
+    );
     let out = dir.path().join("changed.dwg");
     let mut tx = WritebackTransaction::new(&out, true, PublishMode::CreateNew);
     tx.stage_document(&changed, |_| Ok(())).unwrap();
-    assert!(inventory::staged(tx.staged_path().unwrap(), &original).is_err());
+    let staged = inventory::staged(tx.staged_path().unwrap(), &original);
+    assert_eq!(
+        inventory_refusal(staged, "staged"),
+        format!(
+            "SEQEND mismatch on INSERT {:X}: raw None, model Some({})",
+            owner.value(),
+            end.value()
+        )
+    );
     drop(tx);
     assert!(!out.exists());
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     fs::write(&src, b"AC1024").unwrap();
-    assert!(inventory::source(&src, &original).is_err());
+    inventory_refusal(inventory::source(&src, &original), "source");
 }
 
 #[test]
