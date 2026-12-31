@@ -22,6 +22,27 @@ struct QueryMapExtra {
     context: ContextEnvelope,
 }
 
+/// Dynamic definitions describe the drawing, independently of the current
+/// instance page. Use the same layout and rotation key as the CLI.
+#[cfg(feature = "agent-compiler")]
+pub(crate) fn with_dynamic_blocks<T: Serialize>(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    page: T,
+) -> Result<impl Serialize, CadError> {
+    let blocks = match super::cached_query_enrich(file, layout, auto_rotate) {
+        Some(entry) => entry.dynamic_blocks.clone(),
+        None => cad_enablers::extract_all_dynamic_blocks(&load_cad_doc_cached(file)?.doc),
+    };
+    let extra = QueryMapExtra {
+        blocks: None,
+        dynamic_blocks: (!blocks.is_empty()).then_some(blocks),
+        context: ContextEnvelope::default(),
+    };
+    Ok(crate::response_envelope::Chain2 { a: page, b: extra })
+}
+
 pub(super) fn instance_blocks(file: &str, rows: &[InstanceRow<'_>]) -> Option<Vec<BlockDefinitionOut>> {
     let names: Vec<_> = rows
         .iter()

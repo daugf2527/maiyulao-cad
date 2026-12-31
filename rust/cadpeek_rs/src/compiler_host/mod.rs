@@ -1364,6 +1364,14 @@ pub(super) fn call_query_in_process(
         };
         let (_, page) =
             crate::command_dispatch::query::query_all_layouts(path, &opts, |_| Ok(bbox))?;
+        if instances {
+            let out = crate::command_dispatch::query::with_dynamic_blocks(
+                path, layout, auto_rotate, page,
+            )?;
+            return serde_json::to_value(out).map_err(|e| {
+                crate::CadError::runtime(format!("Serializing all-layout instance query: {e}")).into()
+            });
+        }
         return Ok(page);
     }
     let page = crate::scene_ir::QueryPage::load_with_opts(
@@ -1371,8 +1379,12 @@ pub(super) fn call_query_in_process(
     )?
     .with_properties(path, layout, include_properties)?;
     if instances {
-        let out = page.instances()?;
-        serde_json::to_value(out).map_err(|e| e.to_string())
+        let out = crate::command_dispatch::query::with_dynamic_blocks(
+            path, layout, auto_rotate, page.instances()?,
+        )?;
+        serde_json::to_value(out).map_err(|e| {
+            crate::CadError::runtime(format!("Serializing instance query: {e}")).into()
+        })
     } else {
         let out = page.entities(include_points, include_occluded)?;
         serde_json::to_value(out).map_err(|e| e.to_string())
@@ -1482,7 +1494,9 @@ fn measure_all_layouts_in_process(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
         );
     }
-    serde_json::to_value(agg.into_body(layouts_data))
+    // As in the CLI, aggregate native counts cover the document once.
+    let body = crate::command_dispatch::with_measure_blocks(path, None, agg.into_body(layouts_data))?;
+    serde_json::to_value(body)
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
@@ -1567,6 +1581,7 @@ pub(super) fn call_measure_in_process(
             &mut out,
             unit_from_context,
         );
+        let out = crate::command_dispatch::with_measure_blocks(path, bbox, out)?;
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -1583,6 +1598,7 @@ pub(super) fn call_measure_in_process(
         include_occluded,
     )?;
     crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
+    let out = crate::command_dispatch::with_measure_blocks(path, bbox, out)?;
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
 

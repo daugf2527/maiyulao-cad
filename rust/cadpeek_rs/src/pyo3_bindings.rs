@@ -720,7 +720,7 @@ fn loops_file(
     let unit_owned = unit.clone();
     let out = compute(py, || {
         let res = panic::catch_unwind(AssertUnwindSafe(|| {
-            scene_ir::extract_closed_loops_rs_with_all_opts(
+            let outcome = scene_ir::extract_closed_loops_rs_with_all_opts(
                 &path,
                 &layout_owned,
                 auto_rotate,
@@ -734,7 +734,8 @@ fn loops_file(
                 include_nonplot_layers,
                 gap_tol,
                 include_occluded,
-            )
+            )?;
+            crate::command_dispatch::with_measure_blocks(&path, bb, outcome).map_err(String::from)
         }));
         match res {
             Err(_) => Err("Rust loops_file panicked safely inside catch_unwind".to_string()),

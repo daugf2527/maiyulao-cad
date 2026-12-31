@@ -83,6 +83,54 @@ def test_three_interfaces(tmp_path, missing):
         assert pages[0]["snapshot_version"] == pages[1]["snapshot_version"]
 
 
+@pytest.mark.parametrize("loops", [False, True], ids=["stats", "loops"])
+def test_native_blocks_scope_duplicate_counts(tmp_path, loops):
+    import cadpeek
+    import ezdxf
+
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    path = tmp_path / "marks.dxf"
+    doc.saveas(path)
+    for bbox, expected in [(None, 1), ((480, 180, 520, 220), 0)]:
+        flags = ["--loops"] if loops else []
+        opts = {"loops": loops}
+        if bbox:
+            flags.extend(["--bbox", ",".join(map(str, bbox))])
+            opts["bbox"] = bbox
+        for result in (
+            _cli("measure", path, *flags),
+            _mcp("measure", path, **opts),
+            cadpeek.measure(path, layout="Model", **opts),
+        ):
+            assert result["overlapping_block_duplicates_count"] == expected
+            assert "dynamic_bom_variants" not in result
+
+
+def test_native_blocks_match_across_interfaces(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    import cadpeek
+
+    path = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", path)
+    for loops in (False, True):
+        flags = ["--loops"] if loops else []
+        variants = _cli("measure", path, *flags)["dynamic_bom_variants"]
+        assert variants
+        assert _mcp("measure", path, loops=loops)["dynamic_bom_variants"] == variants
+        assert cadpeek.measure(path, layout="Model", loops=loops)["dynamic_bom_variants"] == variants
+
+    blocks = _cli("query", path, "--instances")["dynamic_blocks"]
+    assert blocks
+    assert _mcp("query", path, instances=True)["dynamic_blocks"] == blocks
+    assert cadpeek.query(path, layout="Model", instances=True)["dynamic_blocks"] == blocks
+    assert "dynamic_blocks" not in _mcp("query", path, limit=1)
+
+
 def test_source_identity_three_interfaces(tmp_path):
     import cadpeek
     import ezdxf
