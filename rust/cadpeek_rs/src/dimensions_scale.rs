@@ -228,8 +228,7 @@ pub(crate) fn push_geom_anchors_for_entity(
             push_poly_pts("LWPOLYLINE", &pts, lp.is_closed);
         }
         EntityType::Polyline2D(p2) => {
-            let pts: Vec<[f64; 2]> = p2
-                .vertices
+            let pts: Vec<[f64; 2]> = cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
                 .iter()
                 .filter_map(|v| {
                     let (ox, oy) = cad_kernel::ocs_to_wcs_2d(
@@ -874,12 +873,13 @@ pub(crate) fn emit_entity_straight_segs(
             }
         }
         EntityType::Polyline2D(p2) => {
-            let n = p2.vertices.len();
+            let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p2);
+            let n = curve.len();
             if n >= 2 && max_poly_verts.is_none_or(|cap| n <= cap) {
                 let count = if p2.flags.is_closed() { n } else { n - 1 };
                 for i in 0..count {
-                    let va = &p2.vertices[i];
-                    let vb = &p2.vertices[(i + 1) % n];
+                    let va = &curve[i];
+                    let vb = &curve[(i + 1) % n];
                     if va.bulge.abs() <= bulge_tol {
                         f(
                             mat.apply_ocs_xy(p2.normal, va.location.x, va.location.y, p2.elevation),

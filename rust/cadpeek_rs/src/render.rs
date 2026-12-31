@@ -1509,6 +1509,14 @@ pub(crate) struct LinetypeScaleCtx<'a> {
     pub(crate) fallback_scale: f32,
 }
 
+struct RasterFill<'a> {
+    rgba: (u8, u8, u8, u8),
+    blend_mode: BlendMode,
+    rule: RichFillRule,
+    gradient: Option<&'a GradientFillMeta>,
+    anti_alias: bool,
+}
+
 /// Shared stroke appearance primitive across raster (`render.rs`) and SVG (`svg_labels.rs`) backends.
 #[derive(Clone, Copy)]
 pub(crate) struct StrokeStyle<'a> {
@@ -2116,16 +2124,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
     }
 
-    pub(crate) fn fill_contours(
+    fn fill_contours(
         &mut self,
         contours: &[Vec<[f64; 2]>],
-        rgba: (u8, u8, u8, u8),
-        blend_mode: BlendMode,
-        rule: RichFillRule,
-        gradient: Option<&crate::rich_ir::GradientFillMeta>,
+        fill: RasterFill<'_>,
         clip_mask: Option<&Mask>,
     ) {
-        let (red, green, blue, alpha) = rgba;
+        let (red, green, blue, alpha) = fill.rgba;
         let clip_rect = self.proj.clip_rect();
         let mut pb = PathBuilder::new();
         let mut any = false;
@@ -2168,10 +2173,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         }
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            paint.anti_alias = true;
-            paint.blend_mode = blend_mode;
+            paint.anti_alias = fill.anti_alias;
+            paint.blend_mode = fill.blend_mode;
             let mut used_grad = false;
-            if let Some(g) = gradient {
+            if let Some(g) = fill.gradient {
                 if let Some(shader) = Self::build_skia_gradient(
                     g,
                     self.lut,
@@ -2186,7 +2191,7 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
             if !used_grad {
                 paint.set_color(SkColor::from_rgba8(red, green, blue, alpha));
             }
-            let sk_rule = match rule {
+            let sk_rule = match fill.rule {
                 RichFillRule::EvenOdd => FillRule::EvenOdd,
                 RichFillRule::Winding => FillRule::Winding,
             };
@@ -2864,10 +2869,13 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         };
         self.fill_contours(
             contours,
-            (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
-            BlendMode::SourceOver,
-            fill_rule,
-            gradient,
+            RasterFill {
+                rgba: (rgb.0, rgb.1, rgb.2, alpha_override.unwrap_or(style.alpha)),
+                blend_mode: BlendMode::SourceOver,
+                rule: fill_rule,
+                gradient,
+                anti_alias: true,
+            },
             clip_mask,
         );
     }
@@ -2894,10 +2902,15 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         };
         self.fill_contours(
             std::slice::from_ref(&polygon.to_vec()),
-            rgba,
-            blend_mode,
-            RichFillRule::EvenOdd,
-            None,
+            RasterFill {
+                rgba,
+                blend_mode,
+                rule: RichFillRule::EvenOdd,
+                gradient: None,
+                // Adjacent masks must agree on which one covers each sample.
+                // Two half-covered edges blended separately leave 25% of the ink.
+                anti_alias: false,
+            },
             clip_mask,
         );
     }
