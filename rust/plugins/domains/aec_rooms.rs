@@ -5042,6 +5042,92 @@ mod tests {
     }
 
     #[test]
+    fn single_line_duplicate_jamb_keeps_both_rooms_and_one_bridge() {
+        for extra in [
+            vec![],
+            vec![(1000., 2000.)],
+            vec![(2000., 0.)],
+            vec![(2000., 1000.), (5000., 2900.), (2900., 4000.)],
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let walls = [
+                (0., 0., 10000., 0.),
+                (10000., 0., 10000., 5000.),
+                (10000., 5000., 0., 5000.),
+                (0., 5000., 0., 0.),
+                (5000., 0., 5000., 2000.),
+                (5000., 2900., 5000., 5000.),
+            ];
+            let copies = extra.iter().map(|&(a, b)| (5000., a, 5000., b));
+            for (x0, y0, x1, y1) in walls.into_iter().chain(copies) {
+                let mut line = Line::from_coords(x0, y0, 0., x1, y1, 0.);
+                line.common.layer = "A-WALL".into();
+                doc.add_entity(EntityType::Line(line)).unwrap();
+            }
+            for (name, x) in [("A室", 2500.), ("B室", 7500.)] {
+                let text = Text::with_value(name, Vector3::new(x, 2500., 0.));
+                doc.add_entity(EntityType::Text(text.with_height(250.))).unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "jamb.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_bridges_inserted, 1, "{extra:?}");
+            assert_eq!(rep.virtual_rooms.len(), 2, "{extra:?}");
+            for name in ["A室", "B室"] {
+                let room = rep.virtual_rooms.iter().find(|r| r.name.as_deref() == Some(name)).unwrap();
+                assert_eq!(room.area_m2, Some(25.), "{extra:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_line_duplicate_jamb_does_not_hide_a_real_junction() {
+        let jamb = [0., 0.];
+        let end = [900., 0.];
+        let count = |others: &[RawSeg]| {
+            let mut walls = vec![
+                // The first copy is too short to contribute a free end at this snap radius.
+                wall_line(jamb, [-15., 0.]),
+                wall_line(jamb, [-1000., 0.]),
+                wall_line([-2000., 0.], jamb),
+                wall_line(end, [2900., 0.]),
+            ];
+            walls.extend_from_slice(others);
+            let indices: Vec<_> = (0..walls.len()).collect();
+            let mut bridges = Vec::new();
+            single_line_door_bridges(&walls, &indices, 10., 700., 1200., 0.98, &mut bridges);
+            bridges.len()
+        };
+        assert_eq!(count(&[]), 1);
+        assert_eq!(count(&[wall_line(jamb, end)]), 0);
+        assert_eq!(count(&[wall_line([-100., 0.], [1000., 0.])]), 0);
+        assert_eq!(count(&[wall_line(jamb, [-2000., 500.])]), 0);
+        assert_eq!(count(&[
+            wall_line([0., -2000.], [0., 2000.]),
+            wall_line([900., -2000.], [900., 2000.]),
+        ]), 0);
+    }
+
+    #[test]
+    fn single_line_duplicate_strokes_do_not_bridge_an_isolated_mark_to_walls() {
+        let mut walls = vec![
+            wall_line([0., 0.], [10000., 0.]),
+            wall_line([10000., 0.], [10000., 8000.]),
+            wall_line([10000., 8000.], [0., 8000.]),
+            wall_line([0., 8000.], [0., 0.]),
+        ];
+        // Each floating stroke is shorter than a doorway. Repeating it must
+        // not turn the cross into the corner of a spurious 2 m x 2 m room.
+        for _ in 0..2 {
+            walls.push(wall_line([1850., 2000.], [2150., 2000.]));
+            walls.push(wall_line([2000., 1850.], [2000., 2150.]));
+        }
+        let indices: Vec<_> = (0..walls.len()).collect();
+        let mut bridges = Vec::new();
+        single_line_door_bridges(&walls, &indices, 10., 500., 2000., 0.98, &mut bridges);
+        assert!(bridges.is_empty(), "{bridges:?}");
+    }
+
+    #[test]
     fn test_single_line_open_doorway_45deg_chamfer_room() {
         let mut doc = CadDocument::new();
         doc.header.insertion_units = 4; // mm

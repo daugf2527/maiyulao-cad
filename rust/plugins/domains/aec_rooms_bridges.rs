@@ -679,6 +679,24 @@ pub(crate) fn filter_overhanging_gridlines(
     kept
 }
 
+/// A second stroke ending at the same jamb contributes no new direction if it
+/// runs back along the wall. A continuation or a segment crossing the jamb does.
+fn repeats_wall_end(pt: [f64; 2], outward: [f64; 2], other: &RawSeg) -> bool {
+    let tail = if other.a == pt {
+        other.b
+    } else if other.b == pt {
+        other.a
+    } else {
+        return false;
+    };
+    let dx = tail[0] - pt[0];
+    let dy = tail[1] - pt[1];
+    let back = -(dx * outward[0] + dy * outward[1]);
+    let cross = dx * outward[1] - dy * outward[0];
+    // Allow roundoff after rotation without using the much wider wall snap radius.
+    back > 0.0 && cross.abs() <= back * f64::EPSILON.sqrt()
+}
+
 /// Insert doorway bridges across free endpoints of single-line architectural walls
 /// (arbitrary orientation end-to-end facing pairs + corner ray-cast).
 pub(crate) fn single_line_door_bridges(
@@ -710,7 +728,7 @@ pub(crate) fn single_line_door_bridges(
             .collect::<Vec<_>>(),
     );
 
-    // Collect degree-1 free endpoints (not touching any other wall segment within `sl_snap`).
+    // Count distinct wall directions at each end, even when a stroke is repeated.
     let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
@@ -722,6 +740,8 @@ pub(crate) fn single_line_door_bridges(
         }
         let ux = dx / len;
         let uy = dy / len;
+        let first_end = free_ends.len();
+        let mut repeated = false;
         for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
             let env = AABB::from_corners(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
@@ -733,11 +753,22 @@ pub(crate) fn single_line_door_bridges(
                     return false;
                 }
                 let os = &cand_segs[oi];
+                if repeats_wall_end(pt, out_dir, os) {
+                    repeated = true;
+                    // Keep the longest stroke. A short copy may not qualify as a free end.
+                    let other_len = (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]);
+                    return other_len > len || (other_len == len && oi < si);
+                }
                 dist_pt_seg(pt, os.a, os.b) <= sl_snap
             });
             if !touches_other {
                 free_ends.push((si, pt, out_dir));
             }
+        }
+        // A repeated stroke shorter than a doorway with two unsupported ends
+        // is still a floating mark. Its copies cannot supply wall evidence.
+        if repeated && len < g_min && free_ends.len() == first_end + 2 {
+            free_ends.truncate(first_end);
         }
     }
     if free_ends.is_empty() {
