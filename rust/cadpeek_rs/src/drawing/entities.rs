@@ -277,11 +277,27 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
         .replace('\n', "\\P"))
 }
 
-pub(crate) fn valid_name(name: &str) -> bool {
+/// Nonempty, no surrounding whitespace, and within the extended-name length.
+fn name_shape_ok(name: &str) -> bool {
     !name.is_empty()
         && name.trim() == name
-        && name.encode_utf16().count() <= 255
-        && !name.contains(|c: char| c.is_control() || r#"<>/\":;?*|,=`"#.contains(c))
+        && name.encode_utf16().count() <= crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES
+}
+
+/// A name `cad.Drawing` writes as a symbol-table record (layer, block, linetype,
+/// text or dimension style). Uses the extended-name character set that
+/// `audit --spec` checks, so a record the Drawing creates never fails its own audit.
+pub(crate) fn valid_name(name: &str) -> bool {
+    name_shape_ok(name) && !name.contains(crate::writeback::spec_audit::is_illegal_symbol_char)
+}
+
+/// A name that never becomes a new symbol-table record: an ATTDEF tag, a
+/// parameter name, a batch id, a layout or plot-style name, or a reference to a
+/// block that already exists. The apostrophe, forbidden only in symbol-table
+/// names, stays allowed here as before.
+pub(crate) fn valid_label(name: &str) -> bool {
+    name_shape_ok(name)
+        && !name.contains(|c: char| c != '\'' && crate::writeback::spec_audit::is_illegal_symbol_char(c))
 }
 
 pub(super) fn block_record(
@@ -514,7 +530,7 @@ pub(super) fn add_item(
             style,
         } => {
             let in_block = owner.is_some_and(|h| !super::layout_space::is_layout(doc, h));
-            if !in_block || !valid_name(&tag) || tag.contains(char::is_whitespace) {
+            if !in_block || !valid_label(&tag) || tag.contains(char::is_whitespace) {
                 return Err("attdef requires a block and a nonempty tag without spaces".into());
             }
             let prompt = prompt.unwrap_or_else(|| tag.clone());
@@ -539,7 +555,7 @@ pub(super) fn add_item(
             scale_x,
             scale_y,
         } => {
-            if !valid_name(&block) {
+            if !valid_label(&block) {
                 return Err(format!("invalid block {block}"));
             }
             if scale.is_some() && (scale_x.is_some() || scale_y.is_some()) {
@@ -789,5 +805,46 @@ impl MtextLayout {
             m.line_spacing_factor = f;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod name_rule_tests {
+    use super::{valid_label, valid_name};
+    use crate::writeback::spec_audit::ILLEGAL_SYMBOL_CHARS;
+
+    #[test]
+    fn symbol_names_follow_the_spec_audit_charset_1300() {
+        for c in ILLEGAL_SYMBOL_CHARS.chars().chain(['\t', '\u{7f}']) {
+            let name = format!("A{c}B");
+            assert!(!valid_name(&name), "{name:?}");
+        }
+        for name in ["Owner's", "'", "A,B"] {
+            assert!(!valid_name(name), "{name}");
+        }
+        for name in ["云 墙-1", "$PLAN_01", "#1 (B)", "Café-€", "A-WALL 2", "0", "a.b+c~d"] {
+            assert!(valid_name(name), "{name}");
+        }
+        let (long_ascii, long_emoji) = ("x".repeat(256), "😀".repeat(128));
+        for name in ["", " A", "A ", long_ascii.as_str(), long_emoji.as_str()] {
+            assert!(!valid_name(name), "{name:?}");
+        }
+        assert!(valid_name(&"x".repeat(255)));
+        assert!(valid_name(&"墙".repeat(255)));
+    }
+
+    #[test]
+    fn tags_ids_and_references_keep_the_apostrophe_1300() {
+        for name in ["OWNER'S", "'", "Bob's"] {
+            assert!(valid_label(name), "{name}");
+        }
+        for c in ILLEGAL_SYMBOL_CHARS.chars().filter(|&c| c != '\'').chain(['\n']) {
+            let name = format!("A{c}B");
+            assert!(!valid_label(&name), "{name:?}");
+        }
+        let long_ascii = "x".repeat(256);
+        for name in ["", " A", long_ascii.as_str()] {
+            assert!(!valid_label(name), "{name:?}");
+        }
     }
 }

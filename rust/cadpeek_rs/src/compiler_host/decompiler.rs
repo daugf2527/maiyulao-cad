@@ -380,15 +380,11 @@ pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn is_forbidden_cad_char(c: char) -> bool {
-    c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
-}
-
 pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if is_forbidden_cad_char(c) { '_' } else { c })
+        .map(|c| if crate::writeback::spec_audit::is_illegal_symbol_char(c) { '_' } else { c })
         .collect();
     let mut base = if cleaned.is_empty() {
         fallback_prefix.to_owned()
@@ -1211,11 +1207,7 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
 /// rejects, or a pattern outside 1..12 plain lengths).
 fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let lt = doc.line_types.get(name)?;
-    let name_ok = !lt.name.is_empty()
-        && lt.name.trim() == lt.name
-        && lt.name.encode_utf16().count() <= 255
-        && !lt.name.contains(is_forbidden_cad_char);
-    if !name_ok
+    if !crate::drawing::valid_name(&lt.name)
         || !(1..=12).contains(&lt.elements.len())
         || lt.elements.iter().any(|e| e.complex.is_some())
         || lt.description.chars().any(char::is_control)
@@ -1641,7 +1633,7 @@ fn emit_attdef_in_block(
     let reject_block = ad.is_multiline
         || ad.normal != acadrust::types::Vector3::UNIT_Z
         || ad.insertion_point.z != 0.0
-        || !crate::drawing::valid_name(&ad.tag)
+        || !crate::drawing::valid_label(&ad.tag)
         || ad.tag.contains(char::is_whitespace)
         || !ad.height.is_finite()
         || ad.height <= 0.0
@@ -2609,4 +2601,24 @@ pub(super) fn decompile_document_with_opts(
             "skipped_by_type": ctx.skipped_by_type,
         },
     })
+}
+
+#[cfg(test)]
+mod name_sanitize_tests {
+    use super::sanitize_cad_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sanitized_names_pass_the_drawing_symbol_name_rule_1300() {
+        let mut used = HashSet::from(["0".to_owned()]);
+        let quotes = "'".repeat(300);
+        let raw = ["Owner's", "A,B", "A_B", "x`y", "云 墙-1", "$P#1", "''", "  ", "a\tb", quotes.as_str()];
+        let got: Vec<String> = raw.iter().map(|r| sanitize_cad_name(r, &mut used, "LAYER")).collect();
+        assert_eq!(&got[..7], ["Owner_s", "A_B", "A_B_2", "x_y", "云 墙-1", "$P#1", "__"]);
+        assert_eq!(got[7], "LAYER");
+        assert_eq!(got[8], "a_b");
+        for name in &got {
+            assert!(crate::drawing::valid_name(name), "{name:?}");
+        }
+    }
 }

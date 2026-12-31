@@ -18,10 +18,13 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const MAX_SPEC_FINDINGS: usize = 256;
-const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`'"#;
+/// Characters the DXF Reference forbids in extended (R2000+) symbol-table names.
+/// Every writer that names a symbol record must sanitize against this set.
+pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`'"#;
 const MTEXT_SPACING_MIN: f64 = 0.25;
 const MTEXT_SPACING_MAX: f64 = 4.00;
-const SYMBOL_LEN_EXTNAMES: usize = 255;
+/// Extended symbol-name length limit, counted in UTF-16 code units.
+pub(crate) const SYMBOL_LEN_EXTNAMES: usize = 255;
 const SYMBOL_LEN_LEGACY: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -166,6 +169,11 @@ fn check_symbol_name(
             message: format!("{section} name '{name}' contains illegal character '{ch}'"),
         });
     }
+}
+
+/// True when `c` may not appear in an extended symbol-table name.
+pub(crate) fn is_illegal_symbol_char(c: char) -> bool {
+    c.is_control() || ILLEGAL_SYMBOL_CHARS.contains(c)
 }
 
 fn has_name_ci<'a>(mut iter: impl Iterator<Item = &'a str>, target: &str) -> bool {
