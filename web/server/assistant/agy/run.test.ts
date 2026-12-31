@@ -248,3 +248,30 @@ test('a newer version of agy than the checked line gets nothing', async () => {
   assert.equal(problemOf(await ask('NEWER-QUESTION'))?.code, 'AI_TOO_NEW')
   assert.ok(!sent('NEWER-QUESTION'))
 })
+
+/** A question that makes the stand-in add this as a piece of its own after its reply. */
+const thenSay = (piece: string) => `THEN_SAY ${JSON.stringify(piece)}`
+
+test('a failure that agy puts into the answer is shown as a problem, and the words before it stay', async (t) => {
+  t.mock.method(console, 'error', () => {})
+  for (const [line, code] of [
+    ['Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m0s.', 'AI_LIMIT'],
+    ['Verification Required', 'AI_VERIFY'],
+    ['There was a network issue connecting to the server, please try again.', 'AI_FAILED'],
+    ['agent executor error: generating and executing: Error 400, Message: API key not valid., Status: INVALID_ARGUMENT, Details: [map[]]', 'AI_BAD_KEY'],
+    ['UNAVAILABLE (code 503): overloaded', 'AI_FAILED'],
+  ] as const) {
+    const { ask } = await chatAbout()
+    const events = await ask(thenSay(`\n⚠ ${line}\n`))
+    assert.equal(problemOf(events)?.code, code, line)
+    assert.match(textOf(events), /^agy-reply:/, line)
+    assert.doesNotMatch(textOf(events), /⚠/, line)
+  }
+})
+
+test('a warning that the model writes stays in the answer', async () => {
+  const { ask } = await chatAbout()
+  const events = await ask(thenSay('\n⚠ Check the door widths.\n'))
+  assert.equal(problemOf(events), undefined)
+  assert.match(textOf(events), /⚠ Check the door widths/)
+})

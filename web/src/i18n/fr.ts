@@ -782,6 +782,8 @@ export const fr: Messages = {
     errors: {
       AI_MISSING: 'Antigravity n’est pas installé. Installez-le, connectez-vous, puis réessayez.',
       AI_SIGNED_OUT: 'Antigravity n’est pas connecté. Connectez-vous, puis réessayez.',
+      AI_VERIFY: 'Google demande de valider votre compte. Ouvrez Antigravity dans un terminal, suivez les étapes, puis réessayez.',
+      AI_BAD_KEY: 'Google n’a pas accepté la clé API d’Antigravity. Vérifiez la clé ou connectez-vous avec un compte Google, puis réessayez.',
       AI_OTHER_SERVICE: 'Antigravity utilise désormais un autre service. Donnez d’abord votre accord, puis réessayez.',
       AI_LIMIT: 'Vous avez atteint la limite de votre compte Antigravity.',
       AI_TOO_OLD: 'Votre Antigravity est trop ancien. Mettez-le à jour, puis réessayez.',
@@ -802,6 +804,8 @@ export const fr: Messages = {
     FILE_TOO_BIG: 'Ce fichier dépasse 300 Mo.',
     CLI_MISSING: 'Le programme CAO n’est pas installé. Installez maiyulao-cad, puis réessayez.',
     CLI_TOO_OLD: 'Cette version de maiyulao-cad ne peut pas répondre à l’IA. Installez une version plus récente, puis réessayez.',
+    AI_CUT_OFF: 'La réponse a été coupée à sa limite de longueur. Demandez une réponse plus courte, ou la suite.',
+    AI_REFUSED: 'Le service d’IA n’a pas répondu à cela en raison de ses règles de contenu. Demandez autrement.',
     AI_MISSING: 'Claude Code n’est pas installé. Installez-le, connectez-vous, puis réessayez.',
     AI_SIGNED_OUT: 'Claude Code n’est pas connecté. Connectez-vous, puis réessayez.',
     AI_OTHER_SERVICE: 'Claude Code utilise désormais un autre service. Donnez d’abord votre accord, puis réessayez.',

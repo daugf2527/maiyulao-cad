@@ -775,6 +775,8 @@ export const ko: Messages = {
     errors: {
       AI_MISSING: 'Antigravity가 설치되어 있지 않습니다. 설치하고 로그인한 다음 다시 시도하세요.',
       AI_SIGNED_OUT: 'Antigravity에 로그인되어 있지 않습니다. 로그인한 다음 다시 시도하세요.',
+      AI_VERIFY: 'Google에서 계정 확인을 요청합니다. 터미널에서 Antigravity를 열어 안내에 따른 다음 다시 시도하세요.',
+      AI_BAD_KEY: 'Google이 Antigravity의 API 키를 받아들이지 않았습니다. 키를 확인하거나 Google 계정으로 로그인한 다음 다시 시도하세요.',
       AI_OTHER_SERVICE: 'Antigravity가 다른 서비스로 바뀌었습니다. 먼저 동의한 다음 다시 시도하세요.',
       AI_LIMIT: 'Antigravity 계정의 사용 한도에 도달했습니다.',
       AI_TOO_OLD: 'Antigravity 버전이 너무 오래되었습니다. 업데이트한 다음 다시 시도하세요.',
@@ -795,6 +797,8 @@ export const ko: Messages = {
     FILE_TOO_BIG: '이 파일은 300 MB를 넘습니다.',
     CLI_MISSING: 'CAD 프로그램이 설치되어 있지 않습니다. maiyulao-cad를 설치한 다음 다시 시도하세요.',
     CLI_TOO_OLD: '이 버전의 maiyulao-cad는 AI의 질문에 답할 수 없습니다. 새 버전을 설치한 다음 다시 시도하세요.',
+    AI_CUT_OFF: '답변이 길이 한도에서 잘렸습니다. 더 짧은 답변이나 나머지를 요청하세요.',
+    AI_REFUSED: 'AI 서비스가 콘텐츠 규칙 때문에 이 질문에 답하지 않았습니다. 다른 방식으로 질문하세요.',
     AI_MISSING: 'Claude Code가 설치되어 있지 않습니다. 설치하고 로그인한 다음 다시 시도하세요.',
     AI_SIGNED_OUT: 'Claude Code에 로그인되어 있지 않습니다. 로그인한 다음 다시 시도하세요.',
     AI_OTHER_SERVICE: 'Claude Code가 다른 서비스로 바뀌었습니다. 먼저 동의한 다음 다시 시도하세요.',

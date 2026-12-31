@@ -814,6 +814,8 @@ export const en = {
     errors: {
       AI_MISSING: 'Antigravity is not installed. Install it, sign in, then try again.',
       AI_SIGNED_OUT: 'Antigravity is not signed in. Sign in, then try again.',
+      AI_VERIFY: 'Google asks you to verify your account. Open Antigravity in a terminal, follow its steps, then try again.',
+      AI_BAD_KEY: 'Google did not accept the API key of Antigravity. Check the key or sign in with a Google account, then try again.',
       AI_OTHER_SERVICE: 'Antigravity now uses another service. Agree to it first, then try again.',
       AI_LIMIT: 'You have reached the limit of your Antigravity account.',
       AI_TOO_OLD: 'Your Antigravity is too old for this. Update it, then try again.',
@@ -835,6 +837,8 @@ export const en = {
     FILE_TOO_BIG: 'This file is larger than 300 MB.',
     CLI_MISSING: 'The CAD program is not installed. Install maiyulao-cad, then try again.',
     CLI_TOO_OLD: 'This version of maiyulao-cad cannot answer the AI. Install a newer one, then try again.',
+    AI_CUT_OFF: 'The answer was cut off at its length limit. Ask for a shorter answer, or for the rest.',
+    AI_REFUSED: 'The AI service did not answer this, because of its content rules. Ask in another way.',
     AI_MISSING: 'Claude Code is not installed. Install it, sign in, then try again.',
     AI_SIGNED_OUT: 'Claude Code is not signed in. Sign in, then try again.',
     AI_OTHER_SERVICE: 'Claude Code now uses another service. Agree to it first, then try again.',

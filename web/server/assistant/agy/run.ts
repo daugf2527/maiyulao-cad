@@ -12,6 +12,7 @@ import { cleanAgyEnv } from './env.ts'
 import { isNoSession, isRefusedChoice, isTooNew, isTooOld, problemOf } from './errors.ts'
 import { AGY_AGENT, AGY_MCP_SERVER, ownRepository, prepareAgySandbox, sandboxFiles } from './isolate.ts'
 import { agyModelChoice } from './models.ts'
+import { noticeProblem } from './notices.ts'
 import { findAgy, startAgyProgram } from './program.ts'
 import { checkAgent, checkSeal } from './seal.ts'
 import { signInAgy } from './signIn.ts'
@@ -70,6 +71,8 @@ async function answer(turn: Turn) {
   let sessionId: string | undefined
   /** Why the answer was stopped, when we did it. */
   let stopped: AiError | undefined
+  /** Why `agy` says, in the words of the answer, that it failed. */
+  let failed: AiError | undefined
   const watch = toolWatch(tools.names)
   const notSealed = (name: string) => new AiError('AI_NOT_SEALED', `Antigravity ran a tool that it must not have here (${name}).`)
   const stop = (why: AiError) => {
@@ -89,7 +92,9 @@ async function answer(turn: Turn) {
       // The check has a session of its own, whose words are not for the person.
       const content = object(update.content)
       if (params.sessionId === sessionId && update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string' && content.text) {
-        turn.onText(content.text)
+        const notice = noticeProblem(content.text)
+        if (notice) failed = notice
+        else turn.onText(content.text)
       }
     },
     onRequest: async (method, params) => {
@@ -121,6 +126,7 @@ async function answer(turn: Turn) {
     await client.rpc('session/prompt', { sessionId, prompt })
     const open = watch.unfinished()
     if (stopped || open !== undefined) throw stopped ?? notSealed(open!)
+    if (failed) throw failed
   } catch (error) {
     if (stopped) throw stopped
     signal.throwIfAborted()

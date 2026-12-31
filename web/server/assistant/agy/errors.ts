@@ -40,7 +40,7 @@ export const lacksFlags = (stderr: string) => /flags? provided but not defined/.
 /** 429 only as a status: a bare one is also in the time of a log line, such as `12:00:01.429`. */
 const LIMIT = /\b(?:quota|rate limit|resource_exhausted|too many requests)\b|\b(?:error|status|code|http)["']?(?: code)?\s*[:=]?\s*429\b/i
 const isLimit = (error: unknown) => LIMIT.test(textOf(error))
-const isTooMuch = (error: unknown) => /\b(?:context length|token limit|payload too large|maximum context)\b/i.test(textOf(error))
+const isTooMuch = (error: unknown) => /\b(?:context length|token limit|payload too large|request too large|maximum context|maximum number of tokens|inline media budget)\b/i.test(textOf(error))
 
 /** What the page can say about a failed answer. The program's own words stay in the terminal. */
 export function problemOf(error: unknown, stderr: string): AiError {

@@ -775,6 +775,8 @@ export const ja: Messages = {
     errors: {
       AI_MISSING: 'Antigravity がインストールされていません。インストールしてサインインしてから、もう一度お試しください。',
       AI_SIGNED_OUT: 'Antigravity にサインインしていません。サインインしてから、もう一度お試しください。',
+      AI_VERIFY: 'Google がアカウントの確認を求めています。ターミナルで Antigravity を開き、手順に従ってから、もう一度お試しください。',
+      AI_BAD_KEY: 'Google が Antigravity の API キーを受け付けませんでした。キーを確認するか、Google アカウントでサインインしてから、もう一度お試しください。',
       AI_OTHER_SERVICE: 'Antigravity が別のサービスに切り替わっています。先に同意してから、もう一度お試しください。',
       AI_LIMIT: 'Antigravity アカウントの利用上限に達しました。',
       AI_TOO_OLD: 'お使いの Antigravity は古すぎます。更新してから、もう一度お試しください。',
@@ -795,6 +797,8 @@ export const ja: Messages = {
     FILE_TOO_BIG: 'このファイルは 300 MB を超えています。',
     CLI_MISSING: 'CAD プログラムがインストールされていません。maiyulao-cad をインストールしてから、もう一度お試しください。',
     CLI_TOO_OLD: 'このバージョンの maiyulao-cad は AI に回答できません。新しいバージョンをインストールしてから、もう一度お試しください。',
+    AI_CUT_OFF: '回答は長さの上限で途中までになりました。短い回答を頼むか、続きを頼んでください。',
+    AI_REFUSED: 'AI サービスは、コンテンツに関する規則のため、この質問に回答しませんでした。聞き方を変えてください。',
     AI_MISSING: 'Claude Code がインストールされていません。インストールしてサインインしてから、もう一度お試しください。',
     AI_SIGNED_OUT: 'Claude Code にサインインしていません。サインインしてから、もう一度お試しください。',
     AI_OTHER_SERVICE: 'Claude Code が別のサービスに切り替わっています。先に同意してから、もう一度お試しください。',

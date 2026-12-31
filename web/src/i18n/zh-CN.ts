@@ -775,6 +775,8 @@ export const zhCN: Messages = {
     errors: {
       AI_MISSING: '没有安装 Antigravity，请先安装并登录，然后重试。',
       AI_SIGNED_OUT: 'Antigravity 没有登录，请登录后重试。',
+      AI_VERIFY: 'Google 要求您验证账户。请在终端中打开 Antigravity，按提示完成后重试。',
+      AI_BAD_KEY: 'Google 不接受 Antigravity 的 API 密钥。请检查密钥，或使用 Google 账户登录后重试。',
       AI_OTHER_SERVICE: 'Antigravity 现在使用另一个服务。请先同意，然后重试。',
       AI_LIMIT: '您的 Antigravity 账户额度已达上限。',
       AI_TOO_OLD: '您的 Antigravity 版本太旧，请更新后重试。',
@@ -795,6 +797,8 @@ export const zhCN: Messages = {
     FILE_TOO_BIG: '这个文件超过了 300 MB。',
     CLI_MISSING: '没有安装 CAD 程序，请先安装 maiyulao-cad 再试。',
     CLI_TOO_OLD: '这个版本的 maiyulao-cad 不能回答 AI 的问题，请安装新版本再试。',
+    AI_CUT_OFF: '回答达到长度上限，被截断了。请要求更简短的回答，或让它接着说完。',
+    AI_REFUSED: 'AI 服务因其内容规则没有回答这个问题。请换一种问法。',
     AI_MISSING: '没有安装 Claude Code，请先安装并登录，然后重试。',
     AI_SIGNED_OUT: 'Claude Code 没有登录，请登录后重试。',
     AI_OTHER_SERVICE: 'Claude Code 现在使用另一个服务。请先同意，然后重试。',
