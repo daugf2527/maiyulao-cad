@@ -4198,7 +4198,10 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
         ("Win?ow", 0, 4),
         ("wind", 4, 0),
         ("*u7", 2, 4),
-        ("*U*", 0, 4),
+        // AutoCAD WCMATCH semantics: with no block literally named `*U*`, the leading `*` is a
+        // wildcard, so `*U*` means "contains u" and matches the 4 rows under the two `*U7`
+        // placements plus the one LINE inside `MY_U7` (`Window`/`tür` contain no ASCII `u`).
+        ("*U*", 0, 5),
         ("MY_U7", 1, 1),
         ("CHAIR", 3, 3),
         ("chai", 3, 0),
@@ -4236,6 +4239,12 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
                     "exact Window must not match Window2 or Window_Frame"
                 );
             }
+            if pattern == "*U*" {
+                assert!(
+                    row.entity.block_path.iter().any(|b| b == "*U7" || b == "MY_U7"),
+                    "*U* glob must only match rows under a name containing u"
+                );
+            }
             if pattern.eq_ignore_ascii_case("*u7") {
                 assert!(
                     !row.entity.block_path.iter().any(|b| b == "MY_U7"),
@@ -4244,6 +4253,19 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
             }
         }
     }
+    // `*U*` globbing reaches `MY_U7` exactly once, through its own placement.
+    let filter = SceneQueryFilter {
+        etypes: &lines,
+        block_name: Some("*U*"),
+        ..SceneQueryFilter::default()
+    };
+    let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+    let my_u7 = page
+        .entities
+        .iter()
+        .filter(|row| row.entity.block_path.iter().any(|b| b == "MY_U7"))
+        .count();
+    assert_eq!(my_u7, 1, "*U* glob must reach MY_U7 exactly once");
     // The model-space LINE never matches a block filter.
     let filter = SceneQueryFilter { etypes: &lines, ..SceneQueryFilter::default() };
     let all = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
