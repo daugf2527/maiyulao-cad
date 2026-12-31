@@ -728,6 +728,9 @@ pub(super) struct ExtSource<'a> {
 pub(super) struct ExtLosses {
     pub formula_cells: usize,
     pub numeric_cells: usize,
+    /// Cells a row stores past the table's last column. `d.table` replays a rows × columns
+    /// grid, so they have no place on replay and are reported rather than dropped silently.
+    pub extra_cells: usize,
 }
 
 fn table_cells(
@@ -739,6 +742,7 @@ fn table_cells(
     let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let mut cells = Vec::with_capacity(tb.rows.len());
     for row in &tb.rows {
+        losses.extra_cells += row.cells.len().saturating_sub(tb.columns.len());
         let mut values = Vec::with_capacity(tb.columns.len());
         for col in 0..tb.columns.len() {
             let Some(cell) = row.cells.get(col) else {
@@ -802,6 +806,30 @@ fn decompiler_table_cells_resolve_links_and_numeric_fallbacks_once() {
     assert_eq!(cells[0], ["Total 42", "42", "12.5", "", ""]);
     assert_eq!(losses.formula_cells, 2);
     assert_eq!(losses.numeric_cells, 1);
+    // A row storing fewer cells than columns is padded, which loses nothing.
+    assert_eq!(losses.extra_cells, 0);
+}
+
+#[test]
+fn decompiler_table_cells_report_cells_stored_past_the_last_column() {
+    use acadrust::entities::TableBuilder;
+    let doc = acadrust::CadDocument::new();
+    let mut table = TableBuilder::new(2, 5)
+        .cell_text(0, 0, "a")
+        .cell_text(0, 2, "c")
+        .cell_text(0, 3, "past")
+        .cell_text(1, 4, "gone")
+        .build();
+    // Three columns left: row 0 keeps five stored cells (two extra), row 1 keeps four (one extra).
+    table.columns.truncate(3);
+    table.rows[1].cells.truncate(4);
+
+    let mut losses = ExtLosses::default();
+    let cells = table_cells(&doc, &table, &mut losses).unwrap();
+    // The emitted grid is still exactly rows × columns, the shape `d.table` replays.
+    assert_eq!(cells, [["a", "", "c"], ["", "", ""]]);
+    // Every stored cell without a column is counted, blank or not, and nothing else is.
+    assert_eq!(losses, ExtLosses { extra_cells: 3, ..ExtLosses::default() });
 }
 
 /// Return losses only for an emitted entity. A refused table is counted once
@@ -867,6 +895,8 @@ pub(super) fn try_emit_extended(
         EntityType::Table(tb) => {
             let nrows = tb.rows.len();
             let ncols = tb.columns.len();
+            // `accepts_table_grid` refuses an empty side too; this earlier check is kept on purpose
+            // so the loss report tells an empty table apart from one with too many cells.
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
             }

@@ -357,6 +357,7 @@ impl EmitCtx {
         for (reason, count) in [
             ("Table(formula_as_value)", losses.formula_cells),
             ("Table(numeric_as_text)", losses.numeric_cells),
+            ("Table(extra_cells)", losses.extra_cells),
         ] {
             if count > 0 {
                 *self.skipped_by_type.entry(reason.to_owned()).or_default() += count;
