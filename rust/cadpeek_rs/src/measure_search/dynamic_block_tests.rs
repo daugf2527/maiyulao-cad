@@ -922,3 +922,68 @@ fn block_rows_follow_the_record_space_when_a_paper_layout_is_named_model() {
     assert!(is_model, "the renamed model layout is model space");
     assert_eq!(model_rows, vec![("Door".to_owned(), Some("Door".to_owned()), 1, 1)]);
 }
+
+#[test]
+fn record_link_fallback_keeps_static_dxf_blocks_static_and_sibling_links() {
+    // The last step of a block record's link goes through the expander's gated
+    // lookup: an ordinary DXF document skips the native entity walk, while a
+    // representation recorded on a sibling INSERT still names the parent.
+    fn add_record(doc: &mut CadDocument, name: &str) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    let mut doc = CadDocument::new();
+    for i in 0..32 {
+        let name = format!("B{i}");
+        add_record(&mut doc, &name);
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+            .unwrap();
+    }
+    let index = cad_kernel::DynamicBlockIndex::default();
+    for insert in doc.entities().filter_map(cad_kernel::as_insert) {
+        for index in [None, Some(&index)] {
+            assert!(cad_kernel::resolve_dynamic_definition(&doc, insert, index).is_none());
+            assert_eq!(
+                cad_scene_ir::resolve_effective_block_name_in(&doc, insert, index),
+                (insert.block_name.clone(), false)
+            );
+        }
+        let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+        assert!(!info.is_dynamic);
+        assert_eq!(info.canonical_block_name, insert.block_name);
+    }
+
+    let mut doc = CadDocument::new();
+    let parent = add_record(&mut doc, "Parent");
+    add_record(&mut doc, "*U1");
+    let mut sibling = Insert::new("*U1", Vector3::ZERO);
+    let mut dict = Dictionary::new();
+    dict.handle = doc.allocate_handle();
+    sibling.common.xdictionary_handle = Some(dict.handle);
+    let dict_handle = dict.handle;
+    dict.owner = doc.add_entity(EntityType::Insert(sibling)).unwrap();
+    doc.block_representations.insert(dict_handle, parent);
+    doc.objects.insert(dict_handle, ObjectType::Dictionary(dict));
+
+    let sibling = doc
+        .entities()
+        .filter_map(cad_kernel::as_insert)
+        .find(|insert| insert.common.xdictionary_handle == Some(dict_handle))
+        .unwrap();
+    let index = cad_kernel::DynamicBlockIndex::default();
+    for index in [None, Some(&index)] {
+        let definition = cad_kernel::resolve_dynamic_definition(&doc, sibling, index);
+        assert_eq!(definition.map(|r| r.handle), Some(parent));
+        assert_eq!(
+            cad_scene_ir::resolve_effective_block_name_in(&doc, sibling, index),
+            ("Parent".to_owned(), true)
+        );
+    }
+    let info = cad_enablers::extract_dynamic_block_instance(&doc, sibling);
+    assert!(info.is_dynamic);
+    assert_eq!(info.canonical_block_name, "Parent");
+}

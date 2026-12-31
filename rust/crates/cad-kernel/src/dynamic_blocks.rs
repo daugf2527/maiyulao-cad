@@ -103,8 +103,9 @@ fn linked_definition(
 /// handle the record saved and misses one found only by its owner. Both the record
 /// and every tag target are therefore decided here by [`dynamic_evaluation_graph`],
 /// the test the direct-reference step and the enablers already use; the native
-/// lookup stays as the last step for what only it reaches (a tag held only as
-/// verbatim DWG EED, or the INSERT walk of an in-memory or DXF document).
+/// lookup, through [`crate::expander::resolve_dynamic_block_definition`], stays as
+/// the last step for what only it reaches (a tag held only as verbatim DWG EED, or
+/// the INSERT walk of an in-memory or DXF document that can hold a link).
 fn block_record_definition(
     doc: &CadDocument,
     block: Handle,
@@ -123,7 +124,9 @@ fn block_record_definition(
                 _ => None,
             })
         });
-    tagged.or_else(|| doc.dynamic_block_definition(block))
+    // The native lookup walks every entity of a DXF or in-memory document; the
+    // expander's gate keeps that walk to the inputs where it can link something.
+    tagged.or_else(|| crate::expander::resolve_dynamic_block_definition(doc, block))
 }
 
 /// What one INSERT resolves to, gathered in one pass so no lookup runs twice.

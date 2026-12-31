@@ -1,9 +1,10 @@
-import { STEP_KINDS, type PersonQuestion, type Reply, type Step } from '../../shared/chat.ts'
+import { STEP_KINDS, type PersonQuestion, type Reply, type Shown, type Step } from '../../shared/chat.ts'
 import type { Entity } from '../../shared/types.ts'
 import { CliError, parseJson, type Json } from '../cli/run.ts'
 import { askOnce, type StoredDoc } from '../documents/store.ts'
 import { sceneOf } from '../drawing/scene.ts'
 import { list } from './json.ts'
+import { findShown } from './show.ts'
 import type { Tool } from './toolDoor.ts'
 
 /** Enough for a few hundred rows. More would fill the AI's memory and use up the person's plan. */
@@ -118,7 +119,25 @@ const ASK_INPUT = {
 export const shortTitle = (title: unknown) => (typeof title === 'string' ? title.replace(/\s+/g, ' ').trim().slice(0, MAX_TITLE) : '')
 
 /** Tells the page that a step starts, and gives what to call when it ends. */
-export type Begin = (about: Omit<Step, 'id'>) => (failed: boolean) => void
+export type Begin = (about: Omit<Step, 'id'>) => (failed: boolean, shown?: Shown) => void
+
+const SHOW = `Shows the person where something is: the page selects it and moves the view there. It never changes the drawing.
+Use it when the place is a part of the answer, such as for "where is ..." or for a mistake that you found, or when the person asks for it. Do not use it for a plain count or total. Show few things, and the most important one last, because the view stays at the last one.
+Give a title and exactly one of the others. The answer says what was not found.`
+
+const SHOW_INPUT = {
+  type: 'object',
+  properties: {
+    title: { type: 'string', description: 'What the person sees there, in two to six words in the language of the question. Such as "Doors without a width".' },
+    handles: { type: 'array', items: { type: 'string' }, description: 'Handles of objects, as "look" and "ask" give them.' },
+    layer: { type: 'string', description: 'Everything on this layer.' },
+    room: { type: ['integer', 'string'], description: 'A closed room. As text: words or a number written inside it, such as "Kitchen" or "114". As a number: only the one that an answer of this tool gave it, which is not the one written in the drawing. Scripts do not know the rooms. When none or several fit, the answer lists them. Check the texts in the answer.' },
+    text: { type: 'string', description: 'Every text with these words.' },
+    box: { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4, description: 'An area as [x1, y1, x2, y2] in the units of the drawing.' },
+  },
+  required: ['title'],
+  additionalProperties: false,
+}
 
 const ASK_PERSON = `Asks the person and waits for their answer. Use it when the answer depends on something that only they can decide and the drawing does not tell, such as which of two ways to measure, or what a schedule must hold. Also when they ask you to interview them.
 Do not use it for what you can find out yourself, or to ask if you may go on. Ask everything you need at once. Give two to four choices that are really different, and mark the one you would take as recommended. The person can also write an answer of their own, so do not add "Other". For a question that is only yes or no, leave the choices empty. Never ask for a password or another secret.`
@@ -218,12 +237,16 @@ const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
 ]
 
 export function toolsFor(view: View, begin: Begin, person: Person): Tool[] {
-  const step = async (about: Omit<Step, 'id'>, work: () => Promise<string>) => {
+  const step = async (about: Omit<Step, 'id'>, work: () => Promise<string | { said: string; shown: Shown }>) => {
     const end = begin(about)
     try {
       const answer = await work()
-      end(false)
-      return answer
+      if (typeof answer === 'string') {
+        end(false)
+        return answer
+      }
+      end(false, answer.shown)
+      return answer.said
     } catch (error) {
       end(true)
       throw error
@@ -244,6 +267,18 @@ export function toolsFor(view: View, begin: Begin, person: Person): Tool[] {
         const title = shortTitle(input.title)
         const kind = STEP_KINDS.find((one) => one === input.kind)
         return step({ tool: 'ask', ...(kind && { kind }), ...(title && { title }) }, () => ask(view, input))
+      },
+    },
+    {
+      name: 'show',
+      description: SHOW,
+      inputSchema: SHOW_INPUT,
+      run: (input) => {
+        const title = shortTitle(input.title)
+        return step({ tool: 'show', ...(title && { title }) }, async () => {
+          const { shown, said } = await findShown(view.doc, view.layout, input, view.signal)
+          return { shown, said: JSON.stringify(said) }
+        })
       },
     },
     ...personTools(person),
