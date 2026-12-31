@@ -679,6 +679,46 @@ fn measure_symbols_keeps_unmatched_legends_after_the_field_instances() {
     );
 }
 
+/// Text output prints each group's count and no instances, so the instance cursor must not
+/// drop the groups that start past the page the JSON form would return.
+#[test]
+fn measure_symbols_text_lists_every_group_whatever_the_instance_page() {
+    let tmp = hermetic_tempdir();
+    let path = stage_symbol_legend(tmp.path());
+    let text = |flags: &[&str]| {
+        let mut args = vec!["measure", support::path_str(&path), "--symbols"];
+        args.extend_from_slice(flags);
+        let out = hermetic_cmd().args(&args).output().expect("spawn maiyulao-cad");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("utf-8 stdout")
+    };
+    let full = text(&["--limit", "0"]);
+    for line in [
+        "烟感探测器 => count=6 (legend_excluded=1)",
+        "嵌入式筒灯 => count=4 (legend_excluded=1)",
+    ] {
+        assert!(full.contains(line), "{line} missing from {full}");
+    }
+    // A page inside the first group, one inside the second, the exact end and the default.
+    let pages: [&[&str]; 4] = [
+        &["--limit", "1"],
+        &["--offset", "9", "--limit", "1"],
+        &["--offset", "10"],
+        &[],
+    ];
+    for flags in pages {
+        assert_eq!(text(flags), full, "flags={flags:?}");
+    }
+    // The JSON form still pages the same request.
+    let (code, page) = run_cli_json(&[
+        "measure", support::path_str(&path), "--symbols", "--json", "--limit", "1",
+    ]);
+    assert_eq!(code, 0, "{page}");
+    assert_eq!(page["returned"], 1);
+    assert_eq!(page["returned_field_instances"], 1);
+    assert_eq!(page["next_offset"], 1);
+}
+
 #[test]
 fn measure_symbols_shares_one_instance_limit_across_legend_groups() {
     let tmp = hermetic_tempdir();

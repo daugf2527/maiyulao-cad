@@ -79,6 +79,21 @@ impl<'a> MeasureRequest<'a> {
     }
 
     pub fn symbols(&self, bbox: Bounds) -> Result<MeasureSymbolsBody, CadError> {
+        self.symbols_page(bbox, self.offset, self.options.limit)
+    }
+
+    /// Every group with its count. The text summary prints no instances, so the instance
+    /// cursor has nothing to page there and must not hide groups past the first page.
+    pub fn symbol_counts(&self, bbox: Bounds) -> Result<MeasureSymbolsBody, CadError> {
+        self.symbols_page(bbox, 0, 0)
+    }
+
+    fn symbols_page(
+        &self,
+        bbox: Bounds,
+        offset: usize,
+        limit: usize,
+    ) -> Result<MeasureSymbolsBody, CadError> {
         let o = &self.options;
         let request = MeasureSymbolsRequest {
             file: o.file,
@@ -86,12 +101,12 @@ impl<'a> MeasureRequest<'a> {
             auto_rotate: o.auto_rotate,
             layers: o.layers,
             bbox,
-            limit: o.limit,
+            limit,
             unit: self.flags.unit,
             scale: o.scale,
             pack: self.finalize.pack,
         };
-        execute_measure_symbols_at(&request, self.offset)
+        execute_measure_symbols_at(&request, offset)
     }
 
     pub fn loops(&self, bbox: Bounds) -> LoopsRequest<'a> {

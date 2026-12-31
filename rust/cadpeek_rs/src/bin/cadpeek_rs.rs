@@ -463,7 +463,8 @@ struct MeasureArgs {
     #[arg(long, requires = "replay_areas")]
     evidence_pdf: Option<String>,
     /// Count exploded vector symbols via legend matching and 0-layer clustering.
-    /// Page field instances across groups, then unmatched legend summaries (one slot each).
+    /// JSON pages field instances across groups, then unmatched legends (one slot each).
+    /// Text lists every group's count.
     #[arg(long, conflicts_with_all = ["source", "loops", "rooms", "instances", "line_faces", "mixed_faces", "only", "csv_dir", "xlsx", "block"])]
     symbols: bool,
     /// Report LINE-only faces before gap repair, hole deduction and area filters. Use --loops for details.
@@ -3040,7 +3041,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 return request.write_single(&region, |_| Ok(bb), CliJson(cache));
             }
             if symbols {
-                let body = request.symbols(bb)?;
+                let body = request.symbol_counts(bb)?;
                 persist()?;
                 println!(
                     "Symbols Layout: {} | groups={} (legend={}, auto={}) | field_instances={} | legend_excluded={}",
@@ -3056,9 +3057,6 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         "  [{}] {} => count={} (legend_excluded={})",
                         s.source, s.label, s.field_count, s.legend_excluded_count
                     );
-                }
-                if let Some(next) = body.next_offset {
-                    println!("  More symbol results available with --offset {next}");
                 }
             } else if rooms {
                 let body = request.rooms(bb)?;
