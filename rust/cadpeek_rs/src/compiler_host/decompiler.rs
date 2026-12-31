@@ -2616,9 +2616,14 @@ mod name_sanitize_tests {
         let got: Vec<String> = raw.iter().map(|r| sanitize_cad_name(r, &mut used, "LAYER")).collect();
         assert_eq!(&got[..7], ["Owner_s", "A_B", "A_B_2", "x_y", "云 墙-1", "$P#1", "__"]);
         assert_eq!(got[7], "LAYER");
-        assert_eq!(got[8], "a_b");
+        // Symbol-table names compare case-insensitively, so "a_b" collides with
+        // the earlier "A_B" and "A_B_2" and takes the next free suffix.
+        assert_eq!(got[8], "a_b_3");
+        assert_eq!(got[9], "_".repeat(240));
+        let mut seen = HashSet::new();
         for name in &got {
             assert!(crate::drawing::valid_name(name), "{name:?}");
+            assert!(seen.insert(name.to_ascii_lowercase()), "duplicate {name:?}");
         }
     }
 }
