@@ -30,6 +30,10 @@ export const applyTo = (matrix: Matrix, { x, y }: Point): Point => {
  * The change that puts everything back, or `null` when there is none: a change that squeezes everything onto a line or a
  * point (`grow` by 0) cannot be put back. `size` counts as nothing when it is no larger than the rounding error of the
  * subtraction that gives it, so a change that only looks like it keeps some size does not give a matrix of Infinity.
+ *
+ * The preview on screen only ever puts back a change that keeps size (|ad - bc| = 1: MOVE, ROTATE, MIRROR), because
+ * `Objects` only slides the selection for those, and draws SCALE and copies another way. So the `null` here only guards
+ * against bad input there. It does not mean that a SCALE preview is supported: `sourceWindow` keeps the zoom as it is.
  */
 export function invert([a, b, c, d, e, f]: Matrix): Matrix | null {
   const [ad, bc] = [a * d, b * c]
