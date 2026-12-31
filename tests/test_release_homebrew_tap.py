@@ -1,0 +1,263 @@
+"""Hermetic tests for the release workflow's Homebrew tap sync job.
+
+They run the job's own gate and push scripts against a local Formula, a local
+SHA256SUMS.txt and a local bare "tap" repository; nothing is published.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import pytest
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+JOB = "sync-homebrew-tap"
+FORMULA_REPO = "daugf2527/maiyulao-cad"
+VERSION = "14.0.0"
+TAG = f"v{VERSION}"
+BREW_TARGETS = ["darwin-arm64", "darwin-x86_64", "linux-aarch64", "linux-x86_64"]
+SHA40 = re.compile(r"^[^@\s]+@[0-9a-f]{40}(\s|$)")
+
+pytestmark = pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("bash", "awk", "git", "sed")),
+    reason="release steps require bash, awk, sed and git",
+)
+
+
+@pytest.fixture(scope="module")
+def job():
+    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+    return workflow["jobs"][JOB]
+
+
+def step(job, step_id):
+    return next(s for s in job["steps"] if s.get("id") == step_id)
+
+
+def asset(target, tag=TAG):
+    return f"maiyulao-cad-{tag}-{target}.tar.gz"
+
+
+def digest(target, tag=TAG):
+    return hashlib.sha256(f"{tag}/{target}".encode()).hexdigest()
+
+
+def formula(version=VERSION, tag=TAG, repo=FORMULA_REPO, sha=digest, extra=""):
+    blocks = "\n".join(
+        f'    url "https://github.com/{repo}/releases/download/{tag}/{asset(t, tag)}"\n'
+        f'    sha256 "{sha(t)}"'
+        for t in BREW_TARGETS
+    )
+    return f'class MaiyulaoCad < Formula\n  version "{version}"\n{extra}{blocks}\nend\n'
+
+
+def sums(rows=None):
+    rows = rows if rows is not None else [f"{digest(t)}  {asset(t)}" for t in BREW_TARGETS]
+    return "".join(f"{row}\n" for row in rows + [f"{'0' * 64}  maiyulao-cad-{VERSION}.mcpb"])
+
+
+def git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def run(script, cwd, **env):
+    output = Path(cwd) / "github-output"
+    process = subprocess.run(
+        # The job declares `shell: bash`, which GitHub runs as below.
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=cwd,
+        env={"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1",
+             "TAG": TAG, "GITHUB_OUTPUT": str(output), **env},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert process.returncode == 0, process.stderr or process.stdout
+    lines = output.read_text().splitlines() if output.exists() else []
+    return lines, process.stdout
+
+
+def run_gate(job, tmp_path, formula_text, sums_text, **env):
+    if formula_text is not None:
+        (tmp_path / "Formula").mkdir(exist_ok=True)
+        (tmp_path / "Formula" / "maiyulao-cad.rb").write_text(formula_text)
+    if sums_text is not None:
+        (tmp_path / "SHA256SUMS.txt").write_text(sums_text)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir(exist_ok=True)
+    gate = step(job, "gate")
+    base = {k: v for k, v in gate["env"].items() if "${{" not in str(v)}
+    base.update(RENDERED="success", TAP_TOKEN_SET="true", RUNNER_TEMP=str(runner_temp))
+    base.update(env)
+    lines, stdout = run(gate["run"], tmp_path, **base)
+    return lines, stdout, runner_temp / "maiyulao-cad.rb"
+
+
+def test_gate_accepts_formula_rendered_for_this_tag(job, tmp_path):
+    lines, _, staged = run_gate(job, tmp_path, formula(), sums())
+    assert lines == ["proceed=true"]
+    assert staged.read_text() == formula()
+
+
+def test_gate_accepts_uppercase_and_binary_checksum_rows(job, tmp_path):
+    rows = [f"{digest(t).upper()} *{asset(t)}" for t in BREW_TARGETS]
+    lines, _, _ = run_gate(job, tmp_path, formula(), sums(rows))
+    assert lines == ["proceed=true"]
+
+
+@pytest.mark.parametrize(
+    ("formula_text", "sums_text"),
+    [
+        pytest.param(formula(version="14.0.1"), sums(), id="version_from_moved_main"),
+        pytest.param(formula(tag="v13.9.0"), sums(), id="urls_still_on_previous_tag"),
+        pytest.param(formula(repo="someone/fork"), sums(), id="urls_on_other_repo"),
+        pytest.param(formula(sha=lambda t: "a" * 64), sums(), id="checksum_mismatch"),
+        pytest.param(formula(), sums([f"{digest(t)}  {asset(t)}" for t in BREW_TARGETS[1:]]), id="missing_sums_row"),
+        pytest.param(formula(), sums([f"{digest(t)}  {asset(t)}" for t in BREW_TARGETS] + [f"{'b' * 64}  {asset('linux-x86_64')}"]),
+                     id="ambiguous_sums_row"),
+        pytest.param(formula(extra='  version "13.9.0"\n'), sums(), id="second_version_line"),
+        pytest.param("class MaiyulaoCad < Formula\nend\n", sums(), id="formula_without_urls"),
+        pytest.param(formula(), None, id="no_sums_file"),
+        pytest.param(None, sums(), id="no_formula"),
+    ],
+)
+def test_gate_rejects_formula_that_does_not_match_the_tag(job, tmp_path, formula_text, sums_text):
+    lines, stdout, staged = run_gate(job, tmp_path, formula_text, sums_text)
+    assert lines == ["proceed=false"]
+    assert "::warning::" in stdout
+    assert not staged.exists()
+
+
+@pytest.mark.parametrize(
+    "env", [pytest.param({"TAP_TOKEN_SET": "false"}, id="no_token"), pytest.param({"RENDERED": "failure"}, id="render_failed")]
+)
+def test_gate_skips_with_warning(job, tmp_path, env):
+    lines, stdout, staged = run_gate(job, tmp_path, formula(), sums(), **env)
+    assert lines == ["proceed=false"]
+    assert "::warning::" in stdout
+    assert not staged.exists()
+
+
+@pytest.fixture
+def tap(tmp_path):
+    """A bare tap remote, its checkout, the repo's scripts/ci, and a staged Formula."""
+    remote = tmp_path / "tap.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    seed = tmp_path / "seed"
+    git(tmp_path, "clone", "-q", str(remote), str(seed))
+    for key, value in (("user.name", "t"), ("user.email", "t@example.com")):
+        git(seed, "config", key, value)
+    (seed / "README.md").write_text("tap\n")
+    git(seed, "add", "README.md")
+    git(seed, "commit", "-q", "-m", "init")
+    git(seed, "push", "-q", "origin", "HEAD:main")
+    work = tmp_path / "work"
+    (work / "scripts").mkdir(parents=True)
+    shutil.copytree(ROOT / "scripts" / "ci", work / "scripts" / "ci")
+    git(work, "clone", "-q", str(remote), "homebrew-tap")
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    (runner_temp / "maiyulao-cad.rb").write_text(formula())
+    return {"remote": remote, "seed": seed, "work": work, "runner_temp": runner_temp}
+
+
+def seed_commit(tap, path, text, message):
+    seed = tap["seed"]
+    git(seed, "pull", "-q", "--rebase", "origin", "main")
+    (seed / path).parent.mkdir(parents=True, exist_ok=True)
+    (seed / path).write_text(text)
+    git(seed, "add", path)
+    git(seed, "commit", "-q", "-m", message)
+    git(seed, "push", "-q", "origin", "HEAD:main")
+
+
+def run_push(job, tap):
+    push = step(job, "push")
+    env = {k: v for k, v in push["env"].items() if "${{" not in str(v)}
+    _, stdout = run(push["run"], tap["work"], RUNNER_TEMP=str(tap["runner_temp"]), **env)
+    return stdout
+
+
+def remote_formula(tap):
+    return git(tap["remote"], "show", "main:Formula/maiyulao-cad.rb") + "\n"
+
+
+def remote_log(tap):
+    return git(tap["remote"], "log", "--format=%s", "main").splitlines()
+
+
+def test_push_adds_formula_the_tap_never_had(job, tap):
+    stdout = run_push(job, tap)
+    assert "synced" in stdout
+    assert remote_formula(tap) == formula()
+    assert remote_log(tap) == [f"maiyulao-cad {TAG}", "init"]
+
+
+def test_push_is_a_no_op_when_tap_already_matches(job, tap):
+    seed_commit(tap, "Formula/maiyulao-cad.rb", formula(), "same")
+    git(tap["work"] / "homebrew-tap", "pull", "-q", "origin", "main")
+    stdout = run_push(job, tap)
+    assert "already matches" in stdout
+    assert remote_log(tap) == ["same", "init"]
+
+
+def test_push_updates_an_older_or_prerelease_formula(job, tap):
+    seed_commit(tap, "Formula/maiyulao-cad.rb", formula(version=f"{VERSION}-rc.1"), "rc")
+    git(tap["work"] / "homebrew-tap", "pull", "-q", "origin", "main")
+    run_push(job, tap)
+    assert remote_formula(tap) == formula()
+
+
+def test_push_never_rolls_the_tap_back(job, tap):
+    newer = formula(version="14.1.0", tag="v14.1.0")
+    seed_commit(tap, "Formula/maiyulao-cad.rb", newer, "newer")
+    git(tap["work"] / "homebrew-tap", "pull", "-q", "origin", "main")
+    stdout = run_push(job, tap)
+    assert "::warning::" in stdout and "14.1.0" in stdout
+    assert remote_formula(tap) == newer
+    assert remote_log(tap) == ["newer", "init"]
+
+
+def test_push_rebases_when_the_tap_moved(job, tap):
+    seed_commit(tap, "Formula/other.rb", "class Other < Formula\nend\n", "other")
+    run_push(job, tap)
+    assert remote_formula(tap) == formula()
+    assert remote_log(tap) == [f"maiyulao-cad {TAG}", "other", "init"]
+
+
+def test_push_rejection_warns_without_failing(job, tap):
+    hook = tap["remote"] / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    stdout = run_push(job, tap)
+    assert "::warning::Tap push" in stdout
+    assert remote_log(tap) == ["init"]
+
+
+def test_job_binds_to_release_commit_and_pins_actions(job):
+    assert set(job["needs"]) == {"release-target", "publish-github-release"}
+    assert "!inputs.skip_macos" in job["if"] and "!inputs.python_only" in job["if"]
+    assert job["permissions"] == {"contents": "read"}
+    uses = [s["uses"] for s in job["steps"] if "uses" in s]
+    assert uses and all(SHA40.match(u) for u in uses), uses
+    source = job["steps"][0]
+    assert source["with"]["ref"] == "${{ needs.release-target.outputs.sha }}"
+    assert source["with"]["persist-credentials"] is False
+    tap_checkout = step(job, "tap")
+    assert tap_checkout["with"]["repository"] == "daugf2527/homebrew-tap"
+    assert tap_checkout["with"]["token"] == "${{ secrets.HOMEBREW_TAP_TOKEN }}"
+
+
+def test_tap_token_never_reaches_a_script_or_url(job):
+    for s in job["steps"]:
+        text = yaml.safe_dump({k: v for k, v in s.items() if k != "with"})
+        assert "secrets.HOMEBREW_TAP_TOKEN }}" not in text or s.get("id") == "gate", s.get("name")
+        assert "x-access-token" not in text
+    assert step(job, "gate")["env"]["TAP_TOKEN_SET"] == "${{ secrets.HOMEBREW_TAP_TOKEN != '' }}"
