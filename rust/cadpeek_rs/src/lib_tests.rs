@@ -3488,3 +3488,39 @@ fn test_issue75_scene_ir_scale_invariance_micro_to_macro() {
         );
     }
 }
+
+#[test]
+fn tarch_custom_entities_stay_counted_as_unknown_for_writeback_and_fallback_gates() {
+    let tmp_dir = std::env::temp_dir().join(format!("cadpeek_tz_unknown_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let path = tmp_dir.join("tz_unknown.dxf");
+    std::fs::write(
+        &path,
+        "0\nSECTION\n2\nENTITIES\n\
+0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n100.0\n21\n0.0\n\
+0\nTCH_WALL\n8\nWALL\n10\n0.0\n20\n0.0\n11\n100.0\n21\n100.0\n\
+0\nENDSEC\n0\nEOF\n",
+    )
+    .unwrap();
+    let (_doc, probe) = load_cad_doc(&path).expect("load tarch dxf");
+    // `unknown_entities` is the total of every undecoded custom entity; the recognised
+    // Tianzheng count is a subset of it, never subtracted from it.
+    let counts = (probe.unknown_entities, probe.tianzheng_custom_entities, probe.tianzheng_suspected);
+    assert_eq!(probe.unknown_entities, 1, "{counts:?}");
+    assert!(probe.tianzheng_custom_entities <= probe.unknown_entities, "{counts:?}");
+    if !cad_kernel::domain_lexicons_disabled() {
+        assert_eq!(probe.tianzheng_custom_entities, 1, "{counts:?}");
+        assert_eq!(serde_json::to_value(&probe).unwrap()["tianzheng_custom_entities"], 1);
+    }
+    // A source carrying TCH_* objects outside the IR can never pass as complete for writeback.
+    assert!(crate::writeback::incomplete_source(&probe));
+
+    // A plain drawing has neither count and omits the additive field from JSON.
+    let plain = tmp_dir.join("plain.dxf");
+    std::fs::write(&plain, "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n1.0\n21\n0.0\n0\nENDSEC\n0\nEOF\n").unwrap();
+    let (_doc, plain_probe) = load_cad_doc(&plain).expect("load plain dxf");
+    assert_eq!((plain_probe.unknown_entities, plain_probe.tianzheng_custom_entities), (0, 0));
+    assert!(serde_json::to_value(&plain_probe).unwrap().get("tianzheng_custom_entities").is_none());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

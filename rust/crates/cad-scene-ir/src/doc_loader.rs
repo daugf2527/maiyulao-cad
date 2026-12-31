@@ -1159,8 +1159,7 @@ pub fn entity_is_degenerate_dropped(e: &EntityType) -> bool {
 fn reconcile_block_record_owners(
     doc: &mut CadDocument,
     dxf_preflight: Option<&DxfPreflightInfo>,
-    superseded_out: Option<&mut usize>,
-) -> usize {
+) -> BlockOwnerCounts {
     let mut raw_true_names: HashMap<Handle, String> = HashMap::new();
     if let Some(pf) = dxf_preflight {
         for (&h, name) in &pf.dynamic_block_true_names {
@@ -1327,29 +1326,51 @@ fn reconcile_block_record_owners(
         }
     }
 
-    // Count top-level drawable entities that remain unattached to any BlockRecord, or DXF
-    // ENTITIES-section space entities trapped inside a non-space anonymous/unresolved BlockRecord.
+    count_unowned_entities(doc, dxf_preflight)
+}
+
+/// Ownership tally left after [`reconcile_block_record_owners`] rewires indirect owners.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BlockOwnerCounts {
+    /// Drawable entities with no live space/layout owner (a real ownership failure).
+    unresolved: usize,
+    /// Entities still owned by a live named block definition but left out of its
+    /// BLOCK_HEADER member chain (superseded CAD edit residue, intentionally not drawn).
+    superseded: usize,
+}
+
+/// A DWG named block definition may retain superseded geometry: its `owner_handle` still
+/// points to the live block record, but the BLOCK_HEADER first/last member chain deliberately
+/// excludes it, so `rebuild_block_membership` leaves it out of `entity_handles`. Only a *live
+/// named* block definition (has members, non-space, non-anonymous, non-layout, non-xref)
+/// qualifies; dangling owners, `*U` anonymous records and space records never do.
+fn is_live_named_block_record(br: &acadrust::tables::BlockRecord) -> bool {
+    dynamic_space_name(&br.name).is_none()
+        && !br.handle.is_null()
+        && !br.entity_handles.is_empty()
+        && br.layout.is_null()
+        && !br.flags.anonymous
+        && !br.name.starts_with('*')
+        && !br.flags.is_xref
+        && !br.flags.is_xref_overlay
+}
+
+#[inline]
+fn is_block_frame_entity(e: &EntityType) -> bool {
+    matches!(e, EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_))
+}
+
+/// Count top-level drawable entities that remain unattached to any BlockRecord, or DXF
+/// ENTITIES-section space entities trapped inside a non-space anonymous/unresolved BlockRecord.
+/// Superseded named-block geometry is classified separately and never re-attached (doing so
+/// would duplicate block geometry such as a title block).
+fn count_unowned_entities(doc: &CadDocument, dxf_preflight: Option<&DxfPreflightInfo>) -> BlockOwnerCounts {
     let mut owned_in_any_br: HashSet<Handle> = HashSet::new();
     let mut owned_in_space_br: HashSet<Handle> = HashSet::new();
-    // A DWG named block definition may retain superseded geometry: its `owner_handle` still
-    // points to the live block record, but the BLOCK_HEADER first/last member chain deliberately
-    // excludes it, so `rebuild_block_membership` leaves it out of `entity_handles`. That is a
-    // normal CAD edit residue, not a lost space/layout owner. Re-attaching it would duplicate
-    // block geometry (e.g. a title block), so we only classify it separately here. Only a
-    // *live named* block definition (has members, non-space, non-anonymous, non-layout,
-    // non-xref) qualifies; dangling owners, `*U` anonymous records and space records never do.
     let mut live_named_block_handles: HashSet<Handle> = HashSet::new();
     for br in doc.block_records.iter() {
         let is_space = dynamic_space_name(&br.name).is_some();
-        if !is_space
-            && !br.handle.is_null()
-            && !br.entity_handles.is_empty()
-            && br.layout.is_null()
-            && !br.flags.anonymous
-            && !br.name.starts_with('*')
-            && !br.flags.is_xref
-            && !br.flags.is_xref_overlay
-        {
+        if is_live_named_block_record(br) {
             live_named_block_handles.insert(br.handle);
         }
         for &eh in &br.entity_handles {
@@ -1362,45 +1383,34 @@ fn reconcile_block_record_owners(
     let mut unresolved_handles: HashSet<Handle> = HashSet::new();
     let mut superseded_handles: HashSet<Handle> = HashSet::new();
     for e in doc.entities() {
-        if matches!(
-            e,
-            EntityType::AttributeEntity(_) | EntityType::Block(_) | EntityType::BlockEnd(_)
-        ) {
+        if is_block_frame_entity(e) {
             continue;
         }
         let c = e.common();
-        let eh = c.handle;
-        if !eh.is_null() && !owned_in_any_br.contains(&eh) {
-            if live_named_block_handles.contains(&c.owner_handle) {
-                superseded_handles.insert(eh);
-            } else {
-                unresolved_handles.insert(eh);
-            }
+        if c.handle.is_null() || owned_in_any_br.contains(&c.handle) {
+            continue;
+        }
+        if live_named_block_handles.contains(&c.owner_handle) {
+            superseded_handles.insert(c.handle);
+        } else {
+            unresolved_handles.insert(c.handle);
         }
     }
     if let Some(pf) = dxf_preflight {
         for &(eh, _) in &pf.entities_section_owners {
             let h = Handle::new(eh);
-            if let Some(e) = doc.get_entity(h) {
-                if !matches!(
-                    e,
-                    EntityType::AttributeEntity(_)
-                        | EntityType::Block(_)
-                        | EntityType::BlockEnd(_)
-                ) && !owned_in_space_br.contains(&h)
-                {
-                    unresolved_handles.insert(h);
-                }
+            let trapped = doc
+                .get_entity(h)
+                .is_some_and(|e| !is_block_frame_entity(e) && !owned_in_space_br.contains(&h));
+            if trapped && !superseded_handles.contains(&h) {
+                unresolved_handles.insert(h);
             }
         }
     }
-    for h in &superseded_handles {
-        unresolved_handles.remove(h);
+    BlockOwnerCounts {
+        unresolved: unresolved_handles.len(),
+        superseded: superseded_handles.len(),
     }
-    if let Some(out) = superseded_out {
-        *out = superseded_handles.len();
-    }
-    unresolved_handles.len()
 }
 
 pub fn load_cad_doc(path: &Path) -> Result<(CadDocument, ProbeInfo), String> {
@@ -1705,12 +1715,7 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
         )),
         Ok(Err(e)) => Err(e),
         Ok(Ok((mut doc, skipped, recovered, diag_count))) => {
-            let mut superseded_block_geometry = 0usize;
-            let unresolved_block_records = reconcile_block_record_owners(
-                &mut doc,
-                dxf_preflight.as_ref(),
-                Some(&mut superseded_block_geometry),
-            );
+            let owner_counts = reconcile_block_record_owners(&mut doc, dxf_preflight.as_ref());
             let mut markers = header_markers;
             // A class directory is not an active custom entity. Discard its zero-instance
             // name fields from signature evidence only after a complete, unambiguous ASCII
@@ -1788,18 +1793,15 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
                         }
                     }
                     EntityType::Unknown(u) => {
+                        // `unknown_entities` stays the total (writeback completeness and ODA
+                        // fallback gates read it); recognised TCH_* objects are a subset.
+                        unknown_entities += 1;
                         if is_proprietary_class_name_via_hook(&u.dxf_name) {
-                            // Recognised proprietary custom object (e.g. Tianzheng TCH_*).
-                            // Track separately so enabler-backed objects are not reported as
-                            // undecodable unknowns; their full diagnostics live in
-                            // `custom_object_enablers` / `aec.tarch`.
                             tianzheng_custom_entities += 1;
                             tz = true;
                             if seen_markers.insert(u.dxf_name.clone()) && markers.len() < 16 {
                                 markers.push(u.dxf_name.clone());
                             }
-                        } else {
-                            unknown_entities += 1;
                         }
                     }
                     EntityType::Extended(ext) => {
@@ -1840,8 +1842,8 @@ pub fn load_cad_doc_typed(path: &Path) -> Result<(CadDocument, ProbeInfo), CadEr
             probe.attach_extra(ProbeExtra {
                 degenerate_entities_dropped,
                 degenerate_entity_samples,
-                unresolved_block_records,
-                superseded_block_geometry,
+                unresolved_block_records: owner_counts.unresolved,
+                superseded_block_geometry: owner_counts.superseded,
             });
             check_ole_budget_typed(&doc)?;
             if size >= TRIM_EVICT_THRESHOLD_BYTES as u64 {
@@ -3207,7 +3209,7 @@ mod tests {
             let member = doc.add_entity(EntityType::Circle(circle)).unwrap();
             let mut pf = DxfPreflightInfo::default();
             pf.dynamic_block_true_names.insert(owner.value(), name.into());
-            reconcile_block_record_owners(&mut doc, Some(&pf), None);
+            reconcile_block_record_owners(&mut doc, Some(&pf));
             assert!(doc.block_records.get(name).is_none());
             assert_eq!(doc.get_entity(member).unwrap().common().owner_handle, owner);
             assert_eq!(doc.block_records.get("*U2").unwrap().entity_handles, vec![member]);
@@ -3290,10 +3292,8 @@ mod tests {
         doc.block_records.get_mut("TITLE_A2").unwrap().entity_handles = vec![live_h];
         doc.block_records.get_mut("*Model_Space").unwrap().entity_handles.clear();
 
-        let mut superseded = 0usize;
-        let unresolved = reconcile_block_record_owners(&mut doc, None, Some(&mut superseded));
-        assert_eq!(unresolved, 1);
-        assert_eq!(superseded, 1);
+        let counts = reconcile_block_record_owners(&mut doc, None);
+        assert_eq!(counts, BlockOwnerCounts { unresolved: 1, superseded: 1 });
         assert_eq!(
             doc.block_records.get("TITLE_A2").unwrap().entity_handles,
             vec![live_h]
