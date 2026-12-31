@@ -397,9 +397,6 @@ impl<'a> LabelMeasurer<'a> {
                 h_abs,
                 width_factor,
             ) {
-                if h_abs * self.vp.scale < 1.5 {
-                    return None;
-                }
                 let dx = -total_w * (align_x as f64);
                 let dy = -h_abs * (align_y as f64);
                 let cr = rot_rad.cos();
@@ -447,11 +444,7 @@ impl<'a> LabelMeasurer<'a> {
         }
 
         let font = Arc::clone(self.font.as_ref()?);
-        let px_h = (h_abs * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT) as f32;
-        if px_h < 1.5 {
-            return None;
-        }
-        let px_h = px_h.clamp(3.0, 112.0);
+        let px_h = (crate::rich_ir::text_layout::screen_em_px(h_abs, self.vp.scale) as f32).clamp(3.0, 112.0);
         let quant_h = (px_h.round() as u16).clamp(3, 112);
         let wf = crate::rich_ir::text_layout::horizontal_scale(width_factor);
         let (base_x_f64, base_y_f64) = self.vp.to_svg_px(wx, wy);
@@ -900,6 +893,12 @@ pub(crate) fn export_labels_from_scene_opts(
             flush_group(active_group.take(), &measurer, &mut raw_items);
         }
 
+        // Same size cull as the vector emitters. The raster greeks small runs instead of
+        // dropping them, so the sidecar never applies the subpixel cull (#1366).
+        let px_h = crate::rich_ir::text_layout::screen_em_px(*height_world, vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(etype, px_h, false) {
+            continue;
+        }
         let resolved = ir.styles.get(*style);
         let placement = TextPlacement::from_rich(pt_data.as_ref(), resolved.map_or(255, |s| s.alpha));
         let Some(sb) = measurer.measure_line_screen_bbox(&placement) else {
@@ -1597,14 +1596,8 @@ impl<'a> SvgEmitter<'a> {
         if text.is_empty() {
             return;
         }
-        let px_h = height_world.abs() * self.vp.scale * crate::rich_ir::text_layout::EM_PER_HEIGHT;
-        if etype == "LINETYPE" && px_h < 1.5 {
-            return;
-        }
-        if px_h < 0.35 && (self.mega_guard || self.subpixel_cull) {
-            return;
-        }
-        if px_h <= 0.0 || !px_h.is_finite() {
+        let px_h = crate::rich_ir::text_layout::screen_em_px(height_world, self.vp.scale);
+        if crate::rich_ir::text_layout::text_run_culled(etype, px_h, self.mega_guard || self.subpixel_cull) {
             return;
         }
         let (bx, by) = self.vp.to_svg_px(anchor_world[0], anchor_world[1]);
@@ -2555,6 +2548,50 @@ mod tests {
         assert_eq!(mem_outcome.bbox, outcome.bbox);
         assert_eq!(mem_outcome.elements_written, outcome.elements_written);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_labels_keep_sub_1_5px_text_like_the_renderers() {
+        // #1366: 400 units at 1200 px -> 3 px/unit; 0.3 -> 1.15 px, 0.1 -> 0.38 px em height.
+        let dir = std::env::temp_dir().join(format!("cadpeek_labels_small_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let dxf_path = dir.join("small.dxf");
+        let json_path = dir.join("small.json");
+        let mut doc = CadDocument::new();
+        let mut frame = Line::default();
+        frame.start = Vector3::new(0.0, 0.0, 0.0);
+        frame.end = Vector3::new(400.0, 200.0, 0.0);
+        doc.add_entity(EntityType::Line(frame)).unwrap();
+        for (value, y, h) in [("EL+12.30", 150.0, 0.3), ("P-01", 100.0, 0.1), ("BIG", 50.0, 10.0)] {
+            let mut t = Text::default();
+            t.value = value.to_string();
+            t.insertion_point = Vector3::new(20.0, y, 0.0);
+            t.height = h;
+            doc.add_entity(EntityType::Text(t)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&dxf_path).unwrap();
+        let bbox = [0.0, 0.0, 400.0, 200.0];
+        let out = export_labels_json(&SvgLabelOpts {
+            path: dxf_path.to_str().unwrap(),
+            out_json_path: json_path.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some((0.0, 0.0, 400.0, 200.0)),
+            rendered_width: 1200,
+            rendered_height: 600,
+            rendered_bbox: bbox,
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        for want in ["BIG", "EL+12.30", "P-01"] {
+            let l = out.labels.iter().find(|l| l.text == want);
+            let l = l.unwrap_or_else(|| panic!("{want} missing from labels"));
+            assert!(l.height_px >= 3.0, "{want} height_px {}", l.height_px);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
