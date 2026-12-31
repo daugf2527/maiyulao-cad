@@ -1501,22 +1501,36 @@ pub fn child_visible_with_layers(
     common: &acadrust::entities::EntityCommon,
     layer_states: Option<&HashMap<String, LayerState>>,
 ) -> bool {
-    const VISIBLE_PARENT_SENTINEL: &str = "\x00__visible_parent__";
+    !child_layer_effect(doc, common, layer_states, false).1
+}
+
+/// How its layer treats a child of a block, as `(blocks_container, hides_leaf)`: a frozen layer
+/// hides a nested reference with everything in it, a layer that is off only what is drawn on it,
+/// so a reference there still draws its contents on their own visible layers, as the scene walker
+/// and the OFF reference walk do. Layer-0 content takes the layer of the enclosing reference,
+/// whose leaves `zero_hidden` says are hidden; that reference was expanded, so it is never frozen.
+pub fn child_layer_effect(
+    doc: &CadDocument,
+    common: &acadrust::entities::EntityCommon,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    zero_hidden: bool,
+) -> (bool, bool) {
+    const INHERITED_LAYER_SENTINEL: &str = "\x00__inherited_layer__";
     if common.invisible {
-        return false;
+        return (true, true);
     }
-    let eff = cad_kernel::effective_child_layer(&common.layer, VISIBLE_PARENT_SENTINEL, 1);
-    if eff == VISIBLE_PARENT_SENTINEL {
-        return true;
+    let eff = cad_kernel::effective_child_layer(&common.layer, INHERITED_LAYER_SENTINEL, 1);
+    if eff == INHERITED_LAYER_SENTINEL {
+        return (false, zero_hidden);
     }
     if let Some(ls_map) = layer_states {
-        return crate::doc_loader::get_ascii_ci(ls_map, eff)
-            .map(|ls| ls.visible)
-            .unwrap_or(true);
+        return crate::doc_loader::get_ascii_ci(ls_map, eff).map_or((false, false), |ls| {
+            (cad_kernel::expander::layer_blocks_container(ls), !ls.visible)
+        });
     }
-    doc.layers
-        .get(eff)
-        .is_none_or(|ly| ly.is_visible() && !ly.is_frozen() && !ly.is_off())
+    doc.layers.get(eff).map_or((false, false), |ly| {
+        (ly.is_frozen(), !(ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1529,6 +1543,20 @@ pub fn transform_insert_local_box_rotated_with_layers(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let shown = |att: &acadrust::entities::AttributeEntity| child_visible_with_layers(doc, &att.common, layer_states);
+    transform_insert_local_box_showing(doc, ins, blk_box, xclip_index, (cos_a, sin_a, do_rot), &shown)
+}
+
+/// [`transform_insert_local_box_rotated_with_layers`] with the attributes of `ins` that `shown`
+/// keeps, so a reference whose layer-0 attributes inherit a layer that is off drops them.
+fn transform_insert_local_box_showing(
+    doc: &CadDocument,
+    ins: &acadrust::entities::Insert,
+    blk_box: Option<(f64, f64, f64, f64)>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    (cos_a, sin_a, do_rot): (f64, f64, bool),
+    shown: &dyn Fn(&acadrust::entities::AttributeEntity) -> bool,
 ) -> Option<(f64, f64, f64, f64)> {
     let apply_rot = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
@@ -1598,7 +1626,7 @@ pub fn transform_insert_local_box_rotated_with_layers(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if att.flags.invisible || !shown(att) {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(
@@ -1658,22 +1686,30 @@ pub struct CachedBlockBbox {
     pub subtree_inserts: usize,
 }
 
+/// Block boxes by lowercase block name and whether its layer-0 content is hidden, since that
+/// content takes the layer of the reference placing the block, which may be off.
+pub type BlockBboxMemo = HashMap<(bool, String), CachedBlockBbox>;
+
+/// Box of the block `block_name` placed by a reference whose layer hides its layer-0 content
+/// when `zero_hidden`. A nested reference on a frozen layer adds nothing; one on a layer that is
+/// off adds its contents on their own visible layers, by [`child_layer_effect`].
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
     leaf: &BlockLeafBounds<'_>,
     block_name: &str,
+    zero_hidden: bool,
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     depth: usize,
     stack: &mut Vec<String>,
-    memo: &mut HashMap<String, CachedBlockBbox>,
+    memo: &mut BlockBboxMemo,
     step_budget: &mut usize,
 ) -> Result<(Option<(f64, f64, f64, f64)>, usize, bool), crate::CadError> {
     if check_block_expand(depth, block_name, stack) != BlockExpandGuard::Allow {
         return Ok((None, 0, true));
     }
-    let memo_key = block_name.to_ascii_lowercase();
+    let memo_key = (zero_hidden, block_name.to_ascii_lowercase());
     if let Some(&cached) = memo.get(&memo_key) {
         if depth.saturating_add(cached.subtree_inserts) < MAX_BLOCK_DEPTH {
             return Ok((cached.bbox, cached.subtree_inserts, false));
@@ -1698,39 +1734,42 @@ pub fn compute_block_bbox_rec(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible_with_layers(doc, e.common(), Some(layer_states)) {
-                continue;
-            }
+            let (blocks_container, hides_leaf) =
+                child_layer_effect(doc, e.common(), Some(layer_states), zero_hidden);
             let bb_opt = match e {
                 other if cad_kernel::is_insert(other) => {
-                    if let Some(sub) = cad_kernel::as_insert(other) {
-                        let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
-                            doc,
-                            leaf,
-                            &sub.block_name,
-                            layer_states,
-                            xclip_index,
-                            depth + 1,
-                            stack,
-                            memo,
-                            step_budget,
-                        )?;
-                        max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
-                        incomplete |= sub_inc;
-                        transform_insert_local_box_rotated_with_layers(
-                            doc,
-                            sub,
-                            sub_blk_box,
-                            Some(layer_states),
-                            xclip_index,
-                            1.0,
-                            0.0,
-                            false,
-                        )
-                    } else {
-                        None
+                    match cad_kernel::as_insert(other).filter(|_| !blocks_container) {
+                        Some(sub) => {
+                            let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
+                                doc,
+                                leaf,
+                                &sub.block_name,
+                                hides_leaf,
+                                layer_states,
+                                xclip_index,
+                                depth + 1,
+                                stack,
+                                memo,
+                                step_budget,
+                            )?;
+                            max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
+                            incomplete |= sub_inc;
+                            let shown = |att: &acadrust::entities::AttributeEntity| {
+                                !child_layer_effect(doc, &att.common, Some(layer_states), hides_leaf).1
+                            };
+                            transform_insert_local_box_showing(
+                                doc,
+                                sub,
+                                sub_blk_box,
+                                xclip_index,
+                                (1.0, 0.0, false),
+                                &shown,
+                            )
+                        }
+                        None => None,
                     }
                 }
+                _ if hides_leaf => None,
                 EntityType::AttributeDefinition(_) => None,
                 _ => leaf.leaf(doc, e)?,
             };
@@ -1793,7 +1832,7 @@ pub fn check_unresolved_cad_bounds(
                 if let Some(ins) = cad_kernel::as_insert(entity) {
                     // A hidden layer can be switched back on in the exported drawing.
                     let (_, _, incomplete) = compute_block_bbox_rec(
-                        doc, &leaf, &ins.block_name, &layers, None, 0,
+                        doc, &leaf, &ins.block_name, false, &layers, None, 0,
                         &mut stack, &mut memo, &mut steps,
                     )?;
                     if incomplete && steps == 0 {
@@ -1824,7 +1863,7 @@ pub fn compute_block_bboxes_with_shown(
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
-    let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
+    let mut memo = BlockBboxMemo::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
     let mut out = HashMap::new();
@@ -1839,6 +1878,7 @@ pub fn compute_block_bboxes_with_shown(
             doc,
             &leaf,
             &br.name,
+            false,
             layer_states,
             xclip_index,
             0,
@@ -2164,6 +2204,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 &mut exact_stack,
                 &mut visited_leaf_budget,
                 0,
+                false,
             ) {
                 ExactInsertBbox::Computed(opt) => return opt,
                 ExactInsertBbox::Fallback => {}
@@ -2745,6 +2786,9 @@ pub enum ExactInsertBbox {
 }
 
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
+/// `zero_hidden` says the layer of `ins` hides its layer-0 content and attributes; a reference on
+/// a visible layer passes `false`. Nested references follow [`child_layer_effect`]: one on a frozen
+/// layer adds nothing, one on a layer that is off its contents on their own visible layers.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,
@@ -2756,6 +2800,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     stack: &mut Vec<String>,
     leaf_budget: &mut usize,
     depth: usize,
+    zero_hidden: bool,
 ) -> ExactInsertBbox {
     if *leaf_budget == 0 {
         return ExactInsertBbox::Fallback;
@@ -2863,7 +2908,8 @@ pub fn exact_insert_bbox_mat4_with_clips(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            if !child_visible_with_layers(doc, e.common(), layer_states) {
+            let (blocks_container, hides_leaf) = child_layer_effect(doc, e.common(), layer_states, zero_hidden);
+            if (cad_kernel::is_insert(e) && blocks_container) || (!cad_kernel::is_insert(e) && hides_leaf) {
                 continue;
             }
             match e {
@@ -2882,6 +2928,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         stack,
                         leaf_budget,
                         depth + 1,
+                        hides_leaf,
                     ) {
                         ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
                         ExactInsertBbox::Computed(None) => {}
@@ -2939,7 +2986,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
         for att in &ins.attributes {
-            if att.flags.invisible || !child_visible_with_layers(doc, &att.common, layer_states) {
+            if att.flags.invisible || child_layer_effect(doc, &att.common, layer_states, zero_hidden).1 {
                 continue;
             }
             if let Some(pts) = attrib_visual_corners_2d_with_font(
@@ -3266,6 +3313,7 @@ mod leaf_bbox_tests {
                 &mut Vec::new(),
                 &mut 16,
                 0,
+                false,
             )
         };
         let conics = |n: Vector3| {
@@ -3346,6 +3394,7 @@ mod leaf_bbox_tests {
                 &mut Vec::new(),
                 &mut 16,
                 0,
+                false,
             )
         };
         let plan = Vector3::new(0.0, 0.0, 1.0);
@@ -3669,6 +3718,110 @@ mod leaf_bbox_tests {
         // Neither the partial definition nor a block placing it may publish the LINE-only prefix.
         assert!(!boxes.contains_key("BAD"), "{boxes:?}");
         assert!(!boxes.contains_key("OUTER"), "{boxes:?}");
+    }
+
+    /// A drawing with layers `ON`, `OFF` and `FROZEN`, and the block `INNER` holding a short line
+    /// on `ON` and a long one on layer 0, which takes the layer of the reference placing it.
+    fn off_reference_doc() -> CadDocument {
+        let mut doc = CadDocument::new();
+        let mut off = acadrust::Layer::new("OFF");
+        off.flags.off = true;
+        doc.layers.add(off).expect("off layer");
+        let mut frozen = acadrust::Layer::new("FROZEN");
+        frozen.flags.frozen = true;
+        doc.layers.add(frozen).expect("frozen layer");
+        doc.layers.add(acadrust::Layer::new("ON")).expect("on layer");
+        let mut shown = Line::from_coords(0.0, 0.0, 0.0, 10.0, 10.0, 0.0);
+        shown.common.layer = "ON".to_owned();
+        let zero = Line::from_coords(0.0, 0.0, 0.0, 1000.0, 1000.0, 0.0);
+        add_block_of(&mut doc, "INNER", vec![EntityType::Line(shown), EntityType::Line(zero)]);
+        doc
+    }
+
+    fn add_block_of(doc: &mut CadDocument, name: &str, children: Vec<EntityType>) {
+        let mut br = BlockRecord::new(name);
+        for child in children {
+            br.entity_handles.push(doc.add_entity(child).expect("add child"));
+        }
+        doc.block_records.add(br).expect("add block record");
+    }
+
+    fn reference_on(block: &str, layer: &str, x: f64) -> acadrust::entities::Insert {
+        let mut ins = acadrust::entities::Insert::new(block, Vector3::new(x, 0.0, 0.0));
+        ins.common.layer = layer.to_owned();
+        ins
+    }
+
+    fn attribute_on(layer: &str, x: f64, y: f64) -> acadrust::entities::AttributeEntity {
+        let mut att = acadrust::entities::AttributeEntity::default();
+        att.common.layer = layer.to_owned();
+        att.value = "A".to_owned();
+        att.height = 2.5;
+        att.width_factor = 1.0;
+        att.insertion_point = Vector3::new(x, y, 0.0);
+        att
+    }
+
+    #[test]
+    fn block_box_keeps_a_nested_off_reference_and_drops_only_what_inherits_the_off_layer() {
+        let mut doc = off_reference_doc();
+        let mut off_ref = reference_on("INNER", "OFF", 100.0);
+        // Attributes stand around the reference: the layer-0 one inherits OFF, the other draws.
+        off_ref.attributes.push(attribute_on("0", 500.0, 500.0));
+        off_ref.attributes.push(attribute_on("ON", 200.0, 50.0));
+        add_block_of(&mut doc, "OUTER_OFF", vec![EntityType::Insert(off_ref)]);
+        add_block_of(&mut doc, "OUTER_ON", vec![EntityType::Insert(reference_on("INNER", "ON", 100.0))]);
+        add_block_of(&mut doc, "OUTER_FROZEN", vec![EntityType::Insert(reference_on("INNER", "FROZEN", 100.0))]);
+        // A layer-0 reference under the OFF one inherits OFF, and so does its own layer-0 line.
+        add_block_of(&mut doc, "MID", vec![EntityType::Insert(reference_on("INNER", "0", 0.0))]);
+        add_block_of(&mut doc, "OUTER_MID_OFF", vec![EntityType::Insert(reference_on("MID", "OFF", 100.0))]);
+
+        let layer_states = build_layer_states(&doc);
+        let boxes = compute_block_bboxes(&doc, &layer_states);
+        // The variant where layer 0 inherits a visible layer is cached apart and stays whole.
+        assert_eq!(boxes.get("INNER").copied(), Some((0.0, 0.0, 1000.0, 1000.0)));
+        assert_eq!(boxes.get("MID").copied(), Some((0.0, 0.0, 1000.0, 1000.0)));
+        assert_eq!(boxes.get("OUTER_ON").copied(), Some((100.0, 0.0, 1100.0, 1000.0)));
+        assert_eq!(boxes.get("OUTER_MID_OFF").copied(), Some((100.0, 0.0, 110.0, 10.0)));
+        let off = boxes.get("OUTER_OFF").copied().expect("an OFF reference still draws its ON line");
+        assert_eq!((off.0, off.1), (100.0, 0.0), "{off:?}");
+        assert!(off.2 >= 200.0 && off.3 >= 50.0, "the ON attribute draws: {off:?}");
+        assert!(off.2 < 400.0 && off.3 < 400.0, "the layer-0 line and attribute inherit OFF: {off:?}");
+        assert!(!boxes.contains_key("OUTER_FROZEN"), "a frozen reference draws nothing: {boxes:?}");
+    }
+
+    #[test]
+    fn exact_insert_box_keeps_a_nested_off_reference_and_drops_only_what_inherits_the_off_layer() {
+        let mut doc = off_reference_doc();
+        add_block_of(&mut doc, "MID", vec![EntityType::Insert(reference_on("INNER", "0", 0.0))]);
+        let layer_states = build_layer_states(&doc);
+        let exact = |doc: &mut CadDocument, name: &str, nested: acadrust::entities::Insert| {
+            add_block_of(doc, name, vec![EntityType::Insert(nested)]);
+            let top = acadrust::entities::Insert::new(name, Vector3::new(0.0, 0.0, 0.0));
+            exact_insert_bbox_mat4_with_clips(
+                doc,
+                &top,
+                &crate::transform::Mat4::IDENTITY,
+                Some(&layer_states),
+                None,
+                &[],
+                &mut Vec::new(),
+                &mut 64,
+                0,
+                false,
+            )
+        };
+        let boxed = |b: (f64, f64, f64, f64)| ExactInsertBbox::Computed(Some(b));
+        let cases = [
+            ("TOP_ON", reference_on("INNER", "ON", 100.0), boxed((100.0, 0.0, 1100.0, 1000.0))),
+            ("TOP_OFF", reference_on("INNER", "OFF", 100.0), boxed((100.0, 0.0, 110.0, 10.0))),
+            ("TOP_MID_OFF", reference_on("MID", "OFF", 100.0), boxed((100.0, 0.0, 110.0, 10.0))),
+            ("TOP_FROZEN", reference_on("INNER", "FROZEN", 100.0), ExactInsertBbox::Computed(None)),
+        ];
+        for (name, nested, want) in cases {
+            let got = exact(&mut doc, name, nested);
+            assert_eq!(got, want, "{name}");
+        }
     }
 
     #[test]

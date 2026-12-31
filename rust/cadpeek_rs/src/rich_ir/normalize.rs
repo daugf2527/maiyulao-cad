@@ -1476,6 +1476,7 @@ fn collect_prepared_xref_insert_boxes(
                             &mut stack,
                             &mut budget,
                             depth + 1,
+                            false,
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);
