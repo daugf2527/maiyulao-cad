@@ -276,3 +276,44 @@ fn edit_updates_an_existing_apostrophe_text_style_but_refuses_a_new_one() {
         assert!(!ws.path().join(format!("bad_tx.{ext}")).exists(), "{ext}");
     }
 }
+
+/// `edit` names a layer the source already has (a legacy `Owner's`) as a
+/// duplicate, not as an invalid name, while a new layer with such a name is
+/// refused as invalid and a legal new layer is still added.
+#[test]
+fn edit_reports_an_existing_apostrophe_layer_as_a_duplicate_not_an_invalid_name() {
+    let ws = workspace();
+    let mut doc = CadDocument::new();
+    doc.layers.add(Layer::new("Owner's")).unwrap();
+    let mut line = Line::from_coords(0., 0., 0., 1., 1., 0.);
+    line.common.layer = "Owner's".into();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    DxfWriter::new(&doc)
+        .write_to_file(ws.path().join("source.dxf"))
+        .unwrap();
+    let tx = |layer: &str, out: &str| {
+        format!(
+            "const tx = cad.open(\"source.dxf\").beginEdit();\n\
+             tx.layer({}, {{ color: 3 }});\n\
+             cad.assert(tx.commit({}).published, \"commit\");\n\
+             return true;",
+            js(layer),
+            js(out)
+        )
+    };
+
+    let err = run(ws.path(), &tx("Owner's", "dup.dxf")).expect_err("existing Owner's");
+    assert!(err.contains("duplicate layer 'Owner's'"), "{err}");
+    assert!(!err.contains("invalid layer"), "{err}");
+    assert!(!ws.path().join("dup.dxf").exists());
+
+    let err = run(ws.path(), &tx("Ann's", "bad.dxf")).expect_err("new Ann's");
+    assert!(err.contains("invalid layer 'Ann's'"), "{err}");
+    assert!(!ws.path().join("bad.dxf").exists());
+
+    eval(ws.path(), &tx("Ann_s", "good.dxf"));
+    let path = ws.path().join("good.dxf");
+    let copy = DxfReader::from_file(&path).unwrap().read().unwrap();
+    assert!(copy.layers.contains("Ann_s"));
+    assert!(copy.layers.contains("Owner's"), "the source layer is kept as is");
+}
