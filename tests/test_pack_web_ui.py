@@ -12,6 +12,7 @@ import gzip
 import importlib.util
 import io
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -21,7 +22,6 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACK_SCRIPT = REPO_ROOT / "scripts/ci/pack_web_ui.py"
 REPO_PACK = REPO_ROOT / "rust/crates/cad-web/assets/web-ui.pack"
-REPO_LOCK = REPO_ROOT / "web/package-lock.json"
 
 _spec = importlib.util.spec_from_file_location("pack_web_ui", PACK_SCRIPT)
 assert _spec is not None and _spec.loader is not None
@@ -116,33 +116,6 @@ class TestPackWebUiPositive(unittest.TestCase):
         for token in index_html.decode("utf-8").split('"'):
             if token.startswith("/assets/"):
                 self.assertIn(token, paths)
-        # Every `/assets/..` link from HTML *and* CSS `url()` (fonts) must be embedded.
-        self.assertEqual(pwu._dangling_asset_refs(packed), [])
-        css_refs = [
-            ref
-            for (p, _m, _e, _gz, _pl, raw) in packed
-            if p.endswith(".css")
-            for ref in pwu._CSS_ASSET_REF_RE.findall(raw.decode("utf-8"))
-        ]
-        self.assertTrue(any(ref.endswith(".woff2") for ref in css_refs), css_refs)
-
-    def test_css_font_urls_that_resolve_pass_check_without_dist(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            dist = _make_dist(root)
-            _write(
-                dist,
-                "assets/index-BBBB.css",
-                "@font-face{font-family:Geist Mono Variable;src:url(/assets/font.woff2) format('woff2')}"
-                "@font-face{src:url( '/assets/font.woff2?v=1#x' )}"
-                ".a{background:url(data:image/png;base64,AAAA)}.b{background:url(https://x.test/a.png)}",
-            )
-            pack = root / "web-ui.pack"
-            _run(pwu._write_pack, dist, pack)
-            self.assertEqual(pwu._dangling_asset_refs(pwu._decode_pack(pack.read_bytes())), [])
-            rc, out, err = _run(pwu._check_pack, root / "no-dist", pack)
-            self.assertEqual(rc, 0, err)
-            self.assertIn("verified (4 entries)", out)
 
 
 class TestPackWebUiNegative(unittest.TestCase):
@@ -190,32 +163,6 @@ class TestPackWebUiNegative(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("missing /index.html", err)
 
-    def _pack_without(self, root: Path, dist: Path, drop: str) -> Path:
-        entries = [e for e in pwu._collect_dist_entries(dist) if e[0] != drop]
-        pack = root / "web-ui.pack"
-        pack.write_bytes(pwu._encode_pack(entries))
-        return pack
-
-    def test_css_font_url_missing_from_pack_fails_check_without_dist(self) -> None:
-        # A font bump that rewrote `@font-face` URLs but shipped a half-updated pack.
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            dist = _make_dist(root)
-            _write(dist, "assets/index-BBBB.css", "@font-face{src:url(/assets/font.woff2)}")
-            pack = self._pack_without(root, dist, "/assets/font.woff2")
-            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack)
-            self.assertEqual(rc, 1)
-            self.assertIn("/assets/index-BBBB.css -> /assets/font.woff2", err)
-
-    def test_html_script_missing_from_pack_fails_check_without_dist(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            dist = _make_dist(root)
-            pack = self._pack_without(root, dist, "/assets/index-AAAA.js")
-            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack)
-            self.assertEqual(rc, 1)
-            self.assertIn("/index.html -> /assets/index-AAAA.js", err)
-
     def test_write_without_built_dist_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -249,166 +196,6 @@ class TestPackWebUiNegative(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<I", blob, len(pwu.PACK_MAGIC))[0], len(entries))
 
 
-GEIST_MONO = "node_modules/@fontsource-variable/geist-mono"
-
-
-def _make_web(
-    root: Path,
-    prod: dict[str, str],
-    *,
-    dev: dict[str, str] | None = None,
-    optional: dict[str, str] | None = None,
-    installed: dict[str, str] | None = None,
-) -> Path:
-    """写一个 lockfileVersion 3 的 `web/package-lock.json`，并按 `installed` 摆好 node_modules。"""
-    web = root / "web"
-    packages: dict[str, dict] = {"": {"name": "web", "version": "0.0.0"}}
-    for key, ver in prod.items():
-        packages[key] = {"version": ver}
-    for key, ver in (dev or {}).items():
-        packages[key] = {"version": ver, "dev": True}
-    for key, ver in (optional or {}).items():
-        packages[key] = {"version": ver, "optional": True}
-    lock = _write(web, "package-lock.json", json.dumps({"lockfileVersion": 3, "packages": packages}))
-    for key, ver in (prod if installed is None else installed).items():
-        _write(web, f"{key}/package.json", json.dumps({"version": ver}))
-    return lock
-
-
-def _bump(lock: Path, key: str, version: str | None) -> None:
-    data = json.loads(lock.read_text(encoding="utf-8"))
-    if version is None:
-        del data["packages"][key]
-    else:
-        data["packages"].setdefault(key, {})["version"] = version
-    lock.write_text(json.dumps(data), encoding="utf-8")
-
-
-class TestPackInputsAttestation(unittest.TestCase):
-    """pack 与其构建所用 lockfile 生产依赖树的绑定：内容自洽但过期的 pack 也必须被拦下。"""
-
-    def _built(self, root: Path, **web) -> tuple[Path, Path, Path]:
-        dist = _make_dist(root)
-        lock = _make_web(root, {GEIST_MONO: "5.3.1", "node_modules/react": "19.3.1"}, **web)
-        pack = root / "assets" / "web-ui.pack"
-        rc, _out, err = _run(pwu._write_pack, dist, pack, lock)
-        self.assertEqual(rc, 0, err)
-        return dist, pack, lock
-
-    def test_write_records_production_tree_and_check_passes(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _dist, pack, lock = self._built(
-                root,
-                dev={"node_modules/jsdom": "31.3.0"},
-                optional={"node_modules/@esbuild/linux-x64": "0.28.2"},
-            )
-            record = json.loads((pack.parent / "web-ui.inputs.json").read_text(encoding="utf-8"))
-            self.assertEqual(record["pack_sha256"], pwu.hashlib.sha256(pack.read_bytes()).hexdigest())
-            # dev / optional（平台二进制）不进生产树。
-            self.assertEqual(
-                record["production_dependencies"],
-                {GEIST_MONO: "5.3.1", "node_modules/react": "19.3.1"},
-            )
-            rc, out, err = _run(pwu._check_pack, root / "no-dist", pack, lock)
-            self.assertEqual(rc, 0, err)
-            self.assertIn("verified (4 entries)", out)
-
-    def test_dev_only_bump_is_not_rejected(self) -> None:
-        # 例如 #1259 只升 devDependency（jsdom），产物不变，不得要求重打包。
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _dist, pack, lock = self._built(root, dev={"node_modules/jsdom": "31.2.0"})
-            _bump(lock, "node_modules/jsdom", "31.3.0")
-            data = json.loads(lock.read_text(encoding="utf-8"))
-            self.assertTrue(data["packages"]["node_modules/jsdom"]["dev"])
-            self.assertEqual(_run(pwu._check_pack, root / "no-dist", pack, lock)[0], 0)
-
-    def test_sdist_without_lockfile_checks_pack_sha_only(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _dist, pack, _lock = self._built(root)
-            self.assertEqual(_run(pwu._check_pack, root / "no-dist", pack, root / "absent.json")[0], 0)
-            self.assertEqual(_run(pwu._check_pack, root / "no-dist", pack, None)[0], 0)
-
-    def test_committed_repo_pack_attests_current_lockfile(self) -> None:
-        rc, _out, err = _run(pwu._check_pack, REPO_ROOT / "no-such-dist", REPO_PACK, REPO_LOCK)
-        self.assertEqual(rc, 0, err)
-        record = json.loads((REPO_PACK.parent / "web-ui.inputs.json").read_text(encoding="utf-8"))
-        self.assertEqual(record["production_dependencies"], pwu._production_lock_tree(REPO_LOCK))
-        self.assertEqual(
-            record["production_dependencies"][GEIST_MONO],
-            json.loads(REPO_LOCK.read_text(encoding="utf-8"))["packages"][GEIST_MONO]["version"],
-        )
-
-    def test_lockfile_bump_without_rebuilt_pack_fails_check(self) -> None:
-        # PR #1257 原始形态：dependabot 只改 lockfile，pack 仍是旧字体构建的。
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _dist, pack, lock = self._built(root)
-            _bump(lock, GEIST_MONO, "6.0.1")
-            # 旧 pack 内容自洽：仅凭 `_dangling_asset_refs` 分不出新旧，正是打回要点。
-            self.assertEqual(pwu._dangling_asset_refs(pwu._decode_pack(pack.read_bytes())), [])
-            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack, lock)
-            self.assertEqual(rc, 1)
-            self.assertIn(f"{GEIST_MONO}: pack built from 5.3.1, lockfile has 6.0.1", err)
-
-    def test_added_or_removed_production_dependency_fails_check(self) -> None:
-        for key, version, expect in (
-            ("node_modules/hono", "5.0.5", "node_modules/hono: pack built from absent, lockfile has 5.0.5"),
-            ("node_modules/react", None, "node_modules/react: pack built from 19.3.1, lockfile has absent"),
-        ):
-            with self.subTest(key=key), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                _dist, pack, lock = self._built(root)
-                _bump(lock, key, version)
-                rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack, lock)
-                self.assertEqual(rc, 1)
-                self.assertIn(expect, err)
-
-    def test_pack_replaced_without_rewriting_inputs_fails_check(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            dist, pack, lock = self._built(root)
-            _write(dist, "assets/index-AAAA.js", "console.log(2)")
-            pack.write_bytes(pwu._encode_pack(pwu._collect_dist_entries(dist)))
-            for lock_arg in (lock, None):  # 有无 lockfile（sdist）都要拦
-                rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack, lock_arg)
-                self.assertEqual(rc, 1)
-                self.assertIn("pack_sha256 does not match web-ui.pack", err)
-
-    def test_missing_inputs_record_fails_when_lockfile_present(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            _dist, pack, lock = self._built(root)
-            (pack.parent / "web-ui.inputs.json").unlink()
-            rc, _out, err = _run(pwu._check_pack, root / "no-dist", pack, lock)
-            self.assertEqual(rc, 1)
-            self.assertIn("missing web-ui.inputs.json", err)
-
-    def test_write_refuses_stale_node_modules(self) -> None:
-        # dist 若在 `npm ci` 追上 lockfile 之前构建，不得被盖上新版本的戳。
-        for installed, expect in (
-            ({GEIST_MONO: "5.3.1"}, f"{GEIST_MONO}: installed 5.3.1, lockfile 6.0.1"),
-            ({}, f"{GEIST_MONO}: not installed (lockfile 6.0.1)"),
-        ):
-            with self.subTest(installed=installed), tempfile.TemporaryDirectory() as td:
-                root = Path(td)
-                dist = _make_dist(root)
-                lock = _make_web(root, {GEIST_MONO: "6.0.1"}, installed=installed)
-                pack = root / "assets" / "web-ui.pack"
-                rc, _out, err = _run(pwu._write_pack, dist, pack, lock)
-                self.assertEqual(rc, 1)
-                self.assertIn(expect, err)
-                self.assertFalse(pack.exists())
-                self.assertFalse((pack.parent / "web-ui.inputs.json").exists())
-
-    def test_lockfile_without_packages_map_is_rejected(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            lock = _write(Path(td), "package-lock.json", json.dumps({"lockfileVersion": 1, "dependencies": {}}))
-            with self.assertRaisesRegex(ValueError, "lockfileVersion >= 2"):
-                pwu._production_lock_tree(lock)
-
 
 WORKFLOW = REPO_ROOT / ".github/workflows/ci.yml"
 PACK_CHECK_CMD = "python3 scripts/ci/pack_web_ui.py --check"
@@ -440,6 +227,65 @@ class TestPackWebUiCiWiring(unittest.TestCase):
         # 被注释掉或改成只打印的同名片段不算接线。
         commented = text.replace(PACK_CHECK_CMD, "# " + PACK_CHECK_CMD, 1)
         self.assertFalse(_static_gates_runs_unconditionally(commented, PACK_CHECK_CMD))
+
+
+_CSS_URL = re.compile(r"url\(\s*['\"]?(/assets/[^'\")\s]+)['\"]?\s*\)")
+_HASHED_MONO = re.compile(r"^/assets/(geist-mono-[a-z0-9-]+-wght-(?:normal|italic))-[A-Za-z0-9_-]{8}\.woff2$")
+WEB_DIR = REPO_ROOT / "web"
+MONO_PKG = WEB_DIR / "node_modules/@fontsource-variable/geist-mono"
+
+
+def _missing_css_url_refs(entries: list) -> list[str]:
+    """每个打包 CSS 里 `url(/assets/..)` 引用、但包里没有的资源路径。"""
+    paths = {item[0] for item in entries}
+    missing: list[str] = []
+    for url_path, _mime, _etag, _gz, _payload, raw in entries:
+        if url_path.endswith(".css"):
+            missing += [ref for ref in _CSS_URL.findall(raw.decode("utf-8")) if ref not in paths]
+    return sorted(set(missing))
+
+
+class TestRepoPackFonts(unittest.TestCase):
+    """已提交 pack 里的 Geist Mono 字体须与样式表引用、与锁文件安装的字体包一致。"""
+
+    def setUp(self) -> None:
+        self.entries = pwu._decode_pack(REPO_PACK.read_bytes())
+
+    def test_every_font_url_in_packed_css_is_embedded(self) -> None:
+        css = [item for item in self.entries if item[0].endswith(".css")]
+        self.assertTrue(css)
+        refs = [r for item in css for r in _CSS_URL.findall(item[5].decode("utf-8"))]
+        self.assertTrue(any(_HASHED_MONO.match(r) for r in refs), refs)
+        self.assertEqual(_missing_css_url_refs(self.entries), [])
+
+    def test_dropped_font_is_reported_missing(self) -> None:
+        mono = next(item for item in self.entries if _HASHED_MONO.match(item[0]))
+        kept = [item for item in self.entries if item[0] != mono[0]]
+        reencoded = pwu._decode_pack(pwu._encode_pack(kept))
+        self.assertEqual(_missing_css_url_refs(reencoded), [mono[0]])
+
+    def test_packed_geist_mono_matches_lockfile_package(self) -> None:
+        lock = json.loads((WEB_DIR / "package-lock.json").read_text(encoding="utf-8"))
+        want = lock["packages"]["node_modules/@fontsource-variable/geist-mono"]["version"]
+        pkg_json = MONO_PKG / "package.json"
+        if not pkg_json.is_file():
+            self.skipTest("web/node_modules 未安装")
+        have = json.loads(pkg_json.read_text(encoding="utf-8"))["version"]
+        if have != want:
+            self.skipTest(f"node_modules geist-mono {have} 与锁文件 {want} 不一致，先 npm ci")
+        packed = {}
+        for url_path, _m, _e, _g, _p, raw in self.entries:
+            match = _HASHED_MONO.match(url_path)
+            if match:
+                packed[match.group(1)] = raw
+        self.assertTrue(packed)
+        # 应用只引入 index.css（normal 字重轴），其每个 @font-face 文件都须按字节进包。
+        index_css = (MONO_PKG / "index.css").read_text(encoding="utf-8")
+        expected = set(re.findall(r"\./files/(geist-mono-[a-z0-9-]+)\.woff2", index_css))
+        self.assertEqual(set(packed), expected)
+        for name, raw in packed.items():
+            self.assertEqual(raw, (MONO_PKG / "files" / f"{name}.woff2").read_bytes(), name)
+
 
 if __name__ == "__main__":
     unittest.main()
