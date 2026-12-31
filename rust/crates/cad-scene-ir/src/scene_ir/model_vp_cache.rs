@@ -518,10 +518,11 @@ fn compute_block_bounds_rec(
             continue;
         }
         // Globally hidden non-"0" layers are invisible in EVERY viewport regardless of VPFROZEN.
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
         if !cc.layer.is_empty() && cc.layer != "0" {
-            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer)
-                .is_some_and(|ls| !ls.visible)
-            {
+            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer).is_some_and(|ls| {
+                !ls.visible && (as_insert(child).is_none() || cad_kernel::expander::layer_blocks_container(ls))
+            }) {
                 continue;
             }
         }
