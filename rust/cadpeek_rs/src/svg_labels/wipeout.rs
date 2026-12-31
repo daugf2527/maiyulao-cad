@@ -7,7 +7,7 @@
 //! samples text on a 5×5 grid and would erase labels seen through a narrow seam.
 use super::{PixelLabelItem, PixelProjector, RichPrimitive, RichSceneIR, SvgViewport};
 use crate::render::intersect_polygon_rect_f64;
-use crate::scene_ir::polygon_difference_components;
+use crate::scene_ir::polygon_difference_even_odd_clips;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use std::collections::HashMap;
@@ -151,6 +151,11 @@ impl DrawnLabels {
 
 /// `true` only when `run \ ⋃ masks` is empty.
 ///
+/// Every renderer fills a WIPEOUT mask under the even-odd rule (`emit_wipeout_mask`,
+/// `render_vello`, the SVG mask), and `extract_wipeout` keeps self-intersecting boundaries.
+/// Each mask therefore covers only its own parity region: the winding-2 core of a one-ring
+/// pentagram stays visible and must not certify coverage.
+///
 /// Each mask is first cut to a window that extends one run size beyond the run.
 /// The cut lies outside the run, so it neither opens nor closes any gap inside
 /// it, and the overlay's integer grid scales with the label instead of with a
@@ -187,7 +192,7 @@ fn run_covered(run: [f64; 4], masks: &[&Mask]) -> bool {
     }
     let clips: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
     let rect = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    polygon_difference_components(&rect, &clips, [x0, y0])
+    polygon_difference_even_odd_clips(&rect, &clips, [x0, y0])
         .polygons
         .is_empty()
 }
@@ -258,6 +263,39 @@ mod tests {
         // A run without area cannot be certified.
         assert!(!covered([0., 0., 0., 10.], &[rect(-1., -1., 101., 11.)]));
         assert!(!covered([0., 0., f64::NAN, 10.], &[rect(-1., -1., 101., 11.)]));
+    }
+
+    fn star(cx: f64, cy: f64, r: f64) -> Mask {
+        let ring: Vec<(f64, f64)> = (0..5)
+            .map(|k| {
+                let t = std::f64::consts::FRAC_PI_2 + (k as f64) * 4.0 * std::f64::consts::PI / 5.0;
+                (cx + r * t.cos(), cy + r * t.sin())
+            })
+            .collect();
+        let bbox = ring.iter().fold(
+            [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
+            |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+        );
+        Mask { ring, bbox }
+    }
+
+    #[test]
+    fn even_odd_pentagram_core_keeps_the_run() {
+        // The core winds twice and is painted empty; the run inside it stays visible.
+        let core = [45., 0., 55., 10.];
+        assert!(!covered(core, &[star(50., 5., 100.)]));
+        // An arm winds once and hides a run inside it.
+        assert!(covered([48., 78., 52., 82.], &[star(50., 5., 100.)]));
+        // A second mask over the core closes the hole.
+        assert!(covered(core, &[star(50., 5., 100.), rect(40., -5., 60., 15.)]));
+        // A bow tie crossing itself covers a run in either lobe, not one above its waist.
+        let bow = || Mask {
+            ring: vec![(-10., -10.), (10., 10.), (10., -10.), (-10., 10.)],
+            bbox: [-10., -10., 10., 10.],
+        };
+        assert!(covered([5., -1., 8., 1.], &[bow()]));
+        assert!(covered([-8., -1., -5., 1.], &[bow()]));
+        assert!(!covered([-1., 6., 1., 8.], &[bow()]));
     }
 
     fn item(text: &str) -> PixelLabelItem {

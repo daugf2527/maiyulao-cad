@@ -154,6 +154,84 @@ pub fn polygon_difference_components(
     clips: &[&[[f64; 2]]],
     origin: [f64; 2],
 ) -> BooleanPolygonsResult {
+    difference_in_local_frame(subj_ccw, origin, |[ox, oy]| {
+        clips
+            .iter()
+            .filter(|c| ring_is_finite(c))
+            .map(|c| {
+                let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+                if contour_signed_area(&v) < 0.0 {
+                    v.reverse();
+                }
+                v
+            })
+            .collect()
+    })
+}
+
+/// Compute `subject \ (⋃ clips)` where every clip is painted on its own under the
+/// even-odd rule, as `WIPEOUT` masks and `f*` paths are (ISO 32000-2:2020 §8.5.3.3.3).
+///
+/// [`polygon_difference_components`] reorients every clip CCW and fills under `NonZero`, so
+/// a self-intersecting clip such as a one-ring pentagram removes its winding-2 core even
+/// though an even-odd painter leaves that core open. Here each self-touching clip is first
+/// resolved into its parity region (CCW shells, CW holes) and keeps that orientation: every
+/// clip then winds 0 or 1 everywhere, and one `NonZero` difference removes exactly the union
+/// of the parity regions. A simple clip encloses the same region under both rules and
+/// enters the difference unsnapped. The subject is read the same way as in
+/// [`polygon_difference_components`].
+pub fn polygon_difference_even_odd_clips(
+    subj_ccw: &[[f64; 2]],
+    clips: &[&[[f64; 2]]],
+    origin: [f64; 2],
+) -> BooleanPolygonsResult {
+    difference_in_local_frame(subj_ccw, origin, |[ox, oy]| {
+        let mut rings = Vec::with_capacity(clips.len());
+        for clip in clips.iter().filter(|c| ring_is_finite(c)) {
+            let local: Vec<[f64; 2]> = clip.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
+            push_even_odd_material(local, &mut rings);
+        }
+        rings
+    })
+}
+
+/// Append rings whose `NonZero` region is the even-odd region of `ring`, each point winding
+/// at most once.
+fn push_even_odd_material(mut ring: Vec<[f64; 2]>, out: &mut Vec<Vec<[f64; 2]>>) {
+    if ring.len() <= FILL_RULE_EXACT_SCAN_MAX_EDGES && !ring_self_touches(&ring) {
+        if contour_signed_area(&ring) < 0.0 {
+            ring.reverse();
+        }
+        out.push(ring);
+        return;
+    }
+    // `i32` in the caller's local frame: see `polygon_difference_components`.
+    let mut overlay = FloatOverlay::<[f64; 2], i32>::new_empty(
+        polygon_output_options(),
+        SINGLE_THREAD_OVERLAY_SOLVER,
+        0,
+    );
+    let subj = vec![ring];
+    overlay.reinit_with_subj(&subj);
+    for shape in overlay.overlay(OverlayRule::Subject, FillRule::EvenOdd) {
+        for (k, mut contour) in shape.into_iter().enumerate() {
+            if contour.len() < 3 {
+                continue;
+            }
+            // Shells wind +1 and holes -1 regardless of the solver's output direction.
+            if (k == 0) == (contour_signed_area(&contour) < 0.0) {
+                contour.reverse();
+            }
+            out.push(contour);
+        }
+    }
+}
+
+fn difference_in_local_frame(
+    subj_ccw: &[[f64; 2]],
+    origin: [f64; 2],
+    local_clips: impl FnOnce([f64; 2]) -> Vec<Vec<[f64; 2]>>,
+) -> BooleanPolygonsResult {
     if !origin[0].is_finite() || !origin[1].is_finite() || !ring_is_finite(subj_ccw) {
         return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
@@ -170,17 +248,7 @@ pub fn polygon_difference_components(
         return BooleanPolygonsResult { polygons: Vec::new(), area: 0., perimeter: 0. };
     }
 
-    let raw_clips: Vec<Vec<[f64; 2]>> = clips
-        .iter()
-        .filter(|c| ring_is_finite(c))
-        .map(|c| {
-            let mut v: Vec<[f64; 2]> = c.iter().map(|p| [p[0] - ox, p[1] - oy]).collect();
-            if contour_signed_area(&v) < 0.0 {
-                v.reverse();
-            }
-            v
-        })
-        .collect();
+    let raw_clips = local_clips(origin);
     if raw_clips.is_empty() {
         let world_subj: Vec<[f64; 2]> = subj_local
             .into_iter()
@@ -932,6 +1000,41 @@ mod tests {
         let nz_rev = resolve_fill_rule_rings(vec![a, b_cw], PathFillRule::NonZero);
         assert!((parity_area(&nz_rev) - 15552.0).abs() < 1e-6);
         assert!(!parity_hit(&nz_rev, [144.0, 90.0]));
+    }
+
+    #[test]
+    fn even_odd_clips_leave_a_pentagram_core_open() {
+        // One-ring pentagram: winding 2 in the core, which an even-odd painter leaves empty.
+        let star: Vec<[f64; 2]> = (0..5)
+            .map(|k| {
+                let t = std::f64::consts::FRAC_PI_2 + (k as f64) * 4.0 * std::f64::consts::PI / 5.0;
+                [100.0 * t.cos(), 100.0 * t.sin()]
+            })
+            .collect();
+        let core = rect_ccw(-10.0, -10.0, 20.0, 20.0);
+        let star_ref: &[[f64; 2]] = &star;
+        assert!(
+            polygon_difference_components(&core, &[star_ref], [0.0, 0.0]).polygons.is_empty(),
+            "NonZero difference treats the core as removed"
+        );
+        let open = polygon_difference_even_odd_clips(&core, &[star_ref], [0.0, 0.0]);
+        assert!((open.area - 400.0).abs() < 1e-3, "core stays: {open:?}");
+        let mut reversed = star.clone();
+        reversed.reverse();
+        let open_cw = polygon_difference_even_odd_clips(&core, &[&reversed], [-10.0, -10.0]);
+        assert!((open_cw.area - 400.0).abs() < 1e-3, "orientation-free: {open_cw:?}");
+
+        // An arm has winding 1 and is removed; a second clip over the core closes it.
+        let arm = rect_ccw(-2.0, 78.0, 4.0, 4.0);
+        let hidden = polygon_difference_even_odd_clips(&arm, &[star_ref], [0.0, 0.0]);
+        assert!(hidden.polygons.is_empty(), "{hidden:?}");
+        let patch = rect_cw(-20.0, -20.0, 40.0, 40.0);
+        let both = polygon_difference_even_odd_clips(&core, &[star_ref, &patch], [0.0, 0.0]);
+        assert!(both.polygons.is_empty(), "{both:?}");
+        // The patch alone leaves the parts of a wider subject outside both clips.
+        let wide = rect_ccw(-30.0, -5.0, 60.0, 10.0);
+        let partial = polygon_difference_even_odd_clips(&wide, &[&patch], [0.0, 0.0]);
+        assert!((partial.area - 200.0).abs() < 1e-3, "{partial:?}");
     }
 
     #[test]

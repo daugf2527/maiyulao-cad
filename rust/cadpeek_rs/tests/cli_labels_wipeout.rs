@@ -192,3 +192,50 @@ fn a_seam_between_masks_keeps_the_label() {
         }
     }
 }
+
+fn star_mask(cx: f64, cy: f64, r: f64) -> EntityType {
+    let ring: Vec<Vector2> = (0..5)
+        .map(|k| {
+            let t = std::f64::consts::FRAC_PI_2 + f64::from(k) * 4. * std::f64::consts::PI / 5.;
+            Vector2::new(cx + r * t.cos(), cy + r * t.sin())
+        })
+        .collect();
+    EntityType::Wipeout(Wipeout::polygonal(&ring, 0.))
+}
+
+#[test]
+fn a_label_in_an_even_odd_wipeout_core_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("star.dxf");
+    let output = dir.path().join("labels.json");
+    // Every renderer fills WIPEOUT masks under the even-odd rule, so the winding-2
+    // core of a one-ring pentagram is painted empty and the label there stays visible.
+    for (patched, expected) in [(false, 1), (true, 0)] {
+        let mut doc = CadDocument::new();
+        let note = Text::with_value("OLD", Vector3::ZERO).with_height(2.);
+        doc.add_entity(EntityType::Text(note)).unwrap();
+        doc.add_entity(star_mask(2., 1., 40.)).unwrap();
+        if patched {
+            doc.add_entity(rect_mask(-8., -8., 12., 10.)).unwrap();
+        }
+        DxfWriter::new(&doc).write_to_file(&input).unwrap();
+        let result = export_labels_json(&SvgLabelOpts {
+            path: input.to_str().unwrap(),
+            out_json_path: output.to_str().unwrap(),
+            layout: "Model",
+            auto_rotate: false,
+            bbox_override: Some((-50., -50., 50., 50.)),
+            rendered_width: 1000,
+            rendered_height: 1000,
+            rendered_bbox: [-50., -50., 50., 50.],
+            layers: None,
+            font_path: None,
+            shx_dir: None,
+        })
+        .unwrap();
+        assert_eq!(result.labels.len(), expected, "patched={patched}");
+        if expected == 1 {
+            assert_eq!(result.labels[0].text, "OLD");
+        }
+    }
+}
