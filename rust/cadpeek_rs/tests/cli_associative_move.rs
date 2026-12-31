@@ -6,6 +6,9 @@ use acadrust::{
 };
 use serde_json::{json, Value};
 use std::path::Path;
+
+pub mod support;
+
 fn edit(source: &Path, out: &Path, ops: Value) -> Result<Value, String> {
     let version = _rust_core::scene_ir::drawing_snapshot_version(source).unwrap();
     _rust_core::drawing::edit(
@@ -348,3 +351,30 @@ mod curve_partition;
 
 #[path = "assoc_cases/elevated_move.rs"]
 mod elevated_move;
+
+#[test]
+fn a_dependency_report_stops_after_4096_links() {
+    let ws = support::hermetic_tempdir();
+    let path = ws.path().join("links.dxf");
+    let query = |links: u32| {
+        let reactors: String = (0..links).map(|i| format!("330\n{:X}\n", 0x1000 + i)).collect();
+        let dxf = format!(
+            "0\nSECTION\n2\nENTITIES\n0\nLINE\n5\nA0\n102\n{{ACAD_REACTORS\n{reactors}102\n}}\n\
+             8\n0\n10\n0\n20\n0\n11\n5\n21\n5\n0\nENDSEC\n0\nEOF\n"
+        );
+        std::fs::write(&path, dxf).unwrap();
+        let out = support::hermetic_cmd()
+            .args(["query", support::path_str(&path), "--dependencies", "A0", "--json"])
+            .output()
+            .unwrap();
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), body)
+    };
+    let (code, body) = query(4096);
+    assert_eq!(code, Some(0), "{body}");
+    assert_eq!(body["outgoing"].as_array().unwrap().len(), 4096);
+    let (code, body) = query(4097);
+    assert_eq!(code, Some(2), "{body}");
+    assert_eq!(body["error_code"], "INVALID_ARGS");
+    assert_eq!(body["message"], "InvalidArgs: dependency report exceeds 4096 links");
+}

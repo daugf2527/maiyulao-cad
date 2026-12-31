@@ -276,6 +276,16 @@ impl DocDecodeCtx {
         decoded
     }
 
+    /// GDT font runs have already been expanded. Decode the remaining cell
+    /// text using the drawing's code page and the GD&T diameter glyph.
+    pub(crate) fn decode_gdt_cell(&self, raw: &str) -> String {
+        let (text, undecodable) = decode_text_codes(raw, &self.code_page_name, self.legacy_encoding, '⌀');
+        if undecodable > 0 {
+            self.undecodable_percent_codes.fetch_add(undecodable, Ordering::Relaxed);
+        }
+        text
+    }
+
     /// Decode & strip AutoCAD MTEXT formatting with lossless pre-adaptation around `acadrust-0.6.9`
     /// edge cases (`\t`, `\C1;2400`, empty-denominator `\S+0.05;`, `\O/\o/\K/\k`, `\M+1..5`).
     pub fn strip_mtext(&self, raw: &str, font_name: &str) -> String {
@@ -507,10 +517,19 @@ pub fn decode_cad_text_with_registry(
         return (String::new(), 0, false);
     }
     let (s, rebar_inferred) = apply_private_pua_decoder(raw, font_name, shx_registry);
-    let (after_pct, undecodable) = crate::decode_dxf_percent_codepoints_cp(&s, code_page);
+    let (text, undecodable) = decode_text_codes(&s, code_page, legacy_encoding, 'Ø');
+    (text, undecodable, rebar_inferred)
+}
+
+fn decode_text_codes(
+    s: &str,
+    code_page: &str,
+    legacy_encoding: LegacyEncoding,
+    diameter: char,
+) -> (String, usize) {
+    let (after_pct, undecodable) = crate::text_decode::decode_percent_with_diameter(s, code_page, diameter);
     let after_esc = decode_mif_and_unicode_escapes(&after_pct, legacy_encoding);
-    let cleaned = crate::strip_control_chars_c0_c1(after_esc);
-    (cleaned, undecodable, rebar_inferred)
+    (crate::strip_control_chars_c0_c1(after_esc), undecodable)
 }
 
 /// Visible content of a decoded single-line `TEXT` value, or `None` when it draws nothing.

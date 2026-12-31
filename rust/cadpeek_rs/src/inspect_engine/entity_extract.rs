@@ -172,7 +172,7 @@ pub(crate) fn extract_attrib_entity(
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) {
-    if att.flags.invisible || att.common.invisible {
+    if !cad_kernel::attrib_display_visible(att, ctx.doc.header.attribute_visibility) {
         return;
     }
     let sfont = ctx.primary_decode_font(&att.text_style);
