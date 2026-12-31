@@ -1586,6 +1586,7 @@ pub(super) fn try_materialize_from_snapshot(
                     is_dynamic_block: src.is_dynamic_block,
                     layer: src.layer.clone(),
                     space: vp_space.to_string(),
+                    attrib_entries: Arc::clone(&src.attrib_entries),
                 })
             })
             .clone();
@@ -1603,7 +1604,6 @@ pub(super) fn try_materialize_from_snapshot(
             minsert_col: blk.minsert_col,
             bbox: shifted_bb,
             attribs: Arc::clone(&blk.attribs),
-            attrib_entries: Arc::clone(&blk.attrib_entries),
         });
     }
     for sample in &snap.dim_samples {
@@ -1664,7 +1664,6 @@ pub fn map_member_box_to_anchor(
 struct ActiveInsertFrame {
     definition: Arc<InsertFields>,
     attribs_map: Arc<BTreeMap<String, String>>,
-    attrib_entries: Arc<[cad_kernel::AttribEntry]>,
     block_path: Arc<[String]>,
     referenced_document_id: Option<usize>,
     overall_bb: Option<[f64; 4]>,
@@ -1939,6 +1938,7 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             is_dynamic_block,
             layer: eff_layer.to_string(),
             space: visit.space.to_string(),
+            attrib_entries,
         });
         let next_block_path: Arc<[String]> = self
             .current_block_path()
@@ -1949,7 +1949,6 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         self.insert_frames.push(ActiveInsertFrame {
             definition,
             attribs_map,
-            attrib_entries,
             block_path: next_block_path,
             referenced_document_id,
             overall_bb: None,
@@ -2057,7 +2056,6 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                 minsert_col: visit.cell.col,
                 bbox: final_bb,
                 attribs: Arc::clone(&ins_frame.attribs_map),
-                attrib_entries: Arc::clone(&ins_frame.attrib_entries),
             });
         }
         self.ctx.insert_handle_stack = cell_frame.prev_insert_handle_stack;

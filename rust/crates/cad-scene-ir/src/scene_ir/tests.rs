@@ -606,6 +606,15 @@ fn test_minsert_3x4_instances_and_attribs() {
 }
 
 fn insert_with_attribs(doc: &mut CadDocument, block: &str, attribs: &[(&str, &str)]) {
+    minsert_with_attribs(doc, block, attribs, |_| {});
+}
+
+fn minsert_with_attribs(
+    doc: &mut CadDocument,
+    block: &str,
+    attribs: &[(&str, &str)],
+    grid: impl FnOnce(&mut Insert),
+) {
     let mut br = BlockRecord::new(block);
     let br_h = doc.allocate_handle();
     br.handle = br_h;
@@ -622,6 +631,7 @@ fn insert_with_attribs(doc: &mut CadDocument, block: &str, attribs: &[(&str, &st
         att.value = value.to_string();
         ins.attributes.push(att);
     }
+    grid(&mut ins);
     doc.add_entity(EntityType::Insert(ins)).unwrap();
 }
 
@@ -680,6 +690,49 @@ fn distinct_attrib_tags_stay_a_plain_map_without_entries_or_degradation() {
     assert!(!page.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
     let wire = serde_json::to_value(&page).unwrap();
     assert!(wire["instances"][0].get("attrib_entries").is_none());
+}
+
+/// #1360: the full ATTRIB list belongs to the INSERT, so every MINSERT cell shares one copy and
+/// the scene estimate charges it once. A per-cell copy or pointer grows each row and pushes large
+/// arrays over the working-set budget (`test_sparse_layout_retains_intersections_and_layer_jobs`).
+#[test]
+fn repeated_attrib_tags_are_shared_by_every_minsert_cell_and_charged_once() {
+    let repeated = [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "A")];
+    let distinct = [("NAME", "ALICE"), ("NAMX", "BOB"), ("REV", "A")];
+    let scene_for = |attribs: &[(&str, &str)], array: bool| {
+        let mut doc = CadDocument::new();
+        minsert_with_attribs(&mut doc, "REVTB", attribs, |ins| {
+            if array {
+                ins.row_count = 3;
+                ins.column_count = 4;
+                ins.row_spacing = 5.0;
+                ins.column_spacing = 10.0;
+            }
+        });
+        build_normalized_scene(&doc, "Model", &[]).unwrap()
+    };
+    let grid = scene_for(&repeated, true);
+    assert_eq!(grid.block_instances.len(), 12);
+    let first = &grid.block_instances[0];
+    for cell in &grid.block_instances {
+        assert!(cell.has_duplicate_attrib_tags());
+        assert!(std::sync::Arc::ptr_eq(&cell.definition, &first.definition));
+        let got: Vec<_> = cell.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+        assert_eq!(got, repeated);
+    }
+    let page = list_block_instances_in_scene(&grid, None, None, None, 0);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(12)"), "{:?}", page.degraded_reasons);
+    let wire = serde_json::to_value(&page).unwrap();
+    for inst in wire["instances"].as_array().unwrap() {
+        assert_eq!(inst["attrib_entries"].as_array().map(Vec::len), Some(repeated.len()));
+    }
+    let plain = scene_for(&distinct, true);
+    assert!(plain.block_instances.iter().all(|cell| !cell.has_duplicate_attrib_tags()));
+    let cost = |a: &NormalizedScene, b: &NormalizedScene| {
+        estimate_scene_bytes(a) as i128 - estimate_scene_bytes(b) as i128
+    };
+    // The same INSERT costs the same extra bytes as one cell or as twelve.
+    assert_eq!(cost(&grid, &plain), cost(&scene_for(&repeated, false), &scene_for(&distinct, false)));
 }
 
 #[test]
