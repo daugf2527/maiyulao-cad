@@ -266,7 +266,7 @@ fn reference_points(e: &EntityType, world: Transform) -> (Vec<[f64; 2]>, &'stati
         EntityType::Polyline2D(p) => {
             let m = Matrix3::arbitrary_axis(cad_kernel::normalize_ocs_normal(p.normal));
             (
-                p.vertices
+                cad_kernel::entity_geom::polyline::polyline2d_curve(p)
                     .iter()
                     .map(|v| xy(m * Vector3::new(v.location.x, v.location.y, p.elevation)))
                     .collect(),
@@ -274,7 +274,7 @@ fn reference_points(e: &EntityType, world: Transform) -> (Vec<[f64; 2]>, &'stati
             )
         }
         EntityType::Polyline3D(p) => (
-            p.vertices.iter().map(|v| xy(v.position)).collect(),
+            cad_kernel::entity_geom::polyline::polyline3d_curve(p).iter().map(|v| xy(v.position)).collect(),
             "points",
         ),
         _ => (Vec::new(), "identity"),
