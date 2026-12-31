@@ -102,30 +102,55 @@ pub(super) fn has_nts_cue(s: &str) -> bool {
     })
 }
 
-/// Read both integer sides without consuming separators between adjacent scale labels.
-/// A decimal fragment or a component of a chained ratio must not become a standalone vote.
-pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = (&str, &str)> {
-    s.match_indices([':', '\u{ff1a}']).filter_map(move |(at, colon)| {
+/// ASCII `scale` label on a printed-scale line. The keyword must start a word and not run
+/// into further letters, so `GRAYSCALE 20:1`, `UPSCALE 2:1` or `SCALED` are not tags while
+/// `SCALE:1:50` and `SCALE1:100` are. The CJK label lives with the caller's lexicon.
+pub(super) fn has_scale_tag(s: &str) -> bool {
+    s.char_indices().any(|(i, _)| {
+        !s[..i].chars().next_back().is_some_and(is_word)
+            && keyword_end(s, i, "scale")
+                .is_some_and(|e| !char_at(s, e).is_some_and(|c| c.is_alphabetic() || c == '_'))
+    })
+}
+
+/// One `a:b` candidate: the integer digit runs on both sides of a colon. `fragment` marks a
+/// candidate that must not vote on its own: a side longer than five digits, a decimal
+/// (`2.5:1`, `1:100.5`), a fraction (`1/2:1`, `1:2/3`), a signed number, or one component of
+/// a chained ratio (`20:1:50`). Adjacent labels never share a separator.
+pub(super) struct PrintedRatio<'a> {
+    pub left: &'a str,
+    pub right: &'a str,
+    pub fragment: bool,
+}
+
+pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> {
+    const COLONS: [char; 2] = [':', '\u{ff1a}'];
+    const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
+    s.match_indices(COLONS).filter_map(move |(at, colon)| {
         let left = s[..at].trim_end();
         let right = s[at + colon.len()..].trim_start();
         let before = left.trim_end_matches(|c: char| c.is_ascii_digit());
         let after = right.trim_start_matches(|c: char| c.is_ascii_digit());
         let numerator = &left[before.len()..];
         let denominator = &right[..right.len() - after.len()];
-        if !(1..=5).contains(&numerator.len()) || !(1..=5).contains(&denominator.len()) {
+        if numerator.is_empty() || denominator.is_empty() {
             return None;
         }
-        let preceding = before.trim_end();
-        let chained = preceding.strip_suffix([':', '\u{ff1a}'])
-            .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit));
-        if chained || after.trim_start().starts_with([':', '\u{ff1a}'])
+        let chained = before
+            .trim_end()
+            .strip_suffix(COLONS)
+            .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit))
+            || after.trim_start().starts_with(COLONS);
+        let fragment = numerator.len() > 5
+            || denominator.len() > 5
+            || chained
             || before.ends_with(['.', '-', '+'])
+            || before.ends_with(SLASHES)
+            || after.starts_with(SLASHES)
             || after.strip_prefix('.').is_some_and(|suffix| suffix.starts_with(is_digit))
-            || before.ends_with(is_digit) || after.starts_with(is_digit)
-        {
-            return None;
-        }
-        Some((numerator, denominator))
+            || before.ends_with(is_digit)
+            || after.starts_with(is_digit);
+        Some(PrintedRatio { left: numerator, right: denominator, fragment })
     })
 }
 

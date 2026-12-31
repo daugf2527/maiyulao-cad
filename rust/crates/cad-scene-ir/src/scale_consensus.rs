@@ -184,19 +184,34 @@ fn parse_nts_cue(raw: &str) -> bool {
 }
 
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
-    extract_ratio_votes(raw, false, out);
+    let _ = extract_ratio_votes(raw, false, out);
 }
 
-fn extract_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<f64>) {
-    for (left, right) in scale_lex::printed_ratios(raw) {
-        let (value, enlargement) = match (left, right) {
-            ("1", denominator) => (denominator, false),
-            (numerator, "1") if allow_enlargement => (numerator, true),
-            _ => continue,
+/// Pushes every printed-scale vote of `raw` into `out`. Returns `true` when `raw` also states a
+/// `1:N` / `N:1` ratio that cannot vote: a fragment (`1/2:1`, `2.5:1`, `20:1:50`) or a value
+/// off the preferred list (`1:37`, `3:1`). On a scale-tagged line that is an explicit
+/// conflicting statement, so the caller must not calibrate the sheet from the other votes.
+fn extract_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<f64>) -> bool {
+    let mut unresolved = false;
+    for r in scale_lex::printed_ratios(raw) {
+        if r.left != "1" && r.right != "1" {
+            continue;
+        }
+        let preferred = |side: &str| {
+            side.parse::<f64>().ok().filter(|n| PREFERRED_SCALE_DENOMS.contains(n))
         };
-        let Ok(n) = value.parse::<f64>() else { continue };
-        if PREFERRED_SCALE_DENOMS.contains(&n) {
-            out.push(if enlargement { n.recip() } else { n });
+        let vote = if r.fragment {
+            None
+        } else if r.left == "1" {
+            preferred(r.right)
+        } else if allow_enlargement {
+            preferred(r.left).map(f64::recip)
+        } else {
+            continue;
+        };
+        match vote {
+            Some(v) => out.push(v),
+            None => unresolved = true,
         }
     }
 
@@ -229,6 +244,7 @@ fn extract_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<f64>) {
             }
         }
     }
+    unresolved
 }
 
 fn bbox_intersects_filter(bbox: [f64; 4], filter: [f64; 4]) -> bool {
@@ -1118,6 +1134,7 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
     let mut unit_tokens: Vec<StandaloneUnitToken> = Vec::new();
     let mut tagged_ratios: Vec<f64> = Vec::new();
     let mut untagged_ratios: Vec<f64> = Vec::new();
+    let mut tagged_unresolved = false;
 
     for t in texts {
         let s = t.text.trim();
@@ -1142,8 +1159,8 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
                 cy: t.cy_mm,
             });
         }
-        if s.to_ascii_lowercase().contains("scale") || s.contains("比例") {
-            extract_ratio_votes(s, true, &mut tagged_ratios);
+        if scale_lex::has_scale_tag(s) || s.contains("比例") {
+            tagged_unresolved |= extract_ratio_votes(s, true, &mut tagged_ratios);
         } else {
             extract_printed_scale_ratios(s, &mut untagged_ratios);
         }
@@ -1191,17 +1208,24 @@ pub fn resolve_pdf_paper_scale(texts: &[PdfScaleText<'_>]) -> PdfScaleResolution
         }
     };
     // Never let the slope filter remove one side of an explicit conflict. In particular
-    // 1:100 + 1:5 and 20:1 + an imperial 1:48 sheet must not scale the whole page.
-    let ratio = if tagged_ratios.is_empty() {
-        untagged_ratios.retain(|&r| r > 5.0);
+    // 1:100 + 1:5 and 20:1 + an imperial 1:48 sheet must not scale the whole page, and neither
+    // may a tagged ratio that cannot vote (`SCALE 1:37`, `SCALE 1/2:1`) be outvoted silently.
+    untagged_ratios.retain(|&r| r > 5.0);
+    let multi_scale = PdfScaleResolution {
+        ratio: None,
+        is_nts: false,
+        source: "multi_scale_pdf_uncalibrated",
+    };
+    let ratio = if tagged_unresolved {
+        if !tagged_ratios.is_empty() || !untagged_ratios.is_empty() {
+            return multi_scale;
+        }
+        None
+    } else if tagged_ratios.is_empty() {
         pick_consensus(&untagged_ratios)
     } else {
         let Some(agreed) = pick_consensus(&tagged_ratios) else {
-            return PdfScaleResolution {
-                ratio: None,
-                is_nts: false,
-                source: "multi_scale_pdf_uncalibrated",
-            };
+            return multi_scale;
         };
         Some(agreed)
     };
@@ -1648,6 +1672,49 @@ mod tests {
         assert_eq!(resolve_pdf_paper_scale(&slope_texts).ratio, None);
         let tagged_1to1 = [PdfScaleText { text: "SCALE 1:1", cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 }];
         assert_eq!(resolve_pdf_paper_scale(&tagged_1to1).ratio, Some(1.0));
+    }
+
+    #[test]
+    fn pdf_scale_tag_needs_word_boundary_and_unvotable_tagged_ratios_conflict() {
+        let resolve = |lines: &[&str]| {
+            let texts: Vec<PdfScaleText<'_>> = lines
+                .iter()
+                .map(|&text| PdfScaleText { text, cx_mm: 50.0, cy_mm: 50.0, height_mm: 2.5 })
+                .collect();
+            let r = resolve_pdf_paper_scale(&texts);
+            (r.ratio, r.source)
+        };
+        let multi = (None, "multi_scale_pdf_uncalibrated");
+        let none = (None, "uncalibrated");
+        // Tag keyword: a whole word, case-insensitive, may run straight into digits or a colon.
+        assert!(scale_lex::has_scale_tag("Scale: 1:50"));
+        assert!(scale_lex::has_scale_tag("SCALE1:100"));
+        for text in ["GRAYSCALE 20:1", "UPSCALE 2:1", "SCALED 2:1", "SCALES_A 2:1", "GREYSCALE"] {
+            assert!(!scale_lex::has_scale_tag(text), "{text}");
+            assert_eq!(resolve(&[text]), none, "{text}");
+        }
+        // Words that only contain `scale` keep bare 1:N text on the untagged path.
+        assert_eq!(resolve(&["GRAYSCALE 20:1", "1:100"]), (Some(100.0), "printed_scale"));
+        // Fraction / decimal / chained fragments never vote, and on a tagged line they block
+        // calibration from any other vote instead of being skipped.
+        for text in ["SCALE 1/2:1", "SCALE 1:2/3", "SCALE 2.5:1", "SCALE 20:1:50", "SCALE 1:37"] {
+            assert_eq!(resolve(&[text]), none, "{text}");
+            assert_eq!(resolve(&[text, "1:100"]), multi, "{text} + untagged 1:100");
+            assert_eq!(resolve(&[text, "SCALE 1:100"]), multi, "{text} + SCALE 1:100");
+        }
+        assert_eq!(resolve(&["SCALE 1:100 1/2:1"]), multi);
+        assert_eq!(resolve(&["SCALE 1:100", "SCALE 3:1"]), multi);
+        assert_eq!(resolve(&["SCALE 1:50, 1:100"]), multi);
+        // Legitimate tagged scales still calibrate.
+        assert_eq!(resolve(&["SCALE1:100"]), (Some(100.0), "printed_scale"));
+        assert_eq!(resolve(&["SCALE:1:50"]), (Some(50.0), "printed_scale"));
+        assert_eq!(resolve(&["比例 1：100"]), (Some(100.0), "printed_scale"));
+        assert_eq!(resolve(&["图纸比例 5:1"]), (Some(0.2), "printed_scale"));
+        assert_eq!(resolve(&["SCALE 1:50 @ A1 12:30"]), (Some(50.0), "printed_scale"));
+        // DWG/DXF bare-ratio extraction ignores the same fragments.
+        let mut ratios = Vec::new();
+        extract_printed_scale_ratios("1:100 1/2:1 1:2/3 GRAYSCALE 20:1", &mut ratios);
+        assert_eq!(ratios, vec![100.0]);
     }
 
     #[test]

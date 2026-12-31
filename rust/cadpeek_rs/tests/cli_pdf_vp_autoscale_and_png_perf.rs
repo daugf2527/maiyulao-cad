@@ -95,6 +95,15 @@ fn printed_scale_respects_enlargements_and_conflicting_votes_on_reopened_geometr
         ("SCALE 1:100.5", None, "uncalibrated"),
         ("SCALE 1:100.", Some(100.0), "printed_scale"),
         ("SCALE 20:1:50", None, "uncalibrated"),
+        // `scale` inside another word is not a tag, so N:1 there never enlarges the sheet.
+        ("GRAYSCALE 20:1", None, "uncalibrated"),
+        ("UPSCALE 2:1", None, "uncalibrated"),
+        ("SCALE1:100", Some(100.0), "printed_scale"),
+        // Fraction fragments and off-list tagged ratios are explicit conflicts, not skipped.
+        ("SCALE 1/2:1", None, "uncalibrated"),
+        ("SCALE 1:100 1/2:1", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100 SCALE 1:37", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100 SCALE 3:1", None, "multi_scale_pdf_uncalibrated"),
     ].into_iter().enumerate() {
         write_synthetic_vp_pdf(&td.path().join(format!("{i}.pdf")), "", label);
         let out = eval_js(td.path(), &format!(r#"
