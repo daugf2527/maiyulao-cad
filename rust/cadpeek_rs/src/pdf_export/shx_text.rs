@@ -162,7 +162,7 @@ pub(super) struct ShxPdfCtx<'a> {
     /// Applies to painted strokes and fallback spans. Keep the search overlay invisible.
     pub opacity: NormalizedF32,
     /// Text outside its own clip chain is skipped whole, invisible overlay included (#1426).
-    pub text_clip: &'a crate::render::ClipChainCuller<'a>,
+    pub text_clip: &'a crate::render::ClipChainCuller<'a, PdfViewport>,
     pub clip_id: Option<u32>,
 }
 

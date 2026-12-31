@@ -1340,41 +1340,73 @@ pub(crate) fn intersect_polygon_rect_f64(
     clip_polygon_with_margin_f64(ring, rect, 0.0)
 }
 
+/// An output space text is culled in: the world-to-output projection together with the
+/// smallest clipped extent, in that space's own unit, still counted as visible. The unit
+/// belongs to the space (raster pixels, PDF points), never to the shared culler (#1426).
+pub(crate) trait ClipSpace {
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64);
+    fn min_visible_extent(&self) -> f64;
+}
+
+impl<S: ClipSpace + ?Sized> ClipSpace for &S {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        (**self).project(wx, wy)
+    }
+
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        (**self).min_visible_extent()
+    }
+}
+
+impl ClipSpace for Viewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.to_px_f64(wx, wy)
+    }
+
+    /// Half a raster pixel: a sliver thinner than that lights no pixel (`--labels-json` rule).
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
 /// Positive polygons of each primitive's clip chain, projected once into one output space.
 /// Normalization culls paper viewports with a deliberately loose box, so model text beyond a
 /// viewport edge still arrives carrying that viewport's clip. `--labels-json`, SVG, PDF and the
 /// web binary all ask this one question, and text entirely outside its clip is never written,
 /// rather than kept hidden but searchable (#1426). It stays a conservative box test, not a glyph
-/// coverage test: partly visible text is kept and the clip itself trims it.
-pub(crate) struct ClipChainCuller<'a> {
+/// coverage test: partly visible text is kept and the clip itself trims it. The culler owns its
+/// space, so the cached polygons can never be projected by one mapping and queried by another.
+pub(crate) struct ClipChainCuller<'a, S: ClipSpace> {
+    space: S,
     regions: &'a [crate::rich_ir::ClipRegion],
     projected: Vec<std::cell::OnceCell<Vec<(f64, f64)>>>,
 }
 
-impl<'a> ClipChainCuller<'a> {
-    pub(crate) fn new(regions: &'a [crate::rich_ir::ClipRegion]) -> Self {
+impl<'a, S: ClipSpace> ClipChainCuller<'a, S> {
+    pub(crate) fn new(space: S, regions: &'a [crate::rich_ir::ClipRegion]) -> Self {
         Self {
+            space,
             regions,
             projected: (0..regions.len()).map(|_| std::cell::OnceCell::new()).collect(),
         }
     }
 
-    /// Intersect `bbox` with each positive clip polygon, not with its outer bounds: concave
-    /// viewport cutouts would otherwise keep invisible text. `project` maps world points into
-    /// the space of `bbox`, and must be the same mapping for every call on one culler.
-    pub(crate) fn clipped_bounds(
-        &self,
-        mut bbox: [f64; 4],
-        clip_id: Option<u32>,
-        project: impl Fn(f64, f64) -> (f64, f64),
-    ) -> Option<[f64; 4]> {
+    /// Intersect `bbox` (in the culler's output space) with each positive clip polygon, not
+    /// with its outer bounds: concave viewport cutouts would otherwise keep invisible text.
+    pub(crate) fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
+        let min_extent = self.space.min_visible_extent();
         for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
             let reg = &self.regions[id as usize];
             if reg.inverted || reg.polygon_world.len() < 3 {
                 continue;
             }
-            let polygon = self.projected[id as usize]
-                .get_or_init(|| reg.polygon_world.iter().map(|p| project(p[0], p[1])).collect());
+            let polygon = self.projected[id as usize].get_or_init(|| {
+                reg.polygon_world.iter().map(|p| self.space.project(p[0], p[1])).collect()
+            });
             let intersection = intersect_polygon_rect_f64(polygon, bbox);
             if intersection.len() < 3 {
                 return None;
@@ -1383,7 +1415,7 @@ impl<'a> ClipChainCuller<'a> {
                 [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
                 |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
             );
-            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
+            if bbox[2] - bbox[0] < min_extent || bbox[3] - bbox[1] < min_extent {
                 return None;
             }
         }
@@ -1392,14 +1424,9 @@ impl<'a> ClipChainCuller<'a> {
 
     /// Whether conservative text run bounds, already limited to the page, reach the
     /// visible part of their clip chain.
-    pub(crate) fn keeps_run(
-        &self,
-        run: tiny_skia::Rect,
-        clip_id: Option<u32>,
-        project: impl Fn(f64, f64) -> (f64, f64),
-    ) -> bool {
+    pub(crate) fn keeps_run(&self, run: tiny_skia::Rect, clip_id: Option<u32>) -> bool {
         let bbox = [run.left(), run.top(), run.right(), run.bottom()].map(f64::from);
-        self.clipped_bounds(bbox, clip_id, project).is_some()
+        self.clipped_bounds(bbox, clip_id).is_some()
     }
 }
 
@@ -5649,49 +5676,87 @@ mod tests {
         tiny_skia::Rect::from_ltrb(l, t, r, b).expect("valid run")
     }
 
+    /// A test output space: world points scaled by `scale`, slivers measured in its own unit.
+    #[derive(Clone, Copy)]
+    struct ScaledSpace {
+        scale: f64,
+        min_extent: f64,
+    }
+
+    impl ClipSpace for ScaledSpace {
+        fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+            (self.scale * wx, self.scale * wy)
+        }
+
+        fn min_visible_extent(&self) -> f64 {
+            self.min_extent
+        }
+    }
+
+    const SAME: ScaledSpace = ScaledSpace { scale: 1., min_extent: 0.5 };
+
     #[test]
     fn clip_chain_culler_drops_text_only_when_it_misses_the_visible_clip() {
-        let same = |x: f64, y: f64| (x, y);
         // An L-shaped viewport: the top-right quarter of its bounding box is cut away.
         let concave = [[0., 0.], [200., 0.], [200., 100.], [100., 100.], [100., 200.], [0., 200.]];
         let regions = [clip(&concave, false, None)];
-        let culler = ClipChainCuller::new(&regions);
-        assert!(culler.keeps_run(run(20., 20., 60., 30.), Some(0), same));
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(20., 20., 60., 30.), Some(0)));
         // Partly visible text is kept for the clip to trim, on a straight edge and at the notch.
-        assert!(culler.keeps_run(run(190., 20., 230., 30.), Some(0), same));
-        assert!(culler.keeps_run(run(80., 150., 130., 160.), Some(0), same));
+        assert!(culler.keeps_run(run(190., 20., 230., 30.), Some(0)));
+        assert!(culler.keeps_run(run(80., 150., 130., 160.), Some(0)));
         // Wholly outside, past an edge or inside the notch of the bounding box (#1426).
-        assert!(!culler.keeps_run(run(230., 20., 280., 30.), Some(0), same));
-        assert!(!culler.keeps_run(run(20., -60., 60., -40.), Some(0), same));
-        assert!(!culler.keeps_run(run(120., 120., 160., 135.), Some(0), same));
+        assert!(!culler.keeps_run(run(230., 20., 280., 30.), Some(0)));
+        assert!(!culler.keeps_run(run(20., -60., 60., -40.), Some(0)));
+        assert!(!culler.keeps_run(run(120., 120., 160., 135.), Some(0)));
         // Unclipped text and an unknown clip id keep the old page-only behavior.
-        assert!(culler.keeps_run(run(230., 20., 280., 30.), None, same));
-        assert!(culler.keeps_run(run(230., 20., 280., 30.), Some(9), same));
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), None));
+        assert!(culler.keeps_run(run(230., 20., 280., 30.), Some(9)));
         assert_eq!(
-            culler.clipped_bounds([190., 20., 230., 30.], Some(0), same),
+            culler.clipped_bounds([190., 20., 230., 30.], Some(0)),
             Some([190., 20., 200., 30.]),
         );
     }
 
     #[test]
     fn clip_chain_culler_follows_the_parent_chain_and_ignores_inverted_holes() {
-        let same = |x: f64, y: f64| (x, y);
         let square = |a: f64, b: f64| [[a, a], [b, a], [b, b], [a, b]];
         let regions = [
             clip(&square(0., 10.), false, None),
             clip(&square(5., 20.), false, Some(0)),
             clip(&square(0., 10.), true, None),
         ];
-        let culler = ClipChainCuller::new(&regions);
-        assert!(culler.keeps_run(run(6., 6., 8., 8.), Some(1), same));
+        let culler = ClipChainCuller::new(SAME, &regions);
+        assert!(culler.keeps_run(run(6., 6., 8., 8.), Some(1)));
         // Inside the nested clip but outside its parent viewport.
-        assert!(!culler.keeps_run(run(12., 12., 15., 15.), Some(1), same));
+        assert!(!culler.keeps_run(run(12., 12., 15., 15.), Some(1)));
         // An inverted XCLIP hole stays a conservative keep; the clip path still hides it.
-        assert!(culler.keeps_run(run(2., 2., 4., 4.), Some(2), same));
+        assert!(culler.keeps_run(run(2., 2., 4., 4.), Some(2)));
         // A projection maps world clips into the run's own output space.
-        let doubled = |x: f64, y: f64| (2. * x, 2. * y);
-        let scaled = ClipChainCuller::new(&regions);
-        assert!(scaled.keeps_run(run(14., 14., 16., 16.), Some(0), doubled));
-        assert!(!scaled.keeps_run(run(24., 24., 30., 30.), Some(0), doubled));
+        let scaled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(scaled.keeps_run(run(14., 14., 16., 16.), Some(0)));
+        assert!(!scaled.keeps_run(run(24., 24., 30., 30.), Some(0)));
+    }
+
+    #[test]
+    fn clip_chain_culler_measures_slivers_in_its_own_space_unit() {
+        // The run overlaps the clip edge at x = 10 by 0.4 world units.
+        let regions = [clip(&[[0., 0.], [10., 0.], [10., 10.], [0., 10.]], false, None)];
+        // A 0.4-unit sliver is below the 0.5 rule of a pixel space but above a finer space's rule.
+        let sliver = run(9.6, 2., 14., 4.);
+        assert!(!ClipChainCuller::new(SAME, &regions).keeps_run(sliver, Some(0)));
+        let fine = ScaledSpace { scale: 1., min_extent: 0.25 };
+        assert!(ClipChainCuller::new(fine, &regions).keeps_run(sliver, Some(0)));
+        // An overlap exactly at the space's threshold is visible; a coarser threshold drops it.
+        let half = run(9.5, 2., 14., 4.);
+        assert!(ClipChainCuller::new(SAME, &regions).keeps_run(half, Some(0)));
+        let coarse = ScaledSpace { scale: 1., min_extent: 0.6 };
+        assert!(!ClipChainCuller::new(coarse, &regions).keeps_run(half, Some(0)));
+        // At 2x the clip edge sits at x = 20 and the overlap is measured after projection.
+        let doubled = ClipChainCuller::new(ScaledSpace { scale: 2., min_extent: 0.5 }, &regions);
+        assert!(doubled.keeps_run(run(19.4, 4., 28., 8.), Some(0)));
+        assert!(!doubled.keeps_run(run(19.6, 4., 28., 8.), Some(0)));
+        // A run wholly past the edge has no clipped bounds in any space.
+        assert_eq!(ClipChainCuller::new(fine, &regions).clipped_bounds([20., 20., 30., 30.], Some(0)), None);
     }
 }

@@ -10,7 +10,7 @@ use crate::render::{
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
@@ -99,28 +99,9 @@ impl SvgViewport {
     }
 }
 
-/// Pixel-space view of [`crate::render::ClipChainCuller`]: `--labels-json`, SVG `<text>` and
-/// the web binary's text records keep or drop text by the same clip polygons (#1426).
-pub(crate) struct LabelClipper<'a> {
-    vp: &'a SvgViewport,
-    chain: crate::render::ClipChainCuller<'a>,
-}
-
-impl<'a> LabelClipper<'a> {
-    pub(crate) fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
-        Self { vp, chain: crate::render::ClipChainCuller::new(regions) }
-    }
-
-    /// The estimated text box narrowed to its clip chain, or `None` when it lies outside.
-    fn clipped_bounds(&self, bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
-        self.chain.clipped_bounds(bbox, clip_id, |x, y| self.vp.to_px_f64(x, y))
-    }
-
-    /// Whether page-limited text run bounds reach the visible part of their clip chain.
-    pub(crate) fn keeps_run(&self, run: tiny_skia::Rect, clip_id: Option<u32>) -> bool {
-        self.chain.keeps_run(run, clip_id, |x, y| self.vp.to_px_f64(x, y))
-    }
-}
+/// Pixel-space [`crate::render::ClipChainCuller`]: `--labels-json` and SVG `<text>` keep or
+/// drop text by the same clip polygons and the same half-pixel sliver rule (#1426).
+type LabelClipper<'a> = crate::render::ClipChainCuller<'a, &'a SvgViewport>;
 
 // ---------------------------------------------------------------------------
 // XML / Formatting Helpers
@@ -556,7 +537,8 @@ impl<'a> LabelMeasurer<'a> {
             ],
             clip_id,
         )?;
-        if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
+        let min_px = crate::render::ClipSpace::min_visible_extent(self.vp);
+        if px1 - px0 < min_px || py1 - py0 < min_px {
             return None;
         }
         let r2 = |v: f64| (v * 100.0).round() / 100.0;

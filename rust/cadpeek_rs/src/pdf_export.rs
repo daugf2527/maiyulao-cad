@@ -216,15 +216,14 @@ impl PdfViewport {
     /// extract it, so text outside is never written (#1426).
     fn keeps_text_run(
         &self,
-        clip: &crate::render::ClipChainCuller<'_>,
+        clip: &crate::render::ClipChainCuller<'_, PdfViewport>,
         run: Option<tiny_skia::Rect>,
         clip_id: Option<u32>,
     ) -> bool {
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.width_pt, self.height_pt) else {
             return false;
         };
-        run.and_then(|r| r.intersect(&page))
-            .is_some_and(|r| clip.keeps_run(r, clip_id, |x, y| self.world_to_pt_f64(x, y)))
+        run.and_then(|r| r.intersect(&page)).is_some_and(|r| clip.keeps_run(r, clip_id))
     }
 
     #[inline]
@@ -344,6 +343,21 @@ enum PdfGraphicKey {
     RepeatedShape(u128),
 }
 
+/// PDF page space: points, y down, from the same mapping that places every primitive.
+impl crate::render::ClipSpace for PdfViewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.world_to_pt_f64(wx, wy)
+    }
+
+    /// Half a default user-space unit (1/144 in, ISO 32000-1 8.3.2.3), the PDF counterpart
+    /// of the raster half-pixel rule, so the text layer and `--labels-json` agree.
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
 struct PdfEmitter<'a, 'b> {
     pens: Option<Vec<((u8, u8, u8), f32)>>,
     ir: &'a RichSceneIR,
@@ -359,7 +373,7 @@ struct PdfEmitter<'a, 'b> {
     pending_links: Vec<(Rect, usize, String)>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
-    text_clip: crate::render::ClipChainCuller<'a>,
+    text_clip: crate::render::ClipChainCuller<'a, PdfViewport>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
     /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
@@ -585,7 +599,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
-            text_clip: crate::render::ClipChainCuller::new(&ir.clips),
+            text_clip: crate::render::ClipChainCuller::new(vp, &ir.clips),
             drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
             clip_run: ClipRun::default(),
         }

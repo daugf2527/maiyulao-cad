@@ -163,3 +163,32 @@ def test_public_sheet_text_layers_match_visible_labels(tmp_path):
         assert expected > 0
         assert svg_text.count(word) == expected, word
         assert pdf_text.count(word) == expected, word
+
+
+def test_pdfshx_overlay_drops_text_outside_viewport_clip(tmp_path):
+    """#1426 on the PDFSHX=2 path: SHX strokes and their invisible search overlay are both
+    skipped for text wholly outside its viewport clip, and kept exactly once when visible."""
+    binary = _cli_binary()
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext (poppler-utils) is required")
+    doc = ezdxf.new("R2010")
+    doc.styles.add("SHXTXT", font="txt.shx")
+    model = doc.modelspace()
+    paper = doc.layout("Layout1")
+    paper.page_setup(size=(400, 400), margins=(0, 0, 0, 0), units="mm")
+    viewport = paper.add_viewport(
+        center=(200, 200), size=(200, 200), view_center_point=(100, 100), view_height=200,
+    )
+    viewport.dxf.status = 2
+    for name, pos in [
+        ("VISIBLE", (20, 130)),
+        ("STRADDLES", (88, 150)),
+        ("EDGEHUG", (196, 20)),
+        ("PASTRIGHT", (230, 100)),
+        ("PASTBELOW", (40, -40)),
+    ]:
+        model.add_text(name, dxfattribs={"insert": pos, "height": 5, "style": "SHXTXT"})
+
+    words = _text_layers(binary, tmp_path, doc, "shx")
+    assert sorted(words["pdf"]) == ["EDGEHUG", "STRADDLES", "VISIBLE"]
+    assert sorted(words["svg"]) == ["EDGEHUG", "STRADDLES", "VISIBLE"]

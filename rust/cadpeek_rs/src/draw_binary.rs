@@ -8,10 +8,11 @@ use std::collections::HashMap;
 
 use crate::render::{
     clamp_wide_stroke_mul, clip_polygon_f64, clip_segment_f64, for_each_clipped_run,
-    resolve_linetype_dash_vector, LinetypeScaleCtx, PixelProjector, TextPlacement, ThemeMode,
+    resolve_linetype_dash_vector, ClipChainCuller, LinetypeScaleCtx, PixelProjector, TextPlacement,
+    ThemeMode, Viewport,
 };
 use crate::rich_ir::{RichFillRule, RichPrimitive, StyleEntry};
-use crate::svg_labels::{prepare_rich_ir_for_svg_opts, LabelClipper, PreparedWebRichIr, SvgExportMemOpts};
+use crate::svg_labels::{prepare_rich_ir_for_svg_opts, PreparedWebRichIr, SvgExportMemOpts};
 use crate::CadError;
 
 const MAGIC: &[u8; 4] = b"CDRW";
@@ -192,7 +193,8 @@ struct DrawEncoder<'a> {
     epoch: u32,
     elements_written: usize,
     text_elements: usize,
-    text_clip: LabelClipper<'a>,
+    /// Same pixel-space culler and sliver rule as SVG `<text>` and `--labels-json` (#1426).
+    text_clip: ClipChainCuller<'a, &'a Viewport>,
 }
 
 impl<'a> DrawEncoder<'a> {
@@ -223,7 +225,7 @@ impl<'a> DrawEncoder<'a> {
             epoch: 0,
             elements_written: 0,
             text_elements: 0,
-            text_clip: LabelClipper::new(&prep.vp, &prep.ir.clips),
+            text_clip: ClipChainCuller::new(&prep.vp, &prep.ir.clips),
         };
         enc.init_ir_clips();
         enc
