@@ -70,6 +70,7 @@ use crate::{
 pub mod query;
 pub mod measure;
 mod measure_bom;
+pub(crate) use measure_bom::PlacementScope;
 
 /// CLI streams borrowed rows directly. MCP needs an owned JSON result for its transport.
 pub trait JsonOutput: Sized {
@@ -890,14 +891,13 @@ pub fn finalize_measure_enrichments(
 
 fn finalize_scoped_measure(
     opts: &MeasureFinalizeOpts<'_>,
-    selection: Option<&measure_bom::PlacementScope<'_>>,
+    selection: Option<&PlacementScope<'_>>,
 ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
     let (cached, _, version) = crate::doc_loader::load_versioned_doc(opts.file, None)?;
     let native = if opts.skip_block_enrichments {
         MeasureNativeEnrichments::default()
     } else if let Some(scope) = selection {
-        let variants = scope.variants(opts.file, &cached, version)?;
-        native_enablers_bridge::measure_with_variants(&cached.doc, opts.region_bbox, variants)
+        scope.native(opts.file, &cached, version)?
     } else {
         native_enablers_bridge::build_measure_native_enrichments(&cached.doc, opts.region_bbox, false)
     };
@@ -3128,20 +3128,6 @@ pub struct MultiLayoutMeasureAggregator {
     pub has_paper: bool,
     pub net_area_acc: Option<f64>,
     pub linear_length_acc: f64,
-}
-
-impl MeasureFinalizeOpts<'_> {
-    pub fn finish(
-        &self,
-        active_layout: Option<&str>,
-        unit_name: Option<&str>,
-        region_bbox: Option<[f64; 4]>,
-        skip_block_enrichments: bool,
-    ) -> Result<(MeasureNativeEnrichments, ContextEnvelope), CadError> {
-        finalize_measure_enrichments(&MeasureFinalizeOpts {
-            active_layout, unit_name, region_bbox, skip_block_enrichments, ..*self
-        })
-    }
 }
 
 pub struct LayoutMeasureRequest<'a> {

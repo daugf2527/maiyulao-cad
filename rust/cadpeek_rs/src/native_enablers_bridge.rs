@@ -229,6 +229,11 @@ pub struct MeasureNativeEnrichments {
     pub dynamic_bom_variants: Option<Vec<DynamicBomVariant>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlapping_block_duplicates_count: Option<usize>,
+    /// Placement-scoped callers only: why the measured scene stopped expanding placements
+    /// (MINSERT cap, block depth, entity budget). Present only then, when the variant counts
+    /// and the duplicate count are lower bounds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dynamic_bom_degraded_reasons: Option<Vec<String>>,
 }
 
 /// Build strongly-typed native enrichments for `measure` (automatically scoping smart block
@@ -242,15 +247,7 @@ pub fn build_measure_native_enrichments(
     if skip_for_lengths {
         return MeasureNativeEnrichments::default();
     }
-    measure_with_variants(doc, region_bbox, group_dynamic_bom_variants(doc))
-}
-
-/// Use the same duplicate detector for layout-scoped and document-wide callers.
-pub(crate) fn measure_with_variants(
-    doc: &CadDocument,
-    region_bbox: Option<[f64; 4]>,
-    variants: Vec<DynamicBomVariant>,
-) -> MeasureNativeEnrichments {
+    let variants = group_dynamic_bom_variants(doc);
     let dynamic_bom_variants = (!variants.is_empty()).then_some(variants);
     let region_poly = region_bbox.map(|[x0, y0, x1, y1]| [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
     let report = match region_poly.as_ref() {
@@ -260,6 +257,7 @@ pub(crate) fn measure_with_variants(
     MeasureNativeEnrichments {
         dynamic_bom_variants,
         overlapping_block_duplicates_count: Some(report.overlapping_duplicates.len()),
+        dynamic_bom_degraded_reasons: None,
     }
 }
 

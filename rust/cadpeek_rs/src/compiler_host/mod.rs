@@ -1556,10 +1556,15 @@ pub(super) fn call_measure_in_process(
                 path, &active, auto_rotate, &filter, cursor, true,
             )?;
             let result = page.instances()?;
-            let cached = crate::load_cad_doc_cached(path)?;
-            let native = crate::native_enablers_bridge::build_measure_native_enrichments(
-                &cached.doc, bbox, false,
-            );
+            // Same placements as the rows, exactly as the CLI and MCP `measure --instances`.
+            let native = crate::command_dispatch::PlacementScope {
+                layouts: &[(active.as_str(), bbox)],
+                auto_rotate,
+                layers: &layers,
+                instances: true,
+                block: filter.block_name,
+            }
+            .native_for(path)?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));

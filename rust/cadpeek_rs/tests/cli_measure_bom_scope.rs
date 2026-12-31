@@ -83,20 +83,23 @@ fn measure(doc: &CadDocument) -> impl Fn(&[&str]) -> Value {
     }
 }
 
-/// Every counted placement carries exactly one handle, one path and one space, index-aligned,
-/// and the path ends in that handle. Returns the `(space, path)` pairs in reported order, after
-/// checking that no two entries name the same placement.
+/// Every reported scene row carries exactly one handle, one path and one space, index-aligned,
+/// and the path ends in that handle. `count` is the number of distinct physical placements
+/// (distinct paths), never the number of rows: a Model placement seen through two viewports, or
+/// listed for Model and a viewport, is one valve. Returns the `(space, path)` pairs in reported
+/// order, after checking that no two entries name the same row.
 fn placements(variant: &Value) -> Vec<(Value, Value)> {
     let handles = variant["insert_handles"].as_array().unwrap();
     let paths = variant["insert_handle_paths"].as_array().unwrap();
     let spaces = variant["insert_spaces"].as_array().unwrap();
     let count = usize::try_from(variant["count"].as_u64().unwrap()).unwrap();
-    assert_eq!(handles.len(), count, "{variant}");
-    assert_eq!(paths.len(), count, "{variant}");
-    assert_eq!(spaces.len(), count, "{variant}");
+    assert_eq!(paths.len(), handles.len(), "{variant}");
+    assert_eq!(spaces.len(), handles.len(), "{variant}");
     for (handle, path) in handles.iter().zip(paths) {
         assert_eq!(path.as_array().unwrap().last(), Some(handle), "{variant}");
     }
+    let physical: std::collections::HashSet<String> = paths.iter().map(Value::to_string).collect();
+    assert_eq!(physical.len(), count, "count must be the distinct physical placements: {variant}");
     let pairs: Vec<_> = spaces.iter().cloned().zip(paths.iter().cloned()).collect();
     for (i, pair) in pairs.iter().enumerate() {
         assert!(!pairs[..i].contains(pair), "placement reported twice: {variant}");
@@ -152,6 +155,105 @@ fn variants_count_the_filtered_placements_of_a_nested_dynamic_insert() {
     assert_eq!(placement_paths(v), vec![json!([outer[0], id])]);
     let empty = run(&["--layer", "NO_MATCH"]);
     assert!(empty.get("dynamic_bom_variants").is_none());
+    // Nothing was cut off, so nothing claims to be a lower bound.
+    for out in [&page, &one, &empty] {
+        assert!(out.get("dynamic_bom_degraded_reasons").is_none(), "{out}");
+    }
+}
+
+#[test]
+fn variants_of_a_truncated_minsert_say_they_are_a_lower_bound() {
+    let (mut doc, id) = nested_valve();
+    // 205 rows of ASSEMBLY: the scene expands at most 200 MINSERT rows.
+    let mut grid = Insert::new("ASSEMBLY", Vector3::new(0., 0., 0.));
+    grid.row_count = 205;
+    grid.row_spacing = 10.;
+    doc.add_entity(EntityType::Insert(grid)).unwrap();
+    let run = measure(&doc);
+    for args in [&["--only", "blocks"][..], &["--instances", "--block", "valv", "--limit", "1"]] {
+        let out = run(args);
+        let v = &out["dynamic_bom_variants"][0];
+        assert_eq!(v["insert_handles"][0], json!(id), "{out}");
+        let count = v["count"].as_u64().unwrap();
+        assert!(count > 0 && count < 205, "{args:?}: {v}");
+        let reasons = out["dynamic_bom_degraded_reasons"].as_array();
+        assert!(reasons.is_some_and(|r| !r.is_empty()), "{args:?}: {out}");
+    }
+}
+
+/// Two identical HYDRANTs stacked at one point and a third elsewhere, on layer 0.
+fn stacked_hydrants() -> CadDocument {
+    let mut doc = CadDocument::new();
+    let mut block = BlockRecord::new("HYDRANT");
+    block.handle = doc.allocate_handle();
+    let mut line = Line::from_coords(0., 0., 0., 2., 0., 0.);
+    line.common.owner_handle = block.handle;
+    doc.block_records.add(block).unwrap();
+    doc.add_entity(EntityType::Line(line)).unwrap();
+    for x in [100., 100., 500.] {
+        doc.add_entity(EntityType::Insert(Insert::new("HYDRANT", Vector3::new(x, 1., 0.))))
+            .unwrap();
+    }
+    doc
+}
+
+#[test]
+fn duplicate_count_follows_the_same_layer_and_region_as_the_variants() {
+    let run = measure(&stacked_hydrants());
+    let dups = |args: &[&str]| run(args)["overlapping_block_duplicates_count"].clone();
+    assert_eq!(dups(&["--only", "blocks"]), 1);
+    assert_eq!(dups(&["--only", "blocks", "--layer", "0"]), 1);
+    assert_eq!(dups(&["--only", "blocks", "--bbox", "99,0,103,3"]), 1);
+    // A layer or a region that leaves the stacked pair out reports none of it.
+    assert_eq!(dups(&["--only", "blocks", "--layer", "NO_MATCH"]), 0);
+    assert_eq!(dups(&["--only", "blocks", "--bbox", "499,0,503,3"]), 0);
+    assert_eq!(dups(&["--instances", "--layer", "NO_MATCH"]), 0);
+    assert_eq!(dups(&["--instances", "--block", "hydr"]), 1);
+}
+
+/// The script host (`cad.measure`, `doc.measure`) answers `instances: true` from the same
+/// placements as the CLI: same layer, block and region, nested dynamic INSERTs included.
+#[cfg(feature = "agent-compiler")]
+#[test]
+fn script_measure_instances_reports_the_same_scoped_variants_as_the_cli() {
+    use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    let (mut doc, id) = nested_valve();
+    let mut outer = Vec::new();
+    for x in [10., 110.] {
+        let placed = Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.));
+        outer.push(hex(doc.add_entity(EntityType::Insert(placed)).unwrap()));
+    }
+    let ws = support::hermetic_tempdir();
+    DxfWriter::new(&doc).write_to_file(ws.path().join("nested.dxf")).unwrap();
+    let script = r#"
+const o = {instances: true, block: "valv", no_rotate: true};
+const d = cad.open("nested.dxf");
+const pick = (r) => [r.dynamic_bom_variants ?? null, r.overlapping_block_duplicates_count];
+return [
+  pick(cad.measure("nested.dxf", o)),
+  pick(d.measure(o)),
+  pick(d.measure({...o, bbox: [9, 0, 14, 3]})),
+  pick(d.measure({...o, layer: "NO_MATCH"})),
+  pick(cad.measure("nested.dxf", {instances: true, block: "ASSEMBLY", no_rotate: true})),
+];
+"#;
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.path().to_path_buf()),
+        filename: "test.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let got = eval_cad_script(script, &opts).expect("script")["result"].clone();
+    let cli = measure(&doc)(&["--instances", "--block", "valv"]);
+    let both = &cli["dynamic_bom_variants"];
+    assert_eq!(both[0]["count"], 2, "{cli}");
+    assert_eq!(got[0], json!([both, 0]));
+    assert_eq!(got[1], got[0]);
+    let one = &got[2][0][0];
+    assert_eq!(one["count"], 1, "{got}");
+    assert_eq!(placement_paths(one), vec![json!([outer[0], id])]);
+    assert_eq!(got[3], json!([null, 0]));
+    // ASSEMBLY rows are not VALVE placements: the block filter scopes the variants too.
+    assert_eq!(got[4], json!([null, 0]));
 }
 
 #[test]
@@ -196,7 +298,8 @@ fn variants_tell_viewport_placements_of_one_model_insert_apart() {
     let run = measure(&doc);
     let sheet = run(&["--layout", "A", "--instances", "--block", "valv"]);
     let v = &sheet["dynamic_bom_variants"][0];
-    assert_eq!(v["count"], 2);
+    // One physical valve, drawn twice on the sheet: one BOM unit, two joinable rows.
+    assert_eq!(v["count"], 1);
     assert_eq!(v["insert_handles"], json!([id, id]));
     // The same Model placement through both views: the path repeats, the space does not.
     assert_eq!(placement_paths(v), vec![json!([outer[0], id]), json!([outer[0], id])]);
@@ -206,7 +309,10 @@ fn variants_tell_viewport_placements_of_one_model_insert_apart() {
     // --layout all lists the Model placements too, the one outside the views included.
     let all = run(&["--layout", "all", "--instances", "--block", "valv"]);
     let v = &all["dynamic_bom_variants"][0];
-    assert_eq!(v["count"], 4);
+    // Two physical valves: Model and the sheet never add the same placement twice (#6.24),
+    // while the rows still list all four (space, path) pairs.
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["insert_handles"].as_array().unwrap().len(), 4, "{v}");
     let mut expected = vec![
         (json!("Model"), json!([outer[0], id])),
         (json!("Model"), json!([outer[1], id])),

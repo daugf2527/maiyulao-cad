@@ -5,7 +5,7 @@ use super::{
     JsonOutput, LayoutMeasureRequest, LoopsRequest, MeasureFinalizeOpts, MeasureFlagSpec,
     MeasureRoomsRequest, MeasureSymbolsRequest, MultiLayoutMeasureAggregator, StatsRequest,
 };
-use super::measure_bom::PlacementScope;
+use super::PlacementScope;
 use crate::error_classify::CadError;
 use crate::request_doc_id_or_derive;
 use crate::response_envelope::{
