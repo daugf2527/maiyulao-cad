@@ -248,3 +248,42 @@ fn dash_prefixed_layout_hint_uses_equals_syntax() {
         assert!(texts.iter().all(|t| t.starts_with('P')), "{texts:?}");
     }
 }
+
+#[test]
+fn other_layout_hints_reopen_the_exact_tab_despite_display_aliases() {
+    let tmp = hermetic_tempdir();
+    let mut doc = CadDocument::new();
+    add_texts(&mut doc, None, "MODEL", 1);
+    for (name, label) in [
+        ("TabA", "FIRST"),
+        ("Tab%%065", "SECOND"),
+        ("Mod%%101l", "PAPER"),
+        ("%%097uto", "ALIAS"),
+        ("-A", "DASH"),
+        ("Sheet 1", "PLAIN"),
+    ] {
+        doc.add_layout(name).unwrap();
+        add_texts(&mut doc, Some(name), label, 1);
+    }
+    DxfWriter::new(&doc).write_to_file(tmp.path().join("tabs.dxf")).unwrap();
+
+    let inspect = |layout: &str| {
+        let mut args = split_hint_argv("inspect tabs.dxf --json");
+        args.extend(split_hint_argv(layout));
+        run_in_dir(tmp.path(), &args)
+    };
+    let result = inspect("--layout Model");
+    let tabs = result["inspect"]["other_layouts"].as_array().unwrap();
+    assert_eq!(tabs.iter().filter(|tab| tab["name"] == "TabA").count(), 2);
+    let mut labels = Vec::new();
+    for tab in tabs {
+        let hint = tab["hint"].as_str().unwrap();
+        let args = hint.strip_prefix("Re-run with ").unwrap();
+        labels.extend(extracted_texts(&inspect(args)));
+    }
+    labels.sort();
+    assert_eq!(
+        labels,
+        ["ALIAS_000", "DASH_000", "FIRST_000", "PAPER_000", "PLAIN_000", "SECOND_000"]
+    );
+}

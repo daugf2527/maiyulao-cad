@@ -97,6 +97,22 @@ pub(crate) fn compute_3d_solid_dominance(
     solid_3d_dominance_from_counts(solid_3d_count, denom_3d, dedup_texts_len)
 }
 
+/// The CLI prefers an exact DXF name over a decoded alias. A display name can
+/// point at a different sheet, including Model, even when it looks unambiguous.
+fn other_layout_hint(raw: &str) -> String {
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
+        // These are selectors. Only enumeration can reach the literal tab.
+        return "Re-run with --layout all".to_owned();
+    }
+    let separator = if raw.starts_with('-') { "=" } else { " " };
+    // As with budget recovery, leave shell-sensitive names for manual quoting.
+    if raw.contains(['$', '`', '!', '"']) || raw.chars().any(char::is_control) {
+        return format!("Re-run with --layout{separator}\"REPLACE WITH EXACT LAYOUT NAME\"");
+    }
+    let name = raw.replace('\\', "\\\\");
+    format!("Re-run with --layout{separator}\"{name}\"")
+}
+
 /// Build `rich_other_layouts` and `other_layouts` hints from layout summaries and discovered
 /// PaperSpace titles.
 pub(crate) fn build_other_layout_hints(
@@ -130,7 +146,7 @@ pub(crate) fn build_other_layout_hints(
             texts: l.direct_texts,
             direct_native_tables: l.direct_native_tables,
             drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
-            hint: format!("Re-run with --layout \"{}\"", l.name),
+            hint: other_layout_hint(&l.raw_name),
         })
         .collect();
     (rich_other_layouts, other_layouts)
