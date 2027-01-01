@@ -520,6 +520,12 @@ const ZERO_NEG_LTYPES: [(&str, &[&str]); 7] = [
 ];
 /// 每种线型 LINE + CIRCLE + ARC + LWPOLYLINE 各 1 个
 const LT_ENTITIES: u64 = 28;
+/// 点 + 正长度间隙、在某个比例下会抬笔的线型。LWPOLYLINE 的 PLINEGEN 关闭（70=0，AutoCAD 默认）时
+/// 线型在每个顶点重启，3 点 LWPOLYLINE 的两段各成一个图元；其余线型永不抬笔，与 CONTINUOUS 一样保持一条
+/// 路径及其拐角（#1243）
+const LT_DOTTED: [&str; 3] = ["LT_PENUP", "LT_ZERONEG", "LT_NEGLEAD"];
+/// 每条 LWPOLYLINE 的段数（开放 3 点）
+const LWPOLYLINE_SEGMENTS: u64 = 2;
 
 /// lt.dxf：$INSUNITS=4、$LTSCALE=1.0；LTYPE 表 CONTINUOUS + ZERO_NEG_LTYPES（49 元素均带 74=0）；
 /// 第 i 种线型：LINE (0,y)-(1000,y)、CIRCLE (1200+150i,y) r60、ARC (1200+150i,y+300) r50 10°→250°、
@@ -614,9 +620,15 @@ fn zero_negative_linetype_render_terminates() {
     assert!(pdf_bytes.starts_with(b"%PDF-"), "a.pdf: not a PDF");
 
     let (svg, svg_bytes) = render("a.svg", &[]);
+    assert!(
+        LT_DOTTED
+            .iter()
+            .all(|d| ZERO_NEG_LTYPES.iter().any(|(name, _)| name == d)),
+        "LT_DOTTED names a linetype missing from lt.dxf"
+    );
     assert_eq!(
         svg["elements_written"].as_u64(),
-        Some(LT_ENTITIES),
+        Some(LT_ENTITIES + LT_DOTTED.len() as u64 * (LWPOLYLINE_SEGMENTS - 1)),
         "a.svg: elements_written"
     );
     let svg_text = String::from_utf8(svg_bytes).expect("a.svg is UTF-8");
