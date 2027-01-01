@@ -8,10 +8,10 @@ use serde_json::{json, Value};
 use std::fmt::Write as _;
 
 use super::decompiler::{
-    fmt_num, fmt_num_roundtrip, js_str, finite_parameter, ocs_mirrored, sanitize_single_line_text, wrap_deg,
-    Appearance,
+    fmt_num, fmt_num_roundtrip, js_str, finite_parameter, mtext_plain_text, ocs_mirrored,
+    sanitize_mtext_value, wrap_deg, Appearance,
 };
-use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style};
+use crate::drawing::{accepts_hatch_boundary, accepts_hatch_style, accepts_table_grid};
 
 fn fmt_pt(x: f64, y: f64) -> Option<String> {
     let qx = finite_parameter(x)?;
@@ -687,11 +687,10 @@ fn emit_multileader(
     if tips.is_empty() || tips.len() > 32 {
         return Err("MultiLeader(no_tips)");
     }
-    let plain = crate::strip_mtext_formatting(&ml.context.text_string);
-    let text = sanitize_single_line_text(&plain).ok_or("MultiLeader(invalid_text)")?;
-    if text.contains(['\\', '{', '}']) {
-        return Err("MultiLeader(formatted_text)");
-    }
+    // The same reading as MTEXT: `d.multileader()` writes a line break as `\P` and escapes `\`,
+    // `{`, `}`, so the lines and those characters come back exactly.
+    let text = sanitize_mtext_value(&mtext_plain_text(&ml.context.text_string))
+        .ok_or("MultiLeader(invalid_text)")?;
     let h = finite_parameter(ml.context.text_height)
         .filter(|&v| v > 0.0)
         .ok_or("MultiLeader(invalid_height)")?;
@@ -869,6 +868,11 @@ pub(super) fn try_emit_extended(
             let ncols = tb.columns.len();
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
+            }
+            // `table_cells` builds exactly nrows × ncols cells (padding unstored ones), the shape
+            // `d.table` checks on replay, so both sides ask one question before any allocation.
+            if !accepts_table_grid(nrows, ncols) {
+                return Err("Table(too_many_cells)");
             }
             let mut cells = table_cells(doc, tb, &mut losses)?;
             // `d.table` replays exact per-column widths and per-row heights; any size it cannot

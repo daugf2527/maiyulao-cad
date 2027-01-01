@@ -443,6 +443,31 @@ pub fn estimate_expanded_entities_with_clamped(doc: &CadDocument) -> (u64, u64, 
     (total, non_pageable, clamped)
 }
 
+/// Layout-scoped counterpart of [`estimate_expanded_entities_with_clamped`] for opening one
+/// sheet: only the roots the active-layout walk can reach. Model Space walks its own entities; a
+/// paper layout walks its own entities plus Model Space (any viewport may show any of it), never
+/// the other paper layouts. Same per-block memoization, layer gating and `MAX_MINSERT_DIM`
+/// clamping as the whole-document estimate. Returns `(total_estimated_entities, clamped_minsert_count)`.
+pub fn estimate_expanded_entities_for_layout(doc: &CadDocument, layout_block: Handle) -> (u64, usize) {
+    let mut est = ExpansionEstimator::new(doc);
+    let model = crate::geometry_core::model_block_handle(doc);
+    let mut roots = vec![layout_block];
+    roots.extend(model.filter(|m| *m != layout_block));
+    let mut total: u64 = 0;
+    let mut clamped_total: usize = 0;
+    for root in roots {
+        for e in crate::geometry_core::layout_entities(doc, root) {
+            if entity_blocked_for_estimate(e, &est.layer_states, 0) {
+                continue;
+            }
+            let (c, cl, _) = est.entity_cost(e, 0, false);
+            total = total.saturating_add(c);
+            clamped_total = clamped_total.saturating_add(cl);
+        }
+    }
+    (total, clamped_total)
+}
+
 struct ExpansionEstimator<'a> {
     doc: &'a CadDocument,
     layer_states: HashMap<String, LayerState>,
@@ -2407,10 +2432,16 @@ pub fn record_request_scene(
 ) {
     let req_key = (normalize_request_layout_key(layout), auto_rotate);
     let active_key = (normalize_request_layout_key(&scene.active_layout), auto_rotate);
+    // Avoid poisoning selector `"auto"` with a literal paper tab named `"auto"`/`""` (#1551).
+    let active_collides = active_key.0 == "auto";
     REQUEST_SNAPSHOT.with_mut(|slot| {
         if let Some(snapshot) = slot.filter(|s| s.path == path_str) {
-            snapshot.scene_cache.insert(req_key, Arc::clone(scene));
-            snapshot.scene_cache.insert(active_key, Arc::clone(scene));
+            if !(active_collides && req_key.0 == "auto") {
+                snapshot.scene_cache.insert(req_key, Arc::clone(scene));
+            }
+            if !active_collides {
+                snapshot.scene_cache.insert(active_key, Arc::clone(scene));
+            }
         }
     });
 }
@@ -3064,6 +3095,44 @@ mod tests {
         }
         // Each root INSERT sees one line and a recursive child charged as INSERT + fallback.
         assert_eq!(estimate_expanded_entities_with_clamped(&doc), (8, 8, 0));
+    }
+
+    /// PR #1556 review: opening one sheet charges only the roots its walk reaches. Model never
+    /// sees a paper sheet's clamped MINSERT; a paper sheet also carries Model Space (viewports).
+    #[test]
+    fn layout_scoped_estimate_keeps_a_paper_array_out_of_model() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::BlockRecord;
+        use acadrust::Vector3;
+
+        let mut doc = CadDocument::new();
+        let mut block = BlockRecord::new("CELL");
+        let owner = doc.allocate_handle();
+        block.handle = owner;
+        doc.block_records.add(block).unwrap();
+        let mut leaf = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        leaf.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(leaf)).unwrap();
+        doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 5.0, 0.0, 0.0)))
+            .unwrap();
+        let mut wide = Insert::new("CELL", Vector3::ZERO);
+        wide.column_count = (cad_kernel::MAX_MINSERT_DIM + 1) as _;
+        wide.row_count = 2;
+        wide.column_spacing = 2.0;
+        wide.row_spacing = 2.0;
+        doc.add_paper_space_entity(EntityType::Insert(wide)).unwrap();
+
+        let model = crate::geometry_core::model_block_handle(&doc).unwrap();
+        let paper = doc.block_records.get("*Paper_Space").unwrap().handle;
+        assert_ne!(model, paper);
+        // Model alone: its one line, counted once, no clamp.
+        assert_eq!(estimate_expanded_entities_for_layout(&doc, model), (1, 0));
+        // Paper: the model line + the MINSERT itself + MAX_MINSERT_DIM x 2 clamped cells.
+        let cells = u64::from(cad_kernel::MAX_MINSERT_DIM) * 2;
+        assert_eq!(estimate_expanded_entities_for_layout(&doc, paper), (2 + cells, 1));
+        // The whole-document estimate (other callers) is unchanged.
+        let (total, _, clamped) = estimate_expanded_entities_with_clamped(&doc);
+        assert_eq!((total, clamped), (2 + cells, 1));
     }
 
     #[test]

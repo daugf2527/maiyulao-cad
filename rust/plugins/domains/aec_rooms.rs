@@ -12,6 +12,7 @@
 
 #[cfg(test)]
 mod annotations;
+mod room_name;
 
 use crate::domains::aec::AxisGrid;
 use crate::domains::aec_rooms_bridges::{
@@ -113,17 +114,23 @@ impl VirtualRoom {
         if polygons.is_empty() || polygons != self.net_polygons {
             return false;
         }
-        let Some(primary) = geometry.polygon_components().and_then(|p| p.first()) else {
+        let Some(components) = geometry.polygon_components() else {
+            return false;
+        };
+        let Some(primary) = components.first() else {
             return false;
         };
         if primary.exterior != self.vertices || primary.holes != self.holes {
             return false;
         }
         let (perimeter, area) = cad_kernel::canonical_geometry_metrics(geometry);
+        let gross = canonical_gross_area(components);
         if !area.is_finite()
             || !perimeter.is_finite()
+            || !gross.is_finite()
             || r2(area) != self.area_cad
             || r2(perimeter) != self.perimeter_cad
+            || r2(gross) != self.gross_area_cad
         {
             return false;
         }
@@ -190,6 +197,16 @@ fn r3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+/// Gross area of a room's canonical net geometry: every component's exterior contour with its
+/// enclosed holes filled. An embedded column notches an exterior and reduces it; a freestanding
+/// column only opens a hole, so it changes the net area and leaves the gross area unchanged.
+fn canonical_gross_area(polygons: &[cad_kernel::CanonicalPolygon]) -> f64 {
+    polygons
+        .iter()
+        .map(|polygon| cad_kernel::geom2d::contour_signed_area(&polygon.exterior).abs())
+        .sum()
+}
+
 #[derive(Clone)]
 struct DoorArc {
     center: [f64; 2],
@@ -201,8 +218,18 @@ struct DoorArc {
 #[derive(Clone)]
 struct RoomText {
     text: String,
+    name_line: Option<Box<str>>,
     name_score: i32,
     xy: [f64; 2],
+}
+
+// `inside` is sorted best first. Compare whole annotations, not the line chosen
+// as a name: BEDROOM / HRWD FLOOR and BEDROOM / CARPET name the same kind of
+// room, but they are two annotations competing for one face.
+fn has_competing_annotation(inside: &[(&RoomText, i32, f64)]) -> bool {
+    inside.first().is_some_and(|best| {
+        inside.iter().any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
+    })
 }
 
 fn ensure_ccw(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
@@ -274,24 +301,224 @@ fn is_room_name_candidate(s: &str) -> i32 {
     room_label_score(s, LabelUse::Name(None))
 }
 
+const EXPLICIT_NAME_SCORE: i32 = 100;
+
+#[derive(Clone, Copy)]
 enum LabelUse<'a> {
     Name(Option<&'a cad_plugin_api::RoomLabelRules>),
     PlanEvidence,
 }
 
+const ROOM_ATTRIBUTE_SUFFIXES: &[&str] = &[
+    "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
+    "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
+    "等级", "系数", "限值", "指标",
+];
+
+const EN_ROOM_WORDS: &[&str] = &[
+    "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
+    "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
+    "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
+    // Whole words behind the abbreviations above. A single annotation line is
+    // matched word by word, so CONF must not stand in for CONFERENCE (and ELEV
+    // must not admit ELEVATION) the way a substring would.
+    "CONFERENCE", "MECHANICAL", "ELEVATOR", "BATHROOM",
+];
+
+fn is_room_word(token: &str) -> bool {
+    let singular = token.strip_suffix(['S', 's']).filter(|stem| !stem.is_empty());
+    EN_ROOM_WORDS.iter().any(|word| {
+        token.eq_ignore_ascii_case(word) || singular.is_some_and(|stem| stem.eq_ignore_ascii_case(word))
+    })
+}
+
+// ROOM alone completes the name on the line before it: CONFERENCE / ROOM is
+// one wrapped name, not a room called ROOM.
+fn is_room_head_line(line: &str) -> bool {
+    let mut words = line.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    words.next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("ROOM") || word.eq_ignore_ascii_case("ROOMS")
+    }) && words.next().is_none()
+}
+
+// Words that make a line an instruction or a location note rather than a name:
+// PROVIDE GRAB BARS AT EVERY TOILET ends in a room word but names no room.
+const NOTE_WORDS: &[&str] = &[
+    "AT", "ON", "IN", "TO", "BY", "FOR", "FROM", "WITH", "ALL", "EVERY", "EACH", "ANY",
+    "PROVIDE", "PROVIDED", "INSTALL", "INSTALLED", "REQUIRED", "VERIFY", "SHALL", "MUST",
+    "TYP", "NOTE", "NOTES",
+];
+
+// Whitespace words with surrounding punctuation removed, so WALK-IN stays one
+// word and TYP. reads as TYP.
+fn reads_as_note(line: &str) -> bool {
+    line.split_whitespace()
+        .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+        .any(|word| NOTE_WORDS.iter().any(|note| word.eq_ignore_ascii_case(note)))
+}
+
+// A line wrapped above a room word that only qualifies it, such as MASTER or
+// WALK-IN: it has letters, is neither a name by itself nor a number, an area,
+// an attribute or a note.
+fn is_name_qualifier(line: &str, usage: LabelUse<'_>) -> bool {
+    line.chars().any(char::is_alphabetic)
+        && line.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '&' | '/'))
+        && !reads_as_note(line)
+        && (1..EXPLICIT_NAME_SCORE).contains(&score_room_text(line, usage, true))
+}
+
+// Names keep the 24-character limit of single-line labels; CR is not counted.
+fn fits_room_name(name: &str) -> bool {
+    name.chars().filter(|&c| c != '\r').count() <= 24
+}
+
+// The lines are trimmed slices of `text`; return the text that spans both.
+fn span_lines<'a>(text: &'a str, first: &str, last: &str) -> &'a str {
+    let start = first.as_ptr() as usize - text.as_ptr() as usize;
+    let end = last.as_ptr() as usize - text.as_ptr() as usize + last.len();
+    &text[start..end]
+}
+
+// Drawing references can wrap across MTEXT lines. Ignore the reference and
+// its continuation, but keep a room name that preceded it.
+fn starts_room_reference(line: &str) -> bool {
+    let mut words = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("SEE")
+        || (first.eq_ignore_ascii_case("REFER")
+            && words.clone().next().is_none_or(|word| word.eq_ignore_ascii_case("TO")))
+        || words
+            .next_back()
+            .unwrap_or(first)
+            .eq_ignore_ascii_case("SCHEDULE")
+}
+
+// Keep the decoded entity in labels. A strong line can name the room without
+// admitting arbitrary fragments of a long note via the short-label fallback.
+fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
+    let text = s.trim();
+    if text.contains('\n') {
+        if let LabelUse::Name(Some(rules)) = usage {
+            match rules.name_preference(text) {
+                Some(false) => return (text, -5),
+                Some(true) if text.chars().count() <= 24 => return (text, EXPLICIT_NAME_SCORE),
+                _ => {}
+            }
+        }
+        // First match wins ties. Project choices take precedence over built-in words.
+        let mut first = None;
+        let mut excluded = false;
+        let use_lexicon = !crate::domain_lexicons_disabled();
+        // A schedule title can wrap before the word that identifies it.
+        let mut heading = text.split_whitespace();
+        let mut in_reference = use_lexicon
+            && ["ROOM", "FINISH", "SCHEDULE"].iter().all(|word| {
+                heading.next().is_some_and(|token| token.eq_ignore_ascii_case(word))
+            });
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        // The kept line just before the current one, which a bare ROOM completes.
+        let mut previous: Option<&str> = None;
+        for (index, &line) in lines.iter().enumerate() {
+            let preference = match usage {
+                LabelUse::Name(Some(rules)) => rules.name_preference(line),
+                _ => None,
+            };
+            if use_lexicon && !in_reference && starts_room_reference(line) {
+                in_reference = true;
+            }
+            if preference == Some(false) || (in_reference && preference.is_none()) {
+                excluded = true;
+                previous = None;
+                continue;
+            }
+            let score = score_room_text(line, usage, true);
+            if score == EXPLICIT_NAME_SCORE {
+                if preference == Some(true) {
+                    return (line, score);
+                }
+                if first.is_none() {
+                    let (mut start, mut end) = (line, line);
+                    if use_lexicon {
+                        // CONFERENCE / ROOM: a name takes the bare ROOM wrapped below it.
+                        if !is_room_head_line(line) {
+                            if let Some(&after) = lines.get(index + 1).filter(|l| is_room_head_line(l)) {
+                                end = after;
+                            }
+                        }
+                        // MASTER / BEDROOM and GUEST / BEDROOM are two rooms, not two
+                        // called BEDROOM, and STAFF / ROOM is not a room called ROOM: keep
+                        // the qualifier wrapped onto the line above. A bare ROOM takes the
+                        // same qualifier, never a note, a number, an area or an attribute,
+                        // and never past the label length.
+                        if let Some(before) = previous.filter(|l| is_name_qualifier(l, usage)) {
+                            if fits_room_name(span_lines(text, before, end)) {
+                                start = before;
+                            }
+                        }
+                    }
+                    first = Some((span_lines(text, start, end), score));
+                }
+            }
+            previous = Some(line);
+        }
+        // Wrapping a column header must not turn its first line into a room name.
+        // A numeric area or a finish description is not a standalone attribute.
+        if !crate::domain_lexicons_disabled()
+            && text.lines().next_back().is_some_and(|last| ROOM_ATTRIBUTE_SUFFIXES.contains(&last.trim()))
+        {
+            return (text, -5);
+        }
+        if let Some(candidate) = first {
+            return candidate;
+        }
+        if excluded {
+            return (text, -5);
+        }
+    }
+    (text, room_label_score(text, usage))
+}
+
 // A level or finish can support single-line room detection without
-// becoming the name of the room. Keep the original geometric gate.
+// becoming the name of the room. Evidence never consults project rules.
 fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
+    score_room_text(s, usage, false)
+}
+
+fn score_room_text(s: &str, usage: LabelUse<'_>, split_line: bool) -> i32 {
     let t = s.trim();
-    if t.is_empty() || t.chars().count() > 24 {
+    if t.is_empty() {
         return -10;
+    }
+    if t.chars().count() > 24 {
+        // Only a short noun phrase ending in a complete room word may name a room,
+        // never a substring such as ROOM in MUSHROOM or a keyword in a sentence:
+        // SEE ENLARGED PLAN FOR TOILET and PROVIDE GRAB BARS AT EVERY TOILET are notes.
+        // Long text is never wall evidence, so the geometric gate stays as it was.
+        let mut words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        let terminal = words.next_back().unwrap_or_default();
+        let word_count = t.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).count();
+        let cites_reference = || {
+            starts_room_reference(t)
+                || t.split(|c: char| !c.is_alphanumeric())
+                    .any(|w| w.eq_ignore_ascii_case("SEE") || w.eq_ignore_ascii_case("REFER"))
+        };
+        if t.contains('\n') || crate::domain_lexicons_disabled()
+            || matches!(usage, LabelUse::PlanEvidence)
+            || word_count > 5 || !is_room_word(terminal) || reads_as_note(t) || cites_reference()
+        {
+            return -10;
+        }
     }
     // Project rules are explicit, so they run before the built-in shape heuristics
     // below: a declared name such as `WC`, `B1` or `101` must not be dropped by them.
     // Never use a name preference to admit or discard room geometry.
     if let LabelUse::Name(Some(rules)) = usage {
         if let Some(prefer) = rules.name_preference(t) {
-            return if prefer { 100 } else { -5 };
+            return if prefer { EXPLICIT_NAME_SCORE } else { -5 };
         }
     }
     // Reject pure numbers, dimensions, area strings like "12.5m2", or axis single letters
@@ -309,12 +536,12 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
     }
     // Ablatable architectural room keyword boost (Tier 4)
     if !crate::domain_lexicons_disabled() {
-        let attr_suffixes = [
-            "净高度", "净高", "面积", "做法", "层高", "编号", "名称", "高度", "体积",
-            "备注", "说明", "统计", "合计", "小计", "净空", "数量", "序号", "类别",
-            "等级", "系数", "限值", "指标",
-        ];
-        if attr_suffixes.iter().any(|sf| t.ends_with(sf)) {
+        if ROOM_ATTRIBUTE_SUFFIXES.iter().any(|sf| t.ends_with(sf)) {
+            return -5;
+        }
+        // A line taken out of a longer annotation must not be a sentence fragment
+        // such as GRAB BARS AT / EVERY TOILET.
+        if split_line && reads_as_note(t) {
             return -5;
         }
         let cn_specific = [
@@ -324,7 +551,7 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
         ];
         if cn_specific.iter().any(|k| t.contains(k)) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
         // Generic single-char room nouns must terminate the room name (allowing only trailing
         // ASCII qualifiers or parenthetical tags like "(男)" / "（大）"), never matching mid-word
@@ -343,16 +570,13 @@ fn room_label_score(s: &str, usage: LabelUse<'_>) -> i32 {
         });
         if matches_generic_suffix {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
-        let en_keys = [
-            "BEDROOM", "LIVING", "KITCHEN", "BATH", "TOILET", "WC", "OFFICE", "MEETING", "CONF",
-            "CORRIDOR", "HALL", "LOBBY", "BALCONY", "STUDY", "DINING", "STORAGE", "CLOSET",
-            "ROOM", "STAIR", "ELEV", "MECH", "GARAGE", "FOYER", "LOUNGE", "SHOP",
-        ];
-        if en_keys.iter().any(|k| up.contains(k)) {
+        // Match whole English room words in both single-line and multi-line labels so
+        // substrings such as SHALLOW/BROOM/MUSHROOM/SHOPPING never score as room keywords.
+        if t.split(|c: char| !c.is_alphanumeric()).any(is_room_word) {
             crate::rule_telemetry::record_hit("aec_rooms.room_name_keyword");
-            return 100;
+            return EXPLICIT_NAME_SCORE;
         }
         // Prevent bare single-char generic nouns followed by non-ASCII words (e.g. "空间净高度",
         // "房间类型") from leaking through the structural fallback below.
@@ -1393,7 +1617,7 @@ fn bind_room_texts_in_poly(
         inside.push((rt, sc, dist));
     }
     inside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
-    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.text.clone());
+    let name = inside.first().filter(|t| t.1 > 0).map(|t| t.0.name().to_owned());
     let mut labels = Vec::new();
     let mut seen = HashSet::new();
     for (rt, _, _) in &inside {
@@ -2165,8 +2389,7 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    let name_score = room_label_score(txt, LabelUse::Name(rules));
-                    room_texts.push(RoomText { text: txt.to_string(), name_score, xy });
+                    room_texts.push(RoomText::from_label(txt, e.etype == "MTEXT", rules, xy));
                 }
             }
             continue;
@@ -3019,7 +3242,7 @@ fn extract_rooms_on_layers_with_budget(
             let has_arch_signal = cand_explicit_wall_count >= 3
                 || room_texts
                     .iter()
-                    .any(|rt| room_label_score(&rt.text, LabelUse::PlanEvidence) > 0)
+                    .any(|rt| room_label_candidate(&rt.text, LabelUse::PlanEvidence).1 > 0)
                 || !door_arcs.is_empty()
                 || !opening_hints.is_empty()
                 || has_heavy_stroke;
@@ -4500,11 +4723,9 @@ fn extract_rooms_on_layers_with_budget(
             .polygon_components()
             .ok_or_else(|| "room overlay did not produce polygon geometry".to_string())?;
 
-        // The candidate face predates all wall and island clipping. Follow the same
-        // placed contours as net area, including every component, but leave holes filled.
-        let gross_area_cad = canonical_polygons.iter()
-            .map(|part| cad_kernel::geom2d::contour_signed_area(&part.exterior).abs())
-            .sum::<f64>();
+        // The candidate face predates all wall and island clipping; gross follows the same
+        // canonical contours as net area (checked by `validate_geometry_contract`).
+        let gross_area_cad = canonical_gross_area(canonical_polygons);
 
         // Bind interior room texts via R*-tree (excluding texts inside subtracted islands or inner cores)
         let mut inside_texts: Vec<(&RoomText, i32, f64)> = Vec::new();
@@ -4530,15 +4751,13 @@ fn extract_rooms_on_layers_with_budget(
 
         // Distance to a single component cannot resolve competing names for a compound face.
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
-            if canonical_polygons.len() > 1 && inside_texts.iter()
-                .any(|other| other.1 == best.1 && other.0.text.trim() != best.0.text.trim())
-            {
+            if canonical_polygons.len() > 1 && has_competing_annotation(&inside_texts) {
                 ambiguous_groups += 1;
                 crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
                     "components" => kr.net.polygons.len(), "area" => kr.net_area);
                 None
             } else {
-                Some(best.0.text.clone())
+                Some(best.0.name().to_owned())
             }
         });
         let mut labels: Vec<String> = Vec::new();
@@ -5161,6 +5380,98 @@ mod tests {
         assert!((r.area_m2.unwrap() - 48.0).abs() < 0.05, "room={:?}", r);
     }
 
+    /// #1433: a 0-layer overhanging gridline copied in place (same, reversed, longer, 1 mm off)
+    /// is still one gridline, so the 10m x 8m hall stays one 80 m² room. A partition drawn twice
+    /// that ends at the outer walls still splits the hall.
+    #[test]
+    fn test_single_line_duplicated_overhanging_gridline_stays_filtered() {
+        type L = ((f64, f64), (f64, f64));
+        let axis: L = ((5000.0, -1000.0), (5000.0, 9000.0));
+        let part: L = ((5000.0, 0.0), (5000.0, 8000.0));
+        let cases: [(&str, Vec<L>, &[(&str, f64)]); 8] = [
+            ("axis-once", vec![axis], &[("大厅", 80.0)]),
+            ("axis-twice", vec![axis, axis], &[("大厅", 80.0)]),
+            ("axis-reversed", vec![axis, (axis.1, axis.0)], &[("大厅", 80.0)]),
+            ("axis-thrice", vec![axis, axis, axis], &[("大厅", 80.0)]),
+            ("axis-longer", vec![axis, ((5000.0, -1500.0), (5000.0, 9500.0))], &[("大厅", 80.0)]),
+            ("axis-1mm-off", vec![axis, ((5001.0, -1000.0), (5001.0, 9000.0))], &[("大厅", 80.0)]),
+            ("partition-twice", vec![part, part], &[("大厅", 40.0), ("小厅", 40.0)]),
+            ("partition-reversed", vec![part, (part.1, part.0)], &[("大厅", 40.0), ("小厅", 40.0)]),
+        ];
+        for (tag, extra, want) in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            let outer = [(0.0, 0.0), (10000.0, 0.0), (10000.0, 8000.0), (0.0, 8000.0), (0.0, 0.0)];
+            let lines = outer.windows(2).map(|w| (w[0], w[1])).chain(extra.iter().copied());
+            for ((x0, y0), (x1, y1)) in lines.collect::<Vec<_>>() {
+                doc.add_entity(EntityType::Line(Line::from_coords(x0, y0, 0.0, x1, y1, 0.0))).unwrap();
+            }
+            let labels = [("大厅", 2100.0), ("小厅", 7100.0)];
+            for &(name, x) in &labels[..want.len()] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 3000.0, 0.0)).with_height(250.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "axis.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut want: Vec<(Option<String>, f64)> = want.iter().map(|&(n, a)| (Some(n.to_string()), a)).collect();
+            want.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), want.len(), "{tag}: rooms={got:?}");
+            for (g, w) in got.iter().zip(&want) {
+                assert_eq!(g.0, w.0, "{tag}: rooms={got:?}");
+                assert!((g.1 - w.1).abs() < 0.05, "{tag}: rooms={got:?}");
+            }
+            assert_eq!(rep.virtual_bridges_inserted, 0, "{tag}");
+        }
+    }
+
+    /// #1433 at the filter itself, under rigid motions far from the origin: every in-place copy of
+    /// an overhanging gridline is dropped, while a duplicated wall-to-wall partition, a gridline
+    /// whose end meets another collinear stroke end to end, and a one-sided overhang are kept.
+    #[test]
+    fn overhanging_gridline_filter_treats_in_place_copies_as_one_line() {
+        const SNAP: f64 = 10.0;
+        const OVERHANG: f64 = 300.0;
+        for (deg, off) in [(0.0, [0.0, 0.0]), (33.3, [-2.5e6, 4.0e6]), (137.0, [1.0e7, -1.0e7])] {
+            let (sn, cs) = f64::to_radians(deg).sin_cos();
+            let m = |p: [f64; 2]| [p[0] * cs - p[1] * sn + off[0], p[0] * sn + p[1] * cs + off[1]];
+            let seg = |a: [f64; 2], b: [f64; 2]| wall_line(m(a), m(b));
+            let run = |extra: Vec<([f64; 2], [f64; 2])>| {
+                let mut segs = vec![
+                    seg([0.0, 0.0], [10000.0, 0.0]),
+                    seg([10000.0, 0.0], [10000.0, 8000.0]),
+                    seg([10000.0, 8000.0], [0.0, 8000.0]),
+                    seg([0.0, 8000.0], [0.0, 0.0]),
+                ];
+                segs.extend(extra.into_iter().map(|(a, b)| seg(a, b)));
+                let idx: Vec<usize> = (0..segs.len()).collect();
+                filter_overhanging_gridlines(&segs, &idx, SNAP, OVERHANG)
+            };
+            let axis = ([5000.0, -1000.0], [5000.0, 9000.0]);
+            for extra in [
+                vec![axis],
+                vec![axis, axis],
+                vec![axis, (axis.1, axis.0)],
+                vec![axis, ([5000.0, -1200.0], [5000.0, 8800.0])],
+            ] {
+                let kept = run(extra.clone());
+                assert_eq!(kept, vec![0, 1, 2, 3], "deg={deg} extra={extra:?}");
+            }
+            // Kept: a partition drawn twice that ends on the outer walls.
+            let part = ([5000.0, 0.0], [5000.0, 8000.0]);
+            assert_eq!(run(vec![part, part]).len(), 6, "deg={deg}");
+            // Kept: the gridline end meets a collinear stroke end to end (no overlap).
+            let tail = ([5000.0, 9000.0], [5000.0, 9500.0]);
+            assert_eq!(run(vec![axis, tail]).len(), 6, "deg={deg}");
+            // Kept: a copy only 100 mm past the wall leaves a one-sided overhang.
+            let short = ([5000.0, -100.0], [5000.0, 9000.0]);
+            assert_eq!(run(vec![short, short]).len(), 6, "deg={deg}");
+        }
+    }
+
     #[test]
     fn nested_room_with_five_doors_keeps_short_wall_piers() {
         // The 200 mm square piers are too short for the primary wall-pair pass.
@@ -5537,6 +5848,159 @@ mod tests {
             let room = report.virtual_rooms.iter().find(|room| room.labels == [note]).unwrap();
             assert_eq!(room.name, None, "{note}");
         }
+    }
+
+    #[test]
+    fn room_label_lines_keep_the_original_annotation_and_area() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        let note = MText::with_value(
+            r"MASTER\PBEDROOM\PHRWD FLOOR", Vector3::new(2000., 3000., 0.),
+        ).with_height(250.);
+        doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "labels.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name.as_deref(), Some("MASTER\nBEDROOM"));
+        assert_eq!(rooms[0].labels, ["MASTER\nBEDROOM\nHRWD FLOOR"]);
+        assert_eq!(rooms[0].area_m2, Some(30.));
+    }
+
+    #[test]
+    fn wrapped_room_names_survive_line_selection() {
+        use acadrust::entities::MText;
+        for (value, name) in [
+            (r"CONFERENCE\PROOM", "CONFERENCE\nROOM"),
+            (r"MECHANICAL\PROOM\PHRWD FLOOR", "MECHANICAL\nROOM"),
+            (r"UTILITY\PROOM", "UTILITY\nROOM"),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+            add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+            add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+            let note = MText::with_value(value, Vector3::new(2000., 3000., 0.)).with_height(250.);
+            doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+            let rooms = extract_virtual_rooms_from_doc_with_pack(
+                &doc, "labels.dxf", "Model", false, None, None,
+            ).unwrap().virtual_rooms;
+            assert_eq!(rooms.len(), 1, "{value}");
+            assert_eq!(rooms[0].name.as_deref(), Some(name), "{value}");
+        }
+    }
+
+    #[test]
+    fn multiline_mtext_room_name_preserves_evidence_and_area() {
+        for (value, label) in [
+            (r"{\fSimSun|b0|i0|c134;主卧室}\P24㎡", "主卧室\n24㎡"),
+            (r"主卧室\P面积：24平米\P层高3.0m", "主卧室\n面积：24平米\n层高3.0m"),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let border =
+                |d: f64| [(-d, -d), (6000. + d, -d), (6000. + d, 4000. + d), (-d, 4000. + d)];
+            add_poly(&mut doc, &border(0.), true, "WALL");
+            add_poly(&mut doc, &border(240.), true, "WALL");
+            // `MText::new` defaults to a 10-unit wrap box, which wraps a 250-high label
+            // one glyph per line and hangs it below the room. A drawing's room label is
+            // unwrapped, as DXF writes it when group 41 is absent or zero.
+            let mut mt = acadrust::entities::MText::with_value(
+                value.to_owned(),
+                Vector3::new(3000., 2000., 0.),
+            ).with_height(250.).with_width(0.);
+            mt.common.layer = "TEXT".into();
+            doc.add_entity(EntityType::MText(Box::new(mt))).expect("add room label");
+            let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None)
+                .expect("extract the synthetic room");
+            assert_eq!(report.virtual_rooms.len(), 1, "{value}");
+            let room = &report.virtual_rooms[0];
+            assert_eq!(room.labels, [label]);
+            assert_eq!(room.name.as_deref(), Some("主卧室"), "{value}");
+            assert_eq!(room.area_m2, Some(24.), "{value}");
+        }
+    }
+
+    #[test]
+    fn compound_faces_compare_annotations_not_selected_name_lines() {
+        let annotation = |text: &str, name_line: Option<&str>| RoomText {
+            text: text.to_owned(),
+            name_line: name_line.map(Box::from),
+            name_score: 100,
+            xy: [0., 0.],
+        };
+        let wood = annotation("BEDROOM\nHRWD FLOOR", Some("BEDROOM"));
+        let carpet = annotation("BEDROOM\nCARPET", Some("BEDROOM"));
+        let copy = annotation(" BEDROOM\nHRWD FLOOR ", Some("BEDROOM"));
+        let note = annotation("NOTE", None);
+        assert_eq!(wood.name(), carpet.name());
+        assert!(has_competing_annotation(&[(&wood, 100, 1.), (&carpet, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&copy, 100, 2.)]));
+        assert!(!has_competing_annotation(&[(&wood, 100, 1.), (&note, -5, 0.5)]));
+        assert!(!has_competing_annotation(&[]));
+    }
+
+    #[test]
+    fn wrapped_qualifiers_keep_neighbouring_rooms_apart() {
+        use acadrust::entities::MText;
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |x0, y0, x1, y1| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        add_poly(&mut doc, &rect(-240., -240., 8240., 3240.), true, "WALL");
+        let names = [r"MASTER\PBEDROOM\PHRWD FLOOR", r"GUEST\PBEDROOM"];
+        for ((left, right), value) in [(0., 4000.), (4200., 8000.)].into_iter().zip(names) {
+            add_poly(&mut doc, &rect(left, 0., right, 3000.), true, "WALL");
+            let at = Vector3::new((left + right) / 2., 1500., 0.);
+            let note = MText::with_value(value, at).with_height(200.);
+            doc.add_entity(EntityType::MText(Box::new(note))).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc_with_pack(
+            &doc, "bedrooms.dxf", "Model", false, None, None,
+        ).unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 2, "rooms={rooms:?}");
+        let mut names: Vec<_> = rooms.iter().map(|room| room.name.as_deref()).collect();
+        names.sort();
+        assert_eq!(names, [Some("GUEST\nBEDROOM"), Some("MASTER\nBEDROOM")]);
+    }
+
+    #[test]
+    fn long_instructions_do_not_take_the_room_name() {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        let rect = |l, b, r, t| [(l, b), (r, b), (r, t), (l, t)];
+        add_poly(&mut doc, &rect(0., 0., 6000., 5000.), true, "WALL");
+        add_poly(&mut doc, &rect(-200., -200., 6200., 5200.), true, "WALL");
+        for (value, at) in [
+            ("OFFICE", Vector3::new(800., 800., 0.)),
+            ("PROVIDE GRAB BARS AT EVERY TOILET", Vector3::new(3000., 2500., 0.)),
+        ] {
+            let text = Text::with_value(value.to_owned(), at).with_height(200.);
+            doc.add_entity(EntityType::Text(text)).unwrap();
+        }
+        let rooms = extract_virtual_rooms_from_doc(&doc, "notes.dxf", "Model", false, None)
+            .unwrap().virtual_rooms;
+        assert_eq!(rooms.len(), 1, "rooms={rooms:?}");
+        assert_eq!(rooms[0].name.as_deref(), Some("OFFICE"));
+    }
+
+    #[test]
+    fn crlf_annotations_name_rooms_with_line_feeds() {
+        for (text, name) in [
+            ("MASTER\r\nBEDROOM", "MASTER\nBEDROOM"),
+            ("CONFERENCE\r\nROOM\r\nHRWD FLOOR", "CONFERENCE\nROOM"),
+            ("MASTER\r\nBEDROOM\r\n", "MASTER\nBEDROOM"),
+            ("OFFICE\r\n", "OFFICE"),
+        ] {
+            let room = RoomText::from_label(text, true, None, [0., 0.]);
+            assert_eq!(room.name(), name, "{text:?}");
+            assert_eq!(room.name_score, 100, "{text:?}");
+            assert_eq!(room.text, text.trim());
+        }
+        assert!(RoomText::from_label("OFFICE", true, None, [0., 0.]).name_line.is_none());
     }
 
     #[test]
@@ -5939,7 +6403,32 @@ mod tests {
                 assert!(!rep.degradation.degraded, "{ctx}: {:?}", rep.degradation);
                 assert_holes_conserve_area(r);
                 assert_island_evidence(r, n, n, 360_000.0 * u * u);
+                // Gross follows the notched exterior and keeps only enclosed holes filled.
+                let want_gross = want + if holes == 0 { 0.0 } else { 0.36 };
+                let gross_m2 = r.gross_area_cad / (1.0e6 * u * u);
+                assert!((gross_m2 - want_gross).abs() < 0.005, "{ctx}: gross={gross_m2} room={r:?}");
+                if holes == 0 {
+                    assert_eq!(r.gross_area_cad, r.area_cad, "{ctx}");
+                }
+                assert!(r.validate_geometry_contract(), "{ctx}: {r:?}");
             }
+        }
+    }
+
+    #[test]
+    fn geometry_contract_rejects_gross_area_detached_from_canonical_exteriors() {
+        // A freestanding column (hole) and a column centred on the west wall face (notch).
+        let rep = wall_column_room(1.0, 4, 0.0, &[(1000.0, 3000.0), (-300.0, 5000.0)]);
+        assert_eq!(rep.virtual_rooms.len(), 1, "{:?}", rep.virtual_rooms);
+        let mut room = rep.virtual_rooms[0].clone();
+        assert_eq!(room.holes.len(), 1, "{room:?}");
+        assert!((room.gross_area_cad - (80_000_000.0 - 300.0 * 600.0)).abs() < 0.01, "{room:?}");
+        assert!((room.gross_area_cad - room.area_cad - 600.0 * 600.0).abs() < 0.01, "{room:?}");
+        assert!(room.validate_geometry_contract(), "{room:?}");
+        // The pre-clip candidate face, and the net area, are both detached from the exteriors.
+        for stale in [80_000_000.0, room.area_cad] {
+            room.gross_area_cad = stale;
+            assert!(!room.validate_geometry_contract(), "gross={stale} must be rejected");
         }
     }
 

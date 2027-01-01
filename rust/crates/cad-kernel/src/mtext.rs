@@ -31,12 +31,7 @@ pub fn mtext_rotation(m: &MText) -> f64 {
 /// the block, decompile and query outputs share one range. A non-finite angle
 /// stays non-finite so callers can still reject it.
 pub fn mtext_rotation_deg(m: &MText) -> f64 {
-    let deg = mtext_rotation(m).to_degrees().rem_euclid(360.0);
-    if deg == 0.0 || deg >= 360.0 {
-        0.0
-    } else {
-        deg
-    }
+    crate::transform::wrap_deg(mtext_rotation(m).to_degrees())
 }
 
 /// Map ASCII superscript-eligible characters (`0-9+-=()ni`) to Unicode superscripts.
@@ -108,6 +103,37 @@ pub fn clamp_cad_width_factor(width_factor: f64) -> f64 {
         width_factor.clamp(0.25, 2.5)
     } else {
         0.85
+    }
+}
+
+/// Smallest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MIN: f64 = 0.25;
+/// Largest MTEXT line spacing factor AutoCAD accepts (MTEXT DXF 44, MULTILEADER context DXF 45).
+pub const MTEXT_LINE_SPACING_FACTOR_MAX: f64 = 4.0;
+
+/// Whether `factor` is a line spacing factor the DXF reference accepts as stored: a finite
+/// number in 0.25 to 4.00, both ends included (MTEXT DXF 44, MULTILEADER context DXF 45).
+///
+/// This is the one range every reader and writer of the factor checks against: the spec audit,
+/// the `mtext` drawing writer, and the decompiler. It holds exactly the factors
+/// [`clamp_mtext_line_spacing_factor`] lays out unchanged, so a factor the writers accept is
+/// never drawn at another pitch.
+#[inline]
+pub fn is_valid_mtext_line_spacing_factor(factor: f64) -> bool {
+    factor.is_finite() && (MTEXT_LINE_SPACING_FACTOR_MIN..=MTEXT_LINE_SPACING_FACTOR_MAX).contains(&factor)
+}
+
+/// The line spacing factor an MTEXT note is laid out at, from the one stored in the file.
+///
+/// The DXF reference allows 0.25 to 4.00 times the default pitch. A finite positive factor is
+/// held to that range, so a damaged file cannot step lines by an overflowing distance; one
+/// that is not a finite positive number lays out at the default 1, never as a refusal.
+#[inline]
+pub fn clamp_mtext_line_spacing_factor(factor: f64) -> f64 {
+    if factor.is_finite() && factor > 0.0 {
+        factor.clamp(MTEXT_LINE_SPACING_FACTOR_MIN, MTEXT_LINE_SPACING_FACTOR_MAX)
+    } else {
+        1.0
     }
 }
 
@@ -612,6 +638,51 @@ pub fn strip_mtext_codes(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mtext_line_spacing_factor_keeps_the_valid_range_and_holds_the_rest_to_it() {
+        // Every factor AutoCAD accepts lays out as stored, both ends included.
+        for f in [0.25, 0.5, 1.0, 1.5, 2.5, 4.0] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), f, "{f}");
+        }
+        // A finite positive factor outside the range is held to its nearest end, so a
+        // damaged file cannot step lines by an overflowing distance.
+        for f in [f64::MIN_POSITIVE, 5e-324, 1e-9, 0.1, 0.249_999] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 0.25, "{f}");
+        }
+        for f in [4.000_001, 9.0, 1e6, 1e300, f64::MAX] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 4.0, "{f}");
+        }
+        // No finite positive number: the default, not a refusal.
+        for f in [0.0, -0.0, -1.5, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(clamp_mtext_line_spacing_factor(f), 1.0, "{f}");
+        }
+    }
+
+    #[test]
+    fn mtext_line_spacing_factor_validity_is_exactly_what_the_layout_keeps() {
+        let valid = [0.25, 0.5, 1.0, 1.5, 2.5, 4.0];
+        let invalid = [
+            f64::MIN_POSITIVE, 1e-9, 0.1, 0.25_f64.next_down(), 4.0_f64.next_up(), 9.0, 1e300,
+            f64::MAX, 0.0, -0.0, -0.25, -4.0, f64::MIN, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+        ];
+        for f in valid {
+            assert!(is_valid_mtext_line_spacing_factor(f), "{f} is in [0.25, 4]");
+        }
+        for f in invalid {
+            assert!(!is_valid_mtext_line_spacing_factor(f), "{f} is outside [0.25, 4]");
+        }
+        // The writers' range and the layout's clamp are one rule: a factor is valid exactly
+        // when the layout keeps it bit for bit.
+        for f in valid.into_iter().chain(invalid) {
+            let kept = clamp_mtext_line_spacing_factor(f).to_bits() == f.to_bits();
+            assert_eq!(is_valid_mtext_line_spacing_factor(f), kept, "{f}");
+        }
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN));
+        assert!(is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MIN.next_down()));
+        assert!(!is_valid_mtext_line_spacing_factor(MTEXT_LINE_SPACING_FACTOR_MAX.next_up()));
+    }
 
     #[test]
     fn strip_mtext_codes_handles_paragraphs_styles_and_color_digit_guard() {
