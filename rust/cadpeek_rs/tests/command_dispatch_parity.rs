@@ -564,9 +564,7 @@ fn cli_and_mcp_parity_on_measure_rooms_and_reconciliation() {
 #[test]
 fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
     let tmp = hermetic_tempdir();
-    let bench_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
-    let dxf3 = tmp.path().join("03_layer0_exploded_symbols.dxf");
-    std::fs::copy(bench_dir.join("03_layer0_exploded_symbols.dxf"), &dxf3).expect("copy dxf3");
+    let dxf3 = stage_symbol_legend(tmp.path());
     let dxf3_s = dxf3.to_str().unwrap();
 
     let (rc3, cli3) = run_cli_json(&["measure", dxf3_s, "--symbols", "--json"]);
@@ -596,6 +594,127 @@ fn cli_and_mcp_parity_on_measure_symbols_and_legend_exclusion() {
             .is_empty(),
         "evidence handles must be populated"
     );
+}
+
+#[test]
+fn measure_symbols_pages_one_large_group_without_renumbering() {
+    use acadrust::entities::Circle;
+    use acadrust::{CadDocument, DwgWriter, EntityType};
+
+    let tmp = hermetic_tempdir();
+    let path = tmp.path().join("circles.dwg");
+    let mut doc = CadDocument::new();
+    for i in 0..205 {
+        let x = f64::from(i % 25) * 5000.0;
+        let y = f64::from(i / 25) * 5000.0;
+        doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0.0, 300.0)))
+            .expect("add circle");
+    }
+    DwgWriter::write_to_file(&path, &doc).expect("write circles");
+
+    let page = |flags: &[&str]| {
+        let mut args = vec!["measure", support::path_str(&path), "--symbols", "--json"];
+        args.extend_from_slice(flags);
+        let (code, body) = run_cli_json(&args);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total"], 1);
+        assert_eq!(body["total_field_instances"], 205);
+        body
+    };
+    let first = page(&[]);
+    let group = &first["symbols"][0];
+    assert_eq!(group["field_count"], 205);
+    assert_eq!(group["instances"].as_array().unwrap().len(), 200);
+    assert_eq!(first["returned_field_instances"], 200);
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["next_offset"], 200);
+
+    let tail = page(&["--offset", "200", "--limit", "0"]);
+    let instances = tail["symbols"][0]["instances"].as_array().unwrap();
+    assert_eq!(instances.len(), 5);
+    assert_eq!(instances[0]["index"], 201);
+    assert_eq!(tail["symbols"][0]["field_count"], 205);
+    assert_eq!(tail["truncated"], false);
+    assert!(tail["next_offset"].is_null());
+
+    let past = page(&["--offset", &usize::MAX.to_string(), "--limit", "5"]);
+    assert_eq!(past["symbols"], json!([]));
+    assert_eq!(past["returned"], 0);
+    assert_eq!(past["truncated"], false);
+    assert!(past["next_offset"].is_null());
+}
+
+fn stage_symbol_legend(dir: &Path) -> PathBuf {
+    let fixture = "03_layer0_exploded_symbols.dxf";
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/takeoff_bench");
+    let path = dir.join(fixture);
+    std::fs::copy(source.join(fixture), &path).expect("copy legend fixture");
+    path
+}
+
+#[test]
+fn measure_symbols_keeps_unmatched_legends_after_the_field_instances() {
+    let tmp = hermetic_tempdir();
+    let path = stage_symbol_legend(tmp.path());
+    // The box contains one downlight from the second group, and no smoke detectors.
+    let page = |limit: &str, offset: &str| {
+        let (code, body) = run_cli_json(&[
+            "measure", support::path_str(&path), "--symbols", "--json",
+            "--bbox", "3300,2800,3700,3200", "--limit", limit, "--offset", offset,
+        ]);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total_field_instances"], 1);
+        body
+    };
+    let first = page("1", "0");
+    let second = page("1", "1");
+    assert_eq!(first["returned_field_instances"], 1);
+    assert_eq!(first["next_offset"], 1);
+    assert_eq!(second["returned_field_instances"], 0);
+    assert_eq!(second["symbols"][0]["field_count"], 0);
+    assert_eq!(second["truncated"], false);
+    assert_eq!(
+        page("0", "0")["symbols"],
+        json!([first["symbols"][0], second["symbols"][0]])
+    );
+}
+
+#[test]
+fn measure_symbols_shares_one_instance_limit_across_legend_groups() {
+    let tmp = hermetic_tempdir();
+    let path = stage_symbol_legend(tmp.path());
+    let page = |limit: &str, offset: usize| {
+        let (code, body) = run_cli_json(&[
+            "measure", support::path_str(&path), "--symbols", "--json",
+            "--limit", limit, "--offset", &offset.to_string(),
+        ]);
+        assert_eq!(code, 0, "{body}");
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["total_field_instances"], 10);
+        assert_eq!(body["total_legend_excluded"], 2);
+        body
+    };
+    let all = page("0", 0);
+    let groups = all["symbols"].as_array().unwrap();
+    let first = groups[0]["instances"].as_array().unwrap();
+    let second = groups[1]["instances"].as_array().unwrap();
+    let split = first.len();
+    let middle = page("3", split - 1);
+    assert_eq!(middle["returned"], 2);
+    assert_eq!(middle["returned_field_instances"], 3);
+    assert_eq!(middle["symbols"][0]["instances"].as_array().unwrap(), &first[split - 1..]);
+    assert_eq!(middle["symbols"][1]["instances"].as_array().unwrap(), &second[..2]);
+    for (i, group) in groups.iter().enumerate() {
+        assert_eq!(middle["symbols"][i]["field_count"], group["field_count"]);
+    }
+    assert_eq!(middle["truncated"], true);
+    assert_eq!(middle["next_offset"], split + 2);
+
+    let last = page("3", 7);
+    assert_eq!(last["returned"], 1);
+    assert_eq!(last["truncated"], false);
+    assert!(last["next_offset"].is_null());
+    assert_eq!(page("3", 10)["symbols"], json!([]));
 }
 
 /// A 100 x 100 square in Model and, on request, a 20 x 10 border in the paper layout.
@@ -811,7 +930,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
     std::fs::create_dir(&with_context).expect("context directory");
     std::fs::write(
         with_context.join(".maiyulao-context.toml"),
-        "[context]\nbase_unit = \"dm\"\nscale = 2.0\n",
+        "[context]\nbase_unit = \"cm\"\nscale = 20.0\n",
     )
     .expect("write context");
 
@@ -826,7 +945,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
         // A 1:20 detail.
         (&plain, "detail.dxf", 4, 50.0, Some("mm"), Some(20.0), true),
         (&plain, "detail.dxf", 4, 50.0, None, Some(20.0), true),
-        // The drawing context says decimetres at 1:2; the options of a call go before it.
+        // The drawing context says centimetres at 1:20; the options of a call go before it.
         (&with_context, "context.dxf", 4, 5.0, None, None, true),
         (&with_context, "context.dxf", 4, 5.0, Some("cm"), Some(20.0), true),
     ] {

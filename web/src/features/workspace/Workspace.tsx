@@ -24,12 +24,13 @@ import type { SigningIn } from '../ask/useSignIn'
 import { CheckPanel } from '../check/CheckPanel'
 import { CommandLine } from '../commands/CommandLine'
 import { OPTION_KEYS } from '../commands/options'
-import { isTiny, usualHeight } from '../commands/textHeight'
+import { isTiny, usualHeight } from '../../../shared/textHeight'
 import { useCommand } from '../commands/useCommand'
 import { useCommandLine } from '../commands/useCommandLine'
 import { ComparePanel } from '../compare/ComparePanel'
 import { HistoryButtons } from '../edit/HistoryButtons'
 import { useEditing } from '../edit/useEditing'
+import { isInRow } from '../edit/history'
 import type { Edits } from '../edit/useHistory'
 import { ExportMenu } from '../export/ExportMenu'
 import { InfoPanel } from '../info/InfoPanel'
@@ -62,6 +63,7 @@ import { Header } from './Header'
 import { Sidebar } from './Sidebar'
 import { useLines } from './useLines'
 import { useProperties } from './useProperties'
+import { isInUse, useShow } from './useShow'
 import { useLayerVisibility } from './useLayerVisibility'
 import { useSheet } from './useSheet'
 
@@ -250,12 +252,16 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
   const saveChecked = () =>
     save.mutate(() => api.export(doc.id, { kind: 'notes-dwg', layout, notes: [], includeAudit: true }))
 
+  const leaveSide = () => {
+    dropSelection()
+    show.forget()
+  }
   const changeTab = (next: Tab) => {
-    if (sideOf(next) !== shownSide) picking.forget()
+    if (sideOf(next) !== shownSide) leaveSide()
     setTab(next)
     if (next === 'ask' && tab !== 'ask') setBeforeAsk({ tab, open: panelOpen })
     // A question can be about the selected objects, but only about those in the version that it is sent with.
-    setFocus((now) => (next === 'ask' && shownSide === 'after' && now?.kind === 'entities' ? now : null))
+    setFocus((now) => (next === 'ask' && shownSide === 'after' && (now?.kind === 'entities' || show.isPointed) ? now : null))
     setPanelOpen(true)
   }
   const openAskBar = () => {
@@ -271,14 +277,14 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     if (!askCode) loadAsk().then(setAskCode, (error: unknown) => notify(errorText(error, t), { bad: true }))
   }
   const closeAsk = () => {
-    if (sideOf(beforeAsk.tab) !== shownSide) dropSelection()
+    if (sideOf(beforeAsk.tab) !== shownSide) leaveSide()
     setTab(beforeAsk.tab)
     setPanelOpen(beforeAsk.open)
   }
   const changeSide = (next: Side) => {
     setSide(next)
-    // The two versions are different files, so an object of one is not in the other.
-    dropSelection()
+    if (next !== shownSide) leaveSide()
+    else dropSelection()
   }
   const changeSheet = (name: string) => {
     sheet.setLayout(name)
@@ -432,6 +438,24 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     onAsk: () => ready && openAskBar(),
   })
 
+  const isWorking = command.tool !== 'select' && command.tool !== 'pan'
+  const show = useShow({
+    docId: doc.id,
+    layout,
+    ready: sheet.hasPicture,
+    isOther: shownSide === 'before' || editing.pending.length > 0,
+    isKnown: (id) => (edits.history ? isInRow(edits.history, id) : id === doc.id),
+    isWorking,
+    isBusy: () => isInUse({ isWorking, typed: line.typed, isDragging: viewer.current?.isBusy() === true, card: cardRef.current }),
+    focus,
+    hidden: layers.hidden,
+    viewer,
+    onFocus: setFocus,
+    onSheet: changeSheet,
+    onLayer: showLayer,
+    notify,
+  })
+
   const select = () => {
     notes.close()
     command.stop()
@@ -445,7 +469,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
 
   // A switch through either the tabs or the comparison buttons invalidates both selections.
   const lastSide = useRef(shownSide)
-  const leaveSide = useEffectEvent(() => {
+  const onSideSwitched = useEffectEvent(() => {
     dropSelection()
     if (command.tool === 'drawOrder') {
       command.stop()
@@ -454,7 +478,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
     }
   })
   useEffect(() => {
-    if (lastSide.current !== shownSide) leaveSide()
+    if (lastSide.current !== shownSide) onSideSwitched()
     lastSide.current = shownSide
   }, [shownSide])
 
@@ -576,7 +600,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
               )}
             </ToolStrip>
             <main className="@container relative min-h-0 flex-1 overflow-hidden">
-              {(sheet.svg || sheet.rawSvg || sheet.drawBin) && sheet.drawing && !sheet.workerFailed ? (
+              {sheet.hasPicture && sheet.drawing && !sheet.workerFailed ? (
                 <Viewer
                   key={layout}
                   ref={viewer}
@@ -651,7 +675,8 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                 </div>
               )}
 
-              <div ref={cardRef} className="pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-start *:pointer-events-auto">
+              {/* On a small screen with the chat open, the card of what the AI selected would cover the place that it shows. */}
+              <div ref={cardRef} className={`pointer-events-none absolute inset-x-3 top-3 z-10 flex justify-start *:pointer-events-auto ${show.isPointed && askShown && !notes.open ? 'max-lg:hidden' : ''}`}>
                 {notes.open ? (
                   <NoteCard
                     key={notes.open.id}
@@ -721,7 +746,7 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                   />
                   {ready && (askCode ? (
                     <askCode.default
-                      about={{ docId: doc.id, layout, selected: asked.map((entity) => entity.handle_hex) }}
+                      about={{ docId: doc.id, layout, selected: asked.map((entity) => entity.handle_hex), isPointed: show.isPointed }}
                       changing={editing.pending.length > 0}
                       inPanel={askShown && askPanel !== null}
                       panel={askPanel}
@@ -731,6 +756,9 @@ export function Workspace({ doc, edits, before, theme, opening, signIn, notify, 
                       onWide={setAskWide}
                       onOpen={() => changeTab('ask')}
                       onClose={closeAsk}
+                      onStart={show.start}
+                      onFollow={show.follow}
+                      onShow={show.goTo}
                       onProblem={(error) => notify(errorText(error, t), { bad: true })}
                     />
                   ) : <RestBar selected={asked.length} onOpen={openAskBar} />)}
