@@ -238,6 +238,23 @@ pub struct AxisGrid {
     pub degradation: cad_kernel::DegradationMeta,
 }
 
+/// Floating-point noise floor for [`AxisGrid::locate_1d`]'s snap test, in ULPs of the compared
+/// magnitude: enough to absorb a few roundings from clustering/averaging axis coords, far below
+/// any drawing precision.
+const LOCATE_NOISE_ULPS: f64 = 16.0;
+
+/// The signed distance reported for an unsnapped axis location. Normally `r2`, but a non-zero
+/// distance that `r2` would print as 0 keeps two significant digits instead, so an unsnapped
+/// `<1` / `>1` / `1-2` location always carries a visible non-zero distance with its real sign.
+fn reported_offset(d: f64) -> f64 {
+    let rounded = r2(d);
+    if rounded != 0.0 || d == 0.0 || !d.is_finite() {
+        return rounded;
+    }
+    // Round through the decimal text so the result is the f64 nearest to e.g. `4.9e-3`.
+    format!("{d:.1e}").parse().unwrap_or(d)
+}
+
 fn r2(v: f64) -> f64 {
     // Past ~1.8e306 `v * 100` overflows to ±inf although `v` is finite. Such a value is already
     // far coarser than 0.01 (its ulp is astronomically larger), so it is its own rounding:
@@ -1194,17 +1211,19 @@ impl AxisGrid {
         } else {
             &axes[pos]
         };
-        // Snap when within tolerance *or* when the reported (r2-rounded) offset would be zero:
-        // an unsnapped "<1"/">1"/"1-2" location must always carry a non-zero distance.
+        // Snapping is a purely geometric decision: the grid's snap tolerance, floored only by
+        // floating-point noise at this magnitude (so a degenerate, zero-scale grid still treats
+        // `0.1 + 0.2` as `0.3`). Display rounding (`r2`) must never decide where a point is.
         let d = val - nearest.coord;
-        if d.abs() <= snap_tol || r2(d) == 0.0 {
+        let noise = LOCATE_NOISE_ULPS * f64::EPSILON * val.abs().max(nearest.coord.abs());
+        if d.abs() <= snap_tol.max(noise) {
             return Some((nearest.label.clone(), nearest.label.clone(), 0.0));
         }
         if val < axes[0].coord {
             return Some((
                 format!("<{}", axes[0].label),
                 axes[0].label.clone(),
-                r2(val - axes[0].coord),
+                reported_offset(val - axes[0].coord),
             ));
         }
         let last = &axes[axes.len() - 1];
@@ -1212,7 +1231,7 @@ impl AxisGrid {
             return Some((
                 format!(">{}", last.label),
                 last.label.clone(),
-                r2(val - last.coord),
+                reported_offset(val - last.coord),
             ));
         }
         // With a finite `val` and finite coords, reaching here means `axes[0] < val < last`, so two
@@ -1225,7 +1244,7 @@ impl AxisGrid {
         Some((
             format!("{}-{}", lo.label, hi.label),
             lo.label.clone(),
-            r2(val - lo.coord),
+            reported_offset(val - lo.coord),
         ))
     }
 
@@ -1276,11 +1295,13 @@ impl AxisGrid {
 
         let x_loc = Self::locate_1d(&self.x_axes, x, snap_tol);
         let y_loc = Self::locate_1d(&self.y_axes, y, snap_tol);
+        // Offsets arrive already rounded by `reported_offset`; re-rounding here with `r2` would
+        // print a sub-centimetre unsnapped distance as "+0".
         let fmt_off = |v: f64| -> String {
             if v >= 0.0 {
-                format!("+{}", r2(v))
+                format!("+{v}")
             } else {
-                format!("{}", r2(v))
+                format!("{v}")
             }
         };
         let description = match (&x_loc, &y_loc) {
@@ -2853,19 +2874,26 @@ mod tests {
         assert_eq!(located_desc(&single, 10.01, 5.0).as_deref(), Some(">1轴 (距1轴 +10.01)"));
         assert_eq!(located_desc(&single, -10.01, 5.0).as_deref(), Some("<1轴 (距1轴 -10.01)"));
 
-        // Degenerate zero-length line (no scale at all): only sub-display-precision offsets snap,
-        // and every unsnapped side always carries a non-zero distance.
+        // Degenerate zero-length line (no scale at all): snapping stays geometric, so only
+        // floating-point noise snaps. A sub-centimetre offset is *not* on the axis just because
+        // `r2` would print it as 0; it stays on its side with a visible non-zero distance.
         let mut dot = locator_axis("A", "horizontal", 100.0);
         dot.span = [7.0, 7.0];
         let dot = locator_grid(vec![], vec![dot]);
-        assert_eq!(located_desc(&dot, 0.0, 100.004).as_deref(), Some("A轴"));
-        assert_eq!(located_desc(&dot, 0.0, 99.996).as_deref(), Some("A轴"));
+        assert_eq!(located_desc(&dot, 0.0, 100.0).as_deref(), Some("A轴"));
+        assert_eq!(located_desc(&dot, 0.0, 100.004).as_deref(), Some(">A轴 (距A轴 +0.004)"));
+        assert_eq!(located_desc(&dot, 0.0, 99.996).as_deref(), Some("<A轴 (距A轴 -0.004)"));
+        assert_eq!(located_desc(&dot, 0.0, 100.0049).as_deref(), Some(">A轴 (距A轴 +0.0049)"));
         assert_eq!(located_desc(&dot, 0.0, 100.006).as_deref(), Some(">A轴 (距A轴 +0.01)"));
         assert_eq!(located_desc(&dot, 0.0, 99.994).as_deref(), Some("<A轴 (距A轴 -0.01)"));
-        for y in [100.0049, 100.0051, 99.9951, 99.9949, 100.5, 99.5] {
-            let desc = located_desc(&dot, 0.0, y).unwrap();
-            assert!(desc == "A轴" || desc.contains("(距A轴 "), "y={y} desc={desc}");
-            assert!(!desc.contains("+0)") && !desc.contains("-0)") && !desc.contains('?'), "y={y} desc={desc}");
+        let near = dot.locate_point(0.0, 99.996).unwrap();
+        assert_eq!((near.y_interval.as_str(), near.y_ref.as_str(), near.y_offset), ("<A", "A", -0.004));
+        for y in [100.0049, 100.0051, 99.9951, 99.9949, 100.5, 99.5, 100.0 + 1e-9, 100.0 - 1e-9] {
+            let loc = dot.locate_point(0.0, y).unwrap();
+            assert_ne!(loc.description, "A轴", "y={y}");
+            assert!(loc.description.contains("(距A轴 "), "y={y} desc={}", loc.description);
+            assert!(loc.y_offset != 0.0 && loc.y_offset.signum() == (y - 100.0).signum(), "y={y}");
+            assert!(!loc.description.contains("+0)") && !loc.description.contains("-0)"), "y={y}");
         }
 
         // One X axis crossing one Y axis: the bbox is a single point, so the drawn length (5000)
@@ -2888,14 +2916,77 @@ mod tests {
             Some("<1轴交>A轴 (距1轴 -12.5, 距A轴 +20)")
         );
 
-        // Two-direction grids keep their bbox-based tolerance; the rounding guard only removes
-        // the impossible "outside the grid by 0" case.
+        // Two-direction grids keep their bbox-based tolerance: 8 is inside it (snaps), 8.5 is not.
         let both = locator_grid(
             vec![locator_axis("1", "vertical", 0.0), locator_axis("2", "vertical", 4000.0)],
             vec![locator_axis("A", "horizontal", 0.0), locator_axis("B", "horizontal", 3000.0)],
         );
         assert_eq!(located_desc(&both, 4008.0, 3000.0).as_deref(), Some("2轴交B轴"));
         assert_eq!(located_desc(&both, 4008.5, 3000.0).as_deref(), Some(">2轴交B轴 (距2轴 +8.5, 距B轴 +0)"));
+    }
+
+    /// PR #1109 review: the snap decision must not depend on display rounding (`r2`). Positive:
+    /// exact hits and pure floating-point noise snap even with a zero snap tolerance. Negative:
+    /// anything geometrically off the axis keeps its side and a non-zero, correctly signed
+    /// distance, on every branch (`<`, `>`, interval), even below display precision.
+    #[test]
+    fn test_locate_1d_snap_is_geometric_not_display_rounding() {
+        let axis = |label: &str, coord: f64| locator_axis(label, "vertical", coord);
+        // Positive: zero tolerance still snaps exact hits and accumulated float noise.
+        let noisy = [axis("1", 0.1 + 0.2)];
+        assert_eq!(
+            AxisGrid::locate_1d(&noisy, 0.3, 0.0),
+            Some(("1".to_string(), "1".to_string(), 0.0))
+        );
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 1e6)], 1e6 + 1e-10, 0.0),
+            Some(("1".to_string(), "1".to_string(), 0.0))
+        );
+        // Positive: within the geometric tolerance snaps, regardless of how r2 would round it.
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 0.0)], 0.2, 0.25),
+            Some(("1".to_string(), "1".to_string(), 0.0))
+        );
+        // Negative: just outside a zero tolerance is off-axis, with a visible non-zero distance.
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 0.0)], 0.003, 0.0),
+            Some((">1".to_string(), "1".to_string(), 0.003))
+        );
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 0.0)], -0.003, 0.0),
+            Some(("<1".to_string(), "1".to_string(), -0.003))
+        );
+        // Negative: just outside a non-zero tolerance is off-axis even though r2 gives 0.
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 0.0)], 0.004, 0.001),
+            Some((">1".to_string(), "1".to_string(), 0.004))
+        );
+        // Interval branch: a tightly spaced pair with a sub-precision offset from `lo`.
+        let tight = [axis("1", 0.0), axis("2", 0.001)];
+        assert_eq!(
+            AxisGrid::locate_1d(&tight, 0.0004, 0.000_001),
+            Some(("1-2".to_string(), "1".to_string(), 0.0004))
+        );
+        // Regular offsets are unchanged: still r2-rounded.
+        assert_eq!(
+            AxisGrid::locate_1d(&[axis("1", 0.0), axis("2", 4000.0)], 3240.126, 8.0),
+            Some(("1-2".to_string(), "1".to_string(), 3240.13))
+        );
+    }
+
+    #[test]
+    fn test_reported_offset_keeps_sub_precision_distances_non_zero() {
+        assert_eq!(reported_offset(0.0), 0.0);
+        assert_eq!(reported_offset(12.345), 12.35);
+        assert_eq!(reported_offset(-0.006), -0.01);
+        assert_eq!(reported_offset(0.004), 0.004);
+        assert_eq!(reported_offset(-0.004), -0.004);
+        assert_eq!(reported_offset(0.00491), 0.0049);
+        assert_eq!(reported_offset(1e-9), 1e-9);
+        for v in [f64::MAX, f64::MIN] {
+            assert_eq!(reported_offset(v), v);
+        }
+        assert!(reported_offset(f64::NAN).is_nan());
     }
 
     #[test]
