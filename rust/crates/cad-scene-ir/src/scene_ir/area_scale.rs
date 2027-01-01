@@ -38,10 +38,11 @@ pub fn loop_area_unavailable_reason(reasons: &[String], existing: Option<String>
 
 pub const UNIT_CONTEXT_CONFLICT: &str = "unit_context_conflicts_with_calibration";
 
-/// Compare linear conversions using the same 2% band as the unit-note checks.
+/// Compare linear conversions with the scale consensus' shared same-value band
+/// (inclusive, relative to the calibration).
 /// Only an independently resolved scale is evidence against a saved unit.
 pub fn context_unit_conflicts(saved: f64, calibrated: Option<f64>) -> bool {
-    const BAND: f64 = 0.02;
+    use crate::scale_consensus::SAME_VALUE_REL_BAND as BAND;
     calibrated.is_some_and(|m| {
         m.is_finite() && m > 0.0 && !(m * (1.0 - BAND)..=m * (1.0 + BAND)).contains(&saved)
     })
@@ -198,6 +199,23 @@ mod tests {
         // Without a scale the saved unit is compared as is.
         let (r, s, conflict) = resolve_with_unit_context(None, Some(0.001), None, false, true, calibrated);
         assert_eq!((r.0, s, conflict), (Some(0.01), None, true));
+    }
+
+    #[test]
+    fn saved_unit_band_is_the_scale_consensus_band() {
+        use crate::scale_consensus::SAME_VALUE_REL_BAND as BAND;
+        // Both band edges agree; one step past either edge conflicts. 0 and -0.0 are never a
+        // calibration, and a non-finite one is not evidence either.
+        for m in [1.0, 0.0254, 1e-300, 1e300] {
+            for saved in [m * (1.0 - BAND), m, m * (1.0 + BAND)] {
+                assert!(!context_unit_conflicts(saved, Some(m)), "{saved} vs {m}");
+            }
+            assert!(context_unit_conflicts(m * (1.0 - 1.01 * BAND), Some(m)));
+            assert!(context_unit_conflicts(m * (1.0 + 1.01 * BAND), Some(m)));
+        }
+        for m in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(!context_unit_conflicts(1.0, Some(m)), "{m}");
+        }
     }
 
     #[test]

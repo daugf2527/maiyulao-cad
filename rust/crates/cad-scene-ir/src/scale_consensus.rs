@@ -31,6 +31,11 @@ use crate::{
     round_sig12, CalibratedScale, DeclaredUnitVote, DimScaleSample, UnitMismatchWarning,
 };
 
+/// Relative band within which two independently derived linear conversions are the same
+/// physical value (e.g. printed overrides in `detect_override_dim_consensus`, or a saved
+/// project unit against the drawing calibration).
+pub const SAME_VALUE_REL_BAND: f64 = 0.02;
+
 /// Plausible physical door leaf width range in meters (`doorWidthCheck`).
 const DOOR_MIN_M: f64 = 0.55;
 const DOOR_MAX_M: f64 = 1.35;
@@ -416,7 +421,7 @@ fn detect_override_dim_consensus(raw_pairs: &[(f64, f64)]) -> Option<OverrideDim
         .copied()
         .filter(|&(val, meas)| {
             !raw_pairs.iter().any(|&(ov, om)| {
-                (val - ov).abs() / val.max(ov).max(1e-12) > 0.02
+                (val - ov).abs() / val.max(ov).max(1e-12) > SAME_VALUE_REL_BAND
                     && (meas - om).abs() / meas.max(om).max(1e-12) < 0.01
             })
         })
