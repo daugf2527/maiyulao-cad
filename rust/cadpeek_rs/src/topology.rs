@@ -12,7 +12,7 @@ use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_bbox_rotated_indexed_with_layers, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -270,6 +270,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -829,29 +831,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None
@@ -1405,6 +1386,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         degradation,
         partial_reasons: loop_summary.partial_reasons.clone(),
         loop_work_used: loop_summary.loop_work_used,
@@ -2913,12 +2895,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -3071,6 +3103,7 @@ fn hash_curve_samples_canonical(
 #[derive(Clone, Copy)]
 struct CachedBlockDigest {
     digest: u64,
+    has_content: bool,
     subtree_inserts: usize,
     /// The hidden spline frames in the block, apart from what it shows; 0 for none.
     frames: u64,
@@ -3094,9 +3127,45 @@ impl Default for BlockDigests {
 
 impl BlockDigests {
     #[inline]
+    // A layer-zero child inherits this particular instance's effective layer.
     fn key(block_name: &str, parent_layer: &str) -> (String, String) {
         let p = if parent_layer.is_empty() { "0" } else { parent_layer };
         (block_name.to_ascii_lowercase(), p.to_ascii_lowercase())
+    }
+
+    // Only complete traversals enter the cache. An OFF placement with no
+    // visible contents must not become a change just because it moved.
+    // Attributes follow the same $ATTMODE rule as the layout (#1482).
+    fn empty_off_insert(
+        &self,
+        doc: &CadDocument,
+        ins: &acadrust::entities::Insert,
+        layer: &str,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        self.hashes.get(&Self::key(&ins.block_name, layer)).is_some_and(|c| !c.has_content)
+            && !ins.attributes.iter().any(|a| {
+                let raw = cad_kernel::effective_child_layer(&a.common.layer, layer, 1);
+                let effective = if raw.is_empty() { "0" } else { raw };
+                cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility)
+                    && !states.get(&effective.to_ascii_lowercase())
+                        .is_some_and(cad_kernel::expander::layer_hides_leaf)
+            })
+    }
+
+    // A hidden top-level INSERT still shows its children on ON layers unless it is
+    // frozen, suppressed, or OFF with nothing visible left.
+    fn hides_top_level(
+        &self,
+        doc: &CadDocument,
+        e: &EntityType,
+        states: &HashMap<String, crate::LayerState>,
+    ) -> bool {
+        !entity_is_visible(e, states)
+            && cad_kernel::as_insert(e).is_none_or(|ins| {
+                crate::doc_loader::entity_blocks_container(e, states)
+                    || self.empty_off_insert(doc, ins, &ins.common.layer, states)
+            })
     }
 }
 
@@ -3151,10 +3220,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -3211,9 +3276,12 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
         }
@@ -3410,12 +3478,15 @@ fn compute_block_hash_rec(
             let raw_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_parent, child_depth);
             let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
-            let vis = layer_states
-                .get(&eff_ly.to_ascii_lowercase())
-                .map(|ls| ls.visible)
-                .unwrap_or(true);
-            if vis {
-                item_hashes.push(hash_entity_local_content(
+            let state = layer_states.get(&eff_ly.to_ascii_lowercase());
+            let insert = cad_kernel::as_insert(be);
+            let blocked = if insert.is_some() {
+                state.is_some_and(cad_kernel::expander::layer_blocks_container)
+            } else {
+                state.is_some_and(cad_kernel::expander::layer_hides_leaf)
+            };
+            if !blocked {
+                let digest = hash_entity_local_content(
                     doc,
                     decode_ctx,
                     be,
@@ -3426,7 +3497,13 @@ fn compute_block_hash_rec(
                     q_step,
                     &mut max_sub_inserts,
                     &mut incomplete,
-                ));
+                );
+                if state.is_some_and(|ls| ls.off)
+                    && insert.is_some_and(|ins| cache.empty_off_insert(doc, ins, eff_ly, layer_states))
+                {
+                    continue;
+                }
+                item_hashes.push(digest);
                 frames.extend(hidden_frame::block_child_frame(be, eff_ly, cache, q_step));
             }
         }
@@ -3439,6 +3516,7 @@ fn compute_block_hash_rec(
     hash_i64(&mut h, q(bp.x));
     hash_i64(&mut h, q(bp.y));
     hash_i64(&mut h, item_hashes.len() as i64);
+    let has_content = !item_hashes.is_empty();
     for ih in item_hashes {
         hash_bytes(&mut h, &ih.to_le_bytes());
     }
@@ -3448,6 +3526,7 @@ fn compute_block_hash_rec(
             cache_key,
             CachedBlockDigest {
                 digest,
+                has_content,
                 subtree_inserts: max_sub_inserts,
                 frames: hidden_frame::combine_frames(frames),
             },
@@ -3467,7 +3546,7 @@ fn compute_block_content_hashes_for_ents(
     let mut stack = Vec::new();
     for &e in ents {
         if let Some(ins) = cad_kernel::as_insert(e) {
-            if entity_is_visible(e, layer_states) {
+            if !crate::doc_loader::entity_blocks_container(e, layer_states) {
                 let raw_ly = cad_kernel::effective_child_layer(&ins.common.layer, "", 0);
                 let eff_ly = if raw_ly.is_empty() { "0" } else { raw_ly };
                 compute_block_hash_rec(
@@ -3629,10 +3708,10 @@ fn extract_diff_entities_aligned(
     let q = |v: f64| quantize(v, q_step);
     let q_att = att_offset_quantizer(do_rot.then_some((cos_a, sin_a)), align, q_step);
     for &e in &ents {
-        if !entity_is_visible(e, &layer_states) {
+        if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
@@ -4654,6 +4733,8 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
 
     #[test]
     fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {

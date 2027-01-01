@@ -10,8 +10,7 @@ use crate::dimensions_scale::{
 };
 use crate::doc_loader::{entity_is_visible, CachedCadDoc, ProbeInfo};
 use crate::geometry_core::{
-    compute_smart_bbox_rs, detect_ucs_deg, layout_entities, resolve_active_layout_with_reason,
-    BBoxDict, LayoutSummary, TextItem,
+    compute_smart_bbox_rs, detect_ucs_deg, layout_entities, BBoxDict, LayoutSummary, TextItem,
 };
 use crate::titleblock_tables::{
     extract_design_notes_rs, extract_grid_tables_rs, extract_title_block_layered_with_aliases_rs,
@@ -27,6 +26,9 @@ mod entity_extract;
 mod layout_analysis;
 mod table_extract;
 mod walk_bridge;
+#[cfg(test)]
+#[path = "inspect_engine/tests.rs"]
+mod unresolved_insert_tests;
 
 pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D};
 use context::ExtractionAccum;
@@ -212,6 +214,7 @@ pub fn inspect_doc_rs_with_aliases(
         probe,
         InspectRunOptions {
             layout_arg,
+            exact_raw_layout: false,
             auto_rotate,
             include_occluded,
             retain_rows: true,
@@ -230,6 +233,7 @@ pub struct InspectOutputOpts<'a> {
     pub fields: Option<&'a str>,
     pub include_entities: bool,
     pub single_layout: bool,
+    pub exact_raw_layout: bool,
     pub tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
 }
 
@@ -253,6 +257,7 @@ pub fn inspect_for_output(
             fields,
             include_entities,
             single_layout: true,
+            exact_raw_layout: false,
             tb_aliases: None,
         },
     )
@@ -279,6 +284,7 @@ pub fn inspect_for_output_scoped(
             fields,
             include_entities,
             single_layout,
+            exact_raw_layout: false,
             tb_aliases: None,
         },
     )
@@ -303,7 +309,7 @@ fn inspect_and_detect_frames(
 ) -> Result<(InspectOutput, Option<batch_frames::FramesOutput>), String> {
     let selected = parse_fields_set(opts.fields);
     let wants = |key: &str| selected.as_ref().is_none_or(|set| set.contains(key));
-    let frames = wants("frames");
+    let frames = wants("frames") || wants("sub_views");
     let rows = opts.include_entities && wants("entity_rows");
     let discover_paper =
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
@@ -313,8 +319,8 @@ fn inspect_and_detect_frames(
         || need_callouts
         || wants("calibrated_scale")
         || need_degraded;
-    let need_title_block = wants("title_block") || need_notes;
-    let need_ole = wants("ole_tables") || need_notes || need_degraded;
+    let need_title_block = wants("title_block") || need_notes || frames;
+    let need_ole = wants("ole_tables") || need_notes || need_degraded || frames;
     let need_grid_tables = wants("grid_tables")
         || wants("grid_tables_total")
         || wants("grid_tables_truncated")
@@ -322,7 +328,8 @@ fn inspect_and_detect_frames(
         || wants("diagonal_headers")
         || wants("stitched_tables")
         || need_title_block
-        || need_degraded;
+        || need_degraded
+        || frames;
     // `dims[].bound_targets` is reported by `dims` and carried into the frame sections.
     let need_dim_binding = wants("dims") || frames;
     // Consumers of the deduplicated/stitched text view: the semantic analyzers, the dimension
@@ -357,6 +364,7 @@ fn inspect_and_detect_frames(
         cached.probe.for_layout(opts.layout).into_owned(),
         InspectRunOptions {
             layout_arg: opts.layout,
+            exact_raw_layout: opts.exact_raw_layout,
             auto_rotate: opts.rotate,
             include_occluded: opts.include_occluded,
             retain_rows: rows || frames,
@@ -397,12 +405,23 @@ fn inspect_and_detect_frames(
 
 struct InspectRunOptions<'a> {
     layout_arg: &'a str,
+    exact_raw_layout: bool,
     auto_rotate: bool,
     include_occluded: bool,
     retain_rows: bool,
     discover_paper: bool,
     tb_aliases: Option<Arc<cad_protocol::TitleBlockAliasMap>>,
     field_needs: LayoutFieldNeeds,
+}
+
+impl<'a> InspectRunOptions<'a> {
+    fn layout_selector(&self) -> cad_scene_ir::geometry_core::LayoutSelector<'a> {
+        if self.exact_raw_layout {
+            cad_scene_ir::geometry_core::LayoutSelector::ExactRaw(self.layout_arg)
+        } else {
+            cad_scene_ir::geometry_core::LayoutSelector::Selector(self.layout_arg)
+        }
+    }
 }
 
 /// Thin delegation to [`SceneMat2D::apply`] (zero hand-rolled affine math).
@@ -460,7 +479,7 @@ fn extract_active_layout_entities<'doc>(
     blk_visit_budget: &mut usize,
     accum: &mut ExtractionAccum,
 ) -> Result<(), String> {
-    walk_bridge::walk_active_layout(
+    let outcome = walk_bridge::walk_active_layout(
         ctx,
         raw_layout,
         br_h,
@@ -469,6 +488,7 @@ fn extract_active_layout_entities<'doc>(
         blk_visit_budget,
         accum,
     )?;
+    accum.unresolved_blocks.extend(outcome.unresolved_blocks);
     Ok(())
 }
 
@@ -504,6 +524,9 @@ fn collect_paper_layouts_summary(
         let ps_boxes = ps.boxes;
         if hybrid {
             accum.proxy_banners_filtered.add(ps_banners_filtered);
+            // Hybrid output merges this layout's content, so its dangling references degrade it
+            // too; explicit Model only lists PaperSpace summaries and keeps its own diagnostics.
+            accum.unresolved_blocks.extend(ps.unresolved_blocks);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;
@@ -624,9 +647,10 @@ fn inspect_with_rows_inner(
     let mut deps = fidelity_ext::XrefDependencies::default();
 
     let mut ctx = DocViewContext::new(doc, Some(path));
-    ctx.set_tb_aliases(opts.tb_aliases);
+    ctx.set_tb_aliases(opts.tb_aliases.clone());
     let (raw_layout, br_h, ents, layouts, layout_selection_reason) =
-        resolve_active_layout_with_reason(doc, opts.layout_arg, &ctx.layer_states)?;
+        cad_scene_ir::geometry_core::resolve_layout_with_selector(doc, opts.layout_selector(), &ctx.layer_states)
+            .map_err(String::from)?;
     let ucs_deg = if opts.auto_rotate {
         detect_ucs_deg(doc, &raw_layout, &ents, &ctx.layer_states)
     } else {
@@ -726,7 +750,8 @@ fn inspect_with_rows_inner(
 
     // Auto Model retains its historical hybrid output. Explicit Model only advertises
     // paper content in summaries. The "all" caller already inspects each layout.
-    let hybrid = opts.layout_arg.is_empty() || opts.layout_arg.eq_ignore_ascii_case("auto");
+    let hybrid = !opts.exact_raw_layout
+        && (opts.layout_arg.is_empty() || opts.layout_arg.eq_ignore_ascii_case("auto"));
     let paper_layouts_summary =
         if (hybrid || opts.discover_paper) && raw_layout.eq_ignore_ascii_case("Model") {
             collect_paper_layouts_summary(
@@ -1760,6 +1785,7 @@ mod tests {
                 raw_name: "Model".to_string(),
                 entities: 100,
                 annotations: 10,
+                direct_texts: 4,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1768,6 +1794,7 @@ mod tests {
                 raw_name: "Sheet1".to_string(),
                 entities: 25,
                 annotations: 8,
+                direct_texts: 3,
                 direct_native_tables: 1,
                 block_handle: Handle::NULL,
             },
@@ -1776,6 +1803,7 @@ mod tests {
                 raw_name: "Empty".to_string(),
                 entities: 0,
                 annotations: 0,
+                direct_texts: 0,
                 direct_native_tables: 0,
                 block_handle: Handle::NULL,
             },
@@ -1785,6 +1813,7 @@ mod tests {
         assert_eq!(rich[0].name, "Sheet1");
         assert_eq!(other.len(), 1);
         assert_eq!(other[0].name, "Sheet1");
+        assert_eq!(other[0].texts, 3);
         assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
     }
 }

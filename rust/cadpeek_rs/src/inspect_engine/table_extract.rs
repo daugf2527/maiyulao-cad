@@ -16,12 +16,32 @@ pub(crate) struct TablePlacement<'a> {
     pub mat: SceneMat2D,
     pub rotation: Rotation2D,
     pub space_tag: Option<&'a str>,
+    pub clips: &'a [crate::scene_ir::ActiveClip],
+}
+
+impl TablePlacement<'_> {
+    #[inline]
+    pub(crate) fn in_clip(&self, wx: f64, wy: f64) -> bool {
+        self.clips.iter().all(|clip| clip.passes(wx, wy))
+    }
 }
 
 pub(crate) struct TableOutputSink<'a> {
     pub out_texts: &'a mut Vec<TextItem>,
     pub out_tables: &'a mut Vec<NativeTableItem>,
     pub non_finite_table_count: &'a mut usize,
+}
+
+fn table_cell_in_clip(
+    layout: &hatch_table::MergedTableLayout,
+    cell_pos: (usize, usize),
+    placement: &TablePlacement<'_>,
+) -> bool {
+    if placement.clips.is_empty() {
+        return true;
+    }
+    let wbounds = layout.cell_bounds(cell_pos.0, cell_pos.1, |x, y| placement.mat.apply(x, y));
+    placement.in_clip((wbounds[0] + wbounds[2]) * 0.5, (wbounds[1] + wbounds[3]) * 0.5)
 }
 
 pub(crate) fn extract_table_entity(
@@ -97,24 +117,22 @@ pub(crate) fn extract_table_entity(
                                 .trim()
                                 .to_string();
                             if !s.is_empty() {
-                                let (wx, wy) = mat.apply(
-                                    tb.insertion_point.x + m.insertion_point.x,
-                                    tb.insertion_point.y + m.insertion_point.y,
-                                );
-                                let (rx, ry) = rot.rotate_xy(wx, wy);
-                                blk_texts.push((rx, ry, s));
+                                let (wx, wy) = mat.apply(tb.insertion_point.x + m.insertion_point.x, tb.insertion_point.y + m.insertion_point.y);
+                                if placement.in_clip(wx, wy) {
+                                    let (rx, ry) = rot.rotate_xy(wx, wy);
+                                    blk_texts.push((rx, ry, s));
+                                }
                             }
                         }
                         EntityType::Text(t) => {
                             let sfont = ctx.primary_decode_font(&t.style);
                             let s = decode_ctx.decode_text(&t.value, sfont).trim().to_string();
                             if !s.is_empty() {
-                                let (wx, wy) = mat.apply(
-                                    tb.insertion_point.x + t.insertion_point.x,
-                                    tb.insertion_point.y + t.insertion_point.y,
-                                );
-                                let (rx, ry) = rot.rotate_xy(wx, wy);
-                                blk_texts.push((rx, ry, s));
+                                let (wx, wy) = mat.apply(tb.insertion_point.x + t.insertion_point.x, tb.insertion_point.y + t.insertion_point.y);
+                                if placement.in_clip(wx, wy) {
+                                    let (rx, ry) = rot.rotate_xy(wx, wy);
+                                    blk_texts.push((rx, ry, s));
+                                }
                             }
                         }
                         _ => {}
@@ -149,6 +167,9 @@ pub(crate) fn extract_table_entity(
                 let Some(layout) = &merged_layout else {
                     continue;
                 };
+                if !table_cell_in_clip(layout, (r_idx, c_idx), placement) {
+                    continue;
+                }
                 let bounds = layout.cell_bounds(r_idx, c_idx, |x, y| {
                     let (wx, wy) = mat.apply(x, y);
                     rot.rotate_xy(wx, wy)
@@ -275,6 +296,10 @@ pub(crate) fn extract_table_entity(
             .trim()
             .to_string();
         if !ftxt.is_empty() && !seen_cell_texts.contains(&ftxt) {
+            let (fwx, fwy) = mat.apply(0.5 * (raw_bb.0 + raw_bb.2), 0.5 * (raw_bb.1 + raw_bb.3));
+            if !placement.in_clip(fwx, fwy) {
+                continue;
+            }
             seen_cell_texts.insert(ftxt.clone());
             cell_count += 1;
             let fcx = 0.5 * (bb.0 + bb.2);

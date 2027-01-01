@@ -100,7 +100,7 @@ pub fn build(path: &str, layout: &str, source: Option<&str>) -> Result<OriginInd
         let opts = crate::pdf_export::origin_options(&prepared)?;
         let (scene, pdf) =
             crate::rich_ir::normalize::build_for_index(doc, file, &prepared, &opts, filter);
-        scene.check_text_layout()?;
+        scene.check_publish_limits()?;
         if pdf.walk_limited {
             return Err(CadError::resource_limit(
                 "PDF origin index traversal exceeded the array or entity limit",

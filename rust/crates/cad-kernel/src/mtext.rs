@@ -31,12 +31,7 @@ pub fn mtext_rotation(m: &MText) -> f64 {
 /// the block, decompile and query outputs share one range. A non-finite angle
 /// stays non-finite so callers can still reject it.
 pub fn mtext_rotation_deg(m: &MText) -> f64 {
-    let deg = mtext_rotation(m).to_degrees().rem_euclid(360.0);
-    if deg == 0.0 || deg >= 360.0 {
-        0.0
-    } else {
-        deg
-    }
+    crate::transform::wrap_deg(mtext_rotation(m).to_degrees())
 }
 
 /// Map ASCII superscript-eligible characters (`0-9+-=()ni`) to Unicode superscripts.
@@ -517,7 +512,7 @@ pub fn parse_mtext_spans_with_mappers(
                     cleaned
                 };
             } else {
-                span.text = decode_span(&span.text, eff_font).replace('\t', " ");
+                span.text = decode_span(&span.text, eff_font);
             }
             if let Some(ch) = span.text.chars().next_back() {
                 previous_digit = ch.is_ascii_digit();

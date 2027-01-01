@@ -389,6 +389,13 @@ fn visit_extent_entity(
     if !matches!(ent, EntityType::Point(_)) {
         acc.any_non_point = true;
     }
+    if let EntityType::AttributeDefinition(def) = ent {
+        // A cached block also uses the identity matrix. Only depth distinguishes
+        // its empty constant defaults and variable templates from standalone tags.
+        if depth > 0 && cad_scene_ir::scene_ir::attdef_instance_value(def).is_none() {
+            return Ok(());
+        }
+    }
     if let Some(b) = clipped_leaf_extent(ent, world, is_identity, ctx).map_err(|e| e.to_string())? {
         union_bbox(&mut acc.bbox, b);
     }
@@ -515,7 +522,7 @@ fn has_snap_expr(v: &Value) -> bool {
     }
 }
 
-fn is_deferred_raw(raw: &Value) -> bool {
+pub(super) fn is_deferred_raw(raw: &Value) -> bool {
     let Some(obj) = raw.as_object() else {
         return true;
     };
@@ -597,6 +604,13 @@ pub(crate) struct NativeDrawingBuilder {
 
 fn source_line(lines: Option<&Value>, n: usize) -> Option<u64> {
     lines?.get(n)?.as_u64()
+}
+
+fn entity_error(index: usize, line: Option<u64>, error: impl std::fmt::Display) -> String {
+    match line {
+        Some(line) => format!("entities[{index}]: {error} (script line {line})"),
+        None => format!("entities[{index}]: {error}"),
+    }
 }
 
 impl NativeDrawingBuilder {
@@ -924,7 +938,7 @@ impl NativeDrawingBuilder {
         self.push_chunk_from(items, None)
     }
 
-    /// `lines` has the script line of each item, or nothing when the run is not traced.
+    /// `lines` has the script line of each item when supplied by the VM.
     pub(crate) fn push_chunk_from(
         &mut self,
         items: Vec<Value>,
@@ -968,7 +982,7 @@ impl NativeDrawingBuilder {
                 continue;
             }
             let item: Item =
-                serde_json::from_value(raw).map_err(|e| format!("entity: {e}"))?;
+                serde_json::from_value(raw).map_err(|e| entity_error(self.immediate_count, line, e))?;
             let weight = match &item.shape {
                 Shape::Insert { block, .. } => self
                     .batch
@@ -982,11 +996,13 @@ impl NativeDrawingBuilder {
             self.batch.reserve(1, weight)?;
             let h = entities::add_item(&mut self.doc, item, None, 0).map_err(|e| {
                 self.batch.give_back(1, weight);
-                format!("entities[{idx}]: {e}")
+                entity_error(idx, line, e)
             })?;
             self.record_entity_obstacles(h);
             self.batch.record_immediate(idx, kind, h);
-            self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            if crate::cad_trace::is_enabled() {
+                self.batch.source_lines.extend(line.map(|line| (idx, line)));
+            }
             self.immediate_count += 1;
         }
         if crate::cad_trace::is_enabled() {
@@ -1222,12 +1238,15 @@ impl NativeDrawingBuilder {
             let len = model_len(&self.doc);
             self.batch
                 .add(&mut self.doc, item, idx)
-                .map_err(|e| format!("entities[{idx}]: {e}"))?;
+                .map_err(|e| {
+                    let line = self.batch.source_lines.get(&idx).copied();
+                    entity_error(idx, line, e)
+                })?;
             counts.push(model_len(&self.doc).saturating_sub(len));
         }
         self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
-        let base_op = self.batch.created_count();
+        let base_op = self.batch.next_input_index();
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
