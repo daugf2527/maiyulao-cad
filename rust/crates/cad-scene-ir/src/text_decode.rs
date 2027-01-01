@@ -376,14 +376,16 @@ pub fn resolve_effective_block_name_rs(
     let raw_is_dyn = raw_br.is_some_and(|br| doc.is_dynamic_block(br.handle));
     // An anonymous `*U...` name marks an unresolved dynamic instance (or one whose parent
     // was recovered) even when its block record cannot be found by name.
-    let raw_is_anon = ins.block_name.starts_with("*U");
+    let raw_is_anon = cad_kernel::is_anonymous_block_name(&ins.block_name);
     if let Some(def_h) = cad_kernel::expander::resolve_canonical_definition_handle(doc, ins) {
         // Compare handles, not names: the block-record name index is case-insensitive, so a
         // static INSERT spelled `door` resolves to its own `DOOR` record without any parent.
         let recovered = raw_br.map(|br| br.handle) != Some(def_h);
         if recovered || raw_is_dyn || doc.is_dynamic_block(def_h) {
             // A handle still naming its own anonymous definition has not recovered a parent.
-            if let Some(name) = find_name_by_handle(def_h).filter(|n| !n.starts_with("*U")) {
+            let name = find_name_by_handle(def_h)
+                .filter(|n| !cad_kernel::is_anonymous_block_name(n));
+            if let Some(name) = name {
                 return (name, true);
             }
         }

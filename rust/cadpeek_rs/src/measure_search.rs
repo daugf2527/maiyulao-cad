@@ -378,8 +378,8 @@ fn collect_quantities<'a>(
     for bi in instances.filter(|_| count_blocks) {
         total_inserts += 1;
         let is_dyn = bi.is_dynamic_block
-            || bi.block_name.starts_with("*U")
-            || bi.raw_block_name.starts_with("*U");
+            || cad_kernel::is_anonymous_block_name(&bi.block_name)
+            || cad_kernel::is_anonymous_block_name(&bi.raw_block_name);
         let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
             count: 0,
             layers: HashSet::new(),
@@ -401,7 +401,9 @@ fn collect_quantities<'a>(
         .map(|(block, acc)| {
             let mut layers: Vec<String> = acc.layers.into_iter().collect();
             layers.sort();
-            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
+            let canonical_block = if acc.dynamic_count > 0
+                && !cad_kernel::is_anonymous_block_name(&block)
+            {
                 Some(block.clone())
             } else {
                 None

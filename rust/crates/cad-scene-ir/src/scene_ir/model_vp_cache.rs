@@ -2085,10 +2085,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),
-            // An unresolved anonymous `*U...` name is not a canonical block name (#1614).
-            canonical_block: (is_dynamic_block || block_name != ins.block_name)
+            // `resolve_effective_block_name_rs` only renames dynamic inserts, so the flag alone
+            // decides; an unresolved anonymous `*U...` name is not a canonical block (#1614).
+            canonical_block: is_dynamic_block
                 .then(|| block_name.clone())
-                .filter(|name| !name.starts_with("*U")),
+                .filter(|name| !cad_kernel::is_anonymous_block_name(name)),
             block_name,
             raw_block_name: ins.block_name.clone(),
             is_dynamic_block,

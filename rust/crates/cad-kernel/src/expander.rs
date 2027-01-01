@@ -212,6 +212,16 @@ pub fn resolve_block_record<'a>(doc: &'a CadDocument, block_name: &str) -> Optio
     doc.block_records.get(block_name)
 }
 
+/// Whether `name` is an anonymous dynamic-block instance name (`*U...`). DWG/DXF block names
+/// are case-insensitive, so `*u1` and `*U1` name the same record; this is the single prefix
+/// test shared by scene IR and the dynamic-block enablers (#1614).
+#[inline]
+pub fn is_anonymous_block_name(name: &str) -> bool {
+    name.as_bytes()
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"*U"))
+}
+
 /// Canonical block-record lookup for an `INSERT` entity.
 #[inline]
 pub fn resolve_insert_block<'a>(doc: &'a CadDocument, ins: &Insert) -> Option<&'a BlockRecord> {

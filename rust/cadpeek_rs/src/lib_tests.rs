@@ -3933,5 +3933,62 @@ fn test_issue1614_anonymous_dynamic_block_canonical_name_parity() {
     assert_eq!(b.canonical_block, None);
     assert_eq!(b.dynamic_count, 0);
 
+    /// `*U5` whose `AcDbBlockRepBTag` points at another anonymous record. The target is spelled
+    /// `*u6` so the case-insensitive anonymous-name test is exercised on the recovered side too.
+    fn with_tag_to_other_anonymous() -> (CadDocument, Handle) {
+        let mut doc = CadDocument::new();
+        let other = add_block(&mut doc, "*u6", true);
+        add_block(&mut doc, "*U5", true);
+        let mut app = AppId::new("AcDbBlockRepBTag");
+        app.handle = doc.allocate_handle();
+        doc.app_ids.add(app).unwrap();
+        let mut ins = Insert::new("*U5", Vector3::ZERO);
+        ins.common.extended_data.add_record(ExtendedDataRecord {
+            application_name: "AcDbBlockRepBTag".to_string(),
+            values: vec![XDataValue::Handle(other)],
+        });
+        let ins_h = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        (doc, ins_h)
+    }
+
+    // Negative: a definition handle naming another anonymous `*U...` record is not a recovered
+    // parent. Scene IR and the enablers both keep the raw name (no `*u6`, no canonical block).
+    let (doc, ins_h) = with_tag_to_other_anonymous();
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, "*U5", "scene must not adopt another anonymous record");
+    assert_eq!(row.canonical_block, None, "anonymous target is not a canonical block");
+    assert!(row.is_dynamic_block);
+    let Some(EntityType::Insert(insert)) = doc.get_entity(ins_h) else {
+        panic!("tagged anonymous insert missing");
+    };
+    let info = cad_enablers::extract_dynamic_block_instance(&doc, insert);
+    assert_eq!(
+        info.canonical_block_name, "*U5",
+        "enablers must not adopt another anonymous record"
+    );
+
+    // Negative: a lower-case `*u8` spelling of an unresolved anonymous instance is still an
+    // anonymous dynamic instance (block names are case-insensitive) with no canonical block.
+    let mut doc = CadDocument::new();
+    add_block(&mut doc, "*U8", true);
+    doc.add_entity(EntityType::Insert(Insert::new("*u8", Vector3::ZERO)))
+        .unwrap();
+    let scene = crate::scene_ir::build_normalized_scene(&doc, "Model", &[]).expect("scene");
+    let row = &scene.block_instances[0];
+    assert_eq!(row.block_name, "*u8");
+    assert_eq!(row.canonical_block, None, "lower-case unresolved *u is not canonical");
+    assert!(row.is_dynamic_block, "lower-case *u is anonymous like *U");
+    let path = dir.join("negative_anon_lower.dxf");
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let st = stats_impl(path.to_str().unwrap(), "Model", false, None, None).expect("stats");
+    let b = st
+        .by_block
+        .iter()
+        .find(|b| b.block.eq_ignore_ascii_case("*U8"))
+        .expect("lower-case anonymous row");
+    assert_eq!(b.canonical_block, None, "measure: lower-case *u is not canonical");
+    assert_eq!(b.dynamic_count, 1, "measure: lower-case *u counts as dynamic");
+
     let _ = fs::remove_dir_all(&dir);
 }
