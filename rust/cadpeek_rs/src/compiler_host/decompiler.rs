@@ -532,19 +532,9 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
-/// `deg` wrapped into [0, 360) for an angle the -Z mirror (`180 - a`, `-a`)
-/// produced. `f64::rem_euclid` can round a tiny negative input up to exactly
-/// `360.0` (`(180.0 - 180.00000000000003).rem_euclid(360.0) == 360.0`), and a
-/// zero may come back as `-0.0`; both are the plan-view angle 0. Any other
-/// value, NaN included, is left as `rem_euclid` gives it.
-pub(super) fn wrap_deg(deg: f64) -> f64 {
-    let m = deg.rem_euclid(360.0);
-    if m == 360.0 || m == 0.0 {
-        0.0
-    } else {
-        m
-    }
-}
+/// Angles the -Z mirror (`180 - a`, `-a`) produced fold into `[0, 360)` through the
+/// kernel's shared helper, the same one block defs and MTEXT report through.
+pub(super) use cad_kernel::wrap_deg;
 
 /// OCS baseline angle of a TEXT in degrees; a non-finite angle reads as 0.
 fn text_ocs_deg(t: &acadrust::entities::Text) -> f64 {

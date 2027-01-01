@@ -47,7 +47,7 @@ pub(super) fn extract(
     ctx: &RoomExtractContext<'_>,
     budget: AecRoomsBudget,
 ) -> Result<VirtualRoomsReport, CadError> {
-    let (base, inferred) = resolve_scene_unit_to_mm(scene, ctx.pack, ctx.units);
+    let (base, inferred, scale_source) = resolve_scene_unit_to_mm(scene, ctx.pack, ctx.units);
     let mut groups = BTreeMap::<&str, Partition>::new();
     for (i, row) in scene.entities.iter().enumerate() {
         groups.entry(&row.space).or_default().rows.push(i);
@@ -124,6 +124,7 @@ pub(super) fn extract(
         out.degradation.push("virtual_rooms_unprojected_tarch_excluded".to_owned());
     }
     out.unit_to_mm = base;
+    out.scale_source = scale_source;
     for (i, room) in out.virtual_rooms.iter_mut().enumerate() {
         room.id = i + 1;
     }

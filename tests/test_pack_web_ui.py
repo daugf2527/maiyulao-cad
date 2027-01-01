@@ -453,6 +453,16 @@ class TestRepoPackFonts(unittest.TestCase):
         for name, raw in packed.items():
             self.assertEqual(raw, (MONO_PKG / "files" / f"{name}.woff2").read_bytes(), name)
 
+    def test_require_dist_fails_when_built_dist_is_missing(self) -> None:
+        from unittest import mock
+
+        missing = REPO_PACK.parent / "__nonexistent_dist__"
+        self.assertEqual(pwu._check_pack(missing, REPO_PACK), 0)
+        self.assertEqual(pwu._check_pack(missing, REPO_PACK, require_dist=True), 1)
+        # Single `is_file()` check: a disappearing index.html must never skip parity under --require-dist.
+        with mock.patch.object(Path, "is_file", side_effect=[True, False]):
+            self.assertEqual(pwu._check_pack(missing, REPO_PACK, require_dist=True), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
