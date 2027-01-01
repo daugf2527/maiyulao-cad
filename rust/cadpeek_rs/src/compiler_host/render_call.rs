@@ -80,6 +80,9 @@ pub(super) fn call_render_in_process(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if matches!(ext.as_str(), "pdf" | "svg") {
+        crate::command_dispatch::refuse_vector_max_kb(get("max_kb").is_some())?;
+    }
     let result = match ext.as_str() {
         "pdf" => {
             let out = execute_pdf_render(&PdfRenderRequest {

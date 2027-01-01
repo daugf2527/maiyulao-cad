@@ -149,7 +149,7 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         norm: None,
         layers: &[],
         max_px: DEFAULT_RENDER_MAX_PX,
-        max_kb: DEFAULT_RENDER_MAX_KB,
+        max_kb: None,
         ctb: None,
         grid: false,
         font: None,
@@ -197,6 +197,12 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
             format: SplitFramesFormat::Jpg
         }
     );
+
+    let mut capped = base_render.clone();
+    capped.max_kb = Some(DEFAULT_RENDER_MAX_KB);
+    assert_eq!(capped.validate_and_route().unwrap(), RenderRoute::Raster);
+    capped.format = Some("svg");
+    assert_eq!(capped.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
 
     // 3. Sub-request validators fail closed
     let bad_pdf = PdfRenderRequest {
@@ -492,6 +498,31 @@ fn cli_and_mcp_fail_closed_with_identical_error_codes() {
             "{label}: CLI error_code mismatch: {cli_val}"
         );
     }
+}
+
+#[test]
+fn refuses_unused_route_options() {
+    let tmp = hermetic_tempdir();
+    let input = tmp.path().join("square.dxf");
+    write_area_fixture(&input, false);
+    let file = input.to_str().unwrap();
+    let pdf = tmp.path().join("sheet.PDF");
+    let svg = tmp.path().join("sheet.svg");
+    let dir = tmp.path().join("sheets");
+    for args in [
+        vec!["render", file, "-o", pdf.to_str().unwrap(), "--max-kb", "100", "--json"],
+        vec!["render", file, "-o", svg.to_str().unwrap(), "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", dir.to_str().unwrap(), "--split-frames", "--format", "pdf", "--max-kb", "0", "--json"],
+        vec!["query", file, "--instances", "--include-points", "--json"],
+        vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
+    ] {
+        let (code, body) = run_cli_json(&args);
+        assert_eq!(code, 2, "{args:?}: {body}");
+        assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
+    }
+    assert!(!pdf.exists() && !svg.exists() && !dir.exists());
+    assert_eq!(run_cli_json(&["render", file, "-o", svg.to_str().unwrap(), "--json"]).0, 0);
+    assert_eq!(run_cli_json(&["query", file, "--include-points", "--json"]).0, 0);
 }
 
 #[test]

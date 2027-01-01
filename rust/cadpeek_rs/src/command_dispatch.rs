@@ -1597,6 +1597,7 @@ pub fn pyo3_query_json(opts: &Pyo3QueryOpts<'_>) -> Result<String, CadError> {
 fn pyo3_query_flags<'a>(opts: &Pyo3QueryOpts<'a>, has_instances: bool) -> QueryFlagSpec<'a> {
     QueryFlagSpec {
         has_instances,
+        include_points: opts.include_points,
         include_blocks: opts.include_blocks,
         include_properties: opts.include_properties,
         all_layouts: opts.layout.eq_ignore_ascii_case("all"),
@@ -1975,7 +1976,8 @@ pub struct RenderRequest<'a> {
     pub norm: Option<(f64, f64, f64, f64)>,
     pub layers: &'a [String],
     pub max_px: u32,
-    pub max_kb: usize,
+    /// Preserve an explicit limit, even when it equals the raster default.
+    pub max_kb: Option<usize>,
     pub ctb: Option<&'a str>,
     pub grid: bool,
     pub font: Option<&'a str>,
@@ -2118,12 +2120,28 @@ fn refuse_unconsumed_overlays(
     Ok(())
 }
 
+/// Vector writers cannot honor a JPEG size target. Scripts and the CLI share this error.
+pub(crate) fn refuse_vector_max_kb(specified: bool) -> Result<(), CadError> {
+    if specified {
+        return Err(CadError::invalid_args(
+            "max_kb does not apply to PDF or SVG output; omit it or render a JPEG",
+        ));
+    }
+    Ok(())
+}
+
 impl<'a> RenderRequest<'a> {
     /// Fail-closed validation and polymorphic route resolution shared by CLI `render` and MCP `cad_render`.
     ///
     /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         let route = self.resolve_route()?;
+        if matches!(route, RenderRoute::Pdf | RenderRoute::Svg
+            | RenderRoute::SplitFrames { format: SplitFramesFormat::Pdf })
+            || (route == RenderRoute::ExportCad && self.export_cad_writes_pdf())
+        {
+            refuse_vector_max_kb(self.max_kb.is_some())?;
+        }
         refuse_unconsumed_overlays(
             route,
             self.labels_json,
@@ -2703,6 +2721,7 @@ pub struct QueryFlagSpec<'a> {
     pub has_text: bool,
     pub has_like_bbox: bool,
     pub has_instances: bool,
+    pub include_points: bool,
     pub include_blocks: bool,
     pub include_properties: bool,
     pub all_layouts: bool,
@@ -2742,6 +2761,11 @@ impl<'a> QueryFlagSpec<'a> {
         if self.has_instances && self.has_text {
             return Err(CadError::invalid_args(
                 "`instances` cannot be combined with `text`; omit `instances` to filter entities by both `block` and `text`",
+            ));
+        }
+        if self.has_instances && self.include_points {
+            return Err(CadError::invalid_args(
+                "`instances` cannot be combined with `include_points`; query entities for point data",
             ));
         }
         if self.include_blocks && (!self.has_instances || aggregate) {
@@ -3505,7 +3529,7 @@ mod tests {
             norm: None,
             layers: &[],
             max_px: DEFAULT_RENDER_MAX_PX,
-            max_kb: DEFAULT_RENDER_MAX_KB,
+            max_kb: None,
             ctb: None,
             grid: false,
             font: None,

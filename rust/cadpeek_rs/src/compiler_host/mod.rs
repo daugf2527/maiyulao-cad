@@ -1327,6 +1327,7 @@ pub(super) fn call_query_in_process(
         has_text: text.is_some(),
         has_like_bbox: false,
         has_instances: instances,
+        include_points,
         include_blocks: false,
         include_properties,
         all_layouts: layout.eq_ignore_ascii_case("all"),

@@ -555,9 +555,9 @@ struct RenderArgs {
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
-    /// Target max JPEG size in KB (use <=100 for VLM context windows)
-    #[arg(long, default_value_t = 100)]
-    max_kb: usize,
+    /// Target max JPEG size in KB (default 100). Omit for PDF or SVG.
+    #[arg(long)]
+    max_kb: Option<usize>,
     /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
     #[arg(long)]
     grid: bool,
@@ -2670,6 +2670,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 has_text: text.is_some(),
                 has_like_bbox: like_bbox.is_some(),
                 has_instances: instances,
+                include_points,
                 include_blocks,
                 include_properties,
                 all_layouts: layout.eq_ignore_ascii_case("all"),
@@ -3234,7 +3235,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                         req.cad_format,
                         req.theme,
                         req.max_px,
-                        req.max_kb,
+                        req.max_kb.unwrap_or(command_dispatch::DEFAULT_RENDER_MAX_KB),
                         req.ctb,
                         req.font,
                         req.grid,
@@ -3307,7 +3308,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             bbox: req.bbox,
                             norm: req.norm,
                             max_px: req.max_px,
-                            max_kb: req.max_kb,
+                            max_kb: req.max_kb.unwrap_or(command_dispatch::DEFAULT_RENDER_MAX_KB),
                             ctb: req.ctb,
                             grid: req.grid,
                             font: req.font,

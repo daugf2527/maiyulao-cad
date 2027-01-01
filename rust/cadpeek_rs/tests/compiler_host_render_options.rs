@@ -124,15 +124,18 @@ return {
   ctb: attempt("ctb.png", { ctb: "office.ctb" }),
   labels_json: attempt("labels.png", { labels_json: "labels.json" }),
   grid: attempt("grid.svg", { grid: true }),
-  off: attempt("off.png", { plot: false, tiles: null, grid: false }),
+  max_kb: attempt("size.svg", { max_kb: 100 }),
+  pdf: attempt("size.pdf", { max_kb: 50 }),
+  off: attempt("off.png", { plot: false, tiles: null, grid: false, max_kb: 1 }),
 };
 "#,
     );
-    for name in ["plot", "ctb", "labels_json", "grid"] {
+    for name in ["plot", "ctb", "labels_json", "grid", "max_kb"] {
         assert!(got[name].as_str().is_some_and(|m| m.contains(name)), "{name}: {got}");
     }
+    assert!(got["pdf"].as_str().is_some_and(|m| m.contains("max_kb")), "{got}");
     assert_eq!(got["off"], "rendered");
-    for name in ["plot.pdf", "ctb.png", "labels.png", "grid.svg"] {
+    for name in ["plot.pdf", "ctb.png", "labels.png", "grid.svg", "size.svg", "size.pdf"] {
         assert!(!ws.path().join(name).exists(), "{name} was written");
     }
 }

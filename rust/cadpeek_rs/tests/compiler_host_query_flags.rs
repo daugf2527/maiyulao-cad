@@ -64,6 +64,8 @@ fn filters_that_a_query_cannot_apply_are_refused() {
     for (call, want) in [
         (r#"doc.query({ text: "ROOM", count_only: true })"#, "counts cannot combine with text"),
         (r#"doc.query({ text: "ROOM", instances: true })"#, "cannot be combined with `text`"),
+        (r#"cad.query("plan.dxf", { instances: true, include_points: true })"#, "include_points"),
+        (r#"doc.query({ type: "INSERT", include_points: true })"#, "include_points"),
         (r#"doc.query({ type: "LINE", group_by: "block_name" })"#, "query INSERT instances separately"),
         (r#"doc.query({ group_by: "color" })"#, "expected 'layer', 'type', or 'block_name'"),
     ] {
