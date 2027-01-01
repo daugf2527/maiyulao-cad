@@ -185,6 +185,8 @@ struct EmitCtx {
     linetype_defs: Vec<(String, String)>,
     /// Upper-cased text style name -> how replay rebuilds it (see `TextStyleRebuild`).
     text_style_defs: Vec<(String, TextStyleRebuild)>,
+    /// How replay rebuilds the Standard dimension style.
+    standard_dim_style: StandardDimStyle,
 }
 
 impl EmitCtx {
@@ -342,7 +344,9 @@ impl EmitCtx {
         }
         match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
-            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            Some(f) if cad_kernel::is_valid_mtext_line_spacing_factor(f) => {
+                opt += &format!(", line_spacing: {}", fmt_num(f))
+            }
             _ => self.skip("MTEXT_LAYOUT"),
         }
         opt
@@ -395,15 +399,11 @@ pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
-fn is_forbidden_cad_char(c: char) -> bool {
-    c.is_control() || r#"<>/\":;?*|,=`"#.contains(c)
-}
-
 pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if is_forbidden_cad_char(c) { '_' } else { c })
+        .map(|c| if crate::writeback::spec_audit::is_illegal_symbol_char(c) { '_' } else { c })
         .collect();
     let mut base = if cleaned.is_empty() {
         fallback_prefix.to_owned()
@@ -532,19 +532,9 @@ pub(super) fn ocs_mirrored(normal: acadrust::types::Vector3) -> Option<bool> {
     }
 }
 
-/// `deg` wrapped into [0, 360) for an angle the -Z mirror (`180 - a`, `-a`)
-/// produced. `f64::rem_euclid` can round a tiny negative input up to exactly
-/// `360.0` (`(180.0 - 180.00000000000003).rem_euclid(360.0) == 360.0`), and a
-/// zero may come back as `-0.0`; both are the plan-view angle 0. Any other
-/// value, NaN included, is left as `rem_euclid` gives it.
-pub(super) fn wrap_deg(deg: f64) -> f64 {
-    let m = deg.rem_euclid(360.0);
-    if m == 360.0 || m == 0.0 {
-        0.0
-    } else {
-        m
-    }
-}
+/// Angles the -Z mirror (`180 - a`, `-a`) produced fold into `[0, 360)` through the
+/// kernel's shared helper, the same one block defs and MTEXT report through.
+pub(super) use cad_kernel::wrap_deg;
 
 /// OCS baseline angle of a TEXT in degrees; a non-finite angle reads as 0.
 fn text_ocs_deg(t: &acadrust::entities::Text) -> f64 {
@@ -977,7 +967,8 @@ struct DimEmitCtx<'a> {
     handle: &'a str,
     layer: &'a str,
     appearance: Appearance,
-    /// `lineweight` / `linetype` options the dimension sets itself.
+    /// The text options of `DimText`, then the `lineweight` / `linetype`
+    /// options the dimension sets itself.
     stroke: &'a str,
     /// The dimension's plane faces -Z (`ocs_mirrored`): its OCS angles read
     /// mirrored in plan view.
@@ -1114,6 +1105,99 @@ fn emit_radial_dim(
     true
 }
 
+/// What a DIMENSION shows as its text and where (#1260): the text override
+/// (DXF 1), the text middle point (DXF 11, OCS, placed by hand when 70 has
+/// bit 128) and the dimension style (DXF 3), as `d.raw` options and record
+/// fields, plus the reasons for `loss_report` of what replay cannot rebuild.
+#[derive(Default)]
+struct DimText {
+    js: String,
+    record: serde_json::Map<String, Value>,
+    lost: Vec<&'static str>,
+}
+
+fn dimension_text(d: &acadrust::entities::Dimension) -> DimText {
+    fn lose(out: &mut DimText, reason: &'static str) {
+        if !out.lost.contains(&reason) {
+            out.lost.push(reason);
+        }
+    }
+    let base = d.base();
+    let mut out = DimText::default();
+    // "" and "<>" both show the measurement, which replay writes by default.
+    if let Some(text) = base.text_override().filter(|s| !s.is_empty() && *s != "<>") {
+        out.record.insert("text_override".into(), json!(text));
+        // The same check `cad.Drawing` applies, so the emitted code never fails.
+        if crate::drawing::check_text(text).is_ok() {
+            let _ = write!(out.js, ", text_override: {}", js_str(text));
+        } else {
+            lose(&mut out, "DIMENSION_TEXT");
+        }
+    }
+    // An unset point (the origin, not placed by hand) means the default place,
+    // which replay computes itself; any other stored point is where the text is.
+    let p = base.text_middle_point;
+    if base.text_user_positioned || p.x != 0.0 || p.y != 0.0 {
+        match crate::dimension_text_middle_wcs(d) {
+            Some((x, y)) => {
+                out.record.insert("text_middle_point".into(), json!([x, y]));
+                let _ = write!(out.js, ", text_middle_point: [{}, {}]", fmt_num(x), fmt_num(y));
+            }
+            None => lose(&mut out, "DIMENSION_TEXT"),
+        }
+    }
+    // Replay defines no dimension style but Standard, so another style (and
+    // the text height, arrows and gaps it sets) is not rebuilt.
+    let style = base.style_name.trim();
+    if !style.is_empty() && !style.eq_ignore_ascii_case("Standard") {
+        out.record.insert("style".into(), json!(style));
+        lose(&mut out, "DIMENSION_STYLE");
+    }
+    out
+}
+
+/// How replay gets the Standard dimension style back. `cad.Drawing` sets its
+/// Standard from `dimension_height` alone (`settings::set_dimension_height`),
+/// so a file Standard with the sizes `dimension_height: DIMTXT` gives is
+/// rebuilt by writing that option; a dimension on Standard whose style in
+/// effect (DSTYLE overrides included) differs from it is counted as
+/// `DIMENSION_STYLE`, as a redefined text Standard is (`standard_text_style_rebuild`).
+struct StandardDimStyle {
+    /// The file Standard's DIMTXT and the Standard replay creates from it, when
+    /// the two draw at the same sizes.
+    replay: Option<(f64, acadrust::tables::DimStyle)>,
+    /// A dimension relying on `replay` was emitted.
+    used: bool,
+}
+
+impl StandardDimStyle {
+    fn of(doc: &CadDocument) -> Self {
+        use crate::drawing::settings::{created_standard_dim_style, same_dimension_sizes};
+        let replay = doc.dim_styles.get("Standard").and_then(|s| {
+            let created = created_standard_dim_style(s.dimtxt).ok()?;
+            same_dimension_sizes(s, &created).then_some((s.dimtxt, created))
+        });
+        Self { replay, used: false }
+    }
+
+    /// Whether replay draws `d`, a dimension on Standard, at its own sizes.
+    fn rebuilds(&mut self, doc: &CadDocument, d: &acadrust::entities::Dimension) -> bool {
+        let (Some((_, created)), Some(standard)) = (&self.replay, doc.dim_styles.get("Standard")) else {
+            return false;
+        };
+        let in_effect = doc.dim_style_in_effect(standard, &d.base().common.extended_data);
+        let ok = crate::drawing::settings::same_dimension_sizes(&in_effect, created);
+        self.used |= ok;
+        ok
+    }
+
+    /// The `cad.Drawing` option that rebuilds Standard, once a dimension uses it.
+    fn drawing_opt(&self) -> Option<String> {
+        let (h, _) = self.replay.as_ref().filter(|_| self.used)?;
+        Some(format!(", dimension_height: {}", fmt_num(*h)))
+    }
+}
+
 pub(super) fn decompile_dimension_entity(
     d: &acadrust::entities::Dimension,
     handle: &str,
@@ -1125,18 +1209,25 @@ pub(super) fn decompile_dimension_entity(
     let normal = d.base().normal;
     let mirrored = ocs_mirrored(normal);
     let start = entities_json.len();
+    let text = dimension_text(d);
+    let opts = format!("{}{}", text.js, style.stroke);
     // A tilted dimension is only recorded: its code goes to a scratch buffer.
     let mut scratch = String::new();
     let mut ctx = DimEmitCtx {
         handle,
         layer,
         appearance: Appearance::new(&d.base().common, style.color),
-        stroke: style.stroke,
+        stroke: &opts,
         mirrored: mirrored == Some(true),
         entities_json: &mut *entities_json,
         code: if mirrored.is_some() { &mut *code } else { &mut scratch },
     };
     let ok = dispatch_dimension(d, &mut ctx);
+    for rec in &mut entities_json[start..] {
+        if let Some(obj) = rec.as_object_mut() {
+            obj.extend(text.record.clone());
+        }
+    }
     if mirrored.is_none() {
         // `cad.Drawing` writes dimensions in plan view only, and flattening a
         // tilted one changes what it measures. Its record keeps the stored
@@ -1213,11 +1304,7 @@ pub(super) fn collect_layout_entities<'a>(doc: &'a CadDocument, layout_name: &st
 /// rejects, or a pattern outside 1..12 plain lengths).
 fn linetype_def_js(doc: &CadDocument, name: &str) -> Option<String> {
     let lt = doc.line_types.get(name)?;
-    let name_ok = !lt.name.is_empty()
-        && lt.name.trim() == lt.name
-        && lt.name.encode_utf16().count() <= 255
-        && !lt.name.contains(is_forbidden_cad_char);
-    if !name_ok
+    if !crate::drawing::valid_name(&lt.name)
         || !(1..=12).contains(&lt.elements.len())
         || lt.elements.iter().any(|e| e.complex.is_some())
         || lt.description.chars().any(char::is_control)
@@ -1963,7 +2050,18 @@ fn emit_single_entity(
                 list.extend(tmp);
             }
             match ok {
-                Ok(()) => ctx.emitted_count += 1,
+                Ok(()) => {
+                    ctx.emitted_count += 1;
+                    let mut lost = dimension_text(d.as_ref()).lost;
+                    // `dimension_text` already counts a style other than
+                    // Standard; one on Standard is checked against replay's.
+                    if !lost.contains(&"DIMENSION_STYLE") && !ctx.standard_dim_style.rebuilds(doc, d.as_ref()) {
+                        lost.push("DIMENSION_STYLE");
+                    }
+                    for reason in lost {
+                        ctx.skip(reason);
+                    }
+                }
                 Err(reason) => ctx.skip(reason),
             }
         }
@@ -2192,7 +2290,9 @@ fn emit_insert_or_skip(
         {
             attrs_valid = false;
         }
-        attrs.insert(a.tag.clone(), a.value.clone());
+        // Same first-wins rule as `cad_kernel::fold_insert_attribs`; a repeated tag already
+        // cleared `attrs_valid`, so replay refuses it and reports the loss.
+        attrs.entry(a.tag.clone()).or_insert_with(|| a.value.clone());
     }
     if *is_top_level {
         if let Some(list) = target.entities_json.as_mut() {
@@ -2526,8 +2626,13 @@ pub(super) fn decompile_document_with_opts(
     let units = scene.units.name.clone();
     let code_units = super::construction_ir::normalize_ir_units(&units);
     let mut code = String::new();
+    // Where `new cad.Drawing` takes an option known only once every entity is
+    // emitted (`dimension_height`).
+    let mut drawing_opts_at = None;
     if opts.include_code {
-        let _ = writeln!(code, "const d = new cad.Drawing({{ units: {} }});", js_str(&code_units));
+        let _ = write!(code, "const d = new cad.Drawing({{ units: {}", js_str(&code_units));
+        drawing_opts_at = Some(code.len());
+        let _ = writeln!(code, " }});");
     }
     let visible_entities: Vec<&EntityType> = collect_layout_entities(doc, &scene.active_layout)
         .into_iter()
@@ -2556,6 +2661,7 @@ pub(super) fn decompile_document_with_opts(
         emitted_count: 0,
         linetype_defs: layers.linetype_defs,
         text_style_defs,
+        standard_dim_style: StandardDimStyle::of(doc),
     };
     for _ in 0..layers.lost_transparency {
         ctx.skip("LAYER_TRANSPARENCY");
@@ -2596,6 +2702,9 @@ pub(super) fn decompile_document_with_opts(
             scratch_code.clear();
         }
     }
+    if let (Some(at), Some(opt)) = (drawing_opts_at, ctx.standard_dim_style.drawing_opt()) {
+        code.insert_str(at, &opt);
+    }
     let structure = struct_acc.finish();
     let lossy = ctx.skipped_count > 0;
     let replayable = ctx.emitted_count > 0 && ctx.emitted_count <= MAX_EMITTED_ENTITIES;
@@ -2618,4 +2727,30 @@ pub(super) fn decompile_document_with_opts(
             "skipped_by_type": ctx.skipped_by_type,
         },
     })
+}
+
+#[cfg(test)]
+mod name_sanitize_tests {
+    use super::sanitize_cad_name;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sanitized_names_pass_the_drawing_symbol_name_rule_1300() {
+        let mut used = HashSet::from(["0".to_owned()]);
+        let quotes = "'".repeat(300);
+        let raw = ["Owner's", "A,B", "A_B", "x`y", "云 墙-1", "$P#1", "''", "  ", "a\tb", quotes.as_str()];
+        let got: Vec<String> = raw.iter().map(|r| sanitize_cad_name(r, &mut used, "LAYER")).collect();
+        // The apostrophe is a legal extended-name character and stays as is.
+        assert_eq!(&got[..7], ["Owner's", "A_B", "A_B_2", "x_y", "云 墙-1", "$P#1", "''"]);
+        assert_eq!(got[7], "LAYER");
+        // Symbol-table names compare case-insensitively, so "a_b" collides with
+        // the earlier "A_B" and "A_B_2" and takes the next free suffix.
+        assert_eq!(got[8], "a_b_3");
+        assert_eq!(got[9], "'".repeat(240));
+        let mut seen = HashSet::new();
+        for name in &got {
+            assert!(crate::drawing::valid_name(name), "{name:?}");
+            assert!(seen.insert(name.to_ascii_lowercase()), "duplicate {name:?}");
+        }
+    }
 }

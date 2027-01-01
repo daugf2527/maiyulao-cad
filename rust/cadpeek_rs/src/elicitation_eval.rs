@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use acadrust::CadDocument;
-use cad_enablers::{extract_all_dynamic_blocks, DynamicBlockInstanceInfo};
 use cad_plugin_api::{
     diagnose_scene_ambiguities_with_pack, AnonymousBlockStat, CalibratedDimStats,
     ElicitationEnvelope, FrameSummaryBrief, GapHistogramBucket, RulePack, SceneSummaryView,
@@ -215,10 +214,24 @@ impl SceneSummarySignals {
     }
 }
 
+/// Whether `m_per_unit` is a usable calibrated scale (metres per CAD unit): finite and positive.
+pub(crate) fn is_usable_m_per_unit(m_per_unit: f64) -> bool {
+    m_per_unit.is_finite() && m_per_unit > 0.0
+}
+
+/// Metres per CAD unit a takeoff (rooms, symbols) calibrated from drawing evidence, or `None`
+/// when it only inferred the unit or the scale is unusable. Feeds `calibrated_m_per_unit` so a
+/// `$INSUNITS = 0` drawing with a calibrated scale is not asked for its base unit.
+pub(crate) fn takeoff_calibrated_m_per_unit(unit_to_mm: f64, unit_inferred: bool) -> Option<f64> {
+    (!unit_inferred)
+        .then_some(unit_to_mm / 1000.0)
+        .filter(|m| is_usable_m_per_unit(*m))
+}
+
 /// Name a scale the measure calibrated from drawing evidence (metres per CAD unit): the
 /// canonical unit whose exact length it is, otherwise the scale itself (`0.05 m/unit`).
 fn calibrated_unit_label(m_per_unit: f64) -> Option<String> {
-    if !m_per_unit.is_finite() || m_per_unit <= 0.0 {
+    if !is_usable_m_per_unit(m_per_unit) {
         return None;
     }
     let m = crate::round_sig12(m_per_unit);
@@ -353,7 +366,6 @@ pub fn finalize_context_only(opts: &EnvelopeFinalizeOpts<'_>) -> Result<ContextE
 #[derive(Clone)]
 pub struct CachedQueryEnrich {
     pub query_summary: SceneSummaryView,
-    pub dynamic_blocks: Vec<DynamicBlockInstanceInfo>,
 }
 
 impl CachedQueryEnrich {
@@ -369,11 +381,7 @@ impl CachedQueryEnrich {
     ) -> Self {
         let signals = SceneSummarySignals::from_file_and_layout(file_path, active_layout);
         let query_summary = build_scene_summary(doc, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Build query enrichment directly from an already-constructed [`NormalizedScene`],
@@ -389,11 +397,7 @@ impl CachedQueryEnrich {
         );
         let query_summary =
             build_scene_summary_from_scene(Some(doc), scene, &signals, Some(VerbKind::Query), None);
-        let dynamic_blocks = extract_all_dynamic_blocks(doc);
-        Self {
-            query_summary,
-            dynamic_blocks,
-        }
+        Self { query_summary }
     }
 
     /// Evaluate query-verb elicitation from the cached summary plus any page-reported
@@ -1392,6 +1396,16 @@ mod tests {
         assert_eq!(hint(Some("Millimeters"), Some(0.05)).as_deref(), Some("Millimeters"));
         for uncalibrated in [None, Some(0.0), Some(-0.01), Some(f64::NAN), Some(f64::INFINITY)] {
             assert_eq!(hint(Some("Unitless"), uncalibrated), None, "{uncalibrated:?}");
+        }
+    }
+
+    #[test]
+    fn takeoff_calibration_is_dropped_when_inferred_or_unusable() {
+        assert_eq!(takeoff_calibrated_m_per_unit(10.0, false), Some(0.01));
+        assert_eq!(takeoff_calibrated_m_per_unit(1.0, false), Some(0.001));
+        assert_eq!(takeoff_calibrated_m_per_unit(10.0, true), None, "an inferred unit is no calibration");
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(takeoff_calibrated_m_per_unit(bad, false), None, "{bad:?}");
         }
     }
 

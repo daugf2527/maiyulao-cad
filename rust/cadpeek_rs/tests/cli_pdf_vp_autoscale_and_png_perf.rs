@@ -179,8 +179,8 @@ fn title_block_iso_wide_polylines_shadings_and_tiling_patterns_roundtrip_cleanly
 
             let tb = null;
             if ({has_tb}) {{
-                const m0 = cad.measure("tb.dwg", {{ loops: true, scale: 1.0, to_m: 0.001 }});
-                const l0 = cad.measure("tb.dwg", {{ length: true, scale: 1.0, to_m: 0.001 }});
+                const m0 = cad.measure("tb.dwg", {{ loops: true, unit: "mm" }});
+                const l0 = cad.measure("tb.dwg", {{ length: true, unit: "mm" }});
                 cad.render("tb.dwg", "tb.pdf");
                 const impTb = cad.importPdf("tb.pdf", "tb_back.dwg", {{ scale: 2.1334348046676813 }});
                 // Also verify automatic /VP import without passing scale!

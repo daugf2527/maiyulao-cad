@@ -132,6 +132,40 @@ impl<'a> MeasureRequest<'a> {
         }
     }
 
+    /// Host INSERT placements one layout's response counts, so `dynamic_bom_variants`
+    /// shares the scope of `by_block` (or of the `--instances` rows).
+    fn insert_handles(&self, layout: &str, bbox: Bounds, instances: bool) -> Result<Vec<u64>, CadError> {
+        let o = &self.options;
+        crate::measure_search::measure_insert_handles(
+            o.file,
+            &crate::measure_search::MeasureInsertScope {
+                layout,
+                auto_rotate: o.auto_rotate,
+                layers: o.layers,
+                bbox,
+                instances,
+                block: self.block,
+            },
+        )
+    }
+
+    /// Union of every layout's counted placements for `--layout all`.
+    fn all_insert_handles(
+        &self,
+        layouts: &[String],
+        bounds: &impl Fn(&str) -> Result<Bounds, CadError>,
+        instances: bool,
+    ) -> Result<Option<Vec<u64>>, CadError> {
+        if self.finalize.skip_block_enrichments {
+            return Ok(None);
+        }
+        let mut handles = Vec::new();
+        for layout in layouts {
+            handles.extend(self.insert_handles(layout, bounds(layout)?, instances)?);
+        }
+        Ok(Some(handles))
+    }
+
     pub fn instances(&self, region: &MeasureRegion<'_>) -> Result<QueryPage<'a>, CadError> {
         let o = &self.options;
         Ok(QueryPage::load(
@@ -191,19 +225,20 @@ impl<'a> MeasureRequest<'a> {
         let o = &self.options;
         let bbox = region.bbox;
         let arr = bbox.map(Into::into);
-        let finish = |layout: &str, unit: Option<&str>, m_per_unit: Option<f64>, skip| {
-            self.finalize.finish(Some(layout), unit, m_per_unit, arr, skip)
+        let finish = |layout: &str, unit: Option<&str>, m_per_unit: Option<f64>, skip: bool, instances: bool| {
+            let inserts = (!skip).then(|| self.insert_handles(layout, bbox, instances)).transpose();
+            inserts.and_then(|h| self.finalize.finish(Some(layout), unit, m_per_unit, arr, skip, h.as_deref()))
         };
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true)?;
+            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if self.flags.rooms {
             let body = self.rooms(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true)?;
+            let (_, context) = finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }
@@ -230,7 +265,10 @@ impl<'a> MeasureRequest<'a> {
                 }
                 _ => None,
             };
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), m_per_unit, mode == "lengths")?;
+            // Block enrichments ride only on the projection that counts blocks; `lengths` and
+            // `layer-areas` count none, so they carry no variants or duplicate count either.
+            let skip = !crate::measure_search::only_counts_blocks(mode);
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), m_per_unit, skip, false)?;
             let doc_id = id();
             return output.write(
                 "measure_only result",
@@ -241,7 +279,7 @@ impl<'a> MeasureRequest<'a> {
         if self.flags.instances && !self.flags.loops {
             let page = self.instances(region)?;
             let result = page.instances()?;
-            let (native, context) = finish(&result.active_layout, Some(&result.units.name), None, self.finalize.skip_block_enrichments)?;
+            let (native, context) = finish(&result.active_layout, Some(&result.units.name), None, self.finalize.skip_block_enrichments, true)?;
             let body = BlockInstancesPageBody::from_instances_result(&result, None, None).with_measure_meta(
                 region.reason,
                 o.unit_from_context,
@@ -260,6 +298,7 @@ impl<'a> MeasureRequest<'a> {
                 Some(&res.units.name),
                 res.meters_per_scaled_unit,
                 self.finalize.skip_block_enrichments,
+                false,
             )?;
             let c = self.faces(&res.active_layout, face_bounds)?;
             let doc_id = id();
@@ -277,6 +316,7 @@ impl<'a> MeasureRequest<'a> {
             Some(&res.units.name),
             res.meters_per_scaled_unit,
             self.finalize.skip_block_enrichments,
+            false,
         )?;
         let c = self.faces(&res.active_layout, face_bounds)?;
         let doc_id = id();
@@ -296,8 +336,12 @@ impl<'a> MeasureRequest<'a> {
     ) -> Result<O::Output, CadError> {
         let o = &self.options;
         if self.flags.instances && !self.flags.loops {
+            let inserts = self.all_insert_handles(layouts, &bounds, true)?;
             let val = self.all_instances(layouts, bounds)?;
-            let (a, b) = finalize_measure_enrichments(&self.finalize)?;
+            let (a, b) = finalize_measure_enrichments(&MeasureFinalizeOpts {
+                insert_handles: inserts.as_deref(),
+                ..self.finalize
+            })?;
             let doc_id = request_doc_id_or_derive(o.file);
             return output.write(
                 "multi-layout instances",
@@ -310,8 +354,10 @@ impl<'a> MeasureRequest<'a> {
         for layout in layouts {
             data.push(agg.measure_layout(o, layout, bounds(layout)?)?);
         }
+        let inserts = self.all_insert_handles(layouts, &bounds, false)?;
         let (native, context) = finalize_measure_enrichments(&MeasureFinalizeOpts {
             calibrated_m_per_unit: agg.calibrated_m_per_unit,
+            insert_handles: inserts.as_deref(),
             ..self.finalize
         })?;
         let body = agg.into_body(data).with_measure_finalize(o.unit_from_context, Some(native));
