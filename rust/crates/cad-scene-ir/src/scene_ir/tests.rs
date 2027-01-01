@@ -4530,9 +4530,10 @@ fn dynamic_block_filter_keeps_repeated_attrib_entries_and_rejects_other_blocks()
 }
 
 /// Issue #1325: entity-mode `--block` resolves dynamic block names via `BlockInstanceRow`
-/// placements (including nested children) with exact Unicode case-insensitive matching by default
-/// (literal anonymous names like `*U7` stay exact when present) and explicit `*`/`?` globbing;
-/// empty patterns match nothing. Instance mode (`--instances`) preserves substring matching.
+/// placements (including nested children) with exact ASCII case-insensitive matching by default
+/// (anonymous names like `*U7` always stay literal) and explicit `*`/`?` globbing; empty patterns
+/// match nothing. Instance mode (`--instances`) preserves substring matching. Both modes fold
+/// ASCII case only, like the raw INSERT listings (`block_name_filter_matches`).
 #[test]
 fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening() {
     let mut doc = CadDocument::new();
@@ -4597,7 +4598,9 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
         ("MY_U7", 1, 1),
         ("CHAIR", 3, 3),
         ("chai", 3, 0),
-        ("TÜR", 1, 1),
+        // ASCII-only folding in both modes (same as `inserts`/`rawEntities`): `Ü` is not `ü`.
+        ("TÜR", 0, 0),
+        ("TüR", 1, 1),
         ("tür", 1, 1),
         ("", 9, 0),
         ("Door", 0, 0),
@@ -4662,4 +4665,49 @@ fn entity_block_filter_matches_dynamic_names_without_silent_substring_widening()
     let filter = SceneQueryFilter { etypes: &lines, ..SceneQueryFilter::default() };
     let all = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
     assert_eq!(all.total, 10);
+}
+
+/// #1328 review: an anonymous-shaped `--block` (`*U4`, `*D12`, ...) that no block in this scene
+/// carries stays literal and matches nothing, instead of globbing its leading `*` onto unrelated
+/// names like `LU4`; any other `*`/`?` pattern keeps WCMATCH globbing.
+#[test]
+fn entity_block_filter_keeps_absent_anonymous_refs_literal() {
+    let mut doc = CadDocument::new();
+    for (name, x) in [("LU4", 0.0), ("XD12", 100.0)] {
+        let mut br = BlockRecord::new(name);
+        let h = doc.allocate_handle();
+        br.handle = h;
+        doc.block_records.add(br).unwrap();
+        let mut ln = Line::default();
+        ln.end = Vector3::new(1.0, 1.0, 0.0);
+        ln.common.owner_handle = h;
+        doc.add_entity(EntityType::Line(ln)).unwrap();
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+            .unwrap();
+    }
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    assert_eq!(scene.block_instances.len(), 2);
+
+    let lines = ["LINE".to_string()];
+    for (pattern, inst_total, ent_total) in [
+        ("*U4", 0, 0),
+        ("*u4", 0, 0),
+        ("*D12", 0, 0),
+        ("*LU4", 0, 1),
+        ("*U4*", 0, 1),
+        ("*4", 0, 1),
+        ("*d1?", 0, 1),
+        ("lu4", 1, 1),
+        ("U4", 1, 0),
+    ] {
+        let listed = block_instance_view(&scene, Some(pattern), None, &[], 0, 0);
+        assert_eq!(listed.total, inst_total, "{pattern}: instances");
+        let filter = SceneQueryFilter {
+            etypes: &lines,
+            block_name: Some(pattern),
+            ..SceneQueryFilter::default()
+        };
+        let page = query_entity_view(&scene, &filter, PageCursor::new(0, 0), false).unwrap();
+        assert_eq!(page.total, ent_total, "{pattern}: entities");
+    }
 }

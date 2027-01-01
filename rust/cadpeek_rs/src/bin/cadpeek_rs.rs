@@ -727,11 +727,11 @@ struct QueryArgs {
     /// Comma-separated entity type filter (e.g. LINE,ARC,INSERT, or ANY_TEXT for all text entities)
     #[arg(long = "type")]
     entity_type: Vec<String>,
-    /// Filter entities or block instances by block name (case-insensitive, resolved dynamic block
-    /// name or raw `*U` reference). Entity mode matches exact names by default (literal `*U...`
-    /// names match literally when present) or `*`/`?` globs; empty matches nothing; nested
-    /// children match through any enclosing instance. Instance mode (`--instances`) keeps
-    /// substring matching for backward compatibility.
+    /// Filter entities or block instances by block name (ASCII case-insensitive, resolved dynamic
+    /// block name or raw `*U` reference). Entity mode matches exact names by default (anonymous
+    /// `*U12`/`*D3`-style names always match literally) or `*`/`?` globs; empty matches
+    /// nothing; nested children match through any enclosing instance. Instance mode
+    /// (`--instances`) keeps substring matching for backward compatibility.
     #[arg(long)]
     block: Option<String>,
     /// Include full vertex coordinates on each returned entity

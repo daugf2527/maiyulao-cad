@@ -349,74 +349,81 @@ pub fn query_entity_view<'a>(
     )
 }
 
-/// How a `--block` pattern is matched against block names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BlockMatchMode {
-    /// Entity mode `--block`: exact Unicode case-insensitive match by default (or when the pattern
-    /// equals an actual block name in the scene, such as `*U7`), otherwise `*`/`?` glob.
-    /// An empty pattern matches nothing.
-    ExactOrWildcard { exact_only: bool },
-    /// Instance mode `--instances --block` (kept compatible with `measure --instances --block`
-    /// help text and existing callers/tests): Unicode case-insensitive substring match against
-    /// either the resolved or raw block name.
-    Substring,
+/// Whether a lower-cased `--block` pattern has the shape of an anonymous block reference
+/// (`*U4`, `*D12`, `*X3`, `*T1`, `*E7`, `*A9`: `*`, one of `UDXTEA`, then only digits).
+///
+/// Such names are always matched literally in entity mode. They are drawing-local, so a name
+/// copied from another layout or drawing that is absent here matches nothing rather than
+/// globbing its leading `*` onto unrelated blocks such as `LU4`.
+fn is_anonymous_block_ref(pat_lower: &str) -> bool {
+    let b = pat_lower.as_bytes();
+    b.len() >= 3
+        && b[0] == b'*'
+        && matches!(b[1], b'u' | b'd' | b'x' | b't' | b'e' | b'a')
+        && b[2..].iter().all(u8::is_ascii_digit)
+}
+
+/// Byte length of the UTF-8 sequence starting with lead byte `b`.
+fn utf8_seq_len(b: u8) -> usize {
+    match b {
+        0xF0..=0xFF => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
+    }
 }
 
 /// Match `text` against a glob `pattern` where `*` matches any sequence of characters and `?`
-/// matches any single character. Both inputs must already be lower-cased.
+/// matches any single character (a whole UTF-8 sequence). `pattern` must already be
+/// ASCII-lower-cased; `text` is compared ASCII case-insensitively without allocating, the same
+/// folding as the raw INSERT listings ([`crate::text_decode::block_name_filter_matches`]).
 fn wildcard_matches(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+        if pi < p.len() && p[pi] == b'?' {
             pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
+            ti += utf8_seq_len(t[ti]);
+        } else if pi < p.len() && p[pi] == b'*' {
             star = Some((pi, ti));
             pi += 1;
+        } else if pi < p.len() && p[pi] == t[ti].to_ascii_lowercase() {
+            pi += 1;
+            ti += 1;
         } else if let Some((sp, st)) = star {
+            let next = st + utf8_seq_len(t[st]);
             pi = sp + 1;
-            ti = st + 1;
-            star = Some((sp, ti));
+            ti = next;
+            star = Some((sp, next));
         } else {
             return false;
         }
     }
-    while pi < p.len() && p[pi] == '*' {
+    while pi < p.len() && p[pi] == b'*' {
         pi += 1;
     }
     pi == p.len()
 }
 
-fn name_matches_block_pattern(name: &str, pat: &str, mode: BlockMatchMode) -> bool {
-    if pat.is_empty() {
-        return matches!(mode, BlockMatchMode::Substring);
-    }
-    let low = name.to_lowercase();
-    match mode {
-        BlockMatchMode::Substring => low.contains(pat),
-        BlockMatchMode::ExactOrWildcard { exact_only: true } => low == pat,
-        BlockMatchMode::ExactOrWildcard { exact_only: false } => wildcard_matches(pat, &low),
-    }
-}
-
-/// Match a [`BlockInstanceRow`] against a lower-cased `--block` pattern on either its resolved
-/// name (a dynamic block's own name, e.g. `Window`) or its raw block reference (e.g. `*U40`).
-fn block_instance_matches(inst: &BlockInstanceRow, pat: &str, mode: BlockMatchMode) -> bool {
-    name_matches_block_pattern(&inst.block_name, pat, mode)
-        || name_matches_block_pattern(&inst.raw_block_name, pat, mode)
-}
-
 /// Entity-mode `--block`, resolving dynamic block names via [`BlockInstanceRow`] placements
 /// without silently widening entity mode to substring matching.
+///
+/// Names compare ASCII case-insensitively, like instance mode and the raw INSERT listings
+/// ([`crate::text_decode::block_name_filter_matches`]). A pattern is an exact name unless it
+/// contains `*`/`?`; it still matches literally when it equals a block name present in the scene
+/// or has the shape of an anonymous reference ([`is_anonymous_block_ref`]); otherwise it is a
+/// `*`/`?` glob. An empty pattern matches nothing.
 ///
 /// `SceneEntity::block_path` carries only raw reference names, so a dynamic block's children
 /// read `*U40` there and its resolved name lives on the instance row alone. An entity belongs to
 /// every instance whose complete placement path prefixes its own `insert_handle_path`, which also
 /// reaches entities nested any depth below a matching ancestor. Rows without an instance (no
 /// placement row was produced for them) still match on their raw `block_path` names.
+///
+/// All per-name work happens once in [`BlockFilter::new`]: literal mode compares without
+/// allocating, and glob mode evaluates each distinct `block_path` name once, so
+/// [`BlockFilter::matches_entity`] on the hot path is only slice/set lookups or a byte compare.
 ///
 /// Combined filtering notes:
 /// - `placements` is collected from all `scene.block_instances` rows before `--layer` and `--bbox`
@@ -428,39 +435,58 @@ fn block_instance_matches(inst: &BlockInstanceRow, pat: &str, mode: BlockMatchMo
 ///   origin falls outside the clip boundary is dropped from `scene.block_instances` (and emits no
 ///   entities); any entity still present without an instance row falls back to raw `block_path`.
 struct BlockFilter<'a> {
+    /// ASCII-lower-cased pattern.
     pat: String,
-    exact_only: bool,
+    /// `Some` in glob mode: the distinct raw `block_path` names the glob matches.
+    glob_hits: Option<HashSet<&'a str>>,
     placements: HashSet<&'a [String]>,
 }
 
 impl<'a> BlockFilter<'a> {
     fn new(scene: &'a NormalizedScene, pattern: &str) -> Self {
-        let pat = pattern.to_lowercase();
-        if pat.is_empty() {
-            return Self {
-                pat,
-                exact_only: true,
-                placements: HashSet::new(),
-            };
-        }
-        let exact_only = !pat.contains(['*', '?'])
-            || scene.block_instances.iter().any(|inst| {
-                inst.block_name.to_lowercase() == pat || inst.raw_block_name.to_lowercase() == pat
-            })
-            || scene
+        let pat = pattern.to_ascii_lowercase();
+        let mut glob_hits = None;
+        if !pat.is_empty() && pat.contains(['*', '?']) && !is_anonymous_block_ref(&pat) {
+            let names: HashSet<&'a str> = scene
                 .entities
                 .iter()
-                .any(|ent| ent.block_path.iter().any(|name| name.to_lowercase() == pat));
-        let mode = BlockMatchMode::ExactOrWildcard { exact_only };
-        let placements = scene
-            .block_instances
-            .iter()
-            .filter(|inst| block_instance_matches(inst, &pat, mode))
-            .map(|inst| &*inst.insert_handle_path)
-            .collect();
+                .flat_map(|ent| ent.block_path.iter().map(String::as_str))
+                .collect();
+            let literal_present = names.iter().any(|n| n.eq_ignore_ascii_case(&pat))
+                || scene.block_instances.iter().any(|inst| {
+                    inst.block_name.eq_ignore_ascii_case(&pat)
+                        || inst.raw_block_name.eq_ignore_ascii_case(&pat)
+                });
+            if !literal_present {
+                glob_hits = Some(
+                    names
+                        .into_iter()
+                        .filter(|n| wildcard_matches(&pat, n))
+                        .collect::<HashSet<_>>(),
+                );
+            }
+        }
+        let placements = if pat.is_empty() {
+            HashSet::new()
+        } else {
+            let glob = glob_hits.is_some();
+            let hit = |name: &str| {
+                if glob {
+                    wildcard_matches(&pat, name)
+                } else {
+                    name.eq_ignore_ascii_case(&pat)
+                }
+            };
+            scene
+                .block_instances
+                .iter()
+                .filter(|inst| hit(&inst.block_name) || hit(&inst.raw_block_name))
+                .map(|inst| &*inst.insert_handle_path)
+                .collect()
+        };
         Self {
             pat,
-            exact_only,
+            glob_hits,
             placements,
         }
     }
@@ -469,16 +495,18 @@ impl<'a> BlockFilter<'a> {
         if self.pat.is_empty() {
             return false;
         }
-        let mode = BlockMatchMode::ExactOrWildcard {
-            exact_only: self.exact_only,
-        };
         let path = &*ent.insert_handle_path;
-        (!self.placements.is_empty()
-            && (1..=path.len()).any(|depth| self.placements.contains(&path[..depth])))
-            || ent
-                .block_path
-                .iter()
-                .any(|name| name_matches_block_pattern(name, &self.pat, mode))
+        if !self.placements.is_empty()
+            && (1..=path.len()).any(|depth| self.placements.contains(&path[..depth]))
+        {
+            return true;
+        }
+        match &self.glob_hits {
+            Some(hits) => {
+                !hits.is_empty() && ent.block_path.iter().any(|n| hits.contains(n.as_str()))
+            }
+            None => ent.block_path.iter().any(|n| n.eq_ignore_ascii_case(&self.pat)),
+        }
     }
 }
 
@@ -958,7 +986,7 @@ pub fn block_instance_page<'a, Row>(
     project: impl Fn(&'a BlockInstanceRow) -> Row,
 ) -> BlockInstancesResult<Row> {
     let PageCursor { offset, limit } = cursor;
-    let blk_pat = block_filter.map(str::to_lowercase);
+    let blk_pat = block_filter.map(str::to_ascii_lowercase);
     let wanted: HashSet<_> = layers
         .iter()
         .map(|s| s.as_ref().to_ascii_lowercase())
@@ -968,7 +996,11 @@ pub fn block_instance_page<'a, Row>(
     let mut duplicate_attrib_inserts = 0usize;
     let mut visit = |inst: &'a BlockInstanceRow| {
         if let Some(pat) = &blk_pat {
-            if !block_instance_matches(inst, pat, BlockMatchMode::Substring) {
+            if !crate::text_decode::block_name_filter_matches(
+                &inst.block_name,
+                &inst.raw_block_name,
+                pat,
+            ) {
                 return;
             }
         }
@@ -1145,7 +1177,7 @@ mod type_filter_tests {
 
 #[cfg(test)]
 mod block_match_tests {
-    use super::wildcard_matches;
+    use super::{is_anonymous_block_ref, wildcard_matches};
 
     #[test]
     fn wildcard_matches_star_and_question_without_regex() {
@@ -1158,8 +1190,35 @@ mod block_match_tests {
         assert!(!wildcard_matches("*u4", "*u40"));
         assert!(wildcard_matches("*u4*", "*u40"));
         assert!(wildcard_matches("a*b*c", "axbbybzbc"));
-        // As a raw glob, `*u7` matches `my_u7`; BlockFilter suppresses globbing when `*U7` exists.
+        // As a raw glob, `*u7` matches `my_u7`; BlockFilter keeps anonymous-shaped `*U7` literal.
         assert!(wildcard_matches("*u7", "my_u7"));
-        assert!(wildcard_matches("tür*", "tür_900"));
+        assert!(wildcard_matches("t\u{fc}r*", "t\u{fc}r_900"));
+        assert!(wildcard_matches("", ""));
+        assert!(!wildcard_matches("", "a"));
+        assert!(wildcard_matches("*", ""));
+    }
+
+    #[test]
+    fn wildcard_matches_folds_ascii_text_case_and_steps_whole_utf8_chars() {
+        assert!(wildcard_matches("win?ow*", "WINDOW_Frame"));
+        assert!(wildcard_matches("*u7", "MY_U7"));
+        // `?` consumes one whole character, never a lone UTF-8 byte.
+        assert!(wildcard_matches("t?r", "t\u{fc}r"));
+        assert!(!wildcard_matches("t??r", "t\u{fc}r"));
+        assert!(wildcard_matches("*?", "\u{20ac}"));
+        assert!(wildcard_matches("*r", "t\u{fc}r"));
+        // ASCII folding only, matching `block_name_filter_matches`: `\u{dc}` is not folded.
+        assert!(!wildcard_matches("t\u{fc}r*", "T\u{dc}R"));
+        assert!(wildcard_matches("t\u{dc}r*", "T\u{dc}R"));
+    }
+
+    #[test]
+    fn anonymous_block_ref_shape() {
+        for pat in ["*u4", "*u40", "*d12", "*x3", "*t1", "*e7", "*a9"] {
+            assert!(is_anonymous_block_ref(pat), "{pat}");
+        }
+        for pat in ["*u", "*u4*", "*u?", "*lu4", "*b4", "u4", "*u4a", "", "*", "**4"] {
+            assert!(!is_anonymous_block_ref(pat), "{pat}");
+        }
     }
 }
