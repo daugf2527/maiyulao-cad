@@ -394,6 +394,11 @@ fn sync_frame_table_indices(
 /// active PaperSpace layout) and tags Model tables seen through one of its viewports as
 /// `"<layout>:VP<id>"`; hybrid auto Model tags merged paper tables with the layout name.
 /// Only a table owned by another layout requires widening recovery to `--layout all`.
+///
+/// Known ambiguity: a layout whose own name ends in `:VP<digits>` (e.g. `Foo:VP3`) is
+/// indistinguishable from a viewport tag, so its merged tables in hybrid auto Model are
+/// attributed to `Foo`. Such names are vanishingly rare, and the only effect is which
+/// owner set is compared; Model still sees a foreign owner and widens recovery either way.
 fn native_table_owner<'a>(space: &'a str, active: &'a str) -> &'a str {
     if space.is_empty() {
         return if active.is_empty() { "Model" } else { active };
@@ -437,9 +442,12 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
     // auto-selected PaperSpace layout: its inventory is its own tables plus its viewport
     // copies, and `--layout all` would add Model originals and other sheets' copies.
     let native_tables_all = st.layout_arg.is_empty() && native_tables_need_all_layouts(obj, active);
-    // Auto Model collects paper tables directly. Replaying every projected copy
-    // of its Model cells as well would over-count the original inventory.
-    let table_hint = if native_tables_all && active.eq_ignore_ascii_case("Model") {
+    // Whenever recovery widens to `--layout all`, replay direct cells only: every table is
+    // then counted once in its owning layout. Auto Model collects paper tables directly,
+    // and the defensive PaperSpace/unknown-layout widen (a foreign owner in the inventory)
+    // would otherwise also replay the Model originals' projections on every sheet, far
+    // exceeding the inventory it recovers.
+    let table_hint = if native_tables_all {
         r#"query "{file}" --type ACAD_TABLE_CELL_DIRECT --offset 0 --limit 200 --json"#
     } else {
         r#"query "{file}" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"#
@@ -1324,6 +1332,49 @@ mod tests {
     }
 
     #[test]
+    fn widened_native_tables_hint_replays_direct_cells_only() {
+        // Defensive widen from an auto PaperSpace sheet (foreign owner) and from an unknown
+        // active layout must not replay every viewport projection under `--layout all`.
+        for (active, raw, reason, foreign) in [
+            ("PaperA", Some("PaperA"), "tilemode_0_active_paperspace", json!("PaperB:VP2")),
+            ("PaperA", Some("PaperA"), "tilemode_0_fallback_paperspace", json!("PaperB")),
+            ("", None, "tilemode_0_fallback_paperspace", json!("PaperA:VP2")),
+        ] {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    let space = if i % 2 == 0 { Value::Null } else { foreign.clone() };
+                    json!({
+                        "source": "acad_table",
+                        "space": space,
+                        "rows": [format!("ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut val = json!({
+                "active_layout": active,
+                "layout_selection_reason": reason,
+                "native_tables": tables,
+            });
+            apply_token_budget_with_context(
+                &mut val,
+                300,
+                InspectRecoveryContext {
+                    file_hint: "a.dxf",
+                    raw_layout: raw,
+                    layout_selection_reason: Some(reason),
+                    include_occluded: false,
+                },
+                false,
+            );
+            let hint = val["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("widened native_tables hint");
+            assert!(hint.contains("--type ACAD_TABLE_CELL_DIRECT "), "{hint}");
+            assert!(hint.contains("--layout all"), "{hint}");
+        }
+    }
+
+    #[test]
     fn native_table_owner_maps_viewport_tags_to_their_layout() {
         assert_eq!(native_table_owner("", "PaperA"), "PaperA");
         assert_eq!(native_table_owner("", ""), "Model");
@@ -1349,6 +1400,9 @@ mod tests {
         // Hybrid Model with merged paper tables widens; Model alone does not.
         assert!(mixed(&[Value::Null, json!("PaperA")], "Model"));
         assert!(!mixed(&[Value::Null, Value::Null], "Model"));
+        // A layout literally named `Foo:VP3` is read as Foo's viewport tag (documented).
+        assert_eq!(native_table_owner("Foo:VP3", "Model"), "Foo");
+        assert!(mixed(&[Value::Null, json!("Foo:VP3")], "Model"));
         // Unknown active layout: widen only when owners differ.
         assert!(!mixed(&[Value::Null], ""));
         assert!(mixed(&[Value::Null, json!("PaperA:VP2")], ""));
