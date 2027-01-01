@@ -205,7 +205,11 @@ declare namespace cad {
   }
   interface InsertInfo {
     handle: string; block: string; layer: string; x: number; y: number; scale: Pt; rotation: number;
-    bbox: [number, number, number, number]; attrs: Record<string, string>;
+    bbox: [number, number, number, number];
+    /** Tag -> value; a repeated tag keeps its first ATTRIB. */
+    attrs: Record<string, string>;
+    /** Every ATTRIB in order, present only when a tag repeats in this INSERT. */
+    attrib_entries?: { tag: string; value: string; handle_hex: string }[];
   }
   interface LoopInfo {
     index: number; layer: string; area: number; area_m2: number | null;
