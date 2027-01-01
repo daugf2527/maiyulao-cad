@@ -1400,8 +1400,9 @@ fn collect_mcad_space_from_scene(
                 continue;
             }
             // Skip AutoCAD parametric dynamic constraint dimensions (non-plotting expressions
-            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10).
-            if ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint") {
+            // such as `BHtopLeft=BOLTHOLE` on `*LayerNameForDynamicConstraint`, #8.10), on
+            // either system constraint layer including `*ADSK_CONSTRAINTS` and numbered variants.
+            if cad_scene_ir::explode::is_constraint_dimension_layer(&ent.layer) {
                 continue;
             }
             let cad_kernel::entity_geom::dimension::DimensionGeometry {
@@ -2938,6 +2939,40 @@ mod tests {
             "expected ±1.0 deg for 5mm shorter leg under GB/T 1804-m, got {:?}",
             ang_item
         );
+    }
+
+    #[test]
+    fn constraint_dimensions_on_either_system_layer_are_not_pmi() {
+        use acadrust::entities::DimensionAligned;
+        let fits_on = |layer: &str| {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut dim = DimensionAligned::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(40.0, 0.0, 0.0));
+            dim.definition_point = Vector3::new(40.0, 10.0, 0.0);
+            dim.base.text_middle_point = Vector3::new(20.0, 10.0, 0.0);
+            dim.base.text = "%%C40H7".to_string();
+            dim.base.common.layer = layer.to_string();
+            let _ = doc.layers.add(acadrust::tables::Layer::new(layer));
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim)))).unwrap();
+            extract_pmi_from_doc(&doc, "constraint_pmi.dxf", "Model", false).unwrap().iso286_count
+        };
+        for layer in [
+            "*LayerNameForDynamicConstraint",
+            "*ADSK_CONSTRAINTS",
+            "*adsk_constraints_1",
+            "*LAYERNAMEFORDYNAMICCONSTRAINT2",
+        ] {
+            assert_eq!(fits_on(layer), 0, "{layer:?} is a constraint, not a toleranced size");
+        }
+        for layer in [
+            "0",
+            "ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINT",
+            "*ADSK_CONSTRAINTSX",
+            "_LayerNameForDynamicConstraint",
+        ] {
+            assert_eq!(fits_on(layer), 1, "{layer:?} is an ordinary dimension layer");
+        }
     }
 
     #[test]

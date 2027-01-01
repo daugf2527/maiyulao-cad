@@ -352,6 +352,16 @@ impl EmitCtx {
         opt
     }
 
+    // Check the original system layer before safe_layer rewrites its leading '*',
+    // or the replay would plot the constraint as an ordinary dimension.
+    fn skip_constraint_dimension(&mut self, entity: &EntityType) -> bool {
+        if !cad_scene_ir::explode::is_constraint_dimension(entity) {
+            return false;
+        }
+        self.skip("Dimension(dynamic_constraint)");
+        true
+    }
+
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
@@ -1808,6 +1818,9 @@ fn emit_block_member(
     ctx: &mut EmitCtx,
     body: &mut String,
 ) -> bool {
+    if ctx.skip_constraint_dimension(ent) {
+        return false;
+    }
     let ec = ent.common();
     let layer = ctx.safe_layer(&ec.layer);
     let lt = ctx.entity_linetype_opt(doc, ec);
@@ -1961,6 +1974,9 @@ fn emit_single_entity(
     ctx: &mut EmitCtx,
     target: &mut EmitTarget<'_>,
 ) {
+    if ctx.skip_constraint_dimension(e) {
+        return;
+    }
     let entities_json = &mut *target.entities_json;
     let code = &mut *target.code;
     let c = e.common();

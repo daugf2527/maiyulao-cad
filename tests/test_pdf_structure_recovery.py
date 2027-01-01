@@ -107,10 +107,46 @@ class SignatureTest(unittest.TestCase):
         self.assertEqual([m for m, ok in retyped["checks"].items() if not ok], ["dimension_types"])
 
     def test_constraint_layer_predicate(self) -> None:
-        for layer in ("*ADSK_CONSTRAINTS", " *adsk_constraints_1", "*LayerNameForDynamicConstraint"):
+        # Same cases as `cad-scene-ir::explode` tests for `is_constraint_dimension_layer`.
+        for layer in (
+            "*ADSK_CONSTRAINTS",
+            " *adsk_constraints_1",
+            " *aDsK_Constraints_1 ",
+            "*LayerNameForDynamicConstraint",
+            "*layernamefordynamicconstraint2",
+            "*ADSK_CONSTRAINTS2",
+            "*LayerNameForDynamicConstraint_12",
+            "*ADSK_CONSTRAINTS_0",
+        ):
             with self.subTest(layer=layer):
                 self.assertTrue(is_constraint_layer(layer))
-        for layer in ("ADSK_CONSTRAINTS", "DIM*ADSK_CONSTRAINTS", "CONSTRAINTS", "", None):
+        for layer in (
+            "ADSK_CONSTRAINTS",
+            "DIM*ADSK_CONSTRAINTS",
+            "CONSTRAINTS",
+            "*ADSK_CONSTRAINT",
+            "_LayerNameForDynamicConstraint",
+            "LayerNameForDynamicConstraint",
+            # Only an empty, digit or `_digit` suffix is a numbered variant.
+            "*ADSK_CONSTRAINTSX",
+            "*ADSK_CONSTRAINTS_",
+            "*ADSK_CONSTRAINTS_A",
+            "*ADSK_CONSTRAINTS_1X",
+            "*adsk_constraints__1",
+            "*ADSK_CONSTRAINTS_-1",
+            "*ADSK_CONSTRAINTS 1",
+            "*ADSK_CONSTRAINTS_\u0661",
+            "*ADSK_CONSTRAINTS\u00b2",
+            "*LayerNameForDynamicConstraints",
+            "*LayerNameForDynamicConstraint_",
+            # ASCII-only case folding, like Rust's `to_ascii_lowercase`.
+            "*ADS\u212a_CONSTRAINTS",
+            "*",
+            "*ADSK",
+            " ",
+            "",
+            None,
+        ):
             with self.subTest(layer=layer):
                 self.assertFalse(is_constraint_layer(layer))
 
