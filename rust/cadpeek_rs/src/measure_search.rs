@@ -1144,6 +1144,22 @@ pub use cad_scene_ir::entity_filter::{
     entity_matches_type_filter, entity_matches_type_filter_with_text,
 };
 
+/// `--type` aliases that only the scene-IR `query` path understands. `ACAD_TABLE_CELL_DIRECT`
+/// needs viewport row provenance, which `search` (over `inspect` output) does not carry, so
+/// it would otherwise match nothing and silently return 0 hits.
+const QUERY_ONLY_TYPES: &[&str] = &["acad_table_cell_direct"];
+
+/// Error for a `search --type` value that is only valid for `query`, if any.
+fn query_only_type_error(types: &[String]) -> Option<String> {
+    let bad = types
+        .iter()
+        .map(|t| t.trim())
+        .find(|t| QUERY_ONLY_TYPES.iter().any(|q| t.eq_ignore_ascii_case(q)))?;
+    Some(format!(
+        "--type {bad} is only supported by `query`; use `search --type ACAD_TABLE_CELL` or `query --type {bad}`"
+    ))
+}
+
 /// Filter + cursor bundle for [`search_inspect_output_with_opts`] and [`search_file_rs_with_opts`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SearchFilterOpts<'a> {
@@ -1169,6 +1185,9 @@ pub fn search_inspect_output_with_opts(
         offset,
         limit,
     } = *filter;
+    if let Some(err) = query_only_type_error(types) {
+        return Err(err);
+    }
     let norm_bbox = bbox.map(|b| [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])]);
     let layer_set: HashSet<String> = layers
         .iter()
@@ -1600,6 +1619,39 @@ pub fn search_file_rs(
     limit: usize,
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
+}
+
+#[cfg(test)]
+mod query_only_type_tests {
+    use super::query_only_type_error;
+
+    fn types(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn search_rejects_query_only_direct_table_cell_alias() {
+        let rejected: [&[&str]; 3] = [
+            &["ACAD_TABLE_CELL_DIRECT"],
+            &["acad_table_cell_direct"],
+            &["TEXT", " Acad_Table_Cell_Direct "],
+        ];
+        for req in rejected {
+            let err = query_only_type_error(&types(req)).expect("query-only alias rejected");
+            assert!(err.contains("only supported by `query`"), "{err}");
+            assert!(err.contains("ACAD_TABLE_CELL"), "{err}");
+        }
+        let accepted: [&[&str]; 5] = [
+            &[],
+            &["ACAD_TABLE_CELL"],
+            &["TEXT", "native_table"],
+            &["ACAD_TABLE_CELL_DIRECTX"],
+            &[""],
+        ];
+        for req in accepted {
+            assert_eq!(query_only_type_error(&types(req)), None, "{req:?}");
+        }
+    }
 }
 
 #[cfg(test)]
