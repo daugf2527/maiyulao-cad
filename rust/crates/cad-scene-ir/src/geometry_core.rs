@@ -1629,35 +1629,51 @@ pub fn effective_xref_layer_states(
     merged
 }
 
-/// What its layer does to a child of a block under the AutoCAD rule that
-/// `drawing::session::layer_effect_for_extents` also applies: `None` when nothing of it shows (it
-/// is invisible, an insert on a frozen layer, or a leaf on a hidden layer), else whether layer
-/// `"0"` inside it resolves to a hidden layer. `zero_hidden` says that for the child itself.
-/// An insert on a layer that is off still shows its children on visible layers (#1452).
-pub fn block_child_layer_effect(
+/// How a block child shows when its placing `INSERT` hands an OFF layer to layer-`"0"`
+/// children (`parent_off`): `None` when hidden, else whether the child, as an `INSERT`, hands
+/// OFF on to its own. Like the expander, an `INSERT` on an OFF (unfrozen) layer still shows its
+/// children on other layers (`layer_blocks_container`); leaves follow `layer_hides_leaf`.
+pub fn block_child_shown(
     doc: &CadDocument,
     common: &acadrust::entities::EntityCommon,
-    container: bool,
+    is_insert: bool,
     layer_states: Option<&HashMap<String, LayerState>>,
-    zero_hidden: bool,
+    parent_off: bool,
 ) -> Option<bool> {
+    const INHERITED: &str = "\x00__inherited_layer__";
     if common.invisible {
         return None;
     }
-    let (blocks, hides) = if common.layer.is_empty() || common.layer == "0" {
-        // An insert on a frozen layer is never expanded, so nothing inherits one.
-        (false, zero_hidden)
-    } else if let Some(ls_map) = layer_states {
-        crate::doc_loader::get_ascii_ci(ls_map, &common.layer)
-            .map_or((false, false), |ls| (cad_kernel::expander::layer_blocks_container(ls), !ls.visible))
-    } else {
-        doc.layers.get(&common.layer).map_or((false, false), |ly| {
-            (ly.is_frozen(), !ly.is_visible() || ly.is_frozen() || ly.is_off())
-        })
+    let eff = cad_kernel::effective_child_layer(&common.layer, INHERITED, 1);
+    if eff == INHERITED {
+        return (is_insert || !parent_off).then_some(parent_off);
+    }
+    let (frozen, hidden) = match layer_states {
+        Some(ls_map) => crate::doc_loader::get_ascii_ci(ls_map, eff)
+            .map_or((false, false), |ls| (ls.frozen, !ls.visible)),
+        None => doc.layers.get(eff).map_or((false, false), |ly| {
+            (ly.is_frozen(), !(ly.is_visible() && !ly.is_frozen() && !ly.is_off()))
+        }),
     };
-    (!blocks && (container || !hides)).then_some(hides)
+    if is_insert {
+        (!frozen).then_some(hidden)
+    } else {
+        (!hidden).then_some(false)
+    }
 }
 
+/// [`block_child_shown`] for an entity of a block definition.
+pub fn block_entity_shown(
+    doc: &CadDocument,
+    e: &EntityType,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    parent_off: bool,
+) -> Option<bool> {
+    block_child_shown(doc, e.common(), cad_kernel::is_insert(e), layer_states, parent_off)
+}
+
+/// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
+/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
 #[allow(clippy::too_many_arguments)]
 pub fn transform_insert_local_box_rotated_with_layers(
     doc: &CadDocument,
@@ -1668,7 +1684,7 @@ pub fn transform_insert_local_box_rotated_with_layers(
     cos_a: f64,
     sin_a: f64,
     do_rot: bool,
-    zero_hidden: bool,
+    parent_off: bool,
 ) -> Option<(f64, f64, f64, f64)> {
     let apply_rot = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
@@ -1737,9 +1753,10 @@ pub fn transform_insert_local_box_rotated_with_layers(
 
     if !ins.attributes.is_empty() {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        let ins_off = block_child_shown(doc, &ins.common, true, layer_states, parent_off) == Some(true);
         for att in &ins.attributes {
             if !attrib_display_visible(att, doc.header.attribute_visibility)
-                || block_child_layer_effect(doc, &att.common, false, layer_states, zero_hidden).is_none()
+                || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
             {
                 continue;
             }
@@ -1810,8 +1827,8 @@ pub struct CachedBlockBbox {
     pub subtree_inserts: usize,
 }
 
-/// `zero_hidden` measures the block as placed by an insert whose layer is off, where its layer
-/// `"0"` content inherits that layer; the two boxes of a block are kept apart in `memo`.
+/// `parent_off`: the `INSERT` placing the block hands an OFF layer to its layer-`"0"` children,
+/// so only children on other layers count (`block_child_shown`); `memo` keys it apart.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_block_bbox_rec(
     doc: &CadDocument,
@@ -1820,19 +1837,15 @@ pub fn compute_block_bbox_rec(
     layer_states: &HashMap<String, LayerState>,
     xclip_index: Option<&crate::scene_ir::XClipIndex>,
     depth: usize,
+    parent_off: bool,
     stack: &mut Vec<String>,
-    memo: &mut HashMap<String, CachedBlockBbox>,
+    memo: &mut HashMap<(String, bool), CachedBlockBbox>,
     step_budget: &mut usize,
-    zero_hidden: bool,
 ) -> Result<(Option<(f64, f64, f64, f64)>, usize, bool), crate::CadError> {
     if check_block_expand(depth, block_name, stack) != BlockExpandGuard::Allow {
         return Ok((None, 0, true));
     }
-    // A block name never holds a NUL, so the suffix cannot collide with another block.
-    let mut memo_key = block_name.to_ascii_lowercase();
-    if zero_hidden {
-        memo_key.push_str("\0off");
-    }
+    let memo_key = (block_name.to_ascii_lowercase(), parent_off);
     if let Some(&cached) = memo.get(&memo_key) {
         if depth.saturating_add(cached.subtree_inserts) < MAX_BLOCK_DEPTH {
             return Ok((cached.bbox, cached.subtree_inserts, false));
@@ -1857,14 +1870,11 @@ pub fn compute_block_bbox_rec(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            let container = cad_kernel::is_insert(e);
-            let Some(sub_zero_hidden) =
-                block_child_layer_effect(doc, e.common(), container, Some(layer_states), zero_hidden)
-            else {
+            let Some(child_off) = block_entity_shown(doc, e, Some(layer_states), parent_off) else {
                 continue;
             };
             let bb_opt = match e {
-                other if container => {
+                other if cad_kernel::is_insert(other) => {
                     if let Some(sub) = cad_kernel::as_insert(other) {
                         let (sub_blk_box, sub_ins_depth, sub_inc) = compute_block_bbox_rec(
                             doc,
@@ -1873,10 +1883,10 @@ pub fn compute_block_bbox_rec(
                             layer_states,
                             xclip_index,
                             depth + 1,
+                            child_off,
                             stack,
                             memo,
                             step_budget,
-                            sub_zero_hidden,
                         )?;
                         max_sub_inserts = max_sub_inserts.max(1 + sub_ins_depth);
                         incomplete |= sub_inc;
@@ -1889,7 +1899,7 @@ pub fn compute_block_bbox_rec(
                             1.0,
                             0.0,
                             false,
-                            sub_zero_hidden,
+                            parent_off,
                         )
                     } else {
                         None
@@ -1956,8 +1966,8 @@ pub fn check_unresolved_cad_bounds(
                 if let Some(ins) = cad_kernel::as_insert(entity) {
                     // A hidden layer can be switched back on in the exported drawing.
                     let (_, _, incomplete) = compute_block_bbox_rec(
-                        doc, &leaf, &ins.block_name, &layers, None, 0,
-                        &mut stack, &mut memo, &mut steps, false,
+                        doc, &leaf, &ins.block_name, &layers, None, 0, false,
+                        &mut stack, &mut memo, &mut steps,
                     )?;
                     if incomplete && steps == 0 {
                         return Err(crate::CadError::resource_limit("CAD split block bounds budget exhausted"));
@@ -1987,7 +1997,7 @@ pub fn compute_block_bboxes_with_shown(
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
-    let mut memo: HashMap<String, CachedBlockBbox> = HashMap::new();
+    let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
     let mut out = HashMap::new();
@@ -2005,16 +2015,56 @@ pub fn compute_block_bboxes_with_shown(
             layer_states,
             xclip_index,
             0,
+            false,
             &mut stack,
             &mut memo,
             &mut step_budget,
-            false,
         );
         if let Some(bb) = estimated_bounds(result.map(|(bounds, _, _)| bounds)) {
             out.insert(br.name.clone(), bb);
         }
     }
     out
+}
+
+/// Local bounds of `block_name` placed by an `INSERT` that hands an OFF layer to its layer-`"0"`
+/// children (`block_child_shown`), so only what it still shows on other layers counts. The
+/// shared per-name cache ([`compute_block_bboxes_with_shown`]) measures every block as placed
+/// on a shown layer, so the rare OFF placement that misses the exact walk is measured here.
+pub fn off_placed_block_bbox(
+    doc: &CadDocument,
+    decode: &crate::decode_ctx::DocDecodeCtx,
+    block_name: &str,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+) -> Option<(f64, f64, f64, f64)> {
+    let built;
+    let layer_states = match layer_states {
+        Some(ls) => ls,
+        None => {
+            built = build_layer_states(doc);
+            &built
+        }
+    };
+    let leaf = BlockLeafBounds { decode, shown: None };
+    let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
+    let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
+    let mut step_budget = BLOCK_BBOX_STEPS;
+    estimated_bounds(
+        compute_block_bbox_rec(
+            doc,
+            &leaf,
+            block_name,
+            layer_states,
+            xclip_index,
+            0,
+            true,
+            &mut stack,
+            &mut memo,
+            &mut step_budget,
+        )
+        .map(|(bounds, _, _)| bounds),
+    )
 }
 
 pub fn compute_block_bboxes(
@@ -2094,11 +2144,16 @@ pub fn expand_insert_boxes_rec(
             }
             let be_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
-            // An insert on a layer that is off still shows its children on visible layers (#1452).
-            if crate::doc_loader::get_ascii_ci(layer_states, be_ly).is_some_and(|ls| {
-                !ls.visible
-                    && (!cad_kernel::is_insert(be) || cad_kernel::expander::layer_blocks_container(ls))
-            }) {
+            // An OFF (unfrozen) INSERT still shows its children on other layers; its
+            // layer-"0" children inherit `be_ly` below and stay hidden.
+            let hidden = crate::doc_loader::get_ascii_ci(layer_states, be_ly).is_some_and(|ls| {
+                if cad_kernel::is_insert(be) {
+                    cad_kernel::expander::layer_blocks_container(ls)
+                } else {
+                    !ls.visible
+                }
+            });
+            if hidden {
                 continue;
             }
             match be {
@@ -2341,14 +2396,20 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 ExactInsertBbox::Computed(opt) => return opt,
                 ExactInsertBbox::Fallback => {}
             }
-            let blk_box_opt = blk_bboxes
-                .get(&ins.block_name)
-                .or_else(|| {
-                    blk_bboxes
-                        .iter()
-                        .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
-                })
-                .copied();
+            // `blk_bboxes` measures every block as placed on a shown layer. An INSERT on an OFF
+            // (unfrozen) layer hands OFF to its layer-"0" children, so measure what it shows.
+            let blk_box_opt = if block_child_shown(doc, &ins.common, true, layer_states, false) == Some(true) {
+                off_placed_block_bbox(doc, &decode_ctx, &ins.block_name, layer_states, xclip_index)
+            } else {
+                blk_bboxes
+                    .get(&ins.block_name)
+                    .or_else(|| {
+                        blk_bboxes
+                            .iter()
+                            .find_map(|(k, v)| k.eq_ignore_ascii_case(&ins.block_name).then_some(v))
+                    })
+                    .copied()
+            };
             transform_insert_local_box_rotated_with_layers(
                 doc,
                 ins,
@@ -2919,6 +2980,8 @@ pub enum ExactInsertBbox {
 }
 
 /// Exact leaf-level 3D `Mat4` bounding-box evaluator for `INSERT` hierarchies within a leaf budget.
+/// `parent_off`: the owner of `ins` hands an OFF layer to its layer-`"0"` children
+/// (`block_child_shown`); `false` for a top-level `INSERT`, whose own layer still counts.
 #[allow(clippy::too_many_arguments)]
 pub fn exact_insert_bbox_mat4_with_clips(
     doc: &CadDocument,
@@ -2930,18 +2993,13 @@ pub fn exact_insert_bbox_mat4_with_clips(
     stack: &mut Vec<String>,
     leaf_budget: &mut usize,
     depth: usize,
-    zero_hidden: bool,
+    parent_off: bool,
 ) -> ExactInsertBbox {
     if *leaf_budget == 0 {
         return ExactInsertBbox::Fallback;
     }
-    match check_block_expand(depth, &ins.block_name, stack) {
-        BlockExpandGuard::Allow => {}
-        BlockExpandGuard::EmptyName
-        | BlockExpandGuard::DepthExceeded
-        | BlockExpandGuard::CycleDetected => {
-            return ExactInsertBbox::Computed(None);
-        }
+    if check_block_expand(depth, &ins.block_name, stack) != BlockExpandGuard::Allow {
+        return ExactInsertBbox::Computed(None);
     }
     let Some(br) = cad_kernel::resolve_insert_block(doc, ins) else {
         return ExactInsertBbox::Computed(None);
@@ -2954,6 +3012,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     if (cols as usize).saturating_mul(rows as usize) > 16 || br.entity_handles.len() > *leaf_budget {
         return ExactInsertBbox::Fallback;
     }
+    let ins_off = block_child_shown(doc, &ins.common, true, layer_states, parent_off) == Some(true);
     stack.push(ins.block_name.clone());
 
     let mut xmin = f64::INFINITY;
@@ -3043,8 +3102,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
             let Some(e) = doc.get_entity(*h) else {
                 continue;
             };
-            let effect = block_child_layer_effect(doc, e.common(), cad_kernel::is_insert(e), layer_states, zero_hidden);
-            let Some(sub_zero_hidden) = effect else { continue };
+            if block_entity_shown(doc, e, layer_states, ins_off).is_none() {
+                continue;
+            }
             match e {
                 EntityType::AttributeDefinition(def) => {
                     if !def.flags.constant || def.flags.invisible {
@@ -3071,7 +3131,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         stack,
                         leaf_budget,
                         depth + 1,
-                        sub_zero_hidden,
+                        ins_off,
                     ) {
                         ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
                         ExactInsertBbox::Computed(None) => {}
@@ -3125,10 +3185,10 @@ pub fn exact_insert_bbox_mat4_with_clips(
         return ExactInsertBbox::Fallback;
     }
     // Attached ATTRIB coordinates already live in the parent frame; their layer follows the
-    // block-child rule, so layer "0" inherits an off insert layer via `zero_hidden` (#1452).
+    // block-child rule, so layer "0" inherits an off insert layer via `ins_off` (#1452).
     for att in &ins.attributes {
         if !attrib_display_visible(att, doc.header.attribute_visibility)
-            || block_child_layer_effect(doc, &att.common, false, layer_states, zero_hidden).is_none()
+            || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
         {
             continue;
         }
@@ -3457,9 +3517,10 @@ mod leaf_bbox_tests {
     fn exact_insert_attached_attributes_follow_block_child_layers_1452() {
         use acadrust::entities::{AttributeEntity, Insert};
         use acadrust::tables::Layer;
-        // Under an insert whose own layer is off (`zero_hidden`), an ATTRIB on layer "0" inherits
-        // that layer and drops out, while one on its own visible layer still reaches the bounds.
-        for (att_layer, zero_hidden, shown) in [
+        // Placed by an owner that hands an off layer down (`parent_off`), a layer-"0" insert and its
+        // layer-"0" ATTRIB inherit that layer and drop out, while one on its own visible layer still
+        // reaches the bounds.
+        for (att_layer, parent_off, shown) in [
             ("0", false, true),
             ("0", true, false),
             ("", true, false),
@@ -3488,9 +3549,9 @@ mod leaf_bbox_tests {
             let mut budget = 8;
             let exact = exact_insert_bbox_mat4_with_clips(
                 &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
-                &[], &mut Vec::new(), &mut budget, 0, zero_hidden,
+                &[], &mut Vec::new(), &mut budget, 0, parent_off,
             );
-            let tag = format!("layer={att_layer:?} zero_hidden={zero_hidden}");
+            let tag = format!("layer={att_layer:?} parent_off={parent_off}");
             let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
                 panic!("{tag}: {exact:?}");
             };
@@ -3757,7 +3818,7 @@ mod leaf_bbox_tests {
     /// Layer "0" inside a reference on an off layer resolves to that layer, while an explicit
     /// layer keeps its own state; an insert stays expandable unless its layer is frozen.
     #[test]
-    fn block_child_layer_effect_follows_autocad_inheritance_1452() {
+    fn block_child_shown_follows_autocad_inheritance_1452() {
         let doc = nested_hidden_insert_doc(false, true);
         let ls = build_layer_states(&doc);
         let common = |layer: &str| {
@@ -3765,8 +3826,8 @@ mod leaf_bbox_tests {
             l.common.layer = layer.to_owned();
             l.common
         };
-        let effect = |layer: &str, container: bool, zero_hidden: bool| {
-            block_child_layer_effect(&doc, &common(layer), container, Some(&ls), zero_hidden)
+        let effect = |layer: &str, container: bool, parent_off: bool| {
+            block_child_shown(&doc, &common(layer), container, Some(&ls), parent_off)
         };
         assert_eq!(effect("ON", false, true), Some(false));
         assert_eq!(effect("0", false, false), Some(false));
@@ -3777,10 +3838,10 @@ mod leaf_bbox_tests {
         assert_eq!(effect("ON", true, true), Some(false));
         let frozen = nested_hidden_insert_doc(true, true);
         let fls = build_layer_states(&frozen);
-        assert_eq!(block_child_layer_effect(&frozen, &common("INNER"), true, Some(&fls), false), None);
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, Some(&fls), false), None);
         // Without a layer table the document's own layer flags decide the same way.
-        assert_eq!(block_child_layer_effect(&doc, &common("INNER"), true, None, false), Some(true));
-        assert_eq!(block_child_layer_effect(&frozen, &common("INNER"), true, None, false), None);
+        assert_eq!(block_child_shown(&doc, &common("INNER"), true, None, false), Some(true));
+        assert_eq!(block_child_shown(&frozen, &common("INNER"), true, None, false), None);
     }
 
     /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
