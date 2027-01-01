@@ -5140,7 +5140,7 @@ mod tests {
         let end = [900., 0.];
         let count = |others: &[RawSeg]| {
             let mut walls = vec![
-                // The first copy is too short to contribute a free end at this snap radius.
+                // Too short to carry a direction of its own, but it lies on the wall: a copy.
                 wall_line(jamb, [-15., 0.]),
                 wall_line(jamb, [-1000., 0.]),
                 wall_line([-2000., 0.], jamb),
@@ -5153,6 +5153,14 @@ mod tests {
             bridges.len()
         };
         assert_eq!(count(&[]), 1);
+        // Near-coincident copies repeat the wall exactly like bit-identical ones (#1374): a
+        // jittered jamb, a 0.5 mm lateral offset, a 2 mm rise over 2 m, a 4 mm blip past the jamb.
+        assert_eq!(count(&[wall_line([1e-6, 0.], [-1000., 0.])]), 1);
+        assert_eq!(count(&[wall_line([-1e-6, 0.5], [-1500., 0.5])]), 1);
+        assert_eq!(count(&[wall_line(jamb, [-2000., 2.])]), 1);
+        assert_eq!(count(&[wall_line([4., 0.], [-600., 0.])]), 1);
+        // Real junctions still close the doorway: a continuation, a longer stroke through it,
+        // a branch and transverse walls.
         assert_eq!(count(&[wall_line(jamb, end)]), 0);
         assert_eq!(count(&[wall_line([-100., 0.], [1000., 0.])]), 0);
         assert_eq!(count(&[wall_line(jamb, [-2000., 500.])]), 0);
@@ -5165,43 +5173,85 @@ mod tests {
     #[test]
     fn single_line_duplicate_pier_keeps_both_facing_doorways() {
         for y in [0., 1000.] {
-            let walls = [
-                wall_line([0., 0.], [3000., 0.]),
-                wall_line([4500., y], [4900., y]),
-                wall_line([4900., y], [4500., y]),
-                wall_line([6400., 0.], [10000., 0.]),
-            ];
-            let mut bridges = Vec::new();
-            single_line_door_bridges(&walls, &[0, 1, 2, 3], 10., 500., 2600., 0.98, &mut bridges);
+            let bridges = |copies: &[RawSeg]| {
+                let mut walls = vec![
+                    wall_line([0., 0.], [3000., 0.]),
+                    wall_line([4500., y], [4900., y]),
+                    wall_line([6400., 0.], [10000., 0.]),
+                ];
+                walls.extend_from_slice(copies);
+                let indices: Vec<_> = (0..walls.len()).collect();
+                let mut out = Vec::new();
+                single_line_door_bridges(&walls, &indices, 10., 500., 2600., 0.98, &mut out);
+                out
+            };
+            let single = bridges(&[]);
             if y == 0. {
-                assert_eq!(bridges, vec![
-                    ([3000., 0.], [4500., 0.]),
-                    ([4900., 0.], [6400., 0.]),
-                ]);
+                assert_eq!(single, vec![([3000., 0.], [4500., 0.]), ([4900., 0.], [6400., 0.])]);
             } else {
-                assert!(bridges.is_empty(), "{bridges:?}");
+                assert!(single.is_empty(), "{single:?}");
+            }
+            for (k, copies) in [
+                vec![wall_line([4900., y], [4500., y])],
+                vec![wall_line([4900., y], [4500., y]), wall_line([4500., y], [4900., y])],
+                vec![wall_line([4500., y + 0.4], [4899.9, y + 0.4])],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                assert_eq!(bridges(&copies), single, "y={y} copies#{k}");
             }
         }
     }
 
+    /// Repeating a stroke in place, exactly or near-coincidently, changes nothing: the walls get
+    /// exactly the bridges a single copy gets. This includes strokes shorter than a doorway whose
+    /// single copy casts corner rays (a free-standing pier, a small cross); whether such a mark
+    /// should bridge at all is decided for the single copy, not by how often it is drawn.
     #[test]
-    fn single_line_duplicate_strokes_do_not_bridge_an_isolated_mark_to_walls() {
-        let mut walls = vec![
+    fn single_line_repeated_strokes_bridge_exactly_like_one_copy() {
+        let hall = [
             wall_line([0., 0.], [10000., 0.]),
             wall_line([10000., 0.], [10000., 8000.]),
             wall_line([10000., 8000.], [0., 8000.]),
             wall_line([0., 8000.], [0., 0.]),
         ];
-        // Each floating stroke is shorter than a doorway. Repeating it must
-        // not turn the cross into the corner of a spurious 2 m x 2 m room.
-        for _ in 0..2 {
-            walls.push(wall_line([1850., 2000.], [2150., 2000.]));
-            walls.push(wall_line([2000., 1850.], [2000., 2150.]));
+        let run = |strokes: &[RawSeg]| {
+            let walls: Vec<RawSeg> = hall.iter().chain(strokes).cloned().collect();
+            let indices: Vec<_> = (0..walls.len()).collect();
+            let mut out = Vec::new();
+            single_line_door_bridges(&walls, &indices, 10., 500., 2000., 0.98, &mut out);
+            out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            out
+        };
+        let pier = [wall_line([1500., 1000.], [1500., 1400.])];
+        let pier_near = [wall_line([1500.5, 1000.], [1500.5, 1400.])];
+        let cross = [
+            wall_line([1850., 2000.], [2150., 2000.]),
+            wall_line([2000., 1850.], [2000., 2150.]),
+        ];
+        let cross_near = [
+            wall_line([2150., 2000.5], [1850., 2000.5]),
+            wall_line([2000.5, 1850.], [2000.5, 2149.]),
+        ];
+        let long_cross = [
+            wall_line([1000., 2000.], [3000., 2000.]),
+            wall_line([2000., 1000.], [2000., 3000.]),
+        ];
+        // The 400 mm pier's single copy casts a corner ray to the outer wall: the case whose
+        // repeat used to lose it.
+        assert_eq!(run(&pier), vec![([1500., 1000.], [1500., 0.])]);
+        let long_near = [wall_line([1000., 2000.3], [2999., 2000.3])];
+        let shapes: [(&[RawSeg], &[RawSeg]); 3] =
+            [(&pier[..], &pier_near[..]), (&cross[..], &cross_near[..]), (&long_cross[..], &long_near[..])];
+        for (k, (shape, near)) in shapes.into_iter().enumerate() {
+            let single = run(shape);
+            for copies in 2..=3 {
+                assert_eq!(run(&shape.repeat(copies)), single, "shape {k} x{copies}");
+            }
+            let with_near: Vec<RawSeg> = shape.iter().chain(near).cloned().collect();
+            assert_eq!(run(&with_near), single, "shape {k} + near copy");
         }
-        let indices: Vec<_> = (0..walls.len()).collect();
-        let mut bridges = Vec::new();
-        single_line_door_bridges(&walls, &indices, 10., 500., 2000., 0.98, &mut bridges);
-        assert!(bridges.is_empty(), "{bridges:?}");
     }
 
     #[test]

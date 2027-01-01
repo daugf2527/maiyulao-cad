@@ -1,12 +1,13 @@
 """#1374: repeated single-line wall strokes must not hide a doorway or invent one.
 
 A single-line plan often carries the same wall twice (a COPY left in place, a partial stroke
-over a full one, a reversed redraw).  At a door jamb the copy runs back along the same wall,
-so it adds no new direction there; counting it as a junction used to drop the jamb's free
-end, the doorway was never bridged and two 25 m2 rooms came back as one 50 m2 room.  The
-reverse must also hold: a floating mark (a cross with no wall at either end) repeated in
-place is still floating and must not cast corner bridges that carve a phantom room out of a
-hall.  Each case runs through the CLI on a real DXF, rotated and far from the origin too.
+over a full one, a reversed redraw, a near-coincident duplicate with jitter or a sub-mm
+offset).  At a door jamb the copy runs back along the same wall, so it adds no new direction
+there; counting it as a junction used to drop the jamb's free end, the doorway was never
+bridged and two 25 m2 rooms came back as one 50 m2 room.  The rule is idempotence: a stroke
+drawn two or three times in place gives exactly what one copy gives, for walls, short piers
+and floating marks alike.  Each case runs through the CLI on a real DXF, rotated and far from
+the origin too.
 """
 
 from __future__ import annotations
@@ -111,6 +112,11 @@ JAMB_COPIES = [
     pytest.param([(5000, 1000, 5000, 2000), (5000, 2900, 5000, 4000)], id="both-jambs"),
     pytest.param([(5000, 1990, 5000, 2000), (5000, 0, 5000, 2000)], id="short-and-full"),
     pytest.param([(5000, 5000, 5000, 2900), (5000, 0, 5000, 2000), (5000, 2000, 5000, 0)], id="many"),
+    # Near-coincident copies: no bit-identical jamb, still the same wall (#1374 review).
+    pytest.param([(5000, 1000, 5000, 2000.000001)], id="near-jitter"),
+    pytest.param([(5000.5, 1000, 5000.5, 2000)], id="near-offset"),
+    pytest.param([(5000, 0, 5000.5, 2000)], id="near-tilt"),
+    pytest.param([(5000.3, 2000, 5000.3, 0), (4999.7, 2900, 4999.7, 5000)], id="near-both-jambs"),
 ]
 
 
@@ -151,31 +157,25 @@ def _cross(half: float) -> list[Seg]:
 
 
 @pytest.mark.parametrize(("rot_deg", "off"), TRANSFORMS)
-@pytest.mark.parametrize("copies", [2, 3])
-def test_a_repeated_floating_mark_shorter_than_a_doorway_carves_no_room(
-    tmp_path: Path, copies: int, rot_deg: float, off: tuple[float, float]
-) -> None:
-    # Both 300 mm strokes of the cross end in open space and are shorter than the 500 mm
-    # minimum doorway: their copies are no wall evidence, so they must not cast corner bridges
-    # that cut a 2 m x 2 m phantom room out of the hall.  (A single copy is #1316 / #1361.)
-    walls = HALL + _cross(150.0) * copies
-    path = _plan(tmp_path / "cross.dxf", walls, [("大厅", 6000, 5000)], rot_deg=rot_deg, off=off)
-    out = _measure(path)
-    assert _rooms(out) == [(("大厅",), 80.0)], out["rooms"]
-    assert out["door_openings"] == [], out["door_openings"]
-
-
-@pytest.mark.parametrize(("rot_deg", "off"), TRANSFORMS)
-@pytest.mark.parametrize("half", [300.0, 1000.0], ids=["stroke600", "stroke2000"])
+@pytest.mark.parametrize(
+    "half", [150.0, 300.0, 1000.0], ids=["stroke300", "stroke600", "stroke2000"]
+)
 def test_repeating_a_free_standing_wall_stroke_changes_nothing(
     tmp_path: Path, half: float, rot_deg: float, off: tuple[float, float]
 ) -> None:
-    # Wall-layer strokes at least a doorway long are walls in their own right.  Drawing them
-    # two or three times in place must give exactly what one copy gives (same rooms, same
-    # openings); before #1374 the copies blocked each other's ends and changed the topology.
-    def run(copies: int) -> tuple[list, list]:
-        walls = HALL + _cross(half) * copies
-        name = tmp_path / f"wall_{copies}.dxf"
+    # Drawing a free-standing cross two or three times in place, or once more a hair off, must
+    # give exactly what one copy gives (same rooms, same openings).  Before #1374 the copies
+    # blocked each other's ends; an earlier fix instead barred repeated strokes shorter than a
+    # doorway from corner bridges, so the 300 mm cross changed the topology just by being
+    # copied.  What a single short mark should bridge is decided for the single copy.
+    near = (
+        (2000 - half, 2000.4, 2000 + half - 1, 2000.4),
+        (2000.4, 2000 + half, 2000.4, 2000 - half + 1),
+    )
+
+    def run(copies: int, extra: tuple[Seg, ...] = ()) -> tuple[list, list]:
+        walls = HALL + _cross(half) * copies + list(extra)
+        name = tmp_path / f"wall_{copies}_{len(extra)}.dxf"
         path = _plan(name, walls, [("大厅", 6000, 5000)], rot_deg=rot_deg, off=off)
         out = _measure(path)
         doors = sorted((d["source"], round(d["clear_width_mm"], 3)) for d in out["door_openings"])
@@ -185,10 +185,11 @@ def test_repeating_a_free_standing_wall_stroke_changes_nothing(
     assert sum(area for _, area in single[0]) == pytest.approx(80.0, abs=0.01), single
     for copies in (2, 3):
         assert run(copies) == single, copies
+    assert run(1, near) == single, "near-coincident copy"
 
 
 # 10 m x 5 m split at x = 5000 by a 400 mm pier between two 1500 mm doorways.  The pier is
-# shorter than the 500 mm minimum doorway, so it takes the short-repeated-stroke branch.
+# shorter than the 500 mm minimum doorway.
 PIER_ROOMS: list[Seg] = [
     (0, 0, 10000, 0),
     (10000, 0, 10000, 5000),
@@ -205,9 +206,9 @@ PIER = [(5000, 2500, 5000, 2900), (5000, 2900, 5000, 2500), (5000, 2500, 5000, 2
 def test_a_repeated_short_pier_keeps_both_facing_doorways(
     tmp_path: Path, copies: int, rot_deg: float, off: tuple[float, float]
 ) -> None:
-    # A pier shorter than a doorway drawn two or three times (one copy reversed) still faces a
-    # wall end across each doorway.  Its copies may not cast corner rays, but they must keep
-    # both facing bridges, so the plan gives exactly what one copy gives: two 25 m2 rooms.
+    # A pier shorter than a doorway drawn two or three times (one copy reversed) is still one
+    # pier facing a wall end across each doorway, so the plan gives exactly what one copy
+    # gives: two 25 m2 rooms and two 1500 mm bridges.
     labels = [("A室", 2500, 2500), ("B室", 7500, 2500)]
 
     def run(n: int) -> dict:

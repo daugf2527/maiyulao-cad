@@ -724,22 +724,90 @@ pub(crate) fn filter_overhanging_gridlines(
     kept
 }
 
-/// A second stroke ending at the same jamb contributes no new direction if it
-/// runs back along the wall. A continuation or a segment crossing the jamb does.
-fn repeats_wall_end(pt: [f64; 2], outward: [f64; 2], other: &RawSeg) -> bool {
-    let tail = if other.a == pt {
-        other.b
-    } else if other.b == pt {
-        other.a
-    } else {
+/// Whether `os` redraws part of the wall stroke `rep` in place, so it adds no wall of its own.
+///
+/// Both ends of `os` must lie within `tol` of the carrier line through `rep`, and `os` must either
+/// be a collinear overlap of `rep` (`is_collinear_overlap`, the rule #1433 uses for gridline
+/// copies) or, when it is too short to carry a direction of its own, lie inside `rep`'s span (up
+/// to `tol`) and run along it rather than across it. This is a tolerance test, not an exact
+/// endpoint test: a copy with jitter, a small lateral offset or a hair of rotation (all within
+/// `tol`) repeats the wall exactly like a bit-identical one (#1374).
+///
+/// Not repeats: a stroke that only continues `rep` end to end (overlap `<= tol`), a branch, a
+/// transverse stub, a parallel line further than `tol` away, a degenerate (zero-length) stroke,
+/// and anything compared against a `rep` too short to carry a direction (`<= 2 * tol`).
+fn repeats_stroke(rep: &RawSeg, os: &RawSeg, tol: f64) -> bool {
+    if is_collinear_overlap(rep, os, tol) {
+        return true;
+    }
+    let dx = rep.b[0] - rep.a[0];
+    let dy = rep.b[1] - rep.a[1];
+    let len = dx.hypot(dy);
+    if len <= tol * 2.0 {
         return false;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let mut along = [0.0; 2];
+    let mut across = [0.0; 2];
+    for (k, q) in [os.a, os.b].into_iter().enumerate() {
+        let rx = q[0] - rep.a[0];
+        let ry = q[1] - rep.a[1];
+        across[k] = rx * uy - ry * ux;
+        along[k] = rx * ux + ry * uy;
+        if across[k].abs() > tol {
+            return false;
+        }
+    }
+    let (lo, hi) = (along[0].min(along[1]), along[0].max(along[1]));
+    lo >= -tol && hi <= len + tol && hi - lo > (across[0] - across[1]).abs()
+}
+
+/// Groups the single-line strokes into walls: every stroke joins the longest (then lowest-index)
+/// stroke it repeats in place (`repeats_stroke`). Returns each wall's members, representative
+/// first, and the wall index of every stroke in `sl_indices` (`usize::MAX` elsewhere).
+///
+/// A wall is measured once however many times it is drawn, so a COPY left in place, a partial or
+/// reversed redraw, or a near-coincident duplicate changes nothing downstream (#1374).
+fn group_repeated_strokes(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    sl_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    tol: f64,
+) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let seg_len = |si: usize| {
+        let s = &cand_segs[si];
+        (s.b[0] - s.a[0]).hypot(s.b[1] - s.a[1])
     };
-    let dx = tail[0] - pt[0];
-    let dy = tail[1] - pt[1];
-    let back = -(dx * outward[0] + dy * outward[1]);
-    let cross = dx * outward[1] - dy * outward[0];
-    // Allow roundoff after rotation without using the much wider wall snap radius.
-    back > 0.0 && cross.abs() <= back * f64::EPSILON.sqrt()
+    let mut order: Vec<usize> = sl_indices.to_vec();
+    order.sort_by(|&i, &j| seg_len(j).total_cmp(&seg_len(i)).then_with(|| i.cmp(&j)));
+    let mut wall_of = vec![usize::MAX; cand_segs.len()];
+    let mut walls: Vec<Vec<usize>> = Vec::new();
+    for si in order {
+        if wall_of[si] != usize::MAX {
+            continue;
+        }
+        let w = walls.len();
+        wall_of[si] = w;
+        let rep = &cand_segs[si];
+        let env = AABB::from_corners(
+            [rep.a[0].min(rep.b[0]) - tol, rep.a[1].min(rep.b[1]) - tol],
+            [rep.a[0].max(rep.b[0]) + tol, rep.a[1].max(rep.b[1]) + tol],
+        );
+        let mut copies: Vec<usize> = sl_tree
+            .locate_in_envelope_intersecting(env)
+            .map(|nb| nb.data)
+            .filter(|&oi| wall_of[oi] == usize::MAX && repeats_stroke(rep, &cand_segs[oi], tol))
+            .collect();
+        copies.sort_unstable();
+        let mut members = Vec::with_capacity(copies.len() + 1);
+        members.push(si);
+        for oi in copies {
+            wall_of[oi] = w;
+            members.push(oi);
+        }
+        walls.push(members);
+    }
+    (walls, wall_of)
 }
 
 /// Insert doorway bridges across free endpoints of single-line architectural walls
@@ -773,11 +841,13 @@ pub(crate) fn single_line_door_bridges(
             .collect::<Vec<_>>(),
     );
 
-    // Count distinct wall directions at each end, even when a stroke is repeated.
+    // Collect degree-1 free endpoints of each wall (not touching any other wall within `sl_snap`).
+    // A wall drawn several times in place is one wall: its ends are the outermost ends of its
+    // copies, and its own copies are no junction there (#1374).
+    let (walls, wall_of) = group_repeated_strokes(cand_segs, sl_indices, &sl_tree, sl_snap);
     let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
-    let mut facing_only = std::collections::HashSet::new();
-    for &si in sl_indices {
-        let s = &cand_segs[si];
+    for (w, members) in walls.iter().enumerate() {
+        let s = &cand_segs[members[0]];
         let dx = s.b[0] - s.a[0];
         let dy = s.b[1] - s.a[1];
         let len = dx.hypot(dy);
@@ -786,35 +856,31 @@ pub(crate) fn single_line_door_bridges(
         }
         let ux = dx / len;
         let uy = dy / len;
-        let first_end = free_ends.len();
-        let mut repeated = false;
-        for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
+        let mut ends = [(0.0, s.a, [-ux, -uy]), (len, s.b, [ux, uy])];
+        for &mi in &members[1..] {
+            let m = &cand_segs[mi];
+            for q in [m.a, m.b] {
+                let along = (q[0] - s.a[0]) * ux + (q[1] - s.a[1]) * uy;
+                if along < ends[0].0 {
+                    ends[0] = (along, q, ends[0].2);
+                } else if along > ends[1].0 {
+                    ends[1] = (along, q, ends[1].2);
+                }
+            }
+        }
+        for (_, pt, out_dir) in ends {
             let env = AABB::from_corners(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
                 [pt[0] + sl_snap, pt[1] + sl_snap],
             );
             let touches_other = sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let oi = nb.data;
-                if oi == si {
-                    return false;
-                }
                 let os = &cand_segs[oi];
-                if repeats_wall_end(pt, out_dir, os) {
-                    repeated = true;
-                    // Keep the longest stroke. A short copy may not qualify as a free end.
-                    let other_len = (os.b[0] - os.a[0]).hypot(os.b[1] - os.a[1]);
-                    return other_len > len || (other_len == len && oi < si);
-                }
-                dist_pt_seg(pt, os.a, os.b) <= sl_snap
+                wall_of[oi] != w && dist_pt_seg(pt, os.a, os.b) <= sl_snap
             });
             if !touches_other {
-                free_ends.push((si, pt, out_dir));
+                free_ends.push((w, pt, out_dir));
             }
-        }
-        // A short repeated stroke can be a pier between facing doorways.
-        // Its copies alone cannot justify casting corner rays from a floating mark.
-        if repeated && len < g_min && free_ends.len() == first_end + 2 {
-            facing_only.insert(si);
         }
     }
     if free_ends.is_empty() {
@@ -833,6 +899,7 @@ pub(crate) fn single_line_door_bridges(
 
     let seg_crosses_open_interior =
         |p0: [f64; 2], p1: [f64; 2], skip_a: usize, skip_b: usize| -> bool {
+            // `skip_a` / `skip_b` are wall indices: every copy of the bridged walls is skipped.
             let env = AABB::from_corners(
                 [p0[0].min(p1[0]) - sl_snap, p0[1].min(p1[1]) - sl_snap],
                 [p0[0].max(p1[0]) + sl_snap, p0[1].max(p1[1]) + sl_snap],
@@ -840,7 +907,7 @@ pub(crate) fn single_line_door_bridges(
             let d = [p1[0] - p0[0], p1[1] - p0[1]];
             sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let oi = nb.data;
-                if oi == skip_a || oi == skip_b {
+                if wall_of[oi] == skip_a || wall_of[oi] == skip_b {
                     return false;
                 }
                 let os = &cand_segs[oi];
@@ -928,7 +995,7 @@ pub(crate) fn single_line_door_bridges(
 
     // Pass 2: Corner doorway ray-cast from remaining unused free wall ends into another wall
     for (idx, &(sa, pa, da)) in free_ends.iter().enumerate() {
-        if used[idx] || facing_only.contains(&sa) {
+        if used[idx] {
             continue;
         }
         let r1 = [pa[0] + da[0] * g_max, pa[1] + da[1] * g_max];
@@ -940,7 +1007,7 @@ pub(crate) fn single_line_door_bridges(
         let mut best: Option<(f64, usize, [f64; 2])> = None;
         for nb in sl_tree.locate_in_envelope_intersecting(ray_env) {
             let oi = nb.data;
-            if oi == sa {
+            if wall_of[oi] == sa {
                 continue;
             }
             let os = &cand_segs[oi];
@@ -968,7 +1035,7 @@ pub(crate) fn single_line_door_bridges(
             }
         }
         if let Some((_, oi, hit)) = best {
-            if !seg_crosses_open_interior(pa, hit, sa, oi) {
+            if !seg_crosses_open_interior(pa, hit, sa, wall_of[oi]) {
                 used[idx] = true;
                 out_bridges.push((pa, hit));
             }
@@ -995,38 +1062,89 @@ mod tests {
         }
     }
 
+    const TOL: f64 = 10.0;
+
     #[test]
-    fn repeats_wall_end_only_accepts_a_stroke_running_back_along_the_wall() {
-        // Jamb at the origin of a wall coming from -x; the doorway opens towards +x.
-        let (pt, out) = ([0.0, 0.0], [1.0, 0.0]);
-        // A copy sharing the jamb on either of its ends, of any length behind it.
-        assert!(repeats_wall_end(pt, out, &seg(pt, [-1000.0, 0.0])));
-        assert!(repeats_wall_end(pt, out, &seg([-5.0, 0.0], pt)));
-        // A continuation into the doorway, a branch, a perpendicular stroke add a direction.
-        assert!(!repeats_wall_end(pt, out, &seg(pt, [900.0, 0.0])));
-        assert!(!repeats_wall_end(pt, out, &seg(pt, [-2000.0, 500.0])));
-        assert!(!repeats_wall_end(pt, out, &seg(pt, [0.0, 1000.0])));
-        // 1 um over 1 m is a real (if tiny) angle, far above rounding: not a repeat.
-        assert!(!repeats_wall_end(pt, out, &seg(pt, [-1000.0, 1e-3])));
-        // Only an exactly shared endpoint qualifies; near misses keep the snap rule.
-        assert!(!repeats_wall_end(pt, out, &seg([1e-6, 0.0], [-1000.0, 0.0])));
-        // A copy collapsed onto the jamb runs nowhere.
-        assert!(!repeats_wall_end(pt, out, &seg(pt, pt)));
+    fn repeats_stroke_accepts_exact_and_near_coincident_copies() {
+        // A 2000 mm wall along +x; its jamb is at x = 2000.
+        let wall = seg([0.0, 0.0], [2000.0, 0.0]);
+        for copy in [
+            seg([0.0, 0.0], [2000.0, 0.0]),       // bit-identical
+            seg([2000.0, 0.0], [0.0, 0.0]),       // reversed
+            seg([1000.0, 0.0], [2000.0, 0.0]),    // partial, sharing the jamb
+            seg([0.0, 0.0], [2000.000_001, 0.0]), // endpoint jitter past the jamb
+            seg([0.0, 0.0], [1999.999_999, 0.0]), // endpoint jitter short of the jamb
+            seg([0.0, 0.5], [2000.0, 0.5]),       // 0.5 mm lateral offset
+            seg([0.0, 0.0], [2000.0, 3.0]),       // a hair of rotation, still within TOL
+            seg([1985.0, 0.0], [2000.0, 0.0]),    // 15 mm stub, too short for a direction
+            seg([2000.0, 0.0], [2008.0, 0.0]),    // 8 mm blip past the jamb, within TOL
+            seg([-100.0, 0.0], [2100.0, 0.0]),    // longer copy (the rep is not always longest)
+        ] {
+            assert!(repeats_stroke(&wall, &copy, TOL), "{:?} {:?}", copy.a, copy.b);
+        }
     }
 
     #[test]
-    fn repeats_wall_end_is_rigid_motion_invariant_far_from_the_origin() {
+    fn repeats_stroke_rejects_junctions_and_other_walls() {
+        let wall = seg([0.0, 0.0], [2000.0, 0.0]);
+        for other in [
+            seg([2000.0, 0.0], [2900.0, 0.0]),     // continuation end to end
+            seg([1995.0, 0.0], [2900.0, 0.0]),     // continuation overlapping by <= TOL
+            seg([2000.0, 0.0], [2000.0, 1000.0]),  // perpendicular wall at the jamb
+            seg([2000.0, -5.0], [2000.0, 5.0]),    // 10 mm transverse tick at the jamb
+            seg([1990.0, -8.0], [1996.0, 8.0]),    // short stub running across, not along
+            seg([0.0, 0.0], [2000.0, 500.0]),      // branch
+            seg([0.0, 30.0], [2000.0, 30.0]),      // parallel line 30 mm away
+            seg([2000.0, 0.0], [2000.0, 0.0]),     // degenerate
+        ] {
+            assert!(!repeats_stroke(&wall, &other, TOL), "{:?} {:?}", other.a, other.b);
+        }
+        // A rep too short to carry a direction repeats nothing.
+        let tick = seg([0.0, 0.0], [15.0, 0.0]);
+        assert!(!repeats_stroke(&tick, &seg([0.0, 0.0], [15.0, 0.0]), TOL));
+    }
+
+    #[test]
+    fn repeats_stroke_is_rigid_motion_invariant_far_from_the_origin() {
         for deg in [0.0_f64, 17.0, 45.0, 90.0, 137.0, 271.3] {
             let (s, c) = deg.to_radians().sin_cos();
             let t = |x: f64, y: f64| [x * c - y * s + 1.0e7, x * s + y * c - 1.0e7];
-            let (foot, jamb) = (t(5000.0, 0.0), t(5000.0, 2000.0));
-            let (dx, dy) = (jamb[0] - foot[0], jamb[1] - foot[1]);
-            let len = dx.hypot(dy);
-            let out = [dx / len, dy / len];
-            assert!(repeats_wall_end(jamb, out, &seg(t(5000.0, 1000.0), jamb)), "{deg}");
-            assert!(repeats_wall_end(jamb, out, &seg(jamb, foot)), "{deg}");
-            assert!(!repeats_wall_end(jamb, out, &seg(jamb, t(5000.0, 2900.0))), "{deg}");
-            assert!(!repeats_wall_end(jamb, out, &seg(jamb, t(4000.0, 2000.0))), "{deg}");
+            let wall = seg(t(5000.0, 0.0), t(5000.0, 2000.0));
+            assert!(repeats_stroke(&wall, &seg(t(5000.0, 2000.0), t(5000.0, 1000.0)), TOL), "{deg}");
+            assert!(repeats_stroke(&wall, &seg(t(5000.5, 0.0), t(5000.5, 2000.0)), TOL), "{deg}");
+            assert!(repeats_stroke(&wall, &seg(t(5000.0, 1990.0), t(5000.0, 2000.0)), TOL), "{deg}");
+            assert!(!repeats_stroke(&wall, &seg(t(5000.0, 2000.0), t(5000.0, 2900.0)), TOL), "{deg}");
+            assert!(!repeats_stroke(&wall, &seg(t(5000.0, 2000.0), t(4000.0, 2000.0)), TOL), "{deg}");
         }
+    }
+
+    #[test]
+    fn group_repeated_strokes_keeps_distinct_walls_apart() {
+        let segs = vec![
+            seg([0.0, 0.0], [1000.0, 0.0]),      // 0: wall A
+            seg([1000.0, 0.0], [0.0, 0.0]),      // 1: A reversed
+            seg([1000.0, 0.0], [1900.0, 0.0]),   // 2: B, continues A end to end
+            seg([0.0, 0.3], [600.0, 0.3]),       // 3: A, partial near-coincident
+            seg([1000.0, 0.0], [1000.0, 900.0]), // 4: C, perpendicular at A's end
+            seg([1000.0, 900.0], [1000.0, 0.0]), // 5: C reversed
+        ];
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        let tree = RTree::bulk_load(
+            idx.iter()
+                .map(|&i| {
+                    let s = &segs[i];
+                    GeomWithData::new(
+                        Rectangle::from_corners(
+                            [s.a[0].min(s.b[0]), s.a[1].min(s.b[1])],
+                            [s.a[0].max(s.b[0]), s.a[1].max(s.b[1])],
+                        ),
+                        i,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let (walls, wall_of) = group_repeated_strokes(&segs, &idx, &tree, TOL);
+        assert_eq!(walls, vec![vec![0, 1, 3], vec![2], vec![4, 5]]);
+        assert_eq!(wall_of, vec![0, 0, 1, 0, 2, 2]);
     }
 }
