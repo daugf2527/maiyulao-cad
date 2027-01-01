@@ -85,11 +85,11 @@ fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
         (child.row_spacing, child.column_spacing) = (100., 100.);
     }
     if matches!(placement, "top" | "mixed" | "grid" | "big") {
-        doc.add_entity(EntityType::Insert(child)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
         if placement == "mixed" {
             let mut other = Insert::new("MARK", Vector3::new(2000., 0., 0.));
             other.common.layer = "ON".into();
-            doc.add_entity(EntityType::Insert(other)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(other))).unwrap();
         }
     } else {
         // Keep the outer bounds fixed so only the nested fingerprint can detect the edit.
@@ -102,10 +102,10 @@ fn drawing(path: &Path, placement: &str, edit: &str, delta: f64) {
             doc.add_entity(EntityType::Line(span)).unwrap();
         }
         child.common.owner_handle = parent;
-        doc.add_entity(EntityType::Insert(child)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(child))).unwrap();
         let mut root = Insert::new("PARENT", Vector3::ZERO);
         root.common.layer = "ON".into();
-        doc.add_entity(EntityType::Insert(root)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(root))).unwrap();
     }
     finish(&mut doc, path);
 }
@@ -208,7 +208,7 @@ fn attributed(path: &Path, mode: i16, flagged_invisible: bool, delta: f64) {
     att.flags.invisible = flagged_invisible;
     ins.attributes.push(att);
     ins.seqend_handle = Some(doc.allocate_handle());
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
     finish(&mut doc, path);
 }
 

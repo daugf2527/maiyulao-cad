@@ -522,7 +522,7 @@ fn write_tilemode0_sheet(dir: &Path) {
     doc.add_entity(EntityType::Line(mark)).expect("TAG geometry");
     let mut tag_ref = Insert::new("TAG", Vector3::new(50.0, 250.0, 0.0));
     tag_ref.common.layer = "LABEL".to_owned();
-    doc.add_entity(EntityType::Insert(tag_ref)).expect("TAG insert");
+    doc.add_entity(EntityType::Insert(Box::new(tag_ref))).expect("TAG insert");
     doc.add_layout("Sheet").expect("add Sheet");
     doc.add_entity_to_layout(text("SHEET", 10.0, 150.0, 0.0, "0"), "Sheet")
         .expect("sheet title");

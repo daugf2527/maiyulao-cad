@@ -2133,7 +2133,7 @@ mod tests {
         let mut ins = acadrust::entities::Insert::new(name, acadrust::Vector3::new(5., 5., 0.));
         // The INSERT names the layer in another case than the layer table does.
         ins.common.layer = "Ghost".into();
-        doc.add_entity(EntityType::Insert(ins)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         for (i, (id, px)) in [(2, 50.0), (3, 150.0)].into_iter().enumerate() {
             let mut vp = Viewport::new();
             vp.id = id;

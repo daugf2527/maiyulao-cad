@@ -2901,13 +2901,13 @@ mod tests {
             ins.common.handle = acadrust::Handle::NULL;
             outer
                 .entity_handles
-                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+                .push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("nested insert"));
         }
         doc.block_records.add(outer).expect("add OUTER");
         let roots: Vec<_> = ["OUTER", "OUTER", "MISSING_TOP", "missing_top", "LEAF"]
             .into_iter()
             .map(|name| {
-                doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::ZERO))))
                     .expect("root insert")
             })
             .collect();
@@ -2988,7 +2988,7 @@ mod tests {
             ins.common.layer = layer.into();
             outer
                 .entity_handles
-                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+                .push(doc.add_entity(EntityType::Insert(Box::new(ins))).expect("nested insert"));
         }
         doc.block_records.add(outer).expect("add OUTER");
         let roots: Vec<_> = [("OUTER", "Walls"), ("MISSING_TOP", "WALLS"), ("MISSING_ZERO", "0")]
@@ -2996,7 +2996,7 @@ mod tests {
             .map(|(name, layer)| {
                 let mut ins = Insert::new(name, Vector3::ZERO);
                 ins.common.layer = layer.into();
-                doc.add_entity(EntityType::Insert(ins)).expect("root insert")
+                doc.add_entity(EntityType::Insert(Box::new(ins))).expect("root insert")
             })
             .collect();
         let ents: Vec<_> = roots

@@ -2002,7 +2002,7 @@ mod tests {
         if hide {
             states.get_mut("notes").unwrap().visible = false;
         }
-        let hosted = EntityType::Insert(Insert::new("HOST", Vector3::new(100., 0., 0.)));
+        let hosted = EntityType::Insert(Box::new(Insert::new("HOST", Vector3::new(100., 0., 0.))));
         let measure = |e: &EntityType| fast_visible_layout_extents(&doc, "Model", &[e], &states).unwrap();
         (measure(&hosted), measure(&leader))
     }

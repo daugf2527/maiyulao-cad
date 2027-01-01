@@ -45,7 +45,7 @@ fn multileader_block_uses_the_parent_transform_and_the_attdef_handle() {
     ] {
         def.insertion_point = Vector3::new(1., 2., 0.);
         let h = doc
-            .add_entity(EntityType::AttributeDefinition(def))
+            .add_entity(EntityType::AttributeDefinition(Box::new(def)))
             .unwrap();
         block.entity_handles.push(h);
         if let Some(text) = value {
@@ -99,7 +99,7 @@ fn multileader_block_keeps_its_wcs_anchor_with_a_reversed_normal() {
     let mut def = AttributeDefinition::constant("ID", "R");
     def.insertion_point = Vector3::new(5., 5., 0.);
     block.entity_handles.push(
-        doc.add_entity(EntityType::AttributeDefinition(def))
+        doc.add_entity(EntityType::AttributeDefinition(Box::new(def)))
             .unwrap(),
     );
     doc.block_records.add(block).unwrap();
@@ -139,7 +139,7 @@ fn multileader_frame_includes_instance_values_outside_the_symbol() {
         def.insertion_point = Vector3::new(x, 4., 0.);
         def.height = 1.5;
         let h = doc
-            .add_entity(EntityType::AttributeDefinition(def))
+            .add_entity(EntityType::AttributeDefinition(Box::new(def)))
             .unwrap();
         block.entity_handles.push(h);
         let mut attr = BlockAttribute::new("T42");
@@ -214,7 +214,7 @@ fn tagged_leader(doc: &mut CadDocument, hidden_value: &str) -> MultiLeader {
         def.insertion_point = Vector3::new(x, 4., 0.);
         def.height = 1.5;
         let h = doc
-            .add_entity(EntityType::AttributeDefinition(def))
+            .add_entity(EntityType::AttributeDefinition(Box::new(def)))
             .expect("add ATTDEF");
         block.entity_handles.push(h);
         let mut attr = BlockAttribute::new(value);
@@ -268,7 +268,7 @@ fn multileader_block_placement_validates_group_47_matrix() {
     let mut def = AttributeDefinition::simple("NUMBER");
     def.insertion_point = Vector3::new(4., 6., 0.);
     let h = doc
-        .add_entity(EntityType::AttributeDefinition(def))
+        .add_entity(EntityType::AttributeDefinition(Box::new(def)))
         .unwrap();
     block.entity_handles.push(h);
     let mut attr = BlockAttribute::new("T42");
@@ -343,7 +343,7 @@ fn multileader_block_values_never_reach_a_nested_insert() {
     inner_def.insertion_point = Vector3::new(1000., 0., 0.);
     inner_def.height = 1.;
     let inner_h = doc
-        .add_entity(EntityType::AttributeDefinition(inner_def))
+        .add_entity(EntityType::AttributeDefinition(Box::new(inner_def)))
         .unwrap();
     inner.entity_handles.push(inner_h);
     doc.block_records.add(inner).unwrap();
@@ -357,7 +357,7 @@ fn multileader_block_values_never_reach_a_nested_insert() {
     ins.attributes.push(own);
     outer
         .entity_handles
-        .push(doc.add_entity(EntityType::Insert(ins)).unwrap());
+        .push(doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap());
     let mut ml = MultiLeader::new();
     ml.set_block_content(outer.handle, Vector3::new(10., 20., 0.));
     doc.block_records.add(outer).unwrap();
@@ -417,7 +417,7 @@ fn multileader_block_keeps_an_overlong_instance_value_whole() {
     def.height = 2.;
     let width_factor = def.width_factor;
     let h = doc
-        .add_entity(EntityType::AttributeDefinition(def))
+        .add_entity(EntityType::AttributeDefinition(Box::new(def)))
         .unwrap();
     block.entity_handles.push(h);
     doc.block_records.add(block).unwrap();
@@ -447,7 +447,7 @@ fn valued_leader(doc: &mut CadDocument, value_layer: &str) -> MultiLeader {
     def.height = 1.5;
     def.common.layer = value_layer.to_string();
     let h = doc
-        .add_entity(EntityType::AttributeDefinition(def))
+        .add_entity(EntityType::AttributeDefinition(Box::new(def)))
         .expect("add ATTDEF");
     tag.entity_handles.push(h);
     let mut ml = MultiLeader::new();
@@ -493,7 +493,7 @@ fn multileader_block_frame_is_the_same_inside_an_insert() {
     let ins = acadrust::entities::Insert::new("HOST", Vector3::new(100., 0., 0.));
     let nested = crate::geometry_core::entity_bbox_rotated_indexed(
         &doc,
-        &EntityType::Insert(ins),
+        &EntityType::Insert(Box::new(ins)),
         &boxes,
         None,
         1.,

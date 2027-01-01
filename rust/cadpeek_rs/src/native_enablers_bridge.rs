@@ -554,7 +554,7 @@ mod tests {
     fn measure_variants_never_fall_back_to_the_whole_drawing() {
         let mut doc = CadDocument::new();
         let plain = doc
-            .add_entity(EntityType::Insert(Insert::new("PLAIN", Vector3::ZERO)))
+            .add_entity(EntityType::Insert(Box::new(Insert::new("PLAIN", Vector3::ZERO))))
             .unwrap()
             .value();
         let none = build_measure_native_enrichments(&doc, None, false, None);

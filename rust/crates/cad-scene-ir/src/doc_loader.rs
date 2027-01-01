@@ -3127,7 +3127,7 @@ mod tests {
         wide.row_count = 2;
         wide.column_spacing = 2.0;
         wide.row_spacing = 2.0;
-        doc.add_paper_space_entity(EntityType::Insert(wide)).unwrap();
+        doc.add_paper_space_entity(EntityType::Insert(Box::new(wide))).unwrap();
 
         let model = crate::geometry_core::model_block_handle(&doc).unwrap();
         let paper = doc.block_records.get("*Paper_Space").unwrap().handle;

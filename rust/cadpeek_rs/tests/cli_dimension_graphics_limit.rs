@@ -155,7 +155,7 @@ fn dimension_layers(layer: &str, flattened: bool, in_dimension: bool) -> CadDocu
             insert.common.owner_handle = graphics;
         }
         insert.common.layer = layer.to_owned();
-        doc.add_entity(EntityType::Insert(insert)).expect("insert");
+        doc.add_entity(EntityType::Insert(Box::new(insert))).expect("insert");
     }
     doc
 }
@@ -322,7 +322,7 @@ fn dimension_expansion_budget_holds_inside_an_xref() {
     block.flags.is_xref = true;
     block.xref_path = "child.dxf".into();
     host.block_records.add(block).expect("xref block");
-    host.add_entity(EntityType::Insert(Insert::new("CHILD", Vector3::new(20., 0., 0.))))
+    host.add_entity(EntityType::Insert(Box::new(Insert::new("CHILD", Vector3::new(20., 0., 0.)))))
         .expect("xref insert");
     let dxf = dir.path().join("host.dxf");
     DxfWriter::new(&host).write_to_file(&dxf).expect("host DXF");
@@ -377,7 +377,7 @@ fn tagged(in_dimension: bool, mode: i16) -> CadDocument {
     note.flags.invisible = true;
     insert.attributes.push(note);
     insert.seqend_handle = Some(doc.allocate_handle());
-    doc.add_entity(EntityType::Insert(insert)).expect("insert");
+    doc.add_entity(EntityType::Insert(Box::new(insert))).expect("insert");
     doc
 }
 
@@ -433,7 +433,7 @@ fn oversized_minsert_inside_dimension_is_refused_as_truncated() {
     insert.column_count = 201;
     insert.column_spacing = 10.;
     insert.common.owner_handle = graphics;
-    doc.add_entity(EntityType::Insert(insert)).expect("minsert");
+    doc.add_entity(EntityType::Insert(Box::new(insert))).expect("minsert");
     let dxf = dir.path().join("minsert_201.dxf");
     DxfWriter::new(&doc).write_to_file(&dxf).expect("DXF");
     for (verb, extra) in [("inspect", &[][..]), ("render", &["-o", "out.svg"][..])] {

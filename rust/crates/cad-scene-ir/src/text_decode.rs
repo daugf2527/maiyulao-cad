@@ -1012,7 +1012,7 @@ mod empty_text_style_tests {
 
         // Empty block on OFF/FROZEN/ON layers contributes no geometry.
         doc.block_records.add(BlockRecord::new("EMPTY")).expect("EMPTY");
-        let empty_on = EntityType::Insert(Insert::new("EMPTY", Vector3::new(9000.0, 9000.0, 0.0)));
+        let empty_on = EntityType::Insert(Box::new(Insert::new("EMPTY", Vector3::new(9000.0, 9000.0, 0.0))));
         let mut empty_off_ins = Insert::new("EMPTY", Vector3::new(8000.0, 8000.0, 0.0));
         empty_off_ins.common.layer = "INS_OFF".into();
         let empty_off = EntityType::Insert(empty_off_ins);
@@ -1031,7 +1031,7 @@ mod empty_text_style_tests {
         let mut outer_br = BlockRecord::new("OUTER");
         let mut inner_ins = Insert::new("BLK", Vector3::ZERO);
         inner_ins.common.layer = "0".into();
-        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner_ins)).expect("inner"));
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner_ins))).expect("inner"));
         doc.block_records.add(outer_br).expect("OUTER");
         let mut outer_ins = Insert::new("OUTER", Vector3::ZERO);
         outer_ins.common.layer = "INS_OFF".into();

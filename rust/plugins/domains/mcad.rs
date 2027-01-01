@@ -3085,10 +3085,10 @@ mod tests {
         let mut doc = CadDocument::new();
         doc.header.insertion_units = 4;
         let t = Text::with_value("M8".to_string(), Vector3::new(0.0, 0.0, 0.0)).with_height(2.5);
-        doc.add_entity(EntityType::Text(t)).unwrap();
+        doc.add_entity(EntityType::Text(Box::new(t))).unwrap();
         for name in ["MISSING_PMI_BLOCK", "missing_pmi_block"] {
             let ins = acadrust::entities::Insert::new(name, Vector3::new(50.0, 0.0, 0.0));
-            doc.add_entity(EntityType::Insert(ins)).unwrap();
+            doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         }
 
         let pmi = extract_pmi_from_doc(&doc, "missing_block_pmi.dxf", "Model", false).unwrap();

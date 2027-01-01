@@ -4083,7 +4083,7 @@ mod tests {
                     acadrust::types::Vector3::new(if i % 2 == 0 { 0.0 } else { 841.0 }, 0.0, 0.0),
                 );
                 ins.common.handle = doc.allocate_handle();
-                owned_ents.push(EntityType::Insert(ins));
+                owned_ents.push(EntityType::Insert(Box::new(ins)));
             }
             let ent_refs: Vec<&EntityType> = owned_ents.iter().collect();
             let mut capped = false;

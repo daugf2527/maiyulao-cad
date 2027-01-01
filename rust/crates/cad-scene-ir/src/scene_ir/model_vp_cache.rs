@@ -2901,7 +2901,7 @@ mod bounds_3d_tests {
         att.insertion_point = Vector3::new(500.0, 0.0, 0.0);
         att.height = 2.5;
         ins.attributes.push(att);
-        let ins_ent = EntityType::Insert(ins.clone());
+        let ins_ent = EntityType::Insert(Box::new(ins.clone()));
         doc.add_entity(ins_ent.clone()).unwrap();
         let field_xdict = doc.allocate_handle();
         let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -2939,7 +2939,7 @@ mod bounds_3d_tests {
 
         // $ATTMODE decides which copies exist (#1482): ON (2) draws the flagged-invisible ATTRIB
         // in every cell and OFF (0) draws none, so the bounds follow it rather than the flag.
-        let hidden_ent = EntityType::Insert(hidden.clone());
+        let hidden_ent = EntityType::Insert(Box::new(hidden.clone()));
         for (mode, shown) in [(0_i16, false), (1, false), (2, true)] {
             doc.header.attribute_visibility = mode;
             let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
@@ -2984,7 +2984,7 @@ mod bounds_3d_tests {
             let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
             inner.common.layer = "INNER".to_owned();
             let mut parent = BlockRecord::new("PARENT");
-            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("add insert"));
             doc.block_records.add(parent).expect("add PARENT");
             let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
             top.common.layer = "ON".to_owned();

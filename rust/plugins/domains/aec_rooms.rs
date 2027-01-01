@@ -5986,7 +5986,7 @@ mod tests {
             ("PROVIDE GRAB BARS AT EVERY TOILET", Vector3::new(3000., 2500., 0.)),
         ] {
             let text = Text::with_value(value.to_owned(), at).with_height(200.);
-            doc.add_entity(EntityType::Text(text)).unwrap();
+            doc.add_entity(EntityType::Text(Box::new(text))).unwrap();
         }
         let rooms = extract_virtual_rooms_from_doc(&doc, "notes.dxf", "Model", false, None)
             .unwrap().virtual_rooms;

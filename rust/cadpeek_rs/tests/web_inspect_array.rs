@@ -31,7 +31,7 @@ fn add_insert(doc: &mut CadDocument, owner: Option<Handle>, block: &str) {
     if let Some(owner) = owner {
         insert.common.owner_handle = owner;
     }
-    doc.add_entity(EntityType::Insert(insert)).expect("add insert");
+    doc.add_entity(EntityType::Insert(Box::new(insert))).expect("add insert");
 }
 
 fn add_direct_texts(doc: &mut CadDocument, count: usize) {
@@ -40,7 +40,7 @@ fn add_direct_texts(doc: &mut CadDocument, count: usize) {
         text.height = 3.5;
         text.value = format!("NOTE-{i}");
         text.insertion_point = Vector3::new(i as f64 * 10., -100., 0.);
-        doc.add_entity(EntityType::Text(text)).expect("add direct text");
+        doc.add_entity(EntityType::Text(Box::new(text))).expect("add direct text");
     }
 }
 
@@ -87,7 +87,7 @@ fn fixture_doc(columns: u16, rows: u16, grids: usize) -> CadDocument {
     text.height = 2.5;
     text.value = "PUMP-A1".into();
     text.insertion_point = Vector3::new(10., 10., 0.);
-    doc.add_entity(EntityType::Text(text)).expect("add text");
+    doc.add_entity(EntityType::Text(Box::new(text))).expect("add text");
     let mut grid = Insert::new("PUMP", Vector3::new(0., 0., 0.));
     grid.common.layer = "VISIBLE_HOST".into();
     grid.set_x_scale(10.);
@@ -98,7 +98,7 @@ fn fixture_doc(columns: u16, rows: u16, grids: usize) -> CadDocument {
     grid.column_spacing = 1500.;
     for i in 0..grids {
         grid.insert_point.x = i as f64 * 400_000.;
-        doc.add_entity(EntityType::Insert(grid.clone())).expect("add array");
+        doc.add_entity(EntityType::Insert(Box::new(grid.clone()))).expect("add array");
     }
     // A model with detailed direct geometry plus repeated arrays, within the loader's
     // normal file-size amplification budget. No environment overrides.
@@ -116,7 +116,7 @@ fn fixture_doc(columns: u16, rows: u16, grids: usize) -> CadDocument {
     }
     let mut hidden = Insert::new("PUMP", Vector3::new(99_000., 0., 0.));
     hidden.common.layer = "FROZEN_HOST".into();
-    doc.add_entity(EntityType::Insert(hidden)).expect("add frozen");
+    doc.add_entity(EntityType::Insert(Box::new(hidden))).expect("add frozen");
     doc
 }
 
@@ -208,7 +208,7 @@ fn clamped_array_defers_only_the_sheets_that_can_reach_it() {
 
     let paper_path = dir.path().join("paper_clamp.dxf");
     let mut doc = fixture_doc(4, 3, 1);
-    doc.add_paper_space_entity(EntityType::Insert(wide)).expect("paper array");
+    doc.add_paper_space_entity(EntityType::Insert(Box::new(wide))).expect("paper array");
     write(&doc, &paper_path);
     let backend = NativeWebBackend::new_shared();
     let model = backend.inspect(&paper_path, "Model").expect("model opening");

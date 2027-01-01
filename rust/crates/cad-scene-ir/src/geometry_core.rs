@@ -4088,7 +4088,7 @@ mod leaf_bbox_tests {
         }
         let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
         inner.common.layer = "INNER".to_owned();
-        parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add inner insert"));
+        parent.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("add inner insert"));
         doc.block_records.add(parent).expect("add PARENT");
         doc
     }
@@ -4201,7 +4201,7 @@ mod leaf_bbox_tests {
         let mut ins_off_none = Insert::new("B", Vector3::ZERO);
         ins_off_none.common.layer = "INS_OFF".into();
         let bb_none = entity_bbox_rotated_indexed_with_layers(
-            &doc, &EntityType::Insert(ins_off_none), &blk_bboxes, None, None, 1.0, 0.0, false,
+            &doc, &EntityType::Insert(Box::new(ins_off_none)), &blk_bboxes, None, None, 1.0, 0.0, false,
         )
         .expect("VIS child with layer_states=None");
         assert!((bb_none.0 - 10.0).abs() < 1e-6 && (bb_none.2 - 40.0).abs() < 1e-6, "{bb_none:?}");
@@ -4214,7 +4214,7 @@ mod leaf_bbox_tests {
         let mut outer_br = BlockRecord::new("OUTER_B");
         let mut inner = Insert::new("B", Vector3::ZERO);
         inner.common.layer = "0".into();
-        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("inner"));
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(Box::new(inner))).expect("inner"));
         doc.block_records.add(outer_br).expect("OUTER_B");
         let blk_bboxes = compute_block_bboxes(&doc, &ls);
         let view_outer = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
@@ -4250,7 +4250,7 @@ mod leaf_bbox_tests {
                 let mut t = Text::with_value("A", Vector3::new(i as f64 * 10.0, 0.0, 0.0)).with_height(1.0);
                 t.rotation = rotation;
                 t.common.layer = layer.to_owned();
-                notes.entity_handles.push(doc.add_entity(EntityType::Text(t)).expect("add text"));
+                notes.entity_handles.push(doc.add_entity(EntityType::Text(Box::new(t))).expect("add text"));
             }
             doc.block_records.add(notes).expect("add NOTES");
             let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));

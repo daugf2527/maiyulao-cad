@@ -4283,13 +4283,13 @@ fn viewport_reference_diagnostics_case(spline: bool, share: bool) -> NormalizedS
     doc.block_records.add(cyc).unwrap();
     let mut self_ref = Insert::new("CYC", Vector3::ZERO);
     self_ref.common.owner_handle = cyc_h;
-    doc.add_entity(EntityType::Insert(self_ref)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(self_ref))).unwrap();
     let mut xr = BlockRecord::new("XR");
     xr.handle = doc.allocate_handle();
     xr.flags.is_xref = true;
     doc.block_records.add(xr).unwrap();
     for name in ["MISSING", "CYC", "XR"] {
-        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(2., 2., 0.))))
+        doc.add_entity(EntityType::Insert(Box::new(Insert::new(name, Vector3::new(2., 2., 0.)))))
             .unwrap();
     }
     doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
@@ -4300,7 +4300,7 @@ fn viewport_reference_diagnostics_case(spline: bool, share: bool) -> NormalizedS
         s.degree = 1;
         s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
         s.knots = vec![0., 0., 1., 1.];
-        doc.add_entity(EntityType::Spline(s)).unwrap();
+        doc.add_entity(EntityType::Spline(Box::new(s))).unwrap();
     }
     let mut decoy = Layer::new("DECOY");
     decoy.handle = doc.allocate_handle();
