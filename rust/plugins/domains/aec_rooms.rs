@@ -679,6 +679,35 @@ fn island_outside_net_room(
     })
 }
 
+/// Only a child that already removes the *whole* island can own it. A column may
+/// cross the child's wall even when its interior point is well inside that child.
+fn covered_by_child(
+    children: &[&[[f64; 2]]],
+    ring: &[[f64; 2]],
+    sample: [f64; 2],
+    bounds: [f64; 4],
+) -> bool {
+    use geo::Contains;
+    children.iter().any(|&child| {
+        if !point_in_poly(sample, child) {
+            return false;
+        }
+        if !crate::scene_ir::polygon_edges_intersect_bbox(child, bounds) {
+            return true;
+        }
+        // Most crossings protrude past the child's box. For a concave child, or a
+        // column flush with the wall, check the ring including the intervening edges.
+        let [x0, y0, x1, y1] = poly_bbox(child);
+        if bounds[0] < x0 || bounds[1] < y0 || bounds[2] > x1 || bounds[3] > y1 {
+            return false;
+        }
+        let polygon = |pts: &[[f64; 2]]| geo::Polygon::new(
+            geo::LineString::from_iter(pts.iter().copied()), vec![],
+        );
+        polygon(child).contains(&polygon(ring))
+    })
+}
+
 /// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
 /// or at the corner of a wall) is an interior obstacle of this room.
 ///
@@ -712,7 +741,7 @@ fn island_obstructs_room(
     let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
-            child_polys.iter().any(|cp| point_in_poly(pc, cp))
+            covered_by_child(child_polys, &sh[0], pc, poly_bbox(&sh[0]))
         });
     obstructs.then_some(inside.net_area)
 }
@@ -4571,7 +4600,7 @@ fn extract_rooms_on_layers_with_budget(
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
             let in_room_area = if wholly_inside {
-                if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                if covered_by_child(&child_polys, ipoly, ic, ibb) {
                     continue;
                 }
                 isl.area
