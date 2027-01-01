@@ -2071,23 +2071,52 @@ mod tests {
         h
     }
 
-    /// A 10x10 square on layer 0 plus a dangling reference on layer GHOST, seen through two
-    /// viewports over the same model window; `frozen[i]` freezes GHOST in viewport `i`.
-    /// `xref` makes the dangling reference an unresolved XREF instead of a missing definition.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GhostRef {
+        /// A missing block definition inserted on GHOST.
+        Missing,
+        /// A missing block definition inserted on explicit layer DOORS inside block OUTER, whose
+        /// INSERT sits on GHOST: freezing GHOST skips OUTER and everything in it.
+        NestedMissing,
+        /// An unresolved XREF inserted on GHOST.
+        Xref,
+    }
+
+    /// A 10x10 square on layer 0 plus a dangling reference reached through layer GHOST, seen
+    /// through two viewports over the same model window; `frozen[i]` freezes GHOST in viewport
+    /// `i`. `kind` picks the dangling reference.
     fn ghost_reference_case(
         frozen: [bool; 2],
-        xref: bool,
+        kind: GhostRef,
     ) -> (CadDocument, NormalizedScene, PaperSpaceMeasureBreakdown) {
         let mut doc = CadDocument::new();
         let ghost = ensure_layer(&mut doc, "GHOST");
         add_rect(&mut doc, "0", 0., 0., 10., 10.);
-        if xref {
+        if kind == GhostRef::Xref {
             let mut xr = acadrust::tables::BlockRecord::new("XR");
             xr.handle = doc.allocate_handle();
             xr.flags.is_xref = true;
             doc.block_records.add(xr).unwrap();
         }
-        let name = if xref { "XR" } else { "MISSING" };
+        if kind == GhostRef::NestedMissing {
+            ensure_layer(&mut doc, "DOORS");
+            let mut inner = acadrust::entities::Insert::new("MISSING", acadrust::Vector3::ZERO);
+            inner.common.layer = "Doors".into();
+            let h = doc.add_entity(EntityType::Insert(inner)).unwrap();
+            // Move the nested INSERT from *Model_Space into OUTER.
+            if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
+                ms.entity_handles.retain(|e| *e != h);
+            }
+            let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+            outer.handle = doc.allocate_handle();
+            outer.entity_handles.push(h);
+            doc.block_records.add(outer).unwrap();
+        }
+        let name = match kind {
+            GhostRef::Missing => "MISSING",
+            GhostRef::NestedMissing => "OUTER",
+            GhostRef::Xref => "XR",
+        };
         let mut ins = acadrust::entities::Insert::new(name, acadrust::Vector3::new(5., 5., 0.));
         // The INSERT names the layer in another case than the layer table does.
         ins.common.layer = "Ghost".into();
@@ -2117,11 +2146,22 @@ mod tests {
 
     #[test]
     fn missing_definition_on_a_layer_every_viewport_freezes_is_reported_nowhere() {
-        let (doc, paper, bd) = ghost_reference_case([true, true], false);
+        for kind in [GhostRef::Missing, GhostRef::NestedMissing] {
+            missing_definition_frozen_in_every_viewport(kind);
+        }
+    }
+
+    fn missing_definition_frozen_in_every_viewport(kind: GhostRef) {
+        let (doc, paper, bd) = ghost_reference_case([true, true], kind);
         // The ModelSpace itself still holds the dangling reference ...
         let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
-        assert_eq!(model.unresolved_blocks.count, 1);
-        assert_eq!(model.unresolved_blocks.layers.get("ghost"), Some(&1));
+        assert_eq!(model.unresolved_blocks.count, 1, "{kind:?}");
+        let gates: &[&str] = match kind {
+            GhostRef::NestedMissing => &["doors", "ghost"],
+            _ => &["ghost"],
+        };
+        let key: Vec<String> = gates.iter().map(|g| g.to_string()).collect();
+        assert_eq!(model.unresolved_blocks.gate_layers.get(&key), Some(&1), "{kind:?}");
         // ... but no viewport reaches it, so stats, viewports and the layout all agree on zero.
         assert_eq!(paper.unresolved_blocks.count, 0);
         assert!(reasons_of_kind(&paper.degraded_reasons(), "unresolved_block_refs").is_empty());
@@ -2147,9 +2187,15 @@ mod tests {
 
     #[test]
     fn missing_definition_counts_only_in_the_viewports_that_show_its_layer() {
+        for kind in [GhostRef::Missing, GhostRef::NestedMissing] {
+            missing_definition_shown_in_some_viewports(kind);
+        }
+    }
+
+    fn missing_definition_shown_in_some_viewports(kind: GhostRef) {
         for frozen in [[true, false], [false, true]] {
-            let (_, paper, bd) = ghost_reference_case(frozen, false);
-            let case = format!("frozen={frozen:?}");
+            let (_, paper, bd) = ghost_reference_case(frozen, kind);
+            let case = format!("{kind:?} frozen={frozen:?}");
             // One viewport walk reaches the reference.
             assert_eq!(paper.unresolved_blocks.count, 1, "{case}");
             for (vp, hidden) in bd.viewports.iter().zip(frozen) {
@@ -2171,7 +2217,7 @@ mod tests {
         }
 
         // Shown in both viewports: each walk counts it once and the layout total is published once.
-        let (_, paper, bd) = ghost_reference_case([false, false], false);
+        let (_, paper, bd) = ghost_reference_case([false, false], kind);
         assert_eq!(paper.unresolved_blocks.count, 2);
         for vp in &bd.viewports {
             assert_eq!(
@@ -2191,7 +2237,7 @@ mod tests {
     fn viewport_only_missing_xrefs_keep_the_single_model_walk_count() {
         // The paper walk never reaches the XREF, so only the viewports report it. They repeat
         // the one ModelSpace walk, so the layout publishes that count once, never twice.
-        let (doc, paper, bd) = ghost_reference_case([true, true], true);
+        let (doc, paper, bd) = ghost_reference_case([true, true], GhostRef::Xref);
         assert_eq!(paper.missing_xrefs_count, 0);
         let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
         assert!(model.missing_xrefs_count > 0);
