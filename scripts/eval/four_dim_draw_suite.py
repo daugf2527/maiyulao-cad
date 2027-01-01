@@ -343,6 +343,15 @@ def _eval_associative_and_layout_edits(runner: Any, work: Path, tally: Tally) ->
     return a_dir / "outline_moved.dwg"
 
 
+# The adds the corpus strict edit makes inside its transaction, one entity each (`rx`/`ry` are JS locals
+# of the edit script). The ODA audit expects the receipt to list exactly one added handle per entry, so
+# the expected count follows from this tuple rather than from a number kept in step with the script.
+_STRICT_EDIT_ADDS = (
+    "tx.circle(rx + 200, ry + 200, 100);",
+    "tx.line(rx, ry, rx + 400, ry);",
+)
+
+
 def _eval_corpus_strict_edits(
     runner: Any,
     items: list[CorpusItem],
@@ -409,8 +418,7 @@ def _eval_corpus_strict_edits(
         const rx = (bb.xmax !== undefined ? bb.xmax : bb[2]) + 500.0;
         const ry = (bb.ymin !== undefined ? bb.ymin : bb[1]);
         const tx = doc.beginEdit();
-        tx.circle(rx + 200, ry + 200, 100);
-        tx.line(rx, ry, rx + 400, ry);
+        {chr(10).join(_STRICT_EDIT_ADDS)}
         const receipt = tx.commit({json.dumps(out_file.name)}, {{ allow_lossy: false, include_changes: true }});
         doc.close();
         return receipt;
@@ -441,8 +449,12 @@ def _eval_corpus_strict_edits(
         if oda_bin and item.ext == ".dwg":
             # The added entities take handles the ODA export gave its own objects in the source copy.
             added = added_handles_from_receipt(res_e.get("result") or {})
-            if len(added) != 2:
-                tally.record("fail", f"strict_edit::{item.rel_id}", reason=f"receipt lists {len(added)} of 2 added handles")
+            if len(added) != len(_STRICT_EDIT_ADDS):
+                tally.record(
+                    "fail",
+                    f"strict_edit::{item.rel_id}",
+                    reason=f"receipt lists {len(added)} of {len(_STRICT_EDIT_ADDS)} added handles",
+                )
                 continue
             oda_pairs.append((item.rel_id, src_copy, out_file, added))
         else:

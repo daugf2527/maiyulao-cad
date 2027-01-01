@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
-from four_dim_draw_suite import _check_apartment_move, _check_block_attributes, _eval_corpus_strict_edits
+from four_dim_draw_suite import _STRICT_EDIT_ADDS, _check_apartment_move, _check_block_attributes, _eval_corpus_strict_edits
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
@@ -379,6 +379,11 @@ class TestReforgedFourDimGate(unittest.TestCase):
             # A handle that is not hex bounds nothing: the audit compares as it would without added handles.
             junk = oda_strict_compare_pair(before, after, {"ZZ"})
             self.assertEqual((junk["strict_clean"], junk["export_objects_left_in_place"]), (False, 0), junk)
+            # A handle the edit only modified is no added handle: it pulls the bound below untouched source
+            # objects, which then read as the export's own left in place. A false failure, never a false pass.
+            modified = oda_strict_compare_pair(before, after, {"50", "100", "101"})
+            self.assertFalse(modified["strict_clean"], modified)
+            self.assertGreater(modified["export_objects_left_in_place"], 0, modified)
             for change, field in (
                 ({"layer": "A-WALL"}, "untouched_retyped_or_layer_drift"),
                 ({"points_at": "60"}, "code_360_dict_drift"),
@@ -485,6 +490,10 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 _eval_corpus_strict_edits(runner, items, "ODAFileConverter", lambda _p: None, root / "work", tally)
 
         self.assertTrue(codes and all("include_changes: true" in c for c in codes))
+        # The expected count is the number of adds the script makes, so the two cannot drift apart.
+        self.assertEqual(len(_STRICT_EDIT_ADDS), 2)
+        self.assertTrue(all(op in c for c in codes for op in _STRICT_EDIT_ADDS))
+        self.assertTrue(all(c.count("tx.") - c.count("tx.commit") == len(_STRICT_EDIT_ADDS) for c in codes))
         self.assertEqual(audit.call_count, 1)
         self.assertEqual(audit.call_args.args[2], {"A8071", "A8072"})
         by_id = {r["id"]: r for r in tally.records}

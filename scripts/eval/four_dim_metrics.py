@@ -605,6 +605,14 @@ def oda_strict_compare_pair(
     allocates past every handle of the source DWG, so the first of them also bounds which handles
     in either export belong to objects the export made itself. `export_objects_left_in_place`
     counts the objects past it that kept their handle or changed, which that bound cannot explain.
+
+    Pass only handles an `add` allocated, never the handle of an object the edit modified, moved or
+    deleted. Such a handle was in the source DWG and lies below the ones the edit allocated, so
+    `min()` would pull the bound down over untouched source objects: they would be taken for the
+    export's own and reported as left in place (false failures, never a false pass). Nothing in the
+    two exports tells a modified object from an added one, so this is the caller's contract; read the
+    handles with `added_handles_from_receipt`, which keeps `add` changes only. An empty set, or
+    handles that are not hex, bound nothing, and the audit compares every shared handle.
     """
     excl = {h.upper() for h in added_handles}
     values = [v for v in map(_handle_value, excl) if v is not None]
