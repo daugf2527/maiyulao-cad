@@ -2504,10 +2504,16 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                             context_env,
                         );
                         if let Some(bt) = budget_tokens.filter(|&n| n > 0) {
-                            _rust_core::json_projection::apply_token_budget(
+                            let recovery = _rust_core::json_projection::InspectRecoveryContext {
+                                file_hint: &file,
+                                raw_layout: Some(&res.raw_layout),
+                                layout_selection_reason: Some(&res.layout_selection_reason),
+                                include_occluded,
+                            };
+                            _rust_core::json_projection::apply_token_budget_with_context(
                                 &mut inspect_val,
                                 bt,
-                                &file,
+                                recovery,
                                 false,
                             );
                         }
@@ -2973,7 +2979,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
-                skip_block_enrichments: false, unit_from_context,
+                skip_block_enrichments: false, insert_handles: None, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);

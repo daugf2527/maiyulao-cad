@@ -392,6 +392,7 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
                     mat,
                     rotation: self.ctx.rotation,
                     space_tag,
+                    clips: &self.clips,
                 };
                 let mut tsink = TableOutputSink {
                     out_texts: &mut self.accum.texts,
@@ -629,6 +630,7 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
                     mat,
                     rotation: Rotation2D::identity(),
                     space_tag: Some(self.space_name),
+                    clips: &self.clips,
                 };
                 let mut tsink = TableOutputSink {
                     out_texts: &mut self.ps.texts,
