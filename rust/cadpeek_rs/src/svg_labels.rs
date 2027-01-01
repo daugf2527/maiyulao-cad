@@ -866,6 +866,50 @@ struct PendingGroup {
     box_acc: (f64, f64, f64, f64),
 }
 
+fn flush_pending_group(
+    pending: Option<(u32, PendingGroup)>,
+    measurer: &LabelMeasurer<'_>,
+    clipper: &LabelClipper<'_>,
+    out: &mut wipeout::DrawnLabels,
+) {
+    let Some((_, g)) = pending else { return };
+    if !(g.box_acc.0.is_finite() && g.box_acc.1.is_finite()) {
+        return;
+    }
+    if let Some(item) = measurer.build_item(
+        LabelCandidate {
+            text: g.text,
+            etype: g.etype,
+            layer: g.layer,
+            handle: g.handle,
+            anchor_world: g.anchor_world,
+            screen_box: g.box_acc,
+            height_world: g.height_world,
+            clip_id: g.clip_id,
+        },
+        clipper,
+    ) {
+        let whole = || clipper.visible_box(g.box_acc, g.clip_id);
+        out.push(item, g.clip_id, &g.visible_runs, whole);
+    }
+}
+
+fn dedup_overlapping_labels(raw_items: Vec<PixelLabelItem>) -> Vec<PixelLabelItem> {
+    let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        let dup = dedup.iter().rev().take(32).any(|d| {
+            d.text == item.text
+                && d.etype == item.etype
+                && (d.pixel_bbox[0] - item.pixel_bbox[0]).abs() < 0.5
+                && (d.pixel_bbox[1] - item.pixel_bbox[1]).abs() < 0.5
+        });
+        if !dup {
+            dedup.push(item);
+        }
+    }
+    dedup
+}
+
 pub(crate) fn export_labels_from_scene_opts(
     opts: LabelSceneExportOpts<'_>,
 ) -> Result<LabelsExportOutcome, String> {
@@ -891,34 +935,9 @@ pub(crate) fn export_labels_from_scene_opts(
     let mut raw_items = wipeout::DrawnLabels::new(ir);
     let mut active_group: Option<(u32, PendingGroup)> = None;
 
-    let flush_group = |pending: Option<(u32, PendingGroup)>,
-                       measurer: &LabelMeasurer<'_>,
-                       out: &mut wipeout::DrawnLabels| {
-        if let Some((_, g)) = pending {
-            if g.box_acc.0.is_finite() && g.box_acc.1.is_finite() {
-                if let Some(item) = measurer.build_item(
-                    LabelCandidate {
-                        text: g.text,
-                        etype: g.etype,
-                        layer: g.layer,
-                        handle: g.handle,
-                        anchor_world: g.anchor_world,
-                        screen_box: g.box_acc,
-                        height_world: g.height_world,
-                        clip_id: g.clip_id,
-                    },
-                    &clipper,
-                ) {
-                    let whole = || clipper.visible_box(g.box_acc, g.clip_id);
-                    out.push(item, g.clip_id, &g.visible_runs, whole);
-                }
-            }
-        }
-    };
-
     for prim in &ir.primitives {
         if let RichPrimitive::WipeoutMask { polygon, clip_id, .. } = prim {
-            flush_group(active_group.take(), &measurer, &mut raw_items);
+            flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
             raw_items.mask(polygon, *clip_id, &vp);
             continue;
         }
@@ -944,7 +963,7 @@ pub(crate) fn export_labels_from_scene_opts(
         }
 
         if active_group.as_ref().is_some_and(|(gid, g)| Some(*gid) != *label_group || g.clip_id != *clip_id) {
-            flush_group(active_group.take(), &measurer, &mut raw_items);
+            flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
         }
 
         // Same size cull as the vector emitters. The raster greeks small runs instead of
@@ -1012,22 +1031,8 @@ pub(crate) fn export_labels_from_scene_opts(
             raw_items.push(item, *clip_id, &[], whole);
         }
     }
-    flush_group(active_group.take(), &measurer, &mut raw_items);
-    let raw_items = raw_items.visible();
-
-    // Deduplicate identical overlapping labels (within 0.5 px)
-    let mut dedup: Vec<PixelLabelItem> = Vec::with_capacity(raw_items.len());
-    for item in raw_items {
-        let dup = dedup.iter().rev().take(32).any(|d| {
-            d.text == item.text
-                && d.etype == item.etype
-                && (d.pixel_bbox[0] - item.pixel_bbox[0]).abs() < 0.5
-                && (d.pixel_bbox[1] - item.pixel_bbox[1]).abs() < 0.5
-        });
-        if !dup {
-            dedup.push(item);
-        }
-    }
+    flush_pending_group(active_group.take(), &measurer, &clipper, &mut raw_items);
+    let mut dedup = dedup_overlapping_labels(raw_items.visible());
 
     // JPEG may be resized after rendering. Measure at the source resolution,
     // then scale the boxes using the actual independently rounded dimensions.

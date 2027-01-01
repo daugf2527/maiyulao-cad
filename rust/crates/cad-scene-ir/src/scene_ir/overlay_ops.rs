@@ -899,15 +899,30 @@ fn ring_edges(ring: &[[f64; 2]]) -> impl Iterator<Item = ([f64; 2], [f64; 2])> +
 }
 
 /// True when two non-adjacent edges of one closed ring touch or cross.
+/// Uses an x-sorted AABB sweep so simple high-vertex rings avoid `O(E²)` pairwise scans.
 fn ring_self_touches(ring: &[[f64; 2]]) -> bool {
     let n = ring.len();
     if n < 4 {
         return false;
     }
-    for i in 0..n {
+    let mut edges: Vec<(usize, f64, f64, f64, f64)> = (0..n)
+        .map(|i| {
+            let (a, b) = (ring[i], ring[(i + 1) % n]);
+            (i, a[0].min(b[0]), a[0].max(b[0]), a[1].min(b[1]), a[1].max(b[1]))
+        })
+        .collect();
+    edges.sort_unstable_by(|u, v| u.1.total_cmp(&v.1));
+    for pos in 0..n {
+        let (i, _, max_x_i, min_y_i, max_y_i) = edges[pos];
         let (a, b) = (ring[i], ring[(i + 1) % n]);
-        for j in (i + 2)..n {
-            if i == 0 && j == n - 1 {
+        for &(j, min_x_j, _, min_y_j, max_y_j) in &edges[(pos + 1)..] {
+            if min_x_j > max_x_i {
+                break;
+            }
+            if max_y_j < min_y_i || min_y_j > max_y_i {
+                continue;
+            }
+            if (i + 1) % n == j || (j + 1) % n == i {
                 continue;
             }
             if segments_touch(a, b, ring[j], ring[(j + 1) % n]) {

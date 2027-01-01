@@ -171,7 +171,11 @@ impl DrawnLabels {
 /// integer grid scales with the label instead of with a sheet-sized mask.
 fn run_covered(run: [f64; 4], masks: &[&Mask]) -> bool {
     let [x0, y0, x1, y1] = run;
-    if masks.is_empty() || !run.iter().all(|v| v.is_finite()) || x1 <= x0 || y1 <= y0 {
+    let (w, h) = (x1 - x0, y1 - y0);
+    if masks.is_empty()
+        || !run.iter().all(|v| v.is_finite())
+        || !(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0)
+    {
         return false;
     }
     // Necessary condition: the masks together must reach every side of the run.
@@ -184,24 +188,43 @@ fn run_covered(run: [f64; 4], masks: &[&Mask]) -> bool {
     if reach[0] > x0 || reach[1] > y0 || reach[2] < x1 || reach[3] < y1 {
         return false;
     }
-    let pad = (x1 - x0).max(y1 - y0);
-    let window = [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
+    // Clip each mask to a per-axis padded window and map the run to the unit square [0, 1]^2.
+    // An invertible positive affine transform preserves Boolean coverage and EvenOdd winding
+    // while preventing f64 area underflow on tiny runs and i32 snap collapse on thin slivers.
+    let window = [x0 - w, y0 - h, x1 + w, y1 + h];
+    if !window.iter().all(|v| v.is_finite())
+        || window[0] >= x0
+        || window[1] >= y0
+        || window[2] <= x1
+        || window[3] <= y1
+    {
+        return false;
+    }
+    let inv_w = 1.0 / w;
+    let inv_h = 1.0 / h;
+    if !(inv_w.is_finite() && inv_h.is_finite()) {
+        return false;
+    }
     let rings: Vec<Vec<[f64; 2]>> = masks
         .iter()
         .map(|m| {
             intersect_polygon_rect_f64(&m.ring, window)
                 .iter()
-                .map(|&(x, y)| [x, y])
+                .map(|&(x, y)| [(x - x0) * inv_w, (y - y0) * inv_h])
                 .collect::<Vec<_>>()
         })
         .filter(|ring| ring.len() >= 3)
         .collect();
-    if rings.is_empty() {
+    if rings.is_empty()
+        || rings
+            .iter()
+            .any(|r| r.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()))
+    {
         return false;
     }
     let clips: Vec<&[[f64; 2]]> = rings.iter().map(Vec::as_slice).collect();
-    let rect = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    polygon_difference_painted_components(&rect, &clips, PathFillRule::EvenOdd, [x0, y0])
+    let unit = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    polygon_difference_painted_components(&unit, &clips, PathFillRule::EvenOdd, [0.0, 0.0])
         .polygons
         .is_empty()
 }
@@ -279,9 +302,16 @@ mod tests {
             bbox: [-1., -1., 101., 11.],
         };
         assert!(!covered(RUN, &[notched]));
-        // A run without area cannot be certified.
+        // A run without representable extent cannot be certified; tiny representable slivers
+        // preserve coverage and seams via unit-square affine mapping.
         assert!(!covered([0., 0., 0., 10.], &[rect(-1., -1., 101., 11.)]));
         assert!(!covered([0., 0., f64::NAN, 10.], &[rect(-1., -1., 101., 11.)]));
+        assert!(!covered([0., 0., 1e-200, 1e-200], &[rect(0.5e-200, -1., 1., 1.)]));
+        assert!(covered([0., 0., 1e-200, 1e-200], &[rect(-1., -1., 1., 1.)]));
+        assert!(!covered([0., 0., 1e-12, 1.], &[rect(-1., -1., 0.2e-12, 2.), rect(0.5e-12, -1., 2., 2.)]));
+        assert!(covered([0., 0., 1e-12, 1.], &[rect(-1., -1., 2., 2.)]));
+        // Run where x0 + w loses precision in f64 cannot be certified safely.
+        assert!(!covered([1e20, 0., 1e20 + 1e3, 10.], &[rect(0., -1., 2e20, 11.)]));
     }
 
     fn ring(points: &[(f64, f64)]) -> Mask {
