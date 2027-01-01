@@ -29,11 +29,11 @@ test('what was between two fingers stays between them', () => {
   const middle = toScreen(after, fromScreen(view, { x: 150, y: 100 }))
   close(middle.x, 250)
   close(middle.y, 180)
-  // Two fingers in one place have no distance to compare with.
-  assert.equal(pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 2)
-  // However far apart they end, and the place between them still follows them.
+  // Two fingers that start in one place count as the floor apart, like fingers that start nearly there.
+  close(pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 6, y: 5 }], [0.1, 100]).k, 4)
+  // Opening them wide stops at the limit, and the place between them still follows them.
   const apart = pinchView(view, [{ x: 5, y: 5 }, { x: 5, y: 5 }], [{ x: 5, y: 5 }, { x: 105, y: 5 }], [0.1, 100])
-  assert.equal(apart.k, 2)
+  assert.equal(apart.k, 100)
   const followed = toScreen(apart, fromScreen(view, { x: 5, y: 5 }))
   close(followed.x, 55)
   close(followed.y, 5)
@@ -61,6 +61,18 @@ test('touches that nearly meet do not zoom by a huge step, and a pinch through t
   let through = view
   for (let i = 1; i < frames.length; i++) through = pinchView(through, frames[i - 1], frames[i], wide)
   close(through.k, (2 * 250) / 100)
+  // Touches that start exactly together zoom as those a hair apart do, with no jump between them,
+  // and a pinch through exactly touching fingers still multiplies to its ends.
+  for (const end of [0, 0.3, 0.5, 100]) {
+    const [exact, hair] = [pinchView(view, apart(0), apart(end), wide), pinchView(view, apart(1e-9), apart(end), wide)]
+    close(exact.k, hair.k)
+    close(exact.k, (2 * Math.max(end, 0.5)) / 0.5)
+  }
+  close(pinchView(view, apart(-0), apart(100), wide).k, (2 * 100) / 0.5)
+  const touching = [100, 0, 0, 40].map(apart)
+  let met = view
+  for (let i = 1; i < touching.length; i++) met = pinchView(met, touching[i - 1], touching[i], wide)
+  close(met.k, (2 * 40) / 100)
 })
 
 test('fit centres the drawing', () => {

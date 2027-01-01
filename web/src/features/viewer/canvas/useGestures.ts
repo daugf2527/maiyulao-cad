@@ -38,11 +38,16 @@ const pointOf = (event: PointerEvent): Point => {
 /** Two fingers by their pointer ids, so places taken at different times belong to the same fingers. */
 type Fingers = { ids: [number, number]; at: [Point, Point] }
 
-/** The two fingers that zoom: the first two down. A third one changes nothing. */
+/**
+ * The two fingers that zoom: the first two down. A third one changes nothing. The places are copied, so what
+ * was taken stays as it was however the pointers are kept afterwards.
+ */
 function fingersOf(pointers: ReadonlyMap<number, Point>): Fingers | null {
   const [a, b] = pointers.entries()
-  return a && b ? { ids: [a[0], b[0]], at: [a[1], b[1]] } : null
+  return a && b ? { ids: [a[0], b[0]], at: [{ ...a[1] }, { ...b[1] }] } : null
 }
+
+const samePlace = (a: Point, b: Point) => a.x === b.x && a.y === b.y
 
 /** Turns mouse, pen and finger input into moving, zooming, clicking and box selection. */
 export function useGestures(options: Options) {
@@ -79,8 +84,8 @@ export function useGestures(options: Options) {
         panDeltaRef.current = { dx: 0, dy: 0 }
         setViewRef.current((v) => v && { ...v, x: v.x - dx / v.k, y: v.y - dy / v.k })
       }
-      // A place is replaced whenever its finger moves, so the same objects mean that neither of the two moved.
-      if (from && a && b && (a !== from.at[0] || b !== from.at[1])) {
+      // Compared by where they are, not by which objects hold them: fingers that are back where they were ask for nothing.
+      if (from && a && b && !(samePlace(a, from.at[0]) && samePlace(b, from.at[1]))) {
         setViewRef.current((v) => v && pinchView(v, from.at, [a, b], limitsRef.current))
       }
     })

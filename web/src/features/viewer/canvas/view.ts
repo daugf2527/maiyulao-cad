@@ -45,12 +45,11 @@ export function pinchView(view: View, from: readonly [Point, Point], to: readonl
   const gap = ([a, b]: readonly [Point, Point]) => Math.hypot(a.x - b.x, a.y - b.y)
   const middle = ([a, b]: readonly [Point, Point]): Point => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 })
   const [start, end] = [middle(from), middle(to)]
-  // Fingers that started in one place give no distance to compare with: they only move the picture.
-  const before = gap(from)
-  // Both distances share one floor, so the frames of a pinch still multiply to its first and last distance
-  // even when the touches nearly meet on the way, and no single frame zooms by more than its distance allows.
+  // Both distances share one floor, with no exception for touches that start in one place, so the zoom changes
+  // smoothly with the distances, the frames of a pinch still multiply to its first and last distance even when
+  // the touches nearly meet on the way, and no single frame zooms by more than its distance allows.
   const floored = (distance: number) => Math.max(distance, MIN_PINCH_GAP)
-  const zoomed = zoomAt(view, start, before > 0 ? floored(gap(to)) / floored(before) : 1, limits)
+  const zoomed = zoomAt(view, start, floored(gap(to)) / floored(gap(from)), limits)
   return { ...zoomed, x: zoomed.x - (end.x - start.x) / zoomed.k, y: zoomed.y - (end.y - start.y) / zoomed.k }
 }
 

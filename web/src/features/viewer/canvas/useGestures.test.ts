@@ -121,6 +121,25 @@ test('a third finger that moves alone does not ask for a new view', () => {
   page.close()
 })
 
+test('fingers that are back where they were by the next frame do not ask for a new view', () => {
+  const page = touchPage()
+  // The first move is shown at once; the rest come back to where the fingers were when it was shown.
+  page.move(1, 250)
+  assert.equal(page.updates(), 1)
+  page.move(1, 200)
+  page.move(2, 600)
+  page.move(1, 250)
+  page.move(2, 500)
+  page.frame()
+  assert.equal(page.updates(), 1)
+  close(page.view().k, 1.25)
+  // A move to another place still zooms from where the fingers were last shown.
+  page.move(2, 550)
+  page.frame()
+  close(page.view().k, 1.5)
+  page.close()
+})
+
 test('a finger that lands while a pinch waits for its frame does not change which two fingers zoom', () => {
   const page = touchPage()
   // The first move is shown at once; the second waits for the frame.
