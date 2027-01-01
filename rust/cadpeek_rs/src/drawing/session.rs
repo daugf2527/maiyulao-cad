@@ -36,6 +36,9 @@ pub(crate) const HARD_MAX_GEOM_BUDGET: usize = 5_000_000;
 const MAX_OBSTACLES: usize = 50_000;
 const MAX_RETURN_ENTITIES: usize = 10_000;
 const MAX_SAMPLE_HANDLES: usize = 32;
+/// Edits (`fillet`, `trim`, `mirror`, ...) a session keeps for `save`. An `add` in the operations is
+/// an object, not an edit: it counts toward `max_entities` instead.
+const MAX_SESSION_EDITS: usize = 10_000;
 
 /// Validate caller-supplied entity and geometry-expansion ceilings.
 pub(crate) fn parse_drawing_limits(
@@ -592,6 +595,10 @@ pub(crate) struct NativeDrawingBuilder {
     operations: Vec<Value>,
     /// Operation lines are relative to the final number of model entities.
     operation_lines: Vec<(usize, u64)>,
+    /// The operations that edit, limited to `MAX_SESSION_EDITS`.
+    operation_edits: usize,
+    /// The fewest Model objects the `add` operations make at save, counted toward `max_entities`.
+    operation_objects: usize,
     font_file: Option<String>,
     bigfont_file: Option<String>,
     dimension_height: Option<f64>,
@@ -670,6 +677,8 @@ impl NativeDrawingBuilder {
             deferred_objects: 0,
             operations: Vec::new(),
             operation_lines: Vec::new(),
+            operation_edits: 0,
+            operation_objects: 0,
             font_file: opts.get("font_file").and_then(Value::as_str).map(str::to_owned),
             bigfont_file: opts
                 .get("bigfont_file")
@@ -968,7 +977,7 @@ impl NativeDrawingBuilder {
             // Requests kept with block contents, and the Model objects `save` counts
             // (`Batch::reserve`): a request may add several, such as a center mark.
             let objects = super::center_mark::planned_objects(&raw);
-            let model = self.immediate_count.saturating_add(self.deferred_objects);
+            let model = self.model_objects();
             if idx.saturating_add(self.block_entity_count).saturating_add(1) > self.max_entities
                 || model.saturating_add(objects) > self.max_entities
             {
@@ -1025,14 +1034,37 @@ impl NativeDrawingBuilder {
         ops: Vec<Value>,
         lines: Option<&Value>,
     ) -> Result<usize, String> {
-        if self.operations.len().saturating_add(ops.len()) > 10_000 {
-            return Err("maximum 10000 drawing operations".into());
+        // A script adds an object as an operation when it reads the result of an edit written
+        // before it (#1349). Such an object is bounded like the objects of `push_chunk_from`.
+        let (mut edits, mut objects) = (0usize, 0usize);
+        for op in &ops {
+            if op.get("op").and_then(Value::as_str) == Some("add") {
+                objects = objects.saturating_add(super::center_mark::planned_objects(op));
+            } else {
+                edits += 1;
+            }
+        }
+        if self.operation_edits.saturating_add(edits) > MAX_SESSION_EDITS {
+            return Err(format!("maximum {MAX_SESSION_EDITS} drawing operations"));
+        }
+        if self.model_objects().saturating_add(objects) > self.max_entities {
+            return Err(format!("drawing exceeds max_entities ({})", self.max_entities));
         }
         let first = self.operations.len();
         self.operation_lines
             .extend((0..ops.len()).filter_map(|n| Some((first + n, source_line(lines, n)?))));
         self.operations.extend(ops);
+        self.operation_edits += edits;
+        self.operation_objects += objects;
         Ok(self.operations.len())
+    }
+
+    /// The fewest Model objects `save` makes: the immediate ones, the deferred ones and the
+    /// objects added by operations.
+    fn model_objects(&self) -> usize {
+        self.immediate_count
+            .saturating_add(self.deferred_objects)
+            .saturating_add(self.operation_objects)
     }
 
     pub(crate) fn entity_count(&self) -> usize {
@@ -1041,7 +1073,9 @@ impl NativeDrawingBuilder {
 
     /// All objects that the open session keeps in memory.
     pub(crate) fn retained_entities(&self) -> usize {
-        self.entity_count().saturating_add(self.block_entity_count)
+        self.entity_count()
+            .saturating_add(self.block_entity_count)
+            .saturating_add(self.operation_objects)
     }
 
     pub(crate) fn obstacles(&self) -> &[[f64; 4]] {
@@ -1678,6 +1712,27 @@ mod tests {
         assert_eq!(res["entities_created"], 3);
         assert_eq!(res["readback_verified"], true);
         assert_eq!(res["entities_omitted"], true);
+    }
+
+    #[test]
+    fn added_objects_count_toward_max_entities_and_not_toward_the_edits() {
+        let mut opts = Map::new();
+        opts.insert("max_entities".into(), json!(20_000));
+        let mut b = NativeDrawingBuilder::new(&opts).unwrap();
+        let edit = || json!({"op": "offset", "ref": "a", "distance": 1, "side": "left"});
+        let add = || json!({"op": "add", "type": "line", "from": [0, 0], "to": [1, 0]});
+        b.push_ops(vec![edit(); MAX_SESSION_EDITS], None).unwrap();
+        b.push_ops(vec![add(); 15_000], None).unwrap();
+        assert_eq!(b.retained_entities(), 15_000);
+        let err = b.push_ops(vec![edit()], None).unwrap_err();
+        assert!(err.contains("maximum 10000 drawing operations"), "{err}");
+        let err = b.push_ops(vec![add(); 5_001], None).unwrap_err();
+        assert!(err.contains("max_entities (20000)"), "{err}");
+        // A refused push keeps nothing, and the rest of the room is still there.
+        b.push_ops(vec![add(); 5_000], None).unwrap();
+        let err = b.push_chunk(vec![json!({"type": "line", "from": [0, 0], "to": [1, 0]})]).unwrap_err();
+        assert!(err.contains("max_entities (20000)"), "{err}");
+        assert_eq!(b.operations.len(), MAX_SESSION_EDITS + 20_000);
     }
 
     #[test]

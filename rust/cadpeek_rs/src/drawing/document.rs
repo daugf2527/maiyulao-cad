@@ -84,8 +84,16 @@ pub(super) fn build(mut d: Drawing) -> Result<(CadDocument, Batch), String> {
     {
         return Err("maximum 128 dimension/text styles, 64 layouts and 256 viewports".into());
     }
+    // An `add` operation is an object and counts with the entities below; only edits count
+    // toward the 1024 operations. `Drawing.toSpec()` lists an object written after an edit as an
+    // `add` operation (#1349).
+    let edits = d
+        .operations
+        .iter()
+        .filter(|op| op.get("op").and_then(serde_json::Value::as_str) != Some("add"))
+        .count();
     if (d.entities.is_empty() && d.operations.is_empty())
-        || d.operations.len() > 1024
+        || edits > 1024
         || d.blocks.len() > 1024
         || d.layers.len() > 1024
         || d.entities.len()

@@ -188,3 +188,107 @@ return err(() => d.alignedDim(null, null, { of: "wall" }));
     let text = got.as_str().expect("error text");
     assert!(text.starts_with("COACH_DRAWING_CLOSED"), "{text}");
 }
+
+#[test]
+fn one_edit_and_more_than_10000_references_still_save() {
+    // An object written after an edit is an `add` operation. It counts toward max_entities, not
+    // toward the 10000 edits, and the operations stream in chunks like the objects.
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"
+const d = wall();
+d.trim("wall", d.addLine([50, -10], [50, 10]), [80, 0]);
+const end = cad.snap.endpoint("wall", { end: "end" });
+for (let i = 1; i <= 10050; i++) d.add({ type: "line", from: end, to: [60, i] });
+let spec = "";
+try { d.toSpec(); } catch (e) { spec = e.code; }
+const r = d.save("many.dxf");
+const doc = cad.open("many.dxf", { layout: "Model" });
+const first = doc.query({ include_hidden: true }).entities
+  .filter((e) => e.etype === "LINE" && e.bbox[3] === 1).map((e) => e.bbox[0]);
+doc.close();
+return { ok: r.ok, created: r.entities_created, spec: spec, first: first };
+"#,
+    );
+    assert_eq!(got["ok"], json!(true), "{got}");
+    assert_eq!(got["spec"], json!("COACH_SPEC_STREAMED"), "{got}");
+    assert!(got["created"].as_u64().unwrap() >= 10_052, "{got}");
+    // The snap read the trimmed wall, whose end is at x = 50.
+    assert_eq!(got["first"], json!([50]), "{got}");
+}
+
+#[test]
+fn references_after_an_edit_count_toward_max_entities() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"
+const d = new cad.Drawing({ units: "mm", max_entities: 5 });
+d.addLine([0, 0], [100, 0], { id: "wall" });
+d.offset("wall", 5, "left");
+for (let i = 1; i <= 10; i++) d.linearDim([0, 0], [100, 0], { axis: "x", offset: -i });
+return err(() => d.save("capped.dxf"));
+"#,
+    );
+    let text = got.as_str().expect("error text");
+    assert!(text.contains("max_entities (5)"), "{text}");
+}
+
+#[test]
+fn more_than_10000_edits_are_still_refused() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"
+const d = wall();
+return err(() => { for (let i = 0; i < 10050; i++) d.offset("wall", 1 + i, "left"); d.save("edits.dxf"); });
+"#,
+    );
+    let text = got.as_str().expect("error text");
+    assert!(text.contains("maximum 10000 drawing operations"), "{text}");
+}
+
+#[test]
+fn a_spec_with_one_edit_and_more_than_1024_references_compiles() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"
+const d = wall();
+d.trim("wall", d.addLine([50, -10], [50, 10]), [80, 0]);
+for (let i = 1; i <= 1100; i++) d.linearDim([0, 0], [50, 0], { axis: "x", offset: -i });
+const spec = d.toSpec();
+const r = cad.create(spec, "spec.dxf");
+return { ops: spec.operations.length, ok: r.ok };
+"#,
+    );
+    assert_eq!(got, json!({"ops": 1101, "ok": true}));
+}
+
+#[test]
+fn an_edit_in_a_block_builder_is_refused_and_a_reference_there_stays_in_the_block() {
+    let ws = workspace();
+    let got = run(
+        ws.path(),
+        r#"
+const d = wall();
+d.offset("wall", 5, "left");
+const refused = err(() => d.block("B", (b) => {
+  b.addLine([0, 0], [100, 0], { id: "l" });
+  b.offset("l", 5, "left");
+  b.alignedDim(null, null, { of: "l", offset: 5 });
+}));
+// The drawing has an edit queued; the block's own dimension still belongs to the block.
+d.block("C", (b) => {
+  b.addLine([0, 0], [40, 0], { id: "k" });
+  b.alignedDim(null, null, { of: "k", offset: 5 });
+});
+const blocks = d.toSpec().blocks;
+return { refused: refused, c: blocks.filter((b) => b.name === "C").map((b) => b.entities.map((e) => e.type)) };
+"#,
+    );
+    let refused = got["refused"].as_str().expect("error text");
+    assert!(refused.starts_with("COACH_EDIT_IN_BLOCK"), "{refused}");
+    assert_eq!(got["c"], json!([["line", "dimension"]]));
+}

@@ -851,15 +851,33 @@ class Drawing {
     if (this._entities.length > 0) this._drain(this._ensureSession());
   }
 
+  /** Send the queued operations. The session takes all of them or none. */
+  _drainOps(sess) {
+    if (this._operations.length === 0) return;
+    sess.pushOps(this._operations, this._operationLines);
+    this._operations = [];
+    this._operationLines = [];
+    this._moved();
+  }
+
+  /** Operations stream like objects: a long script keeps at most one chunk of them in the VM. */
+  _queueOp(op) {
+    this._operations.push(op);
+    this._operationLines.push(__native.sourceLine());
+    if (!this._collector && this._operations.length >= __DRAWING_CHUNK_SIZE) {
+      this._drainOps(this._ensureSession());
+    }
+  }
+
   _pushEntity(ent) {
     // Edits run as operations after all queued objects. An object that reads others and comes
     // after an edit goes in the operations too, so it sees the geometry the script has made by
     // then: a dimension of a trimmed wall measures the trimmed wall, and the product of a mirror
-    // can be measured by its id.
-    if (this._editsQueued && __readsOtherObjects(ent)) {
+    // can be measured by its id. A collector (a block builder, a single add) keeps no edits, so
+    // its objects always stay with its entities.
+    if (!this._collector && this._editsQueued && __readsOtherObjects(ent)) {
       this._assertUsable();
-      this._operations.push(Object.assign({ op: "add" }, ent));
-      this._operationLines.push(__native.sourceLine());
+      this._queueOp(Object.assign({ op: "add" }, ent));
       return;
     }
     this._entities.push(ent);
@@ -1827,9 +1845,18 @@ class Drawing {
 
   _pushDeriveOp(op) {
     this._assertUsable();
-    this._operations.push(op);
-    this._operationLines.push(__native.sourceLine());
+    if (this._collector) {
+      // Only entities leave a collector; an edit queued here would be lost without a word.
+      throw new CoachError(
+        "COACH_EDIT_IN_BLOCK",
+        op.op + "() is not available inside a block builder. Draw the block's final geometry, or make the edit in the drawing and then draw the result into the block",
+        { op: op.op }
+      );
+    }
+    // Set first: when the session refuses this chunk, the edit stays queued, and so do the
+    // objects after it.
     this._editsQueued = true;
+    this._queueOp(op);
     return this;
   }
 
@@ -2097,7 +2124,7 @@ class Drawing {
       throw new CoachError(
         "COACH_SPEC_STREAMED",
         "toSpec() is unavailable because content already moved to the native session. This happens at " +
-          __DRAWING_CHUNK_SIZE + " queued entities, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
+          __DRAWING_CHUNK_SIZE + " queued entities or operations, in autoLayoutLabels(), and in a save() that failed for another reason than its path. To write the drawing, call save(). If save() reports an invalid object, block, style or operation, close this drawing and draw it again",
         { chunk_size: __DRAWING_CHUNK_SIZE }
       );
     }
@@ -2144,12 +2171,7 @@ class Drawing {
       }
     }
     this._drain(sess);
-    if (this._operations.length > 0) {
-      sess.pushOps(this._operations, this._operationLines);
-      this._operations = [];
-      this._operationLines = [];
-      this._moved();
-    }
+    this._drainOps(sess);
     const receipt = sess.save(outPath, opts || {});
     this._state = "saved";
     this._changed = false;
