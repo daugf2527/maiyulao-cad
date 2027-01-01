@@ -632,6 +632,142 @@ fn test_minsert_3x4_instances_and_attribs() {
     assert_eq!(estimate_scene_bytes(&scene), shared);
 }
 
+fn insert_with_attribs(doc: &mut CadDocument, block: &str, attribs: &[(&str, &str)]) {
+    minsert_with_attribs(doc, block, attribs, |_| {});
+}
+
+fn minsert_with_attribs(
+    doc: &mut CadDocument,
+    block: &str,
+    attribs: &[(&str, &str)],
+    grid: impl FnOnce(&mut Insert),
+) {
+    let mut br = BlockRecord::new(block);
+    let br_h = doc.allocate_handle();
+    br.handle = br_h;
+    doc.block_records.add(br).unwrap();
+    let mut ln = Line::default();
+    ln.common.owner_handle = br_h;
+    ln.end = Vector3::new(1.0, 1.0, 0.0);
+    doc.add_entity(EntityType::Line(ln)).unwrap();
+    let mut ins = Insert::new(block, Vector3::new(0.0, 0.0, 0.0));
+    for &(tag, value) in attribs {
+        let mut att = AttributeEntity::default();
+        att.common.handle = doc.allocate_handle();
+        att.tag = tag.to_string();
+        att.value = value.to_string();
+        ins.attributes.push(att);
+    }
+    grid(&mut ins);
+    doc.add_entity(EntityType::Insert(ins)).unwrap();
+}
+
+/// #1360: AutoCAD allows repeated ATTRIB tags in one INSERT; `attribs` keeps the first value
+/// (same rule as inspect and the properties panel) and `attrib_entries` keeps every ATTRIB.
+#[test]
+fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
+    let mut doc = CadDocument::new();
+    let rows = [
+        ("NAME", "ALICE"),
+        ("NAME", "BOB"),
+        ("REV", "A first"),
+        ("REV", "B second"),
+        ("REV", "C for construction"),
+    ];
+    insert_with_attribs(&mut doc, "REVTB", &rows);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert_eq!(row.attribs.get("NAME").map(String::as_str), Some("ALICE"));
+    assert_eq!(row.attribs.get("REV").map(String::as_str), Some("A first"));
+    assert!(row.has_duplicate_attrib_tags());
+    let got: Vec<_> = row.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+    assert_eq!(got, rows);
+    let handles: std::collections::HashSet<_> =
+        row.attrib_entries.iter().map(|e| e.handle_hex.as_str()).collect();
+    assert_eq!(handles.len(), rows.len());
+
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(page.degraded);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    // Every raw reason must reach a registered code, or degraded_hints reports it as unclassified.
+    use cad_plugin_api::reason_codes::{classify, ReasonCode};
+    for reason in &page.degraded_reasons {
+        assert_ne!(classify(reason), ReasonCode::Unclassified, "{reason}");
+    }
+    assert_eq!(classify("duplicate_attrib_tags(1)"), ReasonCode::DuplicateAttribTags);
+    let wire = serde_json::to_value(&page).unwrap();
+    let inst = &wire["instances"][0];
+    assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
+    let values: Vec<_> = inst["attrib_entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, ["ALICE", "BOB", "A first", "B second", "C for construction"]);
+    // A block filter that excludes the INSERT drops the reason with it.
+    let other = list_block_instances_in_scene(&scene, Some("nomatch"), None, None, 0);
+    assert!(!other.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+}
+
+#[test]
+fn distinct_attrib_tags_stay_a_plain_map_without_entries_or_degradation() {
+    let mut doc = CadDocument::new();
+    insert_with_attribs(&mut doc, "TB", &[("NAME", "ALICE"), (" DATE ", "2026-12-31"), ("", "no tag")]);
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    let row = &scene.block_instances[0];
+    assert!(!row.has_duplicate_attrib_tags());
+    assert_eq!(row.attribs.len(), 2);
+    assert_eq!(row.attribs.get("DATE").map(String::as_str), Some("2026-12-31"));
+    let page = list_block_instances_in_scene(&scene, None, None, None, 0);
+    assert!(!page.degraded_reasons.iter().any(|r| r.starts_with("duplicate_attrib_tags")));
+    let wire = serde_json::to_value(&page).unwrap();
+    assert!(wire["instances"][0].get("attrib_entries").is_none());
+}
+
+/// #1360: the full ATTRIB list belongs to the INSERT, so every MINSERT cell shares one copy and
+/// the scene estimate charges it once. A per-cell copy or pointer grows each row and pushes large
+/// arrays over the working-set budget (`test_sparse_layout_retains_intersections_and_layer_jobs`).
+#[test]
+fn repeated_attrib_tags_are_shared_by_every_minsert_cell_and_charged_once() {
+    let repeated = [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "A")];
+    let distinct = [("NAME", "ALICE"), ("NAMX", "BOB"), ("REV", "A")];
+    let scene_for = |attribs: &[(&str, &str)], array: bool| {
+        let mut doc = CadDocument::new();
+        minsert_with_attribs(&mut doc, "REVTB", attribs, |ins| {
+            if array {
+                ins.row_count = 3;
+                ins.column_count = 4;
+                ins.row_spacing = 5.0;
+                ins.column_spacing = 10.0;
+            }
+        });
+        build_normalized_scene(&doc, "Model", &[]).unwrap()
+    };
+    let grid = scene_for(&repeated, true);
+    assert_eq!(grid.block_instances.len(), 12);
+    let first = &grid.block_instances[0];
+    for cell in &grid.block_instances {
+        assert!(cell.has_duplicate_attrib_tags());
+        assert!(std::sync::Arc::ptr_eq(&cell.definition, &first.definition));
+        let got: Vec<_> = cell.attrib_entries.iter().map(|e| (e.tag.as_str(), e.value.as_str())).collect();
+        assert_eq!(got, repeated);
+    }
+    let page = list_block_instances_in_scene(&grid, None, None, None, 0);
+    assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(12)"), "{:?}", page.degraded_reasons);
+    let wire = serde_json::to_value(&page).unwrap();
+    for inst in wire["instances"].as_array().unwrap() {
+        assert_eq!(inst["attrib_entries"].as_array().map(Vec::len), Some(repeated.len()));
+    }
+    let plain = scene_for(&distinct, true);
+    assert!(plain.block_instances.iter().all(|cell| !cell.has_duplicate_attrib_tags()));
+    let cost = |a: &NormalizedScene, b: &NormalizedScene| {
+        estimate_scene_bytes(a) as i128 - estimate_scene_bytes(b) as i128
+    };
+    // The same INSERT costs the same extra bytes as one cell or as twelve.
+    assert_eq!(cost(&grid, &plain), cost(&scene_for(&repeated, false), &scene_for(&distinct, false)));
+}
+
 #[test]
 fn split_layer_filter_csv_matches_cli_csv_contract_at_extremes() {
     let s = |v: Option<&str>| split_layer_filter_csv(v);
@@ -1445,6 +1581,7 @@ fn test_scene_cache_byte_budget_lru_eviction() {
             key: SceneKey {
                 path: name.to_string(),
                 layout: "Model".to_string(),
+                exact_layout: false,
                 auto_rotate: true,
                 policy: crate::fidelity_ext::XrefSandboxPolicy::Disabled,
                 include_hidden_layers: false,
@@ -4077,6 +4214,86 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
     });
 }
 
+/// Two PaperSpace viewports over one model that holds a missing block definition, a block
+/// cycle and an unresolved XREF. Each viewport must report each reference once whether its
+/// ModelSpace comes from a shared snapshot, a failed snapshot fallback or its own walk.
+fn viewport_reference_diagnostics_case(spline: bool, share: bool) -> NormalizedScene {
+    use acadrust::entities::{Insert, Spline, Viewport};
+    let mut doc = CadDocument::new();
+    let mut cyc = BlockRecord::new("CYC");
+    cyc.handle = doc.allocate_handle();
+    let cyc_h = cyc.handle;
+    doc.block_records.add(cyc).unwrap();
+    let mut self_ref = Insert::new("CYC", Vector3::ZERO);
+    self_ref.common.owner_handle = cyc_h;
+    doc.add_entity(EntityType::Insert(self_ref)).unwrap();
+    let mut xr = BlockRecord::new("XR");
+    xr.handle = doc.allocate_handle();
+    xr.flags.is_xref = true;
+    doc.block_records.add(xr).unwrap();
+    for name in ["MISSING", "CYC", "XR"] {
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(2., 2., 0.))))
+            .unwrap();
+    }
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    if spline {
+        // A spline snapshot cannot be translated exactly, so both viewports walk again.
+        let mut s = Spline::new();
+        s.degree = 1;
+        s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
+        s.knots = vec![0., 0., 1., 1.];
+        doc.add_entity(EntityType::Spline(s)).unwrap();
+    }
+    let mut decoy = Layer::new("DECOY");
+    decoy.handle = doc.allocate_handle();
+    let decoy_h = decoy.handle;
+    doc.layers.add(decoy).unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        if !share && id == 3 {
+            // A different frozen set gives the second viewport its own expansion signature.
+            vp.frozen_layers.push(decoy_h);
+        }
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap()
+}
+
+#[test]
+fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
+    for (spline, share) in [(false, true), (true, true), (false, false), (true, false)] {
+        let scene = viewport_reference_diagnostics_case(spline, share);
+        let case = format!("spline={spline} share={share}");
+        assert_eq!(scene.unresolved_blocks.count, 2, "{case}");
+        assert_eq!(scene.unresolved_blocks.names, ["MISSING"], "{case}");
+        assert_eq!(scene.cycle_refs_count, 2, "{case}");
+        assert_eq!(scene.depth_truncated_count, 0, "{case}");
+        assert_eq!(scene.missing_xrefs_count, 2, "{case}");
+        assert_eq!(scene.missing_xref_blocks, ["xr"], "{case}");
+        let issues: Vec<_> = scene
+            .xref_issues
+            .iter()
+            .map(|i| (i.block_name.as_str(), i.count))
+            .collect();
+        assert_eq!(issues, [("xr", 2)], "{case}");
+        assert!(scene.truncated, "{case}: the block cycle is a traversal limit");
+        let reasons = scene.degraded_reasons();
+        for reason in ["unresolved_block_refs(2)", "block_cycle_refs(2)", "missing_xrefs(2)"] {
+            assert!(reasons.iter().any(|r| r == reason), "{case}: {reasons:?}");
+        }
+        // Both viewports still show the valid geometry.
+        assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2, "{case}");
+    }
+}
+
 #[test]
 fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
     use area_engine::{partitioned_area_indices, AreaContour};
@@ -4122,6 +4339,29 @@ fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
     for threads in [2, 4, 8] {
         assert_eq!(run(threads), baseline);
     }
+}
+
+#[test]
+fn clean_shared_viewports_report_no_reference_diagnostics() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = acadrust::entities::Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let scene = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+    assert_eq!(scene.unresolved_blocks, cad_kernel::expander::UnresolvedBlocks::default());
+    assert_eq!((scene.cycle_refs_count, scene.missing_xrefs_count), (0, 0));
+    assert!(!scene.truncated && scene.xref_issues.is_empty());
+    assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2);
 }
 
 #[test]

@@ -21,7 +21,7 @@ use crate::rich_ir::{
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 use crate::{
-    build_layer_states, collect_layouts, entity_blocks_container, entity_is_visible, layout_entities,
+    build_layer_states, collect_layouts, entity_can_show, layout_entities,
     resolve_active_layout, rot_xy,
 };
 use acadrust::CadDocument;
@@ -87,11 +87,9 @@ pub struct PdfPageInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missing_glyphs: Option<MissingGlyphsReport>,
     #[serde(skip)]
+    block_skips: crate::rich_ir::BlockSkips,
+    #[serde(skip)]
     linetype_rep_limits: crate::rich_ir::linetype::RepLimitHits,
-    #[serde(skip)]
-    pub(crate) cycle_refs_count: usize,
-    #[serde(skip)]
-    pub(crate) depth_truncated_count: usize,
     #[serde(skip)]
     hatch_limits: crate::rich_ir::HatchLimits,
     #[serde(skip)]
@@ -211,6 +209,21 @@ impl PdfViewport {
         }
     }
 
+    /// Whether conservative text run bounds reach the page and the visible part of the
+    /// text's own clip chain. A clip only hides text; viewers would still search and
+    /// extract it, so text outside is never written (#1426).
+    fn keeps_text_run(
+        &self,
+        clip: &crate::render::ClipChainCuller<'_, PdfViewport>,
+        run: Option<tiny_skia::Rect>,
+        clip_id: Option<u32>,
+    ) -> bool {
+        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.width_pt, self.height_pt) else {
+            return false;
+        };
+        run.and_then(|r| r.intersect(&page)).is_some_and(|r| clip.keeps_run(r, clip_id))
+    }
+
     #[inline]
     fn world_to_pt_f64(&self, wx: f64, wy: f64) -> (f64, f64) {
         let (rx, ry) = if self.do_rot {
@@ -328,6 +341,21 @@ enum PdfGraphicKey {
     RepeatedShape(u128),
 }
 
+/// PDF page space: points, y down, from the same mapping that places every primitive.
+impl crate::render::ClipSpace for PdfViewport {
+    #[inline]
+    fn project(&self, wx: f64, wy: f64) -> (f64, f64) {
+        self.world_to_pt_f64(wx, wy)
+    }
+
+    /// Half a default user-space unit (1/144 in, ISO 32000-1 8.3.2.3), the PDF counterpart
+    /// of the raster half-pixel rule, so the text layer and `--labels-json` agree.
+    #[inline]
+    fn min_visible_extent(&self) -> f64 {
+        0.5
+    }
+}
+
 struct PdfEmitter<'a, 'b> {
     pens: Option<Vec<((u8, u8, u8), f32)>>,
     ir: &'a RichSceneIR,
@@ -343,6 +371,7 @@ struct PdfEmitter<'a, 'b> {
     pending_links: Vec<(Rect, usize, String)>,
     base_lw: f32,
     clip_paths: Vec<Option<(krilla::geom::Path, FillRule)>>,
+    text_clip: crate::render::ClipChainCuller<'a, PdfViewport>,
     /// Pre-counted primitive occurrence frequencies (mitigates krilla #496:
     /// `ZlibEncoder::new` allocates 300KB per Form XObject stream, so we ONLY
     /// promote symbols occurring >= 3 times into a shared `krilla::Graphic`).
@@ -568,6 +597,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         Self {
             pens, ir, lut, vp, surface, font, font_metrics, fallback_fonts, shx_reg, sheet_targets, current_page_idx,
             pending_links: Vec::new(), base_lw, clip_paths, graphic_freq, graphic_cache: HashMap::new(),
+            text_clip: crate::render::ClipChainCuller::new(vp, &ir.clips),
             drawn: 0, text_drawn: 0, lossy_closed_shapes: 0, layers, current_ocg: None,
             clip_run: ClipRun::default(),
         }
@@ -926,6 +956,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         &mut self,
         placement: &TextPlacement<'_>,
         rgb_col: (u8, u8, u8),
+        clip_id: Option<u32>,
     ) {
         let TextPlacement {
             text,
@@ -964,8 +995,13 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 rgb_col,
                 stroke_w_pt,
                 opacity,
+                text_clip: &self.text_clip,
+                clip_id,
             };
-            if shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+            if let Some(drawn) = shx_text::try_emit_pdfshx2(self.surface, placement, cleaned, &ctx) {
+                if !drawn {
+                    return;
+                }
                 let font_pt = (height_world.abs()
                     * self.vp.scale
                     * chain.em_per_cap_height()) as f32;
@@ -997,13 +1033,11 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
         let needs_rot = deg_y_down.abs() > 0.5;
         let needs_scale = (wf - 1.0).abs() > f32::EPSILON;
         let lw_est = chain.line_width_pt(cleaned, font_pt);
-        let Some(page) = tiny_skia::Rect::from_xywh(0., 0., self.vp.width_pt, self.vp.height_pt) else {
-            return;
-        };
-        if crate::rich_ir::text_layout::run_bounds(
+        let run = crate::rich_ir::text_layout::run_bounds(
             (x, y), lw_est * wf, font_pt, (h_align, v_align),
             if needs_rot { deg_y_down } else { 0. }, font_pt * wf.max(1.),
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        );
+        if !self.vp.keeps_text_run(&self.text_clip, run, clip_id) {
             return;
         }
         if needs_rot {
@@ -1652,7 +1686,7 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
                 }
                 RichPrimitive::PositionedText(pt_data) => {
                     let placement = TextPlacement::from_rich(pt_data.as_ref(), style.alpha);
-                    self.draw_text_line(&placement, rgb_col);
+                    self.draw_text_line(&placement, rgb_col, pt_data.clip_id);
                 }
             }
         }
@@ -1737,11 +1771,8 @@ impl<'a, 'b> PdfEmitter<'a, 'b> {
 
 /// An unused sheet still has its own viewport. An INSERT on an OFF layer can show its children.
 fn shows_only_viewports(ents: &[&acadrust::EntityType], states: &HashMap<String, crate::LayerState>) -> bool {
-    ents.iter().all(|e| match e {
-        acadrust::EntityType::Viewport(_) => true,
-        _ if cad_kernel::as_insert(e).is_some() => entity_blocks_container(e, states),
-        _ => !entity_is_visible(e, states),
-    })
+    ents.iter()
+        .all(|e| matches!(e, acadrust::EntityType::Viewport(_)) || !entity_can_show(e, states))
 }
 
 fn hide_unplottable(states: &mut HashMap<String, crate::LayerState>) {
@@ -1873,7 +1904,7 @@ fn render_prepared_into_pdf_doc(
     let (ir, mut pdf_primitives) = build_for_pdf(
         doc, parent_path, prepared, &opts, font_scan.map(|(f, _)| f),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let shx_reg = crate::shx_font::cached_shx_registry_for_drawing(
         shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new),
         Some(parent_path),
@@ -2014,9 +2045,8 @@ fn render_prepared_into_pdf_doc(
         drawn_primitives: drawn,
         text_drawn,
         missing_glyphs,
+        block_skips: ir.block_skips(),
         linetype_rep_limits: ir.linetype_rep_limits,
-        cycle_refs_count: ir.cycle_refs_count,
-        depth_truncated_count: ir.depth_truncated_count,
         hatch_limits: ir.hatch_limits,
         vp_mm_per_pt,
         invalid_lineage: ir.unsupported_kinds.contains(&"INVALID_ENTITY_LINEAGE"),
@@ -2102,6 +2132,16 @@ fn new_pdf_document(path: &Path) -> Document {
     pdf_doc
 }
 
+fn sum_block_skips(pages: &[PdfPageInfo]) -> crate::rich_ir::BlockSkips {
+    let mut total = crate::rich_ir::BlockSkips::default();
+    for p in pages {
+        total.cycles += p.block_skips.cycles;
+        total.depth += p.block_skips.depth;
+        total.unresolved += p.block_skips.unresolved;
+    }
+    total
+}
+
 fn load_pdf_ctb(ctb_path: Option<&str>, degraded_reasons: &mut Vec<String>) -> Option<CtbMap> {
     match ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => match crate::ctb::parse_ctb_file_checked(Path::new(p)) {
@@ -2144,8 +2184,6 @@ fn finish_pdf(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         doc,
@@ -2153,8 +2191,7 @@ fn finish_pdf(
         xref_status,
         shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let size_kb = publication::finish(pdf_doc, path, Path::new(out_path_str), &pages, pdf_layers, doc, &mut degraded_reasons)?;
     let total_pages = pages.len();
@@ -2294,7 +2331,7 @@ fn render_all_layouts_into_pdf(
             skipped_layouts.push(decoded);
             continue;
         }
-        if !ents.iter().any(|e| entity_is_visible(e, &layer_states)) {
+        if !ents.iter().any(|e| entity_can_show(e, &layer_states)) {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2310,7 +2347,8 @@ fn render_all_layouts_into_pdf(
             true,
         )?;
         // Other objects without bounds, such as an XLINE, stay an error: they would be lost.
-        if unused && prepared.smart_bbox.is_none() {
+        // An OFF INSERT whose members all inherit OFF shows nothing either.
+        if (unused || prepared.visible_entities == 0) && prepared.smart_bbox.is_none() {
             skipped_layouts.push(decoded);
             continue;
         }
@@ -2536,8 +2574,6 @@ fn finalize_pdf_outcome(
         degraded_reasons.push("invalid_entity_lineage".into());
     }
     push_page_geometry_reasons(&pages, &mut degraded_reasons);
-    let cycle_total: usize = pages.iter().map(|p| p.cycle_refs_count).sum();
-    let depth_total: usize = pages.iter().map(|p| p.depth_truncated_count).sum();
     crate::append_render_doc_degraded_reasons(
         &mut degraded_reasons,
         &doc,
@@ -2545,8 +2581,7 @@ fn finalize_pdf_outcome(
         &xref_status,
         opts.shx_dir,
         Some(path),
-        cycle_total,
-        depth_total,
+        sum_block_skips(&pages),
     );
     let (size_kb, bytes_opt) = match out_path_opt {
         Some(out_path_str) => {
@@ -2661,6 +2696,9 @@ pub(crate) struct PdfFrameCropsOpts<'a> {
     pub font_path: Option<&'a str>,
     pub ctb_path: Option<&'a str>,
     pub shx_dir: Option<&'a str>,
+    /// Draw the world-coordinate ruler grid on every page, like the single-frame PDF route does
+    /// for `--grid`; combined frame PDFs used to hard-code it off and drop the flag (#1341).
+    pub coord_grid: bool,
 }
 
 /// Export multiple frame bounding boxes from one layout into a multi-page vector PDF.
@@ -2693,6 +2731,7 @@ pub fn export_pdf_frames(
         font_path,
         ctb_path,
         shx_dir: None,
+        coord_grid: false,
     })
     .map_err(String::from)
 }
@@ -2763,7 +2802,7 @@ pub(crate) fn export_pdf_frame_crops(
                 font: font.clone(),
                 font_scan,
                 fallback_fonts: &fallback_fonts,
-                coord_grid: false,
+                coord_grid: opts.coord_grid,
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
@@ -2886,8 +2925,7 @@ fn finalize_diff_redline_pdf(
         &xref_status,
         None,
         Some(path),
-        info.cycle_refs_count,
-        info.depth_truncated_count,
+        info.block_skips,
     );
     info.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if info.invalid_lineage {
@@ -3142,6 +3180,14 @@ mod tests {
         ));
         let mut dashed = poly.clone();
         dashed.common.linetype = "DASHED".into();
+        let (_, vector, indices) = build(dashed.clone());
+        assert!(indices.is_empty());
+        // PLINEGEN off: the arc and the line each start their own pattern (#1243).
+        assert!(matches!(vector.as_slice(), [
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+            RichPrimitive::StrokePolyline { force_solid: false, closed: false, .. },
+        ]));
+        dashed.plinegen = true;
         let (_, vector, indices) = build(dashed);
         assert!(indices.is_empty());
         assert!(matches!(vector.as_slice(), [RichPrimitive::StrokePolyline { force_solid: false, .. }]));

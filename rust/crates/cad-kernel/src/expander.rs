@@ -683,15 +683,98 @@ enum AttribCells {
     One(Mat4, u16, u16),
 }
 
+/// Missing definitions encountered during expansion. Keep a bounded sample
+/// even if a drawing contains millions of distinct dangling references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnresolvedBlocks {
+    pub count: usize,
+    pub names: Vec<String>,
+    /// References per gate set: the sorted, deduplicated lowercase effective layers of the
+    /// dangling INSERT and of every enclosing INSERT on its path. A viewport's `VPLAYER` freeze
+    /// of any one of them makes the walker skip that INSERT (and with it the whole subtree)
+    /// before the definition is looked up, so a view freezing a gate never reaches the reference
+    /// (see [`Self::hidden_by`]). Layers inside an external XREF carry the `xref|` prefixes the
+    /// host viewport's freeze list names them by. At most [`Self::MAX_GATE_SETS`] sets are kept;
+    /// references with further sets stay in `count` only and are never treated as hidden.
+    pub gate_layers: std::collections::BTreeMap<Vec<String>, usize>,
+}
+
+impl UnresolvedBlocks {
+    /// Bound on [`Self::gate_layers`]; distinct layer paths to dangling references rarely reach it.
+    pub const MAX_GATE_SETS: usize = 4096;
+
+    /// Count one dangling reference to `name` reached through INSERTs on the effective layers
+    /// `gates` (its own and every enclosing INSERT's; order, case and repeats do not matter).
+    pub fn record<'s>(&mut self, name: &str, gates: impl IntoIterator<Item = &'s str>) {
+        self.count = self.count.saturating_add(1);
+        self.sample(name);
+        let mut key: Vec<String> = gates.into_iter().map(str::to_ascii_lowercase).collect();
+        key.sort_unstable();
+        key.dedup();
+        self.add_gates(key, 1);
+    }
+
+    fn add_gates(&mut self, key: Vec<String>, refs: usize) {
+        if let Some(n) = self.gate_layers.get_mut(&key) {
+            *n = n.saturating_add(refs);
+        } else if self.gate_layers.len() < Self::MAX_GATE_SETS {
+            self.gate_layers.insert(key, refs);
+        }
+    }
+
+    /// References a view freezing the lowercase layer names in `frozen` does not reach: the
+    /// walker skips an INSERT on a viewport-frozen layer, with everything below it, before it
+    /// resolves any definition, so a reference with any frozen gate layer can neither be drawn
+    /// nor counted there. Layers are matched like the walker's `VPLAYER` test (ASCII
+    /// case-insensitive), and the result never exceeds `count`.
+    pub fn hidden_by(&self, frozen: &HashSet<String>) -> usize {
+        if frozen.is_empty() {
+            return 0;
+        }
+        self.gate_layers
+            .iter()
+            .filter(|(gates, _)| gates.iter().any(|g| frozen.contains(g.as_str())))
+            .fold(0usize, |acc, (_, n)| acc.saturating_add(*n))
+            .min(self.count)
+    }
+
+    fn sample(&mut self, name: &str) {
+        const MAX_SAMPLES: usize = 8;
+        const MAX_CHARS: usize = 255;
+        if self.names.len() >= MAX_SAMPLES {
+            return;
+        }
+        let end = name.char_indices().nth(MAX_CHARS).map_or(name.len(), |(i, _)| i);
+        let name = &name[..end];
+        if !self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            self.names.push(name.to_owned());
+        }
+    }
+
+    pub fn extend(&mut self, other: Self) {
+        self.count = self.count.saturating_add(other.count);
+        for name in other.names {
+            self.sample(&name);
+        }
+        for (gates, refs) in other.gate_layers {
+            self.add_gates(gates, refs);
+        }
+    }
+}
+
 /// Summary counters produced by a [`SceneWalker`] pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalkOutcome {
     pub cancelled: bool,
+    /// The walk stopped early on a traversal limit: entity/block-visit budget, block entity cap,
+    /// nesting depth, block cycle or MINSERT grid cap. Missing block definitions are not limits
+    /// and are counted in [`Self::unresolved_blocks`] instead.
     pub truncated: bool,
     pub entities_visited: usize,
     pub block_visits: usize,
     pub depth_truncated_count: usize,
     pub cycle_refs_count: usize,
+    pub unresolved_blocks: UnresolvedBlocks,
     pub minsert_cells_truncated: usize,
     pub budget_exhausted: bool,
     pub hidden_layer_skipped: usize,
@@ -1086,12 +1169,51 @@ struct WalkRuntime {
     block_path: Vec<String>,
     insert_handle_path: Vec<String>,
     explicit_layer_cache: HashMap<String, bool>,
+    /// Lowercase effective layers of the INSERTs enclosing the entity being visited, each with
+    /// the `xref|` prefixes of the XREFs above it: the `VPLAYER` gates a viewport tests on the
+    /// way down, recorded with every dangling reference (see [`UnresolvedBlocks::gate_layers`]).
+    gate_layers: Vec<String>,
+    /// Concatenated lowercase `xref|` prefixes of the external XREFs being walked.
+    xref_layer_prefix: String,
     viewport_depth: usize,
     stopped: bool,
     outcome: WalkOutcome,
 }
 
 impl WalkRuntime {
+    /// `layer` as the host viewport's `VPLAYER` list names it: lowercase, under the current
+    /// XREF prefixes.
+    fn gate_for(&self, layer: &str) -> String {
+        let mut gate = String::with_capacity(self.xref_layer_prefix.len() + layer.len());
+        gate.push_str(&self.xref_layer_prefix);
+        gate.push_str(&layer.to_ascii_lowercase());
+        gate
+    }
+
+    /// Descend below an INSERT on effective layer `layer`: everything under it is reached only
+    /// while a viewport leaves that layer thawed. Balanced by popping [`Self::gate_layers`].
+    fn enter_gate(&mut self, layer: &str) {
+        let gate = self.gate_for(layer);
+        self.gate_layers.push(gate);
+    }
+
+    /// Descend into external XREF `xref_name`, whose layers a host viewport freezes through
+    /// `name|layer` entries (see [`xref_child_vp_frozen`]). Returns the prefix length to
+    /// truncate [`Self::xref_layer_prefix`] back to on the way out.
+    fn enter_xref_layers(&mut self, xref_name: &str) -> usize {
+        let len = self.xref_layer_prefix.len();
+        self.xref_layer_prefix.push_str(&xref_name.to_ascii_lowercase());
+        self.xref_layer_prefix.push('|');
+        len
+    }
+
+    /// Count a dangling reference to `name` on effective layer `layer` with every gate above it.
+    fn record_unresolved(&mut self, name: &str, layer: &str) {
+        let own = self.gate_for(layer);
+        let gates = self.gate_layers.iter().map(String::as_str).chain([own.as_str()]);
+        self.outcome.unresolved_blocks.record(name, gates);
+    }
+
     fn new(max_depth: usize, track_paths: bool) -> Self {
         let cap = max_depth.min(MAX_BLOCK_DEPTH) + 2;
         Self {
@@ -1099,11 +1221,25 @@ impl WalkRuntime {
             block_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
             insert_handle_path: Vec::with_capacity(if track_paths { cap } else { 0 }),
             explicit_layer_cache: HashMap::new(),
+            gate_layers: Vec::with_capacity(cap),
+            xref_layer_prefix: String::new(),
             viewport_depth: 0,
             stopped: false,
             outcome: WalkOutcome::default(),
         }
     }
+}
+
+/// The `VPLAYER` set a viewport freezing the lowercase names in `vp_frozen` applies inside
+/// external XREF `xref_name`: its `name|layer` entries with the prefix stripped. `None` when the
+/// viewport freezes nothing.
+fn xref_child_vp_frozen(
+    vp_frozen: Option<&HashSet<String>>,
+    xref_name: &str,
+) -> Option<HashSet<String>> {
+    let vf = vp_frozen.filter(|vf| !vf.is_empty())?;
+    let prefix = format!("{}|", xref_name.to_ascii_lowercase());
+    Some(vf.iter().filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned)).collect())
 }
 
 /// Memoized check for whether a block (or any nested block it inserts) contains an entity on an
@@ -1308,6 +1444,10 @@ impl<'a> SceneWalker<'a> {
             parent_nonplot: !parent_layer.is_empty() && !layer_is_plottable(layer_states, parent_layer),
             depth,
         };
+        // The INSERT this body is walked for gates everything in it, as in a full walk.
+        if !parent_layer.is_empty() {
+            rt.enter_gate(parent_layer);
+        }
         self.walk_block_body(&env, block_name, inherit, &mut rt, hooks, sink);
         rt.outcome
     }
@@ -1759,6 +1899,10 @@ impl<'a> SceneWalker<'a> {
         }
 
         let Some(br) = resolve_insert_block(env.doc, ins) else {
+            // A dangling reference is incomplete source data, not a walk limit: it is reported
+            // only through `unresolved_blocks` so budget consumers never see it as truncation
+            // (the scene sink maps `WalkSkipReason::UnresolvedBlock` the same way).
+            rt.record_unresolved(&ins.block_name, eff_layer);
             sink.on_skip(
                 insert_entity,
                 depth,
@@ -1791,26 +1935,14 @@ impl<'a> SceneWalker<'a> {
             sink.on_minsert_truncated(ins, depth);
         }
 
-        let child_xref_vp_frozen: Option<HashSet<String>> = if xref_target.is_some() {
-            env.vp_frozen.and_then(|vf| {
-                if vf.is_empty() {
-                    None
-                } else {
-                    let prefix = format!("{}|", ins.block_name.to_ascii_lowercase());
-                    Some(
-                        vf.iter()
-                            .filter_map(|s| s.strip_prefix(&prefix).map(str::to_owned))
-                            .collect(),
-                    )
-                }
-            })
-        } else {
-            None
-        };
+        let child_xref_vp_frozen = xref_target
+            .as_ref()
+            .and_then(|_| xref_child_vp_frozen(env.vp_frozen, &ins.block_name));
 
         if self.opts.track_paths {
             rt.block_path.push(ins.block_name.clone());
         }
+        rt.enter_gate(eff_layer);
 
         for cell in cells {
             if rt.stopped {
@@ -1893,7 +2025,9 @@ impl<'a> SceneWalker<'a> {
                     };
                     // External XREF owns its own block namespace for cycle detection.
                     let saved_stack = std::mem::take(&mut rt.stack);
+                    let prefix_len = rt.enter_xref_layers(&ins.block_name);
                     self.walk_block_body(&xref_env, xref.block_name, child_inherit, rt, hooks, sink);
+                    rt.xref_layer_prefix.truncate(prefix_len);
                     rt.stack = saved_stack;
                     sink.on_xref_leave(xref.source_id);
                 } else {
@@ -1949,6 +2083,7 @@ impl<'a> SceneWalker<'a> {
             }
         }
 
+        rt.gate_layers.pop();
         if self.opts.track_paths {
             rt.block_path.pop();
         }
@@ -2749,6 +2884,258 @@ mod tests {
         assert!(out.truncated);
         assert!(out.budget_exhausted);
         assert!(out.entities_visited <= 1_024);
+    }
+
+    #[test]
+    fn unresolved_inserts_are_counted_without_marking_the_walk_truncated() {
+        let mut doc = CadDocument::new();
+        let mut leaf = acadrust::tables::BlockRecord::new("LEAF");
+        leaf.entity_handles.push(
+            doc.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0)))
+                .expect("leaf line"),
+        );
+        doc.block_records.add(leaf).expect("add LEAF");
+        let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+        for name in ["LEAF", "MISSING_NESTED"] {
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.handle = acadrust::Handle::NULL;
+            outer
+                .entity_handles
+                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+        }
+        doc.block_records.add(outer).expect("add OUTER");
+        let roots: Vec<_> = ["OUTER", "OUTER", "MISSING_TOP", "missing_top", "LEAF"]
+            .into_iter()
+            .map(|name| {
+                doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::ZERO)))
+                    .expect("root insert")
+            })
+            .collect();
+        let ents: Vec<_> = roots
+            .iter()
+            .map(|h| doc.get_entity(*h).expect("root entity"))
+            .collect();
+
+        #[derive(Default)]
+        struct CountSink {
+            lines: usize,
+            unresolved_skips: usize,
+            other_skips: usize,
+        }
+        impl<'a> SceneSink<'a> for CountSink {
+            fn on_entity(&mut self, v: &EntityVisit<'a, '_>) -> WalkControl {
+                if matches!(v.entity, EntityType::Line(_)) {
+                    self.lines += 1;
+                }
+                WalkControl::Continue
+            }
+            fn on_skip(&mut self, _: &'a EntityType, _: usize, _: &str, reason: WalkSkipReason) {
+                if reason == WalkSkipReason::UnresolvedBlock {
+                    self.unresolved_skips += 1;
+                } else {
+                    self.other_skips += 1;
+                }
+            }
+        }
+        let layer_states = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let mut sink = CountSink::default();
+        let out = walker.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut sink,
+        );
+        // Every resolvable reference still expands: OUTER x2 -> LEAF, plus the root LEAF.
+        assert_eq!(sink.lines, 3);
+        assert_eq!((sink.unresolved_skips, sink.other_skips), (4, 0));
+        assert_eq!(out.unresolved_blocks.count, 4);
+        assert_eq!(out.unresolved_blocks.names, ["MISSING_NESTED", "MISSING_TOP"]);
+        assert!(!out.truncated, "dangling references are not a traversal limit");
+        assert!(!out.budget_exhausted && !out.cancelled);
+        assert_eq!((out.depth_truncated_count, out.cycle_refs_count), (0, 0));
+
+        // A real limit hit alongside a dangling reference keeps both signals independent.
+        let mut capped = SceneWalker::new(WalkOptions {
+            max_depth: 1,
+            ..WalkOptions::default()
+        });
+        let out = capped.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut CountSink::default(),
+        );
+        assert!(out.truncated && out.depth_truncated_count > 0);
+        assert_eq!(out.unresolved_blocks.count, 2, "nested refs sit below the depth cap");
+    }
+
+    #[test]
+    fn unresolved_inserts_are_keyed_by_every_layer_on_their_path() {
+        let mut doc = CadDocument::new();
+        let mut outer = acadrust::tables::BlockRecord::new("OUTER");
+        for (name, layer) in [("MISSING_INHERIT", "0"), ("MISSING_EXPLICIT", "Doors")] {
+            let mut ins = Insert::new(name, Vector3::ZERO);
+            ins.common.handle = acadrust::Handle::NULL;
+            ins.common.layer = layer.into();
+            outer
+                .entity_handles
+                .push(doc.add_entity(EntityType::Insert(ins)).expect("nested insert"));
+        }
+        doc.block_records.add(outer).expect("add OUTER");
+        let roots: Vec<_> = [("OUTER", "Walls"), ("MISSING_TOP", "WALLS"), ("MISSING_ZERO", "0")]
+            .into_iter()
+            .map(|(name, layer)| {
+                let mut ins = Insert::new(name, Vector3::ZERO);
+                ins.common.layer = layer.into();
+                doc.add_entity(EntityType::Insert(ins)).expect("root insert")
+            })
+            .collect();
+        let ents: Vec<_> = roots
+            .iter()
+            .map(|h| doc.get_entity(*h).expect("root entity"))
+            .collect();
+        struct NoSink;
+        impl<'a> SceneSink<'a> for NoSink {
+            fn on_entity(&mut self, _: &EntityVisit<'a, '_>) -> WalkControl {
+                WalkControl::Continue
+            }
+        }
+        let layer_states = build_layer_states(&doc);
+        let mut walker = SceneWalker::new(WalkOptions::default());
+        let out = walker.walk_entities(
+            &doc,
+            acadrust::Handle::NULL,
+            &ents,
+            &layer_states,
+            Mat4::IDENTITY,
+            "Model",
+            &mut DefaultWalkHooks,
+            &mut NoSink,
+        );
+        let refs = out.unresolved_blocks;
+        assert_eq!(refs.count, 4);
+        // A nested reference is gated by OUTER's layer as well as its own: a layer-0 child
+        // inherits OUTER's layer (one gate), an explicit-layer child keeps both. Case variants
+        // share one key.
+        let key = |gates: &[&str]| gates.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        let expected: std::collections::BTreeMap<Vec<String>, usize> = [
+            (key(&["0"]), 1),
+            (key(&["doors", "walls"]), 1),
+            (key(&["walls"]), 2),
+        ]
+        .into();
+        assert_eq!(refs.gate_layers, expected);
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        assert_eq!(refs.hidden_by(&HashSet::new()), 0);
+        // Freezing Walls skips OUTER and MISSING_TOP, so MISSING_INHERIT, MISSING_EXPLICIT and
+        // MISSING_TOP are all out of reach; only MISSING_ZERO on layer 0 remains.
+        assert_eq!(refs.hidden_by(&set(&["walls"])), 3);
+        // Freezing Doors hides only the explicit child; OUTER and its layer-0 child still walk.
+        assert_eq!(refs.hidden_by(&set(&["doors"])), 1);
+        assert_eq!(refs.hidden_by(&set(&["walls", "doors"])), 3);
+        assert_eq!(refs.hidden_by(&set(&["0", "doors", "walls"])), 4);
+        assert_eq!(refs.hidden_by(&set(&["0"])), 1);
+        assert_eq!(refs.hidden_by(&set(&["other"])), 0);
+
+        // The walker agrees: a viewport walk freezing the same layers reaches exactly the rest.
+        let cases: [&[&str]; 5] = [&["walls"], &["doors"], &["walls", "doors"], &["0"], &["other"]];
+        for frozen in cases {
+            let vp_frozen = set(frozen);
+            let mut vp_walker = SceneWalker::new(WalkOptions::default());
+            let mut rt = WalkRuntime::new(vp_walker.opts.max_depth, vp_walker.opts.track_paths);
+            let env = WalkDocEnv {
+                doc: &doc,
+                layer_states: &layer_states,
+                vp_frozen: Some(&vp_frozen),
+                sort_index: None,
+                space: "Model",
+            };
+            let inherit = WalkInheritCtx {
+                mat: Mat4::IDENTITY,
+                parent_layer: "",
+                parent_color: (7, None),
+                parent_layer_color: (7, None),
+                parent_nonplot: false,
+                depth: 0,
+            };
+            for &e in &ents {
+                let (hooks, sink) = (&mut DefaultWalkHooks, &mut NoSink);
+                vp_walker.visit_entity_rec(&env, e, inherit, &mut rt, hooks, sink);
+            }
+            assert_eq!(
+                rt.outcome.unresolved_blocks.count,
+                refs.count - refs.hidden_by(&vp_frozen),
+                "frozen={frozen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unresolved_refs_inside_an_xref_are_gated_by_prefixed_layers() {
+        let mut refs = UnresolvedBlocks::default();
+        // What the walker records for a dangling INSERT on layer Doors inside XREF `Site`, whose
+        // INSERT sits on layer Walls in the host.
+        refs.record("GONE", ["walls", "site|Doors"]);
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        assert_eq!(refs.hidden_by(&set(&["site|doors"])), 1);
+        assert_eq!(refs.hidden_by(&set(&["walls"])), 1);
+        // The host's own Doors layer is a different layer than the XREF's.
+        assert_eq!(refs.hidden_by(&set(&["doors"])), 0);
+    }
+
+    #[test]
+    fn unresolved_block_layers_merge_and_stay_bounded() {
+        let mut a = UnresolvedBlocks::default();
+        a.record("A", ["L1"]);
+        let mut b = UnresolvedBlocks::default();
+        b.record("B", ["l1"]);
+        b.record("B", ["L2"]);
+        // Order, case and repeats of the gates collapse into one sorted key.
+        b.record("C", ["L2", "l1", "L1"]);
+        a.extend(b);
+        assert_eq!(a.count, 4);
+        let key = |gates: &[&str]| gates.iter().map(|g| g.to_string()).collect::<Vec<_>>();
+        assert_eq!(a.gate_layers.get(&key(&["l1"])), Some(&2));
+        assert_eq!(a.gate_layers.get(&key(&["l2"])), Some(&1));
+        assert_eq!(a.gate_layers.get(&key(&["l1", "l2"])), Some(&1));
+        // A reference behind two gates counts once when both are frozen.
+        let both: HashSet<String> = ["l1".to_string(), "l2".to_string()].into_iter().collect();
+        assert_eq!(a.hidden_by(&both), 4);
+
+        // Gate sets past the cap stay counted but are never treated as hidden.
+        let mut many = UnresolvedBlocks::default();
+        for i in 0..=UnresolvedBlocks::MAX_GATE_SETS {
+            many.record("X", [format!("L{i}").as_str()]);
+        }
+        assert_eq!(many.count, UnresolvedBlocks::MAX_GATE_SETS + 1);
+        assert_eq!(many.gate_layers.len(), UnresolvedBlocks::MAX_GATE_SETS);
+        let overflow: HashSet<String> =
+            [format!("l{}", UnresolvedBlocks::MAX_GATE_SETS)].into_iter().collect();
+        assert_eq!(many.hidden_by(&overflow), 0);
+        let all: HashSet<String> =
+            (0..=UnresolvedBlocks::MAX_GATE_SETS).map(|i| format!("l{i}")).collect();
+        assert_eq!(many.hidden_by(&all), UnresolvedBlocks::MAX_GATE_SETS);
+
+        // The hidden share never exceeds the total, even at saturation.
+        let mut sat = UnresolvedBlocks {
+            count: usize::MAX,
+            ..Default::default()
+        };
+        sat.gate_layers.insert(key(&["a"]), usize::MAX);
+        sat.gate_layers.insert(key(&["b"]), usize::MAX);
+        sat.record("S", ["A"]);
+        assert_eq!(sat.count, usize::MAX);
+        let ab: HashSet<String> = ["a".to_string(), "b".to_string()].into_iter().collect();
+        assert_eq!(sat.hidden_by(&ab), usize::MAX);
     }
 
     #[test]

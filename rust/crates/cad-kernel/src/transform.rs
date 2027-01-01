@@ -667,6 +667,25 @@ pub fn is_ocs_normal_standard_z(normal: Vector3) -> bool {
     n.x.abs() < 1e-12 && n.y.abs() < 1e-12 && n.z > 0.0
 }
 
+/// `deg` wrapped into the half-open turn `[0, 360)`.
+///
+/// `f64::rem_euclid` alone can round a tiny negative angle up to exactly `360.0`
+/// (`(-1e-17_f64).to_degrees().rem_euclid(360.0) == 360.0`, or the -Z mirror
+/// `180.0 - 180.00000000000003`), and keeps the sign of `-0.0`; both are the
+/// plan-view angle 0 and fold to `+0.0` here. Every other value, NaN included,
+/// is left as `rem_euclid` gives it, so callers can still reject a non-finite
+/// angle. Shared by every exported `rotation_deg` (block defs, decompile, MTEXT)
+/// so they report one range.
+#[inline]
+pub fn wrap_deg(deg: f64) -> f64 {
+    let m = deg.rem_euclid(360.0);
+    if m == 360.0 || m == 0.0 {
+        0.0
+    } else {
+        m
+    }
+}
+
 /// Map a point `(x, y, elevation)` from entity OCS (`normal`) directly into WCS 2D `(wx, wy)`.
 #[inline]
 pub fn ocs_to_wcs_2d(normal: Vector3, x: f64, y: f64, elevation: f64) -> (f64, f64) {
@@ -750,6 +769,25 @@ impl OrthoCamera3D {
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    #[test]
+    fn wrap_deg_reports_one_half_open_turn_with_a_positive_zero() {
+        // `rem_euclid` alone gives exactly 360.0 or -0.0 for these; all are plan-view 0.
+        assert_eq!((-1e-17_f64).to_degrees().rem_euclid(360.0), 360.0);
+        assert!((-0.0_f64).rem_euclid(360.0).is_sign_negative());
+        for v in [
+            (-1e-17_f64).to_degrees(), -1e-14, -1e-300, -f64::MIN_POSITIVE, -0.0, 0.0, 360.0,
+            -360.0, 720.0, 180.0 - 180.00000000000003,
+        ] {
+            assert_eq!(wrap_deg(v).to_bits(), 0f64.to_bits(), "{v}");
+        }
+        // Ordinary angles and the largest value below a full turn pass through unchanged.
+        for (v, want) in [(30.0, 30.0), (-90.0, 270.0), (725.0, 5.0), (359.5, 359.5), (-5.684341886080802e-14, 359.99999999999994)] {
+            assert_eq!(wrap_deg(v), want, "{v}");
+        }
+        // A non-finite angle stays non-finite so callers can still reject it.
+        assert!(wrap_deg(f64::NAN).is_nan() && wrap_deg(f64::INFINITY).is_nan());
+    }
 
     #[test]
     fn clip_conic_across_zero_tangent_and_shear() {

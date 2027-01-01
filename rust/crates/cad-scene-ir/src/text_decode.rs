@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::scale_metrics::DynamicFieldItem;
-use crate::doc_loader::entity_is_visible;
-use crate::geometry_core::{compute_smart_bbox_rs, entity_bbox_rotated_indexed};
+use crate::doc_loader::entity_can_show;
+use crate::geometry_core::{compute_smart_bbox_rs, entity_bbox_rotated_indexed_with_layers};
 use crate::{LayerState, MAX_BLOCK_DEPTH};
 
 /// Unified MINSERT row/column expansion cap across all extraction, Scene-IR & render pipelines.
@@ -66,10 +66,10 @@ impl DrawingScaleContext {
     ) -> Self {
         let mut boxes: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(ents.len().min(4096));
         for &e in ents {
-            if !entity_is_visible(e, layer_states) {
+            if !entity_can_show(e, layer_states) {
                 continue;
             }
-            if let Some(bb) = entity_bbox_rotated_indexed(doc, e, blk_bboxes, None, 1.0, 0.0, false) {
+            if let Some(bb) = entity_bbox_rotated_indexed_with_layers(doc, e, blk_bboxes, Some(layer_states), None, 1.0, 0.0, false) {
                 boxes.push(bb);
             }
         }
@@ -345,6 +345,15 @@ fn resolve_field_object_text_with_ctx_rec(
     };
     visited.remove(&h);
     res
+}
+
+/// Block filter of the raw INSERT listings (`inserts`, `rawEntities`), matching what
+/// `block_instance_page` does for placements: a case-insensitive substring of the effective name
+/// (a dynamic block's parent, `Window`) or of the raw definition name (`*U48`).
+/// `pat_lower` must already be ASCII-lowercased.
+pub fn block_name_filter_matches(effective: &str, raw: &str, pat_lower: &str) -> bool {
+    effective.to_ascii_lowercase().contains(pat_lower)
+        || raw.to_ascii_lowercase().contains(pat_lower)
 }
 
 /// Resolve an `INSERT`'s effective block definition name, recovering the parent
@@ -961,6 +970,76 @@ mod empty_text_style_tests {
         map.insert(String::new(), 9);
         alias_empty_text_style_to_standard(&mut map);
         assert_eq!(map.get(""), Some(&9));
+    }
+
+    #[test]
+    fn scale_context_counts_off_insert_visible_child_only() {
+        use acadrust::entities::{Insert, Line};
+        use acadrust::tables::{BlockRecord, Layer};
+        use acadrust::types::Vector3;
+        let mut doc = CadDocument::new();
+        let mut off = Layer::new("INS_OFF");
+        off.flags.off = true;
+        doc.layers.add(off).expect("INS_OFF");
+        let mut frozen = Layer::new("INS_FROZEN");
+        frozen.flags.frozen = true;
+        doc.layers.add(frozen).expect("INS_FROZEN");
+        doc.layers.add(Layer::new("VIS")).expect("VIS");
+
+        let mut br = BlockRecord::new("BLK");
+        let mut l0 = Line::from_coords(0.0, 0.0, 0.0, 1000.0, 500.0, 0.0);
+        l0.common.layer = "0".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(l0)).expect("l0"));
+        let mut lv = Line::from_coords(10.0, 20.0, 0.0, 40.0, 60.0, 0.0);
+        lv.common.layer = "VIS".into();
+        br.entity_handles.push(doc.add_entity(EntityType::Line(lv)).expect("lv"));
+        doc.block_records.add(br).expect("BLK");
+
+        let mut ins_off = Insert::new("BLK", Vector3::ZERO);
+        ins_off.common.layer = "INS_OFF".into();
+        let ins_off_ent = EntityType::Insert(ins_off);
+
+        let mut ins_frz = Insert::new("BLK", Vector3::new(2000.0, 0.0, 0.0));
+        ins_frz.common.layer = "INS_FROZEN".into();
+        let ins_frz_ent = EntityType::Insert(ins_frz);
+
+        let ls = cad_kernel::build_layer_states(&doc);
+        let ents: Vec<&EntityType> = vec![&ins_off_ent, &ins_frz_ent];
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx = DrawingScaleContext::from_doc_and_ents(&doc, &ents, &ls, &blk_bboxes);
+        assert!((ctx.sheet_w - 30.0).abs() < 1e-6, "got sheet_w={}", ctx.sheet_w);
+        assert!((ctx.sheet_h - 40.0).abs() < 1e-6, "got sheet_h={}", ctx.sheet_h);
+
+        // Empty block on OFF/FROZEN/ON layers contributes no geometry.
+        doc.block_records.add(BlockRecord::new("EMPTY")).expect("EMPTY");
+        let empty_on = EntityType::Insert(Insert::new("EMPTY", Vector3::new(9000.0, 9000.0, 0.0)));
+        let mut empty_off_ins = Insert::new("EMPTY", Vector3::new(8000.0, 8000.0, 0.0));
+        empty_off_ins.common.layer = "INS_OFF".into();
+        let empty_off = EntityType::Insert(empty_off_ins);
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx_empty = DrawingScaleContext::from_doc_and_ents(&doc, &[&empty_on, &empty_off], &ls, &blk_bboxes);
+        assert!((ctx_empty.sheet_w - 100.0).abs() < 1e-6 && (ctx_empty.sheet_h - 100.0).abs() < 1e-6);
+
+        // Explicitly invisible INSERT hides even its explicit ON child.
+        let mut inv_ins = Insert::new("BLK", Vector3::new(5000.0, 0.0, 0.0));
+        inv_ins.common.invisible = true;
+        let inv_ent = EntityType::Insert(inv_ins);
+        let ctx_inv = DrawingScaleContext::from_doc_and_ents(&doc, &[&inv_ent], &ls, &blk_bboxes);
+        assert!((ctx_inv.sheet_w - 100.0).abs() < 1e-6 && (ctx_inv.sheet_h - 100.0).abs() < 1e-6);
+
+        // Nested INSERT on layer "0" inside an OFF INSERT still shows its explicit VIS child.
+        let mut outer_br = BlockRecord::new("OUTER");
+        let mut inner_ins = Insert::new("BLK", Vector3::ZERO);
+        inner_ins.common.layer = "0".into();
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner_ins)).expect("inner"));
+        doc.block_records.add(outer_br).expect("OUTER");
+        let mut outer_ins = Insert::new("OUTER", Vector3::ZERO);
+        outer_ins.common.layer = "INS_OFF".into();
+        let outer_ent = EntityType::Insert(outer_ins);
+        let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
+        let ctx_nested = DrawingScaleContext::from_doc_and_ents(&doc, &[&outer_ent], &ls, &blk_bboxes);
+        assert!((ctx_nested.sheet_w - 30.0).abs() < 1e-6, "nested sheet_w={}", ctx_nested.sheet_w);
+        assert!((ctx_nested.sheet_h - 40.0).abs() < 1e-6, "nested sheet_h={}", ctx_nested.sheet_h);
     }
 }
 

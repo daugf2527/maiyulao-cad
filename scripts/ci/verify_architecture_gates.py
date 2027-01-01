@@ -1259,6 +1259,12 @@ PLATFORM_PATH_ENV_READS: dict[str, re.Pattern[str]] = {
 ENV_PASSTHROUGH_RE = re.compile(r"\bpub\s+fn\s+(?:var|var_os|var_result|parse_usize|parse_u64)\s*\(")
 CAD_REVIEW_ENV_RE = re.compile(r"\bCAD_REVIEW_[A-Z0-9_]+\b")
 SCORE_MAGIC_RE = re.compile(r"\bscore\s*\+=")
+UNLAYERED_BBOX_CALL_RE = re.compile(r"\bentity_bbox_rotated_indexed\s*\(")
+GLOBAL_XREF_CALL_RE = re.compile(r"\bset_allow_external_xrefs\s*\(")
+SCALE_HEURISTIC_RE = re.compile(
+    r"\bfn\s+infer_[a-z0-9_]*scale\s*\(|\b(?:let|const|static)\s+(?:mut\s+)?std_scales\b"
+)
+_FN_DEF_PREFIX_RE = re.compile(r"\bfn\s+$")
 RESULT_TYPE_RE = re.compile(r"\bResult\s*(?:::\s*)?<")
 # The error argument of a result type, also as a default: `type Result<T, E = String>`.
 STRING_ERROR_RE = re.compile(r"(?:\w+\s*=\s*)?(?:(?:::)?(?:std|alloc)::string::)?String")
@@ -1302,7 +1308,6 @@ LEGACY_TMA_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/cad_protocol.rs": 1,
     "rust/cadpeek_rs/src/dimensions_scale.rs": 1,
     "rust/plugins/domains/aec_rooms_bridges.rs": 1,
-    "rust/cadpeek_rs/src/drawing/dimensions.rs": 1,
     "rust/cadpeek_rs/src/health_annotate.rs": 1,
     "rust/cadpeek_rs/src/measure_search.rs": 3,
     "rust/cadpeek_rs/src/pdf_export.rs": 3,
@@ -1351,7 +1356,7 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/plugins/domains/mod.rs": 1,
     "rust/cadpeek_rs/src/drawing/associative.rs": 5,
     "rust/cadpeek_rs/src/drawing/attributes.rs": 5,
-    "rust/cadpeek_rs/src/drawing/batch.rs": 18,
+    "rust/cadpeek_rs/src/drawing/batch.rs": 16,
     "rust/cadpeek_rs/src/drawing/curves.rs": 8,
     "rust/cadpeek_rs/src/drawing/dependencies.rs": 2,
     "rust/cadpeek_rs/src/drawing/derive.rs": 10,
@@ -1395,7 +1400,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/drawing/validation.rs": 1,
     "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
     "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
-    "rust/cadpeek_rs/src/health_annotate.rs": 14,
     "rust/cadpeek_rs/src/inspect_engine.rs": 13,
     "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,
@@ -1498,6 +1502,25 @@ LEGACY_MAP_ERR_TO_STRING_FILES: dict[str, int] = {
 # Tracking issue #278 (closed: 0 files / 0 hits across the entire Rust workspace)
 LEGACY_SCORE_MAGIC_FILES: dict[str, int] = {}
 
+LEGACY_UNLAYERED_BBOX_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/entity_extract.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
+    "rust/cadpeek_rs/src/inspect_engine/table_extract.rs": 1,
+    "rust/cadpeek_rs/src/rich_ir/normalize.rs": 1,
+    "rust/crates/cad-scene-ir/src/geometry_core.rs": 2,
+    "rust/crates/cad-scene-ir/src/text_decode.rs": 1,
+}
+
+LEGACY_GLOBAL_XREF_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/bin/cadpeek_rs.rs": 1,
+}
+
+LEGACY_SCALE_HEURISTIC_FILES: dict[str, int] = {
+    "rust/cadpeek_rs/src/batch_frames.rs": 1,
+    "rust/cadpeek_rs/src/topology.rs": 1,
+}
+
 # Tracking issue #266 (166 legacy production functions > 150 lines; new fns <= 150, legacy growth <= +10)
 LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/cadpeek_rs/src/advanced_tables.rs", "detect_diagonal_header_from_segments"): 160,
@@ -1586,7 +1609,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-enablers/src/enablers_impl.rs", "extract_proxy_primitives_from_acgi"): 186,
     ("rust/crates/cad-enablers/src/native_engines.rs", "extract_underlays_and_gis"): 180,
     ("rust/crates/cad-enablers/src/vertical_classes.rs", "inspect_vertical_classes"): 421,
-    ("rust/crates/cad-json-projection/src/lib.rs", "apply_inspect_token_budget_map"): 491,
     ("rust/crates/cad-kernel/src/entity_geom/leader.rs", "extract_multileader_with_decoder"): 223,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_entity_rec"): 158,
     ("rust/crates/cad-kernel/src/expander.rs", "visit_insert_rec"): 320,
@@ -1599,7 +1621,6 @@ LEGACY_LONG_FN_LINES: dict[tuple[str, str], int] = {
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "extract_proxy_fallback_with_ctx"): 192,
     ("rust/crates/cad-scene-ir/src/fidelity_ext.rs", "parse_acgi_proxy_stream_with_ctx"): 240,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "compute_smart_bbox_with_stats_and_kinds"): 328,
-    ("rust/crates/cad-scene-ir/src/geometry_core.rs", "dimension_bbox_points_2d"): 169,
     ("rust/crates/cad-scene-ir/src/geometry_core.rs", "exact_insert_bbox_mat4_with_clips"): 216,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "detect_graphic_scale_bar"): 159,
     ("rust/crates/cad-scene-ir/src/scale_consensus.rs", "resolve_m_per_cad_with_scene_evidence"): 224,
@@ -2193,6 +2214,89 @@ def check_no_new_score_magic(
         "P2-NO-NEW-SCORE-MAGIC",
         "#278",
         "heuristic `score +=` float accumulators (use deterministic evidence tiers)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def _count_non_def_matches(blob: str, pattern: re.Pattern[str]) -> int:
+    return sum(
+        1
+        for m in pattern.finditer(blob)
+        if not _FN_DEF_PREFIX_RE.search(blob[max(0, m.start() - 32) : m.start()])
+    )
+
+
+def _prod_code_no_lits(path: Path) -> str:
+    return _RUST_LIT_RE.sub('""', read_prod_blob(path))
+
+
+def check_no_new_unlayered_bbox(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_UNLAYERED_BBOX_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "entity_bbox_rotated_indexed" not in blob:
+            continue
+        c = _count_non_def_matches(blob, UNLAYERED_BBOX_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-UNLAYERED-BBOX",
+        "#1522",
+        "unlayered `entity_bbox_rotated_indexed(` call(s) (pass `layer_states` via `entity_bbox_rotated_indexed_with_layers`)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_global_xref(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_GLOBAL_XREF_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        blob = _prod_code_no_lits(p)
+        if "set_allow_external_xrefs" not in blob:
+            continue
+        c = _count_non_def_matches(blob, GLOBAL_XREF_CALL_RE)
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-GLOBAL-XREF",
+        "#1440",
+        "process-global `set_allow_external_xrefs(` call(s) (use scoped `enter_allow_external_xrefs` RAII guard)",
+        counts,
+        legacy_allowlist,
+        notices=notices,
+    )
+
+
+def check_no_new_scale_heuristic(
+    repo_root: Path = REPO,
+    legacy_allowlist: dict[str, int] = LEGACY_SCALE_HEURISTIC_FILES,
+    notices: list[str] | None = None,
+) -> list[str]:
+    counts: dict[str, int] = {}
+    for p, rel in _iter_prod_rust_files(repo_root):
+        if rel == "rust/crates/cad-scene-ir/src/scale_consensus.rs":
+            continue
+        blob = _prod_code_no_lits(p)
+        if "scale" not in blob:
+            continue
+        c = len(SCALE_HEURISTIC_RE.findall(blob))
+        if c:
+            counts[rel] = c
+    return _check_per_file_ratchet(
+        "P2-NO-NEW-SCALE-HEURISTIC",
+        "#1626",
+        "standalone `infer_*scale` / `std_scales` definition(s) (route through `cad_scene_ir::scale_consensus`)",
         counts,
         legacy_allowlist,
         notices=notices,
@@ -2825,6 +2929,9 @@ def check_p2_standards_ratchets(
     errors.extend(check_kernel_no_shadow_solver(repo_root))
     errors.extend(check_error_classify_guesses(repo_root, notices=notices))
     errors.extend(check_no_new_score_magic(repo_root, notices=notices))
+    errors.extend(check_no_new_unlayered_bbox(repo_root, notices=notices))
+    errors.extend(check_no_new_global_xref(repo_root, notices=notices))
+    errors.extend(check_no_new_scale_heuristic(repo_root, notices=notices))
     errors.extend(check_public_repo_hygiene(repo_root))
     errors.extend(check_governance(repo_root, notices=notices))
     errors.extend(check_wasm_portable_vm(repo_root))
