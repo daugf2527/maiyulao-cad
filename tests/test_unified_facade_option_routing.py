@@ -7,7 +7,9 @@ rooms, `query_file`, `export_pdf_file`) its own text is raised; where the route 
 it the facade raises `InvalidArgs: <route> does not support <option>`, and the two texts it copies
 from `RenderRequest::validate_and_route` are pinned to the Rust source below. The CLI still accepts
 some of these silently (svg/pdf `--max-kb`, `query --instances --include-points`); that is outside
-the Python facade.
+the Python facade and tracked in #1643. `limit`/`min_area`/`max_kb` default to `None`, so an
+explicit value, even the old default, counts as set; a failed `cad.*` script raises the exception
+type the bindings raise for its text (`_rust_core.raise_cad_error`).
 """
 import json
 from pathlib import Path
@@ -51,11 +53,41 @@ def test_rooms_hands_every_option_to_the_kernel(kwargs, want):
 def test_rooms_with_its_own_options_still_measures():
     base = cadpeek.measure(ROOM, rooms=True)
     assert base["ok"] and base["rooms_count"] == len(base["rooms"]) == 1
-    # Explicit defaults are not "set": they must not trip the refusal.
-    same = cadpeek.measure(ROOM, rooms=True, loops=False, min_area=0.0, include_occluded=False, limit=200)
+    # Off switches are not "set"; an explicit limit is a room option, whatever its value.
+    same = cadpeek.measure(ROOM, rooms=True, loops=False, include_occluded=False, limit=200)
     assert same["rooms_total_area_m2"] == base["rooms_total_area_m2"]
     bare = cadpeek.measure(ROOM, rooms=True, include_vertices=False, limit=1)
     assert bare["rooms_count"] == 1
+    box = cadpeek.measure(ROOM, rooms=True, bbox=[-1e9, -1e9, 1e9, 1e9])
+    assert box["rooms_total_area_m2"] == base["rooms_total_area_m2"]
+
+
+@pytest.mark.parametrize("min_area", [0.0, -0.0])
+def test_rooms_refuses_min_area_even_at_its_old_default(min_area):
+    # `None` is "not set"; an explicit 0.0 (the loops default) is still an option rooms never reads.
+    with pytest.raises(ValueError, match="unknown field .min_area."):
+        cadpeek.measure(ROOM, rooms=True, min_area=min_area)
+
+
+def test_rooms_bbox_is_tested_for_none_not_truth():
+    np = pytest.importorskip("numpy")
+    base = cadpeek.measure(ROOM, rooms=True)
+    wide = cadpeek.measure(ROOM, rooms=True, bbox=np.array([-1e9, -1e9, 1e9, 1e9]))
+    assert wide["rooms_total_area_m2"] == base["rooms_total_area_m2"]
+    with pytest.raises(ValueError):  # an empty box reaches the kernel and is refused, never read as "no box"
+        cadpeek.measure(ROOM, rooms=True, bbox=())
+
+
+def test_script_routes_raise_the_bindings_exception_types(tmp_path):
+    missing = tmp_path / "missing.dxf"
+    with pytest.raises(FileNotFoundError):
+        cadpeek.measure(missing)
+    with pytest.raises(FileNotFoundError):
+        cadpeek.measure(missing, rooms=True)
+    with pytest.raises(FileNotFoundError):
+        cadpeek.import_pdf(tmp_path / "missing.pdf", tmp_path / "out.dxf")
+    with pytest.raises(ValueError, match="InvalidArgs"):  # refusals keep ValueError
+        cadpeek.measure(ROOM, rooms=True, gap_tol=1.0)
 
 
 def test_loops_refuses_source_and_keeps_its_filters():
@@ -69,7 +101,9 @@ def test_loops_refuses_source_and_keeps_its_filters():
     assert nothing["total"] == nothing["returned"] == 0 and nothing["loops"] == []
 
 
-@pytest.mark.parametrize("kwargs", [{"min_area": 5.0}, {"include_vertices": False}, {"limit": 5}])
+@pytest.mark.parametrize("kwargs", [
+    {"min_area": 5.0}, {"min_area": 0.0}, {"include_vertices": False}, {"limit": 5}, {"limit": 200},
+])
 def test_stats_refuses_loop_only_options(kwargs):
     with pytest.raises(ValueError, match=f"measure without loops/rooms does not support {next(iter(kwargs))}"):
         cadpeek.measure(ROOM, **kwargs)
@@ -88,6 +122,8 @@ def test_stats_accepts_its_own_options():
     ("a.svg", {"coord_grid": True}, ".svg render does not support coord_grid"),
     ("a.svg", {"font_path": "/nonexistent.ttf"}, ".svg render does not support font_path"),
     ("a.svg", {"max_kb": 50}, ".svg render does not support max_kb"),
+    ("a.svg", {"max_kb": 98}, ".svg render does not support max_kb"),
+    ("a.pdf", {"max_kb": 98}, ".pdf render does not support max_kb"),
     ("a.pdf", {"max_px": 500}, ".pdf render does not support max_px"),
     ("a.pdf", {"max_kb": 50, "max_px": 500}, ".pdf render does not support max_px, max_kb"),
     ("a.pdf", {"stb_layers": {"0": "Thin"}}, "stb_layers requires plot"),
@@ -103,7 +139,7 @@ def test_render_refuses_options_its_output_cannot_use(tmp_path, name, kwargs, wa
     ("a.png", {"coord_grid": True, "max_kb": 200, "max_px": 600}),
     ("a.jpg", {"max_kb": 98, "plot": False}),
     ("a.svg", {"max_px": 800, "coord_grid": False}),
-    ("a.pdf", {"coord_grid": True, "max_kb": 98}),
+    ("a.pdf", {"coord_grid": True}),
 ])
 def test_render_keeps_options_its_output_uses(tmp_path, name, kwargs):
     out = tmp_path / name
@@ -122,6 +158,9 @@ def test_query_instances_matches_the_instance_kernel(plan):
         want = json.loads(_rust_core.block_instances_file(str(plan), **{"limit": 500, **core}))
         assert py == want
     assert cadpeek.query(plan, instances=True, types=["insert"])["total"] == 3
+    # Blank entries are no type at all, like blank CSV layers; they must not read as a second type.
+    for types in (["  "], ["", " INSERT "], ["insert", "\t"]):
+        assert cadpeek.query(plan, instances=True, types=types)["total"] == 3, types
 
 
 def test_query_instances_honors_counts_and_blocks(plan):

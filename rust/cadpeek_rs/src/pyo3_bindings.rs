@@ -128,6 +128,14 @@ fn map_err(e: String) -> PyErr {
     map_cad_err(CadError::from_message(&e))
 }
 
+/// Raise what every binding raises for the kernel error `message`, so the facade's `cad.*`
+/// script routes (`measure(rooms=True)`, `import_pdf`) fail with the same exception type as
+/// its direct routes (#1303).
+#[pyfunction]
+fn raise_cad_error(message: String) -> PyResult<()> {
+    Err(map_err(message))
+}
+
 // ---------------------------------------------------------------------------
 // PyO3 Module Exports (enabled only with `--features python`)
 // ---------------------------------------------------------------------------
@@ -754,6 +762,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_src_hash, m)?)?;
     m.add_function(wrap_pyfunction!(compiler_dts, m)?)?;
     m.add_function(wrap_pyfunction!(eval_cad_json, m)?)?;
+    m.add_function(wrap_pyfunction!(raise_cad_error, m)?)?;
     m.add_function(wrap_pyfunction!(clear_cache, m)?)?;
     m.add_function(wrap_pyfunction!(probe_file, m)?)?;
     m.add_function(wrap_pyfunction!(inspect_file, m)?)?;
