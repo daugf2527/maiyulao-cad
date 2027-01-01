@@ -574,6 +574,36 @@ pub(crate) fn detect_geometric_opening_hints(
     out
 }
 
+/// Whether `os` is another stroke of the same line as `s`: both endpoints of `os` lie within
+/// `tol` of the carrier line through `s`, and the two spans overlap along it by more than `tol`.
+///
+/// A gridline copied in place (or reversed, or drawn twice with slightly different lengths) is
+/// one line, so the copy is not a junction at either end of `s` (#1433). Collinear strokes that
+/// only meet end to end (overlap `<= tol`), transverse strokes, and strokes too short to carry a
+/// direction (`<= 2 * tol`) are not exempt and still count as a junction.
+fn is_collinear_overlap(s: &RawSeg, os: &RawSeg, tol: f64) -> bool {
+    let dx = s.b[0] - s.a[0];
+    let dy = s.b[1] - s.a[1];
+    let len = dx.hypot(dy);
+    if len <= tol * 2.0 {
+        return false;
+    }
+    let (ux, uy) = (dx / len, dy / len);
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for q in [os.a, os.b] {
+        let rx = q[0] - s.a[0];
+        let ry = q[1] - s.a[1];
+        if (rx * uy - ry * ux).abs() > tol {
+            return false;
+        }
+        let along = rx * ux + ry * uy;
+        lo = lo.min(along);
+        hi = hi.max(along);
+    }
+    hi - lo > tol * 2.0 && hi.min(len) - lo.max(0.0) > tol
+}
+
 /// Pure geometric structural-gridline overhang filter (works with ZERO layer names / ZERO lexicons):
 ///
 /// A structural axis/gridline drawn across a single-line plan cuts transversely through >= 2
@@ -615,7 +645,8 @@ pub(crate) fn filter_overhanging_gridlines(
             kept.push(si);
             continue;
         }
-        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol)
+        // Check whether BOTH endpoints are free (not touching any other segment within snap_tol).
+        // Another stroke of the same line (an in-place copy) is not a junction (#1433).
         let endpoint_free = |pt: [f64; 2]| -> bool {
             let env = AABB::from_corners(
                 [pt[0] - snap_tol, pt[1] - snap_tol],
@@ -623,7 +654,10 @@ pub(crate) fn filter_overhanging_gridlines(
             );
             !sl_tree.locate_in_envelope_intersecting(env).any(|nb| {
                 let oi = nb.data;
-                oi != si && dist_pt_seg(pt, cand_segs[oi].a, cand_segs[oi].b) <= snap_tol
+                let os = &cand_segs[oi];
+                oi != si
+                    && dist_pt_seg(pt, os.a, os.b) <= snap_tol
+                    && !is_collinear_overlap(s, os, snap_tol)
             })
         };
         if !endpoint_free(s.a) || !endpoint_free(s.b) {

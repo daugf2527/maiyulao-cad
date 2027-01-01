@@ -241,12 +241,56 @@ fn door_window_sees_wide_opening_beyond_the_old_prefix() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     acadrust::DxfWriter::new(&doc).write_to_file(dir.join("doors.dxf")).unwrap();
-    let all = area_cli(dir, &["measure", "doors.dxf", "--rooms"], true);
+    let all = area_cli(dir, &["measure", "doors.dxf", "--rooms", "--limit", "0"], true);
     let openings = all["door_openings"].as_array().unwrap();
     assert_eq!(openings.len(), 257);
     assert_eq!(all["rooms_meta"]["door_openings_truncated"], false);
     assert!(openings.windows(2).all(|w| w[0]["xy"][0].as_f64() < w[1]["xy"][0].as_f64()));
-    let local = area_cli(dir, &["measure", "doors.dxf", "--rooms", "--bbox", "2559000,-1000,2561000,1000"], true);
+    assert_eq!(all["door_openings_returned"], 257);
+    assert_eq!(all["door_openings_total"], 257);
+    assert_eq!(all["door_openings_truncated"], false);
+
+    let default_page = area_cli(dir, &["measure", "doors.dxf", "--rooms"], true);
+    assert_eq!(default_page["door_openings"].as_array().unwrap(), &openings[..200]);
+    assert_eq!(default_page["door_openings_total"], 257);
+    assert_eq!(default_page["door_openings_returned"], 200);
+    assert_eq!(default_page["door_openings_truncated"], true);
+    let page = area_cli(dir, &["measure", "doors.dxf", "--rooms", "--limit", "5"], true);
+    assert_eq!(page["door_openings"].as_array().unwrap(), &openings[..5]);
+    assert_eq!(page["door_openings_total"], 257);
+    assert_eq!(page["door_openings_returned"], 5);
+    assert_eq!(page["door_openings_truncated"], true);
+    assert_eq!(page["truncated"], false);
+    assert_eq!(page["rooms"], all["rooms"]);
+    // A page is pagination, not loss: collection metadata and degradation stay exactly
+    // as for the unlimited request, and the retired truncation code is never emitted.
+    for body in [&default_page, &page] {
+        assert_eq!(body["rooms_meta"], all["rooms_meta"]);
+        assert_eq!(body["rooms_meta"]["door_openings_truncated"], false);
+        for key in ["degraded", "degraded_reasons", "degraded_hints"] {
+            assert_eq!(body[key], all[key], "{key}");
+        }
+        for reasons in [&body["degraded_reasons"], &body["rooms_meta"]["degraded_reasons"]] {
+            assert!(
+                reasons
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| !r.as_str().unwrap().contains("door_openings_truncated")),
+                "{reasons}"
+            );
+        }
+    }
+
+    let local = area_cli(
+        dir,
+        &["measure", "doors.dxf", "--rooms", "--limit", "1", "--bbox", "2559000,-1000,2561000,1000"],
+        true,
+    );
+    assert_eq!(local["door_openings_total"], 1);
+    assert_eq!(local["door_openings_returned"], 1);
+    assert_eq!(local["door_openings_truncated"], false);
+    assert_eq!(local["rooms_meta"]["door_openings_truncated"], false);
     assert_eq!(local["door_openings"], serde_json::json!([openings[256]]));
 }
 
