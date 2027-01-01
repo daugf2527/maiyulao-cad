@@ -283,6 +283,64 @@ return [
     assert_eq!(got[4], json!([null, 0]));
 }
 
+/// #1578 review: `layout: "all"` in the script host reports the variants and the duplicate count
+/// of every layout's rows, as `measure --layout all --instances` does on the CLI and MCP.
+#[cfg(feature = "agent-compiler")]
+#[test]
+fn script_measure_all_layouts_instances_reports_the_same_scoped_variants_as_the_cli() {
+    use _rust_core::compiler_host::{eval_cad_script, CompilerEvalOpts};
+    let mut doc = sheet_with_two_views();
+    add_nested_valve(&mut doc);
+    for x in [10., 500.] {
+        doc.add_entity(EntityType::Insert(Insert::new("ASSEMBLY", Vector3::new(x, 1., 0.))))
+            .unwrap();
+    }
+    let ws = support::hermetic_tempdir();
+    DxfWriter::new(&doc).write_to_file(ws.path().join("sheet.dxf")).unwrap();
+    let script = r#"
+const o = {layout: "all", instances: true, block: "valv", no_rotate: true};
+const pick = (r) => [r.dynamic_bom_variants ?? null, r.overlapping_block_duplicates_count];
+return [
+  pick(cad.measure("sheet.dxf", o)),
+  pick(cad.open("sheet.dxf").measure(o)),
+  pick(cad.measure("sheet.dxf", {...o, layer: "NO_MATCH"})),
+];
+"#;
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.path().to_path_buf()),
+        filename: "test.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let got = eval_cad_script(script, &opts).expect("script")["result"].clone();
+    let cli = measure(&doc)(&["--layout", "all", "--instances", "--block", "valv"]);
+    let variants = &cli["dynamic_bom_variants"];
+    // Two physical valves across Model and the sheet's two views (four joinable rows).
+    assert_eq!(variants[0]["count"], 2, "{cli}");
+    assert_eq!(variants[0]["insert_handles"].as_array().unwrap().len(), 4, "{cli}");
+    assert_eq!(got[0], json!([variants, 0]), "{got}");
+    assert_eq!(got[1], got[0]);
+    assert_eq!(got[2], json!([null, 0]));
+}
+
+/// An INSERT of a block the drawing never defines is dropped without truncating the scene, so
+/// the counts are still a lower bound and say so; nothing else degrades them.
+#[test]
+fn variants_beside_an_unresolved_block_reference_say_they_are_a_lower_bound() {
+    let (mut doc, id) = nested_valve();
+    doc.add_entity(EntityType::Insert(Insert::new("ASSEMBLY", Vector3::new(10., 1., 0.))))
+        .unwrap();
+    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(50., 1., 0.))))
+        .unwrap();
+    let run = measure(&doc);
+    for args in [&["--only", "blocks"][..], &["--instances", "--block", "valv"]] {
+        let out = run(args);
+        let v = &out["dynamic_bom_variants"][0];
+        assert_eq!(v["insert_handles"], json!([id]), "{args:?}: {out}");
+        let reasons = &out["dynamic_bom_degraded_reasons"];
+        assert_eq!(reasons, &json!(["unresolved_block_refs(1)"]), "{args:?}: {out}");
+    }
+}
+
 #[test]
 fn variants_tell_minsert_cells_of_a_nested_dynamic_insert_apart() {
     let (mut doc, id) = nested_valve();

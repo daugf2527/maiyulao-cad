@@ -1509,6 +1509,32 @@ impl NormalizedScene {
         reasons
     }
 
+    /// Why some host INSERT placements of this scene were never expanded, so any count of
+    /// `block_instances` is a lower bound: unresolved block references, block depth and cycle
+    /// limits, and the MINSERT cap or entity budget (`scene_entity_limit_truncated`). Unlike
+    /// [`Self::placement_reasons`] it leaves out geometry, XREF, plot-unit and document probe
+    /// reasons, which never drop a host placement.
+    pub fn placement_expansion_reasons(&self) -> Vec<String> {
+        let mut reasons = Vec::new();
+        if self.unresolved_blocks.count > 0 {
+            reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count));
+        }
+        if self.depth_truncated_count > 0 {
+            reasons.push(
+                crate::DegradedReasonKind::SceneTruncated
+                    .format_with_count(self.depth_truncated_count),
+            );
+        }
+        if self.cycle_refs_count > 0 {
+            reasons.push(format!("block_cycle_refs({})", self.cycle_refs_count));
+        }
+        if self.truncated && self.cycle_refs_count == 0 && self.depth_truncated_count == 0 {
+            reasons.push("scene_entity_limit_truncated".to_string());
+        }
+        reasons
+    }
+
     /// Reasons the geometry of the canonical view carries: splines and projections that failed,
     /// underlays of unknown size and regions without an area.
     fn geometry_reasons(&self) -> Vec<String> {

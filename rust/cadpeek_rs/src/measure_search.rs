@@ -256,9 +256,9 @@ pub struct MeasureInsertScope<'a> {
 /// stats/loops/`--only blocks`, the instance rows for `--instances`), external-reference rows
 /// included, on the scene the response was measured from.
 ///
-/// Returns the scene's placement degradation reasons when it stopped expanding placements
-/// (MINSERT cap, block depth, entity budget), so the visited set is a lower bound; empty
-/// otherwise.
+/// Returns why the scene left some host placements unexpanded (unresolved blocks, block depth or
+/// cycle limits, MINSERT cap, entity budget), so the visited set is a lower bound; empty
+/// otherwise. Geometry, XREF and document reasons never drop a placement and are not returned.
 pub fn visit_measure_placements<'s>(
     scene: &'s scene_ir::NormalizedScene,
     scope: &MeasureInsertScope<'_>,
@@ -290,7 +290,8 @@ pub fn visit_measure_placements<'s>(
             .collect();
         counted_block_instances(scene, scope.layout, &layer_set, region).for_each(observe);
     }
-    Ok(if scene.truncated { scene.placement_reasons() } else { Vec::new() })
+    // An unresolved block reference drops its placements without setting `truncated`.
+    Ok(scene.placement_expansion_reasons())
 }
 
 fn trace_contribution(

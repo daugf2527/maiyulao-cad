@@ -10,8 +10,10 @@ use crate::native_enablers_bridge::{dynamic_blocks_for_handles, MeasureNativeEnr
 use crate::CadError;
 
 /// The placements one `measure` response describes: the same layouts, regions, layers and block
-/// filter as its rows, shared by the CLI, MCP, PyO3 and the script host (`cad.measure`,
-/// `doc.measure`), so every entry point reports the same variants for the same input.
+/// filter as its rows. The CLI and MCP use it for every response that counts blocks (stats,
+/// loops, `--only blocks`, `--instances`, single layout or `--layout all`), PyO3 for its stats,
+/// and the script host (`cad.measure`, `doc.measure`) for `instances: true`, single layout or
+/// `layout: "all"`, so those entry points report the same variants for the same input.
 ///
 /// Each layout selects its placements with [`visit_measure_placements`]: the predicate
 /// `total_inserts`/`by_block` count with, or the `--instances` pager's own filter.
@@ -73,8 +75,8 @@ impl PlacementScope<'_> {
                     });
                 }
             })?;
-            // A truncated scene never expanded some placements, so the counts below are a
-            // lower bound: say so.
+            // A scene that left placements unexpanded (unresolved block, depth/cycle limit,
+            // MINSERT cap, entity budget) makes the counts below a lower bound: say so.
             for reason in reasons {
                 if !degraded_reasons.contains(&reason) {
                     degraded_reasons.push(reason);

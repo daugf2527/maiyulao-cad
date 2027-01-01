@@ -1444,7 +1444,7 @@ fn measure_all_layouts_in_process(
         let block = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
             .and_then(Value::as_str);
-        return crate::scene_ir::query_layouts_paged(
+        let page = crate::scene_ir::query_layouts_paged(
             path,
             &layout_names,
             auto_rotate,
@@ -1459,7 +1459,23 @@ fn measure_all_layouts_in_process(
             limit,
             |_| Ok(bbox),
         )
-        .map_err(crate::CadError::from);
+        .map_err(crate::CadError::from)?;
+        // Same placements as the rows of every layout, exactly as the CLI and MCP
+        // `measure --layout all --instances`.
+        let regions: Vec<(&str, Option<[f64; 4]>)> =
+            layout_names.iter().map(|name| (name.as_str(), bbox)).collect();
+        let native = crate::command_dispatch::PlacementScope {
+            layouts: &regions,
+            auto_rotate,
+            layers,
+            instances: true,
+            block,
+        }
+        .native_for(path)?;
+        let body = crate::response_envelope::TypedAgentEnvelope::append_only(&page, &native);
+        return serde_json::to_value(body).map_err(|e| {
+            crate::CadError::runtime(format!("Failed serializing measure instances: {e}"))
+        });
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
     let include_vertices = !opts

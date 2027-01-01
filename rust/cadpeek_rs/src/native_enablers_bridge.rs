@@ -294,9 +294,10 @@ pub struct MeasureNativeEnrichments {
     pub dynamic_bom_variants: Option<Vec<DynamicBomVariant>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlapping_block_duplicates_count: Option<usize>,
-    /// Placement-scoped callers only: why the measured scene stopped expanding placements
-    /// (MINSERT cap, block depth, entity budget). Present only then, when the variant counts
-    /// and the duplicate count are lower bounds.
+    /// Placement-scoped callers only: why the measured scene left host placements unexpanded
+    /// (unresolved block references, block depth or cycle limits, MINSERT cap, entity budget).
+    /// Present only then, when the variant counts and the duplicate count are lower bounds;
+    /// geometry, XREF and document reasons never appear here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_bom_degraded_reasons: Option<Vec<String>>,
 }
