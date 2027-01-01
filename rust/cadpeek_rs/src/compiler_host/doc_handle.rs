@@ -809,6 +809,9 @@ impl OpenDocHandle {
             .and_then(Value::as_str)
             .map(str::to_ascii_lowercase);
 
+        // One index for the whole listing: each unindexed lookup of an INSERT without an
+        // extension dictionary walked every object of the drawing.
+        let dynamic_blocks = cad_kernel::DynamicBlockIndex::default();
         let mut rows = Vec::new();
         for e in self.top_level_space_entities()? {
             let c = e.common();
@@ -839,7 +842,11 @@ impl OpenDocHandle {
                 let Some(ins) = ins_opt else {
                     continue;
                 };
-                let (effective, _) = crate::resolve_effective_block_name_rs(&self.cached.doc, ins);
+                let (effective, _) = crate::resolve_effective_block_name_in(
+                    &self.cached.doc,
+                    ins,
+                    Some(&dynamic_blocks),
+                );
                 if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
                     continue;
                 }

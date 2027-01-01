@@ -1748,7 +1748,9 @@ pub(super) struct SceneIrWalkSink<'a, 'b> {
     clip_depth: &'b std::cell::Cell<usize>,
     clips: Vec<ActiveClip>,
     root_block_path: Arc<[String]>,
-    dynamic_blocks: HashMap<usize, cad_kernel::DynamicBlockIndex>,
+    /// One index per drawing of the build (the host and each XREF), shared by every sink
+    /// of that build, by `source_document_id`.
+    dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
     insert_frames: Vec<ActiveInsertFrame>,
     cell_frames: Vec<ActiveCellFrame>,
     xref_stack: Vec<SavedXrefCtx<'a>>,
@@ -1762,6 +1764,7 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
         xref_by_id: &'b [Option<&'a PreparedSceneXref<'a>>],
         active_prep: &'b std::cell::Cell<usize>,
         clip_depth: &'b std::cell::Cell<usize>,
+        dynamic_blocks: &'b std::cell::RefCell<HashMap<usize, cad_kernel::DynamicBlockIndex>>,
         active_space_is_native: bool,
         suppress_viewport_entity: bool,
     ) -> Self {
@@ -1772,7 +1775,7 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             clip_depth,
             clips: Vec::new(),
             root_block_path: Arc::default(),
-            dynamic_blocks: HashMap::new(),
+            dynamic_blocks,
             insert_frames: Vec::new(),
             cell_frames: Vec::new(),
             xref_stack: Vec::new(),
@@ -1976,9 +1979,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
         };
         let handle = ins.common.handle.value();
         // Handles are local to each drawing, including when entering an XREF.
-        let index = self.dynamic_blocks.entry(self.ctx.source_document_id).or_default();
-        let (block_name, is_dynamic_block) =
-            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, Some(index));
+        let (block_name, is_dynamic_block) = {
+            let mut indexes = self.dynamic_blocks.borrow_mut();
+            let index = indexes.entry(self.ctx.source_document_id).or_default();
+            crate::text_decode::resolve_effective_block_name_in(visit.doc, ins, Some(index))
+        };
         let definition = Arc::new(InsertFields {
             handle,
             handle_hex: format!("{handle:X}"),

@@ -1469,6 +1469,10 @@ fn build_scene_with_diagnostics(
     };
     let active_prep = std::cell::Cell::new(0usize);
     let clip_depth = std::cell::Cell::new(0usize);
+    // One dynamic-block index per drawing for the whole build: every viewport and every
+    // paper-space run gets its own sink, and an index per sink walked every object of the
+    // drawing again for each of them.
+    let dynamic_blocks = std::cell::RefCell::new(std::collections::HashMap::new());
 
     if is_model {
         let mut walker =
@@ -1497,6 +1501,7 @@ fn build_scene_with_diagnostics(
             &xref_by_id,
             &active_prep,
             &clip_depth,
+            &dynamic_blocks,
             true,
             false,
         );
@@ -1669,6 +1674,7 @@ fn build_scene_with_diagnostics(
                                     &xref_by_id,
                                     &active_prep,
                                     &clip_depth,
+                                    &dynamic_blocks,
                                     false,
                                     false,
                                 );
@@ -1753,6 +1759,7 @@ fn build_scene_with_diagnostics(
                                 &xref_by_id,
                                 &active_prep,
                                 &clip_depth,
+                                &dynamic_blocks,
                                 false,
                                 false,
                             );
@@ -1825,6 +1832,7 @@ fn build_scene_with_diagnostics(
                 &xref_by_id,
                 &active_prep,
                 &clip_depth,
+                &dynamic_blocks,
                 true,
                 true,
             );

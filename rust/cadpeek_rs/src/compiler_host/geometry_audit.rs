@@ -295,6 +295,9 @@ pub(super) fn extract_inserts(
 ) -> Vec<Value> {
     let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
     let blk_pat = filter.block.map(str::to_ascii_lowercase);
+    // One index for every placement: each unindexed lookup of an INSERT without an
+    // extension dictionary walked every object of the drawing.
+    let dynamic_blocks = cad_kernel::DynamicBlockIndex::default();
 
     let mut out = Vec::new();
     for placement in placements {
@@ -313,7 +316,8 @@ pub(super) fn extract_inserts(
             continue;
         }
         if let Some(ref pat) = blk_pat {
-            let (effective, _) = crate::resolve_effective_block_name_rs(doc, ins);
+            let (effective, _) =
+                crate::resolve_effective_block_name_in(doc, ins, Some(&dynamic_blocks));
             if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
                 continue;
             }

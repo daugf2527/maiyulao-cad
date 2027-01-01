@@ -7,7 +7,7 @@ use acadrust::tables::BlockRecord;
 use acadrust::xdata::XDataValue;
 use acadrust::{CadDocument, Handle};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// Document-wide lookups for resolving every INSERT of one drawing.
 ///
@@ -18,6 +18,11 @@ use std::collections::{HashMap, HashSet};
 /// entity, so resolving all INSERTs grows with INSERTs times objects. The index
 /// answers both from tables gathered once, on first use.
 ///
+/// It also keeps what each INSERT of the document resolved to. A scene walk
+/// visits a nested INSERT once per placement of every block that holds it, so a
+/// drawing whose blocks are placed many times asks for the same few INSERTs over
+/// and over; each is resolved once.
+///
 /// It is filled from the document passed to the first call that needs it: use
 /// one index per document, and only while that document is unchanged.
 #[derive(Default)]
@@ -25,6 +30,8 @@ pub struct DynamicBlockIndex {
     owned: OnceCell<HashMap<Handle, Handle>>,
     records: OnceCell<HashMap<Handle, String>>,
     linked: RefCell<HashMap<Handle, Option<Handle>>>,
+    /// The dynamic definition each INSERT entity of the document resolved to.
+    inserts: RefCell<HashMap<Handle, Option<Handle>>>,
 }
 
 impl DynamicBlockIndex {
@@ -53,6 +60,36 @@ impl DynamicBlockIndex {
         let definition = block_record_definition(doc, block, Some(self));
         self.linked.borrow_mut().insert(block, definition);
         definition
+    }
+
+    /// [`resolve_uncached`] for `insert`, asked once per INSERT entity of `doc`.
+    ///
+    /// Only the document's own entity is remembered, found by its handle: a copy of
+    /// an INSERT (or one outside the document) may carry another name or links
+    /// under the same handle, so it is resolved afresh every time.
+    fn resolve<'a>(&self, doc: &'a CadDocument, insert: &Insert) -> Resolved<'a> {
+        let key = insert.common.handle;
+        let own = !key.is_null()
+            && doc
+                .get_entity(key)
+                .and_then(crate::expander::as_insert)
+                .is_some_and(|entity| std::ptr::eq(entity, insert));
+        if !own {
+            return resolve_uncached(doc, insert, Some(self));
+        }
+        let known = self.inserts.borrow().get(&key).copied();
+        if let Some(definition) = known {
+            return Resolved {
+                definition: definition.and_then(|h| record_by_handle(doc, h, Some(self))),
+                raw: resolve_insert_block(doc, insert),
+                raw_graph: None,
+            };
+        }
+        let resolved = resolve_uncached(doc, insert, Some(self));
+        self.inserts
+            .borrow_mut()
+            .insert(key, resolved.definition.map(|r| r.handle));
+        resolved
     }
 
     fn record<'a>(&self, doc: &'a CadDocument, handle: Handle) -> Option<&'a BlockRecord> {
@@ -210,6 +247,17 @@ fn resolve<'a>(
     insert: &Insert,
     index: Option<&DynamicBlockIndex>,
 ) -> Resolved<'a> {
+    match index {
+        Some(index) => index.resolve(doc, insert),
+        None => resolve_uncached(doc, insert, None),
+    }
+}
+
+fn resolve_uncached<'a>(
+    doc: &'a CadDocument,
+    insert: &Insert,
+    index: Option<&DynamicBlockIndex>,
+) -> Resolved<'a> {
     let raw_record = resolve_insert_block(doc, insert);
     let raw = raw_record.map(|r| r.handle);
     let native = doc.dynamic_definition_for_insert(insert.common.handle);
@@ -237,7 +285,7 @@ fn resolve<'a>(
         .xdictionary_handle
         .or_else(|| owner_extension_dictionary(doc, insert.common.handle, index));
     if let Some(root) = root {
-        if let Some(record) = representation(doc, root, index, 0, &mut HashSet::new()) {
+        if let Some(record) = representation(doc, root, index) {
             return found(record);
         }
     }
@@ -320,26 +368,217 @@ fn record_by_handle<'a>(
     (record.handle == handle && !record.name.trim().is_empty()).then_some(record)
 }
 
+/// The key, in an INSERT's extension dictionary, of its saved representation.
+const REPRESENTATION_KEY: &str = "AcDbBlockRepresentation";
+
+/// The block record an INSERT's saved representation names, read from `root`, the
+/// INSERT's extension dictionary: its `AcDbBlockRepresentation` entry is the
+/// representation data itself, or a dictionary holding it as a direct child (with
+/// the `AppDataCache` of parameter values beside it).
+///
+/// Each step must be owned by the one before it, and no other entry is followed:
+/// a dictionary reached by an unrelated key, a soft entry into a shared subgraph,
+/// or a chain nested deeper is never searched. The lookup reads at most the
+/// entries of one dictionary, however the INSERT's dictionaries are linked.
 fn representation<'a>(
     doc: &'a CadDocument,
-    handle: Handle,
+    root: Handle,
     index: Option<&DynamicBlockIndex>,
-    depth: usize,
-    visited: &mut HashSet<Handle>,
 ) -> Option<&'a BlockRecord> {
-    if depth > 8 || !visited.insert(handle) {
-        return None;
+    let entry = dictionary_entries(doc, root)?
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(REPRESENTATION_KEY))
+        .map(|(_, h)| *h)
+        .filter(|h| doc.object_owner(*h) == Some(root))?;
+    let block = represented_block(doc, entry).or_else(|| {
+        dictionary_entries(doc, entry)?
+            .iter()
+            .filter(|(_, child)| doc.object_owner(*child) == Some(entry))
+            .find_map(|(_, child)| represented_block(doc, *child))
+    })?;
+    record_by_handle(doc, block, index)
+}
+
+/// The entries of dictionary `handle`, or None when it is not a dictionary.
+fn dictionary_entries(doc: &CadDocument, handle: Handle) -> Option<&[(String, Handle)]> {
+    match doc.objects.get(&handle)? {
+        ObjectType::Dictionary(d) => Some(d.entries.as_slice()),
+        ObjectType::DictionaryWithDefault(d) => Some(d.entries.as_slice()),
+        _ => None,
     }
-    let entries = match doc.objects.get(&handle)? {
+}
+
+/// The block representation data object `handle` names, when it is one.
+fn represented_block(doc: &CadDocument, handle: Handle) -> Option<Handle> {
+    match doc.objects.get(&handle)? {
         ObjectType::DynamicBlock(DynamicBlockObject {
             data: DynamicBlockData::Representation(rep),
             ..
-        }) => return record_by_handle(doc, rep.block, index),
-        ObjectType::Dictionary(d) => &d.entries,
-        ObjectType::DictionaryWithDefault(d) => &d.entries,
-        _ => return None,
-    };
-    entries
-        .iter()
-        .find_map(|(_, h)| representation(doc, *h, index, depth + 1, visited))
+        }) => (!rep.block.is_null()).then_some(rep.block),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use acadrust::entities::EntityType;
+    use acadrust::objects::{BlockRepresentationData, Dictionary};
+    use acadrust::types::Vector3;
+
+    fn add_record(doc: &mut CadDocument, name: &str, anonymous: bool) -> Handle {
+        let mut record = BlockRecord::new(name);
+        record.handle = doc.allocate_handle();
+        record.flags.anonymous = anonymous;
+        let handle = record.handle;
+        doc.block_records.add(record).unwrap();
+        handle
+    }
+
+    fn put_dictionary(doc: &mut CadDocument, handle: Handle, owner: Handle, entries: &[(&str, Handle)]) {
+        let mut dict = Dictionary::new();
+        dict.handle = handle;
+        dict.owner = owner;
+        for (key, value) in entries {
+            dict.add_entry(*key, *value);
+        }
+        doc.objects.insert(handle, ObjectType::Dictionary(dict));
+    }
+
+    fn put_representation(doc: &mut CadDocument, handle: Handle, owner: Handle, block: Handle) {
+        doc.objects.insert(
+            handle,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle,
+                owner,
+                data: DynamicBlockData::Representation(BlockRepresentationData { flags: 0, block }),
+                ..Default::default()
+            }),
+        );
+    }
+
+    /// An INSERT of `*U1` whose extension dictionary is `xdict` (not yet filled).
+    fn add_insert(doc: &mut CadDocument, xdict: Handle) -> Handle {
+        let mut insert = Insert::new("*U1", Vector3::ZERO);
+        insert.common.xdictionary_handle = Some(xdict);
+        doc.add_entity(EntityType::Insert(insert)).unwrap()
+    }
+
+    fn insert_of(doc: &CadDocument, handle: Handle) -> &Insert {
+        doc.get_entity(handle).and_then(crate::expander::as_insert).unwrap()
+    }
+
+    fn definition_name(doc: &CadDocument, insert: &Insert, index: Option<&DynamicBlockIndex>) -> Option<String> {
+        resolve_dynamic_definition(doc, insert, index).map(|r| r.name.clone())
+    }
+
+    #[test]
+    fn representation_is_read_only_through_the_owned_representation_entry() {
+        // No `block_representations` and no tags: only the object tree can link `*U1`.
+        let mut doc = CadDocument::new();
+        let parent = add_record(&mut doc, "Parent", false);
+        add_record(&mut doc, "*U1", true);
+        let mut cases: Vec<(&str, Handle, bool)> = Vec::new();
+
+        // Positive: the entry is the representation itself.
+        let (xdict, rep) = (doc.allocate_handle(), doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[(REPRESENTATION_KEY, rep)]);
+        put_representation(&mut doc, rep, xdict, parent);
+        cases.push(("direct", insert, true));
+
+        // Positive: the entry is a dictionary holding it beside the parameter cache,
+        // under a key spelled in another case.
+        let [xdict, holder, cache, rep] = [(); 4].map(|()| doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[("acdbblockrepresentation", holder)]);
+        put_dictionary(&mut doc, holder, xdict, &[("AppDataCache", cache), ("AcDbRepData", rep)]);
+        put_dictionary(&mut doc, cache, holder, &[]);
+        put_representation(&mut doc, rep, holder, parent);
+        let shared_holder = holder;
+        cases.push(("one dictionary down", insert, true));
+
+        // Negative: a representation nested one dictionary deeper is not followed.
+        let [xdict, holder, inner, rep] = [(); 4].map(|()| doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[(REPRESENTATION_KEY, holder)]);
+        put_dictionary(&mut doc, holder, xdict, &[("Inner", inner)]);
+        put_dictionary(&mut doc, inner, holder, &[("AcDbRepData", rep)]);
+        put_representation(&mut doc, rep, inner, parent);
+        cases.push(("deeper chain", insert, false));
+
+        // Negative: a representation under an unrelated key, directly or one level down.
+        let [xdict, other, rep, nested] = [(); 4].map(|()| doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[("ACAD_XREC_ROUNDTRIP", rep), ("Other", other)]);
+        put_representation(&mut doc, rep, xdict, parent);
+        put_dictionary(&mut doc, other, xdict, &[("AcDbRepData", nested)]);
+        put_representation(&mut doc, nested, other, parent);
+        cases.push(("unrelated key", insert, false));
+
+        // Negative: the entry points into another INSERT's dictionaries (a shared
+        // subgraph), and a child the holder does not own is not read either.
+        let xdict = doc.allocate_handle();
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[(REPRESENTATION_KEY, shared_holder)]);
+        cases.push(("shared subgraph", insert, false));
+        let [xdict, holder, rep] = [(); 3].map(|()| doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[(REPRESENTATION_KEY, holder)]);
+        put_dictionary(&mut doc, holder, xdict, &[("AcDbRepData", rep)]);
+        put_representation(&mut doc, rep, shared_holder, parent);
+        cases.push(("child owned elsewhere", insert, false));
+
+        // Negative: a cycle back to the extension dictionary ends at the first step.
+        let [xdict, holder] = [(); 2].map(|()| doc.allocate_handle());
+        let insert = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, insert, &[(REPRESENTATION_KEY, holder)]);
+        put_dictionary(&mut doc, holder, xdict, &[("Loop", xdict), ("Self", holder)]);
+        cases.push(("cycle", insert, false));
+
+        let index = DynamicBlockIndex::default();
+        for (case, handle, linked) in cases {
+            let insert = insert_of(&doc, handle);
+            let expected = linked.then(|| "Parent".to_owned());
+            assert_eq!(definition_name(&doc, insert, None), expected, "{case}");
+            assert_eq!(definition_name(&doc, insert, Some(&index)), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn index_resolves_each_insert_entity_once() {
+        let mut doc = CadDocument::new();
+        let parent = add_record(&mut doc, "Parent", false);
+        add_record(&mut doc, "*U1", true);
+        let (xdict, rep) = (doc.allocate_handle(), doc.allocate_handle());
+        let linked = add_insert(&mut doc, xdict);
+        put_dictionary(&mut doc, xdict, linked, &[(REPRESENTATION_KEY, rep)]);
+        put_representation(&mut doc, rep, xdict, parent);
+
+        let index = DynamicBlockIndex::default();
+        let parent_name = Some("Parent".to_owned());
+        assert_eq!(definition_name(&doc, insert_of(&doc, linked), Some(&index)), parent_name);
+
+        // Cut the link after the index resolved the INSERT.
+        put_representation(&mut doc, rep, xdict, Handle::NULL);
+        let insert = insert_of(&doc, linked);
+
+        // Negative: without the index, or with a fresh one, the INSERT is static now.
+        assert_eq!(definition_name(&doc, insert, None), None);
+        assert_eq!(definition_name(&doc, insert, Some(&DynamicBlockIndex::default())), None);
+
+        // Positive: the index answers from its first resolution without looking again,
+        // and hands on the record and graph that definition gives.
+        assert_eq!(definition_name(&doc, insert, Some(&index)), parent_name);
+        let resolved = resolve_dynamic_insert(&doc, insert, Some(&index));
+        assert_eq!(resolved.record.map(|r| r.handle), Some(parent));
+        assert!(resolved.graph.is_none());
+
+        // Negative: a copy of the entity under the same handle is not the entity, so it
+        // is resolved afresh, and so is an INSERT outside the document.
+        let copy = insert.clone();
+        assert_eq!(definition_name(&doc, &copy, Some(&index)), None);
+        let loose = Insert::new("*U1", Vector3::ZERO);
+        assert_eq!(definition_name(&doc, &loose, Some(&index)), None);
+    }
 }
