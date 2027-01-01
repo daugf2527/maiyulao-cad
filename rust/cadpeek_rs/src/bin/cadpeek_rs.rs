@@ -762,7 +762,8 @@ struct QueryArgs {
     /// Inspect incoming and outgoing native links for an entity handle of Model or a sheet
     #[arg(long, conflicts_with = "suggest_links")]
     dependencies: Option<String>,
-    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols
+    /// Match-by-example template bbox (xmin,ymin,xmax,ymax) to find all similar exploded symbols.
+    /// Supports --layer but cannot be combined with --bbox, --norm or --type
     #[arg(long, allow_hyphen_values = true)]
     like_bbox: Option<String>,
     /// Minimum geometric similarity score in [0..1] for --like-bbox (default: 0.85)

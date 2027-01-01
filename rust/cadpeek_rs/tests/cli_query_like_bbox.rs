@@ -1,5 +1,5 @@
 #![cfg(feature = "cli")]
-//! Error codes and exit codes of `query --like-bbox` when the sample box holds no usable template.
+//! Error codes and exit codes of `query --like-bbox` for invalid templates and incompatible filters.
 use serde_json::Value;
 
 pub mod support;
@@ -11,8 +11,12 @@ const DRAWING: &str = concat!(
 );
 
 fn query(args: &[&str]) -> (Option<i32>, Value) {
+    query_file(DRAWING, args)
+}
+
+fn query_file(file: &str, args: &[&str]) -> (Option<i32>, Value) {
     let out = hermetic_cmd()
-        .args(["query", DRAWING, "--json"])
+        .args(["query", file, "--json"])
         .args(args)
         .output()
         .expect("spawn maiyulao-cad");
@@ -57,4 +61,45 @@ fn layer_filter_that_empties_the_template_is_a_usage_error() {
         "INVALID_ARGS",
         "InvalidArgs: EmptyTemplate: no vector segments or circles found inside sample_bbox [4840.0, 7690.0, 5160.0, 8010.0]",
     );
+}
+
+#[test]
+fn symbol_matching_rejects_entity_filters_without_dropping_layer_or_paging() {
+    use acadrust::{entities::Line, CadDocument, DxfWriter, EntityType};
+
+    let tmp = support::hermetic_tempdir();
+    let path = tmp.path().join("symbols.dxf");
+    let mut doc = CadDocument::new();
+    for x in [0.0, 40.0] {
+        let a = (x, 0.0);
+        let b = (x + 12.0, 0.0);
+        let c = (x + 12.0, 6.0);
+        let d = (x, 6.0);
+        for ((x0, y0), (x1, y1)) in [(a, b), (b, c), (c, d), (d, a), (a, c)] {
+            let line = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            doc.add_entity(EntityType::Line(line)).unwrap();
+        }
+    }
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    let run = |args: &[&str]| query_file(support::path_str(&path), args);
+    let sample = "--like-bbox=-1,-1,13,7";
+    let (exit, page) = run(&[sample, "--layer=0", "--offset=1", "--limit=1"]);
+    assert_eq!(exit, Some(0), "{page}");
+    assert_eq!(page["total_matches"], 2);
+    assert_eq!(page["returned"], 1);
+    assert_eq!(page["matches"][0]["index"], 2);
+
+    for filter in [
+        "--bbox=900,900,910,910",
+        "--norm=0.45,0,0.55,1",
+        "--type=TEXT",
+    ] {
+        let (exit, rows) = run(&[filter]);
+        assert_eq!(exit, Some(0), "{filter}: {rows}");
+        assert_eq!(rows["total"], 0, "{filter}: {rows}");
+        let (exit, error) = run(&[sample, filter]);
+        assert_eq!(exit, Some(2), "{filter}: {error}");
+        assert_eq!(error["error_code"], "INVALID_ARGS");
+        assert!(error["message"].as_str().unwrap().contains("like_bbox"));
+    }
 }
