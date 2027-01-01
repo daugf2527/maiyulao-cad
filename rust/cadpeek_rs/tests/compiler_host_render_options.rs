@@ -93,6 +93,7 @@ return {{
   by_path: cad.render("plan.dxf", "item.png", {{ source: "{source}" }}).entity.source_ref,
   by_doc: cad.open("plan.dxf").render("doc_item.png", {{ source: "{source}" }}).entity.layer,
   with_grid: attempt({{ source: "{source}", grid: true }}),
+  with_size: attempt({{ source: "{source}", max_kb: 50 }}),
   not_a_ref: attempt({{ source: 7 }}),
 }};
 "#
@@ -101,7 +102,8 @@ return {{
     assert_eq!(got["by_path"], source);
     assert_eq!(got["by_doc"], "WALL");
     assert_eq!(bytes(ws.path(), "item.png"), bytes(ws.path(), "doc_item.png"));
-    for refused in ["with_grid", "not_a_ref"] {
+    assert!(got["with_size"].as_str().is_some_and(|m| m.contains("max_kb")), "{got}");
+    for refused in ["with_grid", "with_size", "not_a_ref"] {
         assert!(
             got[refused].as_str().is_some_and(|m| m.contains("source")),
             "{refused}: {got}"
@@ -126,16 +128,27 @@ return {
   grid: attempt("grid.svg", { grid: true }),
   max_kb: attempt("size.svg", { max_kb: 100 }),
   pdf: attempt("size.pdf", { max_kb: 50 }),
-  off: attempt("off.png", { plot: false, tiles: null, grid: false, max_kb: 1 }),
+  png: attempt("size.PNG", { max_kb: 100 }),
+  text: attempt("text.jpg", { max_kb: "50" }),
+  negative: attempt("negative.jpg", { max_kb: -1 }),
+  off: attempt("off.jpg", { plot: false, tiles: null, grid: false, max_kb: 1 }),
+  unset: attempt("unset.png", { max_kb: null }),
 };
 "#,
     );
     for name in ["plot", "ctb", "labels_json", "grid", "max_kb"] {
         assert!(got[name].as_str().is_some_and(|m| m.contains(name)), "{name}: {got}");
     }
-    assert!(got["pdf"].as_str().is_some_and(|m| m.contains("max_kb")), "{got}");
+    for name in ["pdf", "png", "text", "negative"] {
+        assert!(got[name].as_str().is_some_and(|m| m.contains("max_kb")), "{name}: {got}");
+    }
     assert_eq!(got["off"], "rendered");
-    for name in ["plot.pdf", "ctb.png", "labels.png", "grid.svg", "size.svg", "size.pdf"] {
+    assert_eq!(got["unset"], "rendered");
+    assert!(bytes(ws.path(), "off.jpg").starts_with(&[0xFF, 0xD8]), "max_kb output is JPEG");
+    for name in [
+        "plot.pdf", "ctb.png", "labels.png", "grid.svg", "size.svg", "size.pdf", "size.PNG",
+        "text.jpg", "negative.jpg",
+    ] {
         assert!(!ws.path().join(name).exists(), "{name} was written");
     }
 }

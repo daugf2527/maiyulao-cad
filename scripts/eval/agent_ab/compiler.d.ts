@@ -704,7 +704,7 @@ declare namespace cad {
   /** Health findings live under `health.finding_count` / `health.findings` and `dim_anomalies_total` (not top-level `finding_count`). */
   function audit(fileOrProjectDir: string, opts?: Opts): Result;
   function diff(a: string, b: string, opts?: Opts): Result;
-  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb, grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
+  /** Options: layout, no_rotate, theme, bbox, norm, layer, max_px, max_kb (.jpg output only), grid. `source` (a lineage ID or source_ref) draws that item alone into a PNG. */
   function render(path: string, out: string, opts?: Opts): Result;
   function create(spec: object, out: string, opts?: Opts): Result;
   /** Materialize one vector PDF page into AC1027 Model space. Scans require allowPartialHybrid.

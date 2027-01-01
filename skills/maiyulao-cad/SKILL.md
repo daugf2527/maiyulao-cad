@@ -169,7 +169,7 @@ See `examples/apartment.js` and `examples/flange-sketch-ir.js` for complete runn
 | 1 | `maiyulao-cad inspect <path>` | **See overview** | File/dir/`.dst` metadata, title block, tables, frames, design notes (`--fields`, `--max-texts`, `--budget-tokens`, `--layout`, `--include-occluded`, `--allow-external-xrefs`, `--context`, `--save-context`). |
 | 2 | `maiyulao-cad query <path>` | **Find targets** | `--text "<pat>" [--regex]`, `--instances [--block]`, `--like-bbox`, `--with-axes`, `--dependencies <handle>`, `--include-occluded`. |
 | 3 | `maiyulao-cad measure <file>` | **Calculate quantities** | BOM counts + per-layer lengths/closed areas (`--csv-dir`), `--loops [--min-area] [--gap-tol]`, `--include-occluded`, `--instances`. |
-| 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | `.jpg/.png` (`--grid`, `--max-px`, `--max-kb`), searchable OCG `.pdf` (`--layout all`), `.svg`, `--split-frames`, `--tiles` (`--gcp`, `--format geojson`). |
+| 4 | `maiyulao-cad render <file> -o <out>` | **Produce visuals / splits** | `.jpg/.png` (`--grid`, `--max-px`; `--max-kb` is JPEG-only), searchable OCG `.pdf` (`--layout all`), `.svg`, `--split-frames`, `--tiles` (`--gcp`, `--format geojson`). |
 | 5 | `maiyulao-cad audit <file>` | **Inspect quality & semantics** | `0-100` health score, dimension tamper checks, `--spec`, `--standards <.dws|.dwt|.toml>`, `--domain aec|mcad`, `--with-axes`. |
 | 6 | `maiyulao-cad diff <old> <new>` | **Compare revisions** | 3-tier diff with `--auto-align` (RANSAC + Umeyama), `--with-axes`, `-o redline.jpg|redline.pdf`. |
 | 7 | `maiyulao-cad annotate <file> -o <out>` | **Markup / CLI JSON create & edit** | Review notes/clouds, or legacy file-based `--create plan.json` / `--edit ops.json`. |

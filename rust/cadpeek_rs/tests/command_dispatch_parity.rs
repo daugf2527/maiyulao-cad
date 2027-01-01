@@ -198,11 +198,41 @@ fn request_validators_enforce_all_route_and_flag_boundaries() {
         }
     );
 
+    // `max_kb` is kept only where JPEG files are written (#1643); an explicit value equal to the
+    // default still counts as explicit.
     let mut capped = base_render.clone();
     capped.max_kb = Some(DEFAULT_RENDER_MAX_KB);
     assert_eq!(capped.validate_and_route().unwrap(), RenderRoute::Raster);
-    capped.format = Some("svg");
-    assert_eq!(capped.validate_and_route().unwrap_err().code(), CadErrorCode::InvalidArgs);
+    for (out, format) in [("out", None), ("out.JPEG", None), ("out.png", Some("jpg"))] {
+        let jpeg = RenderRequest { out, format, ..capped.clone() };
+        assert_eq!(jpeg.validate_and_route().unwrap(), RenderRoute::Raster, "{out} {format:?}");
+    }
+    for format in [None, Some("pdf")] {
+        let split = RenderRequest { split_frames: true, out: "./frames_out", format, ..capped.clone() };
+        assert!(
+            matches!(split.validate_and_route(), Ok(RenderRoute::SplitFrames { .. })),
+            "split frames {format:?} write per-frame JPGs"
+        );
+    }
+    let refused = [
+        RenderRequest { format: Some("svg"), ..capped.clone() },
+        RenderRequest { out: "out.pdf", ..capped.clone() },
+        RenderRequest { out: "out.PNG", ..capped.clone() },
+        RenderRequest { format: Some("png"), ..capped.clone() },
+        RenderRequest { split_frames: true, out: "./frames_out", format: Some("png"), ..capped.clone() },
+        RenderRequest { tiles: true, out: "./tiles", format: Some("jpg"), ..capped.clone() },
+        RenderRequest { preview: true, ..capped.clone() },
+        RenderRequest { source: Some("1A.deadbeef"), ..capped.clone() },
+        RenderRequest { export_cad_dir: Some("./cad_out"), out: "./frames_out", ..capped.clone() },
+        RenderRequest { export_cad_dir: Some("./cad_out"), out: "frames.pdf", ..capped.clone() },
+    ];
+    for req in refused {
+        let err = req.validate_and_route().expect_err("max_kb is unused on this route");
+        assert_eq!(err.code(), CadErrorCode::InvalidArgs, "{req:?}");
+        assert!(String::from(err).contains("max_kb only applies to JPEG"), "{req:?}");
+        let implicit = RenderRequest { max_kb: None, ..req };
+        assert!(implicit.validate_and_route().is_ok(), "{implicit:?}");
+    }
 
     // 3. Sub-request validators fail closed
     let bad_pdf = PdfRenderRequest {
@@ -508,11 +538,22 @@ fn refuses_unused_route_options() {
     let file = input.to_str().unwrap();
     let pdf = tmp.path().join("sheet.PDF");
     let svg = tmp.path().join("sheet.svg");
+    let png = tmp.path().join("sheet.png");
+    let jpg = tmp.path().join("sheet.jpg");
     let dir = tmp.path().join("sheets");
+    let tiles = tmp.path().join("tiles");
+    let cad = tmp.path().join("cad");
+    let (png_s, jpg_s, dir_s) = (png.to_str().unwrap(), jpg.to_str().unwrap(), dir.to_str().unwrap());
     for args in [
         vec!["render", file, "-o", pdf.to_str().unwrap(), "--max-kb", "100", "--json"],
         vec!["render", file, "-o", svg.to_str().unwrap(), "--max-kb", "50", "--json"],
-        vec!["render", file, "-o", dir.to_str().unwrap(), "--split-frames", "--format", "pdf", "--max-kb", "0", "--json"],
+        vec!["render", file, "-o", png_s, "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", jpg_s, "--format", "png", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", dir_s, "--split-frames", "--format", "png", "--max-kb", "0", "--json"],
+        vec!["render", file, "-o", tiles.to_str().unwrap(), "--tiles", "--format", "jpg", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", png_s, "--preview", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", png_s, "--source", "1A.deadbeef", "--max-kb", "50", "--json"],
+        vec!["render", file, "-o", dir_s, "--export-cad-dir", cad.to_str().unwrap(), "--max-kb", "50", "--json"],
         vec!["query", file, "--instances", "--include-points", "--json"],
         vec!["query", file, "--type", "INSERT", "--include-points", "--json"],
         vec!["query", file, "--group-by", " Block_Name ", "--include-points", "--json"],
@@ -521,8 +562,14 @@ fn refuses_unused_route_options() {
         assert_eq!(code, 2, "{args:?}: {body}");
         assert_eq!(body["error_code"], "INVALID_ARGS", "{args:?}: {body}");
     }
-    assert!(!pdf.exists() && !svg.exists() && !dir.exists());
+    for path in [&pdf, &svg, &png, &jpg, &dir, &tiles, &cad] {
+        assert!(!path.exists(), "{path:?} was written");
+    }
     assert_eq!(run_cli_json(&["render", file, "-o", svg.to_str().unwrap(), "--json"]).0, 0);
+    assert_eq!(run_cli_json(&["render", file, "-o", png_s, "--json"]).0, 0);
+    let (code, body) = run_cli_json(&["render", file, "-o", jpg_s, "--max-kb", "1", "--json"]);
+    assert_eq!(code, 0, "{body}");
+    assert!(std::fs::read(&jpg).unwrap().starts_with(&[0xFF, 0xD8]), "max_kb output is JPEG");
     assert_eq!(run_cli_json(&["query", file, "--include-points", "--json"]).0, 0);
     let (code, counts) = run_cli_json(&["query", file, "--group-by", " Block_Name ", "--json"]);
     assert_eq!(code, 0, "{counts}");

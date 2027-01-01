@@ -65,7 +65,7 @@ const PROMPTS: [Prompt; 6] = [
                 text: "Only if you must see geometry, render a bounded region to a new image file.",
                 call: Some((
                     "cad_eval",
-                    r#"{"code":"return cad.render(\"<file>\", \"preview.png\", { max_px: 1200, max_kb: 100 });"}"#,
+                    r#"{"code":"return cad.render(\"<file>\", \"preview.jpg\", { max_px: 1200, max_kb: 100 });"}"#,
                 )),
             },
             Step {

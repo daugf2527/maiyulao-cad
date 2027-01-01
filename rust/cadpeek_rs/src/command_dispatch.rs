@@ -2121,14 +2121,28 @@ fn refuse_unconsumed_overlays(
     Ok(())
 }
 
-/// Vector writers cannot honor a JPEG size target. Scripts and the CLI share this error.
-pub(crate) fn refuse_vector_max_kb(specified: bool) -> Result<(), CadError> {
-    if specified {
-        return Err(CadError::invalid_args(
-            "max_kb does not apply to PDF or SVG output; omit it or render a JPEG",
-        ));
+/// Only the JPEG encoder (`render::encode_pixmap`) reads `max_kb`. PNG is written lossless, and
+/// the PDF/SVG writers, the tile pyramid, the embedded DWG preview, source highlights (PNG) and
+/// CAD-only exports never see it. `output` names the non-JPEG output of the request, or is `None`
+/// when JPEG files are written. An explicit limit on any other output is refused instead of being
+/// dropped (#1341, #1643). Scripts and the CLI share this rule and message.
+pub(crate) fn refuse_unused_max_kb(specified: bool, output: Option<&str>) -> Result<(), CadError> {
+    match output {
+        Some(output) if specified => Err(CadError::invalid_args(format!(
+            "max_kb only applies to JPEG output; {output} does not use it, so omit max_kb or render a .jpg"
+        ))),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+/// Whether a single raster render writes PNG bytes: the extension of the path
+/// `render::resolve_raster_out_path` returns decides, exactly as `encode_pixmap` does
+/// (`.jpg`, `.jpeg` and extensionless paths are JPEG).
+pub(crate) fn raster_out_is_png(out: &str, format: Option<&str>) -> bool {
+    crate::render::resolve_raster_out_path(out, format)
+        .ok()
+        .and_then(|p| Path::new(&p).extension().map(|e| e.eq_ignore_ascii_case("png")))
+        .unwrap_or(false)
 }
 
 impl<'a> RenderRequest<'a> {
@@ -2137,12 +2151,22 @@ impl<'a> RenderRequest<'a> {
     /// An option the resolved route would drop is refused rather than ignored (#1341).
     pub fn validate_and_route(&self) -> Result<RenderRoute, CadError> {
         let route = self.resolve_route()?;
-        if matches!(route, RenderRoute::Pdf | RenderRoute::Svg
-            | RenderRoute::SplitFrames { format: SplitFramesFormat::Pdf })
-            || (route == RenderRoute::ExportCad && self.export_cad_writes_pdf())
-        {
-            refuse_vector_max_kb(self.max_kb.is_some())?;
-        }
+        // Every split-frame plan writes one JPG per frame unless `--format png`; `--format pdf`
+        // adds the PDFs next to those JPGs. `export_cad_dir` without `--split-frames` writes no
+        // raster at all, whether or not it also writes a combined PDF.
+        let non_jpeg_output = match route {
+            RenderRoute::Raster if raster_out_is_png(self.out, self.format) => Some(".png output"),
+            RenderRoute::Raster
+            | RenderRoute::SplitFrames { format: SplitFramesFormat::Jpg | SplitFramesFormat::Pdf } => None,
+            RenderRoute::SplitFrames { format: SplitFramesFormat::Png } => Some("split_frames --format png"),
+            RenderRoute::Pdf => Some(".pdf output"),
+            RenderRoute::Svg => Some(".svg output"),
+            RenderRoute::Tiles => Some("tiles"),
+            RenderRoute::Preview => Some("preview"),
+            RenderRoute::Source => Some("source"),
+            RenderRoute::ExportCad => Some("export_cad_dir"),
+        };
+        refuse_unused_max_kb(self.max_kb.is_some(), non_jpeg_output)?;
         refuse_unconsumed_overlays(
             route,
             self.labels_json,

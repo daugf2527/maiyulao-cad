@@ -555,7 +555,8 @@ struct RenderArgs {
     /// Max output edge in pixels (8..4096)
     #[arg(long, default_value_t = 1200)]
     max_px: u32,
-    /// Target max JPEG size in KB (default 100). Omit for PDF or SVG.
+    /// Target max JPEG size in KB (default 100; 0 = no cap). JPEG output only (.jpg, or
+    /// --split-frames as jpg/pdf); refused for .png/.pdf/.svg, --tiles, --preview, --source.
     #[arg(long)]
     max_kb: Option<usize>,
     /// Overlay CAD world coordinate ruler grid (.jpg/.png/.pdf and --split-frames, incl. combined frame PDFs; not .svg, --tiles, or --export-cad-dir without a .pdf output)
