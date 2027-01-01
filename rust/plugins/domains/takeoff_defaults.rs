@@ -324,6 +324,11 @@ pub fn read_opening_name(name: &str) -> Option<(OpeningNameKind, &'static str)> 
                 "OPENING" | "OPENINGS" | "SHUTTER" => Some(OpeningNameKind::Generic),
                 _ if tok.starts_with("DOOR") => Some(OpeningNameKind::Door),
                 _ if tok.starts_with("WINDOW") => Some(OpeningNameKind::Window),
+                // TArch door/window library blocks (`$DorLib2D$00000001`, `$WinLib2D$…`):
+                // exported TArch doors sit on the `WINDOW` layer, so the block name has to
+                // say door before the layer is read (#1359 review).
+                _ if tok.starts_with("DORLIB") => Some(OpeningNameKind::Door),
+                _ if tok.starts_with("WINLIB") => Some(OpeningNameKind::Window),
                 _ if tok.starts_with("OPENING") => Some(OpeningNameKind::Generic),
                 _ => None,
             };
@@ -358,6 +363,10 @@ pub struct InsertOpeningReading {
     /// Door or window when a name says which: the block name first, the insert layer only
     /// when every block name is generic. `Generic` when no name says which.
     pub kind: Option<OpeningNameKind>,
+    /// `kind` came from the insert layer, not a block name. A layer reading is weak: TArch
+    /// puts doors on its `WINDOW` layer too, so a layer-only window must not veto door
+    /// evidence (#1359 review).
+    pub kind_from_layer: bool,
     /// The one telemetry hit this insert still owes: the block-name rule that made it an
     /// opening, `None` when the entity role already decided (and counted) it.
     pub rule: Option<&'static str>,
@@ -381,18 +390,17 @@ pub fn read_insert_opening(
     };
     let is_opening = role_is_opening || rule.is_some();
     if !is_opening {
-        return InsertOpeningReading { is_opening, kind: None, rule };
+        return InsertOpeningReading { is_opening, kind: None, kind_from_layer: false, rule };
     }
     // The effective (canonical) name speaks first, then the raw name, then the insert layer.
     let eff = if canonical_block.is_some() { canon } else { raw };
     let says = |r: Option<(OpeningNameKind, &'static str)>| {
         r.map(|(k, _)| k).filter(|k| *k != OpeningNameKind::Generic)
     };
-    let kind = says(eff)
-        .or_else(|| says(raw))
-        .or_else(|| says(read_opening_name(layer)))
-        .unwrap_or(OpeningNameKind::Generic);
-    InsertOpeningReading { is_opening, kind: Some(kind), rule }
+    let by_name = says(eff).or_else(|| says(raw));
+    let by_layer = if by_name.is_none() { says(read_opening_name(layer)) } else { None };
+    let kind = by_name.or(by_layer).unwrap_or(OpeningNameKind::Generic);
+    InsertOpeningReading { is_opening, kind: Some(kind), kind_from_layer: by_layer.is_some(), rule }
 }
 
 /// Door/window schedule codes (`M0921`, `C1515`, `FM1021`, `LM2430`, `TC1518`).
@@ -646,6 +654,9 @@ block_regex = "^TUR_.*"
             ("DOOR_WINDOW", Some(Generic)),
             ("OPENING", Some(Generic)),
             ("DOOR_OPENING", Some(Door)),
+            ("$DorLib2D$00000001", Some(Door)),
+            ("$WinLib2D$00000003", Some(Window)),
+            ("$DorLib2D$_WINDOW", Some(Generic)),
             ("APARTMENT_PLAN", None),
             ("MC12", None),
             ("C", None),
@@ -673,7 +684,14 @@ block_regex = "^TUR_.*"
     #[test]
     fn insert_opening_reading_owes_at_most_one_hit() {
         use OpeningNameKind::{Door, Generic, Window};
-        let reading = |is_opening, kind, rule| InsertOpeningReading { is_opening, kind, rule };
+        let reading =
+            |is_opening, kind, rule| InsertOpeningReading { is_opening, kind, kind_from_layer: false, rule };
+        let by_layer = |kind| InsertOpeningReading {
+            is_opening: true,
+            kind: Some(kind),
+            kind_from_layer: true,
+            rule: None,
+        };
         let code = Some("takeoff_defaults.opening_name_code");
         let en = Some("takeoff_defaults.opening_name_en");
 
@@ -704,9 +722,17 @@ block_regex = "^TUR_.*"
             read_insert_opening(true, "M0921", Some("TC1518"), "0"),
             reading(true, Some(Window), None)
         );
+        assert_eq!(read_insert_opening(true, "OPENING", None, "A-WINDOW"), by_layer(Window));
+        assert_eq!(read_insert_opening(true, "OPENING", None, "A-DOOR"), by_layer(Door));
+        // A TArch door block on TArch's `WINDOW` layer is a door by its name, not a window by
+        // its layer (#1359 review); a TArch window block stays a window on any layer.
         assert_eq!(
-            read_insert_opening(true, "OPENING", None, "A-WINDOW"),
-            reading(true, Some(Window), None)
+            read_insert_opening(true, "$DorLib2D$00000001", None, "WINDOW"),
+            reading(true, Some(Door), None)
+        );
+        assert_eq!(
+            read_insert_opening(false, "$WinLib2D$00000002", None, "0"),
+            reading(true, Some(Window), en)
         );
         assert_eq!(
             read_insert_opening(true, "门窗", None, "OPENING"),

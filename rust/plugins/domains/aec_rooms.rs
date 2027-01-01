@@ -1164,22 +1164,24 @@ struct TarchIngestSink<'a> {
     sheet_table_bboxes: &'a mut Vec<[f64; 4]>,
     /// Extents of TArch window openings, for door-opening pruning (#1342, #1359 review).
     window_spans: &'a mut Vec<[f64; 4]>,
+    /// Layers (lowercase) that carry a TArch door.
+    door_layers: &'a mut HashSet<String>,
 }
 
-/// A TArch opening is a window when its class says so (`TCH_WINDOW`, corner windows), or when
-/// the class is generic (`TCH_OPENING`) and its schedule code says so (`C1515`, `TC1518`). The
-/// layer is never read: TArch puts doors on `WINDOW` layers too. The code is re-read without a
-/// telemetry hit, since it makes no opening decision here.
-fn tarch_opening_is_window(te: &TarchDecodedEntity) -> bool {
+/// A TArch opening is a window (door) when its class says so (`TCH_WINDOW`, corner windows), or
+/// when the class is generic (`TCH_OPENING`) and its schedule code says so (`C1515`, `M1021`).
+/// The layer is never read: TArch puts doors on `WINDOW` layers too. The code is re-read without
+/// a telemetry hit, since it makes no opening decision here.
+fn tarch_opening_kind(te: &TarchDecodedEntity) -> OpeningNameKind {
     let class = te.dxf_class.to_ascii_uppercase();
     match (class.contains("WINDOW"), class.contains("DOOR")) {
-        (true, false) => true,
-        (false, true) => false,
+        (true, false) => OpeningNameKind::Window,
+        (false, true) => OpeningNameKind::Door,
         _ => te
             .label
             .as_deref()
             .and_then(read_opening_name)
-            .is_some_and(|(k, _)| k == OpeningNameKind::Window),
+            .map_or(OpeningNameKind::Generic, |(k, _)| k),
     }
 }
 
@@ -1384,8 +1386,12 @@ fn collect_tarch_entities(
                         (p, [p[0] - hw, p[1] - hw, p[0] + hw, p[1] + hw], None)
                     }
                 };
-                if tarch_opening_is_window(te) {
-                    sink.window_spans.push(bbox);
+                match tarch_opening_kind(te) {
+                    OpeningNameKind::Window => sink.window_spans.push(bbox),
+                    OpeningNameKind::Door => {
+                        sink.door_layers.insert(te.layer.to_ascii_lowercase());
+                    }
+                    OpeningNameKind::Generic => {}
                 }
                 sink.opening_hints.push(OpeningHint {
                     bbox,
@@ -2193,6 +2199,39 @@ struct InsertIndex {
     window: HashSet<Arc<[String]>>,
     /// Extents of the window inserts.
     window_spans: Vec<[f64; 4]>,
+    /// Opening inserts that only their layer calls a window, by insert path (#1359 review).
+    layer_window: HashMap<Arc<[String]>, usize>,
+    /// Window readings that rest on a layer name alone: layer-only window inserts and, once the
+    /// entity walk adds them, loose frames on window layers.
+    layer_windows: Vec<LayerWindowSpan>,
+    /// Layers (lowercase) that carry a door: door-named inserts here, door swing arcs and
+    /// TArch doors later.
+    door_layers: HashSet<String>,
+}
+
+/// A window reading that rests on a layer name alone (#1359 review). TArch draws doors on its
+/// `WINDOW` layer too, so such a reading counts only while no door is drawn on that layer.
+struct LayerWindowSpan {
+    bbox: [f64; 4],
+    /// Lowercase layer name.
+    layer: String,
+}
+
+/// Window spans plus the layer-only window readings whose layer carries no door. A layer with
+/// a door on it is a shared door/window layer (TArch's `WINDOW`), and saying which of its
+/// openings are windows is left to names and swing arcs.
+fn settle_layer_windows(
+    mut window_spans: Vec<[f64; 4]>,
+    layer_windows: Vec<LayerWindowSpan>,
+    door_layers: &HashSet<String>,
+) -> Vec<[f64; 4]> {
+    window_spans.extend(
+        layer_windows
+            .into_iter()
+            .filter(|w| w.bbox.iter().all(|v| v.is_finite()) && !door_layers.contains(&w.layer))
+            .map(|w| w.bbox),
+    );
+    window_spans
 }
 
 /// Index block instances from `NormalizedScene`, and push an opening hint for each opening
@@ -2267,16 +2306,33 @@ fn index_block_inserts(
         }
         if reading.is_opening {
             idx.opening.insert(Arc::clone(&bi.insert_handle_path));
+            let has_extent = bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0;
             // The block name says door or window; the insert layer decides only a generic name.
-            if reading.kind == Some(OpeningNameKind::Window) {
-                idx.window.insert(Arc::clone(&bi.insert_handle_path));
-                // Kept before the `on_layer` check on purpose: a window insert off the
-                // `--layers` selection still marks its hole as a window, so a selected wall
-                // layer never reports that hole as a door. Loose window frames have no such
-                // reach, since only selected layers are read at all (#1359 review).
-                if bi.bbox.iter().all(|v| v.is_finite()) && max_side > 0.0 {
-                    idx.window_spans.push(bi.bbox);
+            // Both are read before the `on_layer` check on purpose: a window insert off the
+            // `--layers` selection still marks its hole as a window, so a selected wall layer
+            // never reports that hole as a door. Loose window frames have no such reach, since
+            // only selected layers are read at all (#1359 review).
+            match (reading.kind, reading.kind_from_layer) {
+                (Some(OpeningNameKind::Window), false) => {
+                    idx.window.insert(Arc::clone(&bi.insert_handle_path));
+                    if has_extent {
+                        idx.window_spans.push(bi.bbox);
+                    }
                 }
+                // Only the layer says window: not a window block, so its swing arc stays a
+                // door's, and its extent waits on whether the layer also carries a door.
+                (Some(OpeningNameKind::Window), true) => {
+                    idx.layer_window
+                        .insert(Arc::clone(&bi.insert_handle_path), idx.layer_windows.len());
+                    idx.layer_windows.push(LayerWindowSpan {
+                        bbox: if has_extent { bi.bbox } else { [f64::NAN; 4] },
+                        layer: bi.layer.to_ascii_lowercase(),
+                    });
+                }
+                (Some(OpeningNameKind::Door), false) => {
+                    idx.door_layers.insert(bi.layer.to_ascii_lowercase());
+                }
+                _ => {}
             }
             let on_layer =
                 selected.is_empty() || selected.contains(&bi.layer.to_ascii_lowercase());
@@ -2342,6 +2398,9 @@ fn extract_rooms_on_layers_with_budget(
         opening: opening_insert_paths,
         window: window_insert_paths,
         mut window_spans,
+        layer_window: layer_window_inserts,
+        mut layer_windows,
+        mut door_layers,
     } = index_block_inserts(scene_ref, ctx, part, mm_to_unit, g_min, g_max, &mut opening_hints);
 
     // Precompute non-zero axis layers from geometric `AxisGrid` (Tier 3 pure geometry)
@@ -2393,6 +2452,13 @@ fn extract_rooms_on_layers_with_budget(
             || path_kind == Some(OpeningNameKind::Window);
         let in_small_repeated_block =
             has_path_prefix(&e.insert_handle_path, &fixture_insert_paths);
+        // The layer-only window insert this entity sits in, if any (#1359 review).
+        let layer_window_insert = if in_opening_insert && !layer_window_inserts.is_empty() {
+            (1..=e.insert_handle_path.len())
+                .find_map(|len| layer_window_inserts.get(&e.insert_handle_path[..len]).copied())
+        } else {
+            None
+        };
         let role = classify_entity_role(
             pack,
             &e.layer,
@@ -2467,7 +2533,16 @@ fn extract_rooms_on_layers_with_budget(
                     EntityRole::AxisGridline | EntityRole::NonWall | EntityRole::ColumnObstacle
                 )
             {
+                let before = door_arcs.len();
                 door_arcs.extend(door_arc_from_entity(e, g_min, g_max));
+                // A swing arc puts a door on its layer and on the layer of the opening insert
+                // it is drawn in, so neither layer reads as a window layer (#1359 review).
+                if door_arcs.len() > before {
+                    door_layers.insert(e.layer.to_ascii_lowercase());
+                    if let Some(k) = layer_window_insert {
+                        door_layers.insert(layer_windows[k].layer.clone());
+                    }
+                }
             }
             continue;
         }
@@ -2501,8 +2576,9 @@ fn extract_rooms_on_layers_with_budget(
         let is_wall_ly = role == EntityRole::ExplicitWall;
         let is_col = role == EntityRole::ColumnObstacle;
         let is_open_ly = role == EntityRole::OpeningHint;
-        // An exploded window frame on a window layer marks its hole as a window (#1342). The
-        // role above already counted this layer's hit, so re-read it without counting.
+        // An exploded window frame on a window layer marks its hole as a window (#1342), unless
+        // that layer also carries a door (`settle_layer_windows`). The role above already
+        // counted this layer's hit, so re-read it without counting.
         let loose_window_frame = is_open_ly
             && !in_opening_block
             && read_opening_name(&e.layer).map(|(k, _)| k) == Some(OpeningNameKind::Window);
@@ -2535,7 +2611,10 @@ fn extract_rooms_on_layers_with_budget(
                         span: Some(seg_len),
                     });
                     if loose_window_frame {
-                        window_spans.push([a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])]);
+                        layer_windows.push(LayerWindowSpan {
+                            bbox: [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])],
+                            layer: e.layer.to_ascii_lowercase(),
+                        });
                     }
                 }
                 continue;
@@ -2620,7 +2699,7 @@ fn extract_rooms_on_layers_with_budget(
                     span: Some(max_d),
                 });
                 if loose_window_frame {
-                    window_spans.push(bb);
+                    layer_windows.push(LayerWindowSpan { bbox: bb, layer: e.layer.to_ascii_lowercase() });
                 }
             }
             continue;
@@ -2702,9 +2781,11 @@ fn extract_rooms_on_layers_with_budget(
             tarch_spaces: &mut tarch_spaces,
             sheet_table_bboxes: &mut sheet_table_bboxes,
             window_spans: &mut window_spans,
+            door_layers: &mut door_layers,
         },
     );
     }
+    let window_spans = settle_layer_windows(window_spans, layer_windows, &door_layers);
     if !sheet_table_bboxes.is_empty() {
         room_texts.retain(|rt| !is_segment_in_excluded_box(rt.xy, rt.xy, &sheet_table_bboxes));
         all_segs.retain(|s| {
@@ -6092,6 +6173,7 @@ mod tests {
         let empty = HashSet::new();
         let (mut all_segs, mut hints, mut spaces, mut sheets, mut windows) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut door_layers = HashSet::new();
         collect_tarch_entities(
             &tarch,
             &tarch_test_ctx(&empty),
@@ -6101,9 +6183,12 @@ mod tests {
                 tarch_spaces: &mut spaces,
                 sheet_table_bboxes: &mut sheets,
                 window_spans: &mut windows,
+                door_layers: &mut door_layers,
             },
         );
         assert_eq!(hints.len(), 6, "every opening still cuts its wall");
+        // The TArch doors put a door on `WINDOW`; the unlabelled generic opening does not.
+        assert_eq!(door_layers, HashSet::from(["window".to_string()]));
         let xs: Vec<f64> = windows.iter().map(|s: &[f64; 4]| 0.5 * (s[0] + s[2])).collect();
         assert_eq!(xs, [0.0, 10000.0, 20000.0]);
         assert_eq!(windows[0], [-750.0, 0.0, 750.0, 0.0]);
@@ -6139,6 +6224,7 @@ mod tests {
         let mut tarch_spaces = Vec::new();
         let mut sheet_table_bboxes = Vec::new();
         let mut window_spans = Vec::new();
+        let mut door_layers = HashSet::new();
         collect_tarch_entities(
             &tarch,
             &tarch_test_ctx(&empty),
@@ -6148,9 +6234,11 @@ mod tests {
                 tarch_spaces: &mut tarch_spaces,
                 sheet_table_bboxes: &mut sheet_table_bboxes,
                 window_spans: &mut window_spans,
+                door_layers: &mut door_layers,
             },
         );
         assert!(window_spans.is_empty(), "an unlabelled TCH_OPENING is no window");
+        assert!(door_layers.is_empty(), "nor a door");
         assert_eq!(all_segs.len(), 6, "curved TCH_WALL must ingest all 6 closed edges");
         assert!(all_segs.iter().all(|s| s.curved_wall && s.is_wall_layer));
         assert_eq!(opening_hints.len(), 1);
@@ -7162,6 +7250,40 @@ mod tests {
         let doors = collect_door_openings(&[arc], &bridges, &door_ctx_mm(vec![window, door_frame]));
         assert_eq!(widths(&doors), [900.0], "{doors:?}");
         assert_eq!(doors[0].source, "door_arc");
+    }
+
+    #[test]
+    fn layer_only_windows_yield_to_a_door_on_their_layer() {
+        // #1359 review: TArch draws doors on its `WINDOW` layer too. A sliding door there (leaf
+        // lines along the wall, no swing arc) must keep its bridge once the layer carries a
+        // door, while a dedicated window layer still marks its frames as windows.
+        let bridges = vec![([3000.0, 3800.0], [3900.0, 3800.0]), ([3900.0, 4000.0], [3000.0, 4000.0])];
+        let slider = |layer: &str| LayerWindowSpan {
+            bbox: [3000.0, 3870.0, 3900.0, 3930.0],
+            layer: layer.to_string(),
+        };
+        let doors = |spans: Vec<[f64; 4]>| collect_door_openings(&[], &bridges, &door_ctx_mm(spans));
+
+        let shared = HashSet::from(["window".to_string()]);
+        let spans = settle_layer_windows(Vec::new(), vec![slider("window")], &shared);
+        assert!(spans.is_empty(), "{spans:?}");
+        let found = doors(spans);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].clear_width_mm, found[0].source), (900.0, "virtual_bridge"));
+
+        // A door on another layer leaves a window layer alone; named windows always stay.
+        let named = [5800.0, 1500.0, 6000.0, 2100.0];
+        let spans = settle_layer_windows(vec![named], vec![slider("a-window")], &shared);
+        assert_eq!(spans, [named, [3000.0, 3870.0, 3900.0, 3930.0]]);
+        assert!(doors(spans).is_empty());
+
+        // A layer-only window insert with no usable extent adds nothing.
+        let spans = settle_layer_windows(
+            Vec::new(),
+            vec![LayerWindowSpan { bbox: [f64::NAN; 4], layer: "a-window".into() }],
+            &HashSet::new(),
+        );
+        assert!(spans.is_empty());
     }
 
     #[test]

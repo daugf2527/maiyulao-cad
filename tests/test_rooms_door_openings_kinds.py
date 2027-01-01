@@ -43,8 +43,14 @@ def _cad_bin() -> str:
     pytest.skip("maiyulao-cad binary not built")
 
 
-def _drawing(tmp_path: Path, *, door: str, window: str) -> Path:
-    """door: block | block_no_arc | exploded; window: block | exploded | generic_block."""
+# TArch exports its door library blocks as `$DorLib2D$…` and puts doors on its `WINDOW` layer.
+TARCH_DOOR = "$DorLib2D$00000001"
+
+
+def _drawing(tmp_path: Path, *, door: str, window: str, slider: bool = False) -> Path:
+    """door: block | block_no_arc | exploded | tarch_block | generic_block_window_layer;
+    window: block | exploded | generic_block; slider: add a 900 mm arcless sliding door on the
+    `WINDOW` layer in the top wall (#1359 review)."""
     doc = ezdxf.new("R2010")
     doc.header["$INSUNITS"] = 4
     msp = doc.modelspace()
@@ -57,22 +63,39 @@ def _drawing(tmp_path: Path, *, door: str, window: str) -> Path:
     for seg in (
         (0, 0, 1000, 0), (1900, 0, 6000, 0), (200, 200, 1000, 200), (1900, 200, 5800, 200),
         (1000, 0, 1000, 200), (1900, 0, 1900, 200),
-        (0, 4000, 6000, 4000), (200, 3800, 5800, 3800), (0, 0, 0, 4000), (200, 200, 200, 3800),
+        (0, 0, 0, 4000), (200, 200, 200, 3800),
         (6000, 0, 6000, 1500), (6000, 2100, 6000, 4000), (5800, 200, 5800, 1500),
         (5800, 2100, 5800, 3800), (5800, 1500, 6000, 1500), (5800, 2100, 6000, 2100),
     ):
         wall(*seg)
+    if slider:
+        for seg in (
+            (0, 4000, 3000, 4000), (3900, 4000, 6000, 4000), (200, 3800, 3000, 3800),
+            (3900, 3800, 5800, 3800), (3000, 3800, 3000, 4000), (3900, 3800, 3900, 4000),
+        ):
+            wall(*seg)
+        # Two sliding leaves along the wall, no swing arc.
+        msp.add_line((3000, 3870), (3500, 3870), dxfattribs={"layer": "WINDOW"})
+        msp.add_line((3400, 3930), (3900, 3930), dxfattribs={"layer": "WINDOW"})
+    else:
+        wall(0, 4000, 6000, 4000)
+        wall(200, 3800, 5800, 3800)
 
     # 900 mm swing door hinged at (1000, 200), opening into the room.
     if door == "exploded":
         msp.add_line((1000, 200), (1000, 1100), dxfattribs={"layer": "DOOR"})
         msp.add_arc((1000, 200), 900, 0, 90, dxfattribs={"layer": "DOOR"})
     else:
-        blk = doc.blocks.new("M0921")
-        blk.add_line((0, 0), (0, 900), dxfattribs={"layer": "DOOR"})
-        if door == "block":
-            blk.add_arc((0, 0), 900, 0, 90, dxfattribs={"layer": "DOOR"})
-        msp.add_blockref("M0921", (1000, 200), dxfattribs={"layer": "DOOR"})
+        name, layer = {
+            "tarch_block": (TARCH_DOOR, "WINDOW"),
+            "generic_block_window_layer": ("D_SWING", "WINDOW"),
+        }.get(door, ("M0921", "DOOR"))
+        inner = "DOOR" if layer == "DOOR" else "0"
+        blk = doc.blocks.new(name)
+        blk.add_line((0, 0), (0, 900), dxfattribs={"layer": inner})
+        if door != "block_no_arc":
+            blk.add_arc((0, 0), 900, 0, 90, dxfattribs={"layer": inner})
+        msp.add_blockref(name, (1000, 200), dxfattribs={"layer": layer})
 
     # 600 mm window: three sash lines across the right wall.
     if window == "exploded":
@@ -87,7 +110,7 @@ def _drawing(tmp_path: Path, *, door: str, window: str) -> Path:
         msp.add_blockref(name, (5800, 1500), dxfattribs={"layer": layer})
 
     msp.add_text("卧室", dxfattribs={"insert": (3000, 2000), "height": 250, "layer": "LABEL"})
-    path = tmp_path / f"room_{door}_{window}.dxf"
+    path = tmp_path / f"room_{door}_{window}{'_slider' if slider else ''}.dxf"
     doc.saveas(path)
     return path
 
@@ -122,6 +145,32 @@ def test_door_openings_one_per_hole_without_windows(
     tmp_path: Path, door: str, window: str, expected: list[tuple[float, str]]
 ) -> None:
     assert _openings(_drawing(tmp_path, door=door, window=window)) == expected
+
+
+@pytest.mark.parametrize(
+    ("door", "slider", "expected"),
+    [
+        # A TArch door block on TArch's `WINDOW` layer is a door by its name: its swing arc
+        # stays and its hole is no window.
+        pytest.param("tarch_block", False, [(900.0, "door_arc")], id="tarch-door-on-window-layer"),
+        # A door block whose name says nothing sits on `WINDOW`: its arc still wins.
+        pytest.param(
+            "generic_block_window_layer", False, [(900.0, "door_arc")], id="generic-door-on-window-layer"
+        ),
+        # Once `WINDOW` carries a door, an arcless sliding door there keeps its bridge.
+        pytest.param(
+            "tarch_block",
+            True,
+            [(900.0, "door_arc"), (900.0, "virtual_bridge")],
+            id="tarch-sliding-door-on-window-layer",
+        ),
+    ],
+)
+def test_doors_on_tarch_window_layer_stay_doors(
+    tmp_path: Path, door: str, slider: bool, expected: list[tuple[float, str]]
+) -> None:
+    # The named window (`C0615`, also on `WINDOW`) is still skipped.
+    assert _openings(_drawing(tmp_path, door=door, window="block", slider=slider)) == expected
 
 
 def test_window_width_does_not_fail_door_width_rule(tmp_path: Path) -> None:
