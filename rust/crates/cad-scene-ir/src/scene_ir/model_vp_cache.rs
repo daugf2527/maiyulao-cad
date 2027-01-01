@@ -2988,7 +2988,7 @@ mod bounds_3d_tests {
             doc.block_records.add(parent).expect("add PARENT");
             let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
             top.common.layer = "ON".to_owned();
-            let top = EntityType::Insert(top);
+            let top = EntityType::Insert(Box::new(top));
 
             let layer_states = cad_kernel::expander::build_layer_states(&doc);
             let idx = ModelBBoxIndex::build(&doc, &layer_states, "");

@@ -1985,7 +1985,7 @@ mod tests {
         def.insertion_point = Vector3::new(21., 4., 0.);
         def.height = 1.5;
         def.common.layer = "NOTES".into();
-        let def_h = member(&mut doc, EntityType::AttributeDefinition(def));
+        let def_h = member(&mut doc, EntityType::AttributeDefinition(Box::new(def)));
         tag.entity_handles.push(def_h);
         let mut ml = MultiLeader::new();
         ml.set_block_content(tag.handle, Vector3::new(10., 20., 0.));

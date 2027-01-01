@@ -3260,8 +3260,8 @@ mod tests {
         let mut lone = acadrust::entities::AttributeEntity::new("NO".to_string(), "S-01".to_string());
         lone.insertion_point = Vector3::new(7.0, 8.0, 0.0);
         single.attributes.push(lone);
-        let h_grid = doc.add_entity(EntityType::Insert(ins)).expect("minsert");
-        let h_single = doc.add_entity(EntityType::Insert(single)).expect("single insert");
+        let h_grid = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("minsert");
+        let h_single = doc.add_entity(EntityType::Insert(Box::new(single))).expect("single insert");
         let ls = build_layer_states(&doc);
 
         struct AttSink {

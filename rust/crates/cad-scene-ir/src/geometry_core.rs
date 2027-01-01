@@ -4187,13 +4187,13 @@ mod leaf_bbox_tests {
         let anno = crate::scene_ir::SceneMat2D::identity();
         let mut ins_off = Insert::new("B", Vector3::ZERO);
         ins_off.common.layer = "INS_OFF".into();
-        let bb = annotated_entity_bbox(&view, &EntityType::Insert(ins_off), &anno, (1.0, 0.0, false))
+        let bb = annotated_entity_bbox(&view, &EntityType::Insert(Box::new(ins_off)), &anno, (1.0, 0.0, false))
             .expect("ok")
             .expect("visible child");
         assert!((bb.0 - 10.0).abs() < 1e-6 && (bb.1 - 20.0).abs() < 1e-6 && (bb.2 - 40.0).abs() < 1e-6 && (bb.3 - 60.0).abs() < 1e-6, "{bb:?}");
         let mut ins_frz = Insert::new("B", Vector3::ZERO);
         ins_frz.common.layer = "INS_FRZ".into();
-        let ins_frz_ent = EntityType::Insert(ins_frz);
+        let ins_frz_ent = EntityType::Insert(Box::new(ins_frz));
         assert_eq!(annotated_entity_bbox(&view, &ins_frz_ent, &anno, (1.0, 0.0, false)).expect("ok"), None);
 
         // With `layer_states = None`, `block_child_shown` still reads `doc.layers` directly
@@ -4220,7 +4220,7 @@ mod leaf_bbox_tests {
         let view_outer = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
         let mut outer_ins = Insert::new("OUTER_B", Vector3::ZERO);
         outer_ins.common.layer = "INS_OFF".into();
-        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(outer_ins), &anno, (1.0, 0.0, false))
+        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(Box::new(outer_ins)), &anno, (1.0, 0.0, false))
             .expect("ok")
             .expect("nested VIS child");
         assert!((bb_nested.0 - 10.0).abs() < 1e-6 && (bb_nested.2 - 40.0).abs() < 1e-6, "{bb_nested:?}");
@@ -4255,7 +4255,7 @@ mod leaf_bbox_tests {
             doc.block_records.add(notes).expect("add NOTES");
             let mut ins = Insert::new("NOTES", Vector3::new(0.0, 0.0, 0.0));
             ins.common.layer = "INNER".to_owned();
-            let ins = EntityType::Insert(ins);
+            let ins = EntityType::Insert(Box::new(ins));
             detect_ucs_deg(&doc, "Model", &[&ins], &build_layer_states(&doc))
         };
         assert_eq!(ucs(true, false), 30.0, "off: only the ON-layer texts vote");

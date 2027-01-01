@@ -997,11 +997,11 @@ mod empty_text_style_tests {
 
         let mut ins_off = Insert::new("BLK", Vector3::ZERO);
         ins_off.common.layer = "INS_OFF".into();
-        let ins_off_ent = EntityType::Insert(ins_off);
+        let ins_off_ent = EntityType::Insert(Box::new(ins_off));
 
         let mut ins_frz = Insert::new("BLK", Vector3::new(2000.0, 0.0, 0.0));
         ins_frz.common.layer = "INS_FROZEN".into();
-        let ins_frz_ent = EntityType::Insert(ins_frz);
+        let ins_frz_ent = EntityType::Insert(Box::new(ins_frz));
 
         let ls = cad_kernel::build_layer_states(&doc);
         let ents: Vec<&EntityType> = vec![&ins_off_ent, &ins_frz_ent];
@@ -1015,7 +1015,7 @@ mod empty_text_style_tests {
         let empty_on = EntityType::Insert(Box::new(Insert::new("EMPTY", Vector3::new(9000.0, 9000.0, 0.0))));
         let mut empty_off_ins = Insert::new("EMPTY", Vector3::new(8000.0, 8000.0, 0.0));
         empty_off_ins.common.layer = "INS_OFF".into();
-        let empty_off = EntityType::Insert(empty_off_ins);
+        let empty_off = EntityType::Insert(Box::new(empty_off_ins));
         let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
         let ctx_empty = DrawingScaleContext::from_doc_and_ents(&doc, &[&empty_on, &empty_off], &ls, &blk_bboxes);
         assert!((ctx_empty.sheet_w - 100.0).abs() < 1e-6 && (ctx_empty.sheet_h - 100.0).abs() < 1e-6);
@@ -1023,7 +1023,7 @@ mod empty_text_style_tests {
         // Explicitly invisible INSERT hides even its explicit ON child.
         let mut inv_ins = Insert::new("BLK", Vector3::new(5000.0, 0.0, 0.0));
         inv_ins.common.invisible = true;
-        let inv_ent = EntityType::Insert(inv_ins);
+        let inv_ent = EntityType::Insert(Box::new(inv_ins));
         let ctx_inv = DrawingScaleContext::from_doc_and_ents(&doc, &[&inv_ent], &ls, &blk_bboxes);
         assert!((ctx_inv.sheet_w - 100.0).abs() < 1e-6 && (ctx_inv.sheet_h - 100.0).abs() < 1e-6);
 
@@ -1035,7 +1035,7 @@ mod empty_text_style_tests {
         doc.block_records.add(outer_br).expect("OUTER");
         let mut outer_ins = Insert::new("OUTER", Vector3::ZERO);
         outer_ins.common.layer = "INS_OFF".into();
-        let outer_ent = EntityType::Insert(outer_ins);
+        let outer_ent = EntityType::Insert(Box::new(outer_ins));
         let blk_bboxes = crate::geometry_core::compute_block_bboxes(&doc, &ls);
         let ctx_nested = DrawingScaleContext::from_doc_and_ents(&doc, &[&outer_ent], &ls, &blk_bboxes);
         assert!((ctx_nested.sheet_w - 30.0).abs() < 1e-6, "nested sheet_w={}", ctx_nested.sheet_w);

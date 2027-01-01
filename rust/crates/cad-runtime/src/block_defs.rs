@@ -538,7 +538,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let handle = doc.add_entity(EntityType::Insert(ins)).unwrap();
+        let handle = doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
         let mut parent = BlockRecord::new("PAIR");
         parent.handle = doc.allocate_handle();
         parent.entity_handles.push(handle);
@@ -705,7 +705,7 @@ mod tests {
         arc.start_angle = -1e-17;
         arc.end_angle = std::f64::consts::FRAC_PI_2;
         let mut handles = Vec::new();
-        for ent in [EntityType::Text(text), EntityType::AttributeDefinition(attdef), EntityType::Arc(arc)] {
+        for ent in [EntityType::Text(Box::new(text)), EntityType::AttributeDefinition(Box::new(attdef)), EntityType::Arc(arc)] {
             handles.push(doc.add_entity(ent).unwrap());
         }
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {

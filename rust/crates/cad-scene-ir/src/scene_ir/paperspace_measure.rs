@@ -2115,7 +2115,7 @@ mod tests {
             ensure_layer(&mut doc, "DOORS");
             let mut inner = acadrust::entities::Insert::new("MISSING", acadrust::Vector3::ZERO);
             inner.common.layer = "Doors".into();
-            let h = doc.add_entity(EntityType::Insert(inner)).unwrap();
+            let h = doc.add_entity(EntityType::Insert(Box::new(inner))).unwrap();
             // Move the nested INSERT from *Model_Space into OUTER.
             if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
                 ms.entity_handles.retain(|e| *e != h);
