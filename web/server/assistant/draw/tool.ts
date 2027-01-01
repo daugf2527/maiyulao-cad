@@ -53,12 +53,25 @@ const UNITS: Record<number, string> = { 0.001: 'mm', 0.01: 'cm', 1: 'm', 0.0254:
 const NOT_SAVED = 'Nothing was saved. The objects are in the draft, and only the Keep of the person puts them into the drawing.'
 
 /**
+ * `autoLayoutLabels()` moves what is drawn to the native session, and `toSpec` then has nothing to give. It also draws on layers
+ * that the draft cannot make. So it says at once why, and does not look like a script with too many objects.
+ */
+const NO_LABELS = 'd.autoLayoutLabels() cannot be used here. Place each name yourself with d.text or d.mtext.'
+
+/** File-writing top-level CAD APIs cannot feed the staged draft; `scripts.ts` still isolates the workspace copy. */
+const NO_FILE_WRITE = 'File-writing CAD APIs cannot be used in draw scripts. Draw on d instead.'
+const BLOCKED_CAD_APIS = ['create', 'annotate', 'edit', 'importPdf', 'render', 'exportXlsx', 'createHistory', 'openHistory'] as const
+
+/**
  * The script that runs for `draw`. Its first line starts with our own words, so the lines of the AI keep their numbers.
  * The code is in a function of its own: a `return` in it ends the drawing and not the answer. A CLI without `toSpec` says so.
  * Many scripts end with `d.save`, and after a real one `toSpec` has nothing left to give. So it writes nothing, and says so.
+ * Both instance and prototype `save` / `autoLayoutLabels` are intercepted (and restored in `finally`), and file-writing `cad.*`
+ * APIs plus direct and `globalThis.require` are denied so draw scripts cannot bypass the draft hook.
+ * Without `save` and `autoLayoutLabels`, only too many objects can stop `toSpec` (`COACH_SPEC_STREAMED` in cad_stdlib.js).
  */
 export const scriptFor = (code: string, units: string | undefined) =>
-  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const d = new cad.Drawing(${JSON.stringify({ units })}); let wasSaved = false; d.save = () => { wasSaved = true; return { ok: false, saved: false, message: ${JSON.stringify(NOT_SAVED)} } }; ;(() => { ${code}\n})(); return Object.assign(d.toSpec(), { wasSaved })`
+  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const __proto = cad.Drawing.prototype; const __dProtoSave = __proto.save; const __dProtoLabels = __proto.autoLayoutLabels; const __dProto = (v) => { const p = Object.getPrototypeOf(v); return p && p !== Object.prototype && p !== __proto ? p : null; }; const d = new cad.Drawing(${JSON.stringify({ units })}); const __ownProto = __dProto(d); const __ownProtoSave = __ownProto?.save; const __ownProtoLabels = __ownProto?.autoLayoutLabels; const __toSpec = d.toSpec; let wasSaved = false; const __noSave = () => { wasSaved = true; return { ok: false, saved: false, message: ${JSON.stringify(NOT_SAVED)} } }; const __noLabels = () => { throw new Error(${JSON.stringify(NO_LABELS)}) }; const __noWrite = () => { throw new Error(${JSON.stringify(NO_FILE_WRITE)}) }; const __blocked = ${JSON.stringify(BLOCKED_CAD_APIS)}; const __savedCad = __blocked.filter((k) => typeof cad[k] === 'function').map((k) => [k, cad[k]]); const __gt = globalThis; const __hasReq = Object.prototype.hasOwnProperty.call(__gt, 'require'); const __savedReq = __hasReq ? __gt.require : undefined; __proto.save = __noSave; __proto.autoLayoutLabels = __noLabels; if (__ownProto) { __ownProto.save = __noSave; __ownProto.autoLayoutLabels = __noLabels; } for (const [k] of __savedCad) cad[k] = __noWrite; __gt.require = __noWrite; d.save = __noSave; d.autoLayoutLabels = __noLabels; try { ;((require) => { ${code}\n})(__noWrite); } finally { if (__hasReq) __gt.require = __savedReq; else delete __gt.require; __proto.save = __dProtoSave; __proto.autoLayoutLabels = __dProtoLabels; if (__ownProto) { __ownProto.save = __ownProtoSave; __ownProto.autoLayoutLabels = __ownProtoLabels; } for (const [k, fn] of __savedCad) cad[k] = fn; } return Object.assign(__toSpec.call(d), { wasSaved })`
 
 async function knownIn(doc: StoredDoc, signal: AbortSignal): Promise<Known> {
   const sheet = ['--layout=Model', '--no-rotate']
@@ -77,9 +90,13 @@ async function knownIn(doc: StoredDoc, signal: AbortSignal): Promise<Known> {
 }
 
 /** Why a script did not work, in words for the AI. */
-function failure(answer: Json): CliError {
-  const { code, text } = problemIn(answer)
-  if (code === 'COACH_SPEC_STREAMED') return new CliError('SCRIPT', 'The script made more than 2048 objects, so nothing of it was drawn. Draw less in one script.')
+export function failure(answer: Json): CliError {
+  const { code, text, detail } = problemIn(answer)
+  // From this many objects on, the CLI keeps them itself (`__DRAWING_CHUNK_SIZE` in cad_stdlib.js), so the number comes from its error.
+  const most = (detail as Json | undefined)?.chunk_size
+  if (code === 'COACH_SPEC_STREAMED' && typeof most === 'number' && most > 1) {
+    return new CliError('SCRIPT', `The script made ${most} objects or more, and one script can give at most ${most - 1}, so nothing of it was drawn. Draw fewer in one script: at most ${MAX_STEPS} for one request.`)
+  }
   return new CliError('SCRIPT', `${text || 'The script did not work.'}\nNothing of this script was drawn.`)
 }
 

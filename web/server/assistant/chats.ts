@@ -33,6 +33,8 @@ type Chat = Waiting & {
   lastUsed: number
   /** What the AI drew, until the person keeps it or not. */
   draft?: Draft
+  /** The question in which the AI drew the draft. */
+  drewIn?: Memory
   /** What the person did with the last draft, for the next question. After Keep, `kept` tells it. */
   decided?: 'undone'
   /** The last Keep. Its answer may not reach the page, which then asks again. */
@@ -168,8 +170,8 @@ export async function decide(id: string, draftId: string, keep?: { doc: string; 
   if (keep && (kept.doc !== keep.doc || kept.last !== keep.last)) throw old()
   const { doc, steps } = await kept.done
   if (!keep) {
-    // A version that somebody opened is their drawing now, and a late Undo must not take it away.
-    if (doc.isOpened) return {}
+    // A version that somebody opened is their drawing now, and a late Undo must not take it away. The page must see that it stays.
+    if (doc.isOpened) return hasDoc(doc.id) ? { doc: summary(doc), steps } : {}
     chat.kept = undefined
     chat.decided = 'undone'
     await removeDoc(doc.id)
@@ -272,9 +274,23 @@ async function withModel(question: Question): Promise<Question> {
 
 const isLost = (error: unknown) => error instanceof AiError && error.code === 'AI_CHAT_LOST'
 
+/** `memory` is `one` or comes after it, so the AI remembers what happened in `one`. */
+function isWithin(memory: Memory | undefined, one: Memory) {
+  for (let found = memory; found; found = found.before) if (found === one) return true
+  return false
+}
+
 async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, question, layout, selected, service, model, effort, search = false, draws = false, files = [] }: Question, signal: AbortSignal, send: (event: ChatEvent) => void, onCost: (cost: number) => void) {
   signal.throwIfAborted()
-  // Only a question that is asked again finds one: the page wants a decision before any other.
+  const before = after.findLast((earlier) => chat.memories.has(earlier))
+  const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
+  // Only a question that is asked again finds one: the page wants a decision before any other. The AI must hear that it
+  // is gone when this answer goes on after the one that drew it, but not when that question is asked again, because then
+  // it never drew it. Decided here, because also an answer that fails before it begins takes the draft away.
+  if (chat.draft && chat.drewIn && isWithin(lastBegun(memory.before), chat.drewIn)) {
+    chat.kept = undefined
+    chat.decided = 'undone'
+  }
   await dropDraft(chat)
   if (chat.copy?.of !== doc.id) chat.copy = { of: doc.id, name: await chat.drawing.keepCopy(doc) }
   const { name } = chat.copy
@@ -294,12 +310,10 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
     [...toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, person), ...(draws ? [drawing.tool] : [])].map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
-  const before = after.findLast((earlier) => chat.memories.has(earlier))
+  chat.memories.set(id, memory)
   // After Keep, the person may have undone it, or gone back to a version before it.
   const kept = await chat.kept?.done.catch(() => undefined)
   const decided = kept ? (doc.line.includes(kept.doc.id) ? 'kept' : 'undone') : chat.decided
-  const memory: Memory = { before: before === undefined ? undefined : chat.memories.get(before) }
-  chat.memories.set(id, memory)
   const answerAfter = async (from: Memory | undefined): Promise<void> => {
     const turn = {
       question: wordsFor(question, { changed: from !== undefined && from.seen !== seen, selected: selected.length, decided, search, files: files.length }),
@@ -338,7 +352,10 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
     over.abort()
     tools.close()
     chat.draft = drawing.end()
-    if (chat.draft) send({ type: 'draft', draft: chat.draft.id, steps: chat.draft.size })
+    if (chat.draft) {
+      chat.drewIn = memory
+      send({ type: 'draft', draft: chat.draft.id, steps: chat.draft.size })
+    }
     await scripts.end()
   }
 }

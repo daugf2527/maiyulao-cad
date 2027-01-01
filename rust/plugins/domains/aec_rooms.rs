@@ -173,6 +173,10 @@ fn is_zero_usize(v: &usize) -> bool {
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    /// Scale source from `scale_consensus` (or `"insunits"` / `"inferred"`), kept off the wire
+    /// so `measure --rooms` can exclude `explicit_override` from `base_unit` elicitation.
+    #[serde(skip)]
+    pub scale_source: String,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
     pub virtual_bridges_inserted: usize,
@@ -679,6 +683,35 @@ fn island_outside_net_room(
     })
 }
 
+/// Only a child that already removes the *whole* island can own it. A column may
+/// cross the child's wall even when its interior point is well inside that child.
+fn covered_by_child(
+    children: &[&[[f64; 2]]],
+    ring: &[[f64; 2]],
+    sample: [f64; 2],
+    bounds: [f64; 4],
+) -> bool {
+    use geo::Contains;
+    children.iter().any(|&child| {
+        if !point_in_poly(sample, child) {
+            return false;
+        }
+        if !crate::scene_ir::polygon_edges_intersect_bbox(child, bounds) {
+            return true;
+        }
+        // Most crossings protrude past the child's box. For a concave child, or a
+        // column flush with the wall, check the ring including the intervening edges.
+        let [x0, y0, x1, y1] = poly_bbox(child);
+        if bounds[0] < x0 || bounds[1] < y0 || bounds[2] > x1 || bounds[3] > y1 {
+            return false;
+        }
+        let polygon = |pts: &[[f64; 2]]| geo::Polygon::new(
+            geo::LineString::from_iter(pts.iter().copied()), vec![],
+        );
+        polygon(child).contains(&polygon(ring))
+    })
+}
+
 /// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
 /// or at the corner of a wall) is an interior obstacle of this room.
 ///
@@ -712,7 +745,7 @@ fn island_obstructs_room(
     let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
-            child_polys.iter().any(|cp| point_in_poly(pc, cp))
+            covered_by_child(child_polys, &sh[0], pc, poly_bbox(&sh[0]))
         });
     obstructs.then_some(inside.net_area)
 }
@@ -956,7 +989,7 @@ fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool) {
+) -> (f64, bool, String) {
     let context_to_m = pack
         .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
         .map(|mm| mm / 1000.0);
@@ -972,7 +1005,7 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, _source, reason, emit_conflict) =
+    let (resolved_to_m, _cal, source, reason, emit_conflict) =
         crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
             units.to_m.or(context_to_m),
             units.scale,
@@ -985,7 +1018,7 @@ fn resolve_scene_unit_to_mm(
             &scene_evidence,
         );
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (m * 1000.0 * units.scale.unwrap_or(1.0), false, source);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -1000,11 +1033,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false);
+                return (hm * 1000.0, false, "insunits".to_string());
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true)
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string())
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -2752,6 +2785,7 @@ fn extract_rooms_on_layers_with_budget(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason,
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
@@ -3316,6 +3350,7 @@ fn extract_rooms_on_layers_with_budget(
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
+                scale_source: String::new(),
                 area_m2_unavailable_reason,
                 wall_pairs_detected: 0,
                 virtual_bridges_inserted: 0,
@@ -4170,6 +4205,7 @@ fn extract_rooms_on_layers_with_budget(
         VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason: Some("incomplete_obstacle_graph"),
             wall_pairs_detected,
             virtual_bridges_inserted: virtual_bridges.len(),
@@ -4577,7 +4613,7 @@ fn extract_rooms_on_layers_with_budget(
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
             let in_room_area = if wholly_inside {
-                if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                if covered_by_child(&child_polys, ipoly, ic, ibb) {
                     continue;
                 }
                 isl.area
@@ -4878,6 +4914,7 @@ fn extract_rooms_on_layers_with_budget(
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
+        scale_source: String::new(),
         area_m2_unavailable_reason,
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),

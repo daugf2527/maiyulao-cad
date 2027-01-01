@@ -21,6 +21,7 @@ mod endpoint;
 mod hatch_edit;
 pub(in crate::drawing) use hatch_edit::FILL_FIELDS;
 mod join;
+pub(super) mod pedit;
 mod poly_corner;
 mod rect_edge;
 
@@ -434,8 +435,15 @@ pub(super) fn apply(
     mut raw: Value,
     single_edit: bool,
 ) -> Result<Applied, String> {
-    if hatch_edit::requested(&raw) {
-        return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+    match (hatch_edit::requested(&raw), pedit::requested(&raw)) {
+        (true, true) => {
+            return Err("one set takes HATCH fields or polyline fields, not both".to_owned())
+        }
+        (true, false) => {
+            return hatch_edit::apply(doc, batch, raw).map_err(|e| e.message().to_owned());
+        }
+        (false, true) => return pedit::apply(doc, batch, raw).map_err(|e| e.message().to_owned()),
+        (false, false) => {}
     }
     let preserve = raw["on_association"] == "preserve";
     let mut driver = None;

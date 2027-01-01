@@ -87,11 +87,11 @@ async function look({ doc, layout, selected, signal }: View) {
 const inner = (answer: Json) => (typeof answer.error === 'string' ? parseJson(answer.error) : null)
 
 /** `cad_eval` puts an error in a text of its own, with a stack that helps nobody here. */
-export function problemIn(answer: Json): { code: unknown; text: string } {
+export function problemIn(answer: Json): { code: unknown; text: string; detail: unknown } {
   const found = inner(answer)
   const at = (found?.location as Json | undefined)?.line
   const text = [found?.message ?? answer.error ?? answer.message, typeof at === 'number' && `Line ${at}:`, found?.snippet].filter((part) => typeof part === 'string').join('\n')
-  return { code: found?.error_code, text: text.slice(0, 2000) }
+  return { code: found?.error_code, text: text.slice(0, 2000), detail: found?.detail }
 }
 
 async function ask({ run }: View, input: Json): Promise<string> {

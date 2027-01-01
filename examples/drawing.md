@@ -212,7 +212,7 @@ not editable targets.
 | `draw_order` | `refs` or `handles`, and either `to` (`"back"` or `"front"`) or `below`, a list of objects to place them just behind. See [Draw order](#draw-order). |
 | `bind_parameter` | Bind a named `parameter` on a linear dimension to explicit `targets` (see example below). |
 | `set_parameter` | Address the driver by `handle_hex` and supply `parameter` and positive `value` in Model units. |
-| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). |
+| `set` | Layer, color, lineweight, linetype (`"ByLayer"` returns a property to the layer); LINE from/to; TEXT, MTEXT or MULTILEADER value. For a private, regenerable XY linear dimension: text_override, offset, from/to. Shared or nonstandard dimension graphics are refused. `attributes` of an INSERT need their own `set`. A `set` with only layer, color, lineweight or linetype also accepts objects linked by constraints, hatches, groups or dimensions, any DIMENSION and any block reference: geometry and links stay as they are. A DIMENSION that shares its graphics block with another one cannot change layer. A HATCH also takes new fill and boundary fields, see [Edit a hatch](#edit-a-hatch). A polyline also takes shape fields, see [Edit a polyline](#edit-a-polyline). |
 
 To read the values a `set` changes, add `--include-properties` to `query`
 (`cad.query(path, {include_properties: true})` in a script or `include_properties=True` in Python). Each row then has
@@ -297,6 +297,64 @@ and rounding far from the origin is allowed. `tolerance` allows a gap or an over
 of that size between ends, but no bend.
 Without `result` a join gives an LWPOLYLINE. `result` cannot be used with
 `on_association: "preserve"`, which already keeps the first LINE.
+
+### Edit a polyline
+
+`set` edits an existing LWPOLYLINE or 2D POLYLINE in place, like PEDIT. Points
+are `[x, y]` in the coordinates the object stores (for a polyline with normal
+`(0,0,-1)` X is mirrored). Point numbers count from 0 in the order before the
+operation, so an earlier operation in the same request
+changes what they name.
+
+| Field | Meaning |
+| --- | --- |
+| `closed` | Close (`true`) or open (`false`). |
+| `reverse` | `true` reverses the direction. |
+| `constant_width`, `plinegen` | One width for all segments; linetype generation on or off. |
+| `vertex_edits` | A list of `{"index":n}` with `move`, `bulge`, `width` (`[start,end]`), or with `remove:true`, or with `insert:[x,y]` (before vertex `n`; `n` = vertex count appends). `bulge` and `width` belong to the segment that starts at the vertex; in an insert entry, to the new vertex. |
+
+```json
+{"op":"set","handle_hex":"32","closed":true,"vertex_edits":[
+  {"index":1,"move":[120,0],"bulge":0.5},
+  {"index":2,"remove":true},
+  {"index":3,"insert":[60,80]}]}
+```
+
+```js
+const tx = cad.open("plan.dwg").beginEdit();
+tx.set("41", { vertex_edits: [{ index: 1, move: [50, 100] }] });
+tx.commit("edited.dwg");
+```
+
+One operation moves first, then removes and inserts, then sets bulges and widths,
+then closes or opens, then reverses. Moves, widths, bulges and `closed` are
+final values: sending them again changes nothing, unless closing dropped a
+repeated vertex and an entry still names it. `insert`, `remove` and `reverse`
+act each time they are sent.
+
+A removed vertex leaves a straight segment with the outer widths of the two it
+joins. An inserted vertex divides a straight segment and its taper; on an arc
+segment, give the `bulge` of both parts (the insert entry and the vertex before
+it). An end vertex of an open polyline that is removed and replaced by an
+inserted one keeps the widths of the end segment. On a closed polyline, inserts
+at `0` and at the vertex count both divide the closing segment, the appended
+vertices coming first along it.
+
+Closing a polyline whose last point repeats the first drops the repeat
+(`removed_closing_vertex`); a `bulge` or `width` for that vertex is refused. An
+edit that would make a new segment of zero length is refused. Both judge places
+by exactly equal coordinates: points any distance apart stay two points.
+
+A 2D POLYLINE whose vertices have no width of their own is drawn with its default
+widths; after an edit each vertex states its width and the defaults are cleared.
+
+Layer, handle, draw order, elevation, thickness, normal and extended data stay.
+Widths and `plinegen` keep every link. A change of shape or direction moves an
+associative hatch along where possible; a link that cannot follow, such as a
+dimension on a polyline, is detached and reported in `degraded_reasons`, and
+`commit(out, { strict: true })` refuses instead. Objects in blocks or on locked
+layers are refused, as are 3D polylines, meshes, the vertices of curve-fit or
+spline-fit polylines, PEDIT smoothing and any of these shape fields on a SPLINE.
 
 ### Split or rejoin an associated straight support
 

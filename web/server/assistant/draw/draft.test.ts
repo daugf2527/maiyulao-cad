@@ -18,7 +18,7 @@ Object.assign(process.env, {
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../../app.ts')
 const { stopChats } = await import('../chats.ts')
-const { drawingFor } = await import('./tool.ts')
+const { drawingFor, failure, scriptFor } = await import('./tool.ts')
 const { addUpload, cleanUp, getDoc } = await import('../../documents/store.ts')
 after(() => {
   stopChats()
@@ -237,6 +237,8 @@ test('many steps that the CLI refuses without a name do not keep the person wait
   const gone = events.flatMap((event) => (event.type === 'draw-gone' ? event.steps : []))
   assert.equal(new Set(gone).size, 60)
   assert.ok(events.filter(({ type }) => type === 'draw-gone').length < 40, `${Date.now() - started} ms`)
+  // Those that were never tried alone may be right, and the AI must not take them for wrong.
+  assert.match(lastResult().content[0]!.text, /not tried alone and may be right\. Draw it again if it is still needed/)
 })
 
 test('after a problem that is not about the steps, the AI hears that they are in the draft', async () => {
@@ -463,8 +465,21 @@ test('a late Undo takes back a version that no page has, and never one that some
   const { ask, keep, undo, others } = await open()
   const second = draftIn(await ask(draw(line(1))))
   const kept = await keptIn(await keep(second))
-  assert.equal((await undo(second)).status, 200)
+  // The page must tell a late Undo that did nothing from one that took the version back.
+  const late = await undo(second)
+  assert.equal(late.status, 200)
+  const { doc, steps } = (await late.json()) as DraftResult
+  assert.deepEqual([doc?.id, steps], [kept.id, [1]])
   assert.deepEqual(others(), [kept.id])
+})
+
+test('a late Undo that takes the version back gives nothing', async () => {
+  const { ask, keep, undo, others } = await open()
+  const draft = draftIn(await ask(draw(line(1))))
+  assert.equal((await keep(draft)).status, 200)
+  const undone = await undo(draft)
+  assert.deepEqual([undone.status, await undone.json()], [200, {}])
+  assert.deepEqual(others(), [])
 })
 
 test('a script that saves hears that nothing was saved, and its objects are in the draft', async () => {
@@ -499,6 +514,23 @@ test('the next question hears what the person did with the draft', async () => {
   assert.ok(!asked().includes('last draft'), 'only once')
   await ask('Hm')
   assert.match(asked(), /undid your last draft/)
+})
+
+test('a question without a decision undoes the draft, and the AI hears it only in the session that drew it', async () => {
+  const { doc, chat, ask, keep } = await open()
+  const asked = () => (readFileSync(LOG, 'utf8').trim().split('\n').map((one) => JSON.parse(one) as Json).findLast((entry) => entry.args)!.question as string)
+  const first = draftIn(await ask(draw(line(1))))
+  // The same question again: it goes on from before the drawing, so there is nothing to tell.
+  const body = JSON.stringify({ chat, turn: randomUUID(), after: [], question: 'Once more', layout: 'Model', selected: [], service: 'Anthropic' })
+  await (await request(`/docs/${doc.id}/ask`, { method: 'POST', body })).text()
+  assert.ok(!asked().includes('last draft'))
+  assert.equal(await codeOf(await keep(first)), 'DRAFT_GONE')
+  const second = draftIn(await ask(draw(line(2))))
+  await ask('Something else')
+  assert.match(asked(), /undid your last draft/)
+  assert.equal(await codeOf(await keep(second)), 'DRAFT_GONE')
+  await ask('And now?')
+  assert.ok(!asked().includes('last draft'), 'only once')
 })
 
 test('after Keep and then undo, the next question does not hear that the draft is in the drawing', async () => {
@@ -567,4 +599,112 @@ test('draft hatches get draw_order to back, and fall back cleanly if draw_order 
     assert.deepEqual(retryKept.steps, [1, 2], `fallback mode=${mode}`)
     assert.deepEqual(retryKept.added.map(({ op, type }) => [op, type]), [['add', 'line'], ['add', 'hatch']], `fallback mode=${mode}`)
   }
+})
+
+/** An answer of `cad_eval` that failed, as the CLI writes it. */
+const failed = (error: Json) => ({ ok: false, error: JSON.stringify(error) })
+
+test('too many objects in one script names the limit that the CLI gives, one below its chunk', () => {
+  const said = failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'toSpec() is unavailable', detail: { chunk_size: 2048 } })).message
+  assert.match(said, /2048 objects or more/)
+  assert.match(said, /at most 2047/)
+  assert.match(said, /at most 2000 for one request/)
+  // Another chunk in a newer CLI, and the words follow it.
+  assert.match(failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'x', detail: { chunk_size: 10 } })).message, /10 objects or more[^]*at most 9\b/)
+})
+
+test('a streamed spec without a usable chunk size gives the words of the CLI, and never a wrong number', () => {
+  for (const detail of [undefined, {}, { chunk_size: '2048' }, { chunk_size: 1 }, { chunk_size: 0 }]) {
+    const said = failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'toSpec() is unavailable here', ...(detail && { detail }) })).message
+    assert.match(said, /toSpec\(\) is unavailable here\nNothing of this script was drawn\./)
+    assert.doesNotMatch(said, /objects or more/)
+  }
+})
+
+test('the script of draw refuses autoLayoutLabels before it moves anything, with its own words', () => {
+  const script = scriptFor('d.autoLayoutLabels([])', 'mm')
+  // The override comes after `save` and before the code of the AI, so the AI cannot call the real one.
+  assert.ok(script.indexOf('d.autoLayoutLabels = ') > script.indexOf('d.save = '))
+  assert.ok(script.indexOf('d.autoLayoutLabels = ') < script.indexOf('d.autoLayoutLabels([])'))
+  const drawing = { save: () => {}, autoLayoutLabels: () => assert.fail('the real one ran'), toSpec: () => ({ entities: [] }) }
+  class Drawing { constructor() { return drawing } toSpec() {} }
+  const run = new Function('cad', script) as (cad: unknown) => unknown
+  assert.throws(() => run({ Drawing }), /d\.autoLayoutLabels\(\) cannot be used here\. Place each name yourself with d\.text or d\.mtext\./)
+})
+
+test('the script of draw blocks prototype autoLayoutLabels/save bypasses and file-writing cad APIs, then restores them', () => {
+  class Drawing {
+    autoLayoutLabels() { assert.fail('prototype autoLayoutLabels ran') }
+    save() { assert.fail('prototype save ran') }
+    toSpec() { return { entities: [] } }
+  }
+  const realCreate = () => assert.fail('cad.create ran')
+  const realAnnotate = () => assert.fail('cad.annotate ran')
+  const realEdit = () => assert.fail('cad.edit ran')
+  const realImportPdf = () => assert.fail('cad.importPdf ran')
+  const realRender = () => assert.fail('cad.render ran')
+  const realExportXlsx = () => assert.fail('cad.exportXlsx ran')
+  const realCreateHistory = () => assert.fail('cad.createHistory ran')
+  const realOpenHistory = () => assert.fail('cad.openHistory ran')
+  const origProtoLabels = Drawing.prototype.autoLayoutLabels
+  const origProtoSave = Drawing.prototype.save
+  const cad = {
+    Drawing,
+    create: realCreate,
+    annotate: realAnnotate,
+    edit: realEdit,
+    importPdf: realImportPdf,
+    render: realRender,
+    exportXlsx: realExportXlsx,
+    createHistory: realCreateHistory,
+    openHistory: realOpenHistory,
+  }
+  const run = (code: string) => (new Function('cad', scriptFor(code, 'mm')) as (c: unknown) => Json)(cad)
+
+  assert.throws(() => run('Object.getPrototypeOf(d).autoLayoutLabels.call(d, [])'), /autoLayoutLabels\(\) cannot be used here/)
+  assert.throws(() => run('cad.Drawing.prototype.autoLayoutLabels.call(d, [])'), /autoLayoutLabels\(\) cannot be used here/)
+  assert.deepEqual(run('Object.getPrototypeOf(d).save.call(d, "out.dxf")'), { entities: [], wasSaved: true })
+  assert.deepEqual(run('new cad.Drawing().save("out.dxf")'), { entities: [], wasSaved: true })
+  for (const call of [
+    'cad.create({}, "a.dxf")',
+    'cad.annotate("a.dxf", "b.dxf", [])',
+    'cad.edit("a.dxf", {}, "b.dxf")',
+    'cad.importPdf("a.pdf", "b.dxf")',
+    'cad.render("a.dxf", "a.png")',
+    'cad.exportXlsx("a.dxf", "a.xlsx")',
+    'cad.createHistory("a.dxf")',
+    'cad.openHistory("a.dxf")',
+    'require("__cad_native")',
+    'globalThis.require("__cad_native")',
+  ]) {
+    assert.throws(() => run(call), /File-writing CAD APIs cannot be used in draw scripts/, call)
+  }
+  const gt = globalThis as Record<string, unknown>
+  const hadReq = Object.prototype.hasOwnProperty.call(gt, 'require')
+  const prevReq = gt.require
+  const realRequire = () => assert.fail('globalThis.require ran')
+  try {
+    gt.require = realRequire
+    assert.throws(() => run('globalThis.require("__cad_native")'), /File-writing CAD APIs cannot be used in draw scripts/)
+    assert.equal(gt.require, realRequire)
+    assert.deepEqual(run(''), { entities: [], wasSaved: false })
+    assert.equal(gt.require, realRequire)
+    delete gt.require
+    assert.throws(() => run('globalThis.require("__cad_native")'), /File-writing CAD APIs cannot be used in draw scripts/)
+    assert.equal(Object.prototype.hasOwnProperty.call(gt, 'require'), false)
+  } finally {
+    if (hadReq) gt.require = prevReq
+    else delete gt.require
+  }
+  // Prototypes and host methods are restored cleanly after both throws and normal returns.
+  assert.equal(Drawing.prototype.autoLayoutLabels, origProtoLabels)
+  assert.equal(Drawing.prototype.save, origProtoSave)
+  assert.equal(cad.create, realCreate)
+  assert.equal(cad.annotate, realAnnotate)
+  assert.equal(cad.edit, realEdit)
+  assert.equal(cad.importPdf, realImportPdf)
+  assert.equal(cad.render, realRender)
+  assert.equal(cad.exportXlsx, realExportXlsx)
+  assert.equal(cad.createHistory, realCreateHistory)
+  assert.equal(cad.openHistory, realOpenHistory)
 })
