@@ -573,6 +573,14 @@ fn auto_align_exploded_outline_can_reassign_an_earlier_leg() {
                 assert_eq!(result["applied"], complete, "{first} {lines:?} {dx}: {result}");
                 if complete {
                     assert_eq!(result["translation"], json!([dx, 0.]));
+                    // The final diff must accept the pairing the alignment evidence accepted:
+                    // explode/join only, never the LINEs removed and the polyline added.
+                    let tag = format!("{first} {lines:?} {dx}");
+                    assert_eq!(d["total_changes"], 0, "{tag}: {d}");
+                    assert_eq!(d["changes"], json!([]), "{tag}: {d}");
+                    // Counted on the `to` side: the one polyline, or both LINEs.
+                    let to_side = if dx > 0. { 1 } else { 2 };
+                    assert_eq!(d["representation_only_total"], to_side, "{tag}: {d}");
                 }
             }
         }

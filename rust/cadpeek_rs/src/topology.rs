@@ -4508,34 +4508,43 @@ pub fn diff_impl_opts_with_theme(
                 })
                 .collect();
             let b_tree = RTree::bulk_load(b_items);
-            let mut used_b_seg = vec![false; b_segs.len()];
-            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
             let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
-            for &(ai, p0, p1) in &a_segs {
+            // Pair segments with the same distinct matching as `exploded_support`, one A entity
+            // at a time: an earlier segment gives up a line a later one needs when it has
+            // another, and an A entity that cannot be covered whole keeps no B segment. A
+            // first-fit scan depended on R-tree order and could reject the very outline the
+            // auto-align evidence accepted (#1665).
+            let (seg_a, seg_b, side_a, side_b) = (&a_segs[..], &b_segs[..], &ents_a[..], &ents_b[..]);
+            let candidates = |si: usize| {
+                let (ai, p0, p1) = seg_a[si];
                 let env = AABB::from_corners(
                     [p0[0].min(p1[0]) - tol_seg, p0[1].min(p1[1]) - tol_seg],
                     [p0[0].max(p1[0]) + tol_seg, p0[1].max(p1[1]) + tol_seg],
                 );
-                let mut chosen: Option<usize> = None;
-                for it in b_tree.locate_in_envelope_intersecting(env) {
+                b_tree.locate_in_envelope_intersecting(env).filter_map(move |it| {
                     let sbi = it.data;
-                    if used_b_seg[sbi] {
-                        continue;
-                    }
-                    let (bi, q0, q1) = b_segs[sbi];
-                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && same_segment(p0, p1, q0, q1, tol_seg)
-                    {
-                        chosen = Some(sbi);
-                        break;
-                    }
-                }
-                if let Some(sbi) = chosen {
-                    used_b_seg[sbi] = true;
-                    pairs.push((ai, b_segs[sbi].0));
-                }
+                    let (bi, q0, q1) = seg_b[sbi];
+                    (side_a[ai].attribute_change(&side_b[bi], eff_unchanged_tol).is_none()
+                        && same_segment(p0, p1, q0, q1, tol_seg))
+                    .then_some(sbi)
+                })
+            };
+            let mut matching = outline::DistinctMatching::new(seg_a.len());
+            let mut start = 0;
+            while start < seg_a.len() {
+                let ai = seg_a[start].0;
+                let end = seg_a[start..]
+                    .iter()
+                    .position(|&(other, ..)| other != ai)
+                    .map_or(seg_a.len(), |len| start + len);
+                matching.cover_group(start..end, &candidates);
+                start = end;
             }
+            // (ai, bi), in A segment order as before.
+            let mut pairs: Vec<(usize, usize)> = (0..seg_a.len())
+                .filter_map(|si| matching.mate(si).map(|sbi| (seg_a[si].0, seg_b[sbi].0)))
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
