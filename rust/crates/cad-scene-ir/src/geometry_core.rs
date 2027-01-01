@@ -332,11 +332,13 @@ pub fn resolve_layout_with_selector<'a>(
         let ents = layout_entities(doc, br_h);
         let mut vis = 0usize;
         let mut ann = 0usize;
+        let mut direct_texts = 0usize;
         let mut native_tables = 0usize;
         for e in &ents {
             if entity_is_visible(e, layer_states) {
                 vis += 1;
                 native_tables += usize::from(matches!(e, EntityType::Table(_)));
+                direct_texts += usize::from(matches!(e, EntityType::Text(_) | EntityType::MText(_)));
                 if matches!(
                     e,
                     EntityType::Text(_)
@@ -354,6 +356,7 @@ pub fn resolve_layout_with_selector<'a>(
             raw_name: raw_name.clone(),
             entities: vis,
             annotations: ann,
+            direct_texts,
             direct_native_tables: native_tables,
             block_handle: br_h,
         });
@@ -3412,6 +3415,9 @@ pub struct LayoutSummary {
     pub raw_name: String,
     pub entities: usize,
     pub annotations: usize,
+    /// Visible top-level TEXT/MTEXT entities owned directly by this layout (excludes INSERT/TABLE/DIMENSION/MULTILEADER).
+    #[serde(skip)]
+    pub direct_texts: usize,
     /// Visible ACAD_TABLE entities owned directly by this layout, before INSERT expansion.
     pub direct_native_tables: usize,
     #[serde(skip)]
