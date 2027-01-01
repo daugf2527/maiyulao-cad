@@ -182,6 +182,76 @@ def test_native_blocks_all_layout_instances_match_cli(tmp_path):
             assert "dynamic_bom_variants" not in result
 
 
+def _eval_all(verb, path, **options):
+    """`verb` with layout=all through cad_eval: MCP subprocess, then PyO3."""
+    from pathlib import Path
+
+    import cadpeek
+
+    target = Path(path).resolve()
+    args = {"layout": "all", **options}
+    code = f"return cad.{verb}({json.dumps(target.name)}, {json.dumps(args)});"
+    return (
+        _mcp(verb, path, **args),
+        cadpeek.cad_eval(code, workspace=str(target.parent))["result"],
+    )
+
+
+def _marks_dxf(tmp_path):
+    import ezdxf
+
+    doc = ezdxf.new("R2010", units=4)
+    doc.blocks.new("MARK").add_circle((0, 0), 1)
+    for x in (100, 100, 500):
+        doc.modelspace().add_blockref("MARK", (x, 200))
+    path = tmp_path / "marks.dxf"
+    doc.saveas(path)
+    return path
+
+
+def test_all_layout_query_instances_match_cli(tmp_path):
+    from pathlib import Path
+    import shutil
+
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    marks = _marks_dxf(tmp_path)
+    for path in (title, marks):
+        cli = _cli("query", path, "--instances", layout="all")
+        for result in _eval_all("query", path, instances=True):
+            assert result["instances"] == cli["instances"]
+            assert (result["total"], result["returned"]) == (cli["total"], cli["returned"])
+            assert result.get("dynamic_blocks") == cli.get("dynamic_blocks")
+            assert result["snapshot_version"] == cli["snapshot_version"]
+    # The title block has dynamic definitions; plain MARK inserts invent none.
+    assert _cli("query", title, "--instances", layout="all")["dynamic_blocks"]
+    assert "dynamic_blocks" not in _cli("query", marks, "--instances", layout="all")
+
+
+@pytest.mark.parametrize("loops", [False, True], ids=["stats", "loops"])
+def test_all_layout_measure_native_blocks_match_cli(tmp_path, loops):
+    from pathlib import Path
+    import shutil
+
+    title = tmp_path / "title.dwg"
+    shutil.copyfile(Path(__file__).parent / "fixtures/public_dwgs/title_block-iso.dwg", title)
+    flags = ["--loops"] if loops else []
+    cli = _cli("measure", title, *flags, layout="all")
+    assert cli["multi_layout"] is True and cli["dynamic_bom_variants"]
+    for result in _eval_all("measure", title, loops=loops):
+        assert result["multi_layout"] is True
+        assert result["dynamic_bom_variants"] == cli["dynamic_bom_variants"]
+        assert result["overlapping_block_duplicates_count"] == cli["overlapping_block_duplicates_count"]
+        assert result["layout_count"] == cli["layout_count"]
+        assert len(result["layouts_data"]) == len(cli["layouts_data"])
+
+    # Aggregate native counts cover the whole document once, whatever the layout count.
+    marks = _marks_dxf(tmp_path)
+    for result in (_cli("measure", marks, *flags, layout="all"), *_eval_all("measure", marks, loops=loops)):
+        assert result["overlapping_block_duplicates_count"] == 1
+        assert "dynamic_bom_variants" not in result
+
+
 def test_source_identity_three_interfaces(tmp_path):
     import cadpeek
     import ezdxf

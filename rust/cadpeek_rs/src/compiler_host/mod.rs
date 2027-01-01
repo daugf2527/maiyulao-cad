@@ -521,7 +521,12 @@ impl CadCompilerHost {
             "measure" => {
                 let raw = req_arg_str(args, 0, "measure(path, opts?)")?;
                 let p = self.resolve_str(raw)?;
-                call_measure_in_process(&p, args.get(1).and_then(Value::as_object))
+                let opts = args.get(1).and_then(Value::as_object);
+                // One request snapshot, as in the CLI, `cad.query` and `DrawingDoc.measure`:
+                // rows, loops or stats and their native block fields come from one file
+                // version, and a PDF decodes only the requested page(s).
+                let layout = opts.and_then(|o| o.get("layout")).and_then(Value::as_str).unwrap_or("auto");
+                crate::with_request_layout_snapshot(&p, layout, || call_measure_in_process(&p, opts))
                     .map(HostReturn::Json)
             }
             "audit" => {
@@ -1503,6 +1508,9 @@ fn measure_all_layouts_in_process(
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
+/// Callers open the request snapshot (`cad.measure`, `DrawingDoc.measure`), so every
+/// document read below, including [`crate::command_dispatch::with_measure_blocks`], is pinned
+/// to the same file version.
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1589,13 +1597,8 @@ pub(super) fn call_measure_in_process(
             serde_json::to_value(response)
                 .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
         };
-        // A caller that already projected a region may have pinned this file version.
-        return if crate::doc_loader::request_host_version(path).is_some() {
-            read_page()
-        } else {
-            crate::with_request_layout_snapshot(path, layout, read_page)
-        }
-        .map_err(String::from);
+        // Runs in the caller's request snapshot: a nested scope would drop a version it pinned.
+        return read_page().map_err(String::from);
     }
     if loops_mode {
         let min_area = opts

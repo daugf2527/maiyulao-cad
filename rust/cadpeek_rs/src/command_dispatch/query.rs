@@ -23,7 +23,9 @@ struct QueryMapExtra {
 }
 
 /// Dynamic definitions describe the drawing, independently of the current
-/// instance page. Use the same layout and rotation key as the CLI.
+/// instance page. Compiler payloads carry no query summary, so reuse the CLI's
+/// enrichment only when that layout and rotation already built it, and otherwise
+/// read the definitions from the request's document instead of building the summary.
 #[cfg(feature = "agent-compiler")]
 pub(crate) fn with_dynamic_blocks<T: Serialize>(
     file: &str,
@@ -31,7 +33,10 @@ pub(crate) fn with_dynamic_blocks<T: Serialize>(
     auto_rotate: bool,
     page: T,
 ) -> Result<impl Serialize, CadError> {
-    let blocks = match super::cached_query_enrich(file, layout, auto_rotate) {
+    let cached = (!layout.eq_ignore_ascii_case("all"))
+        .then(|| crate::elicitation_eval::peek_cached_query_enrich(file, layout, auto_rotate))
+        .flatten();
+    let blocks = match cached {
         Some(entry) => entry.dynamic_blocks.clone(),
         None => cad_enablers::extract_all_dynamic_blocks(&load_cad_doc_cached(file)?.doc),
     };

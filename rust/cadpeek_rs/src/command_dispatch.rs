@@ -782,18 +782,6 @@ pub struct QueryFinalizeOpts<'a> {
     pub save_context: bool,
 }
 
-fn cached_query_enrich(
-    file: &str,
-    layout: &str,
-    auto_rotate: bool,
-) -> Option<std::sync::Arc<elicitation_eval::CachedQueryEnrich>> {
-    if layout.eq_ignore_ascii_case("all") {
-        None
-    } else {
-        elicitation_eval::get_or_init_cached_query_enrich(file, layout, auto_rotate)
-    }
-}
-
 /// Unified query enrichment & context-envelope builder shared across CLI, MCP, and PyO3.
 ///
 /// Always addresses [`SCENE_CACHE`] using the exact `(file, layout, auto_rotate)` key when
@@ -809,7 +797,16 @@ pub fn finalize_query_context_and_enrich(
         save_context: opts.save_context,
         fields_filter: None,
     };
-    if let Some(qe) = cached_query_enrich(opts.file, opts.layout, opts.auto_rotate) {
+    let cached_enrich = if !opts.layout.eq_ignore_ascii_case("all") {
+        crate::elicitation_eval::get_or_init_cached_query_enrich(
+            opts.file,
+            opts.layout,
+            opts.auto_rotate,
+        )
+    } else {
+        None
+    };
+    if let Some(qe) = cached_enrich {
         let dyn_blocks =
             (opts.instances && !qe.dynamic_blocks.is_empty()).then(|| qe.dynamic_blocks.clone());
         let envelope = elicitation_eval::finalize_query_envelope_from_cache(
