@@ -169,3 +169,28 @@ def test_plot_flag_cannot_bring_constraints_back_but_lookalike_layers_still_plot
     svg = svg_path.read_text(encoding="utf-8", errors="ignore")
     assert "SYS_CONSTRAINT" not in svg
     assert "NUMBERED_CONSTRAINT" not in svg
+
+
+def test_xref_on_a_constraint_layer_frames_neither_render_nor_inspect_1329(tmp_path):
+    """An XREF inserted on a constraint layer never plots: `inspect` must not add its boxes back
+    after the walk dropped it, so `inspect.bbox` stays equal to `render.bbox`."""
+    child = ezdxf.new("R2010")
+    child.modelspace().add_lwpolyline([(0, 0), (10, 0), (10, 10), (0, 10)], close=True)
+    child.saveas(tmp_path / "child.dxf")
+
+    host = ezdxf.new("R2010")
+    host.layers.add("QQSYSCONSTRAINTQQ").dxf.plot = 1
+    host.blocks.new(name="CHILD", dxfattribs={"flags": ezdxf.lldxf.const.BLK_XREF,
+                                              "xref_path": "child.dxf"})
+    msp = host.modelspace()
+    msp.add_line((0, 0), (10, 10))
+    msp.add_blockref("CHILD", (100, 100), dxfattribs={"layer": "QQSYSCONSTRAINTQQ"})
+    raw = tmp_path / "raw_host.dxf"
+    host.saveas(raw)
+    path = tmp_path / "host.dxf"
+    path.write_text(raw.read_text(encoding="utf-8").replace("QQSYSCONSTRAINTQQ", "*ADSK_CONSTRAINTS"),
+                    encoding="utf-8")
+
+    res = cli_json("render", str(path), "-o", str(tmp_path / "host.png"), "--json")
+    assert res["bbox"] == pytest.approx([0, 0, 10, 10], abs=0.01)
+    assert inspect_bbox(path) == pytest.approx(res["bbox"], abs=0.01)

@@ -1743,6 +1743,14 @@ pub fn block_child_shown(
 /// [`block_child_shown`] for an entity of a block definition, as the block bounds paths measure
 /// it. A member on a dimensional-constraint system layer never plots, so like a top-level one it
 /// frames nothing, at any nesting depth (#1329).
+///
+/// Deliberate trade-off: an `INSERT` on a constraint layer drops its whole subtree from framing
+/// (here, in `InsertBoxWalk::member_shown` and in the sparse-insert expansion), unlike an
+/// `INSERT` on an OFF layer, whose members on visible layers still frame ([`OffInsertFrame`]).
+/// PDF export's `hide_unplottable` only turns the constraint layer invisible, i.e. OFF-like, so in
+/// theory such members could still draw outside the frame. AutoCAD never puts an `INSERT` on these
+/// hidden system layers, so the simpler rule stays; align it with the OFF semantics if a real
+/// drawing ever does.
 pub fn block_entity_shown(
     doc: &CadDocument,
     e: &EntityType,

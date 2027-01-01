@@ -33,9 +33,12 @@ pub fn reported_aci(aci: u16, rgb: Option<[u8; 3]>) -> u16 {
     }
 }
 
-/// The system layer AutoCAD keeps dynamic dimensional constraints on.
+/// The older name of the hidden system layer AutoCAD keeps dynamic dimensional constraints on.
 const DYNAMIC_CONSTRAINT_LAYER: &str = "*LayerNameForDynamicConstraint";
-/// The system layer of annotational constraints; only this one has numbered variants
+/// The newer name of the same hidden dynamic-constraint layer: ObjectARX `dbdim.h` calls it
+/// `DYNAMIC_CONSTRAINT_LAYER_HIDDEN`, the successor of `*LayerNameForDynamicConstraint`. It is
+/// not a layer for annotational constraints: those sit on ordinary layers and do plot, so they
+/// must never be matched here. Only this name is accepted with a numbered suffix
 /// (`*ADSK_CONSTRAINTS_1`, ...).
 const ADSK_CONSTRAINTS_LAYER: &str = "*ADSK_CONSTRAINTS";
 

@@ -668,7 +668,8 @@ fn expand_sparse_inserts_into_boxes(
     let scale = cad_enablers::document_annotation_scale(doc).name;
     for &e in ents {
         // A reference on a dimensional-constraint layer never plots (#1329): it framed nothing
-        // before expansion, so its expansion frames nothing either.
+        // before expansion, so its expansion frames nothing either. Its whole subtree is dropped,
+        // unlike an OFF INSERT; see `geometry_core::block_entity_shown` for that trade-off.
         if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
             continue;
         }
@@ -908,6 +909,12 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             }
         }
         if !entity_is_visible(e, ctx.layer_states) {
+            continue;
+        }
+        // A reference or underlay on a dimensional-constraint layer never plots (#1329):
+        // `PreparedLayout::prepare` frames none of it, so its page, attribute and XREF boxes
+        // must not come back here either. Paper-space viewports are collected above on purpose.
+        if cad_kernel::is_dynamic_constraint_layer(&e.common().layer) {
             continue;
         }
         let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(ctx.doc, e, ctx.anno_scale) else {
