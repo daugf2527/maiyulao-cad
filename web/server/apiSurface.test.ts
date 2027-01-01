@@ -220,7 +220,7 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
     }
   }
 
-  const visitPattern = (pattern: AstNode, target: AstNode, shadowed: ReadonlySet<string>) => {
+  const visitPattern = (pattern: AstNode, target: AstNode) => {
     for (const prop of (pattern.properties as AstNode[])) {
       if (prop.type !== 'Property' || !isAstNode(prop.key)) continue
       const name = keyName(prop.key, Boolean(prop.computed))
@@ -301,7 +301,7 @@ function collectFromAst(root: AstNode, hits: { pos: number; name: string }[], em
     ) {
       const pattern = (node.type === 'VariableDeclarator' ? node.id : node.left) as AstNode
       const target = (node.type === 'VariableDeclarator' ? node.init : node.right) as AstNode
-      visitPattern(pattern, target, shadowed)
+      visitPattern(pattern, target)
     } else if (!embedded && node.type === 'Literal' && typeof node.value === 'string') {
       collectEmbedded(node.value, hits, node.start ?? 0)
       return
