@@ -71,8 +71,36 @@ struct PlacementTree {
     moves: Vec<(Handle, Handle)>,
 }
 
+/// The layer each staged INSERT goes on, keyed by its path prefix: the one layer
+/// every leaf below that prefix is drawn on, the same common-layer rule
+/// `blockify` applies to the INSERTs it infers. The placement record keeps no
+/// INSERT layer, and a source block drawn on layer `"0"` paints its members on
+/// the INSERT's layer, so the leaves carry it. A prefix whose leaves disagree
+/// maps to `None` and its INSERT keeps the default layer `"0"`.
+fn prefix_layers<'a>(
+    doc: &CadDocument,
+    leaves: &[Leaf<'a>],
+) -> HashMap<&'a [u128], Option<String>> {
+    let mut layers = HashMap::<&'a [u128], Option<String>>::new();
+    for &(leaf, path) in leaves {
+        let layer = doc.get_entity(leaf).map(|e| e.common().layer.as_str());
+        for end in 1..=path.len() {
+            layers
+                .entry(&path[..end])
+                .and_modify(|common| {
+                    if common.as_deref() != layer {
+                        *common = None;
+                    }
+                })
+                .or_insert_with(|| layer.map(str::to_owned));
+        }
+    }
+    layers
+}
+
 impl PlacementTree {
     fn stage(&mut self, doc: &mut CadDocument, leaves: &[Leaf<'_>]) -> Option<Handle> {
+        let layers = prefix_layers(doc, leaves);
         for &(leaf, path) in leaves {
             let mut parent = doc.header.model_space_block_handle;
             for (depth, &id) in path.iter().enumerate() {
@@ -84,6 +112,9 @@ impl PlacementTree {
                     let block = allocate_named_block(doc, &name)?;
                     let mut insert = Insert::new(&name, Vector3::ZERO);
                     insert.common.owner_handle = parent;
+                    if let Some(Some(layer)) = layers.get(&path[..=depth]) {
+                        insert.common.layer = layer.clone();
+                    }
                     slot.insert((block, name));
                     self.inserts.push(
                         doc.add_entity(crate::expander::insert_entity(insert))
@@ -240,6 +271,83 @@ mod tests {
             let other = members(&reopened, members(&reopened, top[2])[0]);
             assert_eq!(other.len(), 1);
             assert_eq!(other[0].common().handle, sibling);
+        }
+    }
+
+    fn on_layer(doc: &mut CadDocument, instance: u128, layer: &str) {
+        let leaf = add(doc, instance);
+        doc.get_entity_mut(leaf).unwrap().common_mut().layer = layer.to_owned();
+    }
+
+    /// Every leaf under `e` with the layers of the INSERTs above it, top first.
+    fn chains(
+        doc: &CadDocument,
+        e: &EntityType,
+        above: &mut Vec<String>,
+        out: &mut Vec<(u128, Vec<String>)>,
+    ) {
+        match cad_kernel::as_insert(e) {
+            Some(insert) => {
+                above.push(e.common().layer.clone());
+                for child in doc.entities_in_block(&insert.block_name) {
+                    chains(doc, child, above, out);
+                }
+                above.pop();
+            }
+            None => out.push((saved(e.common()).unwrap().instance, above.clone())),
+        }
+    }
+
+    #[test]
+    fn staged_inserts_take_the_layer_shared_by_every_leaf_below_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+        register(&mut doc).unwrap();
+        for name in ["A-DOOR", "A-WIN"] {
+            let mut layer = acadrust::tables::Layer::new(name);
+            layer.handle = doc.allocate_handle();
+            doc.layers.add(layer).unwrap();
+        }
+        // Uniform group: both levels inherit the members' layer.
+        on_layer(&mut doc, 1, "A-DOOR");
+        on_layer(&mut doc, 2, "A-DOOR");
+        on_layer(&mut doc, 2, "A-DOOR");
+        // Mixed group: the root keeps "0", each nested INSERT takes its own leaves' layer.
+        on_layer(&mut doc, 3, "A-DOOR");
+        on_layer(&mut doc, 4, "A-WIN");
+        // Leaves on "0" never invent another layer.
+        add(&mut doc, 5);
+        let paths = HashMap::from([
+            (1, vec![10]),
+            (2, vec![10, 20]),
+            (3, vec![40, 50]),
+            (4, vec![40, 60]),
+            (5, vec![70]),
+        ]);
+        let mut recovery = Recovery::default();
+        assert_eq!(restore(&mut doc, &paths, &mut recovery), (6, 3));
+        lineage::initialize(&mut doc).unwrap();
+        recovery.persist(&mut doc).unwrap();
+        let path = dir.path().join("layers.dwg");
+        DwgWriter::write_to_file(&path, &doc).unwrap();
+        let reopened = DwgReader::from_file(&path).unwrap().read().unwrap();
+        let l = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let expected = [
+            (1, l(&["A-DOOR"])),
+            (2, l(&["A-DOOR", "A-DOOR"])),
+            (2, l(&["A-DOOR", "A-DOOR"])),
+            (3, l(&["0", "A-DOOR"])),
+            (4, l(&["0", "A-WIN"])),
+            (5, l(&["0"])),
+        ];
+        for doc in [&doc, &reopened] {
+            let mut out = Vec::new();
+            for root in doc.model_space_entities() {
+                assert!(cad_kernel::as_insert(root).is_some());
+                chains(doc, root, &mut Vec::new(), &mut out);
+            }
+            out.sort();
+            assert_eq!(out, expected);
         }
     }
 
