@@ -355,17 +355,17 @@ pub fn resolve_measure_priors<'a>(
     explicit_scale: Option<f64>,
     pack: &'a RulePack,
 ) -> (Option<&'a str>, Option<f64>, bool) {
-    let unit_is_explicit = explicit_unit
-        .map(|u| {
-            let t = u.trim();
-            !t.is_empty() && !t.eq_ignore_ascii_case("auto")
-        })
-        .unwrap_or(false);
+    // Empty and "auto" defer to the drawing even when saved in a project.
+    // Keep other spellings for the unit parser to validate as usual.
+    let specifies_unit = |raw: &str| {
+        let unit = raw.trim();
+        !unit.is_empty() && !unit.eq_ignore_ascii_case("auto")
+    };
 
-    let (eff_unit, unit_from_context) = if unit_is_explicit {
+    let (eff_unit, unit_from_context) = if explicit_unit.is_some_and(specifies_unit) {
         (explicit_unit, false)
-    } else if let Some(ref ctx_unit) = pack.context.base_unit {
-        (Some(ctx_unit.as_str()), true)
+    } else if let Some(unit) = pack.context.base_unit.as_deref().filter(|u| specifies_unit(u)) {
+        (Some(unit), true)
     } else {
         (explicit_unit, false)
     };
@@ -489,6 +489,13 @@ mod tests {
         assert_eq!(u2, Some("m"));
         assert_eq!(s2, Some(10.0));
         assert!(!from_ctx2);
+
+        assert_eq!(resolve_measure_priors(Some("auto"), None, &pack), (Some("mm"), Some(50.0), true));
+        let mut automatic = pack.clone();
+        for raw in ["auto", " AuTo ", "", "  "] {
+            automatic.context.base_unit = Some(raw.into());
+            assert_eq!(resolve_measure_priors(None, None, &automatic), (None, Some(50.0), false));
+        }
 
         assert_eq!(resolve_audit_domain("core", &pack), "aec");
         assert_eq!(resolve_audit_domain("mcad", &pack), "mcad");
