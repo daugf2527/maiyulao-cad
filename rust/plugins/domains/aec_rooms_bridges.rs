@@ -856,15 +856,23 @@ pub(crate) fn single_line_door_bridges(
         }
         let ux = dx / len;
         let uy = dy / len;
+        // The wall's ends lie on the representative's carrier line. A copy only moves an end when
+        // it reaches past it by more than rounding, and then the end is its projection onto that
+        // line: a near-coincident copy (laterally offset by up to `sl_snap`) flush with the
+        // wall's end projects a rounding error past it far from the origin, and taking the copy's
+        // own point there shifted the doorway by the copy's offset (#1374, #1385 CI).
+        let mag = s.a[0].abs().max(s.a[1].abs()).max(s.b[0].abs()).max(s.b[1].abs());
+        let slack = 64.0 * f64::EPSILON * (mag + len);
         let mut ends = [(0.0, s.a, [-ux, -uy]), (len, s.b, [ux, uy])];
         for &mi in &members[1..] {
             let m = &cand_segs[mi];
             for q in [m.a, m.b] {
                 let along = (q[0] - s.a[0]) * ux + (q[1] - s.a[1]) * uy;
-                if along < ends[0].0 {
-                    ends[0] = (along, q, ends[0].2);
-                } else if along > ends[1].0 {
-                    ends[1] = (along, q, ends[1].2);
+                let on_line = [s.a[0] + ux * along, s.a[1] + uy * along];
+                if along < ends[0].0 - slack {
+                    ends[0] = (along, on_line, ends[0].2);
+                } else if along > ends[1].0 + slack {
+                    ends[1] = (along, on_line, ends[1].2);
                 }
             }
         }

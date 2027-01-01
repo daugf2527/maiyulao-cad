@@ -5247,10 +5247,68 @@ mod tests {
         for (k, (shape, near)) in shapes.into_iter().enumerate() {
             let single = run(shape);
             for copies in 2..=3 {
-                assert_eq!(run(&shape.repeat(copies)), single, "shape {k} x{copies}");
+                // `RawSeg` is `Clone`, not `Copy`, so `<[_]>::repeat` does not apply.
+                let repeated: Vec<RawSeg> =
+                    (0..copies).flat_map(|_| shape.iter().cloned()).collect();
+                assert_eq!(run(&repeated), single, "shape {k} x{copies}");
             }
             let with_near: Vec<RawSeg> = shape.iter().chain(near).cloned().collect();
             assert_eq!(run(&with_near), single, "shape {k} + near copy");
+        }
+    }
+
+    /// A near-coincident copy flush with one end of its wall leaves that end where it is, under
+    /// rigid motions far from the origin. There the copy's flush end projects a rounding error past
+    /// the wall's end; taking the copy's own point moved the doorway by the copy's 0.4 mm offset
+    /// (#1385 CI: the floating cross + near copy, rotated and 1e7 from the origin).
+    #[test]
+    fn single_line_near_copy_flush_with_a_wall_end_keeps_the_wall_end() {
+        for (deg, off) in [(0.0, [0.0, 0.0]), (33.3, [-2.5e6, 4.0e6]), (137.0, [1.0e7, -1.0e7])] {
+            let (sn, cs) = f64::to_radians(deg).sin_cos();
+            let m = |p: [f64; 2]| [p[0] * cs - p[1] * sn + off[0], p[0] * sn + p[1] * cs + off[1]];
+            let seg = |a: [f64; 2], b: [f64; 2]| wall_line(m(a), m(b));
+            let hall = [
+                seg([0., 0.], [10000., 0.]),
+                seg([10000., 0.], [10000., 8000.]),
+                seg([10000., 8000.], [0., 8000.]),
+                seg([0., 8000.], [0., 0.]),
+            ];
+            let run = |strokes: &[RawSeg]| {
+                let walls: Vec<RawSeg> = hall.iter().chain(strokes).cloned().collect();
+                let indices: Vec<_> = (0..walls.len()).collect();
+                let mut out = Vec::new();
+                single_line_door_bridges(&walls, &indices, 10., 500., 2000., 0.98, &mut out);
+                out.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                out
+            };
+            for half in [150., 300., 1000.] {
+                let cross = [
+                    seg([2000. - half, 2000.], [2000. + half, 2000.]),
+                    seg([2000., 2000. - half], [2000., 2000. + half]),
+                ];
+                // Each copy is flush with one end of its stroke and 1 mm short of the other.
+                let near = [
+                    seg([2000. - half, 2000.4], [2000. + half - 1., 2000.4]),
+                    seg([2000.4, 2000. + half], [2000.4, 2000. - half + 1.]),
+                ];
+                let single = run(&cross);
+                let with_near: Vec<RawSeg> = cross.iter().chain(&near).cloned().collect();
+                assert_eq!(run(&with_near), single, "deg={deg} half={half}");
+            }
+            // A shorter copy reaching 50 mm past the wall's lower end does move it, onto the
+            // wall's own line: the corner ray starts where a single 450 mm stroke would start.
+            let wall = seg([2000., 1050.], [2000., 1450.]);
+            let past = seg([2000.4, 1000.], [2000.4, 1350.]);
+            let got = run(&[wall, past]);
+            let want = run(&[seg([2000., 1000.], [2000., 1450.])]);
+            assert!(!want.is_empty(), "deg={deg}");
+            assert_eq!(got.len(), want.len(), "deg={deg} got={got:?} want={want:?}");
+            for (g, w) in got.iter().zip(&want) {
+                for (gp, wp) in [(g.0, w.0), (g.1, w.1)] {
+                    let d = (gp[0] - wp[0]).hypot(gp[1] - wp[1]);
+                    assert!(d < 1e-6, "deg={deg} got={got:?} want={want:?}");
+                }
+            }
         }
     }
 
