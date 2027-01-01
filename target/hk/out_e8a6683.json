@@ -1,6 +1,0 @@
-{
-  "ok": false,
-  "error_code": "RESOURCE_LIMIT",
-  "message": "ResourceLimitExceeded: cached document needs ~548274730 bytes, 0 reserved, 510426112 available budget",
-  "hint": "Reduce concurrency or drawing size. Check CADPEEK_WORKING_SET_MB and operating system limits."
-}
