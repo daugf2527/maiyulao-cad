@@ -440,6 +440,10 @@ pub struct TitleCandidate {
 #[derive(Serialize, Clone, Debug)]
 pub struct OtherLayoutHint {
     pub name: String,
+    /// Exact DXF tab name, present only when `name` (decoded) differs from it or `hint`
+    /// does not spell it out (selector-named tab or manual-quoting placeholder).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_name: Option<String>,
     pub entities: usize,
     pub texts: usize,
     pub direct_native_tables: usize,

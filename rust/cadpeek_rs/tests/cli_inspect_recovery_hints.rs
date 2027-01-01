@@ -331,6 +331,7 @@ fn other_layout_hints_route_selector_and_shell_sensitive_names() {
         match raw {
             "auto" | "ALL" => {
                 assert_eq!(hint, "Re-run with --layout all", "{raw:?}");
+                assert_eq!(entry["raw_name"], raw, "{raw:?}: {entry}");
                 let all = inspect(&split_hint_argv(hint.strip_prefix("Re-run with ").unwrap()));
                 assert!(all.to_string().contains(&want), "{raw:?}: {all}");
             }
@@ -339,12 +340,15 @@ fn other_layout_hints_route_selector_and_shell_sensitive_names() {
                 assert_eq!(hint, "Re-run with --layout \"R&D #2\"", "{raw:?}");
                 let args = split_hint_argv(hint.strip_prefix("Re-run with ").unwrap());
                 assert_eq!(args, ["--layout", raw]);
+                assert!(entry.get("raw_name").is_none(), "{raw:?}: {entry}");
                 assert_eq!(extracted_texts(&inspect(&args)), [want], "{raw:?}");
             }
             _ => {
                 assert_eq!(hint, MANUAL, "{raw:?}");
-                // The placeholder stands for the raw name, which reopens exactly this tab.
-                let reopened = inspect(&["--layout".to_owned(), raw.to_owned()]);
+                // The placeholder stands for `raw_name`, which reopens exactly this tab.
+                let exact = entry["raw_name"].as_str().unwrap_or_else(|| panic!("{entry}"));
+                assert_eq!(exact, raw);
+                let reopened = inspect(&["--layout".to_owned(), exact.to_owned()]);
                 assert_eq!(extracted_texts(&reopened), [want], "{raw:?}");
             }
         }

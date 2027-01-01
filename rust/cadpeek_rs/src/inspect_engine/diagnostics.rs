@@ -123,29 +123,65 @@ pub(crate) fn compute_3d_solid_dominance(
 /// and keeps `%%` pairs anyway: DXF control codes put digits or one letter after
 /// `%%`, which practically never spell a set variable, and hiding every raw name
 /// with `%%` would defeat the hint.
-fn other_layout_hint(raw: &str) -> String {
+///
+/// Returns the hint and whether it spells `raw` out. When it does not (a selector
+/// or a placeholder), the caller exposes the exact name as `raw_name`.
+fn other_layout_hint(raw: &str) -> (String, bool) {
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
         // These are selectors. Only enumeration can reach the literal tab.
-        return "Re-run with --layout all".to_owned();
+        return ("Re-run with --layout all".to_owned(), false);
     }
     let separator = if raw.starts_with('-') { "=" } else { " " };
     if needs_manual_quoting(raw) {
-        return format!("Re-run with --layout{separator}\"REPLACE WITH EXACT LAYOUT NAME\"");
+        let hint = format!("Re-run with --layout{separator}\"REPLACE WITH EXACT LAYOUT NAME\"");
+        return (hint, false);
     }
-    format!("Re-run with --layout{separator}\"{raw}\"")
+    (format!("Re-run with --layout{separator}\"{raw}\""), true)
 }
 
 /// Characters that change meaning inside double quotes in at least one shell:
 /// `$` and `` ` `` (POSIX, PowerShell), `!` (bash history, cmd delayed
 /// expansion), `"`, `\` (no escape is correct in every shell, and AutoCAD
 /// forbids it in layout names anyway), PowerShell's typographic quotes, and
-/// control characters. A lone `%` outside a DXF `%%` pair could start a cmd.exe
-/// `%VAR%` expansion. `%%` pairs pass here; their remaining cmd.exe risk is
-/// described on [`other_layout_hint`].
+/// control characters. Invisible format characters (Unicode `Cf`, such as
+/// U+200B or U+202E) are literal in every shell, but a printed hint hides or
+/// reorders them, so what the user reads or retypes is not the raw name. A lone
+/// `%` outside a DXF `%%` pair could start a cmd.exe `%VAR%` expansion. `%%`
+/// pairs pass here; their remaining cmd.exe risk is described on
+/// [`other_layout_hint`].
 fn needs_manual_quoting(raw: &str) -> bool {
     raw.contains(['$', '`', '!', '"', '\\', '\u{201C}', '\u{201D}', '\u{201E}'])
-        || raw.chars().any(char::is_control)
+        || raw.chars().any(|c| c.is_control() || is_format_char(c))
         || raw.split("%%").any(|part| part.contains('%'))
+}
+
+/// Unicode general category `Cf` (Format), which `char::is_control` (`Cc`) leaves out.
+/// Listed by hand from Unicode 15.1 to avoid a Unicode tables dependency.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// Build `rich_other_layouts` and `other_layouts` hints from layout summaries and discovered
@@ -177,13 +213,19 @@ pub(crate) fn build_other_layout_hints(
     let other_layouts: Vec<OtherLayoutHint> = layouts
         .iter()
         .filter(|l| l.raw_name != raw_layout && l.entities > 0)
-        .map(|l| OtherLayoutHint {
-            name: l.name.clone(),
-            entities: l.entities,
-            texts: l.direct_texts,
-            direct_native_tables: l.direct_native_tables,
-            drawing_title: paper_titles.get(&l.block_handle).copied().cloned(),
-            hint: other_layout_hint(&l.raw_name),
+        .map(|l| {
+            let (hint, names_raw) = other_layout_hint(&l.raw_name);
+            OtherLayoutHint {
+                name: l.name.clone(),
+                // `layouts[].raw_name` can be pruned by the budget while `other_layouts`
+                // stays, so carry the exact name whenever neither `name` nor `hint` shows it.
+                raw_name: (!names_raw || l.raw_name != l.name).then(|| l.raw_name.clone()),
+                entities: l.entities,
+                texts: l.direct_texts,
+                direct_native_tables: l.direct_native_tables,
+                drawing_title: paper_titles.get(&l.block_handle).copied().cloned(),
+                hint,
+            }
         })
         .collect();
     (rich_other_layouts, other_layouts)
