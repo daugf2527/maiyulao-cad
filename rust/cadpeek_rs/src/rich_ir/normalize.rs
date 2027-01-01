@@ -112,8 +112,9 @@ struct CachedPreparedArtifact {
     path_key: String,
     layout_lower: String,
     auto_rotate: bool,
-    /// Block bounds, the smart bbox and the decoded layout name all measure SHX text with it.
-    shx_dir: Option<PathBuf>,
+    /// Active SHX registry identity (captures `CAD_SHX_DIR`, request `shx_dir`, local doc dirs,
+    /// and cache clears) without pinning the registry in memory against pressure trimming.
+    shx_registry: std::sync::Weak<cad_shx::ShxFontRegistry>,
     smart_bbox_computed: bool,
     raw_layout: String,
     decoded_layout: String,
@@ -144,9 +145,12 @@ pub(crate) struct RenderFrame<'s> {
 }
 
 impl<'s> RenderFrame<'s> {
-    /// The SHX search directory the text context actually uses: a blank one means none.
+    /// The SHX search directory the text context actually uses: a blank one means none, and
+    /// `components().as_path()` strips trailing slashes so `fonts/` and `fonts` share a registry.
     fn shx_path(&self) -> Option<&'s Path> {
-        self.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new)
+        self.shx_dir
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Path::new(s).components().as_path())
     }
 }
 
@@ -223,13 +227,12 @@ impl<'a> PreparedLayout<'a> {
         }
         let path_key = key_path.into_owned();
         let layout_lower = layout_arg.trim().to_ascii_lowercase();
-        // `Path` equality compares components, so `fonts/` and `fonts` share an entry.
-        let shx_dir = frame.shx_path();
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
         let cache = PREPARED_ARTIFACT_CACHE
             .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(PREPARED_CACHE_CAPACITY)));
         let hit = {
             let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-            entries.retain(|e| e.doc_weak.strong_count() > 0);
+            entries.retain(|e| e.doc_weak.strong_count() > 0 && e.shx_registry.strong_count() > 0);
             let pos = entries.iter().position(|e| {
                 e.doc_weak
                     .upgrade()
@@ -237,7 +240,9 @@ impl<'a> PreparedLayout<'a> {
                     && e.path_key == path_key
                     && e.layout_lower == layout_lower
                     && e.auto_rotate == auto_rotate
-                    && e.shx_dir.as_deref() == shx_dir
+                    && e.shx_registry
+                        .upgrade()
+                        .is_some_and(|alive| Arc::ptr_eq(&alive, &shx_registry))
                     && (!need_bbox || e.smart_bbox_computed)
             });
             pos.map(|i| {
@@ -289,7 +294,7 @@ impl<'a> PreparedLayout<'a> {
             path_key,
             layout_lower,
             auto_rotate,
-            shx_dir: shx_dir.map(Path::to_path_buf),
+            shx_registry: Arc::downgrade(&shx_registry),
             smart_bbox_computed: need_bbox,
             raw_layout: prep.raw_layout.clone(),
             decoded_layout: prep.decoded_layout.clone(),
@@ -306,7 +311,7 @@ impl<'a> PreparedLayout<'a> {
             spatial_cache: Arc::clone(&prep.spatial_cache),
         });
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|e| e.doc_weak.strong_count() > 0);
+        entries.retain(|e| e.doc_weak.strong_count() > 0 && e.shx_registry.strong_count() > 0);
         if entries.len() >= PREPARED_CACHE_CAPACITY {
             entries.remove(0);
         }
@@ -9052,6 +9057,10 @@ mod tests {
             &plain.spatial_cache,
             &PreparedLayout::prepare_cached(&doc, path, "Model", false, true).unwrap().spatial_cache,
         ));
+        // Clearing the SHX registry cache invalidates prepared layouts without retaining the old registry.
+        cad_shx::clear_shx_registry_cache();
+        let refreshed = prepare(None);
+        assert!(!Arc::ptr_eq(&plain.spatial_cache, &refreshed.spatial_cache));
     }
 
     #[test]
