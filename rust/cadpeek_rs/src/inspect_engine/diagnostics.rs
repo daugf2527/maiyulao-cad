@@ -128,11 +128,13 @@ pub(crate) fn build_other_layout_hints(
         })
         .cloned()
         .collect();
+    // Key by block handle: `hint` targets the exact raw tab, so the title must come from that
+    // same sheet and not from another one whose decoded name happens to match.
     let paper_titles: HashMap<_, _> = paper_layouts_summary
         .iter()
         .filter_map(|p| {
             Some((
-                p.name.as_str(),
+                p.block_handle,
                 p.title_block.as_ref()?.drawing_title.as_ref()?,
             ))
         })
@@ -145,7 +147,7 @@ pub(crate) fn build_other_layout_hints(
             entities: l.entities,
             texts: l.direct_texts,
             direct_native_tables: l.direct_native_tables,
-            drawing_title: paper_titles.get(l.name.as_str()).copied().cloned(),
+            drawing_title: paper_titles.get(&l.block_handle).copied().cloned(),
             hint: other_layout_hint(&l.raw_name),
         })
         .collect();

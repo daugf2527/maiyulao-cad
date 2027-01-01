@@ -591,6 +591,7 @@ fn collect_paper_layouts_summary(
                 .filter_map(|t| t.table_title.clone())
                 .collect(),
             title_block_budget_capped: ps_pslg_capped,
+            block_handle: ls_sum.block_handle,
         });
         if !hybrid {
             continue;
@@ -1815,6 +1816,120 @@ mod tests {
         assert_eq!(other[0].name, "Sheet1");
         assert_eq!(other[0].texts, 3);
         assert_eq!(other[0].hint, "Re-run with --layout \"Sheet1\"");
+    }
+
+    fn hint_layout(name: &str, raw: &str, handle: u64) -> LayoutSummary {
+        LayoutSummary {
+            name: name.to_string(),
+            raw_name: raw.to_string(),
+            entities: 3,
+            annotations: 0,
+            direct_texts: 3,
+            direct_native_tables: 0,
+            block_handle: Handle::new(handle),
+        }
+    }
+
+    fn titled_paper(name: &str, handle: u64, title: &str) -> PaperLayoutSummary {
+        PaperLayoutSummary {
+            name: name.to_string(),
+            title_block: Some(TitleBlockInfo {
+                attribute_bbox: None,
+                source: "grid_table",
+                bbox: [0.0, 0.0, 180.0, 60.0],
+                company: None,
+                project: None,
+                drawing_title: Some(title.to_string()),
+                drawing_title_candidate: None,
+                drawing_no: None,
+                scale: None,
+                date: None,
+                author: None,
+                fields: BTreeMap::new(),
+                fields_rejected: vec![],
+                raw_rows: vec![],
+                title_block_raw_cells: vec![],
+                grid: vec![],
+            }),
+            design_notes_count: 0,
+            grid_tables_count: 0,
+            native_tables_count: 0,
+            native_table_titles: vec![],
+            title_block_budget_capped: false,
+            block_handle: Handle::new(handle),
+        }
+    }
+
+    #[test]
+    fn other_layout_titles_follow_the_exact_tab_not_the_decoded_alias() {
+        let layouts = vec![
+            hint_layout("Model", "Model", 0x1F),
+            hint_layout("TabA", "TabA", 0x20),
+            hint_layout("TabA", "Tab%%065", 0x30),
+            hint_layout("Untitled", "Untitled", 0x40),
+        ];
+        // Same decoded name on both summaries, listed out of tab order: only the block handle
+        // can pair each title with the sheet its hint reopens.
+        let papers = vec![
+            titled_paper("TabA", 0x30, "SECOND SHEET"),
+            titled_paper("TabA", 0x20, "FIRST SHEET"),
+        ];
+        let (_, other) = build_other_layout_hints(&layouts, "Model", &papers);
+        let got: Vec<_> = other
+            .iter()
+            .map(|o| (o.name.as_str(), o.hint.as_str(), o.drawing_title.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("TabA", "Re-run with --layout \"TabA\"", Some("FIRST SHEET")),
+                ("TabA", "Re-run with --layout \"Tab%%065\"", Some("SECOND SHEET")),
+                ("Untitled", "Re-run with --layout \"Untitled\"", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn other_layout_hints_cover_selector_shell_and_escape_names() {
+        const ALL: &str = "Re-run with --layout all";
+        const MANUAL: &str = "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"";
+        const MANUAL_EQ: &str = "Re-run with --layout=\"REPLACE WITH EXACT LAYOUT NAME\"";
+        let cases = [
+            // Literal tabs named like selectors are only reachable through enumeration.
+            ("auto", ALL),
+            ("AUTO", ALL),
+            ("All", ALL),
+            ("", ALL),
+            // Near misses are ordinary names.
+            ("autos", "Re-run with --layout \"autos\""),
+            ("-all", "Re-run with --layout=\"-all\""),
+            // Shell-sensitive inside double quotes, or unprintable: leave quoting to the user.
+            ("Cost$1", MANUAL),
+            ("Tab`x`", MANUAL),
+            ("Hi!", MANUAL),
+            ("Say \"A\"", MANUAL),
+            ("Tab\tB", MANUAL),
+            ("Tab\u{7f}", MANUAL),
+            ("-$x", MANUAL_EQ),
+            // Backslashes are escaped so a POSIX shell hands back the exact name.
+            ("A\\B", "Re-run with --layout \"A\\\\B\""),
+            ("End\\", "Re-run with --layout \"End\\\\\""),
+            ("-C\\D", "Re-run with --layout=\"-C\\\\D\""),
+            // Characters that are literal inside double quotes stay as they are.
+            ("Room's 1", "Re-run with --layout \"Room's 1\""),
+            ("图纸%%0651", "Re-run with --layout \"图纸%%0651\""),
+        ];
+        for (i, (raw, want)) in cases.into_iter().enumerate() {
+            let layouts = vec![
+                hint_layout("Model", "Model", 0x1F),
+                hint_layout("decoded", raw, 0x100 + i as u64),
+            ];
+            let (_, other) = build_other_layout_hints(&layouts, "Model", &[]);
+            assert_eq!(other.len(), 1, "{raw:?}");
+            assert_eq!(other[0].name, "decoded", "{raw:?}");
+            assert_eq!(other[0].hint, want, "{raw:?}");
+            assert_eq!(other[0].drawing_title, None, "{raw:?}");
+        }
     }
 }
 

@@ -1007,6 +1007,10 @@ pub struct PaperLayoutSummary {
     pub native_table_titles: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub title_block_budget_capped: bool,
+    /// Paper block walked for this summary. Decoded `name`s can collide (`Tab%%065` decodes
+    /// to `TabA`), so joins back to a `LayoutSummary` use this handle, never `name`.
+    #[serde(skip)]
+    pub(crate) block_handle: Handle,
 }
 
 /// Compact R*Tree entity row: `(handle, dxftype, layer, aci, xmin, ymin, xmax, ymax)`.
