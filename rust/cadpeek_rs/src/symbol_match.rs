@@ -27,6 +27,11 @@ const MAX_TEMPLATE_SAMPLES: usize = 180;
 const MAX_CANDIDATE_HYPOTHESES: usize = 4_000;
 const DEFAULT_MATCH_WORK_BUDGET: usize = 250_000;
 const MAX_RETURNED_MATCHES: usize = 2_000;
+/// Hypothesis dedup cell, as a fraction of the scaled template diagonal: proposals whose
+/// template centers land in one cell (same rotation/scale bin) are one hypothesis.
+const HYPOTHESIS_CELL_FRAC: f64 = 0.15;
+/// Floor on the hypothesis dedup cell so a degenerate template diagonal cannot make it vanish.
+const MIN_HYPOTHESIS_CELL: f64 = 1e-3;
 
 /// Lock-free geometric evaluation budget shared across sequential or parallel `rayon` template
 /// matching calls, replacing ad-hoc per-density magic thresholds.
@@ -768,6 +773,9 @@ fn center_key(center: [f64; 2]) -> [u64; 2] {
 #[derive(Debug, Default)]
 struct CenterGrid {
     cells: HashMap<(i32, i64, i64), Vec<usize>>,
+    /// Octaves holding at least one circle. A probe only visits these, so a wide scale band
+    /// over a drawing with few circle sizes is not charged for octaves that cannot match.
+    levels: BTreeSet<i32>,
 }
 
 impl CenterGrid {
@@ -785,18 +793,24 @@ impl CenterGrid {
 
     fn build(circs: &[Circ2]) -> Self {
         let mut cells: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut levels = BTreeSet::new();
         for (i, c) in circs.iter().enumerate() {
             if c.r > 0.0 && c.r.is_finite() && c.c.iter().all(|v| v.is_finite()) {
-                cells.entry(Self::cell(Self::level(c.r), c.c)).or_default().push(i);
+                let level = Self::level(c.r);
+                levels.insert(level);
+                cells.entry(Self::cell(level, c.c)).or_default().push(i);
             }
         }
-        Self { cells }
+        Self { cells, levels }
     }
 }
 
 /// Complete concentric fits of `template` built from the drawing circles concentric with
 /// `probe` (see [`circles_concentric`], so drafting noise on a center still counts), outermost
 /// first. `None` means the budget ran out.
+///
+/// Cost per probe: one unit per 3x3 cell in each occupied octave of the scaled radius range,
+/// one per circle in those cells, and one per template ring checked against a candidate.
 ///
 /// Every fit is returned, not just the outermost: with a 10/5 template and 20/10/5 drawn on one
 /// center both 20/10 and 10/5 are complete, and scoring decides which one the drawing shows.
@@ -822,7 +836,8 @@ fn ring_seeds(
         .circles_by_center_grid
         .get_or_init(|| CenterGrid::build(&index.circs));
     let mut rings: Vec<Circ2> = Vec::new();
-    for level in CenterGrid::level(r_lo)..=CenterGrid::level(r_hi) {
+    let (level_lo, level_hi) = (CenterGrid::level(r_lo), CenterGrid::level(r_hi));
+    for &level in grid.levels.range(level_lo..=level_hi) {
         let (_, gx, gy) = CenterGrid::cell(level, probe.c);
         for x in gx.saturating_sub(1)..=gx.saturating_add(1) {
             for y in gy.saturating_sub(1)..=gy.saturating_add(1) {
@@ -850,6 +865,9 @@ fn ring_seeds(
     let mut seeds = Vec::new();
     // The outermost drawing ring can be unrelated. Check all template radii
     // before giving a candidate priority, allowing only scaling roundoff.
+    // Radius noise is deliberately not tolerated here: a copy whose ring radii carry drafting
+    // noise gets no ring seed and falls back to the per-circle rotation-invariant proposal in
+    // the caller, which still finds it, only without complete-ring priority in the grid.
     'outer: for outer in rings.iter().rev() {
         let scale = outer.r / anchor.r;
         if !(scale_band.0..=scale_band.1).contains(&scale) {
@@ -1011,7 +1029,7 @@ pub(crate) fn match_template_from_geoms_with_budget<'a>(
         } else {
             sim.scale
         };
-        let cell = (tpl_diag * grid_scale * 0.15).max(1e-3);
+        let cell = (tpl_diag * grid_scale * HYPOTHESIS_CELL_FRAC).max(MIN_HYPOTHESIS_CELL);
         let c_w = sim.apply([0.0, 0.0]);
         let key = (
             (c_w[0] / cell).round() as i64,
@@ -1616,6 +1634,33 @@ mod tests {
     use super::*;
     use acadrust::entities::{Circle, Line};
     use acadrust::{CadDocument, EntityType, Vector3};
+
+    #[test]
+    fn ring_seeds_charge_only_occupied_radius_octaves() {
+        // Template 10/5 over a 0.1..10 scale band spans about nine radius octaves, but the
+        // drawing only has circles in three of them (5, 10 and a far-off 60).
+        let mut doc = CadDocument::new();
+        for (cx, radius) in [(0., 5.), (0., 10.), (1000., 60.)] {
+            let ring = Circle::from_coords(cx, 0., 0., radius);
+            doc.add_entity(EntityType::Circle(ring)).unwrap();
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let index = SceneGeomIndex::from_rich_ir(&ir, None);
+        let circle = |r: f64| Circ2 { c: [0., 0.], r, entity_idx: None, in_block: false };
+        let template = [circle(10.), circle(5.)];
+        let probe = circle(10.);
+        let limit = 1_000;
+        let budget = MatchWorkBudget::new(limit);
+        let seeds = ring_seeds(&index, &probe, &template, (0.1, 10.0), &budget).unwrap();
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].scale, 1.);
+        // 3 occupied octaves x 9 cells, the 2 rings in the probe's cells, and one template
+        // ring check for each of the 2 candidate outer rings (10 fits, 5 misses 2.5).
+        let used = limit - budget.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(used, 3 * 9 + 2 + 2);
+        assert!(!budget.is_exhausted());
+    }
 
     #[test]
     fn overlapping_single_circles_do_not_exhaust_the_ring_budget() {
