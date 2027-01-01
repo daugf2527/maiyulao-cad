@@ -698,6 +698,7 @@ impl OpenDocHandle {
         let (bbox, bbox_unavailable_reason) =
             match crate::drawing::session::fast_visible_layout_extents(
                 &self.cached.doc,
+                &active_layout,
                 &top_ents,
                 layer_states,
             ) {
@@ -801,7 +802,8 @@ impl OpenDocHandle {
                 let Some(ins) = ins_opt else {
                     continue;
                 };
-                if !ins.block_name.to_ascii_lowercase().contains(pat.as_str()) {
+                let (effective, _) = crate::resolve_effective_block_name_rs(&self.cached.doc, ins);
+                if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
                     continue;
                 }
             }

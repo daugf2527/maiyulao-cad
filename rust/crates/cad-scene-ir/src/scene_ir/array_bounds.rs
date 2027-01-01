@@ -137,6 +137,9 @@ impl Envelope {
                     }
                 }
                 for a in &ins.attributes {
+                    if !cad_kernel::attrib_display_visible(a, doc.header.attribute_visibility) {
+                        continue;
+                    }
                     if a.common.xdictionary_handle.is_some() || a.is_multiline {
                         return None;
                     }
