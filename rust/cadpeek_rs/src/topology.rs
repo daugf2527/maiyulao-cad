@@ -396,6 +396,15 @@ fn is_symbolic_formula_dim(s: &str) -> bool {
     has_formula
 }
 
+/// Whether an explicit override's raw `shown / measured` ratio agrees with a valid drawing scale
+/// or with identity (`1:1`, i.e. the override restates the measurement). Uses the same inclusive
+/// band as scale snapping, so a ratio that snaps to a valid scale is never a mismatch against it.
+fn override_ratio_matches_valid_scale(ratio: f64, valid_scales: &[f64]) -> bool {
+    use crate::scale_consensus::within_standard_snap_band;
+    within_standard_snap_band(ratio, 1.0)
+        || valid_scales.iter().any(|&s| within_standard_snap_band(ratio, s))
+}
+
 fn is_descriptive_or_range_dim(s: &str) -> bool {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -789,7 +798,9 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 override_text: ov,
                                 measured_cad: r2(meas),
                                 parsed_shown: parsed,
-                                ratio: ratio.map(r2),
+                                // Raw: the valid-scale match needs full precision (enlargements),
+                                // and the emitted ratio keeps 12 significant digits, not 2 decimals.
+                                ratio,
                                 is_explicit_override: is_explicit,
                             });
                         }
@@ -852,6 +863,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         .filter(|c| c.is_primary || c.count >= 2)
         .map(|c| c.scale)
         .collect();
+    let matches_valid_scale = |ratio: Option<f64>| {
+        ratio.is_some_and(|r| override_ratio_matches_valid_scale(r, &valid_scales))
+    };
 
     let non_constraint_explicit: Vec<&PendingDim> = pending_dims
         .iter()
@@ -863,15 +877,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         .collect();
     let descriptive_cnt = non_constraint_explicit
         .iter()
-        .filter(|pd| {
-            let matches_phys = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.025
-            });
-            !matches_phys && is_descriptive_or_range_dim(&pd.shown)
-        })
+        .filter(|pd| !matches_valid_scale(pd.ratio) && is_descriptive_or_range_dim(&pd.shown))
         .count();
     let explicit_cnt = non_constraint_explicit.len();
     let dominant_cluster_cnt = scale_clusters.first().map(|c| c.count).unwrap_or(0);
@@ -908,13 +914,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
         let is_desc = is_descriptive_or_range_dim(&pd.shown);
         if is_desc {
-            let matches_valid = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.02
-            });
-            if !matches_valid {
+            if !matches_valid_scale(pd.ratio) {
                 schematic_dim_notes.push(DimAnomaly {
                     handle: pd.handle,
                     layer: pd.layer,
@@ -924,7 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     override_text: pd.override_text,
                     measured_cad: pd.measured_cad,
                     parsed_shown: pd.parsed_shown,
-                    ratio: pd.ratio,
+                    ratio: pd.ratio.map(crate::round_sig12),
                     kind: "descriptive_or_range_note".to_string(),
                     severity: "info",
                     anomaly_class: "schematic_or_range_note",
@@ -932,11 +932,8 @@ pub(crate) fn audit_doc_filtered_with_source(
             }
             continue;
         }
-        let (kind, sev, aclass) = if let Some(r) = pd.ratio {
-            let matches_valid = valid_scales
-                .iter()
-                .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025);
-            if matches_valid || (r - 1.0).abs() <= 0.02 {
+        let (kind, sev, aclass) = if pd.ratio.is_some() {
+            if matches_valid_scale(pd.ratio) {
                 ("manual_override_same".to_string(), "low", "numeric_scale_match")
             } else {
                 ("manual_override_mismatch".to_string(), "high", "numeric_scale_mismatch")
@@ -954,7 +951,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 override_text: pd.override_text,
                 measured_cad: pd.measured_cad,
                 parsed_shown: pd.parsed_shown,
-                ratio: pd.ratio,
+                ratio: pd.ratio.map(crate::round_sig12),
                 kind,
                 severity: sev,
                 anomaly_class: aclass,
@@ -5597,6 +5594,101 @@ mod tests {
         let schematic = audit.schematic_dim_notes.iter().find(|a| a.shown == "3.0~4.0m");
         assert_eq!(schematic.map(|a| a.anomaly_class), Some("schematic_or_range_note"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_ratio_uses_the_inclusive_snap_band_on_the_raw_ratio() {
+        // Both band endpoints around a valid scale agree with snapping (1.95 / 2 rounds past 2.5%).
+        for r in [1.95, 2.05, 195.0 / 100.0, 205.0 / 100.0] {
+            assert_eq!(crate::scale_consensus::snap_dimension_scale_ratio(r), Some(2.0));
+            assert!(override_ratio_matches_valid_scale(r, &[2.0]), "r={r}");
+        }
+        assert!(override_ratio_matches_valid_scale(3.9, &[4.0]));
+        assert!(!override_ratio_matches_valid_scale(1.9499, &[2.0]));
+        assert!(!override_ratio_matches_valid_scale(2.0501, &[2.0]));
+        // Identity uses the same inclusive band as every other scale.
+        assert!(override_ratio_matches_valid_scale(0.975, &[]));
+        assert!(override_ratio_matches_valid_scale(1.025, &[]));
+        assert!(!override_ratio_matches_valid_scale(1.0251, &[]));
+        // Enlargements: 0.0145 is 45% off 0.01, and 0.001 is exactly the valid scale.
+        assert!(!override_ratio_matches_valid_scale(0.0145, &[0.01]));
+        assert!(override_ratio_matches_valid_scale(0.001, &[0.001]));
+        assert!(!override_ratio_matches_valid_scale(0.0014, &[0.001]));
+        // Degenerate inputs never match.
+        assert!(!override_ratio_matches_valid_scale(f64::NAN, &[1.0]));
+        assert!(!override_ratio_matches_valid_scale(0.0, &[0.0]));
+        assert!(!override_ratio_matches_valid_scale(-2.0, &[2.0]));
+    }
+
+    #[test]
+    fn audit_override_match_agrees_with_the_snapped_scale_at_band_edges() {
+        const C: &str = "*LayerNameForDynamicConstraint";
+        // (layer, shown, span): constraint dimensions vote the scale; the rest are overrides.
+        fn audit(tag: &str, dims: &[(&str, &str, f64)]) -> AuditOutcome {
+            let p = temp_dxf_path(tag);
+            let _guard = TempGuard(vec![p.clone()]);
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut constraint_layer = acadrust::tables::Layer::new(C);
+            constraint_layer.handle = doc.allocate_handle();
+            doc.layers.add(constraint_layer).unwrap();
+            for (i, &(layer, shown, span)) in dims.iter().enumerate() {
+                let y = 100.0 * i as f64;
+                let mut d = acadrust::entities::DimensionLinear::horizontal(
+                    Vector3::new(0.0, y, 0.0),
+                    Vector3::new(span, y, 0.0),
+                );
+                d.definition_point = Vector3::new(0.0, y + 20.0, 0.0);
+                d.base.actual_measurement = span;
+                d.base.text = shown.to_string();
+                d.base.common.layer = layer.into();
+                doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d)))).unwrap();
+            }
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+            audit_impl_ex(p.to_str().unwrap(), "Model", false, 0.5).unwrap()
+        }
+        let shown_flagged = |out: &AuditOutcome| {
+            let mut v: Vec<String> = out.dim_anomalies.iter().map(|a| a.shown.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // Scale 2: 195 / 100 and 205 / 100 are the band edges; 194 / 100 is 3% off.
+        let reduced = audit(
+            "snap_band_edges",
+            &[
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                ("0", "195", 100.0),
+                ("0", "205", 100.0),
+                ("0", "194", 100.0),
+            ],
+        );
+        assert_eq!(reduced.inferred_scale, Some(2.0));
+        assert_eq!(shown_flagged(&reduced), vec!["194".to_string()]);
+        assert_eq!(reduced.dim_anomalies[0].kind, "manual_override_mismatch");
+        assert_eq!(reduced.dim_anomalies[0].ratio, Some(1.94));
+
+        // Scale 0.01: 1.45 / 100 = 0.0145 was rounded to 0.01 before the match.
+        let enlarged = audit(
+            "snap_band_enlarged",
+            &[(C, "1", 100.0), (C, "1", 100.0), ("0", "1.45", 100.0), ("0", "1.02", 100.0)],
+        );
+        assert_eq!(enlarged.inferred_scale, Some(0.01));
+        assert_eq!(shown_flagged(&enlarged), vec!["1.45".to_string()]);
+        // The emitted ratio keeps its significant digits: 2 decimals printed the mismatch as 0.01,
+        // i.e. exactly the valid scale it was reported against.
+        assert_eq!(enlarged.dim_anomalies[0].ratio, Some(0.0145));
+
+        // Scale 0.001: every ratio near it used to round to 0.0 and always mismatch.
+        let tiny = audit(
+            "snap_band_tiny",
+            &[(C, "0.1", 100.0), (C, "0.1", 100.0), ("0", "0.1", 100.0), ("0", "0.2", 100.0)],
+        );
+        assert_eq!(tiny.inferred_scale, Some(0.001));
+        assert_eq!(shown_flagged(&tiny), vec!["0.2".to_string()]);
+        assert_eq!(tiny.dim_anomalies[0].ratio, Some(0.002));
     }
 
     #[test]

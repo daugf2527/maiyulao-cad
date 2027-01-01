@@ -2734,6 +2734,11 @@ impl<'a> QueryFlagSpec<'a> {
                 "counts cannot combine with text, source, like_bbox or offset",
             ));
         }
+        if self.has_like_bbox && (self.has_spatial_filter || self.has_type_filter) {
+            return Err(CadError::invalid_args(
+                "`like_bbox` cannot be combined with `bbox`, `norm`, or `type`",
+            ));
+        }
         if self.has_like_bbox && (self.has_text || self.has_instances || self.has_block) {
             return Err(CadError::invalid_args(
                 "`like_bbox` cannot be combined with `text`, `instances`, or `block`",
