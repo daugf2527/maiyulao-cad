@@ -1425,8 +1425,10 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod alignment;
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
+mod outline;
 mod space_polyline;
 use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
 
@@ -2312,29 +2314,25 @@ fn exploded_support(
     }
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
-    let mut reserved = Vec::new();
     for (layer, edges) in candidates {
-        reserved.clear();
-        for &(p, q) in &edges {
+        let occupied = &*used_line;
+        let reserved = outline::distinct_lines(edges.len(), |i| {
+            let (p, q) = edges[i];
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
             );
-            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+            tree.locate_in_envelope_intersecting(bounds).filter_map(move |item| {
                 let j = item.data;
                 let DiffGeom::Line(a, b) = lines[j].geom else { return None };
-                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                (!occupied[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
                     .then_some(j)
-            });
-            let Some(j) = found else { break };
-            used_line[j] = true;
-            reserved.push(j);
-        }
-        if reserved.len() == edges.len() {
+            })
+        });
+        if let Some(reserved) = reserved {
             count += 1;
-        } else {
-            for &j in &reserved {
-                used_line[j] = false;
+            for j in reserved {
+                used_line[j] = true;
             }
         }
     }
@@ -2349,37 +2347,21 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// Compare geometry across bins. A color or linetype change can be
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
-fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+fn alignment_support(
+    a: &[DiffEnt], b: &[DiffEnt], tol: f64,
+) -> Result<usize, crate::CadError> {
     let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
     let mut count = pairs.len();
     if count == a.len().min(b.len()) {
-        return count;
+        return Ok(count);
     }
-    let tree = unmatched_diff_index(a, &used);
-    for (bi, e) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let bounds = AABB::from_corners(
-            [e.bbox.0 - tol, e.bbox.1 - tol],
-            [e.bbox.2 + tol, e.bbox.3 + tol],
-        );
-        for item in tree.locate_in_envelope_intersecting(bounds) {
-            let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
-                used[ai] = true;
-                matched_b[bi] = true;
-                count += 1;
-                break;
-            }
-        }
-    }
-    drop(tree);
+    drop(pairs);
+    count += alignment::match_remaining(a, b, tol, &mut used, &mut matched_b)?;
     if count < a.len().min(b.len()) {
         count += exploded_support(a, &used, b, &mut matched_b, tol);
         count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
-    count
+    Ok(count)
 }
 
 fn improves_alignment(
@@ -2388,13 +2370,13 @@ fn improves_alignment(
     target: &[DiffEnt],
     tol: f64,
     info: &mut DiffAlignmentInfo,
-) -> bool {
-    let baseline = alignment_support(original, target, tol);
-    let support = alignment_support(aligned, target, tol);
+) -> Result<bool, crate::CadError> {
+    let baseline = alignment_support(original, target, tol)?;
+    let support = alignment_support(aligned, target, tol)?;
     // A two-point similarity interpolates its defining pair exactly. Those
     // two correspondences alone cannot confirm a drawing-wide transformation.
     if support > baseline && (info.inliers != 2 || support > 2) {
-        return true;
+        return Ok(true);
     }
     *info = DiffAlignmentInfo {
         requested: true,
@@ -2407,7 +2389,7 @@ fn improves_alignment(
         total_landmarks: info.total_landmarks,
         rms_error: 0.0,
     };
-    false
+    Ok(false)
 }
 
 fn estimate_diff_alignment_ransac(
@@ -4262,7 +4244,7 @@ pub fn diff_impl_opts_with_theme(
             let evidence_tol = explicit_tol.unwrap_or_else(|| {
                 base_unchanged_tol.max(residual_tol.min(candidate_tol))
             });
-            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info)? {
                 eff_unchanged_tol = candidate_tol;
                 ents_a = aligned_a;
                 unresolved_a = unresolved;
@@ -4511,34 +4493,43 @@ pub fn diff_impl_opts_with_theme(
                 })
                 .collect();
             let b_tree = RTree::bulk_load(b_items);
-            let mut used_b_seg = vec![false; b_segs.len()];
-            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
             let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
-            for &(ai, p0, p1) in &a_segs {
+            // Pair segments with the same distinct matching as `exploded_support`, one A entity
+            // at a time: an earlier segment gives up a line a later one needs when it has
+            // another, and an A entity that cannot be covered whole keeps no B segment. A
+            // first-fit scan depended on R-tree order and could reject the very outline the
+            // auto-align evidence accepted (#1665).
+            let (seg_a, seg_b, side_a, side_b) = (&a_segs[..], &b_segs[..], &ents_a[..], &ents_b[..]);
+            let candidates = |si: usize| {
+                let (ai, p0, p1) = seg_a[si];
                 let env = AABB::from_corners(
                     [p0[0].min(p1[0]) - tol_seg, p0[1].min(p1[1]) - tol_seg],
                     [p0[0].max(p1[0]) + tol_seg, p0[1].max(p1[1]) + tol_seg],
                 );
-                let mut chosen: Option<usize> = None;
-                for it in b_tree.locate_in_envelope_intersecting(env) {
+                b_tree.locate_in_envelope_intersecting(env).filter_map(move |it| {
                     let sbi = it.data;
-                    if used_b_seg[sbi] {
-                        continue;
-                    }
-                    let (bi, q0, q1) = b_segs[sbi];
-                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && same_segment(p0, p1, q0, q1, tol_seg)
-                    {
-                        chosen = Some(sbi);
-                        break;
-                    }
-                }
-                if let Some(sbi) = chosen {
-                    used_b_seg[sbi] = true;
-                    pairs.push((ai, b_segs[sbi].0));
-                }
+                    let (bi, q0, q1) = seg_b[sbi];
+                    (side_a[ai].attribute_change(&side_b[bi], eff_unchanged_tol).is_none()
+                        && same_segment(p0, p1, q0, q1, tol_seg))
+                    .then_some(sbi)
+                })
+            };
+            let mut matching = outline::DistinctMatching::new(seg_a.len());
+            let mut start = 0;
+            while start < seg_a.len() {
+                let ai = seg_a[start].0;
+                let end = seg_a[start..]
+                    .iter()
+                    .position(|&(other, ..)| other != ai)
+                    .map_or(seg_a.len(), |len| start + len);
+                matching.cover_group(start..end, &candidates);
+                start = end;
             }
+            // (ai, bi), in A segment order as before.
+            let mut pairs: Vec<(usize, usize)> = (0..seg_a.len())
+                .filter_map(|si| matching.mate(si).map(|sbi| (seg_a[si].0, seg_b[sbi].0)))
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
