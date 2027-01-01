@@ -491,7 +491,13 @@ pub fn inspect_single_layout_enriched(
         envelope,
     );
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut val, bt, req.file, false);
+        let recovery = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: Some(&res.raw_layout),
+            layout_selection_reason: Some(&res.layout_selection_reason),
+            include_occluded: req.include_occluded,
+        };
+        json_projection::apply_token_budget_with_context(&mut val, bt, recovery, false);
     }
     Ok(val)
 }
@@ -538,17 +544,30 @@ fn inspect_single_layout_raw(
     Ok((res, frames, raw))
 }
 
+struct LayoutRecoveryMeta {
+    raw_layout: String,
+    reason: String,
+}
+
+type AllLayoutsParts = (
+    InspectOutput,
+    Option<FramesOutput>,
+    Vec<Box<serde_json::value::RawValue>>,
+    Vec<LayoutRecoveryMeta>,
+);
+
 fn inspect_all_layouts_parts_raw(
     req: &InspectRequest<'_>,
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
-) -> Result<(InspectOutput, Option<FramesOutput>, Vec<Box<serde_json::value::RawValue>>), CadError> {
+) -> Result<AllLayoutsParts, CadError> {
     use rayon::prelude::*;
     let tb_aliases = pack.and_then(rule_pack_ctx::compile_titleblock_aliases_arc);
     let layout_names = list_target_layouts_for_all(&cached.doc, cached.layer_states());
     let mut primary_res: Option<InspectOutput> = None;
     let mut primary_frames: Option<FramesOutput> = None;
     let mut layouts_inspected = Vec::with_capacity(layout_names.len());
+    let mut layout_metas = Vec::with_capacity(layout_names.len());
     let request = cad_kernel::request_ctx::RequestContext::capture();
     let pool = if layout_names.len() >= 4 {
         crate::batch_frames::batch_rayon_pool()
@@ -560,7 +579,16 @@ fn inspect_all_layouts_parts_raw(
     while idx < layout_names.len() {
         crate::cache_version::check_cancelled_typed()?;
         let window = &layout_names[idx..layout_names.len().min(idx + batch_size)];
-        let batch_out: Vec<Result<(Option<(InspectOutput, Option<FramesOutput>)>, Box<serde_json::value::RawValue>), CadError>> =
+        let batch_out: Vec<
+            Result<
+                (
+                    Option<(InspectOutput, Option<FramesOutput>)>,
+                    LayoutRecoveryMeta,
+                    Box<serde_json::value::RawValue>,
+                ),
+                CadError,
+            >,
+        > =
             if let Some(pool) = pool.as_ref() {
                 pool.install(|| {
                     (0..window.len())
@@ -575,7 +603,11 @@ fn inspect_all_layouts_parts_raw(
                                     lay,
                                     tb_aliases.clone(),
                                 )?;
-                                Ok((need_primary.then_some((res, frames)), raw))
+                                let meta = LayoutRecoveryMeta {
+                                    raw_layout: res.raw_layout.clone(),
+                                    reason: res.layout_selection_reason.clone(),
+                                };
+                                Ok((need_primary.then_some((res, frames)), meta, raw))
                             })
                         })
                         .collect()
@@ -584,14 +616,19 @@ fn inspect_all_layouts_parts_raw(
                 let need_primary = idx == 0;
                 let (res, frames, raw) =
                     inspect_single_layout_raw(req, cached, &window[0], tb_aliases.clone())?;
-                vec![Ok((need_primary.then_some((res, frames)), raw))]
+                let meta = LayoutRecoveryMeta {
+                    raw_layout: res.raw_layout.clone(),
+                    reason: res.layout_selection_reason.clone(),
+                };
+                vec![Ok((need_primary.then_some((res, frames)), meta, raw))]
             };
         for item in batch_out {
-            let (maybe_primary, raw) = item?;
+            let (maybe_primary, meta, raw) = item?;
             if let Some((res, frames)) = maybe_primary {
                 primary_res = Some(res);
                 primary_frames = frames;
             }
+            layout_metas.push(meta);
             layouts_inspected.push(raw);
         }
         idx += window.len();
@@ -600,7 +637,7 @@ fn inspect_all_layouts_parts_raw(
         pool.broadcast(|_| crate::maybe_trim_heap(60_000));
     }
     let res0 = primary_res.ok_or_else(|| CadError::empty_drawing("no inspectable layouts found"))?;
-    Ok((res0, primary_frames, layouts_inspected))
+    Ok((res0, primary_frames, layouts_inspected, layout_metas))
 }
 
 /// Inspect every target layout and also retain the primary layout's [`FramesOutput`] so
@@ -610,7 +647,7 @@ pub fn inspect_all_layouts_with_frames_and_pack(
     cached: &CachedCadDoc,
     pack: Option<&RulePack>,
 ) -> Result<(InspectOutput, Option<FramesOutput>, Value), CadError> {
-    let (res0, primary_frames, layouts_inspected) =
+    let (res0, primary_frames, layouts_inspected, _metas) =
         inspect_all_layouts_parts_raw(req, cached, pack)?;
     let env = ResponseEnvelope::new(
         res0.doc_id.clone(),
@@ -643,7 +680,31 @@ pub fn inspect_all_layouts_streaming_envelope(
     ),
     CadError,
 > {
-    let (primary_res, primary_frames, layouts_inspected) =
+    let (primary_res, env, _metas) = inspect_all_layouts_envelope_with_meta(
+        req,
+        cached,
+        source_file,
+        pack,
+        include_json_enrichments,
+    )?;
+    Ok((primary_res, env))
+}
+
+fn inspect_all_layouts_envelope_with_meta(
+    req: &InspectRequest<'_>,
+    cached: &CachedCadDoc,
+    source_file: Option<&Path>,
+    pack: &RulePack,
+    include_json_enrichments: bool,
+) -> Result<
+    (
+        InspectOutput,
+        ResponseEnvelope<MultiLayoutInspectBody<Box<serde_json::value::RawValue>>>,
+        Vec<LayoutRecoveryMeta>,
+    ),
+    CadError,
+> {
+    let (primary_res, primary_frames, layouts_inspected, layout_metas) =
         inspect_all_layouts_parts_raw(req, cached, Some(pack))?;
     let file_path = Path::new(req.file);
     let fields_set = json_projection::parse_fields_set(req.fields);
@@ -692,7 +753,7 @@ pub fn inspect_all_layouts_streaming_envelope(
         },
         envelope,
     );
-    Ok((primary_res, env))
+    Ok((primary_res, env, layout_metas))
 }
 
 /// Inspect all layouts and enrich the top-level multi-layout object with strongly-typed
@@ -705,7 +766,7 @@ pub fn inspect_all_layouts_enriched(
     pack: &RulePack,
     include_json_enrichments: bool,
 ) -> Result<(InspectOutput, Value), CadError> {
-    let (primary_res, env) = inspect_all_layouts_streaming_envelope(
+    let (primary_res, env, layout_metas) = inspect_all_layouts_envelope_with_meta(
         req,
         cached,
         source_file,
@@ -715,7 +776,27 @@ pub fn inspect_all_layouts_enriched(
     let mut top_val = serde_json::to_value(&env)
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout inspect: {e}")))?;
     if let Some(bt) = req.budget_tokens.filter(|&n| n > 0) {
-        json_projection::apply_token_budget(&mut top_val, bt, req.file, true);
+        let root_ctx = json_projection::InspectRecoveryContext {
+            file_hint: req.file,
+            raw_layout: None,
+            layout_selection_reason: None,
+            include_occluded: req.include_occluded,
+        };
+        let per_layout: Vec<json_projection::InspectRecoveryContext<'_>> = layout_metas
+            .iter()
+            .map(|m| json_projection::InspectRecoveryContext {
+                file_hint: req.file,
+                raw_layout: Some(&m.raw_layout),
+                layout_selection_reason: Some(&m.reason),
+                include_occluded: req.include_occluded,
+            })
+            .collect();
+        json_projection::apply_multi_layout_value_with_contexts(
+            &mut top_val,
+            bt,
+            root_ctx,
+            &per_layout,
+        );
     }
     Ok((primary_res, top_val))
 }

@@ -564,7 +564,9 @@ pub use dimensions_scale::{
     StatsOutput, TextRowItem, TitleBlockInfo, TitleCandidate, UnitMismatchWarning,
     VerticalLabelItem,
 };
-pub use json_projection::{apply_token_budget, project_fields};
+pub use json_projection::{
+    apply_token_budget, apply_token_budget_with_context, project_fields, InspectRecoveryContext,
+};
 pub use response_envelope::{
     BlockInstancesPageBody, InspectBody, InspectCliEnvelope, InspectFramesSection,
     MultiLayoutInspectBody, MultiLayoutMeasureBody, QueryPageBody, ResponseEnvelope,
