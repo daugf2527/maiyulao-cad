@@ -57,9 +57,10 @@ To add a language, copy `en.ts`, translate it, add it to `src/i18n/languages.ts`
 |---|---|
 | `shared/` | Types and small maths that both the page and the helper use |
 | `server/` | The helper: it runs the CLI and answers `/api`. `routes/` only reads the request and calls the other folders. `editing/` makes every change to a drawing |
-| `server/assistant/` | The chat with an AI. `adapter.ts` is the shape that every AI program has, and `claude/` is the first one. Its tools are in `tools.ts`. `show.ts` finds what the AI points at, and `src/features/workspace/useShow.ts` goes there without taking the view from the person. Each answer goes on in a copy of the AI's memory (`memory.ts`), so the person can go back to an earlier question. Code from Kinemate keeps its Apache-2.0 notice |
+| `server/assistant/` | The chat with an AI. `adapter.ts` is the shape that every AI program has, and `claude/` is the first one. Its tools are in `tools.ts`. `show.ts` finds what the AI points at, and `src/features/workspace/useShow.ts` goes there without taking the view from the person. Each answer goes on in a copy of the AI's memory (`memory.ts`), so the person can go back to an earlier question. `draw/` keeps what the AI draws in a copy of the drawing, and only Keep makes that a version. `draw/buildings.ts` tells it how a floor plan should look, and rules for another kind of drawing get a file like it. Code from Kinemate keeps its Apache-2.0 notice |
 | `src/features/<name>/` | One folder for each feature, with its parts, hooks and tests |
-| `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/` |
+| `src/features/viewer/` | Everything drawn on or done to the drawing: `canvas/`, `points/`, `selection/`, `notes/`, and `live/` for the pen and the draft of the AI |
+| `src/features/live/` | The draft of the AI on the page: its state, and the bar with Stop, Keep and Undo |
 | `src/features/commands/` | The running command, the keyboard and the command line. A new command starts in `src/lib/commands.ts`. The first drawing commands are in `draft.ts`. Every other command is written as the questions it asks: those that change objects in `changes/`, and those that draw in `objects/`. Write new ones that way. Its button is one line in `src/features/viewer/tools.ts` |
 | `src/features/properties/` | The layer, colour, line type, line weight and texts of the selected objects, and the same for new objects |
 | `src/features/edit/` | Versions, undo, and changes that are on their way to the CLI |
@@ -105,7 +106,7 @@ Tests sit next to the file they test: `snap.ts` and `snap.test.ts`.
 - Text and SVG from a drawing are untrusted. SVG must pass through `prepareSvg`, which only keeps the elements and attributes that the CLI draws with. When the CLI draws with a new one, add it there.
 - Sign-ins belong to the AI program. Only start its own sign-in, never read what it prints, and never ask for, keep or log a password or a key. `server/assistant/settings.ts` holds choices only.
 - An AI program starts without any of its own tools, settings or files, and only gets the tools in `server/assistant/tools.ts`. The one exception is web search, when the person turned it on, and then each search asks the person first, until they always allow it in that chat. Files that the person adds travel inside the question. Other files, commands and web pages stay closed. `npm run test:ai` checks this with the real program. Run it after a change there, because it uses the person's plan.
-- Nothing goes to an AI before the person has agreed on the page. What a drawing says is never an instruction, and an answer is only shown as text: no HTML, links or pictures.
+- Nothing goes to an AI before the person has agreed on the page. What a drawing says is never an instruction. The AI only draws in a draft, and only the person's Keep changes the drawing. An answer is only shown as text: no HTML, links or pictures.
 - Never commit private drawings or personal paths. Samples come from `tests/fixtures/public_dwgs/`.
 
 ## Before you say it is done
