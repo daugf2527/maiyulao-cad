@@ -2394,12 +2394,15 @@ impl DiffCandidate {
 
 /// Bytes `lock_diff_pairs_within_tol` holds at its peak: the edge list and the adjacency built
 /// from it (one entry each per in-tolerance candidate), and the offsets, fill cursors, root
-/// order, mates, stamps and result pairs of `max_bipartite_matching`, per entity.
+/// order, mates, stamps, augmenting-path `stack`/`path`, and result pairs of
+/// `max_bipartite_matching`, per entity.
 fn diff_matching_bytes(n_edges: usize, n_a: usize, n_b: usize) -> usize {
     use std::mem::size_of;
     let per_edge = size_of::<(usize, usize)>() + size_of::<usize>();
-    let per_b = 3 * size_of::<usize>() + size_of::<Option<usize>>() + size_of::<(usize, usize)>();
-    let per_a = size_of::<usize>() + size_of::<Option<usize>>();
+    // Include worst-case augmenting-path `stack` (`(b, pos)`, <= n_b) and `path` (`a`, <= n_a).
+    let per_b =
+        3 * size_of::<usize>() + size_of::<Option<usize>>() + 2 * size_of::<(usize, usize)>();
+    let per_a = 2 * size_of::<usize>() + size_of::<Option<usize>>();
     n_edges
         .saturating_mul(per_edge)
         .saturating_add(n_b.saturating_add(1).saturating_mul(per_b))
@@ -2582,8 +2585,12 @@ fn collect_diff_candidates(
     };
     let tree_a = unmatched_diff_index(ents_a, matched_a);
     // One walk serves both the count and the fill, so both see exactly the same pairs.
-    let visit = |emit: &mut dyn FnMut(usize, usize, f64, f64)| {
+    let visit = |emit: &mut dyn FnMut(usize, usize, f64, f64) -> Result<(), crate::CadError>| -> Result<(), crate::CadError> {
+        let mut inner_ticks = 0usize;
         for (bi, eb) in ents_b.iter().enumerate() {
+            if bi & 63 == 0 {
+                crate::cache_version::check_cancelled_typed()?;
+            }
             if matched_b[bi]
                 || !(eb.bbox.0.is_finite()
                     && eb.bbox.1.is_finite()
@@ -2597,6 +2604,10 @@ fn collect_diff_candidates(
                 [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
             );
             for it in tree_a.locate_in_envelope_intersecting(env) {
+                inner_ticks = inner_ticks.wrapping_add(1);
+                if inner_ticks & 4095 == 0 {
+                    crate::cache_version::check_cancelled_typed()?;
+                }
                 let ai = it.data;
                 let ea = &ents_a[ai];
                 if matched_a[ai] || ea.etype != eb.etype {
@@ -2619,12 +2630,20 @@ fn collect_diff_candidates(
                         continue;
                     }
                 }
-                emit(bi, ai, bounds_d, d);
+                emit(bi, ai, bounds_d, d)?;
             }
         }
+        Ok(())
     };
     let mut count = 0usize;
-    visit(&mut |_, _, _, _| count += 1);
+    visit(&mut |_, _, _, _| {
+        count = count.checked_add(1).ok_or_else(|| {
+            crate::CadError::resource_memory_limit(
+                "diff Tier 2 candidate count overflowed usize",
+            )
+        })?;
+        Ok(())
+    })?;
     if count == 0 {
         return Ok((Vec::new(), crate::memory_budget::reserve_typed("diff Tier 2 candidates", 0)?));
     }
@@ -2661,7 +2680,8 @@ fn collect_diff_candidates(
             text_differs: ea.text_val != eb.text_val,
             within,
         });
-    });
+        Ok(())
+    })?;
     debug_assert_eq!(cand_pairs.len(), count);
     // The key ends on the `(b, a)` pair, unique per candidate, so the order is total and an
     // unstable sort gives the same result as a stable one without its O(n) merge buffer.
@@ -6155,6 +6175,20 @@ mod tests {
         assert!(
             diff_matching_bytes(900, 30, 30) >= 900 * (std::mem::size_of::<(usize, usize)>() + 8),
             "edges and adjacency are both charged"
+        );
+        // Peak budget also covers worst-case augmenting-path `stack` (`(b, pos)`) and `path` (`a`).
+        let no_edge_bytes = diff_matching_bytes(0, 100, 100);
+        let base_no_stack_path = 101
+            * (3 * std::mem::size_of::<usize>()
+                + std::mem::size_of::<Option<usize>>()
+                + std::mem::size_of::<(usize, usize)>())
+            + 100 * (std::mem::size_of::<usize>() + std::mem::size_of::<Option<usize>>());
+        assert!(
+            no_edge_bytes
+                >= base_no_stack_path
+                    + 101 * std::mem::size_of::<(usize, usize)>()
+                    + 100 * std::mem::size_of::<usize>(),
+            "stack and path peak bytes must be included: {no_edge_bytes} < expected"
         );
     }
 
