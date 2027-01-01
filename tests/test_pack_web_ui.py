@@ -11,6 +11,8 @@ import contextlib
 import gzip
 import importlib.util
 import io
+import json
+import re
 import struct
 import sys
 import tempfile
@@ -225,6 +227,65 @@ class TestPackWebUiCiWiring(unittest.TestCase):
         # 被注释掉或改成只打印的同名片段不算接线。
         commented = text.replace(PACK_CHECK_CMD, "# " + PACK_CHECK_CMD, 1)
         self.assertFalse(_static_gates_runs_unconditionally(commented, PACK_CHECK_CMD))
+
+
+_CSS_URL = re.compile(r"url\(\s*['\"]?(/assets/[^'\")\s]+)['\"]?\s*\)")
+_HASHED_MONO = re.compile(r"^/assets/(geist-mono-[a-z0-9-]+-wght-(?:normal|italic))-[A-Za-z0-9_-]{8}\.woff2$")
+WEB_DIR = REPO_ROOT / "web"
+MONO_PKG = WEB_DIR / "node_modules/@fontsource-variable/geist-mono"
+
+
+def _missing_css_url_refs(entries: list) -> list[str]:
+    """每个打包 CSS 里 `url(/assets/..)` 引用、但包里没有的资源路径。"""
+    paths = {item[0] for item in entries}
+    missing: list[str] = []
+    for url_path, _mime, _etag, _gz, _payload, raw in entries:
+        if url_path.endswith(".css"):
+            missing += [ref for ref in _CSS_URL.findall(raw.decode("utf-8")) if ref not in paths]
+    return sorted(set(missing))
+
+
+class TestRepoPackFonts(unittest.TestCase):
+    """已提交 pack 里的 Geist Mono 字体须与样式表引用、与锁文件安装的字体包一致。"""
+
+    def setUp(self) -> None:
+        self.entries = pwu._decode_pack(REPO_PACK.read_bytes())
+
+    def test_every_font_url_in_packed_css_is_embedded(self) -> None:
+        css = [item for item in self.entries if item[0].endswith(".css")]
+        self.assertTrue(css)
+        refs = [r for item in css for r in _CSS_URL.findall(item[5].decode("utf-8"))]
+        self.assertTrue(any(_HASHED_MONO.match(r) for r in refs), refs)
+        self.assertEqual(_missing_css_url_refs(self.entries), [])
+
+    def test_dropped_font_is_reported_missing(self) -> None:
+        mono = next(item for item in self.entries if _HASHED_MONO.match(item[0]))
+        kept = [item for item in self.entries if item[0] != mono[0]]
+        reencoded = pwu._decode_pack(pwu._encode_pack(kept))
+        self.assertEqual(_missing_css_url_refs(reencoded), [mono[0]])
+
+    def test_packed_geist_mono_matches_lockfile_package(self) -> None:
+        lock = json.loads((WEB_DIR / "package-lock.json").read_text(encoding="utf-8"))
+        want = lock["packages"]["node_modules/@fontsource-variable/geist-mono"]["version"]
+        pkg_json = MONO_PKG / "package.json"
+        if not pkg_json.is_file():
+            self.skipTest("web/node_modules 未安装")
+        have = json.loads(pkg_json.read_text(encoding="utf-8"))["version"]
+        if have != want:
+            self.skipTest(f"node_modules geist-mono {have} 与锁文件 {want} 不一致，先 npm ci")
+        packed = {}
+        for url_path, _m, _e, _g, _p, raw in self.entries:
+            match = _HASHED_MONO.match(url_path)
+            if match:
+                packed[match.group(1)] = raw
+        self.assertTrue(packed)
+        # 应用只引入 index.css（normal 字重轴），其每个 @font-face 文件都须按字节进包。
+        index_css = (MONO_PKG / "index.css").read_text(encoding="utf-8")
+        expected = set(re.findall(r"\./files/(geist-mono-[a-z0-9-]+)\.woff2", index_css))
+        self.assertEqual(set(packed), expected)
+        for name, raw in packed.items():
+            self.assertEqual(raw, (MONO_PKG / "files" / f"{name}.woff2").read_bytes(), name)
+
 
 if __name__ == "__main__":
     unittest.main()
