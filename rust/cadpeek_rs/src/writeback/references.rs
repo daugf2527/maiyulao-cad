@@ -90,7 +90,7 @@ pub(crate) fn visit_typed(
     for (id, obj) in crate::iter_object_entries_deterministic(doc) {
         match obj {
             ObjectType::Associative(a) => {
-                crate::cache_version::check_cancelled()?;
+                crate::cache_version::check_cancelled_typed()?;
                 for &h in &targets {
                     if a.references_handle(h) {
                         edge(id, h, &a.dxf_name)?;
@@ -137,19 +137,6 @@ pub(crate) fn visit_typed(
         xdata(*id, data, &mut edge)?;
     }
     Ok(())
-}
-
-/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::dependencies`).
-pub(crate) fn visit(
-    doc: &CadDocument,
-    deleted: &HashSet<Handle>,
-    targets: &HashSet<Handle>,
-    mut edge: impl FnMut(Handle, Handle, &str) -> Result<(), String>,
-) -> Result<(), String> {
-    visit_typed(doc, deleted, targets, |from, to, kind| {
-        edge(from, to, kind).map_err(crate::CadError::from)
-    })
-    .map_err(String::from)
 }
 
 /// Take the entries of `deleted` off one draw order table.
@@ -237,17 +224,17 @@ pub(crate) fn check_references_typed(
     })
 }
 
-/// Compatibility `Result<(), String>` wrapper for untouched callers (`drawing::suggestions`).
+/// [`check_references_typed`] with no links exempted.
 pub(crate) fn check_references(
     doc: &CadDocument,
     deleted: &HashSet<Handle>,
     modified: &HashSet<Handle>,
     propagated_hatches: &HashSet<Handle>,
-) -> Result<(), String> {
+) -> Result<(), crate::CadError> {
     check_references_typed(doc, deleted, modified, propagated_hatches, VerifiedLinks {
         dimensions: &HashSet::new(),
         retired: &Default::default(),
-    }).map_err(String::from)
+    })
 }
 
 pub(super) fn same_object(a: &ObjectType, b: &ObjectType) -> bool {
@@ -360,4 +347,66 @@ pub(super) fn same_recompose_record(
             || matches!(actual.objects.get(h), Some(ObjectType::TableStyle(_)))
     });
     kept_ok && added_ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CadError;
+    use acadrust::entities::{BoundaryPath, Hatch, Line};
+    use acadrust::objects::XRecord;
+    use cad_runtime::error_classify::CadErrorCode;
+
+    fn hatch_on_line() -> (CadDocument, Handle, Handle) {
+        let mut doc = CadDocument::new();
+        let line = doc.add_entity(EntityType::Line(Line::new())).unwrap();
+        let mut path = BoundaryPath::new();
+        path.boundary_handles.push(line);
+        let mut hatch = Hatch::new();
+        hatch.paths.push(path);
+        let hatch = doc.add_entity(EntityType::Hatch(Box::new(hatch))).unwrap();
+        (doc, hatch, line)
+    }
+
+    #[test]
+    fn deleting_a_hatch_boundary_is_refused_with_both_handles() {
+        let (doc, hatch, line) = hatch_on_line();
+        let none = HashSet::new();
+        let e = check_references(&doc, &[line].into(), &none, &none).unwrap_err();
+        assert_eq!(e.code(), CadErrorCode::LossyWriteRefused);
+        // The web editor reads the handles from this sentence.
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "LOSSY_WRITE_REFUSED: HATCH boundary reference from 0x{:X} to 0x{:X} would be invalidated",
+                hatch.value(),
+                line.value()
+            )
+        );
+        assert!(check_references(&doc, &[hatch, line].into(), &none, &none).is_ok());
+    }
+
+    #[test]
+    fn visit_returns_the_callback_error_unchanged() {
+        let (doc, ..) = hatch_on_line();
+        let none = HashSet::new();
+        let stop = CadError::invalid_args("LOSSY_WRITE_REFUSED is not the class of this text");
+        let e = visit_typed(&doc, &HashSet::new(), &none, |_, _, _| Err(stop.clone())).unwrap_err();
+        assert_eq!(e, stop);
+    }
+
+    #[test]
+    fn a_deletion_needs_complete_xrecords() {
+        let (mut doc, hatch, _) = hatch_on_line();
+        let mut record = XRecord::new();
+        record.handle = doc.allocate_handle();
+        record.entries_complete = false;
+        let id = record.handle;
+        doc.objects.insert(id, ObjectType::XRecord(record));
+        let none = HashSet::new();
+        assert!(check_references(&doc, &none, &[hatch].into(), &none).is_ok());
+        let e = check_references(&doc, &[hatch].into(), &none, &none).unwrap_err();
+        assert_eq!(e.code(), CadErrorCode::LossyWriteRefused);
+        assert_eq!(e.message(), format!("incomplete XRECORD 0x{:X}", id.value()));
+    }
 }
