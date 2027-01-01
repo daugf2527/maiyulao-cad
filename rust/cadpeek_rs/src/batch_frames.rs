@@ -1507,12 +1507,16 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
+    // Keep enlargement factors below one. For reductions, use the same
+    // preferred metric and architectural denominators as scale consensus.
+    let enlargements = [0.001, 0.01, 0.1, 0.5];
     let mut counts: Vec<(f64, usize)> = Vec::new();
     for d in sub_dims {
+        // An angle is not a length. Its degrees over its measurement would
+        // still vote as a scale, so skip it as `calibrated_scale` does.
+        if crate::dimensions_scale::is_angular_dim(d) {
+            continue;
+        }
         let Some(m) = d
             .measured_cad
             .filter(|v| v.is_finite() && v.abs() > f64::MIN_POSITIVE * 1e16)
@@ -1520,10 +1524,14 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        // Same reader as the model-space calibration: imperial feet-inches and
-        // DIMALT dual-unit text resolve to the primary value, not its first digit.
-        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(&d.shown)
-            .or_else(|| crate::topology::parse_first_number(&d.shown))
+        // A dimension can start with a constraint name or a count; imperial feet-inches
+        // and DIMALT dual-unit text resolve to the primary value, not its first digit.
+        let shown = d.shown.trim();
+        if shown.starts_with('-') {
+            continue;
+        }
+        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(shown)
+            .or_else(|| crate::topology::parse_first_number(shown))
         else {
             continue;
         };
@@ -1534,10 +1542,14 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
         if !(1e-4..=1e5).contains(&r) {
             continue;
         }
-        let snapped = std_scales
+        // Adjacent choices (e.g. 48 and 50) can both be in tolerance.
+        let relative_error = |s: f64| (r - s).abs() / s;
+        let snapped = enlargements
             .iter()
+            .chain(crate::scale_consensus::PREFERRED_SCALE_DENOMS)
             .copied()
-            .find(|&s| (r - s).abs() / s <= 0.025)
+            .filter(|&s| relative_error(s) <= 0.025)
+            .min_by(|&a, &b| relative_error(a).total_cmp(&relative_error(b)))
             .unwrap_or_else(|| (r * 100.0).round() / 100.0);
         if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
             entry.1 += 1;
@@ -2297,6 +2309,42 @@ fn collect_raw_frame_candidates(
     raw_cands
 }
 
+/// The entity rows of the frame `inspect` turned upright, each boxed in the frame turned by
+/// `rotation` (its cosine and sine) by the rotated layout box rule every upright frame shares, so
+/// a reference on an OFF layer counts by the contents it still draws.
+fn upright_entity_rows(
+    path_str: &str,
+    doc: &CadDocument,
+    ents: &[&EntityType],
+    layer_states: &HashMap<String, LayerState>,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    rotation: (f64, f64),
+) -> Result<Vec<crate::EntityRow>, crate::CadError> {
+    let xclip_index = crate::scene_ir::build_xclip_index(doc);
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(path_str)));
+    let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+    let mut off = crate::drawing::session::OffInsertBounds::new(doc, &decode, layer_states);
+    let mut rows = Vec::with_capacity(ents.len());
+    for &e in ents {
+        let bounds = crate::drawing::session::rotated_layout_entity_bbox(
+            &mut off,
+            e,
+            blk_bboxes,
+            &xclip_index,
+            &anno_scale,
+            rotation,
+        )?;
+        if let Some(eb) = bounds {
+            let h_hex = format!("{:X}", e.common().handle.value());
+            let dt = crate::dxftype_name(e).to_string();
+            let ly = e.common().layer.clone();
+            let aci = crate::entity_aci_rs(e, layer_states);
+            rows.push(crate::EntityRow::from_bbox(h_hex, dt, ly, aci, eb));
+        }
+    }
+    Ok(rows)
+}
+
 pub fn detect_frames_from_loaded(
     path_str: &str,
     doc: &CadDocument,
@@ -2332,7 +2380,6 @@ pub fn detect_frames_from_loaded(
         let lcos = (-inspect.layout_rot_rad).cos();
         let lsin = (-inspect.layout_rot_rad).sin();
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
-        let xclip_index = crate::scene_ir::build_xclip_index(doc);
         let mut ci = inspect.clone();
         ci.bbox = inspect.layout_canon_bbox.clone().or_else(|| inspect.bbox.clone());
         ci.texts = inspect
@@ -2373,29 +2420,8 @@ pub fn detect_frames_from_loaded(
                 tb.bbox = crate::rot_bbox_aabb(tb.bbox, lcos, lsin);
             }
         }
-        let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
-        // The rows of the frame `inspect` turned upright, boxed by the same rule.
-        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, Some(Path::new(path_str)));
-        let anno_scale = cad_enablers::document_annotation_scale(doc).name;
-        let mut off = crate::drawing::session::OffInsertBounds::new(doc, &decode, &layer_states);
-        for &e in &ents {
-            let bounds = crate::drawing::session::rotated_layout_entity_bbox(
-                &mut off,
-                e,
-                &blk_bboxes,
-                &xclip_index,
-                &anno_scale,
-                (cos_a, sin_a),
-            )?;
-            if let Some(eb) = bounds {
-                let h_hex = format!("{:X}", e.common().handle.value());
-                let dt = crate::dxftype_name(e).to_string();
-                let ly = e.common().layer.clone();
-                let aci = crate::entity_aci_rs(e, &layer_states);
-                canon_rows.push(crate::EntityRow::from_bbox(h_hex, dt, ly, aci, eb));
-            }
-        }
-        ci.entity_rows = canon_rows;
+        ci.entity_rows =
+            upright_entity_rows(path_str, doc, &ents, &layer_states, &blk_bboxes, (cos_a, sin_a))?;
         Some(ci)
     } else {
         None
@@ -7605,8 +7631,7 @@ mod tests {
         assert!(fr.frames.iter().all(|f| (f.height - 594.0).abs() < 0.01));
     }
 
-    #[test]
-    fn test_sub_views_in_frame_and_scale_separation() {
+    fn dimensioned_subviews(left: &str, right: &str) -> FramesOutput {
         use acadrust::entities::{Dimension, DimensionAligned, Line, LwPolyline, LwVertex, Text};
         let mut doc = CadDocument::new();
 
@@ -7621,7 +7646,7 @@ mod tests {
         ];
         doc.add_entity(EntityType::LwPolyline(border)).unwrap();
 
-        // Left sub-view A-A [50..350, 200..600] with 1:100 dim
+        // Left sub-view A-A [50..350, 200..600]
         let mut rect_a = LwPolyline::new();
         rect_a.is_closed = true;
         rect_a.vertices = vec![
@@ -7634,12 +7659,12 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(50.0, 390.0, 0.0, 350.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(200.0, 220.0, 0.0, 200.0, 560.0, 0.0))).unwrap();
         let mut dim_a = DimensionAligned::new(Vector3::new(50.0, 220.0, 0.0), Vector3::new(350.0, 220.0, 0.0));
-        dim_a.base.text = "30000".to_string(); // 100x
+        dim_a.base.text = left.to_string();
         dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
-        // Right sub-view 键槽大样图 [600..900, 220..560] with 1:10 dim
+        // Right sub-view 键槽大样图 [600..900, 220..560]
         let mut rect_b = LwPolyline::new();
         rect_b.is_closed = true;
         rect_b.vertices = vec![
@@ -7652,14 +7677,76 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(600.0, 390.0, 0.0, 900.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(750.0, 220.0, 0.0, 750.0, 560.0, 0.0))).unwrap();
         let mut dim_b = DimensionAligned::new(Vector3::new(600.0, 220.0, 0.0), Vector3::new(900.0, 220.0, 0.0));
-        dim_b.base.text = "3000".to_string(); // 10x
+        dim_b.base.text = right.to_string();
         dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
         let probe = crate::ProbeInfo::default();
         let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
-        let fr = detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap();
+        detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    #[test]
+    fn test_sub_views_parse_physical_dimensions_before_voting() {
+        // Both spans are 300 units. The label digit and the foot count
+        // must not outvote 25 feet, or 300 inches, at full scale.
+        let fr = dimensioned_subviews(r#"Room3=25'-0""#, r#"25'-0""#);
+        assert_eq!(fr.frames.len(), 1);
+        assert_eq!(fr.frames[0].inferred_scale, Some(1.0));
+        assert_eq!(fr.sub_views.len(), 2);
+        for view in &fr.sub_views {
+            assert_eq!(view.inferred_scale, Some(1.0));
+        }
+
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        assert_eq!(scale(r#"12'-0""#, 3.0, 1.0), Some(48.0));
+        assert_eq!(scale(r#"12'-6 1/2""#, 75.25, 2.0), Some(1.0));
+        assert_eq!(scale(r#"12'-0""#, 2.999, 1.0), Some(48.0));
+        assert_eq!(scale("4910", 100.0, 1.0), Some(50.0));
+        assert_eq!(scale("10", 20.0, 1.0), Some(0.5));
+        assert_eq!(scale("4x500=2000", 20.0, 1.0), Some(100.0));
+        assert_eq!(scale("100", 0.0, 1.0), None);
+        assert_eq!(scale("-100", 10.0, 1.0), None);
+        assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_sub_views_ignore_angular_dimensions_when_voting() {
+        let dim = |kind: Option<&str>, shown: &str, measured: f64| DimItem {
+            dim_type: kind.map(str::to_string),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..Default::default()
+        };
+        // Three angles in radians agree on 180/pi and would outvote two
+        // full-scale lengths.
+        let dims = [
+            dim(Some("linear"), "300", 300.0),
+            dim(Some("aligned"), "300", 300.0),
+            dim(Some("angular_3pt"), "90", std::f64::consts::FRAC_PI_2),
+            dim(Some("angular_2ln"), "45", std::f64::consts::FRAC_PI_4),
+            dim(None, "30°", std::f64::consts::FRAC_PI_6),
+        ];
+        let refs: Vec<&DimItem> = dims.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        assert_eq!(infer_subview_scale(&refs[2..]), None);
+
+        // Degree text marks an angle even without the subtype.
+        let marked = dim(None, "%%D45", 45.0);
+        assert_eq!(infer_subview_scale(&[&marked]), None);
+        let length = dim(Some("linear"), "4500", 90.0);
+        assert_eq!(infer_subview_scale(&[&length]), Some(50.0));
+    }
+
+    #[test]
+    fn test_sub_views_in_frame_and_scale_separation() {
+        let fr = dimensioned_subviews("30000", "3000");
         assert_eq!(fr.frame_count, 1);
         assert!(
             fr.sub_views.len() >= 2,
