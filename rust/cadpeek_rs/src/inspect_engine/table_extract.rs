@@ -33,15 +33,19 @@ pub(crate) struct TableOutputSink<'a> {
 }
 
 /// Shared XCLIP gate for ACAD_TABLE_CELL rows and `native_tables[].grid/rows/cells`, so
-/// `inspect --full` and its `query` replay count the same cells. Without a layout the cell
-/// has no bounds to test and stays in the grid (it never becomes a query row either).
+/// `inspect --full` and its `query` replay count the same cells. When clips are active and
+/// no layout is available (e.g. tables above `MAX_TABLE_LAYOUT_CELLS`), fail closed so
+/// unverified cells never leak into `grid`/`rows`/`cells` while replay skips them.
 fn table_cell_in_clip(
     layout: Option<&hatch_table::MergedTableLayout>,
     cell_pos: (usize, usize),
     placement: &TablePlacement<'_>,
 ) -> bool {
-    let Some(layout) = layout.filter(|_| !placement.clips.is_empty()) else {
+    if placement.clips.is_empty() {
         return true;
+    }
+    let Some(layout) = layout else {
+        return false;
     };
     let wbounds = layout.cell_bounds(cell_pos.0, cell_pos.1, |x, y| placement.mat.apply(x, y));
     placement.in_clip((wbounds[0] + wbounds[2]) * 0.5, (wbounds[1] + wbounds[3]) * 0.5)
@@ -362,5 +366,33 @@ pub(crate) fn extract_table_entity(
             handle: handle_str,
             space: placement.space_tag.map(str::to_string),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_cell_clip_fails_closed_when_layout_is_missing_under_active_clip() {
+        let clip = crate::scene_ir::ActiveClip::new(
+            vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
+            false,
+        );
+        let unclipped = TablePlacement {
+            layer: "0",
+            aci: 7,
+            rgb: None,
+            mat: SceneMat2D::identity(),
+            rotation: Rotation2D::identity(),
+            space_tag: None,
+            clips: &[],
+        };
+        let clipped = TablePlacement {
+            clips: std::slice::from_ref(&clip),
+            ..unclipped
+        };
+        assert!(table_cell_in_clip(None, (0, 0), &unclipped));
+        assert!(!table_cell_in_clip(None, (0, 0), &clipped));
     }
 }
