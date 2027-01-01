@@ -199,12 +199,22 @@ declare namespace cad {
     vertices_omitted?: VerticesOmitted;
     hatch?: HatchInfo; text?: string; height?: number; rotation?: number; block_name?: string; scale?: Pt; measurement?: number;
   }
+  /** One row per placement in the opened layout: its own top-level entity, or on a sheet a model entity
+   * once per viewport that shows it (`viewport_space` set to e.g. `"Layout2:VP2"`).
+   * `space` is `"model" | "paper"`, `active_layout` is the opened layout name, and `bbox` is in that
+   * layout's coordinates. Note: negative PaperSpace `DIMLFAC` values are currently ignored upstream
+   * (`resolve_dim_style_overrides_with_source` filters `dimlfac > 0`), defaulting to `1.0`. */
   interface DimInfo {
-    handle: string; type: string; layer: string; display_text: string; numeric_text: number | null;
+    handle: string; type: string; layer: string; space: "model" | "paper"; active_layout: string;
+    viewport_space?: string; display_text: string; numeric_text: number | null;
     actual_measurement: number; is_overridden: boolean; mismatch_delta: number; bbox: [number, number, number, number];
   }
+  /** Same placements as `DimInfo`; references nested in block definitions are not rows.
+   * On viewport-projected rows (`viewport_space` set), `bbox` is in **paper** coordinates while
+   * `x`, `y`, `scale`, and `rotation` remain in **model** coordinates. */
   interface InsertInfo {
-    handle: string; block: string; layer: string; x: number; y: number; scale: Pt; rotation: number;
+    handle: string; block: string; layer: string; space: "model" | "paper"; active_layout: string;
+    viewport_space?: string; x: number; y: number; scale: Pt; rotation: number;
     bbox: [number, number, number, number];
     /** Tag -> value; a repeated tag keeps its first ATTRIB. */
     attrs: Record<string, string>;

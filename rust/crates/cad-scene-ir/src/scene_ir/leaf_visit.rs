@@ -1911,9 +1911,29 @@ mod tests {
         use acadrust::tables::BlockRecord;
         use acadrust::Vector3;
 
-        for (normal, scale, expected_bbox) in [
-            (Vector3::new(0.0, 0.0, 1.0), 3.0, [15.0, 45.0, 45.0, 75.0]),
-            (Vector3::new(0.0, 0.0, -1.0), 2.0, [-30.0, 30.0, -10.0, 50.0]),
+        // This pins the SHAPE anchor placeholder: the diamond of half-size `size / 2` in the
+        // SHAPE's OCS. Today `visit_shape` never resolves SHX glyphs at all, so EVERY SHAPE is
+        // drawn as this placeholder regardless of its style; the fixture is NOT what selects the
+        // placeholder now. The SHAPE below additionally names no style and the document has no
+        // shape-file (or unnamed) style a nameless SHAPE could fall back to, so its glyph stays
+        // unresolvable and the expectations remain the placeholder even after SHAPE bounds
+        // follow the real strokes of a resolved glyph (#1096); the precondition assert below
+        // only guards that future-proofing, not the current behaviour. Every factor here
+        // (unit/axis-aligned OCS basis, integer scales, half-size 5) is exact in binary floating
+        // point, so the anchor diamond and its bbox are compared bit-exactly.
+        for (normal, scale, expected_bbox, expected_pts) in [
+            (
+                Vector3::new(0.0, 0.0, 1.0),
+                3.0,
+                [15.0, 45.0, 45.0, 75.0],
+                vec![[30.0, 45.0], [45.0, 60.0], [30.0, 75.0], [15.0, 60.0]],
+            ),
+            (
+                Vector3::new(0.0, 0.0, -1.0),
+                2.0,
+                [-30.0, 30.0, -10.0, 50.0],
+                vec![[-20.0, 30.0], [-30.0, 40.0], [-20.0, 50.0], [-10.0, 40.0]],
+            ),
         ] {
             let mut doc = CadDocument::new();
             let mut block = BlockRecord::new("SHP_BLK");
@@ -1923,7 +1943,13 @@ mod tests {
             shp.insertion_point = Vector3::new(10.0, 20.0, 0.0);
             shp.size = 10.0;
             shp.normal = normal;
+            shp.style_name = Default::default();
+            shp.style_handle = None;
             doc.block_records.add(block).unwrap();
+            assert!(
+                !doc.text_styles.iter().any(|s| s.is_shape_file || s.name.is_empty()),
+                "fixture must leave the SHAPE glyph unresolvable so it exercises the placeholder"
+            );
             doc.add_entity(EntityType::Shape(shp)).unwrap();
 
             let mut ins = Insert::new("SHP_BLK", Vector3::new(0.0, 0.0, 0.0));
@@ -1934,13 +1960,11 @@ mod tests {
 
             let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
             let row = scene.entities.iter().find(|e| e.etype == "SHAPE").unwrap();
-            for (got, want) in row.bbox.iter().zip(expected_bbox.iter()) {
-                assert!(
-                    (got - want).abs() < 1e-8,
-                    "normal={normal:?} scale={scale}: bbox {:?} vs expected {expected_bbox:?}",
-                    row.bbox
-                );
-            }
+            assert_eq!(row.bbox, expected_bbox, "normal={normal:?} scale={scale}: SHAPE bbox");
+            assert_eq!(
+                row.points, expected_pts,
+                "normal={normal:?} scale={scale}: SHAPE anchor diamond"
+            );
         }
     }
 }
