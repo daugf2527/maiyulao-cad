@@ -1890,7 +1890,7 @@ mod tests {
     }
 
     #[test]
-    fn other_layout_hints_cover_selector_shell_and_escape_names() {
+    fn other_layout_hints_cover_selector_and_shell_sensitive_names() {
         const ALL: &str = "Re-run with --layout all";
         const MANUAL: &str = "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"";
         const MANUAL_EQ: &str = "Re-run with --layout=\"REPLACE WITH EXACT LAYOUT NAME\"";
@@ -1911,13 +1911,24 @@ mod tests {
             ("Tab\tB", MANUAL),
             ("Tab\u{7f}", MANUAL),
             ("-$x", MANUAL_EQ),
-            // Backslashes are escaped so a POSIX shell hands back the exact name.
-            ("A\\B", "Re-run with --layout \"A\\\\B\""),
-            ("End\\", "Re-run with --layout \"End\\\\\""),
-            ("-C\\D", "Re-run with --layout=\"-C\\\\D\""),
-            // Characters that are literal inside double quotes stay as they are.
+            // No backslash escape survives POSIX, PowerShell and cmd alike.
+            ("A\\B", MANUAL),
+            ("End\\", MANUAL),
+            ("-C\\D", MANUAL_EQ),
+            // PowerShell treats typographic double quotes as quotes.
+            ("Say \u{201C}A\u{201D}", MANUAL),
+            ("Low\u{201E}", MANUAL),
+            // A `%` outside a DXF `%%` pair could open a cmd.exe `%VAR%` expansion.
+            ("A%PATH%B", MANUAL),
+            ("50%", MANUAL),
+            ("Tab%%%065", MANUAL),
+            // Characters that are literal inside double quotes in every shell stay as they are,
+            // including the `%%` control codes that tell a raw tab from its decoded alias.
             ("Room's 1", "Re-run with --layout \"Room's 1\""),
             ("图纸%%0651", "Re-run with --layout \"图纸%%0651\""),
+            ("%%%%d", "Re-run with --layout \"%%%%d\""),
+            ("R&D #2 (A+B)", "Re-run with --layout \"R&D #2 (A+B)\""),
+            ("-%%065", "Re-run with --layout=\"-%%065\""),
         ];
         for (i, (raw, want)) in cases.into_iter().enumerate() {
             let layouts = vec![

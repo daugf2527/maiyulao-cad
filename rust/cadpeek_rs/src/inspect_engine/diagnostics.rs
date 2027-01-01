@@ -99,18 +99,39 @@ pub(crate) fn compute_3d_solid_dominance(
 
 /// The CLI prefers an exact DXF name over a decoded alias. A display name can
 /// point at a different sheet, including Model, even when it looks unambiguous.
+///
+/// The hint is printed inside double quotes with no escaping, so a name is only
+/// shown literally when it means the same inside `"..."` in a POSIX shell,
+/// PowerShell and cmd.exe. Anything else gets the same placeholder as budget
+/// recovery (`cad_json_projection::inspect_recovery_layout_arg`).
+///
+/// The policies differ on purpose: budget recovery echoes a name the user typed,
+/// so it can afford a conservative allowlist, while this hint exists to reach a
+/// tab whose raw name differs from its decoded alias. Those raw names carry DXF
+/// `%%nnn` / `%%d` control codes, so `%%` pairs and other quote-inert characters
+/// (`#`, `&`, `+`, CJK, ...) must stay literal.
 fn other_layout_hint(raw: &str) -> String {
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
         // These are selectors. Only enumeration can reach the literal tab.
         return "Re-run with --layout all".to_owned();
     }
     let separator = if raw.starts_with('-') { "=" } else { " " };
-    // As with budget recovery, leave shell-sensitive names for manual quoting.
-    if raw.contains(['$', '`', '!', '"']) || raw.chars().any(char::is_control) {
+    if needs_manual_quoting(raw) {
         return format!("Re-run with --layout{separator}\"REPLACE WITH EXACT LAYOUT NAME\"");
     }
-    let name = raw.replace('\\', "\\\\");
-    format!("Re-run with --layout{separator}\"{name}\"")
+    format!("Re-run with --layout{separator}\"{raw}\"")
+}
+
+/// Characters that change meaning inside double quotes in at least one shell:
+/// `$` and `` ` `` (POSIX, PowerShell), `!` (bash history, cmd delayed
+/// expansion), `"`, `\` (no escape is correct in every shell, and AutoCAD
+/// forbids it in layout names anyway), PowerShell's typographic quotes, and
+/// control characters. A `%` outside a DXF `%%` pair could start a cmd.exe
+/// `%VAR%` expansion.
+fn needs_manual_quoting(raw: &str) -> bool {
+    raw.contains(['$', '`', '!', '"', '\\', '\u{201C}', '\u{201D}', '\u{201E}'])
+        || raw.chars().any(char::is_control)
+        || raw.split("%%").any(|part| part.contains('%'))
 }
 
 /// Build `rich_other_layouts` and `other_layouts` hints from layout summaries and discovered

@@ -289,7 +289,7 @@ fn other_layout_hints_reopen_the_exact_tab_despite_display_aliases() {
 }
 
 #[test]
-fn other_layout_hints_route_selector_shell_and_backslash_names() {
+fn other_layout_hints_route_selector_and_shell_sensitive_names() {
     const MANUAL: &str = "Re-run with --layout \"REPLACE WITH EXACT LAYOUT NAME\"";
     let tmp = hermetic_tempdir();
     let mut doc = CadDocument::new();
@@ -302,6 +302,8 @@ fn other_layout_hints_route_selector_shell_and_backslash_names() {
         ("Hi!", "BANG"),
         ("Say \"A\"", "QUOTE"),
         ("A\\B", "SLASH"),
+        ("A%PATH%B", "PERCENT"),
+        ("R&D #2", "AMP"),
     ];
     for (name, label) in tabs {
         doc.add_layout(name).unwrap();
@@ -332,17 +334,18 @@ fn other_layout_hints_route_selector_shell_and_backslash_names() {
                 let all = inspect(&split_hint_argv(hint.strip_prefix("Re-run with ").unwrap()));
                 assert!(all.to_string().contains(&want), "{raw:?}: {all}");
             }
-            "Cost$1" | "Tab`x`" | "Hi!" | "Say \"A\"" => {
+            "R&D #2" => {
+                // Inert inside double quotes in every shell, so it is printed as is.
+                assert_eq!(hint, "Re-run with --layout \"R&D #2\"", "{raw:?}");
+                let args = split_hint_argv(hint.strip_prefix("Re-run with ").unwrap());
+                assert_eq!(args, ["--layout", raw]);
+                assert_eq!(extracted_texts(&inspect(&args)), [want], "{raw:?}");
+            }
+            _ => {
                 assert_eq!(hint, MANUAL, "{raw:?}");
                 // The placeholder stands for the raw name, which reopens exactly this tab.
                 let reopened = inspect(&["--layout".to_owned(), raw.to_owned()]);
                 assert_eq!(extracted_texts(&reopened), [want], "{raw:?}");
-            }
-            _ => {
-                assert_eq!(hint, "Re-run with --layout \"A\\\\B\"", "{raw:?}");
-                let args = split_hint_argv(hint.strip_prefix("Re-run with ").unwrap());
-                assert_eq!(args, ["--layout", raw]);
-                assert_eq!(extracted_texts(&inspect(&args)), [want], "{raw:?}");
             }
         }
     }
