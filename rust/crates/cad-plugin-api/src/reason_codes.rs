@@ -17,7 +17,7 @@
 //! `max_files_truncated`, `project_graph_limit_reached` and the fallback `unclassified`.
 
 /// Vocabulary version; incremented whenever codes are appended.
-pub const REASON_CODES_VERSION: u32 = 13;
+pub const REASON_CODES_VERSION: u32 = 15;
 
 /// Coarse grouping of reason codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -313,6 +313,10 @@ reason_codes! {
         "Some entities could not be included in the scene. Query results and measurements may be incomplete.";
     HatchPathLimit => "hatch_path_limit", Budget,
         "Some HATCH or MPOLYGON geometry was omitted because the number of boundary paths exceeded the rendering limit.";
+    UnresolvedBlockRefs => "unresolved_block_refs", Parse,
+        "Some INSERTs refer to missing block definitions. Their geometry is absent from the result.";
+    DuplicateAttribTags => "duplicate_attrib_tags", Semantic,
+        "Some block references repeat an attribute tag. Tag maps keep the first value; attrib_entries lists all.";
     VirtualRoomsStep1BudgetExceeded => "virtual_rooms_step1_budget_exceeded", Budget,
         "Wall pair detection reached its work budget.";
     VirtualRoomsStep2BudgetExceeded => "virtual_rooms_step2_budget_exceeded", Budget,
@@ -367,22 +371,28 @@ pub const FROZEN_V6: &[&str] = FROZEN_V7.split_at(105).0;
 pub const FROZEN_V7: &[&str] = FROZEN_V8.split_at(106).0;
 
 /// V8 appended only `underlay_extent_unknown`.
-pub const FROZEN_V8: &[&str] = FROZEN_V11.split_at(107).0;
+pub const FROZEN_V8: &[&str] = FROZEN_V15.split_at(107).0;
 
 /// V9 appended the two wide polyline dash fallback reasons.
-pub const FROZEN_V9: &[&str] = FROZEN_V11.split_at(109).0;
+pub const FROZEN_V9: &[&str] = FROZEN_V15.split_at(109).0;
 
 /// V10 appended the scene traversal loss reason.
-pub const FROZEN_V10: &[&str] = FROZEN_V11.split_at(110).0;
+pub const FROZEN_V10: &[&str] = FROZEN_V15.split_at(110).0;
 
 /// V11 appended only `hatch_path_limit`.
-pub const FROZEN_V11: &[&str] = FROZEN_V12.split_at(111).0;
+pub const FROZEN_V11: &[&str] = FROZEN_V15.split_at(111).0;
 
-/// V12 adds room extraction, layout, topology and work budget diagnostics.
-pub const FROZEN_V12: &[&str] = FROZEN_V13.split_at(126).0;
+/// V12 adds missing INSERT definitions separately from block record ownership.
+pub const FROZEN_V12: &[&str] = FROZEN_V15.split_at(112).0;
 
-/// V13 appended only `unit_context_conflicts_with_calibration`.
-pub const FROZEN_V13: &[&str] = &[
+/// V13 appended only `duplicate_attrib_tags`.
+pub const FROZEN_V13: &[&str] = FROZEN_V15.split_at(113).0;
+
+/// V14 adds room extraction, layout, topology and work budget diagnostics.
+pub const FROZEN_V14: &[&str] = FROZEN_V15.split_at(128).0;
+
+/// V15 appended only `unit_context_conflicts_with_calibration`.
+pub const FROZEN_V15: &[&str] = &[
     "spline_nonfinite",
     "spline_point_budget",
     "spline_work_budget",
@@ -494,6 +504,8 @@ pub const FROZEN_V13: &[&str] = &[
     "wide_dash_pattern_unresolved",
     "skipped_scene_inputs",
     "hatch_path_limit",
+    "unresolved_block_refs",
+    "duplicate_attrib_tags",
     "virtual_rooms_step1_budget_exceeded",
     "virtual_rooms_step2_budget_exceeded",
     "virtual_rooms_wall_strip_cap_reached",

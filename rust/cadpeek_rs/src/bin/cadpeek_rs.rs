@@ -2988,7 +2988,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
-                skip_block_enrichments: false, unit_from_context,
+                skip_block_enrichments: false, insert_handles: None, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);

@@ -97,23 +97,28 @@ assert cadpeek.probe(path)
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_forked_process_does_not_wait_for_parent_threads():
+@pytest.mark.parametrize("entry", ["clear_cache", "eval"])
+def test_forked_process_does_not_wait_for_parent_threads(entry):
     code = r"""
-import cadpeek, os
+import cadpeek, os, signal, sys
 try:
     cadpeek.probe("missing.dxf")
 except FileNotFoundError:
     pass
 pid = os.fork()
 if pid == 0:
+    signal.alarm(5)
     try:
-        cadpeek.clear_doc_cache()
+        if sys.argv[1] == "eval":
+            cadpeek.cad_eval("return 1;", allow_external_xrefs=True)
+        else:
+            cadpeek.clear_doc_cache()
     except RuntimeError as exc:
         os._exit(0 if "spawn" in str(exc) else 1)
     os._exit(1)
 assert os.waitpid(pid, 0)[1] == 0
 """
-    subprocess.run([sys.executable, "-c", code], timeout=10, check=True)
+    subprocess.run([sys.executable, "-c", code, entry], timeout=10, check=True)
 
 
 @pytest.mark.parametrize("when", ["never", "before_import", "after_import"])

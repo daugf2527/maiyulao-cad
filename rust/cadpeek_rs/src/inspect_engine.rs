@@ -26,6 +26,9 @@ mod entity_extract;
 mod layout_analysis;
 mod table_extract;
 mod walk_bridge;
+#[cfg(test)]
+#[path = "inspect_engine/tests.rs"]
+mod unresolved_insert_tests;
 
 pub(crate) use context::{resolve_primary_style_font, DocViewContext, Rotation2D};
 use context::ExtractionAccum;
@@ -476,7 +479,7 @@ fn extract_active_layout_entities<'doc>(
     blk_visit_budget: &mut usize,
     accum: &mut ExtractionAccum,
 ) -> Result<(), String> {
-    walk_bridge::walk_active_layout(
+    let outcome = walk_bridge::walk_active_layout(
         ctx,
         raw_layout,
         br_h,
@@ -485,6 +488,7 @@ fn extract_active_layout_entities<'doc>(
         blk_visit_budget,
         accum,
     )?;
+    accum.unresolved_blocks.extend(outcome.unresolved_blocks);
     Ok(())
 }
 
@@ -520,6 +524,9 @@ fn collect_paper_layouts_summary(
         let ps_boxes = ps.boxes;
         if hybrid {
             accum.proxy_banners_filtered.add(ps_banners_filtered);
+            // Hybrid output merges this layout's content, so its dangling references degrade it
+            // too; explicit Model only lists PaperSpace summaries and keeps its own diagnostics.
+            accum.unresolved_blocks.extend(ps.unresolved_blocks);
         }
         if ps_texts.is_empty() && ps_native_tables.is_empty() {
             continue;

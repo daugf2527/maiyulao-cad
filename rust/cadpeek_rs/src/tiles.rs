@@ -2988,7 +2988,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let font = load_tile_font(font_path);
     let fallback_fonts = crate::render::load_fallback_fonts(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let mut tile_degraded_reasons: Vec<String> = mapper
         .as_ref()
         .map(|m| m.degraded_reasons.clone())

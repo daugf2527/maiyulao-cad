@@ -1,10 +1,17 @@
 //! Keep the decoded label as evidence. Only a structured MTEXT measurement
 //! suffix can be removed from a name, never from plan detection.
-use super::{room_label_score, LabelUse, RoomText, EXPLICIT_NAME_SCORE};
+use super::{room_label_candidate, room_label_score, LabelUse, RoomText, EXPLICIT_NAME_SCORE};
 use cad_kernel::format_units::{parse_exact_claimed_area_m2, parse_grouped_decimal};
 use cad_plugin_api::RoomLabelRules;
 
 impl RoomText {
+    /// The name of a multi-line label comes from one of two grammars:
+    /// - a block with any quantity row belongs to the measurement grammar: an MTEXT
+    ///   title over well-formed measurement rows is split, anything else (a malformed
+    ///   or untagged quantity, a second title, a non-MTEXT entity) stays whole;
+    /// - a block without quantities takes its name by line selection, which keeps
+    ///   wrapped names (MASTER / BEDROOM, CONFERENCE / ROOM) and skips finishes,
+    ///   references and notes.
     pub(super) fn from_label(
         text: &str,
         is_mtext: bool,
@@ -12,18 +19,55 @@ impl RoomText {
         xy: [f64; 2],
     ) -> Self {
         let text = text.trim();
-        let (name_end, name_score) = if is_mtext {
-            measured_title(text, rules)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| (text.len(), room_label_score(text, LabelUse::Name(rules))));
-        Self { text: text.to_owned(), name_end, name_score, xy }
+        let usage = LabelUse::Name(rules);
+        let (name, name_score) = match is_mtext.then(|| measured_title(text, rules)).flatten() {
+            Some((end, score)) => (&text[..end], score),
+            None if has_quantity_row(text) => (text, room_label_score(text, usage)),
+            None => room_label_candidate(text, usage),
+        };
+        // A name spanning lines of a CRLF source keeps plain line feeds, like MTEXT.
+        let name = name.replace("\r\n", "\n");
+        let name_line = (name != text).then(|| name.into_boxed_str());
+        Self { text: text.to_owned(), name_line, name_score, xy }
     }
 
     pub(super) fn name(&self) -> &str {
-        self.text.get(..self.name_end).unwrap_or(&self.text)
+        self.name_line.as_deref().unwrap_or(&self.text)
     }
+}
+
+/// Whether a multi-line label has a row stating a quantity, well formed or not.
+fn has_quantity_row(text: &str) -> bool {
+    text.contains(['\n', '\r']) && text.split(['\n', '\r']).any(claims_quantity)
+}
+
+/// Area and height tags or units in any spelling the measurement grammar might meet.
+const QUANTITY_MARKS: [&str; 7] = ["㎡", "²", "平方米", "平米", "面积", "层高", "净高"];
+
+/// A row claims a quantity when it is a measurement, carries an area or height tag or
+/// unit, or glues `m`, `mm` or `m2` to a number (`3m`, `1e3mm`, `1.2.3m2`, `12 m2/h`).
+/// Such a row that the measurement grammar rejects must not be dropped as a finish line.
+fn claims_quantity(row: &str) -> bool {
+    let row = row.trim();
+    if row.is_empty() {
+        return false;
+    }
+    if is_measurement(row) || QUANTITY_MARKS.iter().any(|mark| row.contains(mark)) {
+        return true;
+    }
+    let upper = row.to_ascii_uppercase();
+    let mut after_number = false;
+    for token in upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
+        let stem = ["M2", "MM", "M"].iter().find_map(|unit| token.strip_suffix(*unit));
+        let numeric = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+        match stem {
+            Some("") if after_number => return true,
+            Some(value) if numeric(value) => return true,
+            _ => {}
+        }
+        after_number = numeric(token);
+    }
+    false
 }
 
 fn measured_title(text: &str, rules: Option<&RoomLabelRules>) -> Option<(usize, i32)> {
@@ -149,5 +193,45 @@ mod tests {
         let whole = RoomText::from_label(s, true, Some(&prefer_block), [0.; 2]);
         assert_eq!(whole.name(), s);
         assert_eq!(whole.name_score, EXPLICIT_NAME_SCORE);
+    }
+
+    #[test]
+    fn quantity_free_labels_take_their_name_by_line_selection() {
+        for is_mtext in [true, false] {
+            for (text, name) in [
+                ("MASTER\nBEDROOM\nHRWD FLOOR", "MASTER\nBEDROOM"),
+                ("GUEST\r\nBEDROOM", "GUEST\nBEDROOM"),
+                ("CONFERENCE\nROOM\n101", "CONFERENCE\nROOM"),
+                ("OFFICE\nSCALE 1:100", "OFFICE"),
+                ("卧室\n木地板", "卧室"),
+            ] {
+                let rt = RoomText::from_label(text, is_mtext, None, [0.; 2]);
+                assert_eq!((rt.name(), rt.name_score), (name, EXPLICIT_NAME_SCORE), "{text:?}");
+                assert_eq!(rt.text, text);
+            }
+            // A quantity row the measurement grammar does not split keeps the block whole,
+            // so neither a second title nor a malformed quantity is dropped from the name.
+            for text in ["OFFICE\nKITCHEN\n12㎡", "OFFICE\nsheet 3mm", "OFFICE\n1.2.3m2"] {
+                assert!(RoomText::from_label(text, is_mtext, None, [0.; 2]).name_score <= 0, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn quantity_rows_are_told_from_room_numbers_and_notes() {
+        for row in [
+            "24㎡", "面积::24㎡", "层高=", "平米", "3m", "2 M", "S=2700mm", "1e3mm",
+            "1.2.3m2", "12 m2/h", "sheet 3mm", "10.0 m²", "H=1,234,5mm",
+        ] {
+            assert!(claims_quantity(row), "{row}");
+        }
+        for row in [
+            "", "  ", "101", "HRWD FLOOR", "SCALE 1:100", "A-501", "ROOM", "MM", "M2 TYPE",
+            "MASTER", "WALK-IN", "ROOM 2B", "木地板",
+        ] {
+            assert!(!claims_quantity(row), "{row}");
+        }
+        assert!(!has_quantity_row("OFFICE 3M"));
+        assert!(has_quantity_row("OFFICE\r3M"));
     }
 }

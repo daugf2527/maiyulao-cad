@@ -1512,6 +1512,23 @@ fn measure_all_layouts_in_process(
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
+/// Native `measure --instances` enrichments whose `dynamic_bom_variants` group exactly the
+/// placements the instance rows count (same block/layer/region filter), as the CLI path does.
+fn measure_instances_native(
+    path: &str,
+    scope: &crate::measure_search::MeasureInsertScope<'_>,
+) -> Result<crate::native_enablers_bridge::MeasureNativeEnrichments, crate::CadError> {
+    let inserts = crate::measure_search::measure_insert_handles(path, scope)?;
+    let cached = crate::load_cad_doc_cached(path)?;
+    let bbox = scope.bbox.map(|(x0, y0, x1, y1)| [x0, y0, x1, y1]);
+    Ok(crate::native_enablers_bridge::build_measure_native_enrichments(
+        &cached.doc,
+        bbox,
+        false,
+        Some(&inserts),
+    ))
+}
+
 pub(super) fn call_measure_in_process(
     path: &str,
     opts: Option<&Map<String, Value>>,
@@ -1530,18 +1547,14 @@ pub(super) fn call_measure_in_process(
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);
     }
+    // A boolean option the caller set to `true`; absent, null or non-boolean reads as false.
+    let flag = |key: &str| opts.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
     let layout = opts
         .and_then(|o| o.get("layout"))
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let loops_mode = opts
-        .and_then(|o| o.get("loops"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let auto_rotate = !flag("no_rotate");
+    let loops_mode = flag("loops");
     let bbox = parse_bbox_opt(opts.and_then(|o| o.get("bbox")))?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
@@ -1557,35 +1570,34 @@ pub(super) fn call_measure_in_process(
         .map_err(|e| e.to_string());
     }
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-    let include_nonplot = opts
-        .and_then(|o| o.get("include_nonplot_layers"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !loops_mode && opts.and_then(|o| o.get("instances")).and_then(Value::as_bool) == Some(true) {
+    let include_nonplot = flag("include_nonplot_layers");
+    let include_occluded = flag("include_occluded");
+    if !loops_mode && flag("instances") {
         // Resolve auto as a measurement before loading the page. A query on "auto"
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
             let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+            let block = opts
+                .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+                .and_then(Value::as_str);
             let filter = crate::scene_ir::SceneQueryFilter {
                 bbox,
                 layers: &layers,
-                block_name: opts
-                    .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
-                    .and_then(Value::as_str),
+                block_name: block,
                 ..Default::default()
             };
             let page = crate::scene_ir::QueryPage::load_with_opts(
                 path, &active, auto_rotate, &filter, cursor, true,
             )?;
             let result = page.instances()?;
-            let cached = crate::load_cad_doc_cached(path)?;
-            let native = crate::native_enablers_bridge::build_measure_native_enrichments(
-                &cached.doc, bbox, false,
-            );
+            let native = measure_instances_native(path, &crate::measure_search::MeasureInsertScope {
+                layout: &result.active_layout,
+                auto_rotate,
+                layers: &layers,
+                bbox: bbox.map(|[x0, y0, x1, y1]| (x0, y0, x1, y1)),
+                instances: true,
+                block,
+            })?;
             let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
                 &result, None, None,
             ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));
@@ -1618,10 +1630,7 @@ pub(super) fn call_measure_in_process(
             .and_then(|o| o.get("min_area"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let include_vertices = !opts
-            .and_then(|o| o.get("no_vertices"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let include_vertices = !flag("no_vertices");
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,

@@ -17,7 +17,8 @@
 
 use cad_plugin_api::reason_codes::{
     classify, from_str, ReasonCode, ALL, FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7,
-    FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, FROZEN_V13, REASON_CODES_VERSION,
+    FROZEN_V8, FROZEN_V9, FROZEN_V10, FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15,
+    REASON_CODES_VERSION,
 };
 use std::collections::HashSet;
 use syn::visit::Visit;
@@ -25,9 +26,9 @@ use std::path::{Path, PathBuf};
 
 /// 冻结快照列表：第 n 项是 REASON_CODES_VERSION 为 n 时的完整码表。注册表每在 ALL 末尾追加一批码，就同时
 /// 递增 REASON_CODES_VERSION、新增 FROZEN_V{n}，并把它追加到这里
-const SNAPSHOTS: [&[&str]; 13] = [
+const SNAPSHOTS: [&[&str]; 15] = [
     FROZEN_V1, FROZEN_V2, FROZEN_V3, FROZEN_V4, FROZEN_V5, FROZEN_V6, FROZEN_V7, FROZEN_V8, FROZEN_V9, FROZEN_V10,
-    FROZEN_V11, FROZEN_V12, FROZEN_V13,
+    FROZEN_V11, FROZEN_V12, FROZEN_V13, FROZEN_V14, FROZEN_V15,
 ];
 
 const RESERVED: [&str; 4] = [
@@ -203,6 +204,7 @@ fn families_are_closed() {
     assert_eq!(ReasonCode::WideDashPatternUnresolved.family().as_str(), "unsupported");
     assert_eq!(ReasonCode::OutputTooLarge.family().as_str(), "budget");
     assert_eq!(ReasonCode::HatchPathLimit.family().as_str(), "budget");
+    assert_eq!(ReasonCode::DuplicateAttribTags.family().as_str(), "semantic");
     assert_eq!(ReasonCode::MaxFilesTruncated.family().as_str(), "pagination");
     assert_eq!(ReasonCode::CanonicalUnresolvedClip.family().as_str(), "topology");
     assert_eq!(ReasonCode::VirtualRoomsStep1BudgetExceeded.family().as_str(), "budget");
@@ -272,8 +274,10 @@ fn version_matches_frozen_snapshots() {
     );
     assert_eq!(&FROZEN_V10[FROZEN_V9.len()..], &["skipped_scene_inputs"]);
     assert_eq!(&FROZEN_V11[FROZEN_V10.len()..], &["hatch_path_limit"]);
+    assert_eq!(&FROZEN_V12[FROZEN_V11.len()..], &["unresolved_block_refs"]);
+    assert_eq!(&FROZEN_V13[FROZEN_V12.len()..], &["duplicate_attrib_tags"]);
     assert_eq!(
-        &FROZEN_V12[FROZEN_V11.len()..],
+        &FROZEN_V14[FROZEN_V13.len()..],
         &[
             "virtual_rooms_step1_budget_exceeded",
             "virtual_rooms_step2_budget_exceeded",
@@ -292,7 +296,7 @@ fn version_matches_frozen_snapshots() {
             "virtual_rooms_named_faces_below_min_part_area",
         ]
     );
-    assert_eq!(&FROZEN_V13[FROZEN_V12.len()..], &["unit_context_conflicts_with_calibration"]);
+    assert_eq!(&FROZEN_V15[FROZEN_V14.len()..], &["unit_context_conflicts_with_calibration"]);
     for (i, pair) in SNAPSHOTS.windows(2).enumerate() {
         let (older, newer) = (pair[0], pair[1]);
         assert!(newer.len() > older.len(), "snapshot {} appends no code to snapshot {}", i + 2, i + 1);
@@ -382,6 +386,8 @@ fn classify_known_templates() {
         ("wide_dash_cut_budget", "wide_dash_cut_budget"),
         ("wide_dash_pattern_unresolved", "wide_dash_pattern_unresolved"),
         ("hatch_path_limit(2)", "hatch_path_limit"),
+        ("unresolved_block_refs(3)", "unresolved_block_refs"),
+        ("duplicate_attrib_tags(12)", "duplicate_attrib_tags"),
         (
             "virtual_rooms_face_clip_cap_skipped(skipped=1,max_clips=140,cap=128)",
             "virtual_rooms_face_clip_cap_skipped",
@@ -415,6 +421,8 @@ fn classify_unknown_is_unclassified() {
         "frame_x_jpg_export_failed",
         "Missing_Xrefs(2)",
         "hatch_path_limit_extra(2)",
+        "duplicate_attrib_tags_extra(1)",
+        "duplicate_attrib_tag(1)",
         "virtual_rooms_step1_budget_exceeded_extra(checks=1)",
         "virtual_rooms_extraction(failed)",
         "virtual_rooms_named_faces_below_min_part(count=1)",
@@ -866,7 +874,7 @@ fn virtual_room_diagnostics_are_registered_in_both_directions() {
         assert_eq!(classify(&format!("{stem}(count=3)")), code);
         emitted.insert(stem.as_str());
     }
-    for &code in &FROZEN_V12[FROZEN_V11.len()..] {
+    for &code in &FROZEN_V14[FROZEN_V13.len()..] {
         assert!(emitted.contains(code), "missing room diagnostic: {code}");
     }
     for code in ALL {
