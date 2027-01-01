@@ -280,7 +280,7 @@ impl EmitCtx {
 
     /// Count a polyline width that `polyline_width_opt` could not write, once
     /// its curve is written. A refused curve is counted once, under its own
-    /// reason (`Polyline2D(tilted_ocs)`, ...), like a refused text in
+    /// reason (`Polyline2D(tilted_ocs)`, `Polyline2D(corrupt_frame)`, ...), like a refused text in
     /// `emit_text_js`.
     fn count_polyline_width(&mut self, width: &Result<String, ()>) {
         if width.is_err() {
@@ -750,7 +750,13 @@ pub(super) fn emit_curve_js(
         EntityType::Polyline2D(p2) => {
             let mirrored = ocs_mirrored(p2.normal).ok_or("Polyline2D(tilted_ocs)")?;
             let sign = if mirrored { -1.0 } else { 1.0 };
-            let (pts, bulges) = polyline2d_pts_bulges(p2, sign);
+            // The renderer skips a polyline whose hidden spline frame breaks
+            // `polyline2d_is_valid` (`extract_polyline2d_plane`), thin or wide
+            // alike, so it is refused here rather than replayed from the
+            // unchecked visible curve.
+            let curve = cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p2)
+                .ok_or("Polyline2D(corrupt_frame)")?;
+            let (pts, bulges) = vertex2d_pts_bulges(&curve, sign);
             let style = PolylineJsStyle { target, layer, color_opt: &color_opt };
             emit_planar_polyline_js(&pts, &bulges, p2.flags.is_closed(), &style, code)
                 .ok_or("Polyline2D(degenerate)")?;
@@ -773,11 +779,18 @@ fn polyline_width_opt(e: &EntityType) -> Result<String, ()> {
     }
 }
 
+/// Visible curve of a 2D `POLYLINE` for its `entities` record, as stored
+/// (unchecked: the record describes the source even where `emit_curve_js`
+/// refuses it).
 fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+    vertex2d_pts_bulges(&cad_kernel::entity_geom::polyline::polyline2d_curve(p2), sign)
+}
+
+fn vertex2d_pts_bulges(curve: &[acadrust::entities::Vertex2D], sign: f64) -> (Vec<[f64; 2]>, Vec<f64>) {
+    curve
         .iter()
         .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
         .unzip()

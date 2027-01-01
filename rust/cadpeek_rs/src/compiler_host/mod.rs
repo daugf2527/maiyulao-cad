@@ -2375,7 +2375,7 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
     }
 
     #[test]
-    fn decompiler_polyline2d_width_with_corrupt_frame_or_open_tail() {
+    fn decompiler_refuses_polyline2d_with_corrupt_frame_and_keeps_open_tail_width() {
         use acadrust::entities::polyline::Vertex2D;
         use acadrust::entities::{Polyline2D, PolylineFlags, VertexFlags};
         use acadrust::types::Vector3;
@@ -2400,37 +2400,59 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
             rec
         };
         let (frame, fit, plain) = (Some(VertexFlags::SPLINE_CONTROL), Some(VertexFlags::SPLINE_VERTEX), None);
+        let emit = |p: Polyline2D| {
+            let mut code = String::new();
+            let done = decompiler::emit_curve_js(&acadrust::EntityType::Polyline2D(p), "d", "0", "", &mut code);
+            (done, code)
+        };
 
-        // A hidden spline frame vertex with an undefined Z: the wide view refuses the
-        // polyline, yet its visible curve is still written, so a wide one is a loss.
-        let corrupt = |w: f64| {
+        // A hidden spline frame vertex with an undefined Z: the renderer skips the
+        // polyline (`extract_polyline2d_plane` -> `checked_polyline2d_curve`), so the
+        // curve itself is refused, thin or wide, instead of replayed from the
+        // unchecked visible curve.
+        let framed = |z: f64, w: f64| {
             classic(false, &[
-                ([0.0, 0.0, f64::NAN], 0.0, frame),
+                ([0.0, 0.0, z], 0.0, frame),
                 ([50.0, 80.0, 0.0], 0.0, frame),
                 ([0.0, 0.0, 0.0], w, fit),
                 ([50.0, 40.0, 0.0], w, fit),
                 ([100.0, 0.0, 0.0], w, fit),
             ])
         };
+        let corrupt = |w: f64| framed(f64::NAN, w);
         assert!(cad_kernel::entity_geom::polyline::checked_polyline2d_curve(&corrupt(5.0)).is_none());
-        assert_eq!(decompiler_ext::polyline2d_width_opt(&corrupt(5.0)), Err(()));
-        assert_eq!(record(corrupt(5.0)), json!({}), "record and code agree");
         let mut inherited = corrupt(0.0);
         (inherited.start_width, inherited.end_width) = (4.0, 4.0);
-        assert_eq!(decompiler_ext::polyline2d_width_opt(&inherited), Err(()), "default 40/41 inherited");
-        assert_eq!(decompiler_ext::polyline2d_width_opt(&corrupt(0.0)).as_deref(), Ok(""), "thin stays thin");
+        for (p, why) in [(corrupt(5.0), "wide"), (corrupt(0.0), "thin"), (inherited, "default 40/41 inherited")] {
+            assert_eq!(emit(p.clone()), (Err("Polyline2D(corrupt_frame)"), String::new()), "{why}");
+            // No width is counted on top of the refusal, and the record writes none.
+            assert_eq!(decompiler_ext::polyline2d_width_opt(&p).as_deref(), Ok(""), "{why}");
+            assert_eq!(record(p), json!({}), "{why}");
+        }
+        // The same polyline with a defined frame is written from its fitted vertices.
+        let (done, code) = emit(framed(0.0, 5.0));
+        assert_eq!(done, Ok(true), "{code}");
+        assert!(code.contains("d.polyline("), "{code}");
+        assert_eq!(decompiler_ext::polyline2d_width_opt(&framed(0.0, 5.0)).as_deref(), Ok(", width: 5"));
 
-        // The last vertex of an open polyline starts no segment: its width is not drawn.
+        // The last vertex counts toward a uniform width, open or closed, so a 2D
+        // POLYLINE writes the same pairs as an LWPOLYLINE with the same vertex widths.
         let tail = |closed: bool| {
             classic(closed, &[([0.0, 0.0, 0.0], 5.0, plain), ([40.0, 0.0, 0.0], 5.0, plain), ([40.0, 30.0, 0.0], 9.0, plain)])
         };
-        assert_eq!(decompiler_ext::polyline2d_width_opt(&tail(false)).as_deref(), Ok(", width: 5"));
-        assert_eq!(record(tail(false)), json!({"width": 5.0}));
-        assert_eq!(
-            decompiler_ext::polyline2d_width_opt(&tail(true)).as_deref(),
-            Ok(", widths: [[5, 5], [5, 5], [9, 9]]"),
-            "the closing segment draws the last vertex's width"
-        );
+        let pairs = ", widths: [[5, 5], [5, 5], [9, 9]]";
+        for closed in [false, true] {
+            assert_eq!(decompiler_ext::polyline2d_width_opt(&tail(closed)).as_deref(), Ok(pairs), "closed={closed}");
+            let mut lw = acadrust::entities::LwPolyline::new();
+            lw.is_closed = closed;
+            for (x, y, w) in [(0.0, 0.0, 5.0), (40.0, 0.0, 5.0), (40.0, 30.0, 9.0)] {
+                let mut v = acadrust::entities::LwVertex::new(acadrust::types::Vector2::new(x, y));
+                (v.start_width, v.end_width) = (w, w);
+                lw.vertices.push(v);
+            }
+            assert_eq!(decompiler_ext::lwpolyline_width_opt(&lw).as_deref(), Ok(pairs), "closed={closed}");
+        }
+        assert_eq!(record(tail(false)), json!({"widths": [[5.0, 5.0], [5.0, 5.0], [9.0, 9.0]]}));
     }
 
     #[test]
