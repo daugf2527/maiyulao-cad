@@ -4496,8 +4496,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &xref_status,
         opts.shx_dir,
         Some(path),
-        ir.cycle_refs_count,
-        ir.depth_truncated_count,
+        ir.block_skips(),
     );
     ir.linetype_rep_limits.append_reason(&mut degraded_reasons);
     if let Some(mg) = &missing_glyphs {

@@ -1395,7 +1395,6 @@ LEGACY_STRING_ERROR_FILES: dict[str, int] = {
     "rust/cadpeek_rs/src/drawing/validation.rs": 1,
     "rust/cadpeek_rs/src/drawing/xref_overlay.rs": 2,
     "rust/cadpeek_rs/src/elicitation_eval.rs": 3,
-    "rust/cadpeek_rs/src/health_annotate.rs": 14,
     "rust/cadpeek_rs/src/inspect_engine.rs": 13,
     "rust/cadpeek_rs/src/inspect_engine/layout_analysis.rs": 1,
     "rust/cadpeek_rs/src/inspect_engine/walk_bridge.rs": 2,

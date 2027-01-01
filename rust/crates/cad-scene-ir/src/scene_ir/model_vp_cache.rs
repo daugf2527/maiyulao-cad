@@ -1333,6 +1333,111 @@ pub struct CachedViewportModelSnapshot {
     /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
     /// (`!has_spline_map && !has_dimension && !has_exploded`).
     pub can_uniform_scale_exact: bool,
+    /// Reference diagnostics of the group walk, replayed once per materializing viewport.
+    pub(super) walk_diagnostics: WalkDiagnostics,
+}
+
+/// Reference diagnostics one `*Model_Space` walk adds to [`BuildCtx`]: traversal limits
+/// (depth, cycles, budgets), missing block definitions and unresolved XREFs.
+///
+/// A shared-signature snapshot is expanded once per group but stands for every member viewport,
+/// and a member whose materialization fails walks again on its own. Counting at walk time would
+/// count the group once when every member reuses the snapshot and twice for a member that falls
+/// back. The group walk therefore detaches these counters, and every viewport that materializes
+/// the snapshot replays them, so each viewport contributes exactly one walk, as in the unshared
+/// path and in Rich IR.
+///
+/// Replay is exact for missing definitions, block cycles and unresolved XREFs: each makes the
+/// conservative bounds of every enclosing INSERT `Unbounded` (`compute_block_bounds_rec`), so the
+/// union-box cull of the group walk and the single-box cull of a member walk reach the same
+/// references. Depth and budget limits replay from the union walk, which is conservative.
+#[derive(Default)]
+pub(super) struct WalkDiagnostics {
+    truncated: bool,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+    missing_xrefs_count: usize,
+    xref_issues: Vec<XrefIssue>,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+}
+
+impl WalkDiagnostics {
+    /// Take the counters out of `ctx` so the next walk starts from zero; pass the returned
+    /// prior state to [`Self::detach`] right after that walk.
+    pub(super) fn begin(ctx: &mut BuildCtx<'_>) -> Self {
+        Self {
+            truncated: std::mem::take(&mut ctx.truncated),
+            depth_truncated_count: std::mem::take(&mut ctx.depth_truncated_count),
+            cycle_refs_count: std::mem::take(&mut ctx.cycle_refs_count),
+            missing_xrefs_count: std::mem::take(&mut ctx.missing_xrefs_count),
+            xref_issues: std::mem::take(&mut *ctx.xref_issues),
+            unresolved_blocks: std::mem::take(&mut ctx.unresolved_blocks),
+        }
+    }
+
+    /// Restore `saved` into `ctx` and return what the walk since [`Self::begin`] added.
+    pub(super) fn detach(
+        saved: Self,
+        ctx: &mut BuildCtx<'_>,
+        outcome: cad_kernel::expander::WalkOutcome,
+    ) -> Result<Self, crate::CadError> {
+        let mut walked = Self {
+            truncated: std::mem::replace(&mut ctx.truncated, saved.truncated),
+            depth_truncated_count: std::mem::replace(
+                &mut ctx.depth_truncated_count,
+                saved.depth_truncated_count,
+            ),
+            cycle_refs_count: std::mem::replace(&mut ctx.cycle_refs_count, saved.cycle_refs_count),
+            missing_xrefs_count: std::mem::replace(
+                &mut ctx.missing_xrefs_count,
+                saved.missing_xrefs_count,
+            ),
+            xref_issues: std::mem::replace(&mut *ctx.xref_issues, saved.xref_issues),
+            unresolved_blocks: std::mem::replace(
+                &mut ctx.unresolved_blocks,
+                saved.unresolved_blocks,
+            ),
+        };
+        walked.unresolved_blocks.extend(outcome.unresolved_blocks);
+        if outcome.cancelled {
+            crate::cache_version::check_cancelled_typed()?;
+        }
+        Ok(walked)
+    }
+
+    /// Add one viewport's share of the group walk to `ctx`.
+    fn replay(&self, ctx: &mut BuildCtx<'_>) {
+        ctx.truncated |= self.truncated;
+        ctx.depth_truncated_count = ctx
+            .depth_truncated_count
+            .saturating_add(self.depth_truncated_count);
+        ctx.cycle_refs_count = ctx.cycle_refs_count.saturating_add(self.cycle_refs_count);
+        ctx.missing_xrefs_count = ctx.missing_xrefs_count.saturating_add(self.missing_xrefs_count);
+        for issue in &self.xref_issues {
+            if let Some(dst) = ctx.xref_issues.iter_mut().find(|i| {
+                i.source_document_id == issue.source_document_id
+                    && i.block_name == issue.block_name
+                    && i.reason == issue.reason
+            }) {
+                dst.count = dst.count.saturating_add(issue.count);
+            } else {
+                ctx.xref_issues.push(issue.clone());
+            }
+        }
+        ctx.unresolved_blocks.extend(self.unresolved_blocks.clone());
+    }
+}
+
+/// Fold the walker's own counters into `ctx` after a walk whose output is used as-is.
+pub(super) fn finish_walk(
+    ctx: &mut BuildCtx<'_>,
+    outcome: cad_kernel::expander::WalkOutcome,
+) -> Result<(), crate::CadError> {
+    ctx.unresolved_blocks.extend(outcome.unresolved_blocks);
+    if outcome.cancelled {
+        crate::cache_version::check_cancelled_typed()?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1681,6 +1786,7 @@ pub(super) fn try_materialize_from_snapshot(
             source_application: ole.source_application.clone(),
         });
     }
+    snap.walk_diagnostics.replay(ctx);
     true
 }
 
