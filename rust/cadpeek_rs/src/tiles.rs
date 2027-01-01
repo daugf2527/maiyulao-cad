@@ -2885,6 +2885,7 @@ fn write_tilemap_atomic(tilemap_path: &Path, json_text: &str) -> Result<(), crat
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    stale_purge::require_real_dir(dir)?;
     let mut tmp = tempfile::NamedTempFile::new_in(dir)
         .map_err(|e| crate::CadError::runtime(format!("create temp tilemap.json failed: {e}")))?;
     tmp.write_all(json_text.as_bytes())
@@ -2911,6 +2912,7 @@ fn publish_tilemap_then_purge(
     let tilemap_path = out_root.join("tilemap.json");
     let json_text = serialize(&*outcome)?;
     crate::cache_version::check_cancelled_typed()?;
+    stale_purge::require_real_dir(out_root)?;
     write_tilemap_atomic(&tilemap_path, &json_text)?;
     let reasons = prior.purge_superseded(out_root, next).degraded_reasons();
     if !reasons.is_empty() {
@@ -3048,6 +3050,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
         let out_root = Path::new(out_dir);
         crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
             .map_err(String::from)?;
+        stale_purge::require_real_dir(out_root).map_err(String::from)?;
         let prior_export = stale_purge::PriorExport::read(out_root);
         let gj_path = out_root.join("features.geojson");
         let gj_stats =
@@ -3319,6 +3322,7 @@ pub fn generate_tiles_with_opts_and_layers_rs(
     let out_root = Path::new(out_dir);
     crate::batch_frames::create_output_dir(crate::batch_frames::TILES_OUT_LABEL, out_dir)
         .map_err(String::from)?;
+    stale_purge::require_real_dir(out_root).map_err(String::from)?;
     // Read before any tile is written: it lists what the previous export owns here (#1293).
     let prior_export = stale_purge::PriorExport::read(out_root);
 
