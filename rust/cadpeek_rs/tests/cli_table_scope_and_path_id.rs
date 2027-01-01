@@ -288,3 +288,79 @@ fn unix_backslash_directory_does_not_collide_with_nested_path() {
         assert_eq!(doc_ids, ids, "{name}: project_graph doc_ids != catalog doc_ids");
     }
 }
+
+#[test]
+fn native_table_hint_replays_cells_even_when_wipeout_hides_them() {
+    use acadrust::{entities::Wipeout, types::Vector2};
+
+    let tmp = hermetic_tempdir();
+    eval_script(
+        tmp.path(),
+        r#"
+const d = new cad.Drawing({units:"mm"});
+const grid = Array.from({length:5}, (_,i) => Array.from({length:5}, (_,j) => "M"+i+j));
+d.table([50,140], grid, {row_height:10,column_width:25});
+return d.save("seed.dxf").ok;
+"#,
+    );
+    let seed = tmp.path().join("seed.dxf");
+    let run = |args: &[&str]| {
+        let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        run_json(&args, tmp.path())
+    };
+    for (right, visible) in [(40.0, 25), (100.0, 15), (185.0, 0)] {
+        let mut doc = DxfReader::from_file(&seed).unwrap().read().unwrap();
+        let mask = Wipeout::polygonal(
+            &[
+                Vector2::new(35.0, 65.0),
+                Vector2::new(right, 65.0),
+                Vector2::new(right, 160.0),
+                Vector2::new(35.0, 160.0),
+            ],
+            0.0,
+        );
+        doc.add_entity(EntityType::Wipeout(mask)).unwrap();
+        DxfWriter::new(&doc)
+            .write_to_file(tmp.path().join("mask.dxf"))
+            .unwrap();
+
+        let query = run(&["query", "mask.dxf", "--type", "ACAD_TABLE_CELL", "--json"]);
+        assert_eq!(query["total"], visible, "right={right}");
+        let inspect = [
+            "inspect",
+            "mask.dxf",
+            "--layout",
+            "Model",
+            "--fields",
+            "native_tables",
+            "--json",
+        ];
+        let full = run(&[&inspect[..], &["--full"]].concat());
+        let cells = full["inspect"]["native_tables"][0]["cells"]
+            .as_array()
+            .unwrap();
+        assert_eq!(cells.len(), 25);
+        for flags in [&[][..], &["--include-occluded"][..]] {
+            let part = run(&[&inspect[..], &["--budget-tokens", "300"], flags].concat());
+            let hint = part["inspect"]["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("replay hint");
+            assert_eq!(hint.matches("--include-occluded").count(), 1, "{hint}");
+            let replay = run_json(&split_hint_argv(hint), tmp.path());
+            assert_eq!(replay["doc_id"], full["doc_id"]);
+            assert_eq!(replay["total"], cells.len(), "right={right} {hint}");
+            let values = |rows: &[Value]| {
+                let mut texts: Vec<_> = rows
+                    .iter()
+                    .map(|r| r["text"].as_str().unwrap().to_owned())
+                    .collect();
+                texts.sort();
+                texts
+            };
+            assert_eq!(
+                values(replay["entities"].as_array().unwrap()),
+                values(cells)
+            );
+        }
+    }
+}
