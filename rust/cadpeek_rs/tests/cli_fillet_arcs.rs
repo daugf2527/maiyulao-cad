@@ -1326,3 +1326,30 @@ return rows.length;
     let drawn = run(&["render", path_str(&dir.path().join("edited.dwg")), "-o", path_str(&png)]);
     assert!(png.exists(), "{drawn}");
 }
+
+#[test]
+fn wave2e_line_arc_non_tangent_stays_refused_under_translation() {
+    for dx in [0.0_f64, 1e7] {
+        let dir = hermetic_tempdir();
+        let (src, ids) = create(
+            dir.path(),
+            "dxf",
+            json!([
+                {"type": "line", "from": [-20.0 + dx, 0.0], "to": [20.0 + dx, 0.0]},
+                {"type": "arc", "center": [dx, 9.0000001], "radius": 5.0, "start_deg": 200.0, "end_deg": 340.0}
+            ]),
+        );
+        for (handles, picks) in [
+            (vec![ids[0].clone(), ids[1].clone()], json!([[-10.0 + dx, 0.0], [-4.0 + dx, 6.0]])),
+            (vec![ids[1].clone(), ids[0].clone()], json!([[4.0 + dx, 6.0], [10.0 + dx, 0.0]])),
+        ] {
+            let op = json!({"op": "fillet", "radius": 2.0, "handles": handles, "picks": picks});
+            let (_, result) = try_edit(&src, &json!([op]));
+            assert_eq!(result["ok"], false, "dx={dx}: {result}");
+            assert!(
+                result["message"].as_str().unwrap_or("").contains("no arc of this radius touches both objects"),
+                "dx={dx}: {result}"
+            );
+        }
+    }
+}

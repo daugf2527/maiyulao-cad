@@ -225,12 +225,16 @@ impl Pair {
                 Some(on)
             }
         };
-        let sizes = spans.iter().flat_map(|s| {
-            let center = s.arc.map_or(s.chord.p0, |a| a.center);
-            let radius = s.arc.map_or(0., |a| a.radii.x);
-            [s.chord.p0.x, s.chord.p0.y, s.chord.p1.x, s.chord.p1.y, center.x, center.y, radius]
+        let local_max = supports.iter().fold(opts.radius, |m, s| match s {
+            Support::Line { start, along, length } => {
+                let end = *start + *along * *length;
+                m.max(start.x.abs()).max(start.y.abs()).max(end.x.abs()).max(end.y.abs())
+            }
+            Support::Circle { center, radius, .. } => {
+                m.max(center.x.abs()).max(center.y.abs()).max(*radius)
+            }
         });
-        let resolution = EPS * sizes.fold(opts.radius, |m, v| m.max(v.abs()));
+        let resolution = EPS * local_max;
         let mut pair = Self { supports, picks, resolution, meets: vec![] };
         pair.meets = pair.find_meets()?;
         Ok((pair, origin))
@@ -472,17 +476,22 @@ fn touching(supports: [Support; 2], resolution: f64) -> Option<P> {
     }
 }
 
+struct CutEnd {
+    touch: P,
+    angle: f64,
+    after: bool,
+}
+
 /// The source with one end moved to the tangent point. The other end stays exactly as it was.
-/// `seen` is the source seen from above, in which `angle` and `after` are given; `turned` tells
+/// `seen` is the source seen from above, in which `end.angle` and `end.after` are given; `turned` tells
 /// that it is not the drawn source itself.
 fn cut(
     source: &EntityType,
     seen: &EntityType,
     turned: bool,
-    touch: P,
-    angle: f64,
-    after: bool,
+    end: CutEnd,
 ) -> Result<EntityType, CadError> {
+    let CutEnd { touch, angle, after } = end;
     match source {
         EntityType::Arc(a) => {
             let mut next = a.clone();
@@ -558,7 +567,12 @@ pub(super) fn fillet(
         let touch = corner.touch[i];
         let from = pair.supports[i].frame().0;
         let at = origin + touch.to_vec2();
-        parts.push(cut(drawn[i], seen, turned[i].is_some(), at, angle(touch - from), corner.after[i])?);
+        parts.push(cut(
+            drawn[i],
+            seen,
+            turned[i].is_some(),
+            CutEnd { touch: at, angle: angle(touch - from), after: corner.after[i] },
+        )?);
     }
     if connector.is_some() {
         batch.reserve(1, 1).map_err(CadError::invalid_args)?;

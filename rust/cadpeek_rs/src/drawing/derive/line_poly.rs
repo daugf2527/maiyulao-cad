@@ -284,12 +284,15 @@ pub(super) fn merge(
     let origin = drawn.p0;
     let local = |l: Line| translated(l, -origin.to_vec2());
     let size_of = |l: &Line| [l.p0.x, l.p0.y, l.p1.x, l.p1.y].into_iter().fold(0_f64, |m, v| m.max(v.abs()));
-    let ends = [path.spans[0], path.spans[path.spans.len() - 1]];
-    let farthest = ends.iter().map(|s| size_of(&s.chord)).fold(size_of(&drawn), f64::max);
+    let local_line = local(drawn);
+    let segments: Vec<Line> = path.spans.iter().map(|s| local(s.chord)).collect();
+    let ends = [segments[0], segments[segments.len() - 1]];
+    let end_arcs = [path.spans[0].arc.is_some(), path.spans[path.spans.len() - 1].arc.is_some()];
+    let farthest = ends.iter().fold(size_of(&local_line), |m, s| m.max(size_of(s)));
     let shapes = Shapes {
         drawn,
-        line: local(drawn),
-        segments: path.spans.iter().map(|s| local(s.chord)).collect(),
+        line: local_line,
+        segments,
         resolution: EPS * farthest,
     };
     let pick = |[x, y]: Point| P::new(x, y);
@@ -305,7 +308,7 @@ pub(super) fn merge(
         radius: opts.radius,
         bevel: opts.bevel.map(|second| if poly_index == 0 { [opts.radius, second] } else { [second, opts.radius] }),
     };
-    let corner = find(&shapes, ends.map(|s| s.arc.is_some()), &size, picks.as_ref())?;
+    let corner = find(&shapes, end_arcs, &size, picks.as_ref())?;
     let mut next = grown(poly, &corner, shapes.drawn);
     next.common = common;
     let mut next = EntityType::LwPolyline(next);
