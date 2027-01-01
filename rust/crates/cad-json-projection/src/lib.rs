@@ -313,11 +313,22 @@ fn strip_redundant_frame_notes(obj: &mut Map<String, Value>, st: &mut BudgetStat
             }
             if stripped_notes {
                 st.pruned.push("frames[].design_notes".to_string());
-                st.hints.insert(
-                    "frames[].design_notes".to_string(),
+                let has_top_notes = obj
+                    .get("design_notes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                // Avoid pointing callers at a top-level `design_notes` key already stripped by
+                // `--fields` projection (#1607).
+                let hint = if has_top_notes {
                     "Use top-level design_notes indexed by frames[].design_note_indices"
-                        .to_string(),
-                );
+                        .to_string()
+                } else {
+                    format!(
+                        "maiyulao-cad inspect \"{}\" --fields frames --full --json{}{}",
+                        st.ctx.file_hint, st.layout_arg, st.occluded_arg
+                    )
+                };
+                st.hints.insert("frames[].design_notes".to_string(), hint);
             }
         }
     }
@@ -1246,5 +1257,41 @@ mod tests {
             .expect("explicit native_tables hint");
         assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
         assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
+    }
+
+    #[test]
+    fn frames_only_budget_avoids_dangling_top_level_design_notes_hint() {
+        let notes: Vec<Value> = (0..8)
+            .map(|i| json!({"header": format!("Note {i}"), "lines": ["a".repeat(180)]}))
+            .collect();
+        let mut val = json!({
+            "design_notes": notes,
+            "frames": {"frames": [{
+                "design_notes": notes,
+                "design_notes_total": 8,
+                "design_note_indices": [0, 1, 2, 3, 4, 5, 6, 7],
+            }]},
+        });
+        project_fields(&mut val, "frames");
+        let ctx = InspectRecoveryContext {
+            file_hint: "sub/unit.dxf",
+            raw_layout: Some("Model"),
+            layout_selection_reason: Some("explicit_arg"),
+            include_occluded: true,
+        };
+        apply_token_budget_with_context(&mut val, 300, ctx, false);
+        assert!(val.get("design_notes").is_none());
+        assert!(val["frames"]["frames"][0].get("design_notes").is_none());
+        let hint = val["retrieval_hints"]["frames[].design_notes"]
+            .as_str()
+            .expect("frames[].design_notes recovery hint");
+        assert_ne!(
+            hint,
+            "Use top-level design_notes indexed by frames[].design_note_indices"
+        );
+        assert!(
+            hint.contains("inspect \"sub/unit.dxf\" --fields frames --full --json --layout \"Model\" --include-occluded"),
+            "{hint}"
+        );
     }
 }
