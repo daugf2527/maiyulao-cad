@@ -123,6 +123,8 @@ pub(super) struct PurgeReport {
     pub manifest_too_large: bool,
     /// A file at the manifest name could not be read as a tile manifest; nothing was purged.
     pub manifest_unreadable: bool,
+    /// Output root was missing, non-directory, or a symlink during purge.
+    pub out_root_unsafe: bool,
     /// The previous manifest listed more tiles than an export can write; the excess was left in place.
     pub tiles_over_cap: usize,
 }
@@ -131,6 +133,9 @@ impl PurgeReport {
     /// Degradation reasons, one per cause, when stale outputs may still be served.
     pub(super) fn degraded_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
+        if self.out_root_unsafe {
+            reasons.push("stale_tile_outputs_not_purged(out_root_unsafe)".to_string());
+        }
         if self.failed_files > 0 {
             reasons.push(format!("stale_tile_outputs_not_purged({})", self.failed_files));
         }
@@ -225,6 +230,18 @@ impl PriorExport {
         }
     }
 
+    fn superseded_tiles(&self, next: &NewExport<'_>) -> HashSet<(u32, u32, u32)> {
+        let Some(ext) = self.tile_ext else {
+            return HashSet::new();
+        };
+        let same_ext = next.tile_ext == Some(ext);
+        self.tiles
+            .iter()
+            .copied()
+            .filter(|t| !(same_ext && next.tiles.contains(t)))
+            .collect()
+    }
+
     /// Remove every previously listed output the new export does not rewrite.
     pub(super) fn purge_superseded(&self, out_root: &Path, next: &NewExport<'_>) -> PurgeReport {
         let mut report = PurgeReport {
@@ -233,17 +250,17 @@ impl PriorExport {
             tiles_over_cap: self.tiles_over_cap,
             ..PurgeReport::default()
         };
+        let superseded = self.superseded_tiles(next);
         if !is_real_dir(out_root) {
-            report.failed_files += usize::from(!self.tiles.is_empty() || self.geojson || self.index_html);
+            report.out_root_unsafe = true;
+            report.failed_files = superseded.len()
+                + usize::from(self.geojson && !next.writes_geojson)
+                + usize::from(self.index_html && !next.writes_index_html);
             return report;
         }
         let mut touched_dirs: HashSet<(u32, u32)> = HashSet::new();
         if let Some(ext) = self.tile_ext {
-            let same_ext = next.tile_ext == Some(ext);
-            for &(z, x, y) in &self.tiles {
-                if same_ext && next.tiles.contains(&(z, x, y)) {
-                    continue;
-                }
+            for (z, x, y) in superseded {
                 let z_dir = out_root.join(z.to_string());
                 let x_dir = z_dir.join(x.to_string());
                 match (check_real_dir(&z_dir), check_real_dir(&x_dir)) {
@@ -276,8 +293,20 @@ enum DirState {
     Unsafe,
 }
 
+/// Strip trailing slashes and `.` segments so `lstat` always inspects the link entry itself
+/// on Linux (where `/link/` and `/link/.` resolve through the symlink instead of returning it).
+fn normalize_lexical(path: &Path) -> std::path::PathBuf {
+    let normalized: std::path::PathBuf = path.components().collect();
+    if normalized.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
 fn check_real_dir(path: &Path) -> DirState {
-    match fs::symlink_metadata(path) {
+    let normalized = normalize_lexical(path);
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => DirState::Real,
         Ok(_) => DirState::Unsafe,
         Err(e) if e.kind() == ErrorKind::NotFound => DirState::Missing,
@@ -287,6 +316,22 @@ fn check_real_dir(path: &Path) -> DirState {
 
 fn is_real_dir(path: &Path) -> bool {
     matches!(check_real_dir(path), DirState::Real)
+}
+
+/// Unified directory contract shared by `PriorExport::read`, `purge_superseded`, and atomic
+/// `tilemap.json` publication: rejects missing, non-directory, and symlinked export roots.
+pub(super) fn require_real_dir(out_root: &Path) -> Result<(), crate::CadError> {
+    match check_real_dir(out_root) {
+        DirState::Real => Ok(()),
+        DirState::Missing => Err(crate::CadError::runtime(format!(
+            "tile output directory missing: {}",
+            out_root.display()
+        ))),
+        DirState::Unsafe => Err(crate::CadError::runtime(format!(
+            "tile output directory must be a real directory (not a symlink): {}",
+            out_root.display()
+        ))),
+    }
 }
 
 fn remove_owned_file(path: &Path, report: &mut PurgeReport) {
@@ -631,6 +676,25 @@ mod tests {
         let linked_root = root.join("linked_out");
         std::os::unix::fs::symlink(&out_root, &linked_root).expect("symlink out_root");
         assert!(PriorExport::read(&linked_root).manifest_unreadable, "symlinked out_root must report unreadable");
+        assert!(require_real_dir(&linked_root).is_err(), "symlinked out_root must fail dir contract");
+        // Trailing `/` and `/.` must preserve symlink identity instead of resolving via POSIX lstat.
+        let with_slash = PathBuf::from(format!("{}/", linked_root.display()));
+        let with_dot = linked_root.join(".");
+        for variant in [&linked_root, &with_slash, &with_dot] {
+            assert!(matches!(check_real_dir(variant), DirState::Unsafe), "variant={}", variant.display());
+            assert!(require_real_dir(variant).is_err(), "variant={}", variant.display());
+        }
+        let unsafe_report = prior.purge_superseded(&linked_root, &next);
+        assert!(unsafe_report.out_root_unsafe);
+        assert_eq!(unsafe_report.failed_files, 3, "must count every superseded output, not cap at 1");
+        assert!(unsafe_report.degraded_reasons().contains(&"stale_tile_outputs_not_purged(out_root_unsafe)".to_string()));
+        // Duplicate manifest coordinates map to one file on disk, so failed_files must deduplicate.
+        let dup_prior = PriorExport {
+            tiles: vec![(1, 0, 0), (1, 0, 0)],
+            tile_ext: Some("png"),
+            ..PriorExport::default()
+        };
+        assert_eq!(dup_prior.purge_superseded(&linked_root, &next).failed_files, 1);
         fs::remove_dir_all(&root).expect("cleanup");
         fs::remove_dir_all(&outside).expect("cleanup");
     }
