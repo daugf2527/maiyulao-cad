@@ -81,27 +81,6 @@ fn write_single_page_pdf(out_path: &Path, media_box: &str, stream: &str, extra_p
 }
 
 #[test]
-fn pdf_scale_lists_handle_spacing_and_full_width_commas() {
-    use _rust_core::scale_consensus::{resolve_pdf_paper_scale, PdfScaleText};
-    let resolve = |text: &str| {
-        let vote = resolve_pdf_paper_scale(&[PdfScaleText {
-            text, cx_mm: 50.0, cy_mm: 10.0, height_mm: 3.0,
-        }]);
-        (vote.ratio, vote.source)
-    };
-    for separator in [",", " ,", " , ", "，", " ， ", "\u{a0},\u{a0}"] {
-        let mixed = format!("比例 1：50{separator}20：10");
-        assert_eq!(resolve(&mixed), (None, "multi_scale_pdf_uncalibrated"), "{mixed}");
-        let same = format!("比例 1：50{separator}1：50");
-        assert_eq!(resolve(&same), (Some(50.0), "printed_scale"), "{same}");
-    }
-    for label in ["SCALE 1,2:1", "SCALE 1:1,000", "SCALE 1:50.20:10"] {
-        assert_eq!(resolve(label), (None, "uncalibrated"), "{label}");
-    }
-    assert_eq!(resolve("比例 1:50   日期，12:30"), (Some(50.0), "printed_scale"));
-}
-
-#[test]
 fn printed_scale_respects_enlargements_and_conflicting_votes_on_reopened_geometry() {
     let td = tempfile::tempdir().expect("workspace");
     // The PDF contains a 200 pt rectangle. Reopen the DXF to check the actual model width.

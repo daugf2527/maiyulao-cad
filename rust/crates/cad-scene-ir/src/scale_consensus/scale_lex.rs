@@ -150,8 +150,9 @@ pub(super) enum SheetQualifier {
 /// hyphenated label `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side
 /// written in full-width digits (`１:１００`), or a denominator an ordinary space leaves ambiguous
 /// (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` preserves any `@ ...` qualifier.
-/// `comma_listed` is true when a comma immediately follows a prior ratio (`1:50,20:10`), so a
-/// tagged list inherits the line's scale tag. `before` is the slice preceding the numerator.
+/// `comma_listed` is true when a `,` or full-width `，` follows a prior ratio, with or without
+/// whitespace around it (`1:50,20:10`, `1:50 , 20:10`, `1：50，20：10`), so a tagged list inherits
+/// the line's scale tag. `before` is the slice preceding the numerator.
 pub(super) struct PrintedRatio<'a> {
     pub before: &'a str,
     pub left: &'a str,
@@ -245,8 +246,9 @@ fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)>
 }
 
 /// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`,
-/// `1:50.20:10`). Only `,` may separate a compact list of ratios (`1:50,1:50`, `1:50,20:10`);
-/// `.` before digits is never treated as a list separator.
+/// `1:50.20:10`). A `,` followed by the next ratio separates a compact list (`1:50,1:50`,
+/// `1:50,20:10`); full-width `，` is never a decimal mark, so it is always a list separator
+/// (`1：50，20：10`). `.` before digits is never treated as a list separator.
 fn decimal_or_grouped_tail(after: &str) -> bool {
     if let Some(suffix) = after.strip_prefix('.') {
         return suffix.starts_with(is_digit);
@@ -259,8 +261,9 @@ fn decimal_or_grouped_tail(after: &str) -> bool {
 }
 
 /// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`,
-/// `1:50.20:10`) without discarding comma list separators after a prior ratio (`1:50,1:50`)
-/// or abbreviations/labels (`No.1:50`, `SCALE,1:50`).
+/// `1:50.20:10`) without discarding abbreviations/labels (`No.1:50`, `SCALE,1:50`). This also
+/// returns true for the second ratio of a comma list (`1:50,1:50`); [`printed_ratios`] exempts
+/// that case through [`after_comma_ratio`] before using this result.
 fn decimal_or_grouped_numerator(before: &str) -> bool {
     if let Some(head) = before.strip_suffix('.') {
         let prev_digits = head.trim_end_matches(is_digit);
