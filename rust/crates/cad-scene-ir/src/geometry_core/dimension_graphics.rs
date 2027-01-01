@@ -3,7 +3,7 @@
 //! The renderer draws the same block with its own walker, so it asks
 //! [`dimension_graphics_budget`] first: both refuse the same drawings, neither truncates.
 use super::{
-    attribute_corners_2d, build_layer_states, doc_style_primary_font,
+    attdef_corners, attribute_corners_2d, build_layer_states, doc_style_primary_font,
     leaf_entity_bbox_mat4_scaled, mtext_visual_corners_2d_with_font, projected_line_endpoints,
     text_visual_corners_2d_with_font, EntityType, Handle, TextSource,
 };
@@ -156,6 +156,9 @@ fn collect_leaf(
             let font = doc_style_primary_font(doc, &m.style);
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
+        // A member of the dimension block (direct or reached through an INSERT) has instance
+        // semantics: only a visible constant default is drawn, never the tag.
+        EntityType::AttributeDefinition(def) => attdef_corners(def, source, true),
         EntityType::Line(line) => {
             if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
                 push_valid(x0, y0);
