@@ -632,7 +632,7 @@ fn minsert_with_attribs(
         ins.attributes.push(att);
     }
     grid(&mut ins);
-    doc.add_entity(EntityType::Insert(ins)).unwrap();
+    doc.add_entity(EntityType::Insert(Box::new(ins))).unwrap();
 }
 
 /// #1360: AutoCAD allows repeated ATTRIB tags in one INSERT; `attribs` keeps the first value

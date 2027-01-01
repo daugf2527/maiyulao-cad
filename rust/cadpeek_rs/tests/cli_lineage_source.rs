@@ -548,7 +548,7 @@ fn source_identity_inserts_keep_the_layer_their_members_were_painted_on() {
     for x in [1000., 4000., 7000., 10000.] {
         let mut insert = Insert::new("DOOR-900", Vector3::new(x, 0., 0.));
         insert.common.layer = "A-DOOR".to_owned();
-        doc.add_entity(EntityType::Insert(insert)).unwrap();
+        doc.add_entity(EntityType::Insert(Box::new(insert))).unwrap();
     }
     DxfWriter::new(&doc)
         .write_to_file(dir.join("a.dxf"))

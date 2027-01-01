@@ -5206,9 +5206,9 @@ mod tests {
             }
             let labels = [("大厅", 2100.0), ("小厅", 7100.0)];
             for &(name, x) in &labels[..want.len()] {
-                doc.add_entity(EntityType::Text(
+                doc.add_entity(EntityType::Text(Box::new(
                     Text::with_value(name.to_string(), Vector3::new(x, 3000.0, 0.0)).with_height(250.0),
-                ))
+                )))
                 .unwrap();
             }
             let rep = extract_virtual_rooms_from_doc(&doc, "axis.dxf", "Model", false, None).unwrap();

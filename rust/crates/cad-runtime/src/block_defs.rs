@@ -456,7 +456,7 @@ mod tests {
             att.value = value.into();
             ins.attributes.push(att);
         }
-        let h = doc.add_entity(EntityType::Insert(ins)).expect("add nested insert");
+        let h = doc.add_entity(EntityType::Insert(Box::new(ins))).expect("add nested insert");
         if let Some(ms) = doc.block_records.get_mut("*Model_Space") {
             ms.entity_handles.retain(|&id| id != h);
         }

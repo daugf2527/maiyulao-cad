@@ -2635,7 +2635,7 @@ mod bounds_3d_tests {
             att.insertion_point = start;
             att.alignment_point = origin;
             assert_eq!(crate::attrib_anchor_xy(&att), (anchor_x, 0.), "{h:?}/{v:?}");
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(Box::new(att)), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTRIB {h:?}/{v:?}: {bounds:?}");
             assert!(covers(bounds, -1000.), "ATTRIB {h:?}/{v:?}: {bounds:?}");
             if h == H::Left && v == V::Baseline {
@@ -2652,7 +2652,7 @@ mod bounds_3d_tests {
             def.vertical_alignment = v;
             def.insertion_point = start;
             def.alignment_point = origin;
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(def), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeDefinition(Box::new(def)), &Mat4::IDENTITY);
             assert!(covers(bounds, anchor_x), "ATTDEF {h:?}/{v:?}: {bounds:?}");
             if h == H::Left && v == V::Baseline {
                 assert!(
@@ -2674,7 +2674,7 @@ mod bounds_3d_tests {
             att.insertion_point = start;
             att.alignment_point = bad;
             assert_eq!(crate::attrib_anchor_xy(&att), (-1000., 0.), "{bad:?}");
-            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(att), &Mat4::IDENTITY);
+            let bounds = conservative_leaf_bounds(&EntityType::AttributeEntity(Box::new(att)), &Mat4::IDENTITY);
             assert!(covers(bounds, -1000.) && !covers(bounds, 0.), "{bad:?}: {bounds:?}");
         }
     }

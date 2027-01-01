@@ -1441,8 +1441,8 @@ mod tests {
         let mut with_raw = UnknownEntity::new("TCH_TEXT");
         with_raw.raw_dwg_data = Some(vec![0xA5, 0x5A, 0x13, 0x37]);
         with_raw.dwg_handle_bits = 17;
-        doc.add_entity(EntityType::Unknown(with_raw)).unwrap();
-        doc.add_entity(EntityType::Unknown(UnknownEntity::new("TCH_TEXT")))
+        doc.add_entity(EntityType::Unknown(Box::new(with_raw))).unwrap();
+        doc.add_entity(EntityType::Unknown(Box::new(UnknownEntity::new("TCH_TEXT"))))
             .unwrap();
 
         let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
