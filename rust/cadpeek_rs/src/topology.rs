@@ -1427,6 +1427,7 @@ pub(crate) fn audit_doc_filtered_with_source(
 
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
+mod outline;
 mod space_polyline;
 use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
 
@@ -2312,29 +2313,25 @@ fn exploded_support(
     }
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
-    let mut reserved = Vec::new();
     for (layer, edges) in candidates {
-        reserved.clear();
-        for &(p, q) in &edges {
+        let occupied = &*used_line;
+        let reserved = outline::distinct_lines(edges.len(), |i| {
+            let (p, q) = edges[i];
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
             );
-            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+            tree.locate_in_envelope_intersecting(bounds).filter_map(move |item| {
                 let j = item.data;
                 let DiffGeom::Line(a, b) = lines[j].geom else { return None };
-                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                (!occupied[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
                     .then_some(j)
-            });
-            let Some(j) = found else { break };
-            used_line[j] = true;
-            reserved.push(j);
-        }
-        if reserved.len() == edges.len() {
+            })
+        });
+        if let Some(reserved) = reserved {
             count += 1;
-        } else {
-            for &j in &reserved {
-                used_line[j] = false;
+            for j in reserved {
+                used_line[j] = true;
             }
         }
     }

@@ -540,6 +540,45 @@ fn auto_align_recognizes_complete_exploded_outlines_in_both_directions() {
     assert_eq!(auto_diff(&c, &a)["alignment"]["applied"], false);
 }
 
+/// #1665: both lines fit the middle-height leg, only the lower one fits the other.
+/// Together they must provide one more correspondence beyond the two text marks.
+#[test]
+fn auto_align_exploded_outline_can_reassign_an_earlier_leg() {
+    let tmp = hermetic_tempdir();
+    let marks = |x: i32| {
+        format!("0\nTEXT\n8\n0\n10\n{x}\n20\n0\n40\n3\n1\nP0\n\
+                 0\nTEXT\n8\n0\n10\n{}\n20\n0\n40\n3\n1\nP1\n", x + 200)
+    };
+    let line = |y: &str, layer: &str| {
+        format!("0\nLINE\n8\n{layer}\n10\n0\n20\n{y}\n11\n10\n21\n60.4\n")
+    };
+    let lower = line("60", "0");
+    let upper = line("60.8", "0");
+    for (first, last) in [("60.4", "60"), ("60", "60.4")] {
+        let poly = format!("0\nLWPOLYLINE\n8\n0\n90\n3\n70\n0\n\
+                            10\n500\n20\n{first}\n10\n510\n20\n60.4\n10\n500\n20\n{last}\n");
+        let b = write_dxf(tmp.path(), "joined.dxf", PLAIN_HEADER, &(marks(500) + &poly));
+        for (lines, complete) in [
+            (format!("{lower}{upper}"), true),
+            (format!("{upper}{lower}"), true),
+            (lower.clone(), false),
+            (format!("{lower}{}", line("60.8", "OTHER")), false),
+        ] {
+            let a = write_dxf(tmp.path(), "lines.dxf", PLAIN_HEADER, &(marks(0) + &lines));
+            for (from, to, dx) in [(&a, &b, 500.), (&b, &a, -500.)] {
+                let d = run_json(&[
+                    "diff", path_str(from), path_str(to), "--auto-align", "--tol", "0.5", "--json",
+                ]);
+                let result = &d["alignment"];
+                assert_eq!(result["applied"], complete, "{first} {lines:?} {dx}: {result}");
+                if complete {
+                    assert_eq!(result["translation"], json!([dx, 0.]));
+                }
+            }
+        }
+    }
+}
+
 /// 复核 #1218：炸开轮廓作对齐证据时，边集必须与 diff 实际画出的边一致。
 /// 首尾顶点重复的闭合 LWPOLYLINE（零长闭合边）应跳过零长边而非整体作废；开放多段线末顶点
 /// 的 bulge 不属于任何边，不得因此拒绝；直边按拱高 0.5·弦长·|bulge| 判定。
