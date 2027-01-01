@@ -47,6 +47,16 @@ pub fn dimension_graphics_block<'a>(
     })
 }
 
+/// One of AutoCAD's system layers for parametric (dynamic) constraint dimensions:
+/// `*LayerNameForDynamicConstraint` or `*ADSK_CONSTRAINTS`, in any case, including
+/// numbered variants. Callers that only hold a layer name (scene entities, PMI and
+/// audit records) use this so they agree with [`is_constraint_dimension`].
+pub fn is_constraint_dimension_layer(layer: &str) -> bool {
+    let layer_low = layer.trim().to_ascii_lowercase();
+    layer_low.starts_with("*layernamefordynamicconstraint")
+        || layer_low.starts_with("*adsk_constraints")
+}
+
 /// A parametric (dynamic) constraint stored as a `DIMENSION` on one of AutoCAD's
 /// system constraint layers, including numbered variants. The layer alone decides:
 /// a graphics block does not turn a constraint into an ordinary dimension.
@@ -54,9 +64,7 @@ pub fn is_constraint_dimension(dim_ent: &EntityType) -> bool {
     let EntityType::Dimension(dim) = dim_ent else {
         return false;
     };
-    let layer_low = dim.base().common.layer.trim().to_ascii_lowercase();
-    layer_low.starts_with("*layernamefordynamicconstraint")
-        || layer_low.starts_with("*adsk_constraints")
+    is_constraint_dimension_layer(&dim.base().common.layer)
 }
 
 /// A constraint without a block can still display its original label.
@@ -814,6 +822,7 @@ mod tests {
             "*layernamefordynamicconstraint2",
         ] {
             for block in ["", "*D_MISSING", "*D_GRAPHICS"] {
+                assert!(is_constraint_dimension_layer(layer), "{layer:?}");
                 let dim = dim_on(layer, block);
                 assert!(is_constraint_dimension(&dim), "{layer:?} with {block:?}");
                 assert!(!is_blockless_dimension(&doc, &dim), "{layer:?} with {block:?}");
@@ -830,12 +839,17 @@ mod tests {
             "_LayerNameForDynamicConstraint",
             "LayerNameForDynamicConstraint",
         ] {
+            assert!(!is_constraint_dimension_layer(layer), "{layer:?}");
             let blockless = dim_on(layer, "*D_MISSING");
             assert!(!is_constraint_dimension(&blockless), "{layer:?}");
             assert!(is_blockless_dimension(&doc, &blockless), "{layer:?}");
             let with_block = dim_on(layer, "*D_GRAPHICS");
             assert!(!is_constraint_dimension(&with_block), "{layer:?}");
             assert!(!is_blockless_dimension(&doc, &with_block), "{layer:?}");
+        }
+
+        for layer in ["", " ", "*", "*ADSK"] {
+            assert!(!is_constraint_dimension_layer(layer), "{layer:?}");
         }
 
         let mut line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);

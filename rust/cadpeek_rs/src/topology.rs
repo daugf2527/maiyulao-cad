@@ -644,6 +644,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         parsed_shown: Option<f64>,
         ratio: Option<f64>,
         is_explicit_override: bool,
+        is_dyn_constraint: bool,
     }
     let mut geom_metas: Vec<EntMeta> = Vec::new();
     let mut rtree_items: Vec<GeomWithData<Rectangle<[f64; 2]>, usize>> = Vec::new();
@@ -743,8 +744,10 @@ pub(crate) fn audit_doc_filtered_with_source(
                             let parsed = crate::cad_protocol::parse_dim_physical_value(&shown)
                                 .or_else(|| parse_first_number(&shown));
                             let ratio = parsed.filter(|&v| v > 0.0).map(|v| v / meas.abs());
+                            // Both system constraint layers and their numbered variants: a
+                            // constraint's value is its parameter, never a manual override.
                             let is_dyn_constraint =
-                                ent.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint");
+                                cad_scene_ir::explode::is_constraint_dimension_layer(&ent.layer);
                             if (!is_explicit || is_dyn_constraint) && !is_angular {
                                 if let Some(r) = ratio {
                                     if r > 1e-4 && r < 1e5 {
@@ -789,6 +792,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 parsed_shown: parsed,
                                 ratio: ratio.map(r2),
                                 is_explicit_override: is_explicit,
+                                is_dyn_constraint,
                             });
                         }
                     }
@@ -876,7 +880,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         .iter()
         .filter(|pd| {
             pd.is_explicit_override
-                && !pd.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
+                && !pd.is_dyn_constraint
                 && !is_standard_dim_annotation(&pd.shown)
         })
         .collect();
@@ -920,9 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         if !pd.is_explicit_override {
             continue;
         }
-        if is_standard_dim_annotation(&pd.shown)
-            || pd.layer.eq_ignore_ascii_case("*LayerNameForDynamicConstraint")
-        {
+        if is_standard_dim_annotation(&pd.shown) || pd.is_dyn_constraint {
             continue;
         }
         let is_desc = is_descriptive_or_range_dim(&pd.shown);
@@ -4855,6 +4857,48 @@ mod tests {
         assert_eq!(out.area_checks.len(), 2);
         assert_eq!(out.area_checks[0].status, "match");
         assert_eq!(out.area_checks[1].status, "no_loop");
+    }
+
+    #[test]
+    fn test_audit_treats_every_system_constraint_layer_as_a_constraint() {
+        // A 100-unit dimension showing 370: a manual override on an ordinary layer, but a
+        // parameter value on AutoCAD's constraint layers (both names, any case, numbered).
+        let audit_on = |layer: &str| {
+            let mut doc = CadDocument::new();
+            let _ = doc.layers.add(acadrust::tables::Layer::new(layer));
+            let mut dim = DimensionAligned::new(
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(100.0, 0.0, 0.0),
+            );
+            dim.base.text = "370".to_string();
+            dim.base.common.layer = layer.to_string();
+            doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim))))
+                .unwrap();
+            audit_doc(&doc, "auto", false).unwrap()
+        };
+        for layer in [
+            "*LayerNameForDynamicConstraint",
+            "*ADSK_CONSTRAINTS",
+            "*adsk_constraints_1",
+            "*LAYERNAMEFORDYNAMICCONSTRAINT2",
+        ] {
+            let out = audit_on(layer);
+            assert_eq!(out.total_dims, 1, "{layer:?}");
+            assert!(
+                out.dim_anomalies.is_empty(),
+                "{layer:?}: {:?}",
+                out.dim_anomalies.iter().map(|a| &a.kind).collect::<Vec<_>>()
+            );
+            assert_eq!(out.schematic_dim_notes_count, 0, "{layer:?}");
+            let scale = out.inferred_scale.unwrap_or_else(|| panic!("{layer:?} feeds the scale"));
+            assert!((scale - 3.7).abs() < 1e-9, "{layer:?}: {scale}");
+        }
+        for layer in ["0", "ADSK_CONSTRAINTS", "*ADSK_CONSTRAINT", "_LayerNameForDynamicConstraint"] {
+            let out = audit_on(layer);
+            assert_eq!(out.dim_anomalies.len(), 1, "{layer:?}");
+            assert_eq!(out.dim_anomalies[0].kind, "manual_override_mismatch", "{layer:?}");
+            assert_eq!(out.inferred_scale, None, "{layer:?}");
+        }
     }
 
     #[test]
