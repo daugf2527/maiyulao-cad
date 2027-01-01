@@ -35,6 +35,10 @@ pub(super) struct DrawnLabels {
     items: Vec<PixelLabelItem>,
     // A layout can contain multiple views of the same drawing. A mask
     // clipped to one view must never erase a label in another.
+    //
+    // Scopes match by exact `clip_id`, so a PaperSpace mask (`None`) drawn over
+    // a viewport (`Some(id)`) never hides the model-space text inside it. That
+    // only keeps a label a full render would mask; it never drops a visible one.
     scopes: HashMap<Option<u32>, Scope>,
 }
 
@@ -56,7 +60,8 @@ impl DrawnLabels {
         self.scopes.get(&clip_id).is_some_and(|s| s.remaining > 0)
     }
 
-    /// `visible_runs` are the unrounded pixel boxes of the label's ink. When no
+    /// `visible_runs` are the unrounded pixel boxes of the label's ink, including
+    /// runs clipped to slivers too thin to export as labels. When no
     /// single run survived clipping, `whole` gives the unrounded box of the
     /// entire label; `pixel_bbox` is rounded to 0.01 px and may shrink. A label
     /// with neither cannot be certified and is always kept.
@@ -237,6 +242,16 @@ mod tests {
     }
 
     #[test]
+    fn sliver_runs_are_certified_like_any_other() {
+        // A run clipped to 0.3 px at a viewport edge.
+        let sliver = [0., 20., 100., 20.3];
+        assert!(covered(sliver, &[rect(-1., 19., 101., 21.)]));
+        assert!(!covered(sliver, &[rect(-1., 20.1, 101., 21.)]));
+        assert!(!covered(sliver, &[rect(-1., 19., 101., 20.29)]));
+        assert!(!covered(sliver, &[rect(-1., -1., 101., 11.)]));
+    }
+
+    #[test]
     fn partial_or_missing_coverage_keeps_the_run() {
         assert!(!covered(RUN, &[]));
         assert!(!covered(RUN, &[rect(0.5, -1., 101., 11.)]));
@@ -312,5 +327,21 @@ mod tests {
         drawn.push_mask(cover(), None);
         drawn.push_mask(vec![(-1., 19.9), (101., 19.9), (101., 25.), (-1., 25.)], None);
         assert_eq!(texts(drawn), ["two lines", "no runs"]);
+    }
+
+    #[test]
+    fn a_sliver_of_a_covered_label_keeps_it() {
+        // Line one is fully masked; line two shows 0.3 px at the viewport edge.
+        let sliver = [0., 20., 100., 20.3];
+        let mut peeking = labels(&[(Some(1), 1)]);
+        peeking.push(item("peeking"), Some(1), &[RUN, sliver], || Some(RUN));
+        peeking.push_mask(cover(), Some(1));
+        assert_eq!(texts(peeking), ["peeking"]);
+        // Once the sliver is masked as well, nothing of the label is left.
+        let mut masked = labels(&[(Some(1), 2)]);
+        masked.push(item("masked"), Some(1), &[RUN, sliver], || Some(RUN));
+        masked.push_mask(cover(), Some(1));
+        masked.push_mask(vec![(-1., 19.), (101., 19.), (101., 21.), (-1., 21.)], Some(1));
+        assert!(texts(masked).is_empty());
     }
 }

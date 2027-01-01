@@ -120,6 +120,9 @@ impl<'a> LabelClipper<'a> {
     /// Intersect the estimated text box with each positive clip polygon, not with
     /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
     /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
+    ///
+    /// `None` means no part of `bbox` with area survives. The result only shrinks
+    /// from clip to clip, so callers apply their minimum size once, at the end.
     fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
         for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
             let reg = &self.regions[id as usize];
@@ -140,12 +143,49 @@ impl<'a> LabelClipper<'a> {
                 [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
                 |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
             );
-            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
+            if !has_area(bbox) {
                 return None;
             }
         }
         Some(bbox)
     }
+
+    /// The unrounded part of a screen box inside the canvas and every clip of
+    /// `clip_id`, however thin. `None` only when no part of it reaches the image.
+    ///
+    /// Occlusion must see every sliver: a run clipped to 0.3 px is still ink,
+    /// and treating it like a run off screen would let a WIPEOUT over the other
+    /// runs certify the whole label as hidden (#1469).
+    fn visible_box(
+        &self,
+        screen_box: (f64, f64, f64, f64),
+        clip_id: Option<u32>,
+    ) -> Option<[f64; 4]> {
+        let (raw_x0, raw_y0, raw_x1, raw_y1) = screen_box;
+        if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
+            return None;
+        }
+        let wf = self.vp.width as f64;
+        let hf = self.vp.height as f64;
+        let canvas = [
+            raw_x0.clamp(0.0, wf),
+            raw_y0.clamp(0.0, hf),
+            raw_x1.clamp(0.0, wf),
+            raw_y1.clamp(0.0, hf),
+        ];
+        if !has_area(canvas) {
+            return None;
+        }
+        self.clipped_bounds(canvas, clip_id)
+    }
+}
+
+/// Smallest clipped label, in source pixels, worth exporting as a label.
+const MIN_LABEL_PX: f64 = 0.5;
+
+#[inline]
+fn has_area([x0, y0, x1, y1]: [f64; 4]) -> bool {
+    x1 > x0 && y1 > y0
 }
 
 // ---------------------------------------------------------------------------
@@ -546,36 +586,6 @@ impl<'a> LabelMeasurer<'a> {
         Some((sx0, sy0, sx1, sy1))
     }
 
-    fn clipped_screen_box(
-        &self,
-        screen_box: (f64, f64, f64, f64),
-        clip_id: Option<u32>,
-        clipper: &LabelClipper<'_>,
-    ) -> Option<[f64; 4]> {
-        let (raw_x0, raw_y0, raw_x1, raw_y1) = screen_box;
-        if !(raw_x0.is_finite() && raw_y0.is_finite() && raw_x1.is_finite() && raw_y1.is_finite()) {
-            return None;
-        }
-        let wf = self.vp.width as f64;
-        let hf = self.vp.height as f64;
-        if raw_x1 < 0.0 || raw_x0 > wf || raw_y1 < 0.0 || raw_y0 > hf {
-            return None;
-        }
-        let [px0, py0, px1, py1] = clipper.clipped_bounds(
-            [
-                raw_x0.clamp(0.0, wf),
-                raw_y0.clamp(0.0, hf),
-                raw_x1.clamp(0.0, wf),
-                raw_y1.clamp(0.0, hf),
-            ],
-            clip_id,
-        )?;
-        if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
-            return None;
-        }
-        Some([px0, py0, px1, py1])
-    }
-
     fn build_item(
         &self,
         cand: LabelCandidate<'_>,
@@ -594,7 +604,10 @@ impl<'a> LabelMeasurer<'a> {
         if text.is_empty() {
             return None;
         }
-        let [px0, py0, px1, py1] = self.clipped_screen_box(screen_box, clip_id, clipper)?;
+        let [px0, py0, px1, py1] = clipper.visible_box(screen_box, clip_id)?;
+        if px1 - px0 < MIN_LABEL_PX || py1 - py0 < MIN_LABEL_PX {
+            return None;
+        }
         let wf = self.vp.width as f64;
         let hf = self.vp.height as f64;
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -883,7 +896,7 @@ pub(crate) fn export_labels_from_scene_opts(
                     },
                     &clipper,
                 ) {
-                    let whole = || measurer.clipped_screen_box(g.box_acc, g.clip_id, &clipper);
+                    let whole = || clipper.visible_box(g.box_acc, g.clip_id);
                     out.push(item, g.clip_id, &g.visible_runs, whole);
                 }
             }
@@ -954,12 +967,12 @@ pub(crate) fn export_labels_from_scene_opts(
                     },
                 ));
             }
-            // Inter-line whitespace and runs outside the viewport aren't visible ink.
+            // Inter-line whitespace and runs outside the viewport aren't visible ink;
+            // a run clipped to a sliver is, and must be covered too.
             if raw_items.needs_coverage(*clip_id) {
-                if let (Some((_, g)), Some(bbox)) = (
-                    active_group.as_mut(),
-                    measurer.clipped_screen_box(sb, *clip_id, &clipper),
-                ) {
+                if let (Some((_, g)), Some(bbox)) =
+                    (active_group.as_mut(), clipper.visible_box(sb, *clip_id))
+                {
                     g.visible_runs.push(bbox);
                 }
             }
@@ -976,7 +989,7 @@ pub(crate) fn export_labels_from_scene_opts(
             },
             &clipper,
         ) {
-            let whole = || measurer.clipped_screen_box(sb, *clip_id, &clipper);
+            let whole = || clipper.visible_box(sb, *clip_id);
             raw_items.push(item, *clip_id, &[], whole);
         }
     }
@@ -2372,6 +2385,43 @@ mod tests {
     use acadrust::entities::{Circle, Insert, Line, MText, Text};
     use acadrust::tables::BlockRecord;
     use acadrust::{CadDocument, DxfWriter, EntityType, Vector3};
+
+    /// Thin clipped slivers stay visible ink for occlusion, yet remain too small to
+    /// export as labels of their own (#1469).
+    #[test]
+    fn slivers_are_visible_ink_but_not_labels() {
+        let vp = SvgViewport::from_rendered([0.0, 0.0, 100.0, 100.0], 100, 100, 0.0);
+        let regions = [ClipRegion {
+            polygon_world: vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]],
+            inverted: false,
+            parent_clip: None,
+        }];
+        let clipper = LabelClipper::new(&vp, &regions);
+        let (ex, _) = vp.to_px_f64(10.0, 50.0);
+        let w = f64::from(vp.width);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        for (clip_id, edge) in [(Some(0), ex), (None, 0.0)] {
+            // 0.3 px of the run lies inside the clip or the canvas.
+            let sliver = (edge - 20.0, 40.0, edge + 0.3, 50.0);
+            let [x0, _, x1, _] = clipper.visible_box(sliver, clip_id).unwrap();
+            assert!(near(x0, edge) && near(x1, edge + 0.3), "{clip_id:?}: {x0} {x1}");
+            assert!(x1 > x0);
+            assert!(x1 - x0 < MIN_LABEL_PX);
+            // Touching or ending outside the edge leaves no ink.
+            assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge, 50.0), clip_id), None);
+            assert_eq!(clipper.visible_box((edge - 20.0, 40.0, edge - 0.1, 50.0), clip_id), None);
+        }
+        // The right canvas edge and non-finite boxes.
+        let [x0, _, x1, _] = clipper.visible_box((w - 0.3, 40.0, w + 20.0, 50.0), None).unwrap();
+        assert!(near(x0, w - 0.3) && near(x1, w));
+        assert_eq!(clipper.visible_box((w, 40.0, w + 20.0, 50.0), None), None);
+        assert_eq!(clipper.visible_box((f64::NAN, 40.0, 10.0, 50.0), None), None);
+        // Inside the clip the box is returned unchanged.
+        let got = clipper.visible_box((ex + 5.0, 40.0, ex + 25.0, 50.0), Some(0)).unwrap();
+        for (a, b) in got.into_iter().zip([ex + 5.0, 40.0, ex + 25.0, 50.0]) {
+            assert!(near(a, b), "{got:?}");
+        }
+    }
 
     #[test]
     fn test_xml_escaping() {
