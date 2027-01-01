@@ -399,34 +399,48 @@ pub(super) fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
 }
 
+/// Map a source symbol name onto a record name `cad.Drawing` accepts: the illegal
+/// characters and the UTF-16 length limit are the ones `audit --spec` enforces
+/// (`SYMBOL_LEN_EXTNAMES`). A name already taken (ASCII case-insensitively) gets the
+/// first free `_2`, `_3`, ... suffix; the suffix's length is reserved out of the
+/// limit, so a base at the full limit gives up its tail instead of overflowing.
 pub(super) fn sanitize_cad_name(raw: &str, used_lower: &mut HashSet<String>, fallback_prefix: &str) -> String {
+    use crate::writeback::spec_audit::{is_illegal_symbol_char, SYMBOL_LEN_EXTNAMES};
     let cleaned: String = raw
         .trim()
         .chars()
-        .map(|c| if crate::writeback::spec_audit::is_illegal_symbol_char(c) { '_' } else { c })
+        .map(|c| if is_illegal_symbol_char(c) { '_' } else { c })
         .collect();
-    let mut base = if cleaned.is_empty() {
-        fallback_prefix.to_owned()
-    } else {
-        cleaned
+    let base = match utf16_prefix(&cleaned, SYMBOL_LEN_EXTNAMES).trim() {
+        "" => fallback_prefix,
+        s => s,
     };
-    while base.encode_utf16().count() > 240 {
-        base.pop();
+    if used_lower.insert(base.to_ascii_lowercase()) {
+        return base.to_owned();
     }
-    if base.is_empty() {
-        base = fallback_prefix.to_owned();
-    }
-    let base_trimmed = base.trim().to_owned();
-    if !base_trimmed.is_empty() {
-        base = base_trimmed;
-    }
-    let mut candidate = base.clone();
     let mut n = 2usize;
-    while !used_lower.insert(candidate.to_ascii_lowercase()) {
-        candidate = format!("{base}_{n}");
+    loop {
+        let suffix = format!("_{n}");
+        let head = utf16_prefix(base, SYMBOL_LEN_EXTNAMES - suffix.len()).trim_end();
+        let candidate = format!("{head}{suffix}");
+        if used_lower.insert(candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
         n += 1;
     }
-    candidate
+}
+
+/// The longest prefix of `s` within `max_units` UTF-16 code units; a character
+/// is never split, so a surrogate pair stays whole or drops out together.
+fn utf16_prefix(s: &str, max_units: usize) -> &str {
+    let mut units = 0usize;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max_units {
+            return &s[..i];
+        }
+    }
+    s
 }
 
 pub(super) fn sanitize_single_line_text(raw: &str) -> Option<String> {
@@ -2732,6 +2746,7 @@ pub(super) fn decompile_document_with_opts(
 #[cfg(test)]
 mod name_sanitize_tests {
     use super::sanitize_cad_name;
+    use crate::writeback::spec_audit::SYMBOL_LEN_EXTNAMES;
     use std::collections::HashSet;
 
     #[test]
@@ -2746,11 +2761,37 @@ mod name_sanitize_tests {
         // Symbol-table names compare case-insensitively, so "a_b" collides with
         // the earlier "A_B" and "A_B_2" and takes the next free suffix.
         assert_eq!(got[8], "a_b_3");
-        assert_eq!(got[9], "'".repeat(240));
+        assert_eq!(got[9], "'".repeat(SYMBOL_LEN_EXTNAMES));
         let mut seen = HashSet::new();
         for name in &got {
             assert!(crate::drawing::valid_name(name), "{name:?}");
             assert!(seen.insert(name.to_ascii_lowercase()), "duplicate {name:?}");
+        }
+    }
+
+    #[test]
+    fn names_use_the_full_symbol_limit_and_reserve_room_for_the_suffix() {
+        let mut used = HashSet::from(["0".to_owned()]);
+        let mut name = |raw: &str| sanitize_cad_name(raw, &mut used, "LAYER");
+        let at_limit = "W".repeat(SYMBOL_LEN_EXTNAMES);
+        let over = "W".repeat(SYMBOL_LEN_EXTNAMES + 1);
+        // At the limit the name is kept whole; one over loses exactly the extra unit.
+        assert_eq!(name(&at_limit), at_limit);
+        // The second and tenth copies give up as many units as their suffix needs.
+        assert_eq!(name(&over), format!("{}_2", "W".repeat(SYMBOL_LEN_EXTNAMES - 2)));
+        for n in 3..=9 {
+            assert_eq!(name(&at_limit), format!("{}_{n}", "W".repeat(SYMBOL_LEN_EXTNAMES - 2)));
+        }
+        assert_eq!(name(&at_limit), format!("{}_10", "W".repeat(SYMBOL_LEN_EXTNAMES - 3)));
+        // A surrogate pair straddling the cut drops out whole, and the space the
+        // cut leaves at the end is trimmed before the suffix goes on.
+        let astral = format!("{}\u{1F600}", "a".repeat(SYMBOL_LEN_EXTNAMES - 1));
+        assert_eq!(name(&astral), "a".repeat(SYMBOL_LEN_EXTNAMES - 1));
+        let spaced = format!("{} bb", "B".repeat(SYMBOL_LEN_EXTNAMES - 3));
+        assert_eq!(name(&spaced), spaced);
+        assert_eq!(name(&spaced), format!("{}_2", "B".repeat(SYMBOL_LEN_EXTNAMES - 3)));
+        for got in used.iter().filter(|n| *n != "0") {
+            assert!(got.encode_utf16().count() <= SYMBOL_LEN_EXTNAMES, "{got:?}");
         }
     }
 }
