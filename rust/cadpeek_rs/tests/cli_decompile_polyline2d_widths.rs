@@ -192,3 +192,41 @@ return { code: dec.code, loss: dec.loss_report, entities: dec.entities };"#,
     assert_eq!(saved_polys[6].constant_width, 0.0);
     assert!(saved_polys[6].vertices.iter().all(|v| v.start_width == 0. && v.end_width == 0.));
 }
+
+/// A wide polyline that `cad.Drawing` cannot rebuild (a tilted plane) is counted once, under
+/// its own refusal, even when its widths could not be written either: no extra
+/// `POLYLINE_WIDTH`, as a refused text is counted once by `emit_text_js`.
+#[test]
+fn decompile_counts_a_refused_wide_polyline_once() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path();
+    let mut doc = CadDocument::new();
+    // Repeated vertices would make the widths a loss on their own.
+    let misaligned = [(0., 0., 10., 20.), (0., 0., 30., 40.), (40., 0., 5., 5.)];
+    let mut tilted = classic((0., 0.), &misaligned);
+    tilted.normal = Vector3::new(1., 0., 0.);
+    doc.add_entity(EntityType::Polyline2D(tilted)).unwrap();
+    let mut lw = lwpolyline(0., &[(0., 0.), (0., 0.), (40., 0.)]);
+    for v in &mut lw.vertices {
+        (v.start_width, v.end_width) = (5., 5.);
+    }
+    lw.normal = Vector3::new(0., 1., 0.);
+    doc.add_entity(EntityType::LwPolyline(lw)).unwrap();
+    let source = ws.join("source.dwg");
+    DwgWriter::write_to_file(&source, &doc).expect("write fixture");
+
+    let dec = eval(
+        ws,
+        r#"const dec = cad.open("source.dwg").decompile({ include_code: true });
+return { code: dec.code, loss: dec.loss_report };"#,
+    );
+    let loss = &dec["loss"];
+    assert_eq!(
+        loss["skipped_by_type"],
+        json!({ "Polyline2D(tilted_ocs)": 1, "LwPolyline(tilted_ocs)": 1 }),
+        "loss={loss}"
+    );
+    assert_eq!(loss["skipped_count"], json!(2), "loss={loss}");
+    let code = dec["code"].as_str().expect("code");
+    assert!(!code.contains("d.polyline("), "code={code}");
+}

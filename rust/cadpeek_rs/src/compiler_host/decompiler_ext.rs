@@ -384,19 +384,25 @@ fn hatch_gradient(h: &acadrust::entities::Hatch, plan: HatchPlan) -> Value {
 /// the widths cannot be written as stored (a non-finite width, or repeated
 /// vertices that `polyline` would merge), so the caller counts the loss.
 pub(super) fn lwpolyline_width_opt(lp: &acadrust::entities::LwPolyline) -> Result<String, ()> {
+    Ok(fmt_polyline_width(&lwpolyline_width_form(lp)?))
+}
+
+/// Width of a wide LWPOLYLINE, shared by its code option and its `entities`
+/// record: a non-zero `constant_width` wins, a NaN one draws thin (as in the
+/// renderer), else the per-vertex pairs. `Err` as in `lwpolyline_width_opt`.
+fn lwpolyline_width_form(lp: &acadrust::entities::LwPolyline) -> Result<PolylineWidth, ()> {
     let cw = lp.constant_width;
     if cw.is_nan() {
-        return Ok(String::new());
+        return Ok(PolylineWidth::None);
     }
     if cw.is_finite() && cw.abs() > crate::rich_ir::THIN_WIDTH {
         let w = finite_parameter(cw.abs()).ok_or(())?;
-        return Ok(fmt_polyline_width(&PolylineWidth::Uniform(w)));
+        return Ok(PolylineWidth::Uniform(w));
     }
-    let form = match vertex_width_pairs(lp)? {
+    Ok(match vertex_width_pairs(lp)? {
         Some(pairs) => PolylineWidth::PerVertex(pairs),
         None => PolylineWidth::None,
-    };
-    Ok(fmt_polyline_width(&form))
+    })
 }
 
 /// The width a wide polyline writes, the same in its code option and its
@@ -448,16 +454,18 @@ fn vertex_width_pairs(lp: &acadrust::entities::LwPolyline) -> Result<Option<Vec<
     Ok(Some(pairs))
 }
 
-/// One uniform, non-thin width shared by every vertex of a wide 2D POLYLINE
-/// view: each vertex sets the same `start == end` width (the renderer's
-/// fallback to the polyline's default 40/41 already applied). `None` for a
-/// tapered or mixed polyline, which keeps its per-vertex pairs.
+/// One uniform, non-thin width shared by every drawn segment of a wide 2D
+/// POLYLINE view: each segment's start vertex sets the same `start == end`
+/// width (the renderer's fallback to the polyline's default 40/41 already
+/// applied). The last vertex of an open polyline starts no segment, so its
+/// width is not drawn and does not count. `None` for a tapered or mixed
+/// polyline, which keeps its per-vertex pairs.
 fn uniform_polyline2d_width(lp: &acadrust::entities::LwPolyline) -> Option<f64> {
-    let first = lp.vertices.first()?;
-    let w = first.start_width.abs();
+    let n = lp.vertices.len();
+    let segment_starts = &lp.vertices[..if lp.is_closed { n } else { n.saturating_sub(1) }];
+    let w = segment_starts.first()?.start_width.abs();
     let uniform = w > crate::rich_ir::THIN_WIDTH
-        && first.end_width.abs() == w
-        && lp.vertices.iter().all(|v| v.start_width.abs() == w && v.end_width.abs() == w);
+        && segment_starts.iter().all(|v| v.start_width.abs() == w && v.end_width.abs() == w);
     uniform.then_some(w)
 }
 
@@ -482,34 +490,48 @@ fn polyline2d_width_form(lp: &acadrust::entities::LwPolyline) -> Result<Polyline
 /// width is written as `width`, anything tapered or mixed as `widths`. `Err`
 /// when the widths cannot be written as stored, so the caller counts the loss.
 pub(super) fn polyline2d_width_opt(p: &acadrust::entities::Polyline2D) -> Result<String, ()> {
-    let Some(lp) = crate::rich_ir::normalize::polyline2d_wide_view(p) else {
-        return Ok(String::new());
-    };
-    Ok(fmt_polyline_width(&polyline2d_width_form(&lp)?))
+    Ok(fmt_polyline_width(&polyline2d_width(p)?))
 }
 
-/// Width entry of an `entities` record: `width` for one uniform width, else
-/// the per-vertex `widths` pairs. Thin widths add nothing.
-fn record_lwpolyline_width(lp: &acadrust::entities::LwPolyline, rec: &mut Value) {
-    let cw = lp.constant_width;
-    let thin = crate::rich_ir::THIN_WIDTH;
-    if cw.is_finite() && cw.abs() > thin {
-        rec["width"] = json!(cw.abs());
-    } else if lp.vertices.iter().any(|v| v.start_width.abs() > thin || v.end_width.abs() > thin) {
-        let pairs: Vec<[f64; 2]> = lp.vertices.iter().map(|v| [v.start_width.abs(), v.end_width.abs()]).collect();
-        rec["widths"] = json!(pairs);
+/// Width of a 2D `POLYLINE`, shared by its code option and its `entities`
+/// record. `Err` when the widths cannot be written as stored, and also for a
+/// wide polyline whose hidden spline frame is corrupt: the wide view refuses
+/// it (`checked_polyline2d_curve`), but its points are written from the
+/// unchecked visible curve (`polyline2d_pts_bulges`), so it would replay thin
+/// with no loss counted.
+fn polyline2d_width(p: &acadrust::entities::Polyline2D) -> Result<PolylineWidth, ()> {
+    match crate::rich_ir::normalize::polyline2d_wide_view(p) {
+        Some(lp) => polyline2d_width_form(&lp),
+        None if polyline2d_corrupt_frame_hides_width(p) => Err(()),
+        None => Ok(PolylineWidth::None),
     }
 }
 
-/// Width entry of a wide 2D `POLYLINE`'s `entities` record, read the same way
-/// as its `width` / `widths` code option: the renderer's wide view, one
+/// Whether a 2D `POLYLINE`'s hidden spline frame is corrupt while a vertex of
+/// its visible curve is wide, each vertex read as the wide view reads it (the
+/// default 40/41 when it sets no width of its own).
+fn polyline2d_corrupt_frame_hides_width(p: &acadrust::entities::Polyline2D) -> bool {
+    use cad_kernel::entity_geom::polyline::{checked_polyline2d_curve, polyline2d_curve};
+    const THIN: f64 = crate::rich_ir::THIN_WIDTH;
+    if checked_polyline2d_curve(p).is_some() {
+        return false;
+    }
+    polyline2d_curve(p).iter().any(|v| {
+        let (s, e) = if v.start_width == 0.0 && v.end_width == 0.0 {
+            (p.start_width, p.end_width)
+        } else {
+            (v.start_width, v.end_width)
+        };
+        s.abs() > THIN || e.abs() > THIN
+    })
+}
+
+/// Width entry of a wide LWPOLYLINE's or 2D `POLYLINE`'s `entities` record,
+/// from the same [`PolylineWidth`] as its `width` / `widths` code option: one
 /// uniform width as `width`, anything tapered or mixed as `widths`, and
-/// nothing for a width the code leaves out too.
-fn record_polyline2d_width(p: &acadrust::entities::Polyline2D, rec: &mut Value) {
-    let Some(lp) = crate::rich_ir::normalize::polyline2d_wide_view(p) else {
-        return;
-    };
-    match polyline2d_width_form(&lp) {
+/// nothing for a thin polyline or a width the code leaves out too.
+fn record_polyline_width(width: Result<PolylineWidth, ()>, rec: &mut Value) {
+    match width {
         Ok(PolylineWidth::Uniform(w)) => rec["width"] = json!(w),
         Ok(PolylineWidth::PerVertex(pairs)) => rec["widths"] = json!(pairs),
         Ok(PolylineWidth::None) | Err(()) => {}
@@ -538,8 +560,8 @@ pub(super) fn record_stroke(e: &EntityType, rec: &mut Value) {
         rec["linetype_scale"] = json!(s);
     }
     match e {
-        EntityType::LwPolyline(lp) => record_lwpolyline_width(lp, rec),
-        EntityType::Polyline2D(p2) => record_polyline2d_width(p2, rec),
+        EntityType::LwPolyline(lp) => record_polyline_width(lwpolyline_width_form(lp), rec),
+        EntityType::Polyline2D(p2) => record_polyline_width(polyline2d_width(p2), rec),
         _ => {}
     }
 }
