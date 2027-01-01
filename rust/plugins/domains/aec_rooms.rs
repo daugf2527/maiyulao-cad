@@ -2401,8 +2401,29 @@ fn extract_rooms_on_layers_with_budget(
             continue;
         }
 
-        // ARC entities: curved walls (ExplicitWall) or door swing arcs
-        if e.etype == "ARC" {
+        if role == EntityRole::ColumnObstacle
+            && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE")
+        {
+            if e.closed {
+                // Use the scene ring once. Stitching its chords can duplicate the obstacle.
+                let area = poly_signed_area(&e.points).abs();
+                if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
+                    island_polys.push((e.points.clone(), RingSources::entity(ei)));
+                }
+            } else if e.etype == "ARC" {
+                // Keep both endpoints open. Only the column graph can close the
+                // path, possibly with edges belonging to other source entities.
+                col_segs.extend(e.points.windows(2).map(|pair| (pair[0], pair[1], Some(ei))));
+            }
+            continue;
+        }
+
+        // A closed conic on an explicit wall layer is a curved boundary. Other
+        // circles and ellipses (columns, symbols, grid bubbles) keep their own roles.
+        let closed_wall = role == EntityRole::ExplicitWall
+            && e.closed
+            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE");
+        if e.etype == "ARC" || closed_wall {
             if role == EntityRole::ExplicitWall {
                 let sampled = match e.projected_arc.as_deref() {
                     Some(pa) => {
@@ -2427,14 +2448,13 @@ fn extract_rooms_on_layers_with_budget(
                         });
                     }
                 }
-                if !in_small_repeated_block { wall_arc_candidates.extend(door_arc_from_entity(e, g_min, g_max)); }
+                if !closed_wall && !in_small_repeated_block {
+                    wall_arc_candidates.extend(door_arc_from_entity(e, g_min, g_max));
+                }
                 continue;
             }
             if !in_small_repeated_block
-                && !matches!(
-                    role,
-                    EntityRole::AxisGridline | EntityRole::NonWall | EntityRole::ColumnObstacle
-                )
+                && !matches!(role, EntityRole::AxisGridline | EntityRole::NonWall)
             {
                 door_arcs.extend(door_arc_from_entity(e, g_min, g_max));
             }
@@ -2443,16 +2463,6 @@ fn extract_rooms_on_layers_with_budget(
 
         if e.etype == "HATCH" { push_solid_hatch_wall_segs(e, &mut HatchSegSink { scene_row: ei, all_segs: &mut all_segs, col_segs: &mut col_segs, island_polys: &mut island_polys, excluded_table_bboxes }, &HatchSegParams { role, w_min, min_island_area_cad, max_island_area_cad, in_small_repeated_block }); continue; }
 
-        // Use the scene ring once. Stitching its chords via col_segs can duplicate the obstacle.
-        if role == EntityRole::ColumnObstacle && e.closed
-            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE" | "SPLINE")
-        {
-            let area = poly_signed_area(&e.points).abs();
-            if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
-                island_polys.push((e.points.clone(), RingSources::entity(ei)));
-            }
-            continue;
-        }
         // Linear & polyline wall/column/opening geometry
         let is_line = e.etype == "LINE";
         let is_poly = matches!(
@@ -6265,6 +6275,78 @@ mod tests {
             assert!(island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 4., 4.)));
             assert!(!island_outside_net_room(&face, &[&child], s(3., 3.), b(3., 3., 6., 4.)));
             assert!(!island_outside_net_room(&face, &[&child], s(7., 7.), b(7., 7., 8., 8.)));
+        }
+    }
+
+    #[test]
+    fn curved_column_arcs_only_deduct_closed_rings() {
+        use std::f64::consts::{PI, TAU};
+        for (pieces, drawn) in [(2, 1), (2, 2), (4, 4), (8, 8)] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            add_poly(&mut doc, &[(0., 0.), (5000., 0.), (5000., 4000.), (0., 4000.)], true, "A-WALL");
+            for (x, y) in [(1200., 1000.), (3600., 1000.), (1200., 3000.), (3600., 3000.)] {
+                for i in 0..drawn {
+                    let mut arc = Arc::new();
+                    arc.common.layer = "A-COLS".into();
+                    arc.center = Vector3::new(x, y, 0.);
+                    arc.radius = 500.;
+                    arc.start_angle = TAU * f64::from(i) / f64::from(pieces);
+                    arc.end_angle = TAU * f64::from(i + 1) / f64::from(pieces);
+                    doc.add_entity(EntityType::Arc(arc)).unwrap();
+                }
+            }
+            let report = extract_virtual_rooms_from_doc(&doc, "columns.dxf", "Model", false, None).unwrap();
+            assert_eq!(report.virtual_rooms.len(), 1);
+            let room = &report.virtual_rooms[0];
+            let closed = drawn == pieces;
+            let expected = if closed { 20. - PI } else { 20. };
+            assert_eq!(room.subtracted_islands, if closed { 4 } else { 0 });
+            assert!((room.area_m2.unwrap() - expected).abs() <= 0.01, "{pieces} arcs: {:?}", room.area_m2);
+            assert_holes_conserve_area(room);
+            assert!(room.validate_geometry_contract());
+            assert!(report.door_openings.is_empty());
+        }
+    }
+
+    #[test]
+    fn curved_room_wall_conics_require_a_closed_wall() {
+        use acadrust::entities::{Circle, Ellipse};
+        use std::f64::consts::{PI, TAU};
+        for (ellipse, layer, sweep, expected) in [
+            (false, "A-WALL", TAU, Some(4. * PI)),
+            (true, "A-WALL", TAU, Some(2. * PI)),
+            (true, "A-WALL", PI, None),
+            (false, "A-COLS", TAU, None),
+            (false, "A-FURN", TAU, None),
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let shape = if ellipse {
+                let mut el = Ellipse::new();
+                el.common.layer = layer.into();
+                el.major_axis = Vector3::new(2000., 0., 0.);
+                el.minor_axis_ratio = 0.5;
+                el.end_parameter = sweep;
+                EntityType::Ellipse(el)
+            } else {
+                let mut circle = Circle::from_coords(0., 0., 0., 2000.);
+                circle.common.layer = layer.into();
+                EntityType::Circle(circle)
+            };
+            doc.add_entity(shape).unwrap();
+            doc.add_entity(EntityType::Text(
+                Text::with_value("会议室", Vector3::new(0., 80., 0.)).with_height(180.),
+            )).unwrap();
+            let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None).unwrap();
+            assert_eq!(report.virtual_rooms.len(), usize::from(expected.is_some()), "{layer} ellipse={ellipse}");
+            if let Some(area) = expected {
+                let room = &report.virtual_rooms[0];
+                assert_eq!(room.name.as_deref(), Some("会议室"));
+                assert!((room.area_m2.unwrap() - area).abs() <= 0.01);
+                assert!(room.validate_geometry_contract());
+                assert!(report.door_openings.is_empty());
+            }
         }
     }
 
