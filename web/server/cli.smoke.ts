@@ -304,11 +304,22 @@ test('a script that does not end, makes too much or fails draws nothing, and the
   assert.equal(await dxfOf(doc.id), original)
 })
 
-test('a script that writes over the drawing changes nothing, and loops draw what they should', { timeout: 60_000 }, async () => {
+test('a script that writes over the drawing or calls prototype autoLayoutLabels is refused, and loops with d.save draw what they should', { timeout: 60_000 }, async () => {
   const { doc, draw, keep } = await drawer()
   const original = await dxfOf(doc.id)
-  const harm = `cad.create(${JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })}, "extra.dxf"); cad.annotate("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }]); for (let i = 0; i < 100; i++) d.rect(i * 500, 0, 400, 400); return d.save(doc.path)`
-  const { draft, said } = await draw(harm)
+  const spec = JSON.stringify({ units: 'mm', entities: [{ type: 'line', start: [0, 0], end: [1, 1], layer: '0' }] })
+  for (const [code, want] of [
+    [`cad.create(${spec}, "extra.dxf")`, /File-writing CAD APIs cannot be used in draw scripts[^]*Nothing of this script was drawn/],
+    ['cad.annotate("extra.dxf", doc.path, [{ x: 1, y: 1, message: "x" }])', /File-writing CAD APIs cannot be used in draw scripts[^]*Nothing of this script was drawn/],
+    ['Object.getPrototypeOf(d).autoLayoutLabels.call(d, [])', /autoLayoutLabels\(\) cannot be used here[^]*Nothing of this script was drawn/],
+    ['globalThis.require("__cad_native")', /File-writing CAD APIs cannot be used in draw scripts[^]*Nothing of this script was drawn/],
+  ] as const) {
+    const res = await draw(code)
+    assert.ok(res.isError && !res.draft, res.said)
+    assert.match(res.said, want)
+  }
+  assert.equal(await dxfOf(doc.id), original)
+  const { draft, said } = await draw('for (let i = 0; i < 100; i++) d.rect(i * 500, 0, 400, 400); return d.save(doc.path)')
   assert.ok(draft?.type === 'draft' && draft.steps === 100, said)
   assert.equal(await dxfOf(doc.id), original)
   const started = Date.now()
