@@ -296,6 +296,20 @@ pub fn expand_insert_corner_cells_se3(
     (out, truncated)
 }
 
+/// Parent-space XY offsets at which the given cells show the attached `ATTRIB`s that the DXF
+/// stores once for cell `(0, 0)` (see [`Mat4::minsert_cell_offset`]). Bounds of attached
+/// attributes must add every offset; the corner cells of [`expand_insert_corner_cells_se3`]
+/// bound all cells because the offset is affine in `(row, col)`.
+pub fn minsert_attrib_offsets_xy(ins: &Insert, cells: &[InsertCellSe3]) -> Vec<(f64, f64)> {
+    cells
+        .iter()
+        .map(|cell| {
+            let t = Mat4::minsert_cell_offset(ins, cell.row, cell.col);
+            (t.0[3], t.0[7])
+        })
+        .collect()
+}
+
 /// Single expanded SE(3) cell of an `INSERT` / `MINSERT` grid (`row_count x column_count`).
 #[derive(Debug, Clone, Copy)]
 pub struct InsertCellSe3 {
@@ -393,70 +407,115 @@ pub fn placed_window_cells(
     max_coord: f64,
     parent: Mat4,
 ) -> Option<Vec<InsertCellSe3>> {
+    placed_window_cells_with_attribs(ins, base, points, &[], window, max_coord, parent)
+}
+
+/// [`placed_window_cells`] for an `INSERT` whose attached `ATTRIB`s every cell shows at its
+/// MINSERT offset (#1371). `attrib_points` are those attributes in the block frame of cell
+/// `(0, 0)` (so any cell matrix places them where that cell shows them). They get their own
+/// envelope instead of joining `points`: one box spanning both the block content and a far
+/// attribute would admit almost every cell into any window. A cell is a candidate when either
+/// envelope reaches the window; the result is row-major without duplicates.
+pub fn placed_window_cells_with_attribs(
+    ins: &Insert,
+    base: Vector3,
+    points: &[Vector3],
+    attrib_points: &[Vector3],
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+) -> Option<Vec<InsertCellSe3>> {
     let (rows, cols, truncated) = minsert_grid_dims(ins, MAX_MINSERT_DIM);
     if truncated || !crate::transform::is_ocs_normal_standard_z(ins.normal) || points.is_empty()
         || parent.0[2] != 0. || parent.0[6] != 0. || !parent.0.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let mut pending = vec![(0, rows - 1, 0, cols - 1)];
-    let mut out = Vec::new();
-    while let Some((r, end_r, c, end_c)) = pending.pop() {
-        let mut lo = [f64::INFINITY; 2];
-        let mut hi = [f64::NEG_INFINITY; 2];
-        let mut magnitude = 0.0_f64;
-        for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
-            let m = Mat4::from_insert_cell(ins, base, i, j, None);
-            if !m.0.iter().all(|v| v.is_finite()) {
-                return None;
-            }
-            for p in points.iter().chain([&base]) {
-                let q = m.transform_point(*p);
-                if parent != Mat4::IDENTITY {
-                    for j in [0, 4] {
-                        magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
-                            + m.0[j+3].abs());
-                    }
-                }
-                for (axis, v) in [q.x, q.y].into_iter().enumerate() {
-                    if !v.is_finite() || v.abs() > max_coord {
-                        return None;
-                    }
-                    lo[axis] = lo[axis].min(v);
-                    hi[axis] = hi[axis].max(v);
-                }
-            }
-        }
-        if parent != Mat4::IDENTITY {
-            let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
-            for (axis, j) in [0,4].into_iter().enumerate() {
-                let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
-                let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
-                lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
-                hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
-                if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
-            }
-        }
-        if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
-            continue;
-        }
-        if (end_r - r).max(end_c - c) <= 3
-            || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
-        {
-            for row in r..=end_r {
-                for col in c..=end_c {
-                    out.push(InsertCellSe3::new(ins, base, None, row, col));
-                }
-            }
-        } else if end_r - r > end_c - c {
-            let mid = r + (end_r - r) / 2;
-            pending.extend([(r, mid, c, end_c), (mid + 1, end_r, c, end_c)]);
-        } else {
-            let mid = c + (end_c - c) / 2;
-            pending.extend([(r, end_r, c, mid), (r, end_r, mid + 1, end_c)]);
-        }
+    let search = GridWindowSearch { ins, base, rows, cols, window, max_coord, parent };
+    let mut out = search.cells(points, Some(&base))?;
+    if !attrib_points.is_empty() {
+        out.extend(search.cells(attrib_points, None)?);
+        out.sort_unstable();
+        out.dedup();
     }
-    out.sort_unstable_by_key(|cell| (cell.row, cell.col));
-    Some(out)
+    Some(out.into_iter().map(|(row, col)| InsertCellSe3::new(ins, base, None, row, col)).collect())
+}
+
+/// One windowed cell search over a planar `rows x cols` grid placed below `parent`.
+struct GridWindowSearch<'a> {
+    ins: &'a Insert,
+    base: Vector3,
+    rows: u16,
+    cols: u16,
+    window: [f64; 4],
+    max_coord: f64,
+    parent: Mat4,
+}
+
+impl GridWindowSearch<'_> {
+    /// Row-major `(row, col)` of the cells whose placed `points` (plus `anchor`) may reach the
+    /// window.
+    fn cells(&self, points: &[Vector3], anchor: Option<&Vector3>) -> Option<Vec<(u16, u16)>> {
+        let &Self { ins, base, rows, cols, window, max_coord, parent } = self;
+        let mut pending = vec![(0, rows - 1, 0, cols - 1)];
+        let mut out = Vec::new();
+        while let Some((r, end_r, c, end_c)) = pending.pop() {
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            let mut magnitude = 0.0_f64;
+            for (i, j) in [(r, c), (end_r, c), (r, end_c), (end_r, end_c)] {
+                let m = Mat4::from_insert_cell(ins, base, i, j, None);
+                if !m.0.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                for p in points.iter().chain(anchor) {
+                    let q = m.transform_point(*p);
+                    if parent != Mat4::IDENTITY {
+                        for j in [0, 4] {
+                            magnitude = magnitude.max((m.0[j]*p.x).abs() + (m.0[j+1]*p.y).abs()
+                                + m.0[j+3].abs());
+                        }
+                    }
+                    for (axis, v) in [q.x, q.y].into_iter().enumerate() {
+                        if !v.is_finite() || v.abs() > max_coord {
+                            return None;
+                        }
+                        lo[axis] = lo[axis].min(v);
+                        hi[axis] = hi[axis].max(v);
+                    }
+                }
+            }
+            if parent != Mat4::IDENTITY {
+                let (x, y) = ([lo[0], hi[0]], [lo[1], hi[1]]);
+                for (axis, j) in [0,4].into_iter().enumerate() {
+                    let (a,b,t) = (parent.0[j], parent.0[j+1], parent.0[j+3]);
+                    let pad = 128. * f64::EPSILON * ((a.abs()+b.abs())*magnitude + t.abs());
+                    lo[axis] = a*x[usize::from(a < 0.)] + b*y[usize::from(b < 0.)] + t - pad;
+                    hi[axis] = a*x[usize::from(a >= 0.)] + b*y[usize::from(b >= 0.)] + t + pad;
+                    if !(lo[axis] >= -max_coord && hi[axis] <= max_coord) { return None; }
+                }
+            }
+            if (0..2).any(|k| hi[k] < window[k] || lo[k] > window[k + 2]) {
+                continue;
+            }
+            // Split down to single cells: a leaf block admitted whole would let one long
+            // envelope (a cell plus its far ATTRIB copy, #1371) pull in its unrelated neighbours.
+            if (r == end_r && c == end_c)
+                || (0..2).all(|k| window[k] <= lo[k] && hi[k] <= window[k + 2])
+            {
+                for row in r..=end_r {
+                    out.extend((c..=end_c).map(|col| (row, col)));
+                }
+            } else if end_r - r > end_c - c {
+                let mid = r + (end_r - r) / 2;
+                pending.extend([(r, mid, c, end_c), (mid + 1, end_r, c, end_c)]);
+            } else {
+                let mid = c + (end_c - c) / 2;
+                pending.extend([(r, end_r, c, mid), (r, end_r, mid + 1, end_c)]);
+            }
+        }
+        out.sort_unstable();
+        Some(out)
+    }
 }
 
 /// Single expanded 2D cell of an `INSERT` / `MINSERT` grid (projected from [`InsertCellSe3`]).
@@ -588,9 +647,10 @@ pub struct WalkOptions {
     pub track_paths: bool,
     /// Emit `INSERT.attributes` even when `on_insert_enter` returns `WalkControl::SkipChildren`.
     pub emit_attribs_on_skip_children: bool,
-    /// When `true`, emit `INSERT.attributes` after cell `(0, 0)`'s block children (and after
-    /// popping cell `(0, 0)`'s own `XCLIP`), preserving AutoCAD painter's order & wipeout
-    /// non-occlusion for `scene_ir` and `rich_ir`. Defaults to `false` (pre-cell emission).
+    /// When `true`, emit each cell's `INSERT.attributes` (moved by the MINSERT cell offset, see
+    /// [`Mat4::minsert_cell_offset`]) after that cell's block children and after popping the
+    /// cell's own `XCLIP`, preserving AutoCAD painter's order & wipeout non-occlusion for
+    /// `scene_ir` and `rich_ir`. Defaults to `false` (every cell's attributes before the cells).
     pub attribs_after_children: bool,
     /// When `true`, include entities and `ATTRIB`s on frozen, turned-off, or viewport-frozen
     /// layers instead of skipping them (#288). Defaults to `false` (AutoCAD visibility rules).
@@ -611,6 +671,16 @@ impl Default for WalkOptions {
             include_hidden_layers: false,
         }
     }
+}
+
+/// Which cells of an `INSERT` / `MINSERT` show its attached `ATTRIB`s in one emission, each
+/// placed by the parent matrix moved by the cell offset ([`Mat4::minsert_cell_attrib_matrix`]).
+#[derive(Clone, Copy, Debug)]
+enum AttribCells {
+    /// Every displayed cell, row-major within `max_minsert_dim` / `max_minsert_cells`.
+    All(Mat4),
+    /// The single cell `(row, col)` of the cell loop.
+    One(Mat4, u16, u16),
 }
 
 /// Missing definitions encountered during expansion. Keep a bounded sample
@@ -852,6 +922,22 @@ pub trait WalkHooks<'a> {
         _doc: &'a CadDocument,
         _entity: &'a EntityType,
         _mat: &Mat4,
+        _depth: usize,
+        _space: &str,
+    ) -> bool {
+        true
+    }
+
+    /// Optional spatial pre-filter for the attached `ATTRIB`s one `INSERT` / `MINSERT` cell
+    /// shows, placed by `cell_mat` (the parent matrix moved by the cell offset, #1371).
+    /// Returning `false` skips that cell's visible attributes with
+    /// [`WalkSkipReason::SpatialCulled`], the same pruning [`Self::should_visit_entity`] gives
+    /// the cell's block children.
+    fn should_visit_insert_attribs(
+        &mut self,
+        _doc: &'a CadDocument,
+        _ins: &'a Insert,
+        _cell_mat: &Mat4,
         _depth: usize,
         _space: &str,
     ) -> bool {
@@ -1724,7 +1810,8 @@ impl<'a> SceneWalker<'a> {
         }
 
         // AutoCAD protocol: attached ATTRIBs live in the parent coordinate frame and are NEVER
-        // clipped by this INSERT's own XCLIP (outer enclosing clips still apply).
+        // clipped by this INSERT's own XCLIP (outer enclosing clips still apply). A MINSERT
+        // shows them once per grid cell, moved by the cell's row/column offset (#1371).
         if !self.opts.attribs_after_children
             && (enter_ctrl == WalkControl::Continue || self.opts.emit_attribs_on_skip_children)
         {
@@ -1732,13 +1819,14 @@ impl<'a> SceneWalker<'a> {
                 env,
                 insert_entity,
                 ins,
-                eff_mat,
+                AttribCells::All(eff_mat),
                 eff_layer,
                 ins_color,
                 ins_layer_color,
                 ins_nonplot,
                 depth,
                 rt,
+                hooks,
                 sink,
             );
         }
@@ -1749,13 +1837,14 @@ impl<'a> SceneWalker<'a> {
                     env,
                     insert_entity,
                     ins,
-                    eff_mat,
+                    AttribCells::All(eff_mat),
                     eff_layer,
                     ins_color,
                     ins_layer_color,
                     ins_nonplot,
                     depth,
                     rt,
+                    hooks,
                     sink,
                 );
             }
@@ -1958,18 +2047,19 @@ impl<'a> SceneWalker<'a> {
                 }
             }
 
-            if self.opts.attribs_after_children && !rt.stopped && cell.row == 0 && cell.col == 0 {
+            if self.opts.attribs_after_children && !rt.stopped {
                 self.emit_insert_attribs(
                     env,
                     insert_entity,
                     ins,
-                    eff_mat,
+                    AttribCells::One(eff_mat, cell.row, cell.col),
                     eff_layer,
                     ins_color,
                     ins_layer_color,
                     ins_nonplot,
                     depth,
                     rt,
+                    hooks,
                     sink,
                 );
             }
@@ -2000,79 +2090,109 @@ impl<'a> SceneWalker<'a> {
         sink.on_insert_leave(ins, depth);
     }
 
+    /// Emit the visible attached `ATTRIB`s of the INSERT cells `cells` selects (#1371).
     #[allow(clippy::too_many_arguments)]
     fn emit_insert_attribs(
         &self,
         env: &WalkDocEnv<'a, '_>,
         insert_entity: &'a EntityType,
         ins: &'a Insert,
-        eff_mat: Mat4,
+        cells: AttribCells,
         eff_ins_layer: &str,
         ins_color: ResolvedEntityColor,
         ins_layer_color: ResolvedEntityColor,
         ins_nonplot: bool,
         depth: usize,
         rt: &mut WalkRuntime,
+        hooks: &mut dyn WalkHooks<'a>,
         sink: &mut dyn SceneSink<'a>,
     ) {
         if ins.attributes.is_empty() {
             return;
         }
-        let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
-        for att in &ins.attributes {
-            if !attrib_display_visible(att, env.doc.header.attribute_visibility) {
-                sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::AttributeHidden);
-                continue;
-            }
-            let att_layer =
-                effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
-            let att_inherited =
-                (att.common.layer.is_empty() || att.common.layer == "0") && !eff_ins_layer.is_empty();
-            if !self.opts.include_hidden_layers {
-                if env
-                    .vp_frozen
-                    .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
-                {
-                    rt.outcome.viewport_frozen_skipped += 1;
-                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::ViewportFrozen);
+        // A MINSERT shows the ATTRIBs stored once for cell (0, 0) in every displayed cell,
+        // moved by the cell offset, honoring the cell caps exactly like the block children.
+        let cell_mats: Vec<Mat4> = match cells {
+            AttribCells::One(mat, row, col) => vec![mat.minsert_cell_attrib_matrix(ins, row, col)],
+            AttribCells::All(mat) => expand_insert_cells_se3_capped(
+                ins,
+                Vector3::ZERO,
+                None,
+                self.opts.max_minsert_dim,
+                self.opts.max_minsert_cells,
+            )
+            .0
+            .iter()
+            .map(|cell| mat.minsert_cell_attrib_matrix(ins, cell.row, cell.col))
+            .collect(),
+        };
+        for eff_mat in cell_mats {
+            let mat2d = crate::mat2d::KernelMat2D::projected(eff_mat);
+            // Each cell's copy is pruned on its own, like that cell's block children.
+            let culled = !hooks.should_visit_insert_attribs(env.doc, ins, &eff_mat, depth, env.space);
+            for att in &ins.attributes {
+                if !attrib_display_visible(att, env.doc.header.attribute_visibility) {
+                    let reason = WalkSkipReason::AttributeHidden;
+                    sink.on_insert_attrib_skip(att, depth, env.space, reason);
                     continue;
                 }
-                if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
-                    .is_some_and(layer_hides_leaf)
-                {
-                    rt.outcome.hidden_layer_skipped += 1;
-                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::LayerHidden);
+                if culled {
+                    sink.on_insert_attrib_skip(att, depth, env.space, WalkSkipReason::SpatialCulled);
                     continue;
                 }
+                let att_layer =
+                    effective_child_layer(att.common.layer.as_str(), eff_ins_layer, depth + 1);
+                let att_inherited =
+                    (att.common.layer.is_empty() || att.common.layer == "0")
+                        && !eff_ins_layer.is_empty();
+                if !self.opts.include_hidden_layers {
+                    if env
+                        .vp_frozen
+                        .is_some_and(|vf| set_contains_ascii_ci(vf, att_layer))
+                    {
+                        rt.outcome.viewport_frozen_skipped += 1;
+                        let reason = WalkSkipReason::ViewportFrozen;
+                        sink.on_insert_attrib_skip(att, depth, env.space, reason);
+                        continue;
+                    }
+                    if crate::layer_table::get_ascii_ci(env.layer_states, att_layer)
+                        .is_some_and(layer_hides_leaf)
+                    {
+                        rt.outcome.hidden_layer_skipped += 1;
+                        let reason = WalkSkipReason::LayerHidden;
+                        sink.on_insert_attrib_skip(att, depth, env.space, reason);
+                        continue;
+                    }
+                }
+                let att_nonplot = if att_inherited {
+                    ins_nonplot
+                } else {
+                    ins_nonplot || !layer_is_plottable(env.layer_states, att_layer)
+                };
+                let (att_color, _) = resolve_entity_color(
+                    att.common.color,
+                    att_layer,
+                    env.layer_states,
+                    ins_color,
+                    att_inherited,
+                    ins_layer_color,
+                );
+                sink.on_insert_attrib(&AttribVisit {
+                    doc: env.doc,
+                    insert_entity,
+                    insert: ins,
+                    attrib: att,
+                    world_mat: eff_mat,
+                    mat2d,
+                    effective_layer: att_layer,
+                    color: att_color,
+                    nonplot_in_source: att_nonplot,
+                    depth,
+                    space: env.space,
+                    block_path: &rt.block_path,
+                    insert_handle_path: &rt.insert_handle_path,
+                });
             }
-            let att_nonplot = if att_inherited {
-                ins_nonplot
-            } else {
-                ins_nonplot || !layer_is_plottable(env.layer_states, att_layer)
-            };
-            let (att_color, _) = resolve_entity_color(
-                att.common.color,
-                att_layer,
-                env.layer_states,
-                ins_color,
-                att_inherited,
-                ins_layer_color,
-            );
-            sink.on_insert_attrib(&AttribVisit {
-                doc: env.doc,
-                insert_entity,
-                insert: ins,
-                attrib: att,
-                world_mat: eff_mat,
-                mat2d,
-                effective_layer: att_layer,
-                color: att_color,
-                nonplot_in_source: att_nonplot,
-                depth,
-                space: env.space,
-                block_path: &rt.block_path,
-                insert_handle_path: &rt.insert_handle_path,
-            });
         }
     }
 }
@@ -2202,6 +2322,111 @@ mod tests {
         let p = cells[0].mat4.apply_xy(5.0, 3.0);
         assert!((p.0 - (-15.0)).abs() < 1e-9);
         assert!((p.1 - 23.0).abs() < 1e-9);
+    }
+
+    /// #1371: attached ATTRIBs get their own window envelope. A window on any cell's ATTRIB copy
+    /// still finds that cell and every cell either envelope places in it, while a far ATTRIB no
+    /// longer stretches one merged envelope over most of the grid, also below a mirrored parent.
+    #[test]
+    fn window_cells_bound_attached_attribs_in_their_own_envelope() {
+        let mut ins = Insert::new("GRID", Vector3::new(11.0, 23.0, 0.0));
+        ins.row_count = 10;
+        ins.column_count = 10;
+        ins.row_spacing = 20.0;
+        ins.column_spacing = 30.0;
+        ins.rotation = 0.3;
+        let base = Vector3::ZERO;
+        let content = [Vector3::new(-1.0, -1.0, 0.0), Vector3::new(1.0, 1.0, 0.0)];
+        let attrib = [Vector3::new(500.0, 0.0, 0.0), Vector3::new(507.0, 2.5, 0.0)];
+        let mut outer = Insert::new("OUTER", Vector3::new(-900.0, 700.0, 0.0));
+        outer.rotation = 1.0;
+        outer.set_x_scale(-1.25);
+        outer.set_y_scale(1.25);
+        let nested = Mat4::from_insert_cell(&outer, Vector3::ZERO, 0, 0, None);
+        let placed_box = |m: &Mat4, pts: &[Vector3]| {
+            let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in pts {
+                let (x, y) = m.apply_xy(p.x, p.y);
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
+            b
+        };
+        let hits = |b: [f64; 4], w: [f64; 4]| b[0] <= w[2] && b[2] >= w[0] && b[1] <= w[3] && b[3] >= w[1];
+        let mut with_base = content.to_vec();
+        with_base.push(base);
+        let merged_points: Vec<Vector3> = content.iter().chain(&attrib).copied().collect();
+        for parent in [Mat4::IDENTITY, nested] {
+            for (r, c) in [(9u16, 9u16), (4, 7), (0, 0)] {
+                let at = parent.mul(&Mat4::from_insert_cell(&ins, base, r, c, None));
+                let window = placed_box(&at, &attrib);
+                let got: Vec<(u16, u16)> = placed_window_cells_with_attribs(
+                    &ins, base, &content, &attrib, window, 1e12, parent,
+                )
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+                let label = format!("parent={:?} cell=({r},{c})", parent != Mat4::IDENTITY);
+                assert!(got.windows(2).all(|w| w[0] < w[1]), "{label}: row-major, no duplicates");
+                assert!(got.contains(&(r, c)), "{label}: the cell whose ATTRIB is in the window");
+                for row in 0..10u16 {
+                    for col in 0..10u16 {
+                        let m = parent.mul(&Mat4::from_insert_cell(&ins, base, row, col, None));
+                        if hits(placed_box(&m, &with_base), window) || hits(placed_box(&m, &attrib), window) {
+                            assert!(got.contains(&(row, col)), "{label}: lost ({row},{col})");
+                        }
+                    }
+                }
+                assert!(got.len() <= 16, "{label}: {} candidates", got.len());
+                let merged = placed_window_cells(&ins, base, &merged_points, window, 1e12, parent)
+                    .expect("planar grid");
+                if (r, c) != (9, 9) {
+                    assert!(got.len() < merged.len(), "{label}: {} vs merged {}", got.len(), merged.len());
+                }
+            }
+            // Joint envelope (#1371 instance rows): a window in the gap between cell (5, 5)'s
+            // content and its ATTRIB copy still finds that cell, and single-cell leaves keep the
+            // search exact below an identity parent (conservative below a placed one).
+            let mut joint_points = merged_points.clone();
+            joint_points.push(base);
+            let at = parent.mul(&Mat4::from_insert_cell(&ins, base, 5, 5, None));
+            let (gx, gy) = at.apply_xy(250.0, 0.5);
+            let gap = [gx - 0.5, gy - 0.5, gx + 0.5, gy + 0.5];
+            let joint: Vec<(u16, u16)> = placed_window_cells(&ins, base, &merged_points, gap, 1e12, parent)
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+            assert!(joint.contains(&(5, 5)), "gap window lost its cell: {joint:?}");
+            for row in 0..10u16 {
+                for col in 0..10u16 {
+                    let m = parent.mul(&Mat4::from_insert_cell(&ins, base, row, col, None));
+                    let b = placed_box(&m, &joint_points);
+                    if hits(b, gap) {
+                        assert!(joint.contains(&(row, col)), "joint search lost ({row},{col})");
+                    } else if parent == Mat4::IDENTITY {
+                        let grown = [b[0] - 1e-6, b[1] - 1e-6, b[2] + 1e-6, b[3] + 1e-6];
+                        if !hits(grown, gap) {
+                            assert!(!joint.contains(&(row, col)), "joint search kept ({row},{col})");
+                        }
+                    }
+                }
+            }
+            // No ATTRIBs: identical to the plain content-only search.
+            let window = [0.0, 0.0, 60.0, 60.0];
+            let plain: Vec<(u16, u16)> = placed_window_cells(&ins, base, &content, window, 1e12, parent)
+                .expect("planar grid")
+                .iter()
+                .map(|cell| (cell.row, cell.col))
+                .collect();
+            let none: Vec<(u16, u16)> =
+                placed_window_cells_with_attribs(&ins, base, &content, &[], window, 1e12, parent)
+                    .expect("planar grid")
+                    .iter()
+                    .map(|cell| (cell.row, cell.col))
+                    .collect();
+            assert_eq!(plain, none);
+        }
     }
 
     #[test]
@@ -3006,5 +3231,186 @@ mod tests {
         stack.clear();
         assert!(block_may_have_explicit_layer(&doc, "CYC_A", &mut cache, &mut stack));
         assert!(block_may_have_explicit_layer(&doc, "CYC_B", &mut cache, &mut stack));
+    }
+
+    /// #1371: a MINSERT shows its attached ATTRIBs in every cell, moved by the rotated but
+    /// unscaled row/column offset, in every emission mode and within the walker's cell caps.
+    #[test]
+    fn minsert_attribs_are_emitted_per_cell_at_the_rotated_unscaled_offset() {
+        let mut doc = CadDocument::new();
+        let mut br = acadrust::tables::BlockRecord::new("CELL");
+        let leaf = Line::from_coords(0.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        br.entity_handles.push(doc.add_entity(EntityType::Line(leaf)).expect("leaf"));
+        doc.block_records.add(br).expect("add CELL");
+        let mut ins = Insert::new("CELL", Vector3::new(100.0, 50.0, 0.0));
+        ins.row_count = 2;
+        ins.column_count = 3;
+        ins.row_spacing = 20.0;
+        ins.column_spacing = 30.0;
+        ins.rotation = std::f64::consts::FRAC_PI_2;
+        ins.set_x_scale(2.0);
+        ins.set_y_scale(2.0);
+        let mut att = acadrust::entities::AttributeEntity::new("NO".to_string(), "L-01".to_string());
+        att.insertion_point = Vector3::new(105.0, 50.0, 0.0);
+        ins.attributes.push(att);
+        let mut hidden = acadrust::entities::AttributeEntity::new("H".to_string(), "HIDE".to_string());
+        hidden.flags.invisible = true;
+        ins.attributes.push(hidden);
+        let mut single = Insert::new("CELL", Vector3::new(0.0, 0.0, 0.0));
+        let mut lone = acadrust::entities::AttributeEntity::new("NO".to_string(), "S-01".to_string());
+        lone.insertion_point = Vector3::new(7.0, 8.0, 0.0);
+        single.attributes.push(lone);
+        let h_grid = doc.add_entity(EntityType::Insert(ins)).expect("minsert");
+        let h_single = doc.add_entity(EntityType::Insert(single)).expect("single insert");
+        let ls = build_layer_states(&doc);
+
+        struct AttSink {
+            skip_children: bool,
+            shown: Vec<(String, f64, f64, String)>,
+            mats: Vec<Mat4>,
+            hidden: usize,
+            culled: usize,
+        }
+        impl<'a> SceneSink<'a> for AttSink {
+            fn on_insert_enter(&mut self, _v: &InsertVisit<'a, '_>) -> WalkControl {
+                if self.skip_children {
+                    WalkControl::SkipChildren
+                } else {
+                    WalkControl::Continue
+                }
+            }
+            fn on_insert_attrib(&mut self, v: &AttribVisit<'a, '_>) {
+                let p = v.attrib.insertion_point;
+                let (x, y) = v.world_mat.apply_xy(p.x, p.y);
+                let cell = v.insert_handle_path.last().cloned().unwrap_or_default();
+                self.shown.push((v.attrib.value.clone(), x, y, cell));
+                self.mats.push(v.world_mat);
+            }
+            fn on_insert_attrib_skip(
+                &mut self,
+                _a: &'a acadrust::entities::AttributeEntity,
+                _depth: usize,
+                _space: &str,
+                reason: WalkSkipReason,
+            ) {
+                match reason {
+                    WalkSkipReason::AttributeHidden => self.hidden += 1,
+                    WalkSkipReason::SpatialCulled => self.culled += 1,
+                    other => panic!("unexpected ATTRIB skip {other:?}"),
+                }
+            }
+            fn on_entity(&mut self, _v: &EntityVisit<'a, '_>) -> WalkControl {
+                WalkControl::Continue
+            }
+        }
+        // Each cell's copy is pruned on its own by `should_visit_insert_attribs`.
+        struct CullBelowX(f64, Vec<Mat4>);
+        impl<'a> WalkHooks<'a> for CullBelowX {
+            fn should_visit_insert_attribs(
+                &mut self,
+                _doc: &'a CadDocument,
+                _ins: &'a Insert,
+                cell_mat: &Mat4,
+                _depth: usize,
+                _space: &str,
+            ) -> bool {
+                self.1.push(*cell_mat);
+                cell_mat.apply_xy(105.0, 50.0).0 >= self.0
+            }
+        }
+        let run_with = |opts: WalkOptions, skip_children: bool, h: acadrust::Handle, cull: Option<&mut CullBelowX>| {
+            let ents = [doc.get_entity(h).expect("insert entity")];
+            let mut sink =
+                AttSink { skip_children, shown: Vec::new(), mats: Vec::new(), hidden: 0, culled: 0 };
+            let mut walker = SceneWalker::new(opts);
+            let mut default_hooks = DefaultWalkHooks;
+            let hooks: &mut dyn WalkHooks<'_> = match cull {
+                Some(c) => c,
+                None => &mut default_hooks,
+            };
+            walker.walk_entities(
+                &doc,
+                acadrust::Handle::NULL,
+                &ents,
+                &ls,
+                Mat4::IDENTITY,
+                "Model",
+                hooks,
+                &mut sink,
+            );
+            sink
+        };
+        let run = |opts: WalkOptions, skip_children: bool, h: acadrust::Handle| run_with(opts, skip_children, h, None);
+        // R_z(90 deg) * (30 c, 20 r) = (-20 r, 30 c); the X/Y scale of 2 must not stretch it.
+        let mut expected: Vec<(f64, f64)> = (0..2u16)
+            .flat_map(|r| (0..3u16).map(move |c| (105.0 - 20.0 * f64::from(r), 50.0 + 30.0 * f64::from(c))))
+            .collect();
+        expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let modes = [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, true),
+        ];
+        for (after, on_skip, skip_children) in modes {
+            let opts = WalkOptions {
+                attribs_after_children: after,
+                emit_attribs_on_skip_children: on_skip,
+                ..WalkOptions::default()
+            };
+            let sink = run(opts, skip_children, h_grid);
+            let label = format!("after={after} skip_children={skip_children}");
+            assert_eq!(sink.shown.len(), 6, "{label}: one ATTRIB per cell");
+            assert_eq!(sink.hidden, 6, "{label}: hidden ATTRIB skipped in every cell");
+            let mut got: Vec<(f64, f64)> = sink.shown.iter().map(|s| (s.1, s.2)).collect();
+            got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for (g, e) in got.iter().zip(&expected) {
+                assert!((g.0 - e.0).abs() < 1e-9 && (g.1 - e.1).abs() < 1e-9, "{label}: {g:?} != {e:?}");
+            }
+            assert!(sink.shown.iter().all(|s| s.0 == "L-01"));
+            assert_eq!(sink.mats[0], Mat4::IDENTITY, "{label}: cell (0, 0) keeps the parent matrix");
+            if after && !skip_children {
+                let cells: HashSet<&str> = sink.shown.iter().map(|s| s.3.as_str()).collect();
+                assert_eq!(cells.len(), 6, "{label}: each ATTRIB carries its own cell path");
+                assert!(cells.contains(format!("{:X}[1,2]", h_grid.value()).as_str()));
+            }
+        }
+        // Cell caps bound the ATTRIBs exactly like the block children.
+        for after in [false, true] {
+            let capped = run(
+                WalkOptions { attribs_after_children: after, max_minsert_cells: 1, ..WalkOptions::default() },
+                false,
+                h_grid,
+            );
+            assert_eq!(capped.shown.len(), 1, "after={after}: capped grid shows one cell");
+            assert!((capped.shown[0].1 - 105.0).abs() < 1e-12 && (capped.shown[0].2 - 50.0).abs() < 1e-12);
+        }
+        // A plain INSERT still emits its ATTRIBs exactly once, in the unchanged parent frame.
+        for after in [false, true] {
+            let one = run(WalkOptions { attribs_after_children: after, ..WalkOptions::default() }, false, h_single);
+            assert_eq!(one.shown.len(), 1);
+            assert_eq!((one.shown[0].1, one.shown[0].2), (7.0, 8.0));
+            assert_eq!(one.mats, vec![Mat4::IDENTITY]);
+        }
+        // In every mode row 1 (x = 85) is culled, row 0 (x = 105) stays, and hidden ATTRIBs
+        // stay `AttributeHidden`.
+        for (after, on_skip, skip_children) in modes {
+            let opts = WalkOptions {
+                attribs_after_children: after,
+                emit_attribs_on_skip_children: on_skip,
+                ..WalkOptions::default()
+            };
+            let mut hooks = CullBelowX(100.0, Vec::new());
+            let sink = run_with(opts, skip_children, h_grid, Some(&mut hooks));
+            let label = format!("cull after={after} skip_children={skip_children}");
+            assert_eq!(hooks.1.len(), 6, "{label}: asked once per cell");
+            assert_eq!(sink.shown.len(), 3, "{label}: only row 0 survives");
+            assert!(sink.shown.iter().all(|s| (s.1 - 105.0).abs() < 1e-9), "{label}: {:?}", sink.shown);
+            assert_eq!(sink.culled, 3, "{label}: row 1 copies reported SpatialCulled");
+            assert_eq!(sink.hidden, 6, "{label}: hidden ATTRIB never reported as culled");
+        }
+        let mut keep_all = CullBelowX(f64::NEG_INFINITY, Vec::new());
+        let all = run_with(WalkOptions::default(), false, h_grid, Some(&mut keep_all));
+        assert_eq!((all.shown.len(), all.culled), (6, 0), "a hook that keeps every cell prunes nothing");
     }
 }

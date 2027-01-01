@@ -1035,6 +1035,8 @@ pub struct ClosedLoopsResult {
     pub total_net_area_lower_bound: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_gross_area_lower_bound: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_area_scope: Option<String>,
     #[serde(default)]
     pub hatch_area: f64,
     #[allow(dead_code)]

@@ -920,24 +920,31 @@ impl<'a> cad_kernel::expander::WalkHooks<'a> for SceneIrWalkHooks<'a, '_> {
             dim_samples: Vec::new(),
             hatch_overlay: None,
         };
-        let points = if parent_mat == Mat4::IDENTITY {
-            probe_ctx.grid_points(ins, br)
+        // `grid_points` refuses INSERTs with attached ATTRIBs, so it never has any to bound.
+        let (points, attrib_points) = if parent_mat == Mat4::IDENTITY {
+            probe_ctx.grid_points(ins, br).map(|points| (points, Vec::new()))
         } else {
             None
         }
         .or_else(|| array_bounds::points(&probe_ctx, ins, br, parent_mat))?;
         let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
-        let mut cells = cad_kernel::expander::placed_window_cells(
+        // An instance row is bounded by its cell content and that cell's ATTRIB copy together,
+        // so an instance window must test their joint envelope: a window between the two parts
+        // still hits the row (#1371). Entity rows bound each part on its own.
+        let (points, attrib_points): (Vec<_>, Vec<_>) = if window.instances {
+            (points.into_iter().chain(attrib_points).collect(), Vec::new())
+        } else {
+            (points, attrib_points)
+        };
+        let cells = cad_kernel::expander::placed_window_cells_with_attribs(
             ins,
             base_pt,
             &points,
+            &attrib_points,
             bounds,
             crate::MAX_SAFE_COORD,
             parent_mat,
         )?;
-        if !ins.attributes.is_empty() && cells.first().is_none_or(|c| (c.row, c.col) != (0, 0)) {
-            cells.insert(0, cad_kernel::InsertCellSe3::new(ins, base_pt, None, 0, 0));
-        }
         if (cells.len() as u64) < total {
             window.pruned.set(true);
             crate::cad_trace!(

@@ -395,24 +395,33 @@ fn inject_iso32000_page_viewports(
         for view in whole.iter().chain(&info.detail_measures) {
             let mm_per_pt = view.mm_per_pt;
             let paper_ratio = mm_per_pt / crate::pdf_ingest::PT_TO_MM;
-            let nf_linear = dictionary! {
+            // ISO 32000-1/2 §12.9 Table 262: /X converts default user space (pt) -> mm;
+            // /D converts from /X[0]'s unit (already mm) and /A from /X[0]'s unit squared
+            // (already sq mm), so both carry identity factor C = 1.
+            let nf_x = dictionary! {
                 "Type" => "NumberFormat",
                 "U" => text_string("mm"),
                 "C" => Object::from(mm_per_pt),
                 "D" => 100_000_i64,
             };
+            let nf_dist = dictionary! {
+                "Type" => "NumberFormat",
+                "U" => text_string("mm"),
+                "C" => Object::from(1.0_f64),
+                "D" => 100_000_i64,
+            };
             let nf_area = dictionary! {
                 "Type" => "NumberFormat",
                 "U" => text_string("sq mm"),
-                "C" => Object::from(mm_per_pt * mm_per_pt),
+                "C" => Object::from(1.0_f64),
                 "D" => 100_000_i64,
             };
             let measure_id = pdf.add_object(dictionary! {
                 "Type" => "Measure",
                 "Subtype" => "RL",
                 "R" => text_string(&format!("1 mm = {paper_ratio:.6} mm")),
-                "X" => vec![Object::Dictionary(nf_linear.clone())],
-                "D" => vec![Object::Dictionary(nf_linear)],
+                "X" => vec![Object::Dictionary(nf_x)],
+                "D" => vec![Object::Dictionary(nf_dist)],
                 "A" => vec![Object::Dictionary(nf_area)],
             });
             vp_entries.push(Object::Dictionary(dictionary! {

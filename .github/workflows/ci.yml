@@ -155,6 +155,10 @@ jobs:
               - 'rust/crates/cad-web/**'
               - 'rust/cadpeek_rs/src/web_host.rs'
               - 'rust/cadpeek_rs/src/web_binary_panels.rs'
+              # web/ 下脚本与测试读取的仓库内外部输入（tests/test_ci_path_filters.py 从源码推导并逐项核对）：
+              # server/apiSurface.test.ts 读登记表；server/documents/store.ts、server/cli.smoke.ts 读示例图纸。
+              - 'docs/api_surface.json'
+              - 'tests/fixtures/public_dwgs/**'
               - '.github/workflows/ci.yml'
 
   rust-tests:
@@ -690,10 +694,16 @@ jobs:
           fi
 
   web:
-    name: Web UI Lint, Tests & Build
+    name: Web UI Lint, Tests & Build (Node ${{ matrix.node }})
     needs: [changes]
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    # One lane per range in web/package.json engines.node (^22.22.2 || ^24.15.0 || >=26.0.0): the two
+    # pinned floors and the newest 26. web/server/nodeEngines.test.ts keeps this list in step with engines.
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.22.2", "24.15.0", "26"]
     defaults:
       run:
         working-directory: web
@@ -701,7 +711,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
@@ -712,10 +722,15 @@ jobs:
         run: python3 ../scripts/ci/pack_web_ui.py --check
 
   web-cli:
-    name: Web UI Smoke Test (real CLI)
+    name: Web UI Smoke Test (real CLI, Node ${{ matrix.node }})
     needs: [changes, rust-cli-ci]
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
+    # Same Node.js lanes as the `web` job.
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.22.2", "24.15.0", "26"]
     defaults:
       run:
         working-directory: web
@@ -723,7 +738,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: ${{ matrix.node }}
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Download Linux CI CLI artifact

@@ -66,3 +66,36 @@ fn encodes_rfc5987_filenames_safely() {
     assert!(!encoded.contains('"'));
     assert!(encoded.ends_with(".dwg"));
 }
+
+/// Trace spans keep the error body's own code, and only a stable code (never free text that
+/// could carry request data) reaches the journal.
+#[test]
+fn trace_reads_the_stable_error_code_from_the_body() {
+    use crate::backend::WebError;
+    let code = |resp: &HttpResponse| super::response_error_code(resp);
+    for (err, expected) in [
+        (WebError::not_found("gone"), "NOT_FOUND"),
+        (WebError::internal("boom"), "SERVER_ERROR"),
+        (WebError::service_unavailable("ASSISTANT_UNAVAILABLE", "x"), "ASSISTANT_UNAVAILABLE"),
+    ] {
+        assert_eq!(code(&HttpResponse::error(&err, false)).as_deref(), Some(expected));
+    }
+    let raw = |status: u16, body: &[u8]| HttpResponse {
+        status,
+        headers: Vec::new(),
+        body: body.to_vec().into(),
+        close_connection: false,
+    };
+    let legacy = raw(500, br#"{"error_code":"RUNTIME_ERROR"}"#);
+    assert_eq!(code(&legacy).as_deref(), Some("RUNTIME_ERROR"));
+    for body in [
+        &b"plain text"[..],
+        br#"{"message":"no code"}"#,
+        br#"{"code":""}"#,
+        br#"{"code":7}"#,
+        br#"{"code":"/api/docs/private-id"}"#,
+        br#"{"code":"not found"}"#,
+    ] {
+        assert_eq!(code(&raw(500, body)), None, "{}", String::from_utf8_lossy(body));
+    }
+}
