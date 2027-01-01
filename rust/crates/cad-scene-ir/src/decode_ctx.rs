@@ -532,6 +532,17 @@ fn decode_text_codes(
     (crate::strip_control_chars_c0_c1(after_esc), undecodable)
 }
 
+/// Visible content of a decoded single-line `TEXT` value, or `None` when it draws nothing.
+///
+/// Whitespace decides only whether the entity is empty. Leading spaces, ASCII or the
+/// full-width `U+3000` of a CJK paragraph indent, advance the pen before the first glyph,
+/// so they stay in the reported text, its width and its anchoring. Only trailing
+/// whitespace is dropped, as on the DIMENSION text path.
+pub fn single_line_visible_text(decoded: &str) -> Option<&str> {
+    let visible = decoded.trim_end();
+    (!visible.is_empty()).then_some(visible)
+}
+
 /// Deterministic single-pass MTEXT pre-adapter delegated to `cad_kernel::mtext`.
 #[allow(dead_code)]
 pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding) -> String {
@@ -627,5 +638,24 @@ mod host_text_syntax_tests {
         let mut att = AttributeEntity::new("FILE".into(), "####".into());
         att.common.xdictionary_handle = Some(path_xd);
         assert_eq!(c.extract_attrib_text(&doc, &att, ""), PATH);
+    }
+}
+#[cfg(test)]
+mod single_line_visible_text_tests {
+    use super::single_line_visible_text;
+
+    #[test]
+    fn keeps_leading_indent_and_drops_only_trailing_whitespace() {
+        assert_eq!(single_line_visible_text("\u{3000}\u{3000}1.标高"), Some("\u{3000}\u{3000}1.标高"));
+        assert_eq!(single_line_visible_text("    C30"), Some("    C30"));
+        assert_eq!(single_line_visible_text("\tA  B \u{3000}\t"), Some("\tA  B"));
+        assert_eq!(single_line_visible_text("A"), Some("A"));
+    }
+
+    #[test]
+    fn whitespace_only_text_draws_nothing() {
+        for blank in ["", " ", "\u{3000}", " \u{3000}\t "] {
+            assert_eq!(single_line_visible_text(blank), None, "{blank:?}");
+        }
     }
 }
