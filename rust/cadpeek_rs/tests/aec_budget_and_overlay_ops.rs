@@ -295,6 +295,56 @@ fn door_window_sees_wide_opening_beyond_the_old_prefix() {
 }
 
 #[test]
+fn rotated_exterior_columns_preserve_overlay_budget_for_the_straddling_column() {
+    for offset in [0., 1e9] {
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        // Rotate 45 degrees and scale by sqrt(2), keeping every coordinate exact.
+        let p = |x: f64, y: f64| (offset + x - y, offset + x + y);
+        for d in [0., 140.] {
+            add_poly(
+                &mut doc,
+                &[p(-d, -d), p(30000. + d, -d), p(30000. + d, 6000. + d), p(-d, 6000. + d)],
+                true,
+                "WALL",
+            );
+        }
+        let column = |doc: &mut CadDocument, x: f64, y: f64| {
+            let mut ring = [
+                p(x - 200., y - 200.), p(x + 200., y - 200.),
+                p(x + 200., y + 200.), p(x - 200., y + 200.),
+            ];
+            if offset != 0. {
+                ring.reverse();
+            }
+            add_poly(doc, &ring, true, "S-COLUMN");
+        };
+        let measure = |doc: &CadDocument| {
+            let budget = AecRoomsBudget { max_overlay_work: 120, ..Default::default() };
+            extract_virtual_rooms_from_doc_with_budget(doc, "oblique.dxf", "Model", false, budget)
+                .unwrap()
+        };
+        // Half this column is inside. Try both an exterior and an interior first corner.
+        column(&mut doc, 25000., 0.);
+        let control = measure(&doc);
+        assert!(!control.degradation.degraded, "{:?}", control.degradation);
+        assert_eq!(control.virtual_rooms.len(), 1);
+        assert_eq!(control.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(control.virtual_rooms[0].area_cad, 359840000.);
+        // These columns all clear both wall lines, but their axis-aligned boxes
+        // cross the inner wall. Charging an overlay for each exhausts the budget.
+        for i in 0..32 {
+            column(&mut doc, 1000. + 650. * f64::from(i), -360.);
+        }
+        let crowded = measure(&doc);
+        assert!(!crowded.degradation.degraded, "{:?}", crowded.degradation);
+        assert_eq!(crowded.virtual_rooms.len(), 1);
+        assert_eq!(crowded.virtual_rooms[0].subtracted_islands, 1);
+        assert_eq!(crowded.virtual_rooms[0].area_cad, control.virtual_rooms[0].area_cad);
+    }
+}
+
+#[test]
 fn closed_islands_do_not_exhaust_the_linework_budget() {
     let mut doc = concentric_columns(&[(500., 500.)]);
     let corners = [[900., 0.], [1100., 0.], [1100., 200.], [900., 200.]];
