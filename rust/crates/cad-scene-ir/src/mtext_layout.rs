@@ -4,6 +4,10 @@
 //! machine, so the same call gives the same lines and the same box for every font. The font
 //! only places the runs along a line. A caller that knows the width of linked columns must
 //! pass it for the bounds too.
+//!
+//! The one exception is a character the style's SHX fonts draw. The backends stroke it with
+//! its SHX advance, as AutoCAD does, so that advance places it, breaks its line and bounds it.
+//! Bounds and drawing pass the same fonts and get the same lines.
 use acadrust::entities::mtext::DrawingDirection;
 use acadrust::entities::mtext_format::{
     MTextColor, MTextDocument, MTextLineAlignment, MTextLineSpacing, MTextParagraph,
@@ -13,6 +17,7 @@ use acadrust::entities::{EntityType, LineSpacingStyle, MText};
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::{CadDocument, Color};
+use crate::shx_font::{ShxFontRegistry, ShxTextFonts};
 use cad_kernel::{cad_char_em_advance, clamp_mtext_line_spacing_factor, is_cjk_break_char};
 use std::collections::HashMap;
 
@@ -122,7 +127,8 @@ pub struct Layout<'a> {
     pub incomplete: bool,
     /// Box of the visible text relative to the insertion point, before rotation, as
     /// `[left, bottom, right, top]`. Descenders are left out and blank lines count for the
-    /// height. `None` when there is nothing to see. It does not use the font.
+    /// height. `None` when there is nothing to see. It uses no TrueType font, only the
+    /// style's SHX fonts for the characters they stroke.
     pub extent: Option<[f64; 4]>,
 }
 
@@ -140,25 +146,68 @@ impl std::ops::AddAssign for Advance {
     }
 }
 
+/// The SHX fonts an MTEXT style names, in the registry its backends stroke them from.
+#[derive(Clone, Copy)]
+pub struct StyleShx<'a> {
+    pub registry: &'a ShxFontRegistry,
+    /// The style's primary font. A span's own font (`\f`) takes its place, as when drawn.
+    pub primary: &'a str,
+    pub big_font: &'a str,
+}
+
 pub struct LayoutOpts<'a> {
     /// Advance in em of a character in the drawn font. `None` places by the line metric.
     pub font_advance: Option<&'a dyn Fn(char) -> f64>,
     pub linked_column_width: Option<f64>,
+    /// The style's SHX fonts. `None` when the caller has none to stroke with.
+    pub shx: Option<StyleShx<'a>>,
 }
 
-impl LayoutOpts<'_> {
+impl<'a> LayoutOpts<'a> {
     fn char_advance(&self, text: &str, i: usize, ch: char) -> Advance {
         let metric = char_advance_em(text, i, cad_char_em_advance(ch));
         let pen = self.font_advance.map_or(metric, |f| char_advance_em(text, i, f(ch)));
         Advance { pen, metric }
     }
 
-    fn text_advance(&self, text: &str, scale: f64) -> Advance {
-        let mut sum = Advance::default();
-        for (i, ch) in text.char_indices() {
-            sum += self.char_advance(text, i, ch);
+    /// Advance of `ch` at `height` and `width`, both as stroked from `shx` when it draws the
+    /// character, else on the pen of the drawn font next to the line metric.
+    fn sized_char_advance(
+        &self,
+        shx: Option<ShxTextFonts<'a>>,
+        (text, i, ch): (&str, usize, char),
+        (height, width): (f64, f64),
+    ) -> Advance {
+        if let Some(step) = shx.and_then(|fonts| fonts.char_advance(ch, height, width)) {
+            return Advance { pen: step, metric: step };
         }
-        Advance { pen: sum.pen * scale, metric: sum.metric * scale }
+        let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
+        let em = self.char_advance(text, i, ch);
+        Advance { pen: em.pen * scale, metric: em.metric * scale }
+    }
+
+    fn text_advance(&self, shx: Option<ShxTextFonts<'a>>, text: &str, height: f64, width: f64) -> Advance {
+        let (mut em, mut stroked) = (Advance::default(), 0.0);
+        for (i, ch) in text.char_indices() {
+            match shx.and_then(|fonts| fonts.char_advance(ch, height, width)) {
+                Some(step) => stroked += step,
+                None => em += self.char_advance(text, i, ch),
+            }
+        }
+        let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
+        Advance { pen: em.pen * scale + stroked, metric: em.metric * scale + stroked }
+    }
+
+    /// The SHX fonts a span is drawn with, `None` when none of them is loaded.
+    fn span_shx(&self, properties: &SpanProperties) -> Option<ShxTextFonts<'a>> {
+        let shx = self.shx?;
+        let primary = properties
+            .font
+            .as_ref()
+            .map(|f| f.name.as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(shx.primary);
+        shx.registry.text_fonts((primary, shx.big_font))
     }
 }
 
@@ -291,16 +340,15 @@ fn flatten_paragraph_units<'a>(params: &LayoutParams<'_>, para: &'a MTextParagra
             .width_factor
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(params.base_width);
-        let scale = height * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
         if let Some(ref st) = span.stacking {
             units.push(ParaUnit::Stack { st, height, width, properties });
             continue;
         }
+        let shx = params.opts.span_shx(properties);
         // Measured as it is drawn, so that neighbouring spaces get the same advance there.
         let drawn: String = span.text.chars().map(glyph).collect();
         for (ch, (i, drawn_ch)) in span.text.chars().zip(drawn.char_indices()) {
-            let em = params.opts.char_advance(&drawn, i, drawn_ch);
-            let advance = Advance { pen: em.pen * scale, metric: em.metric * scale };
+            let advance = params.opts.sized_char_advance(shx, (&drawn, i, drawn_ch), (height, width));
             units.push(ParaUnit::Char { ch, advance, height, width, span_idx, properties });
         }
     }
@@ -575,9 +623,10 @@ impl<'a> LineState<'a, '_> {
             return true;
         }
         let sub_h = height * STACK_TEXT_SCALE;
-        let sub_scale = sub_h * EM_PER_HEIGHT * f64::from(horizontal_scale(width));
-        let num = if has_num { params.opts.text_advance(&num_drawn, sub_scale) } else { Advance::default() };
-        let den = if has_den { params.opts.text_advance(&den_drawn, sub_scale) } else { Advance::default() };
+        let shx = params.opts.span_shx(properties);
+        let advance_of = |text: &str| params.opts.text_advance(shx, text, sub_h, width);
+        let num = if has_num { advance_of(&num_drawn) } else { Advance::default() };
+        let den = if has_den { advance_of(&den_drawn) } else { Advance::default() };
         let geom = stack_geometry(st.stacking_type, height, width, num, den);
         let x_base = if params.vertical { cur.column } else { self.pos.pen };
         let y_base = if params.vertical { -cur.down - height } else { 0.0 };
@@ -804,7 +853,7 @@ mod tests {
         let doc = DocDecodeCtx::default_western().decode_mtext_spans(&m.value, "");
         let advance = |_| font_em.unwrap_or_default();
         let font_advance = font_em.is_some().then_some(&advance as &dyn Fn(char) -> f64);
-        let opts = LayoutOpts { font_advance, linked_column_width: None };
+        let opts = LayoutOpts { font_advance, linked_column_width: None, shx: None };
         let out = layout_mtext(m, &doc, m.height, 1.0, opts);
         let mut rows: Vec<((f64, f64), String)> = Vec::new();
         for run in &out.runs {
@@ -814,6 +863,121 @@ mod tests {
             }
         }
         (rows.into_iter().map(|(_, text)| text).collect(), out.extent.expect("visible text"))
+    }
+
+    /// Text font whose glyphs advance 0.9 of the height and whose space advances 0.6: wider
+    /// than the line metric, like `romans.shx` or `simplex.shx`.
+    fn wide_shx_registry() -> ShxFontRegistry {
+        let space: &[u8] = &[0x00, 0x02, 0x60, 0x00];
+        let bar: &[u8] = &[0x00, 0x01, 0x80, 0x02, 0x10, 0x00];
+        let shapes: Vec<(u16, &[u8])> =
+            std::iter::once((0x20, space)).chain((0x21..0x7F).map(|code| (code, bar))).collect();
+        let info = b"WIDE\x00\x0a\x02\x00\x00";
+        let mut buf = b"AutoCAD-86 shapes 1.1\r\n\x1a".to_vec();
+        for v in [0u16, 255, shapes.len() as u16 + 1, 0, info.len() as u16] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for (code, raw) in &shapes {
+            buf.extend_from_slice(&code.to_le_bytes());
+            buf.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+        }
+        buf.extend_from_slice(info);
+        for (_, raw) in &shapes {
+            buf.extend_from_slice(raw);
+        }
+        let mut reg = ShxFontRegistry::default();
+        reg.register_font(crate::shx_font::ShxFont::parse("wide.shx", &buf).expect("wide font"));
+        reg
+    }
+
+    /// Width of ASCII text stroked with the wide font at `height`.
+    fn wide_width(text: &str, height: f64) -> f64 {
+        text.chars().map(|ch| (if ch == ' ' { 0.6 } else { 0.9 }) * height).sum()
+    }
+
+    /// Runs as `(x, y, text)` and the box, laid out with `shx` as the style's SHX fonts.
+    fn shx_runs(m: &MText, shx: Option<StyleShx<'_>>) -> (Vec<(f64, f64, String)>, [f64; 4]) {
+        let doc = DocDecodeCtx::default_western().decode_mtext_spans(&m.value, "");
+        let opts = LayoutOpts { font_advance: None, linked_column_width: None, shx };
+        let out = layout_mtext(m, &doc, m.height, 1.0, opts);
+        let runs = out.runs.iter().map(|run| (run.x, run.y, run.text.clone())).collect();
+        (runs, out.extent.expect("visible text"))
+    }
+
+    /// Each line's text as it is stroked: the runs that share a baseline, in order.
+    fn shx_lines(runs: &[(f64, f64, String)]) -> Vec<String> {
+        let mut rows: Vec<(f64, String)> = Vec::new();
+        for (_, y, text) in runs {
+            match rows.last_mut() {
+                Some((row_y, row)) if row_y == y => row.push_str(text),
+                _ => rows.push((*y, text.clone())),
+            }
+        }
+        rows.into_iter().map(|(_, text)| text.trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn shx_text_wraps_places_and_bounds_by_the_advances_it_is_stroked_with() {
+        let reg = wide_shx_registry();
+        let shx = StyleShx { registry: &reg, primary: "wide.shx", big_font: "" };
+        let m = mtext(
+            r"FOUNDATION {\C1;VENTILATION} EQUAL TO 300 SQ MM OF NET OPENING FOR EACH {\C3;45700 SQ MM} OF UNDER FLOOR AREA. ALL FOUNDATION TO COMPLY.",
+            5.0,
+            100.0,
+        );
+        let (runs, [left, _, right, _]) = shx_runs(&m, Some(shx));
+        let lines = shx_lines(&runs);
+        assert!(lines.len() > 1, "{lines:?}");
+        let widest = lines.iter().map(|line| wide_width(line, m.height)).fold(0.0, f64::max);
+        assert!(widest <= m.rectangle_width + 1e-9, "a stroked line leaves its box: {widest} {lines:?}");
+        assert_eq!(left, 0.0);
+        assert!((right - widest).abs() < 1e-9, "the box is the stroked ink: {right} vs {widest}");
+        // Every run starts where the strokes of the run before it on its line end.
+        for pair in runs.windows(2).filter(|pair| pair[0].1 == pair[1].1) {
+            let end = pair[0].0 + wide_width(&pair[0].2, m.height);
+            assert!((pair[1].0 - end).abs() < 1e-9, "{pair:?}");
+        }
+        assert!(runs.windows(2).any(|pair| pair[0].1 == pair[1].1), "colour spans split lines into runs");
+
+        // The line metric alone breaks later than the SHX strokes need: drawn with them,
+        // those lines would leave the box.
+        let (metric_runs, _) = shx_runs(&m, None);
+        let metric_widest =
+            shx_lines(&metric_runs).iter().map(|line| wide_width(line, m.height)).fold(0.0, f64::max);
+        assert!(metric_widest > m.rectangle_width, "{metric_widest}");
+    }
+
+    #[test]
+    fn shx_fonts_or_glyphs_that_are_not_loaded_keep_the_line_metric() {
+        let reg = wide_shx_registry();
+        let cases = [
+            ("AAAA BBBB CCCC DDDD", "missing.shx", ""),
+            ("AAAA BBBB CCCC DDDD", "", ""),
+            ("\u{4E2D}\u{6587}\u{6D4B}\u{8BD5}\u{6587}", "wide.shx", ""),
+        ];
+        for (value, primary, big_font) in cases {
+            let m = mtext(value, 10.0, 60.0);
+            let shx = StyleShx { registry: &reg, primary, big_font };
+            assert_eq!(shx_runs(&m, Some(shx)), shx_runs(&m, None), "{value} with {primary:?}");
+        }
+        // The big font alone strokes ASCII too, as the backends draw it.
+        let m = mtext("AAAA", 10.0, 0.0);
+        let big_only = StyleShx { registry: &reg, primary: "missing.shx", big_font: "wide.shx" };
+        assert!((shx_runs(&m, Some(big_only)).1[2] - wide_width("AAAA", 10.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_shx_word_wider_than_the_box_stays_whole_and_stacks_use_shx_advances() {
+        let reg = wide_shx_registry();
+        let shx = StyleShx { registry: &reg, primary: "wide.shx", big_font: "" };
+        let word = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let (runs, [_, _, right, _]) = shx_runs(&mtext(&format!("{word} AB"), 5.0, 50.0), Some(shx));
+        assert_eq!(shx_lines(&runs), [word, "AB"]);
+        assert!((right - wide_width(word, 5.0)).abs() < 1e-9 && right > 50.0);
+        // "12" then a fraction slot as wide as its wider half, both stroked at 0.65 height.
+        let (_, [_, _, right, _]) = shx_runs(&mtext(r"12\S1/22;", 10.0, 0.0), Some(shx));
+        let expected = wide_width("12", 10.0) + wide_width("22", 10.0 * STACK_TEXT_SCALE);
+        assert!((right - expected).abs() < 1e-9, "{right} vs {expected}");
     }
 
     fn single_line_height(m: &MText, count: usize) -> f64 {
@@ -908,7 +1072,7 @@ mod tests {
         let layout_of = |value: &str| {
             let m = mtext(value, 10.0, 0.0);
             let doc = DocDecodeCtx::default_western().decode_mtext_spans(value, "");
-            let opts = LayoutOpts { font_advance: None, linked_column_width: None };
+            let opts = LayoutOpts { font_advance: None, linked_column_width: None, shx: None };
             let out = layout_mtext(&m, &doc, m.height, 1.0, opts);
             (out.runs.iter().map(|run| (run.text.clone(), run.x)).collect::<Vec<_>>(), out.extent)
         };
@@ -931,7 +1095,7 @@ mod tests {
         m.drawing_direction = DrawingDirection::TopToBottom;
         m.attachment_point = AttachmentPoint::TopRight;
         let doc = DocDecodeCtx::default_western().decode_mtext_spans(&m.value, "");
-        let opts = LayoutOpts { font_advance: Some(&|_| 0.9), linked_column_width: None };
+        let opts = LayoutOpts { font_advance: Some(&|_| 0.9), linked_column_width: None, shx: None };
         let out = layout_mtext(&m, &doc, m.height, 1.0, opts);
         assert!((out.runs[0].x + 0.9 * 10.0 * EM_PER_HEIGHT).abs() < 1e-5);
         assert_eq!(out.extent.map(|e| e[2]), Some(0.0));
@@ -978,7 +1142,7 @@ mod tests {
         ));
         let advance = move |_: char| font_em.unwrap_or_default();
         let font_advance = font_em.is_some().then_some(&advance as &dyn Fn(char) -> f64);
-        let opts = LayoutOpts { font_advance, linked_column_width: None };
+        let opts = LayoutOpts { font_advance, linked_column_width: None, shx: None };
         let out = layout_mtext(m, doc, m.height, 1.0, opts);
         (doc.clone(), out)
     }
@@ -1018,8 +1182,8 @@ mod tests {
         assert!(num.x < den.x && num.y > den.y, "numerator must be upper-left of denominator");
         let mid_x = 0.5 * (bar.start[0] + bar.end[0]);
         let mid_y = 0.5 * (bar.start[1] + bar.end[1]);
-        let num_w = LayoutOpts { font_advance: None, linked_column_width: None }
-            .text_advance(&num.text, num.height * EM_PER_HEIGHT)
+        let num_w = LayoutOpts { font_advance: None, linked_column_width: None, shx: None }
+            .text_advance(None, &num.text, num.height, 1.0)
             .pen;
         assert!(num.x + num_w < mid_x, "numerator must stay left of slash midpoint");
         assert!(den.x > mid_x, "denominator must stay right of slash midpoint");
