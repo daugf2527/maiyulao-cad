@@ -3,17 +3,22 @@
 use super::{resolve_entity_color, EmitCtx, RichBuildCtx, WalkCtx};
 pub(super) use crate::entity_geom::leader::block_attribute_value as attribute_value;
 use crate::entity_geom::leader::BlockContentIssue;
-use acadrust::entities::MultiLeader;
+use acadrust::entities::{LeaderContentType, MultiLeader};
 
 impl RichBuildCtx<'_> {
-    /// Draws the content block. When it cannot be placed, only the block is left out:
-    /// the leader lines are still drawn, so this is a block skip, never an entity skip.
+    /// Draws the content block. MTEXT and no-content leaders have none, so they
+    /// return here without a trace. When a block cannot be placed, only the block is
+    /// left out: the leader lines are still drawn, so this is a block skip, never an
+    /// entity skip.
     pub(super) fn emit_leader_block(
         &mut self,
         ml: &MultiLeader,
         ctx: &EmitCtx<'_>,
         stack: &mut Vec<String>,
     ) {
+        if !matches!(ml.content_type, LeaderContentType::Block) {
+            return;
+        }
         let placed = crate::entity_geom::leader::block_content_placement(self.doc, ml)
             .map(|(name, placement)| (name, ctx.world.mul(&placement)))
             .and_then(|(name, world)| {

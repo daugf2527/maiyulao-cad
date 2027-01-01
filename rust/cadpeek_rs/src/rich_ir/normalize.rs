@@ -4738,9 +4738,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
             }
             EntityType::MultiLeader(ml) => {
-                if matches!(ml.content_type, acadrust::entities::LeaderContentType::Block) {
-                    self.emit_leader_block(ml, ctx, stack);
-                }
+                self.emit_leader_block(ml, ctx, stack);
                 if let Some(ex) = crate::entity_geom::leader::extract_multileader(
                     ml,
                     &self.decode_ctx,
