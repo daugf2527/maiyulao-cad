@@ -7,8 +7,10 @@
 //! `BlockAlignmentParameter`, `BlockLookupParameter`, `BlockLookupAction`,
 //! `BlockPropertiesTable`) and `CadDocument::dynamic_block_properties`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use acadrust::document::DynamicBlockProperty;
 use acadrust::entities::{AttributeEntity, EntityType, Insert};
 use acadrust::objects::{
     BlockEvalValue, BlockEvaluationGraph, BlockLookupAction, BlockLookupParameter,
@@ -19,6 +21,7 @@ use acadrust::objects::{
 use acadrust::types::Handle;
 use acadrust::xdata::XDataValue;
 use acadrust::CadDocument;
+use cad_kernel::expander::resolve_dynamic_block_definition;
 
 pub use cad_plugin_api::{
     DynamicBlockInstanceInfo, DynamicBomVariant, DynamicLookupMatch, DynamicParamValue,
@@ -45,7 +48,13 @@ pub fn extract_dynamic_block_instance(
     let insert_handle_hex = format!("{:X}", insert.common.handle.value());
     let def_handle = resolve_canonical_definition_handle(doc, insert);
     let canonical_block_name = def_handle
-        .and_then(|h| doc.block_records.iter().find(|r| r.handle == h))
+        .and_then(|h| {
+            // For ordinary definitions use the name index; still read the record's
+            // spelling and fall back to handle lookup for indirect or unset handles.
+            cad_kernel::resolve_insert_block(doc, insert)
+                .filter(|r| !h.is_null() && r.handle == h)
+                .or_else(|| doc.block_records.iter().find(|r| r.handle == h))
+        })
         .map(|r| r.name.clone())
         .unwrap_or_else(|| insert.block_name.clone());
 
@@ -155,13 +164,13 @@ pub fn extract_dynamic_block_instance(
     }
 
     // 2. Apply authoritative values from `CadDocument::dynamic_block_properties`
-    for prop in upstream_props {
+    for prop in &upstream_props {
         let is_flip = flip_handles.contains_key(&prop.parameter_handle);
         let typed = if is_flip {
             match prop.value {
                 BlockEvalValue::Short(v) => DynamicParamValue::Bool(v != 0),
                 BlockEvalValue::Long(v) => DynamicParamValue::Bool(v != 0),
-                other => param_value_from_eval(&other),
+                ref other => param_value_from_eval(other),
             }
         } else {
             param_value_from_eval(&prop.value)
@@ -188,7 +197,7 @@ pub fn extract_dynamic_block_instance(
         }
         handle_values.insert(prop.parameter_handle, typed.clone());
         if !prop.name.is_empty() {
-            parameters.insert(prop.name, typed);
+            parameters.insert(prop.name.clone(), typed);
         }
     }
 
@@ -262,10 +271,43 @@ pub fn extract_dynamic_block_instance(
         has_purge_preventer,
         visibility_state,
         available_visibility_states,
+        point_grip_parameters: point_grip_names(doc, &upstream_props, &parameters),
         parameters,
         lookup_matches,
         attributes,
     }
+}
+
+/// Names in `parameters` that hold a `BlockPointParameter` grip coordinate: where the
+/// grip sits on this instance, not a dimension of the block. The last property of a
+/// name wins in `parameters`, so that property's source decides; a lookup or
+/// properties table can then replace a grip with a same-named text value, so only a
+/// name that still holds the grip's coordinate is a grip.
+fn point_grip_names(
+    doc: &CadDocument,
+    properties: &[DynamicBlockProperty],
+    parameters: &BTreeMap<String, DynamicParamValue>,
+) -> BTreeSet<String> {
+    let mut grips: HashSet<&str> = HashSet::new();
+    for prop in properties.iter().filter(|p| !p.name.is_empty()) {
+        let is_point = matches!(
+            doc.objects.get(&prop.parameter_handle),
+            Some(ObjectType::DynamicBlock(DynamicBlockObject {
+                data: DynamicBlockData::PointParameter(_),
+                ..
+            }))
+        );
+        if is_point {
+            grips.insert(prop.name.as_str());
+        } else {
+            grips.remove(prop.name.as_str());
+        }
+    }
+    grips
+        .into_iter()
+        .filter(|name| matches!(parameters.get(*name), Some(DynamicParamValue::Real(_))))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Extract dynamic block info for genuinely dynamic `INSERT` entities in the provided
@@ -293,11 +335,41 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
     doc: &CadDocument,
     entities: impl IntoIterator<Item = &'a EntityType>,
 ) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_instances(&extract_dynamic_blocks_from_entities(doc, entities))
+}
+
+/// Group instances already extracted by [`extract_dynamic_blocks_from_entities`] into
+/// BOM variants, one placement each, so a caller that needs both the instances and their
+/// variants extracts the drawing once.
+pub fn group_dynamic_bom_variants_from_instances(
+    instances: &[DynamicBlockInstanceInfo],
+) -> Vec<DynamicBomVariant> {
+    group_dynamic_bom_variants_from_placements(instances.iter().map(|info| (info, 1)))
+}
+
+/// Group already-extracted dynamic instances (owned or borrowed), each paired with how
+/// many placements it stands for. A nested or MINSERT placement repeats one INSERT handle,
+/// so callers that count placements (e.g. `measure`'s `by_block`) pass that multiplicity
+/// instead of re-evaluating the same INSERT for every placement. Rows with no placement
+/// and static rows never become variants.
+pub fn group_dynamic_bom_variants_from_placements<I, B>(placements: I) -> Vec<DynamicBomVariant>
+where
+    I: IntoIterator<Item = (B, usize)>,
+    B: Borrow<DynamicBlockInstanceInfo>,
+{
     let mut grouped: BTreeMap<String, DynamicBomVariant> = BTreeMap::new();
 
-    for info in extract_dynamic_blocks_from_entities(doc, entities) {
+    for (info, placements) in placements {
+        let info: &DynamicBlockInstanceInfo = info.borrow();
+        if placements == 0 || !info.is_dynamic {
+            continue;
+        }
         let mut key_params: BTreeMap<String, DynamicParamValue> = BTreeMap::new();
         for (k, v) in &info.parameters {
+            // A grip coordinate places this instance's grip; it is not a dimension.
+            if info.point_grip_parameters.contains(k) {
+                continue;
+            }
             // Skip visibility parameter itself (represented in visibility_state) and None.
             if matches!(v, DynamicParamValue::None) {
                 continue;
@@ -339,8 +411,8 @@ pub fn group_dynamic_bom_variants_from_entities<'a>(
                 count: 0,
                 insert_handles: Vec::new(),
             });
-        entry.count += 1;
-        entry.insert_handles.push(info.insert_handle);
+        entry.count += placements;
+        entry.insert_handles.push(info.insert_handle.clone());
     }
 
     grouped.into_values().collect()
@@ -623,12 +695,10 @@ fn normalize_mtext_newlines(raw: &str) -> String {
 
 fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Option<Handle> {
     // 1. Native `CadDocument::dynamic_definition_for_insert` (walks AcDbBlockRepresentationData)
-    if let Some(def_h) = doc.dynamic_definition_for_insert(insert.common.handle) {
-        if let Some(resolved) = doc.dynamic_block_definition(def_h) {
+    let native = doc.dynamic_definition_for_insert(insert.common.handle);
+    if let Some(def_h) = native {
+        if let Some(resolved) = resolve_dynamic_block_definition(doc, def_h) {
             return Some(resolved);
-        }
-        if doc.is_dynamic_block(def_h) {
-            return Some(def_h);
         }
         // Check if insert's own block record differs from def_h (anonymous *U -> parent)
         let raw_h = cad_kernel::resolve_insert_block(doc, insert).map(|r| r.handle);
@@ -655,13 +725,12 @@ fn resolve_canonical_definition_handle(doc: &CadDocument, insert: &Insert) -> Op
             return Some(h);
         }
     }
-    if let Some(rec) = cad_kernel::resolve_insert_block(doc, insert) {
-        if let Some(resolved) = doc.dynamic_block_definition(rec.handle) {
-            return Some(resolved);
-        }
-        return Some(rec.handle);
+    // If step 1 reached here with a handle, it was the raw block and already missed.
+    if native.is_some() {
+        return native;
     }
-    None
+    let raw = cad_kernel::resolve_insert_block(doc, insert)?.handle;
+    Some(resolve_dynamic_block_definition(doc, raw).unwrap_or(raw))
 }
 
 fn find_representation_block_in_tree(

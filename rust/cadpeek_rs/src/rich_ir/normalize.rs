@@ -61,7 +61,6 @@ use acadrust::types::Vector3;
 use acadrust::entities::text::{TextHorizontalAlignment, TextVerticalAlignment};
 use acadrust::tables::LineType;
 use acadrust::{CadDocument, Color, EntityType, Handle, LineWeight};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -731,26 +730,14 @@ fn lwpolyline_filled_vertex_width(lp: &LwPolyline) -> Option<f64> {
     positive.then_some(max_width)
 }
 
-/// The polyline without the frame of its spline fit (vertex flag 16), which AutoCAD hides
-/// (`SPLFRAME` 0). Kept as it is when the frame is all there is.
-fn without_spline_frame(p: &acadrust::entities::Polyline2D) -> Cow<'_, acadrust::entities::Polyline2D> {
-    let frame = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let fitted = p.vertices.iter().filter(|v| v.flags.bits() & frame == 0).count();
-    if fitted == p.vertices.len() || fitted < 2 {
-        return Cow::Borrowed(p);
-    }
-    let mut shown = p.clone();
-    shown.vertices.retain(|v| v.flags.bits() & frame == 0);
-    Cow::Owned(shown)
-}
-
 /// A 2D `POLYLINE` with segment widths, as the `LWPOLYLINE` it draws like: each
 /// vertex keeps its own `[start, end]` width, or the polyline's default widths
 /// (groups 40/41 on the `POLYLINE`) when it sets none. `None` for a thin
 /// polyline, which keeps the plain stroke path.
 fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline> {
     let mut lp = LwPolyline::new();
-    for v in &p.vertices {
+    // `None` for a corrupt hidden frame too: the plain path then skips the polyline.
+    for v in cad_kernel::entity_geom::polyline::checked_polyline2d_curve(p)?.iter() {
         let (start, end) = if v.start_width == 0.0 && v.end_width == 0.0 {
             (p.start_width, p.end_width)
         } else {
@@ -763,11 +750,18 @@ fn polyline2d_wide_view(p: &acadrust::entities::Polyline2D) -> Option<LwPolyline
         lp.vertices.push(lv);
     }
     lp.is_closed = p.flags.is_closed();
+    lp.plinegen = polyline2d_plinegen(p);
     lp.normal = p.normal;
     lp.elevation = p.elevation;
     lp.common = p.common.clone();
     lwpolyline_filled_vertex_width(&lp)?;
     Some(lp)
+}
+
+/// Linetype generation (PLINEGEN) of a 2D `POLYLINE`: group 70 bit 128, the bit an
+/// `LWPOLYLINE` keeps as `plinegen`.
+fn polyline2d_plinegen(p: &acadrust::entities::Polyline2D) -> bool {
+    p.flags.bits() & acadrust::entities::PolylineFlags::LINETYPE_CONTINUOUS.bits() != 0
 }
 
 /// The larger of the two stretches of a plane that is scaled unevenly or sheared, where a line
@@ -1106,6 +1100,7 @@ fn xref_insert_attrib_only_bbox(
             cos_a,
             sin_a,
             do_rot,
+            false,
         );
     }
     let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
@@ -1116,6 +1111,7 @@ fn xref_insert_attrib_only_bbox(
         Some(xclip_index),
         1.0,
         0.0,
+        false,
         false,
     )?;
     crate::geometry_core::visual_corners_aabb_xf(
@@ -1174,6 +1170,14 @@ impl<'a> PreparedXrefBboxNode<'a> {
                 for xe in model.entity_handles.iter().filter_map(|h| xr.doc.get_entity(*h)) {
                     if !entity_is_visible(xe, &eff_layer_states) {
                         continue;
+                    }
+                    // XREF model space has instance semantics (SceneIR walks it with a
+                    // non-empty block path), while the bound helpers below treat an ATTDEF
+                    // as standalone. Drop templates here so both bound branches agree.
+                    if let EntityType::AttributeDefinition(def) = xe {
+                        if crate::scene_ir::attdef_instance_value(def).is_none() {
+                            continue;
+                        }
                     }
                     let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(
                         &xr.doc,
@@ -1404,6 +1408,7 @@ fn collect_prepared_xref_insert_boxes(
                             &mut stack,
                             &mut budget,
                             depth + 1,
+                            false,
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);
@@ -1478,12 +1483,16 @@ fn collect_prepared_xref_insert_boxes(
 // Helper Filters
 // ============================================================================
 
+/// `text_only` (labels-json) pre-filter. It must admit every entity `emit_placed_entity` can turn
+/// into a label, or labels-json silently drops text a full render draws (#1286); whether an ATTDEF
+/// actually emits is still decided by `attdef_value` (constant / visible).
 fn can_emit_text(e: &EntityType) -> bool {
     matches!(
         e,
         EntityType::Text(_)
             | EntityType::MText(_)
             | EntityType::AttributeEntity(_)
+            | EntityType::AttributeDefinition(_)
             | EntityType::Dimension(_)
             | EntityType::Table(_)
             | EntityType::MultiLeader(_)
@@ -1691,6 +1700,8 @@ struct RichBuildCtx<'a> {
     in_underlay_page: bool,
     is_paper_space: bool,
     shx_reg: Option<Arc<crate::shx_font::ShxFontRegistry>>,
+    /// Where text is stroked from: the registry the backends draw SHX text with.
+    text_shx_reg: Arc<crate::shx_font::ShxFontRegistry>,
     layout_font: Option<&'a crate::lazy_font::LazyFont>,
     global_lt_scale: f64,
     /// Extra linetype scale multiplier for PaperSpace viewports when `PSLTSCALE == 0`
@@ -2080,6 +2091,37 @@ impl<'a> RichBuildCtx<'a> {
             let points = part.points.into_iter().map(|p| [p.x, p.y]).collect();
             self.emit_polyline_with_linetype(points, closed, style);
             self.attach_last_bezier_cubics(index, cubics);
+        }
+    }
+
+    /// Strokes a thin or evenly wide `LWPOLYLINE` / 2D `POLYLINE` with its linetype.
+    ///
+    /// With linetype generation off (PLINEGEN, group 70 bit 128 clear, AutoCAD's default for
+    /// new polylines) every segment starts and ends its own pattern at its vertices, a bulge arc
+    /// counting as one segment, exactly as the same segments drawn as separate lines. With it on,
+    /// one pattern runs on along the whole polyline. A linetype that can never draw a gap looks
+    /// the same either way, so it keeps one path and its joins: `CONTINUOUS` and its spellings,
+    /// but also an `LTYPE` pattern every backend strokes solid (no gap, no dash, or only
+    /// vanishing lengths). Zero-length segments draw nothing either way.
+    fn emit_planar_polyline(
+        &mut self,
+        spec: &crate::entity_geom::polyline::PlanarPolylineSpec,
+        px_scale: f64,
+        plinegen: bool,
+        style: PolylineStyle<'_>,
+    ) {
+        use crate::entity_geom::polyline::{sample_planar_bulge_world, sample_planar_bulge_world_segments};
+        let one_segment = spec.raw_vertices.len() < 3 && !spec.closed;
+        let can_dash = crate::render::linetype_can_dash(&self.merged_linetypes, style.lt_name);
+        if plinegen || one_segment || !can_dash {
+            let pts = sample_planar_bulge_world(spec, px_scale);
+            self.emit_polyline_with_linetype(pts, spec.closed, style);
+        } else {
+            for run in sample_planar_bulge_world_segments(spec, px_scale) {
+                if run.iter().any(|p| *p != run[0]) {
+                    self.emit_polyline_with_linetype(run, false, style);
+                }
+            }
         }
     }
 
@@ -3854,24 +3896,20 @@ impl<'a> RichBuildCtx<'a> {
             }
             None => (width_factor, height),
         };
-        let (align_x, align_y, use_ap) = match label.horizontal_alignment {
-            AttHAlign::Center => (0.5f32, v_align, true),
-            AttHAlign::Middle => (0.5f32, 0.5f32, true),
-            AttHAlign::Right => (1.0f32, v_align, true),
-            AttHAlign::Aligned | AttHAlign::Fit => (0.0f32, v_align, false),
-            _ => (
-                0.0f32,
-                v_align,
-                matches!(label.vertical_alignment, AttVAlign::Top | AttVAlign::Middle),
-            ),
+        let (align_x, align_y) = match label.horizontal_alignment {
+            AttHAlign::Center => (0.5f32, v_align),
+            AttHAlign::Middle => (0.5f32, 0.5f32),
+            AttHAlign::Right => (1.0f32, v_align),
+            _ => (0.0f32, v_align),
         };
-        let ap_ok = use_ap
-            && (label.alignment_point.x.abs() > 1e-6 || label.alignment_point.y.abs() > 1e-6);
-        let pt = if ap_ok {
-            label.alignment_point
-        } else {
-            label.insertion_point
-        };
+        // The same anchor query and extents use: an explicit origin alignment point is a
+        // real anchor, not a missing one (#1233).
+        let pt = crate::geometry_core::attribute_anchor_ocs_point(
+            label.horizontal_alignment,
+            label.vertical_alignment,
+            label.insertion_point,
+            label.alignment_point,
+        );
         let (ox, oy) = cad_kernel::transform::ocs_to_wcs_2d(label.normal, pt.x, pt.y, pt.z);
         let (wx, wy) = mat.apply(ox, oy);
         let (primary_font, big_font) = self.style_font_pair(label.text_style);
@@ -4046,11 +4084,10 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 }
-                let world_pts =
-                    crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    world_pts,
-                    lp.is_closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    lp.plinegen,
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id)
                         .with_constant_width(stroke_width * mat_scale),
                 );
@@ -4059,7 +4096,6 @@ impl<'a> RichBuildCtx<'a> {
                 if p.vertices.len() < 2 {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 }
-                let p = &*without_spline_frame(p);
                 if let Some(lp) = polyline2d_wide_view(p) {
                     let wide = EntityType::LwPolyline(lp);
                     let sub = EmitCtx {
@@ -4074,10 +4110,10 @@ impl<'a> RichBuildCtx<'a> {
                 else {
                     return self.skip_entity(e, "insufficient_polyline_geometry");
                 };
-                let wpts = crate::entity_geom::polyline::sample_planar_bulge_world(&spec, px_scale);
-                self.emit_polyline_with_linetype(
-                    wpts,
-                    spec.closed,
+                self.emit_planar_polyline(
+                    &spec,
+                    px_scale,
+                    polyline2d_plinegen(p),
                     PolylineStyle::new(style_id, lt_name, c.linetype_scale, clip_id),
                 );
             }
@@ -4739,8 +4775,7 @@ impl<'a> RichBuildCtx<'a> {
                             }
                         }
                         for ah in &ex.geom.arrowheads {
-                            let nxt = [ah.tip[0] + ah.direction[0], ah.tip[1] + ah.direction[1]];
-                            self.emit_leader_head(ah.tip, nxt, ah.size, style_id, clip_id);
+                            self.emit_leader_head(ah.tip, ah.next, ah.size, style_id, clip_id);
                         }
                     }
                     if ex.has_text && !ex.text.is_empty() {
@@ -4751,28 +4786,57 @@ impl<'a> RichBuildCtx<'a> {
                             if mat.a * mat.d - mat.b * mat.c < 0.0 {
                                 align_y = 1.0 - align_y;
                             }
-                            self.primitives.push(RichPrimitive::PositionedText(Box::new(
-                                crate::rich_ir::PositionedTextData {
-                                    text: ex.text,
-                                    anchor_world,
-                                    height_world: ex.text_height,
-                                    width_factor: 0.78,
-                                    rotation_rad: turned,
-                                    align_x: align_x as f32,
-                                    align_y: align_y as f32,
-                                    underlined: false,
-                                    primary_font: String::new(),
-                                    big_font: String::new(),
-                                    etype: "MULTILEADER",
-                                    handle: handle_hex(),
-                                    is_label: true,
-                                    label_group: None,
-                                    group_full_text: None,
-                                    group_anchor_world: None,
-                                    style: style_id,
-                                    clip_id,
-                                },
-                            )));
+                            // Every backend draws a PositionedText as one line, so each line of
+                            // the note gets its own. They step down the text's up axis by the
+                            // leader's own MTEXT line pitch, which the query box counts too, and
+                            // the stored point keeps its place on the whole block, as it does on
+                            // a single line (#1353).
+                            let lines: Vec<&str> = ex.text.lines().collect();
+                            let offsets = cad_kernel::entity_geom::leader::leader_text_line_offsets(
+                                ml,
+                                align_y,
+                                lines.len(),
+                            );
+                            let h = ex.text_height.abs();
+                            let (up_x, up_y) = (-turned.sin(), turned.cos());
+                            let drawn = lines.iter().filter(|l| !l.trim().is_empty()).count();
+                            let grp = (drawn > 1).then(|| {
+                                self.next_label_group = self.next_label_group.wrapping_add(1);
+                                self.next_label_group
+                            });
+                            let mut head = grp.is_some();
+                            for (line, off) in lines.iter().zip(offsets) {
+                                if line.trim().is_empty() {
+                                    continue;
+                                }
+                                let up = off * h;
+                                self.primitives.push(RichPrimitive::PositionedText(Box::new(
+                                    crate::rich_ir::PositionedTextData {
+                                        text: (*line).to_string(),
+                                        anchor_world: [
+                                            anchor_world[0] + up * up_x,
+                                            anchor_world[1] + up * up_y,
+                                        ],
+                                        height_world: ex.text_height,
+                                        width_factor: 0.78,
+                                        rotation_rad: turned,
+                                        align_x: align_x as f32,
+                                        align_y: align_y as f32,
+                                        underlined: false,
+                                        primary_font: String::new(),
+                                        big_font: String::new(),
+                                        etype: "MULTILEADER",
+                                        handle: handle_hex(),
+                                        is_label: true,
+                                        label_group: grp,
+                                        group_full_text: head.then(|| ex.text.clone()),
+                                        group_anchor_world: head.then_some(anchor_world),
+                                        style: style_id,
+                                        clip_id,
+                                    },
+                                )));
+                                head = false;
+                            }
                         }
                     }
                 }
@@ -5031,11 +5095,9 @@ impl<'a> RichBuildCtx<'a> {
                     crate::decode_ctx::HostTextSyntax::SingleLine,
                 );
                 let underlined = cad_text_has_underline(field_txt.as_deref().unwrap_or(&t.value));
-                let txt = field_txt
-                    .unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont))
-                    .trim()
-                    .to_string();
-                if !txt.is_empty() {
+                let decoded = field_txt.unwrap_or_else(|| self.decode_ctx.decode_text(&t.value, sfont));
+                if let Some(txt) = crate::decode_ctx::single_line_visible_text(&decoded) {
+                    let txt = txt.to_string();
                     let v_align_default = match t.vertical_alignment {
                         TextVerticalAlignment::Top => 1.0f32,
                         TextVerticalAlignment::Middle => 0.5f32,
@@ -5092,7 +5154,7 @@ impl<'a> RichBuildCtx<'a> {
                 self.emit_mtext_entity(m, ctx);
             }
             EntityType::AttributeEntity(att) => {
-                if att.flags.invisible {
+                if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                     return self.skip_entity(e, "attribute_hidden");
                 }
                 if let Some(label) = self.attribute_label(att) {
@@ -5176,9 +5238,17 @@ impl<'a> RichBuildCtx<'a> {
             super::text_layout::MTEXT_DEFAULT_WIDTH,
         );
         let decoded = self.decode_ctx.decode_mtext_spans(raw, &sfont);
+        let (pf, bf) = self.style_font_pair(&m.style);
+        // Runs are stroked from this registry, so their SHX advances also place and wrap them.
+        let shx = super::text_layout::StyleShx {
+            registry: &self.text_shx_reg,
+            primary: &pf,
+            big_font: &bf,
+        };
         let opts = super::text_layout::LayoutOpts::new(
             self.layout_font,
             self.linked_mtext_col_widths.get(&m.common.handle).copied(),
+            Some(shx),
         );
         let layout = super::text_layout::layout_with_opts(m, &decoded, base_h, base_wf, opts);
         if layout.incomplete {
@@ -5189,7 +5259,6 @@ impl<'a> RichBuildCtx<'a> {
         let (sr, cr) = rotation.sin_cos();
         // Use the same WCS baseline and parent transform as the run anchors below.
         let mrot = effective_text_rot(rotation, 1.0, &mat);
-        let (pf, bf) = self.style_font_pair(&m.style);
         let grp = (layout.runs.len() > 1).then(|| {
             self.next_label_group = self.next_label_group.wrapping_add(1);
             self.next_label_group
@@ -5334,79 +5403,29 @@ impl<'a> RichBuildCtx<'a> {
             ..
         } = ctx;
         let handle_hex = || ctx.handle_hex();
-                let gdt_rows = crate::protocol::parse_gdt_tolerance_text(&tol.text);
-                let base_rot = tol.direction.y.atan2(tol.direction.x);
-                let cr = base_rot.cos();
-                let sr = base_rot.sin();
-                let rot =
-                    effective_text_rot_wcs(base_rot, acadrust::types::Vector3::UNIT_Z, &mat);
-                // Scale-adaptive FCF text height from $DIMTXT * $DIMSCALE (zero hardcoded mm clamp)
-                let text_h = crate::tolerance_text_height_world(self.doc);
-                if !gdt_rows.is_empty() {
-                    let box_h = text_h * 1.95;
-                    let ix = tol.insertion_point.x;
-                    let iy = tol.insertion_point.y;
+                let frame = crate::geometry_core::tolerance::Layout::new(
+                    tol, crate::geometry_core::TextSource { doc: self.doc, decode: &self.decode_ctx },
+                );
+                let rot = effective_text_rot_wcs(frame.rotation, acadrust::types::Vector3::UNIT_Z, &mat);
+                let text_h = frame.text_h;
+                if !frame.rows.is_empty() {
                     let local_to_world = |lx: f64, ly: f64| -> [f64; 2] {
-                        let gx = ix + lx * cr - ly * sr;
-                        let gy = iy + lx * sr + ly * cr;
+                        let (gx, gy) = frame.to_owner(lx, ly);
                         let (wx, wy) = mat.apply(gx, gy);
                         [wx, wy]
                     };
-                    for (ri, row) in gdt_rows.iter().enumerate() {
-                        let y_top = -(ri as f64) * box_h + 0.5 * box_h;
-                        let y_bot = y_top - box_h;
+                    for (ri, row) in frame.rows.iter().enumerate() {
+                        let layout = frame.row(ri, row);
+                        let (y_top, y_bot) = (layout.y_top, layout.y_bot);
                         let y_mid = 0.5 * (y_top + y_bot);
-
-                        let mut cells: Vec<String> = Vec::with_capacity(2 + row.datums.len());
-                        cells.push(row.symbol.clone());
-                        let mut tol_str = String::new();
-                        if row.diameter_zone {
-                            tol_str.push('⌀');
-                        }
-                        if let Some(v) = row.tolerance_value {
-                            let s = format!("{v:.4}");
-                            tol_str.push_str(s.trim_end_matches('0').trim_end_matches('.'));
-                        } else if !row.raw_tolerance.is_empty() {
-                            tol_str.push_str(&row.raw_tolerance);
-                        }
-                        if let Some(ref mmod) = row.material_modifier {
-                            match mmod.as_str() {
-                                "MMC" => tol_str.push('Ⓜ'),
-                                "LMC" => tol_str.push('Ⓛ'),
-                                "RFS" => tol_str.push('Ⓢ'),
-                                "P" => tol_str.push('Ⓟ'),
-                                _ => {}
-                            }
-                        }
-                        cells.push(tol_str);
-                        for d in &row.datums {
-                            cells.push(d.clone());
-                        }
-
-                        // Compute cell widths: symbol box is square (~box_h), others sized to content
-                        let mut xs = Vec::with_capacity(cells.len() + 1);
-                        xs.push(0.0f64);
-                        for (ci, cell) in cells.iter().enumerate() {
-                            let w = if ci == 0 {
-                                box_h * 1.05
-                            } else {
-                                let cw = crate::estimate_cad_text_width(cell, text_h, 0.85)
-                                    .max(text_h * 0.5);
-                                (cw + text_h * 0.85).max(box_h * 0.95)
-                            };
-                            let prev = *xs.last().unwrap_or(&0.0);
-                            xs.push(prev + w);
-                        }
-                        let total_w = *xs.last().unwrap_or(&box_h);
+                        let cells = &layout.cells;
+                        let xs = &layout.xs;
 
                         // Outer rectangle + vertical compartment dividers
                         if !self.text_only {
-                            let p0 = local_to_world(0.0, y_bot);
-                            let p1 = local_to_world(total_w, y_bot);
-                            let p2 = local_to_world(total_w, y_top);
-                            let p3 = local_to_world(0.0, y_top);
+                            let corners = layout.corners().map(|(x, y)| local_to_world(x, y));
                             self.primitives.push(RichPrimitive::StrokePolyline {
-                                pts: vec![p0, p1, p2, p3],
+                                pts: corners.to_vec(),
                                 closed: true,
                                 style: style_id,
                                 width_mul: 0.95,
@@ -5627,11 +5646,7 @@ impl<'a> RichBuildCtx<'a> {
                         }
                     }
                 } else {
-                    let txt = self
-                        .decode_ctx
-                        .strip_tolerance(&tol.text)
-                        .replace("%%v", " | ")
-                        .replace("%%V", " | ");
+                    let txt = &frame.fallback;
                     if !txt.trim().is_empty() {
                         let (wx, wy) = mat.apply(tol.insertion_point.x, tol.insertion_point.y);
                         self.primitives.push(RichPrimitive::PositionedText(Box::new(crate::rich_ir::PositionedTextData {
@@ -5745,7 +5760,7 @@ impl<'a> RichBuildCtx<'a> {
                 }
                 let previous = std::mem::replace(&mut self.origin_path, attr_path);
                 for att in &ins.attributes {
-                    if att.flags.invisible || att.common.invisible {
+                    if !cad_kernel::attrib_display_visible(att, self.doc.header.attribute_visibility) {
                         self.skipped(att.common.handle.value(), "ATTRIB", "attribute_hidden");
                         continue;
                     }
@@ -6365,17 +6380,14 @@ fn normalize_layout<'a>(
     let (page_images, page_image_bytes) = underlay::images(&prepared.underlay_pages);
     let mut xref_by_id: Vec<Option<&Arc<PreparedRichXref<'_>>>> = Vec::new();
     PreparedRichXref::collect_flat(&xref_map, &mut xref_by_id);
-    let shx_reg = if opts.expand_complex_linetypes {
-        Some(crate::render::cached_shx_registry_for_drawing(
-            opts.shx_dir
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .map(Path::new),
-            Some(parent_path),
-        ))
-    } else {
-        None
-    };
+    let text_shx_reg = crate::render::cached_shx_registry_for_drawing(
+        opts.shx_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(Path::new),
+        Some(parent_path),
+    );
+    let shx_reg = opts.expand_complex_linetypes.then(|| Arc::clone(&text_shx_reg));
 
     let track_hidden_layers = !matches!(output, LayoutOutput::Paint | LayoutOutput::Pdf);
     let (sources, origin_path, pdf) = output.origins(doc, parent_path, prepared);
@@ -6400,6 +6412,7 @@ fn normalize_layout<'a>(
         in_underlay_page: false,
         is_paper_space: !prepared.decoded_layout.eq_ignore_ascii_case("Model"),
         shx_reg,
+        text_shx_reg,
         layout_font,
         global_lt_scale,
         vp_lt_scale: 1.0,
@@ -7481,7 +7494,7 @@ impl<'a, 'b> RichWalkSink<'a, 'b> {
             || ins
                 .attributes
                 .iter()
-                .any(|a| !a.flags.invisible && !a.common.invisible)
+                .any(|a| cad_kernel::attrib_display_visible(a, visit.doc.header.attribute_visibility))
         {
             return false;
         }
@@ -7986,6 +7999,9 @@ pub fn build_rich_scene_ir(
 mod wide_dash_tests;
 
 #[cfg(test)]
+mod plinegen_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{
@@ -8088,8 +8104,11 @@ mod tests {
         assert_eq!([closed[2][0], closed[2][3]], [[15., 3.], [0., 0.]]);
     }
 
+    mod leader_head;
+
     fn test_context(doc: &CadDocument) -> RichBuildCtx<'_> {
         let decode_ctx = crate::decode_ctx::DocDecodeCtx::default_western();
+        let text_shx_reg = Arc::clone(&decode_ctx.shx_registry);
         let parent_path = Path::new("test.dxf");
         let layer_states = Arc::new(build_layer_states(doc));
         let sort_index = Arc::new(SortOrderIndex::build(doc));
@@ -8118,6 +8137,7 @@ mod tests {
             in_underlay_page: false,
             is_paper_space: false,
             shx_reg: None,
+            text_shx_reg,
             layout_font: None,
             global_lt_scale: 1.0,
             vp_lt_scale: 1.0,
@@ -8306,6 +8326,7 @@ mod tests {
     }
 
     mod proxy_labels;
+    mod attdef_labels;
 
     #[test]
     fn attribute_definition_and_instance_share_placement_and_keep_visibility() {
@@ -8342,11 +8363,60 @@ mod tests {
                 None
             }
         }).collect();
+        // An explicit origin alignment point is still the anchor of a justified ATTRIB (#1233).
         assert_eq!(labels, [
             ("ATTDEF", "DEFAULT", [40.0, 320.0]),
             ("ATTRIB", "VALUE", [40.0, 320.0]),
-            ("ATTRIB", "VALUE", [98.0, 206.0]),
+            ("ATTRIB", "VALUE", [100.0, 200.0]),
         ]);
+    }
+
+    #[test]
+    fn attributes_draw_at_the_query_anchor_when_aligned_to_the_origin_1233() {
+        let doc = CadDocument::new();
+        let walk = WalkCtx {
+            mat: &Mat4::translation(100.0, 50.0, 0.0),
+            parent_color: ResolvedColor::Aci(7),
+            parent_lt: "continuous",
+            parent_layer: "0",
+            clip_id: None,
+            depth: 0,
+        };
+        let (ins, origin) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::ZERO);
+        for (h, v, want_x) in [
+            (AttHAlign::Center, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Right, AttVAlign::Baseline, 100.0),
+            (AttHAlign::Middle, AttVAlign::Middle, 100.0),
+            (AttHAlign::Left, AttVAlign::Top, 100.0),
+            (AttHAlign::Left, AttVAlign::Baseline, -900.0),
+        ] {
+            let mut att = AttributeEntity::default();
+            att.value = "HHH".into();
+            att.height = 10.0;
+            att.width_factor = 1.0;
+            att.horizontal_alignment = h;
+            att.vertical_alignment = v;
+            att.insertion_point = ins;
+            att.alignment_point = origin;
+            let (qx, qy) = crate::geometry_core::attrib_anchor_xy(&att);
+            let mut def = acadrust::entities::AttributeDefinition::new("TAG".into(), "TAG".into(), "HHH".into());
+            def.height = 10.0;
+            def.width_factor = 1.0;
+            def.horizontal_alignment = h;
+            def.vertical_alignment = v;
+            def.insertion_point = ins;
+            def.alignment_point = origin;
+            let mut ctx = test_context(&doc);
+            let mut stack = Vec::new();
+            ctx.visit_entity(&EntityType::AttributeEntity(att), walk, &mut stack);
+            ctx.visit_entity(&EntityType::AttributeDefinition(def), walk, &mut stack);
+            let anchors: Vec<_> = ctx.primitives.iter().filter_map(|p| match p {
+                RichPrimitive::PositionedText(l) => Some((l.etype, l.anchor_world)),
+                _ => None,
+            }).collect();
+            assert_eq!(anchors, [("ATTRIB", [want_x, 50.0]), ("ATTDEF", [want_x, 50.0])], "{h:?}/{v:?}");
+            assert_eq!([qx + 100.0, qy + 50.0], [want_x, 50.0], "{h:?}/{v:?}: render == query");
+        }
     }
 
     #[test]
@@ -9032,10 +9102,10 @@ mod tests {
         let (nx0, nx1) = x_bounds(&neg);
         assert!(x0 > 0.0 && x1 > x0, "+Z glyph extends right: [{x0}, {x1}]");
         assert!(nx1 < 0.0 && nx0 < nx1, "-Z glyph mirrors left: [{nx0}, {nx1}]");
-        assert!(
-            (x0 + nx1).abs() < 1e-6 && (x1 + nx0).abs() < 1e-6,
-            "mirror mismatch: [{x0}, {x1}] vs [{nx0}, {nx1}]"
-        );
+        // N = (0,0,-1) has the exact arbitrary-axis basis Ax = (-1,0,0), Ay = (0,1,0), so every
+        // stroke vertex must be the bit-exact mirror of its +Z counterpart: no tolerance needed.
+        let mirrored: Vec<[f64; 2]> = pos.iter().map(|p| [-p[0], p[1]]).collect();
+        assert_eq!(neg, mirrored, "-Z SHAPE strokes must mirror +Z exactly about the anchor");
         // Oblique normal: strokes must land on the canonical OCS arbitrary-axis projection,
         // not on the old WCS-plane rotation of the same offsets.
         let oblique = Vector3::new(0.6, 0.0, 0.8);
