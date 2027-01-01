@@ -145,12 +145,10 @@ pub(crate) struct RenderFrame<'s> {
 }
 
 impl<'s> RenderFrame<'s> {
-    /// The SHX search directory the text context actually uses: a blank one means none, and
-    /// `components().as_path()` strips trailing slashes so `fonts/` and `fonts` share a registry.
+    /// The SHX search directory the text context actually uses: a blank one means none.
+    /// Trailing-slash normalization lives centrally in `cad-shx`.
     fn shx_path(&self) -> Option<&'s Path> {
-        self.shx_dir
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| Path::new(s).components().as_path())
+        self.shx_dir.filter(|s| !s.trim().is_empty()).map(Path::new)
     }
 }
 
@@ -284,7 +282,13 @@ impl<'a> PreparedLayout<'a> {
                 });
             }
         }
-        let prep = Self::prepare_render(doc.as_ref(), path, layout_arg, frame)?;
+        let prep = Self::prepare_render_with_registry(
+            doc.as_ref(),
+            path,
+            layout_arg,
+            frame,
+            Arc::clone(&shx_registry),
+        )?;
         if !prep.underlay_pages.is_empty() {
             // Attached files change without the drawing, or turn up later.
             return Ok(prep);
@@ -337,12 +341,23 @@ impl<'a> PreparedLayout<'a> {
         layout_arg: &str,
         frame: RenderFrame<'_>,
     ) -> Result<Self, crate::CadError> {
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
+        Self::prepare_render_with_registry(doc, path, layout_arg, frame, shx_registry)
+    }
+
+    fn prepare_render_with_registry(
+        doc: &'a CadDocument,
+        path: &Path,
+        layout_arg: &str,
+        frame: RenderFrame<'_>,
+        shx_registry: Arc<cad_shx::ShxFontRegistry>,
+    ) -> Result<Self, crate::CadError> {
         crate::ensure_domain_hooks_registered();
         let layer_states = build_layer_states(doc);
         let (raw_layout, block_record_handle, ents, _layouts) =
             resolve_active_layout(doc, layout_arg, &layer_states)?;
         let block = LayoutBlock { raw_layout, block_record_handle, ents };
-        Self::prepare_render_block(doc, path, block, layer_states, frame)
+        Self::prepare_render_block_with_registry(doc, path, block, layer_states, (frame, shx_registry))
     }
 
     /// Prepare an explicitly chosen layout block (used by multi-layout `pdf --layout all`).
@@ -375,6 +390,17 @@ impl<'a> PreparedLayout<'a> {
         layer_states: HashMap<String, LayerState>,
         frame: RenderFrame<'_>,
     ) -> Result<Self, crate::CadError> {
+        let shx_registry = crate::render::cached_shx_registry_for_drawing(frame.shx_path(), Some(path));
+        Self::prepare_render_block_with_registry(doc, path, block, layer_states, (frame, shx_registry))
+    }
+
+    fn prepare_render_block_with_registry(
+        doc: &'a CadDocument,
+        path: &Path,
+        block: LayoutBlock<'a>,
+        layer_states: HashMap<String, LayerState>,
+        (frame, shx_registry): (RenderFrame<'_>, Arc<cad_shx::ShxFontRegistry>),
+    ) -> Result<Self, crate::CadError> {
         let LayoutBlock { raw_layout, block_record_handle, ents } = block;
         let RenderFrame { auto_rotate, need_bbox, .. } = frame;
         let sort_index = SortOrderIndex::build(doc);
@@ -393,7 +419,11 @@ impl<'a> PreparedLayout<'a> {
         let underlay_pages = underlay::load_pages(doc, path, &layer_states, &resolved_xrefs);
         let local = underlay::LocalBounds::new(&underlay_pages, doc, path);
         let shown = |e: &EntityType| local.of(e);
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_dir(doc, Some(path), frame.shx_path());
+        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc_with_shx_registry(
+            doc,
+            Some(path),
+            shx_registry,
+        );
         let blk_bboxes = crate::geometry_core::compute_block_bboxes_with_decode(
             doc, &layer_states, Some(&xclip_index), Some(&shown), &decode_ctx,
         );

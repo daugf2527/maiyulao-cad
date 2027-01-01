@@ -127,13 +127,23 @@ impl DocDecodeCtx {
         source_path: Option<&Path>,
         shx_dir: Option<&Path>,
     ) -> Arc<Self> {
+        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
+        Self::from_doc_with_shx_registry(doc, source_path, shx_registry)
+    }
+
+    /// Build a decode context using a caller-supplied [`ShxFontRegistry`] snapshot so cache
+    /// keying and measurement share the exact same `Arc` without a second registry lookup.
+    pub fn from_doc_with_shx_registry(
+        doc: &CadDocument,
+        source_path: Option<&Path>,
+        shx_registry: Arc<ShxFontRegistry>,
+    ) -> Arc<Self> {
         let code_page_name = doc.header.code_page.trim().to_string();
         let legacy_encoding = encoding_from_code_page(&code_page_name)
             .unwrap_or_else(|| LegacyEncoding::from(encoding_rs::WINDOWS_1252));
         let doc_dir = source_path
             .and_then(parent_dir_or_dot)
             .map(Path::to_path_buf);
-        let shx_registry = crate::shx_font::cached_shx_registry_for_drawing(shx_dir, source_path);
         crate::cad_trace!(
             "text.decode",
             "code_page" => &code_page_name,
