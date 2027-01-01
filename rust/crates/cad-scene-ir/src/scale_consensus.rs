@@ -1348,6 +1348,41 @@ mod tests {
     }
 
     #[test]
+    fn manual_scale_keeps_identity_and_header_but_not_caller_guards() {
+        use crate::scale_metrics::with_manual_scale;
+        let vote = DeclaredUnitVote::Unspecified;
+        let mm = Some(0.001);
+        let calibrated = || -> crate::scale_metrics::ScaleResolution {
+            (Some(0.05), None, "insunits×dimlfac_local".to_string(), None, false)
+        };
+        // Identity keeps a DIMLFAC conversion and its source; a real factor would stack.
+        let (m, _, src, rsn, _) = with_manual_scale(calibrated(), 1.0, mm, None, &vote);
+        assert_eq!((m, src.as_str(), rsn), (Some(0.05), "insunits×dimlfac_local", None));
+        let (m, _, _, rsn, _) = with_manual_scale(calibrated(), 2.0, mm, None, &vote);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("manual_scale_requires_explicit_unit"));
+        // A drawing with no other evidence multiplies its declared header.
+        let bare = |reason: &str| -> crate::scale_metrics::ScaleResolution {
+            (None, None, "uncalibrated".to_string(), Some(reason.to_string()), false)
+        };
+        for factor in [1.0, 2.0] {
+            let (m, _, src, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), factor, mm, None, &vote);
+            assert_eq!((m, src.as_str(), rsn), (mm, "explicit_override", None));
+        }
+        let (m, _, _, rsn, _) = with_manual_scale(bare("no_calibrating_dimensions"), 2.0, None, None, &vote);
+        assert!(m.is_none());
+        assert_eq!(rsn.as_deref(), Some("unitless_header_requires_explicit_unit"));
+        // A guard a caller already raised (e.g. unisolated dimensions) is not reopened.
+        for factor in [1.0, 2.0] {
+            let (m, _, src, rsn, _) =
+                with_manual_scale(bare("dimension_evidence_not_isolated"), factor, mm, None, &vote);
+            assert!(m.is_none());
+            assert_eq!(src, "uncalibrated");
+            assert_eq!(rsn.as_deref(), Some("dimension_evidence_not_isolated"));
+        }
+    }
+
+    #[test]
     fn directional_case_b_preserves_v5_guardrail_and_unlocks_cm_note_on_mm_header() {
         let samples = vec![
             DimScaleSample {

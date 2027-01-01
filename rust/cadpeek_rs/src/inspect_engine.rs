@@ -309,8 +309,10 @@ fn inspect_and_detect_frames(
         opts.single_layout && (wants("paper_layouts_summary") || wants("other_layouts"));
     let need_callouts = wants("callout_clusters");
     let need_degraded = wants("degraded") || wants("degraded_reasons");
-    let need_notes =
-        wants("design_notes") || need_callouts || wants("calibrated_scale") || need_degraded;
+    let need_notes = selected.as_ref().is_none_or(crate::json_projection::wants_design_notes)
+        || need_callouts
+        || wants("calibrated_scale")
+        || need_degraded;
     let need_title_block = wants("title_block") || need_notes;
     let need_ole = wants("ole_tables") || need_notes || need_degraded;
     let need_grid_tables = wants("grid_tables")
@@ -1256,9 +1258,12 @@ pub(crate) fn extract_callout_clusters_rs(
                     push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
                 }
             }
-            EntityType::Polyline2D(p) if p.vertices.len() <= 32 => {
-                for w in p.vertices.windows(2) {
-                    push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+            EntityType::Polyline2D(p) => {
+                let curve = cad_kernel::entity_geom::polyline::polyline2d_curve(p);
+                if curve.len() <= 32 {
+                    for w in curve.windows(2) {
+                        push_seg(w[0].location.x, w[0].location.y, w[1].location.x, w[1].location.y);
+                    }
                 }
             }
             EntityType::Leader(ld) => {

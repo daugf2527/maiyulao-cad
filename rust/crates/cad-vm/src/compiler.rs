@@ -384,6 +384,34 @@ fn var_names(statements: &[ast::Stmt]) -> Vec<String> {
     }
     vars.0
 }
+/// Where a member access happens, as V8 reports it: at its property name.
+/// Only `lo` becomes a location, and the span of `a.b\n.c` starts at `a`.
+fn member_site(member: &ast::MemberExpr) -> Span {
+    Span::new(member.prop.span_lo(), member.span.hi)
+}
+/// Where a call happens: a method call runs at its property name, so each
+/// link of a chain `a.b(..)\n.c(..)` keeps its own line. Other calls keep
+/// the whole call span.
+fn callee_site(callee: &ast::Expr, span: Span) -> Span {
+    let mut target = callee;
+    while let ast::Expr::Paren(p) = target {
+        target = &p.expr;
+    }
+    match target {
+        ast::Expr::Member(member) => Span::new(member.prop.span_lo(), span.hi),
+        ast::Expr::OptChain(chain) => match &*chain.base {
+            ast::OptChainBase::Member(member) => Span::new(member.prop.span_lo(), span.hi),
+            _ => span,
+        },
+        _ => span,
+    }
+}
+fn call_site(call: &ast::CallExpr) -> Span {
+    match &call.callee {
+        ast::Callee::Expr(callee) => callee_site(callee, call.span),
+        _ => call.span,
+    }
+}
 include!("parts/compiler_impl_1.inc.rs");
 include!("parts/compiler_impl_2.inc.rs");
 
