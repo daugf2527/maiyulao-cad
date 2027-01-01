@@ -164,6 +164,8 @@ test('every kind of new object gets through with only its own fields', () => {
     { type: 'leader', points: [[0, 0]], style: 'Standard' },
     { type: 'mtext', at: [0, 0], value: ' \n', height: 1, width: 5 },
     { type: 'mtext', at: [0, 0], value: 'half \ud83d', height: 1, width: 5 },
+    { ...size, mode: 'diameter', offset: 0, style: 'Plan \ud83d' },
+    { type: 'leader', points: [[0, 0], [5, 5]], style: '\ude00' },
     { type: 'mtext', at: [0, 0], value: 'a\tb', height: 1, width: 5 },
     { type: 'mtext', at: [0, 0], value: 'x', height: 1, width: -1 },
     { type: 'mtext', at: [0, 0], value: 'x'.repeat(16_385), height: 1, width: 5 },
