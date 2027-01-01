@@ -15,7 +15,7 @@ use crate::scene_ir::NormalizedScene;
 use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{RTree, AABB};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -894,31 +894,50 @@ pub(crate) fn match_template_from_geoms_with_budget(
         && local_circs.iter().all(|c| c.c == local_circs[0].c)
         && local_circs.iter().any(|c| c.r != local_circs[0].r);
     let mut seeded = HashSet::new();
-    let mut seen_grid: HashSet<(i64, i64, i16, i16, bool)> = HashSet::new();
-    let mut push_hyp = |sim: Sim2D| -> bool {
+    let mut seen_grid: HashMap<_, (usize, bool)> = HashMap::new();
+    let mut propose = |sim: Sim2D, complete_ring: bool| -> bool {
         if !sim.scale.is_finite() || sim.scale < scale_min || sim.scale > scale_max {
             return true;
         }
-        let cell = (tpl_diag * sim.scale * 0.15).max(1e-3);
+        let scale_bin = (sim.scale * 20.0).round() as i16;
+        // Ring proposals in one scale bin need one spatial grid. Dividing by
+        // each radius ratio instead can alias centers arbitrarily far apart.
+        let grid_scale = if rings {
+            f64::from(scale_bin) / 20.0
+        } else {
+            sim.scale
+        };
+        let cell = (tpl_diag * grid_scale * 0.15).max(1e-3);
         let c_w = sim.apply([0.0, 0.0]);
         let key = (
             (c_w[0] / cell).round() as i64,
             (c_w[1] / cell).round() as i64,
             (normalize_deg(sim.rot_rad) / 5.0).round() as i16,
-            (sim.scale * 20.0).round() as i16,
+            scale_bin,
             sim.mirror_y,
         );
-        if seen_grid.insert(key) {
-            if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
-                return false;
+        match seen_grid.entry(key) {
+            Entry::Vacant(cell) => {
+                if hypotheses.len() == MAX_CANDIDATE_HYPOTHESES {
+                    return false;
+                }
+                cell.insert((hypotheses.len(), complete_ring));
+                hypotheses.push(sim);
             }
-            hypotheses.push(sim);
+            Entry::Occupied(mut cell) => {
+                // A lone nearby circle may have proposed this cell first.
+                let (slot, complete) = cell.get_mut();
+                if complete_ring && !*complete {
+                    hypotheses[*slot] = sim;
+                    *complete = true;
+                }
+            }
         }
         true
     };
 
     // Always seed the exact identity hypothesis at the original sample center
-    push_hyp(Sim2D {
+    propose(Sim2D {
         scale: 1.0,
         cos_t: 1.0,
         sin_t: 0.0,
@@ -926,7 +945,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
         tx: tpl_center[0],
         ty: tpl_center[1],
         rot_rad: 0.0,
-    });
+    }, rings);
 
     let mut capped = 'propose: {
     if let Some(&anchor_c) = local_circs.first() {
@@ -940,13 +959,14 @@ pub(crate) fn match_template_from_geoms_with_budget(
             if rings && seeded.insert(dc.c.map(f64::to_bits)) {
                 let band = (scale_min, scale_max);
                 if let Some(seed) = ring_seed(index, dc.c, &local_circs, band, budget) {
-                    if !push_hyp(seed) {
+                    if !propose(seed, true) {
                         break 'propose true;
                     }
                 } else if budget.is_exhausted() {
                     break 'propose true;
                 }
             }
+            let mut push_hyp = |sim| propose(sim, false);
             if let Some(aseg) = anchor_seg_opt {
                 // Find nearby drawing segments around this circle to lock rotation
                 let search_r = tpl_diag * s * 1.15;
@@ -1034,6 +1054,7 @@ pub(crate) fn match_template_from_geoms_with_budget(
         }
     } else if let Some(&anchor_s) = local_segs.first() {
         // Segment-anchored proposal (longest feature segment)
+        let mut push_hyp = |sim| propose(sim, false);
         for ds in all_segs {
             let s = ds.len / anchor_s.len;
             if s < scale_min || s > scale_max {
@@ -1487,7 +1508,12 @@ mod tests {
         for radii in [[8., 9., 10.], [9.8, 9.9, 10.]] {
             for reversed in [false, true] {
                 let mut doc = CadDocument::new();
-                let copies = [(0., 1.), (100., 1.), (200., 1.5), (300., 0.5), (400., 1.)];
+                // A 0.98 fallback at 4900 and an exact fit at 5000 used to
+                // share a key because each used its own spatial cell width.
+                let copies = [
+                    (0., 1.), (100., 1.), (200., 1.5), (300., 0.5),
+                    (400., 1.), (4900., 1.), (5000., 1.),
+                ];
                 for (x, scale) in copies {
                     let mut rings = radii.to_vec();
                     if x == 400. {
@@ -1516,6 +1542,26 @@ mod tests {
                     assert_eq!(m.bbox, [x - r, -r, x + r, r]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_nearby_single_circle_cannot_displace_a_complete_ring_fit() {
+        for x in [100.5, 102.] {
+            let mut doc = CadDocument::new();
+            for (cx, radius) in [(0., 5.), (0., 10.), (x, 10.2), (103.5, 5.), (103.5, 10.)] {
+                let ring = Circle::from_coords(cx, 0., 0., radius);
+                doc.add_entity(EntityType::Circle(ring)).unwrap();
+            }
+            let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+                .unwrap();
+            let result = match_symbol_in_ir(
+                &ir, [-11., -11., 11., 11.], 0.8, false, false, &[], 0,
+            ).unwrap();
+            assert_eq!(result.total_matches, 2, "distractor at {x}");
+            assert_eq!(result.matches[1].center, [103.5, 0.]);
+            assert_eq!(result.matches[1].scale, 1.);
+            assert!(!result.truncated);
         }
     }
 
