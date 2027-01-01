@@ -2038,14 +2038,9 @@ fn render_prepared_into_pdf_doc(
     // Model pages carry no viewports (`PreparedLayout::ps_viewports` is paper-only), so they keep
     // their own unit scale.
     let frame_scale = if plot.is_none() && !prepared.ps_viewports.is_empty() {
-        frame_scale::resolve(
-            doc,
-            model_units,
-            prepared,
-            vp,
-            scale_bbox_opt.unwrap_or(target_bbox).into(),
-            &ir,
-        )
+        let bounds = scale_bbox_opt.unwrap_or(target_bbox).into();
+        let sheet_frame = scale_bbox_opt.or_else(|| ctx.bbox_opt.is_none().then_some(target_bbox)).map(Into::into);
+        frame_scale::resolve(doc, model_units, prepared, vp, frame_scale::FrameRegion { bounds, sheet_frame }, &ir)
     } else {
         frame_scale::FrameScale::NoViewport
     };

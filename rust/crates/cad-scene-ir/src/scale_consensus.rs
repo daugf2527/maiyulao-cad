@@ -243,24 +243,27 @@ fn parse_nts_cue(raw: &str) -> bool {
 const ISO_A_SHEETS_MM: [(f64, f64); 5] =
     [(841.0, 1189.0), (594.0, 841.0), (420.0, 594.0), (297.0, 420.0), (210.0, 297.0)];
 
-/// One printed-scale vote of a text line. `sheet` is the ISO A size the ratio is printed for
-/// (`1:100 @ A1`), as an index into [`ISO_A_SHEETS_MM`].
+/// One printed-scale vote of a text line. `votable` marks whether it passes
+/// `PREFERRED_SCALE_DENOMS` (checked only after sheet-bound alternatives verify consistency and
+/// pick the current page's sheet).
 struct RatioVote {
     ratio: f64,
-    sheet: Option<u8>,
+    votable: bool,
+    sheet: scale_lex::SheetQualifier,
 }
 
 fn extract_printed_scale_ratios(raw: &str, out: &mut Vec<f64>) {
-    // Drawing-text evidence keeps every sheet-bound alternative: it only needs one to fit.
+    // Drawing-text evidence keeps every preferred, sheet-bound alternative: it only needs one to fit.
     let mut votes = Vec::new();
     let _ = printed_ratio_votes(raw, false, &mut votes);
-    out.extend(votes.iter().map(|v| v.ratio));
+    out.extend(votes.into_iter().filter(|v| v.votable).map(|v| v.ratio));
 }
 
 /// Pushes every printed-scale vote of `raw` into `out`. Returns `true` when `raw` also states a
-/// `1:N` / `N:1` ratio that cannot vote: a fragment (`1/2:1`, `2.5:1`, `20:1:50`) or a value
-/// off the preferred list (`1:37`, `3:1`). On a scale-tagged line that is an explicit
-/// conflicting statement, so the caller must not calibrate the sheet from the other votes.
+/// `1:N` / `N:1` ratio (or a directly tagged / comma-listed non-unit ratio such as
+/// `SCALE 1:100 SCALE 20:10` or `SCALE 1:50,20:10`) that cannot vote. Preferred-list filtering
+/// for sheet-bound alternatives is deferred to [`choose_sheet_votes`] so `1:100 @ A1 / 1:141 @ A2`
+/// can still validate consistency and vote `1:100` on an A1 page.
 fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVote>) -> bool {
     let mut unresolved = false;
     // A full-width `１` still marks a scale (`比例 １:１００`); its fragment then cannot vote.
@@ -273,26 +276,24 @@ fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVo
                 .trim_end()
                 .ends_with("比例");
         if !one(r.left) && !one(r.right.as_ref()) {
-            if directly_tagged {
+            if directly_tagged || (allow_enlargement && r.comma_listed) {
                 unresolved = true;
             }
             continue;
         }
-        let preferred = |side: &str| {
-            side.parse::<f64>().ok().filter(|n| PREFERRED_SCALE_DENOMS.contains(n))
-        };
+        let parse_pos = |side: &str| side.parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
         let vote = if r.fragment {
             None
         } else if r.left == "1" {
             let right: &str = &r.right;
-            preferred(right)
+            parse_pos(right).map(|n| (n, PREFERRED_SCALE_DENOMS.contains(&n)))
         } else if allow_enlargement {
-            preferred(r.left).map(f64::recip)
+            parse_pos(r.left).map(|n| (n.recip(), PREFERRED_SCALE_DENOMS.contains(&n)))
         } else {
             continue;
         };
         match vote {
-            Some(ratio) => out.push(RatioVote { ratio, sheet: r.sheet }),
+            Some((ratio, votable)) => out.push(RatioVote { ratio, votable, sheet: r.sheet }),
             None => unresolved = true,
         }
     }
@@ -320,9 +321,17 @@ fn printed_ratio_votes(raw: &str, allow_enlargement: bool, out: &mut Vec<RatioVo
                 .iter()
                 .find(|&&p| (denom - p).abs() / p <= 1e-4)
             {
-                out.push(RatioVote { ratio: snapped, sheet: None });
+                out.push(RatioVote {
+                    ratio: snapped,
+                    votable: true,
+                    sheet: scale_lex::SheetQualifier::Absent,
+                });
             } else {
-                out.push(RatioVote { ratio: denom, sheet: None });
+                out.push(RatioVote {
+                    ratio: denom,
+                    votable: true,
+                    sheet: scale_lex::SheetQualifier::Absent,
+                });
             }
         }
     }
@@ -362,24 +371,46 @@ fn iso_a_sheet(width_mm: f64, height_mm: f64) -> Option<u8> {
 }
 
 /// `SCALE 1:100 @ A1` and `SCALE 1:100 @ A1 / 1:200 @ A3` bind each ratio to its named ISO 216
-/// sheet size. A sheet-bound ratio votes only when the page matches its sheet (or abstains as
-/// [`SheetChoice::Unbound`] on any other or unknown page). Multiple sheet-bound votes must also
-/// describe the same real-world long side within ISO 216 dimensional tolerance intervals.
+/// sheet size. An unsupported sheet qualifier (`@ A5`, `@ A10`, `@ A1X`) abstains rather than
+/// falling through as a free vote. Multiple sheet-bound votes must describe the same real-world
+/// long side within ISO 216 dimensional tolerance intervals before preferred-list filtering is
+/// applied to the vote selected for the current page.
 fn choose_sheet_votes(
     votes: Vec<RatioVote>,
     sheet_mm: Option<(f64, f64)>,
     out: &mut Vec<f64>,
 ) -> SheetChoice {
-    let (bound, free): (Vec<RatioVote>, Vec<RatioVote>) =
-        votes.into_iter().partition(|v| v.sheet.is_some());
-    out.extend(free.iter().map(|v| v.ratio));
+    use scale_lex::SheetQualifier;
+    let mut free_unvotable = false;
+    let mut has_unsupported = false;
+    let mut bound: Vec<(RatioVote, u8)> = Vec::new();
+    for v in votes {
+        match v.sheet {
+            SheetQualifier::Absent => {
+                if v.votable {
+                    out.push(v.ratio);
+                } else {
+                    free_unvotable = true;
+                }
+            }
+            SheetQualifier::Known(size) => bound.push((v, size)),
+            SheetQualifier::Unsupported => has_unsupported = true,
+        }
+    }
+    if has_unsupported {
+        return SheetChoice::Unbound;
+    }
     if bound.is_empty() {
-        return SheetChoice::Voted;
+        return if free_unvotable {
+            SheetChoice::Unbound
+        } else {
+            SheetChoice::Voted
+        };
     }
     let mut lo = f64::NEG_INFINITY;
     let mut hi = f64::INFINITY;
-    for v in &bound {
-        let Some(&(_, long)) = v.sheet.and_then(|n| ISO_A_SHEETS_MM.get(usize::from(n))) else {
+    for &(ref v, size) in &bound {
+        let Some(&(_, long)) = ISO_A_SHEETS_MM.get(usize::from(size)) else {
             return SheetChoice::Unbound;
         };
         let tol = iso_216_tol_mm(long);
@@ -390,12 +421,16 @@ fn choose_sheet_votes(
         return SheetChoice::Conflict;
     }
     let page = sheet_mm.and_then(|(w, h)| iso_a_sheet(w, h));
-    match bound.iter().find(|v| page.is_some() && v.sheet == page) {
-        Some(v) => {
+    match bound.iter().find(|&&(_, size)| page == Some(size)) {
+        Some((v, _)) if v.votable => {
             out.push(v.ratio);
-            SheetChoice::Voted
+            if free_unvotable {
+                SheetChoice::Unbound
+            } else {
+                SheetChoice::Voted
+            }
         }
-        None => SheetChoice::Unbound,
+        _ => SheetChoice::Unbound,
     }
 }
 
@@ -1996,11 +2031,25 @@ mod tests {
         let mut ratios = Vec::new();
         extract_printed_scale_ratios("1:100 @A1/1:200 @A3", &mut ratios);
         assert_eq!(ratios, vec![100.0, 200.0]);
-        // Non-unit ratios directly tagged by SCALE/比例 conflict with other votes instead of being skipped.
+        // Non-unit ratios directly tagged by SCALE/比例 or inside a tagged comma list conflict
+        // instead of being skipped; a dot between digits is never treated as a list separator.
         assert_eq!(resolve(&["SCALE 1:100 SCALE 20:10"], None), multi);
         assert_eq!(resolve(&["SCALE 20:10"], None), none);
         assert_eq!(resolve(&["SCALE 1:100 SCALE 2:1"], None), multi);
         assert_eq!(resolve(&["比例 1:100 比例 20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50,20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50, 20:10"], None), multi);
+        assert_eq!(resolve(&["SCALE 1:50.20:10"], None), none);
+        // Unsupported sheet qualifiers abstain instead of degrading into free votes.
+        for line in ["SCALE 1:100 @ A5", "SCALE 1:100 @ A10", "SCALE 1:100 @ A1X", "SCALE 1:100 @ Letter"] {
+            assert_eq!(resolve(&[line], a1), none, "{line}");
+            assert_eq!(resolve(&[line, "SCALE 1:100"], a1), multi, "{line} + 1:100");
+        }
+        // Deferred preferred-list check: A1×100 [83800, 84400] overlaps A2×141 [83472, 84036].
+        let a2 = Some((420.0, 594.0));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a1), printed(100.0));
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a2), none);
+        assert_eq!(resolve(&["SCALE 1:100 @ A1 / 1:141 @ A2"], a3), none);
         // ISO 216 sheet tolerance rejects pages well outside standard tolerances (e.g. 1.5% off A1).
         assert_eq!(iso_a_sheet(841.0, 594.0), Some(1));
         assert_eq!(iso_a_sheet(854.0, 594.0), None);

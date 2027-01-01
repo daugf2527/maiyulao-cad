@@ -4199,6 +4199,14 @@ pub(crate) mod tests {
         assert_eq!(out.scale_source, "printed_scale");
         assert_eq!(out.doc.header.insertion_units, 4);
 
+        // Negative control: the exact same `SCALE 1:100 @ A1` text on a 300x200 mm page abstains.
+        let wrong_sheet = build_minimal_pdf(mm_to_pt(300.0), mm_to_pt(200.0), 0, &s, None, false);
+        let wrong_path = dir.path().join("metric_room_wrong_sheet.pdf");
+        std::fs::write(&wrong_path, wrong_sheet).unwrap();
+        let wrong_out = load_pdf_as_cad_document(&wrong_path).expect("load mismatched-sheet PDF");
+        assert_eq!(wrong_out.scale_ratio, None);
+        assert_eq!(wrong_out.scale_source, "uncalibrated");
+
         #[cfg(feature = "domain-packs")]
         {
             let rooms = crate::domains::aec_rooms::extract_virtual_rooms_rs(

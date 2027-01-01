@@ -649,7 +649,8 @@ fn unitless_sheet_bound_label_picks_the_frames_sheet_like_import() {
     assert!(info.ambiguous_frame_scale);
     assert_eq!(info.model_mm_per_paper_mm, None);
 
-    // A --bbox crop is no ISO sheet, so the alternatives abstain even with the agreeing view.
+    // A --bbox crop is no ISO sheet, so the alternatives abstain even if the crop happens to
+    // have exact ISO A1 dimensions (841 x 594).
     let src = tmp.path().join("crop.dxf");
     let crop = tmp.path().join("crop.pdf");
     DxfWriter::new(&sheet_bound_label(40000.)).write_to_file(&src).unwrap();
@@ -660,6 +661,22 @@ fn unitless_sheet_bound_label_picks_the_frames_sheet_like_import() {
         false,
         "color",
         Some((0., 0., 700., 594.)),
+        None,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(outcome.pages[0].ambiguous_frame_scale);
+    assert_eq!(outcome.pages[0].model_mm_per_paper_mm, None);
+
+    let iso_crop = tmp.path().join("crop_a1_size.pdf");
+    let outcome = super::super::export_pdf_impl(
+        src.to_str().unwrap(),
+        iso_crop.to_str().unwrap(),
+        "Layout1",
+        false,
+        "color",
+        Some((0., 0., 841., 594.)),
         None,
         None,
         false,

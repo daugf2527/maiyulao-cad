@@ -130,23 +130,35 @@ pub(super) fn ends_with_scale_tag(before: &str) -> bool {
 const COLONS: [char; 2] = [':', '\u{ff1a}'];
 const SLASHES: [char; 2] = ['/', '\u{ff0f}'];
 
+/// Parsed `@ A<n>` sheet qualifier immediately following a ratio.
+/// `Absent` lets a ratio vote freely; `Unsupported` (`@ A5`, `@ A10`, `@ A1X`, `@ Letter`)
+/// MUST abstain instead of silently degrading into a free vote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SheetQualifier {
+    Absent,
+    Known(u8),
+    Unsupported,
+}
+
 /// One `a:b` candidate: the integer digit runs on both sides of a colon, with ISO 80000-1
 /// non-breaking/thin space thousands groups joined (`1:1\u{202f}000`, `1:1\u{a0}000`,
 /// `1:1\u{2009}000`). `.` and `,` are never folded as thousands separators because ISO 80000-1
 /// reserves both as decimal markers across locales (`1:2.500` and `1:1,000` are ambiguous).
 /// `fragment` marks a candidate that must not vote on its own: a side longer than five digits,
-/// a decimal or locale-ambiguous separator (`2.5:1`, `1,2:1`, `1:100.5`, `1:2.500`, `1:1,000`),
-/// a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`, but not the hyphenated label
-/// `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side written in full-width
-/// digits (`１:１００`), or a denominator an ordinary space leaves ambiguous (`1:1 250` reads as
-/// `1:1` and as `1:1250`). `sheet` is the ISO A size the ratio is printed for (`1:100 @ A1`).
-/// `before` is the slice preceding the numerator for direct-tag checks.
+/// a decimal or locale-ambiguous separator (`2.5:1`, `1,2:1`, `1:100.5`, `1:2.500`, `1:1,000`,
+/// `1:50.20:10`), a fraction (`1/2:1`, `1:2/3`), a signed number (`-1:50`, but not the
+/// hyphenated label `DETAIL A-1:50`), one component of a chained ratio (`20:1:50`), a side
+/// written in full-width digits (`１:１００`), or a denominator an ordinary space leaves ambiguous
+/// (`1:1 250` reads as `1:1` and as `1:1250`). `sheet` preserves any `@ ...` qualifier.
+/// `comma_listed` is true when a comma immediately follows a prior ratio (`1:50,20:10`), so a
+/// tagged list inherits the line's scale tag. `before` is the slice preceding the numerator.
 pub(super) struct PrintedRatio<'a> {
     pub before: &'a str,
     pub left: &'a str,
     pub right: Cow<'a, str>,
     pub fragment: bool,
-    pub sheet: Option<u8>,
+    pub sheet: SheetQualifier,
+    pub comma_listed: bool,
 }
 
 pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> {
@@ -196,6 +208,7 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             right: denominator,
             fragment,
             sheet: iso_sheet(after),
+            comma_listed: after_comma_ratio(before),
         })
     })
 }
@@ -230,21 +243,30 @@ fn thousands_groups<'a>(lead: &str, after: &'a str) -> Option<(String, &'a str)>
     sep.map(|_| (joined, rest))
 }
 
-/// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`),
-/// while allowing a compact comma-separated list of ratios (`1:50,1:50`).
+/// Reject decimal or locale-grouped denominators (`1:100.5`, `1:2.500`, `1:1,000`, `1:1,5`,
+/// `1:50.20:10`). Only `,` may separate a compact list of ratios (`1:50,1:50`, `1:50,20:10`);
+/// `.` before digits is never treated as a list separator.
 fn decimal_or_grouped_tail(after: &str) -> bool {
-    let Some(suffix) = after.strip_prefix(['.', ',']) else {
+    if let Some(suffix) = after.strip_prefix('.') {
+        return suffix.starts_with(is_digit);
+    }
+    let Some(suffix) = after.strip_prefix(',') else {
         return false;
     };
     let next_digits = suffix.trim_start_matches(is_digit);
     next_digits.len() < suffix.len() && !next_digits.trim_start().starts_with(COLONS)
 }
 
-/// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`)
-/// without discarding list separators after a prior ratio (`1:50,1:50`) or abbreviations/labels
-/// (`No.1:50`, `SCALE,1:50`).
+/// Reject decimal or locale-grouped numerators (`1,2:1`, `1.2:1`, `1,000:1`, `.5:1`, `,5:1`,
+/// `1:50.20:10`) without discarding comma list separators after a prior ratio (`1:50,1:50`)
+/// or abbreviations/labels (`No.1:50`, `SCALE,1:50`).
 fn decimal_or_grouped_numerator(before: &str) -> bool {
-    let Some(head) = before.strip_suffix(['.', ',']) else {
+    if let Some(head) = before.strip_suffix('.') {
+        let prev_digits = head.trim_end_matches(is_digit);
+        return prev_digits.len() < head.len()
+            || !head.chars().next_back().is_some_and(char::is_alphabetic);
+    }
+    let Some(head) = before.strip_suffix(',') else {
         return false;
     };
     let prev_digits = head.trim_end_matches(is_digit);
@@ -252,6 +274,16 @@ fn decimal_or_grouped_numerator(before: &str) -> bool {
         return !prev_digits.trim_end().ends_with(COLONS);
     }
     !head.chars().next_back().is_some_and(char::is_alphabetic)
+}
+
+/// True when `before` ends with a comma after a prior ratio (`1:50,20:10` or `1:50, 20:10`),
+/// so a tagged line's comma-separated ratio inherits the line's scale tag.
+fn after_comma_ratio(before: &str) -> bool {
+    let Some(head) = before.trim_end().strip_suffix(',') else {
+        return false;
+    };
+    let prev_digits = head.trim_end_matches(is_digit);
+    prev_digits.len() < head.len() && prev_digits.trim_end().ends_with(COLONS)
 }
 
 /// `1:1 000`, `1:1 250`, `1:50 100`: after a one-to-three-digit denominator, whitespace and then
@@ -290,15 +322,24 @@ fn fraction_numerator(before: &str) -> bool {
     })
 }
 
-/// `@ A1` right after a ratio: the ISO 216 A size (`A0`..`A4`) the ratio is printed for.
-fn iso_sheet(after: &str) -> Option<u8> {
-    let rest = after.trim_start().strip_prefix(['@', '\u{ff20}'])?.trim_start();
-    let mut chars = rest.strip_prefix(['A', 'a'])?.chars();
-    let size = chars.next()?.to_digit(10).filter(|&n| n <= 4)?;
+/// `@ A1` right after a ratio: preserves whether a qualifier is absent, a known ISO 216 A size
+/// (`A0`..`A4`), or present but unsupported (`@ A5`, `@ A10`, `@ A1X`, `@ Letter`).
+fn iso_sheet(after: &str) -> SheetQualifier {
+    let Some(rest) = after.trim_start().strip_prefix(['@', '\u{ff20}']) else {
+        return SheetQualifier::Absent;
+    };
+    let rest = rest.trim_start();
+    let Some(tail) = rest.strip_prefix(['A', 'a']) else {
+        return SheetQualifier::Unsupported;
+    };
+    let mut chars = tail.chars();
+    let Some(size) = chars.next().and_then(|c| c.to_digit(10)).filter(|&n| n <= 4) else {
+        return SheetQualifier::Unsupported;
+    };
     if chars.next().is_some_and(is_word) {
-        return None;
+        return SheetQualifier::Unsupported;
     }
-    u8::try_from(size).ok()
+    u8::try_from(size).map_or(SheetQualifier::Unsupported, SheetQualifier::Known)
 }
 
 /// Groups of one imperial printed-scale match: `(whole, num, den, feet)`.
