@@ -2410,21 +2410,36 @@ fn extract_rooms_on_layers_with_budget(
                 if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
                     island_polys.push((e.points.clone(), RingSources::entity(ei)));
                 }
-            } else if e.etype == "ARC" {
-                // Keep both endpoints open. Only the column graph can close the
-                // path, possibly with edges belonging to other source entities.
-                col_segs.extend(e.points.windows(2).map(|pair| (pair[0], pair[1], Some(ei))));
+            } else {
+                // An open ARC, elliptical arc or SPLINE is one piece of a column outline.
+                // Keep both endpoints open. Only the column graph can close the path,
+                // possibly with edges belonging to other source entities.
+                col_segs.extend(
+                    e.points
+                        .windows(2)
+                        .filter(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]) > 1e-6)
+                        .map(|pair| (pair[0], pair[1], Some(ei))),
+                );
             }
             continue;
         }
 
-        // A closed conic on an explicit wall layer is a curved boundary. Other
-        // circles and ellipses (columns, symbols, grid bubbles) keep their own roles.
-        let closed_wall = role == EntityRole::ExplicitWall
-            && e.closed
-            && matches!(e.etype.as_str(), "CIRCLE" | "ELLIPSE");
-        if e.etype == "ARC" || closed_wall {
-            if role == EntityRole::ExplicitWall {
+        // Every curve on an explicit wall layer is a curved boundary: arcs, elliptical
+        // arcs and splines, open or closed. Curves on other layers (columns, symbols,
+        // grid bubbles) keep their own roles.
+        let wall_curve = role == EntityRole::ExplicitWall
+            && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE");
+        if e.etype == "ARC" || wall_curve {
+            if wall_curve {
+                // A closed curve bounds a face of its own. Below the island threshold it
+                // is a sleeve or a symbol: it must neither be subtracted as a wall void
+                // nor count toward the curved evidence that confirms single-line walls.
+                if e.closed
+                    && (e.points.len() < 3
+                        || poly_signed_area(&e.points).abs() < min_island_area_cad)
+                {
+                    continue;
+                }
                 let sampled = match e.projected_arc.as_deref() {
                     Some(pa) => {
                         wall_curves.insert(ei, w_min);
@@ -2448,7 +2463,9 @@ fn extract_rooms_on_layers_with_budget(
                         });
                     }
                 }
-                if !closed_wall && !in_small_repeated_block {
+                // Only a circular ARC reads as a door swing; closed rings, elliptical
+                // arcs and splines are wall geometry alone.
+                if e.etype == "ARC" && !e.closed && !in_small_repeated_block {
                     wall_arc_candidates.extend(door_arc_from_entity(e, g_min, g_max));
                 }
                 continue;
@@ -6279,30 +6296,89 @@ mod tests {
     }
 
     #[test]
-    fn curved_column_arcs_only_deduct_closed_rings() {
+    fn curved_column_pieces_only_deduct_closed_rings() {
+        use acadrust::entities::{Ellipse, Spline};
         use std::f64::consts::{PI, TAU};
-        for (pieces, drawn) in [(2, 1), (2, 2), (4, 4), (8, 8)] {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Piece {
+            Arc,
+            Ellipse,
+            Spline,
+        }
+        const CHORDS: u32 = 8;
+        for (kind, pieces, drawn) in [
+            (Piece::Arc, 2, 1),
+            (Piece::Arc, 2, 2),
+            (Piece::Arc, 4, 4),
+            (Piece::Arc, 8, 8),
+            (Piece::Ellipse, 4, 3),
+            (Piece::Ellipse, 4, 4),
+            (Piece::Spline, 4, 3),
+            (Piece::Spline, 4, 4),
+        ] {
             let mut doc = CadDocument::new();
             doc.header.insertion_units = 4;
             add_poly(&mut doc, &[(0., 0.), (5000., 0.), (5000., 4000.), (0., 4000.)], true, "A-WALL");
             for (x, y) in [(1200., 1000.), (3600., 1000.), (1200., 3000.), (3600., 3000.)] {
                 for i in 0..drawn {
-                    let mut arc = Arc::new();
-                    arc.common.layer = "A-COLS".into();
-                    arc.center = Vector3::new(x, y, 0.);
-                    arc.radius = 500.;
-                    arc.start_angle = TAU * f64::from(i) / f64::from(pieces);
-                    arc.end_angle = TAU * f64::from(i + 1) / f64::from(pieces);
-                    doc.add_entity(EntityType::Arc(arc)).unwrap();
+                    let a0 = TAU * f64::from(i) / f64::from(pieces);
+                    let a1 = TAU * f64::from(i + 1) / f64::from(pieces);
+                    let shape = match kind {
+                        Piece::Arc => {
+                            let mut arc = Arc::new();
+                            arc.common.layer = "A-COLS".into();
+                            arc.center = Vector3::new(x, y, 0.);
+                            arc.radius = 500.;
+                            arc.start_angle = a0;
+                            arc.end_angle = a1;
+                            EntityType::Arc(arc)
+                        }
+                        Piece::Ellipse => {
+                            let mut el = Ellipse::new();
+                            el.common.layer = "A-COLS".into();
+                            el.center = Vector3::new(x, y, 0.);
+                            el.major_axis = Vector3::new(500., 0., 0.);
+                            el.minor_axis_ratio = 0.6;
+                            el.start_parameter = a0;
+                            el.end_parameter = a1;
+                            EntityType::Ellipse(el)
+                        }
+                        Piece::Spline => {
+                            // Degree 1 keeps the outline on known chords of the circle.
+                            let points = (0..=CHORDS)
+                                .map(|k| {
+                                    let t = a0 + (a1 - a0) * f64::from(k) / f64::from(CHORDS);
+                                    Vector3::new(x + 500. * t.cos(), y + 500. * t.sin(), 0.)
+                                })
+                                .collect();
+                            let mut sp = Spline::from_control_points(1, points);
+                            sp.common.layer = "A-COLS".into();
+                            EntityType::Spline(sp)
+                        }
+                    };
+                    doc.add_entity(shape).unwrap();
                 }
             }
             let report = extract_virtual_rooms_from_doc(&doc, "columns.dxf", "Model", false, None).unwrap();
-            assert_eq!(report.virtual_rooms.len(), 1);
+            assert_eq!(report.virtual_rooms.len(), 1, "{kind:?} {drawn}/{pieces}");
             let room = &report.virtual_rooms[0];
             let closed = drawn == pieces;
-            let expected = if closed { 20. - PI } else { 20. };
-            assert_eq!(room.subtracted_islands, if closed { 4 } else { 0 });
-            assert!((room.area_m2.unwrap() - expected).abs() <= 0.01, "{pieces} arcs: {:?}", room.area_m2);
+            let column_m2 = match kind {
+                Piece::Arc => PI * 0.25,
+                Piece::Ellipse => PI * 0.5 * 0.3,
+                Piece::Spline => {
+                    let n = f64::from(CHORDS * pieces);
+                    0.5 * n * 0.25 * (TAU / n).sin()
+                }
+            };
+            let expected = if closed { 20. - 4. * column_m2 } else { 20. };
+            let tol = if kind == Piece::Spline { 0.02 } else { 0.01 };
+            assert_eq!(room.subtracted_islands, if closed { 4 } else { 0 }, "{kind:?} {drawn}/{pieces}");
+            assert!(
+                (room.area_m2.unwrap() - expected).abs() <= tol,
+                "{kind:?} {drawn}/{pieces}: {:?} vs {expected}",
+                room.area_m2
+            );
             assert_holes_conserve_area(room);
             assert!(room.validate_geometry_contract());
             assert!(report.door_openings.is_empty());
@@ -6310,44 +6386,130 @@ mod tests {
     }
 
     #[test]
-    fn curved_room_wall_conics_require_a_closed_wall() {
-        use acadrust::entities::{Circle, Ellipse};
+    fn curved_room_walls_cover_conics_and_splines_on_wall_layers() {
+        use acadrust::entities::{Circle, Ellipse, Spline};
         use std::f64::consts::{PI, TAU};
-        for (ellipse, layer, sweep, expected) in [
-            (false, "A-WALL", TAU, Some(4. * PI)),
-            (true, "A-WALL", TAU, Some(2. * PI)),
-            (true, "A-WALL", PI, None),
-            (false, "A-COLS", TAU, None),
-            (false, "A-FURN", TAU, None),
+        #[derive(Clone, Copy, Debug)]
+        enum Shape {
+            Circle,
+            Ellipse { sweep: f64, chord: bool },
+            ClosedSpline,
+        }
+        const SIDES: u32 = 32;
+        let spline_m2 = 0.5 * f64::from(SIDES) * 4. * (TAU / f64::from(SIDES)).sin();
+        for (shape, layer, expected) in [
+            (Shape::Circle, "A-WALL", Some(4. * PI)),
+            (Shape::Ellipse { sweep: TAU, chord: false }, "A-WALL", Some(2. * PI)),
+            // An open elliptical arc is a wall piece: it bounds nothing alone,
+            // and closes a room together with a straight wall.
+            (Shape::Ellipse { sweep: PI, chord: false }, "A-WALL", None),
+            (Shape::Ellipse { sweep: PI, chord: true }, "A-WALL", Some(PI)),
+            (Shape::ClosedSpline, "A-WALL", Some(spline_m2)),
+            (Shape::Circle, "A-COLS", None),
+            (Shape::Circle, "A-FURN", None),
+            (Shape::ClosedSpline, "A-FURN", None),
         ] {
             let mut doc = CadDocument::new();
             doc.header.insertion_units = 4;
-            let shape = if ellipse {
-                let mut el = Ellipse::new();
-                el.common.layer = layer.into();
-                el.major_axis = Vector3::new(2000., 0., 0.);
-                el.minor_axis_ratio = 0.5;
-                el.end_parameter = sweep;
-                EntityType::Ellipse(el)
-            } else {
-                let mut circle = Circle::from_coords(0., 0., 0., 2000.);
-                circle.common.layer = layer.into();
-                EntityType::Circle(circle)
+            let entity = match shape {
+                Shape::Circle => {
+                    let mut circle = Circle::from_coords(0., 0., 0., 2000.);
+                    circle.common.layer = layer.into();
+                    EntityType::Circle(circle)
+                }
+                Shape::Ellipse { sweep, chord } => {
+                    if chord {
+                        let mut line = Line::from_coords(-2000., 0., 0., 2000., 0., 0.);
+                        line.common.layer = layer.into();
+                        doc.add_entity(EntityType::Line(line)).unwrap();
+                    }
+                    let mut el = Ellipse::new();
+                    el.common.layer = layer.into();
+                    el.major_axis = Vector3::new(2000., 0., 0.);
+                    el.minor_axis_ratio = 0.5;
+                    el.start_parameter = 0.;
+                    el.end_parameter = sweep;
+                    EntityType::Ellipse(el)
+                }
+                Shape::ClosedSpline => {
+                    let points = (0..SIDES)
+                        .map(|k| {
+                            let t = TAU * f64::from(k) / f64::from(SIDES);
+                            Vector3::new(2000. * t.cos(), 2000. * t.sin(), 0.)
+                        })
+                        .collect();
+                    let mut sp = Spline::from_control_points(1, points);
+                    sp.flags.closed = true;
+                    sp.common.layer = layer.into();
+                    EntityType::Spline(sp)
+                }
             };
-            doc.add_entity(shape).unwrap();
+            doc.add_entity(entity).unwrap();
             doc.add_entity(EntityType::Text(
                 Text::with_value("会议室", Vector3::new(0., 80., 0.)).with_height(180.),
             )).unwrap();
             let report = extract_virtual_rooms_from_doc(&doc, "room.dxf", "Model", false, None).unwrap();
-            assert_eq!(report.virtual_rooms.len(), usize::from(expected.is_some()), "{layer} ellipse={ellipse}");
+            assert_eq!(report.virtual_rooms.len(), usize::from(expected.is_some()), "{layer} {shape:?}");
             if let Some(area) = expected {
                 let room = &report.virtual_rooms[0];
                 assert_eq!(room.name.as_deref(), Some("会议室"));
-                assert!((room.area_m2.unwrap() - area).abs() <= 0.01);
+                assert!((room.area_m2.unwrap() - area).abs() <= 0.01, "{shape:?}: {:?} vs {area}", room.area_m2);
                 assert!(room.validate_geometry_contract());
                 assert!(report.door_openings.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn small_closed_curves_on_wall_layers_are_not_walls() {
+        use acadrust::entities::{Circle, Ellipse, Spline};
+        use std::f64::consts::TAU;
+        // Sleeves and symbols: 60 mm rings stay below the 0.02 m² island threshold.
+        let mut doc = CadDocument::new();
+        doc.header.insertion_units = 4;
+        add_poly(&mut doc, &[(0., 0.), (5000., 0.), (5000., 4000.), (0., 4000.)], true, "A-WALL");
+        for (i, x) in [1000., 2000., 3000., 4000.].into_iter().enumerate() {
+            let entity = match i {
+                0 | 1 => {
+                    let mut circle = Circle::from_coords(x, 1000. + 2000. * i as f64, 0., 60.);
+                    circle.common.layer = "A-WALL".into();
+                    EntityType::Circle(circle)
+                }
+                2 => {
+                    let mut el = Ellipse::new();
+                    el.common.layer = "A-WALL".into();
+                    el.center = Vector3::new(x, 1000., 0.);
+                    el.major_axis = Vector3::new(80., 0., 0.);
+                    el.minor_axis_ratio = 0.5;
+                    el.start_parameter = 0.;
+                    el.end_parameter = TAU;
+                    EntityType::Ellipse(el)
+                }
+                _ => {
+                    let points = (0..16)
+                        .map(|k| {
+                            let t = TAU * f64::from(k) / 16.;
+                            Vector3::new(x + 60. * t.cos(), 3000. + 60. * t.sin(), 0.)
+                        })
+                        .collect();
+                    let mut sp = Spline::from_control_points(1, points);
+                    sp.flags.closed = true;
+                    sp.common.layer = "A-WALL".into();
+                    EntityType::Spline(sp)
+                }
+            };
+            doc.add_entity(entity).unwrap();
+        }
+        doc.add_entity(EntityType::Text(
+            Text::with_value("办公室", Vector3::new(2500., 2000., 0.)).with_height(180.),
+        )).unwrap();
+        let report = extract_virtual_rooms_from_doc(&doc, "sleeves.dxf", "Model", false, None).unwrap();
+        assert_eq!(report.virtual_rooms.len(), 1, "{:?}", report.virtual_rooms);
+        let room = &report.virtual_rooms[0];
+        assert_eq!(room.subtracted_islands, 0);
+        assert!((room.area_m2.unwrap() - 20.).abs() <= 1e-6, "{:?}", room.area_m2);
+        assert!(room.validate_geometry_contract());
+        assert!(report.door_openings.is_empty());
     }
 
     #[test]
