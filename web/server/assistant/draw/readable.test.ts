@@ -52,3 +52,11 @@ test('the AI hears of level numbers for the style that a size really gets', () =
   assert.equal(isLevel(0.2, level(style('Standard', 0.0025)), style('Plan', 0.2, 2)), true)
   assert.equal(isLevel(300), false)
 })
+
+test('the style the drawing uses is found in any case for level numbers', () => {
+  const level: DimStyle = { ...style('Standard', 250), isLevel: true }
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: 'STANDARD' }, 300), true)
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: 'standard' }, 300), true)
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: 'Standard 2' }, 300), false)
+  assert.equal(hasLevelNumbers({ dimStyles: [level], dimStyle: '' }, 300), false)
+})

@@ -26,6 +26,32 @@ test('a dimension gets its line and its number where the page would put them', (
   assert.match(String(read({ type: 'dimension', from: [0, 0], to: [9, 0], line_at: [5, 5], style: 'Nope' })), /no dimension style "Nope"/)
 })
 
+test('a style and a layer are found in any case, as the CLI finds them, and keep the name of the drawing', () => {
+  const size = shape({ type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x', style: 'PLAN' })
+  assert.ok(size.type === 'dimension' && size.style === 'Plan')
+  // The drawing says STANDARD, and its table has Standard.
+  const standard = { name: 'Standard', height: 250 } as DimStyle
+  const upper = readStep({ type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x' }, { ...known, dimStyles: [standard], dimStyle: 'STANDARD' })
+  assert.ok(typeof upper !== 'string' && upper.shape.type === 'dimension' && upper.shape.style === 'Standard', String(upper))
+  assert.equal((read({ type: 'line', layer: 'wall', from: [0, 0], to: [5, 0] }) as { layer: string }).layer, 'Wall')
+  assert.match(String(read({ type: 'line', layer: 'OFF', from: [0, 0], to: [5, 0] })), /is hidden/)
+  assert.match(String(read({ type: 'line', layer: 'Walls', from: [0, 0], to: [5, 0] })), /no layer "Walls"/)
+})
+
+test('a dimension without a style the drawing has hears of the style, not of its points', () => {
+  const step = { type: 'dimension', from: [0, 0], to: [4000, 0], line_at: [1000, -600], axis: 'x' }
+  for (const dimStyle of ['Gone', '']) {
+    const words = String(readStep(step, { ...known, dimStyle }))
+    assert.match(words, /is not among its styles\. Give a style that "look" lists/, dimStyle)
+    assert.doesNotMatch(words, /needs from, to/)
+  }
+  assert.match(String(readStep(step, { ...known, dimStyles: [] })), /is not among its styles/)
+  assert.match(String(read({ ...step, style: 'Plan 2' })), /no dimension style "Plan 2"/)
+  assert.match(String(read({ ...step, style: 7 })), /no dimension style 7/)
+  // A style that is there and points that are wrong still say what the points need.
+  assert.match(String(read({ ...step, style: 'plan', to: [0, 9] })), /needs from, to and line_at/)
+})
+
 test('a line that comes back to its first point is a closed one, as the CLI wants it', () => {
   const back = shape({ type: 'polyline', points: [[0, 0], [5, 0], [5, 5], [0, 0]], bulges: [1, 0, 0, 0] })
   assert.deepEqual(back, { type: 'polyline', points: [[0, 0], [5, 0], [5, 5]], bulges: [1, 0, 0], closed: true })

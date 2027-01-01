@@ -1,3 +1,4 @@
+import { byName, tableKey } from '../../../shared/tableName.ts'
 import { isTiny } from '../../../shared/textHeight.ts'
 import type { DimStyle } from '../../../shared/types.ts'
 import type { Known } from './steps.ts'
@@ -29,17 +30,17 @@ export function readable(wanted: DimStyle, size: number, { dimStyles, textHeight
   const [found] = dimStyles.filter((style) => off(style) <= Math.log(CLOSE) && style.decimals >= decimals).sort((a, b) => off(a) - off(b))
   if (found) return { style: found, isNew: false }
   const plain = `DIM_${height}${decimals > 0 ? `_${decimals}` : ''}`
-  const taken = new Set(dimStyles.map(({ name }) => name.toUpperCase()))
+  const taken = new Set(dimStyles.map(({ name }) => tableKey(name)))
   let name = plain
-  for (let i = 2; taken.has(name.toUpperCase()); i++) name = `${plain}-${i}`
+  for (let i = 2; taken.has(tableKey(name)); i++) name = `${plain}-${i}`
   // The CLI makes it from "Standard" (`styles` in drawing/dimensions.rs), and names of styles are the same in any case.
-  const { comma = false, isLevel } = dimStyles.find((style) => style.name.toUpperCase() === 'STANDARD') ?? {}
+  const { comma = false, isLevel } = byName(dimStyles, 'Standard') ?? {}
   return { style: { name, height, decimals, comma, ...(isLevel && { isLevel }) }, isNew: true }
 }
 
 /** Whether the number of a new upright size stays level. It then lies across the lines beside it, and needs more room. */
 export function hasLevelNumbers({ dimStyles, dimStyle }: Pick<Known, 'dimStyles' | 'dimStyle'>, textHeight: number): boolean {
-  const wanted = dimStyles.find(({ name }) => name === dimStyle)
+  const wanted = byName(dimStyles, dimStyle)
   // Which style a size gets can also depend on its decimals.
   return wanted !== undefined && [1, 1 / 3].some((size) => readable(wanted, size, { dimStyles, textHeight }).style.isLevel)
 }
