@@ -484,6 +484,7 @@ pub(crate) struct PaperSummaryAccum {
     pub dims: Vec<DimItem>,
     pub native_tables: Vec<NativeTableItem>,
     pub boxes: Vec<(f64, f64, f64, f64)>,
+    pub unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
 }
 
 impl PaperSummaryAccum {
@@ -494,6 +495,7 @@ impl PaperSummaryAccum {
             dims: Vec::new(),
             native_tables: Vec::new(),
             boxes: Vec::new(),
+            unresolved_blocks: Default::default(),
         }
     }
 }
@@ -788,5 +790,6 @@ pub(crate) fn walk_paper_summary<'doc>(
     if outcome.cancelled {
         crate::cache_version::check_cancelled()?;
     }
+    ps.unresolved_blocks = outcome.unresolved_blocks;
     Ok(ps)
 }

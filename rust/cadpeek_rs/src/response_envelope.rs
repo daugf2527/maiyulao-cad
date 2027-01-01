@@ -932,6 +932,8 @@ pub struct AuditLayoutBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_gross_area_cad_lower_bound: Option<f64>,
     pub loops_incomplete: bool,
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    pub unresolved_block_names: &'a [String],
     pub degraded: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded_reasons: Vec<String>,
@@ -1064,6 +1066,7 @@ impl<'a> AuditLayoutBody<'a> {
             total_net_area_cad_lower_bound: res.total_net_area_cad_lower_bound,
             total_gross_area_cad_lower_bound: res.total_gross_area_cad_lower_bound,
             loops_incomplete: res.loops_incomplete,
+            unresolved_block_names: &res.unresolved_block_names,
             degraded,
             degraded_reasons,
             degraded_hints,

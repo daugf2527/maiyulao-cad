@@ -1077,6 +1077,7 @@ pub enum DegradedReasonKind {
     XrefCycleTruncated,
     DwgSkippedUnknownObjects,
     UnresolvedBlockRecords,
+    UnresolvedBlockRefs,
     /// Entities with non-finite or out-of-range (`> MAX_SAFE_COORD`) coordinates, radii,
     /// angles or bulges (`ProbeInfo.invalid_entities`). They carry no defined geometry, so
     /// every consumer excludes them and any total built without them is incomplete.
@@ -1104,6 +1105,8 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated
         } else if raw.starts_with("dwg_skipped_unknown_objects(") {
             Self::DwgSkippedUnknownObjects
+        } else if raw.starts_with("unresolved_block_refs(") {
+            Self::UnresolvedBlockRefs
         } else if raw.starts_with("unresolved_block_records(") {
             Self::UnresolvedBlockRecords
         } else if raw.starts_with("invalid_coordinates(") {
@@ -1151,6 +1154,7 @@ impl DegradedReasonKind {
             Self::NonPlanViewport | Self::PerspectiveViewport => DegradedScope::Viewport,
             Self::MemoryBudgetExceeded
             | Self::DegradedSplineGeometry
+            | Self::UnresolvedBlockRefs
             | Self::SceneTruncated
             | Self::SkippedSceneInputs
             | Self::LoopNodingBudgetExceeded
@@ -1161,6 +1165,9 @@ impl DegradedReasonKind {
         }
     }
 
+    /// Document-wide input defects, independent of the walked scene. Scene-scope defects such as
+    /// `UnresolvedBlockRefs` and `SceneTruncated` are counted per walk and already withdraw net,
+    /// gross and closed areas through the area engine's scene input degradations.
     #[inline]
     pub fn is_doc_completeness(self) -> bool {
         matches!(
@@ -1182,6 +1189,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => Some("xref_cycle_truncated"),
             Self::DwgSkippedUnknownObjects => Some("dwg_skipped_unknown_objects"),
             Self::UnresolvedBlockRecords => Some("unresolved_block_records"),
+            Self::UnresolvedBlockRefs => Some("unresolved_block_refs"),
             Self::InvalidCoordinates => Some("invalid_coordinates"),
             Self::MemoryBudgetExceeded => Some("memory_budget_exceeded"),
             Self::DegradedSplineGeometry => Some("degraded_spline_geometry"),
@@ -1206,7 +1214,7 @@ impl DegradedReasonKind {
             | Self::InvalidCoordinates => 2,
             Self::MemoryBudgetExceeded => 3,
             Self::DegradedSplineGeometry => 4,
-            Self::SceneTruncated | Self::SkippedSceneInputs => 5,
+            Self::SceneTruncated | Self::SkippedSceneInputs | Self::UnresolvedBlockRefs => 5,
             Self::LoopNodingBudgetExceeded => 6,
             Self::LoopCycleStepLimitReached => 7,
             Self::ConicOverlayPointBudget => 8,
@@ -1222,6 +1230,7 @@ impl DegradedReasonKind {
             Self::XrefCycleTruncated => format!("xref_cycle_truncated({count})"),
             Self::DwgSkippedUnknownObjects => format!("dwg_skipped_unknown_objects({count})"),
             Self::UnresolvedBlockRecords => format!("unresolved_block_records({count})"),
+            Self::UnresolvedBlockRefs => format!("unresolved_block_refs({count})"),
             Self::InvalidCoordinates => format!("invalid_coordinates({count})"),
             Self::SceneTruncated => format!("block_depth_truncated({count})"),
             Self::SkippedSceneInputs => format!("skipped_scene_inputs({count})"),
