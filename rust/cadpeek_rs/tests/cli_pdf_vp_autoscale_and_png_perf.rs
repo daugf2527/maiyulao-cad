@@ -40,11 +40,21 @@ fn write_synthetic_vp_pdf(out_path: &Path, vp_array_pdf: &str, text_line: &str) 
     let stream = format!(
         "0 0 0 RG 1 w 50 50 200 100 re S BT /F1 12 Tf 60 180 Td ({text_line}) Tj ET"
     );
+    let viewport = if vp_array_pdf.is_empty() {
+        String::new()
+    } else {
+        format!(" /VP {vp_array_pdf}")
+    };
+    write_single_page_pdf(out_path, "0 0 595 842", &stream, &viewport);
+}
+
+/// Write one Helvetica-resourced page with the given `/MediaBox`, content stream and extra keys.
+fn write_single_page_pdf(out_path: &Path, media_box: &str, stream: &str, extra_page_keys: &str) {
     let objs = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R /VP {vp_array_pdf} >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R{extra_page_keys} >>"
         ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
         format!("<< /Length {} >>\nstream\n{}\nendstream", stream.len(), stream),
@@ -68,6 +78,119 @@ fn write_synthetic_vp_pdf(out_path: &Path, vp_array_pdf: &str, text_line: &str) 
         .as_bytes(),
     );
     fs::write(out_path, pdf).expect("write synthetic pdf");
+}
+
+#[test]
+fn printed_scale_respects_enlargements_and_conflicting_votes_on_reopened_geometry() {
+    let td = tempfile::tempdir().expect("workspace");
+    // The PDF contains a 200 pt rectangle. Reopen the DXF to check the actual model width.
+    for (i, (label, expected, source)) in [
+        ("SCALE 20:1", Some(0.05), "printed_scale"),
+        ("SCALE: 2 : 1", Some(0.5), "printed_scale"),
+        ("SCALE 1:100 SCALE 1:5", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:1 2:1", None, "multi_scale_pdf_uncalibrated"),
+        (r#"SCALE 20:1 SCALE 1/4" = 1'-0""#, None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:50 SCALE 1:100", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100", Some(100.0), "printed_scale"),
+        ("SCALE 20:1 20:1", Some(0.05), "printed_scale"),
+        ("SCALE 20:1 NTS", None, "nts_abstained"),
+        ("2:1", None, "uncalibrated"),
+        ("SCALE 2.5:1", None, "uncalibrated"),
+        ("SCALE 20:10", None, "uncalibrated"),
+        ("SCALE 1:100.5", None, "uncalibrated"),
+        ("SCALE 1:100.", Some(100.0), "printed_scale"),
+        ("SCALE 20:1:50", None, "uncalibrated"),
+        // `scale` inside another word is not a tag, so N:1 there never enlarges the sheet.
+        ("GRAYSCALE 20:1", None, "uncalibrated"),
+        ("UPSCALE 2:1", None, "uncalibrated"),
+        ("SCALE1:100", Some(100.0), "printed_scale"),
+        // Fraction fragments and off-list tagged ratios are explicit conflicts, not skipped.
+        ("SCALE 1/2:1", None, "uncalibrated"),
+        ("SCALE 1:100 1/2:1", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100 SCALE 1:37", None, "multi_scale_pdf_uncalibrated"),
+        ("SCALE 1:100 SCALE 3:1", None, "multi_scale_pdf_uncalibrated"),
+    ].into_iter().enumerate() {
+        write_synthetic_vp_pdf(&td.path().join(format!("{i}.pdf")), "", label);
+        let out = eval_js(td.path(), &format!(r#"
+            const imp = cad.importPdf("{i}.pdf", "{i}.dxf");
+            const poly = cad.query("{i}.dxf", {{ type: "LWPOLYLINE" }}).entities[0];
+            return {{ imp, width: poly.bbox[2] - poly.bbox[0] }};
+        "#));
+        let result = &out["result"];
+        let imp = &result["imp"];
+        assert_eq!(imp["scale_source"], source, "{label}");
+        assert_eq!(imp["scale_ratio"].as_f64(), expected, "{label}");
+        assert_eq!(imp["insertion_units"], if expected.is_some() { 4 } else { 0 }, "{label}");
+        let width = result["width"].as_f64().expect("reopened rectangle width");
+        let model_mm = 200.0 * 25.4 / 72.0 * expected.unwrap_or(1.0);
+        assert!((width / model_mm - 1.0).abs() < 1e-6, "{label}: {width} vs {model_mm}");
+    }
+}
+
+#[test]
+fn printed_scale_conflicts_block_dimension_calibration_and_sheet_alternatives_follow_the_page() {
+    // Two exploded dimensions drawn in paper millimetres at 1:100: 50 mm reads `5000`, 60 mm
+    // reads `6000`. Without printed text the dimension probe calibrates the sheet at 1:100.
+    const DIMENSIONS: &str = "q 2.834645669 0 0 2.834645669 0 0 cm 0 0 0 RG 0 0 0 rg 0.25 w \
+        10 22 m 10 32 l S 60 22 m 60 32 l S 10 30 m 13 30.5 l 13 29.5 l h f \
+        60 30 m 57 30.5 l 57 29.5 l h f 13 30 m 57 30 l S BT /F1 4 Tf 31 31.5 Td (5000) Tj ET \
+        80 22 m 80 32 l S 140 22 m 140 32 l S 80 30 m 83 30.5 l 83 29.5 l h f \
+        140 30 m 137 30.5 l 137 29.5 l h f 83 30 m 137 30 l S BT /F1 4 Tf 106 31.5 Td (6000) Tj ET ";
+    const A4: &str = "0 0 595 842";
+    const A3: &str = "0 0 842 1191";
+    const A1: &str = "0 0 2384 1684";
+    let td = tempfile::tempdir().expect("workspace");
+    for (i, (media_box, label, expected, source)) in [
+        (A4, "", Some(100.0), "dimension_consensus"),
+        // A sheet that prints both 1:100 and 1:5 stays multi-scale even though its dimensions
+        // agree with one of them: the conflict must not hand calibration to the probe.
+        (A4, "SCALE 1:100 SCALE 1:5", None, "multi_scale_pdf_uncalibrated"),
+        (A4, "SCALE 1:100 @ A1 / 1:50 @ A3", None, "multi_scale_pdf_uncalibrated"),
+        // One drawing listed per plot size: the page picks its ratio.
+        (A3, "SCALE 1:100 @ A1 / 1:200 @ A3", Some(200.0), "printed_scale"),
+        (A1, "SCALE 1:100 @A1/1:200 @A3", Some(100.0), "printed_scale"),
+        // Printed on neither listed sheet, the text abstains and the dimensions decide.
+        (A4, "SCALE 1:100 @ A1 / 1:200 @ A3", Some(100.0), "dimension_consensus"),
+        // Locale-ambiguous `.` / `,` separators abstain instead of guessing 1000x or dropping prefix digits.
+        (A4, "SCALE 1:1,000", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1:2.500", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1,2:1", Some(100.0), "dimension_consensus"),
+        // Non-unit ratio directly tagged by SCALE conflicts with an existing vote.
+        (A4, "SCALE 1:100 SCALE 20:10", None, "multi_scale_pdf_uncalibrated"),
+        // A single sheet-bound ratio abstains on a non-matching sheet so dimensions decide.
+        (A3, "SCALE 1:100 @ A1", Some(100.0), "dimension_consensus"),
+        (A1, "SCALE 1:100 @ A1", Some(100.0), "printed_scale"),
+        // An ordinary space leaves `1:1` and `1:1000` both open: the text abstains, never reads
+        // either, and the dimensions decide as on an unlisted sheet.
+        (A4, "SCALE 1:1 000", Some(100.0), "dimension_consensus"),
+        (A4, "SCALE 1:1 250", Some(100.0), "dimension_consensus"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text = if label.is_empty() {
+            String::new()
+        } else {
+            format!("BT /F1 3.5 Tf 10 100 Td ({label}) Tj ET ")
+        };
+        let stream = format!("{DIMENSIONS}{text}Q");
+        write_single_page_pdf(&td.path().join(format!("dim{i}.pdf")), media_box, &stream, "");
+        let out = eval_js(td.path(), &format!(r#"
+            const imp = cad.importPdf("dim{i}.pdf", "dim{i}.dxf");
+            return {{ imp }};
+        "#));
+        let imp = &out["result"]["imp"];
+        assert_eq!(imp["scale_source"], source, "{label} on [{media_box}]: {imp}");
+        let ratio = imp["scale_ratio"].as_f64();
+        match expected {
+            Some(want) => assert!(
+                ratio.is_some_and(|r| (r / want - 1.0).abs() < 1e-6),
+                "{label} on [{media_box}]: {ratio:?} vs {want}"
+            ),
+            None => assert_eq!(ratio, None, "{label} on [{media_box}]"),
+        }
+        assert_eq!(imp["insertion_units"], if expected.is_some() { 4 } else { 0 }, "{label}");
+    }
 }
 
 #[test]
@@ -179,8 +302,8 @@ fn title_block_iso_wide_polylines_shadings_and_tiling_patterns_roundtrip_cleanly
 
             let tb = null;
             if ({has_tb}) {{
-                const m0 = cad.measure("tb.dwg", {{ loops: true, scale: 1.0, to_m: 0.001 }});
-                const l0 = cad.measure("tb.dwg", {{ length: true, scale: 1.0, to_m: 0.001 }});
+                const m0 = cad.measure("tb.dwg", {{ loops: true, unit: "mm" }});
+                const l0 = cad.measure("tb.dwg", {{ length: true, unit: "mm" }});
                 cad.render("tb.dwg", "tb.pdf");
                 const impTb = cad.importPdf("tb.pdf", "tb_back.dwg", {{ scale: 2.1334348046676813 }});
                 // Also verify automatic /VP import without passing scale!

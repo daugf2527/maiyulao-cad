@@ -16,7 +16,7 @@ use crate::pdf_export::{
 };
 use crate::doc_loader::load_cached_doc;
 use crate::{
-    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_can_show, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
     load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
@@ -82,6 +82,8 @@ pub struct FrameInfo {
     pub design_notes: Vec<DesignNoteBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub design_note_indices: Vec<usize>,
+    #[serde(flatten)]
+    pub design_note_counts: DesignNoteCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +94,35 @@ pub struct FrameInfo {
     pub total_sub_views_detected: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
+}
+
+/// A frame's own note and index counts before any output cap, so a `--fields frames`
+/// reader can tell a short list from a cut one. Detection records the totals, so every
+/// consumer of [`FramesOutput`] (CLI, MCP, PyO3, in-process) reports the same counts;
+/// the inspect output cap only sets the `*_truncated` flags.
+#[derive(Serialize, Clone, Default)]
+pub struct DesignNoteCounts {
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_notes_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_notes_truncated: bool,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_note_indices_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_note_indices_truncated: bool,
+}
+
+impl DesignNoteCounts {
+    /// Totals of a frame's lists as detected, with nothing cut yet. Every `FrameInfo`
+    /// constructor records them, so no consumer (detection, the smart-bbox fallback,
+    /// split-frame export) can publish a list without its total.
+    fn uncapped(notes: &[DesignNoteBlock], indices: &[usize]) -> Self {
+        Self {
+            design_notes_total: notes.len(),
+            design_note_indices_total: indices.len(),
+            ..Self::default()
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -1476,12 +1507,13 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let mut counts: Vec<(f64, usize)> = Vec::new();
+    let mut ratios: Vec<f64> = Vec::with_capacity(sub_dims.len());
     for d in sub_dims {
+        // An angle is not a length. Its degrees over its measurement would
+        // still vote as a scale, so skip it as `calibrated_scale` does.
+        if crate::dimensions_scale::is_angular_dim(d) {
+            continue;
+        }
         let Some(m) = d
             .measured_cad
             .filter(|v| v.is_finite() && v.abs() > f64::MIN_POSITIVE * 1e16)
@@ -1489,29 +1521,28 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        let Some(cap) = crate::topology::parse_first_number(&d.shown) else {
+        // A dimension can start with a constraint name or a count; imperial feet-inches
+        // and DIMALT dual-unit text resolve to the primary value, not its first digit.
+        let shown = d.shown.trim();
+        if shown.starts_with('-') {
+            continue;
+        }
+        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(shown)
+            .or_else(|| crate::topology::parse_first_number(shown))
+        else {
             continue;
         };
         if !cap.is_finite() || cap <= 0.0 {
             continue;
         }
         let r = cap / eff_m;
-        if !(1e-4..=1e5).contains(&r) {
-            continue;
-        }
-        let snapped = std_scales
-            .iter()
-            .copied()
-            .find(|&s| (r - s).abs() / s <= 0.025)
-            .unwrap_or_else(|| (r * 100.0).round() / 100.0);
-        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
-            entry.1 += 1;
-        } else {
-            counts.push((snapped, 1));
+        if (1e-4..=1e5).contains(&r) {
+            ratios.push(r);
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    counts.first().map(|(s, _)| *s)
+    crate::scale_consensus::cluster_scale_ratios(&ratios)
+        .first()
+        .map(|(s, _)| *s)
 }
 
 struct SubViewExtractionResult {
@@ -2262,6 +2293,43 @@ fn collect_raw_frame_candidates(
     raw_cands
 }
 
+// Only auto Model appends tables and design notes from other layouts, in those
+// layouts' paper coordinates. A paper layout can include viewport projections in
+// its own coordinates, so keep those items there.
+fn item_in_frame_space(inspect: &InspectOutput, space: Option<&str>) -> bool {
+    !inspect.raw_layout.eq_ignore_ascii_case("Model")
+        || space.is_none_or(|name| name.eq_ignore_ascii_case("Model"))
+}
+
+// Enumerate before filtering: frame indices refer to the full inspect arrays.
+fn frame_grid_entries(inspect: &InspectOutput) -> impl Iterator<Item = (usize, &GridTableItem)> {
+    inspect
+        .grid_tables
+        .iter()
+        .enumerate()
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
+}
+
+fn frame_native_entries(
+    inspect: &InspectOutput,
+) -> impl Iterator<Item = (usize, &NativeTableItem)> {
+    inspect
+        .native_tables
+        .iter()
+        .enumerate()
+        .filter(move |(_, table)| item_in_frame_space(inspect, table.space.as_deref()))
+}
+
+fn frame_note_entries(
+    inspect: &InspectOutput,
+) -> impl Iterator<Item = (usize, &DesignNoteBlock)> {
+    inspect
+        .design_notes
+        .iter()
+        .enumerate()
+        .filter(move |(_, note)| item_in_frame_space(inspect, note.space.as_deref()))
+}
+
 pub fn detect_frames_from_loaded(
     path_str: &str,
     doc: &CadDocument,
@@ -2340,18 +2408,10 @@ pub fn detect_frames_from_loaded(
         }
         let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
         for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
+            if !entity_can_show(e, &layer_states) {
                 continue;
             }
-            if let Some(eb) = crate::entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &blk_bboxes,
-                Some(&xclip_index),
-                cos_a,
-                sin_a,
-                true,
-            ) {
+            if let Some(eb) = crate::geometry_core::entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), Some(&xclip_index), cos_a, sin_a, true) {
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();
@@ -2469,10 +2529,7 @@ pub fn detect_frames_from_loaded(
             frame_texts.push(inspect.texts[item.data].clone());
         }
 
-        let frame_grid_with_idx: Vec<(usize, &GridTableItem)> = inspect
-            .grid_tables
-            .iter()
-            .enumerate()
+        let frame_grid_with_idx: Vec<(usize, &GridTableItem)> = frame_grid_entries(inspect)
             .filter(|(_, gt)| {
                 gt.bbox[0] >= xmin - pad
                     && gt.bbox[2] <= xmax + pad
@@ -2485,10 +2542,7 @@ pub fn detect_frames_from_loaded(
             .map(|(_, gt)| (*gt).clone())
             .collect();
 
-        let frame_native_with_idx: Vec<(usize, &NativeTableItem)> = inspect
-            .native_tables
-            .iter()
-            .enumerate()
+        let frame_native_with_idx: Vec<(usize, &NativeTableItem)> = frame_native_entries(inspect)
             .filter(|(_, nt)| {
                 nt.bbox[0] >= xmin - pad
                     && nt.bbox[2] <= xmax + pad
@@ -2505,10 +2559,7 @@ pub fn detect_frames_from_loaded(
             .map(|(idx, _)| *idx)
             .chain(frame_grid_with_idx.iter().map(|(idx, _)| inspect.native_tables.len() + *idx))
             .collect();
-        let design_note_indices: Vec<usize> = inspect
-            .design_notes
-            .iter()
-            .enumerate()
+        let design_note_indices: Vec<usize> = frame_note_entries(inspect)
             .filter(|(_, dn)| {
                 dn.bbox[0] >= xmin - pad
                     && dn.bbox[2] <= xmax + pad
@@ -2601,6 +2652,7 @@ pub fn detect_frames_from_loaded(
         let _ = (&frame_dims, &excl);
         let cand_bbox = cand.bbox;
         let (bbox, width, height) = published_frame_geometry(cand.bbox);
+        let design_note_counts = DesignNoteCounts::uncapped(&frame_notes, &design_note_indices);
         let frame_info = FrameInfo {
             index: 0,
             bbox,
@@ -2624,6 +2676,7 @@ pub fn detect_frames_from_loaded(
             table_indices,
             design_notes: frame_notes,
             design_note_indices,
+            design_note_counts,
             inferred_scale: frame_inferred_scale,
             sub_views: Vec::new(),
             sub_views_truncated: false,
@@ -2658,14 +2711,10 @@ pub fn detect_frames_from_loaded(
         let f_area = ((fx1 - fx0).abs() * (fy1 - fy0).abs()).max(0.0);
         let area_ratio = f_area / smart_area;
         if area_ratio < 0.35 && f.title_block.is_none() {
-            let coincides_with_table = inspect
-                .grid_tables
-                .iter()
-                .any(|gt| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
-                || inspect
-                    .native_tables
-                    .iter()
-                    .any(|nt| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
+            let coincides_with_table = frame_grid_entries(inspect)
+                .any(|(_, gt)| coincident_table_iou(f.bbox, gt.bbox) >= 0.80)
+                || frame_native_entries(inspect)
+                    .any(|(_, nt)| coincident_table_iou(f.bbox, nt.bbox) >= 0.80);
             let fw = (fx1 - fx0).abs();
             let fh = (fy1 - fy0).abs();
             let is_border_or_paper = {
@@ -2761,14 +2810,14 @@ pub fn detect_frames_from_loaded(
             if let Some(ref t) = f.title_block {
                 excl.push(t.bbox);
             }
-            for gt in &inspect.grid_tables {
+            for (_, gt) in frame_grid_entries(inspect) {
                 let cx = 0.5 * (gt.bbox[0] + gt.bbox[2]);
                 let cy = 0.5 * (gt.bbox[1] + gt.bbox[3]);
                 if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
                     excl.push(gt.bbox);
                 }
             }
-            for nt in &inspect.native_tables {
+            for (_, nt) in frame_native_entries(inspect) {
                 let cx = 0.5 * (nt.bbox[0] + nt.bbox[2]);
                 let cy = 0.5 * (nt.bbox[1] + nt.bbox[3]);
                 if cx >= xmin - fpad && cx <= xmax + fpad && cy >= ymin - fpad && cy <= ymax + fpad {
@@ -2876,26 +2925,28 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     let tb = inspect.title_block.clone();
     let drawing_no = tb.as_ref().and_then(|t| t.drawing_no.clone());
     let drawing_title = tb.as_ref().and_then(|t| t.drawing_title.clone());
-    let fallback_table_indices: Vec<usize> =
-        (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
-    let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+    let fallback_table_indices: Vec<usize> = frame_native_entries(inspect)
+        .map(|(idx, _)| idx)
+        .chain(frame_grid_entries(inspect).map(|(idx, _)| inspect.native_tables.len() + idx))
+        .collect();
+    let (fallback_note_indices, fallback_notes): (Vec<usize>, Vec<DesignNoteBlock>) =
+        frame_note_entries(inspect).map(|(idx, note)| (idx, note.clone())).unzip();
+    let fallback_note_counts = DesignNoteCounts::uncapped(&fallback_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
-    let mut table_titles: Vec<String> = inspect
-        .grid_tables
-        .iter()
-        .filter_map(|t| t.table_title.clone())
-        .chain(inspect.native_tables.iter().filter_map(|t| t.table_title.clone()))
+    let mut table_titles: Vec<String> = frame_grid_entries(inspect)
+        .filter_map(|(_, t)| t.table_title.clone())
+        .chain(frame_native_entries(inspect).filter_map(|(_, t)| t.table_title.clone()))
         .collect();
     table_titles.dedup();
     let mut excl: Vec<[f64; 4]> = Vec::new();
     if let Some(ref t) = tb {
         excl.push(t.bbox);
     }
-    for gt in &inspect.grid_tables {
+    for (_, gt) in frame_grid_entries(inspect) {
         excl.push(gt.bbox);
     }
-    for nt in &inspect.native_tables {
+    for (_, nt) in frame_native_entries(inspect) {
         excl.push(nt.bbox);
     }
     let sv_res = extract_sub_views_in_frame(
@@ -2925,12 +2976,13 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             drawing_no_confidence: None,
             drawing_title,
             text_count: inspect.texts.len(),
-            table_count: inspect.grid_tables.len() + inspect.native_tables.len(),
+            table_count: fallback_table_indices.len(),
             dims_count: inspect.dims.len(),
             table_titles,
             table_indices: fallback_table_indices,
-            design_notes: inspect.design_notes.clone(),
+            design_notes: fallback_notes,
             design_note_indices: fallback_note_indices,
+            design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
             sub_views: sv_res.sub_views,
             sub_views_truncated: sv_res.truncated,
@@ -2998,13 +3050,13 @@ pub(crate) fn backfill_corner_drawing_nos_from_tables(
 
     let mut table_bboxes: Vec<[f64; 4]> = Vec::new();
     let mut grids: Vec<&[Vec<String>]> = Vec::new();
-    for gt in &inspect.grid_tables {
+    for (_, gt) in frame_grid_entries(inspect) {
         table_bboxes.push(gt.bbox);
         if gt.grid.len() >= 3 {
             grids.push(&gt.grid);
         }
     }
-    for nt in &inspect.native_tables {
+    for (_, nt) in frame_native_entries(inspect) {
         table_bboxes.push(nt.bbox);
         if nt.grid.len() >= 3 {
             grids.push(&nt.grid);
@@ -3437,6 +3489,7 @@ fn finalize_split_frames_manifest(
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
             shx_dir: opts.shx_dir,
+            coord_grid: opts.grid,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
@@ -3633,6 +3686,8 @@ struct UnifiedPdfCtx<'a> {
     /// custom combined PDF resolves the same compiled fonts and reports the
     /// same `missing_shx_fonts(N)` diagnostics as `frames_all.pdf`.
     shx_dir: Option<&'a str>,
+    /// `--grid`, drawn on the combined PDF exactly as on the per-frame JPG/PDF of the same run.
+    grid: bool,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3654,6 +3709,7 @@ impl UnifiedPdfCtx<'_> {
             font_path: self.font_path,
             ctb_path: self.ctb_path,
             shx_dir: self.shx_dir,
+            coord_grid: self.grid,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3698,6 +3754,7 @@ pub fn export_frames_unified_rs(
         ctb_path,
         font_path,
         shx_dir,
+        grid,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
@@ -4344,6 +4401,20 @@ struct ProjectWalk {
     depth_limited: bool,
 }
 
+/// Format a root-relative path losslessly: on Unix, literal backslashes are valid
+/// filename characters and must stay distinct from nested `/` directories (#1606).
+fn format_rel_path(root: &Path, path: &Path) -> String {
+    let raw = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -4359,11 +4430,7 @@ fn collect_cad_files_walk(
             if cur == root {
                 return Err(format!("Failed reading directory {}: {e}", cur.display()));
             }
-            let rel = cur
-                .strip_prefix(root)
-                .unwrap_or(cur)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, cur);
             skipped_dirs.push(SkippedDirEntry {
                 path: rel,
                 error: e.to_string(),
@@ -4376,11 +4443,7 @@ fn collect_cad_files_walk(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                let rel = cur
-                    .strip_prefix(root)
-                    .unwrap_or(cur)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, cur);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading directory entry: {e}"),
@@ -4394,11 +4457,7 @@ fn collect_cad_files_walk(
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(e) => {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, &path);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading file type: {e}"),
@@ -4429,11 +4488,7 @@ fn collect_cad_files_walk(
             .unwrap_or(false);
         let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
         if is_cad || (is_dst && walk.dst_files.is_some()) {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, &path);
             match walk.dst_files.as_mut() {
                 Some(dst_files) if is_dst => dst_files.push((rel, path)),
                 _ => out.push((rel, path)),
@@ -6373,6 +6428,39 @@ mod tests {
         assert_eq!(crate::symbol_match::bbox_iou(symbol, symbol), area / (2e-9 - area));
     }
 
+    #[test]
+    fn subview_scale_reads_imperial_and_dual_unit_dimension_text() {
+        let dim = |shown: &str, measured: f64| DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..DimItem::default()
+        };
+        // 1:1 imperial details: the primary value, not the first digit or the
+        // DIMALT conversion, decides the scale.
+        let imperial = [
+            dim(r#"9'-0" [2743]"#, 108.0),
+            dim(r#"8'-8"\P[2642]"#, 104.0),
+            dim(r#"0'-4""#, 4.0),
+        ];
+        let refs: Vec<&DimItem> = imperial.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        // A 1:50 metric detail keeps reading the plain number.
+        let metric = [dim("2000", 40.0), dim("1500", 30.0), dim("%%c20", 0.4)];
+        let refs: Vec<&DimItem> = metric.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(50.0));
+        // A note or DIMPOST suffix around the conversion does not drop the
+        // label to its first digit (9 / 108 would snap to 0.08, not 1:1).
+        for shown in [
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+        ] {
+            let note = [dim(shown, 108.0)];
+            let refs: Vec<&DimItem> = note.iter().collect();
+            assert_eq!(infer_subview_scale(&refs), Some(1.0), "{shown}");
+        }
+    }
+
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {
         let mut text = TextItem::default();
         text.cx = x;
@@ -7526,8 +7614,7 @@ mod tests {
         assert!(fr.frames.iter().all(|f| (f.height - 594.0).abs() < 0.01));
     }
 
-    #[test]
-    fn test_sub_views_in_frame_and_scale_separation() {
+    fn dimensioned_sheet(left: &str, right: &str) -> CadDocument {
         use acadrust::entities::{Dimension, DimensionAligned, Line, LwPolyline, LwVertex, Text};
         let mut doc = CadDocument::new();
 
@@ -7542,7 +7629,7 @@ mod tests {
         ];
         doc.add_entity(EntityType::LwPolyline(border)).unwrap();
 
-        // Left sub-view A-A [50..350, 200..600] with 1:100 dim
+        // Left sub-view A-A [50..350, 200..600]
         let mut rect_a = LwPolyline::new();
         rect_a.is_closed = true;
         rect_a.vertices = vec![
@@ -7555,12 +7642,12 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(50.0, 390.0, 0.0, 350.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(200.0, 220.0, 0.0, 200.0, 560.0, 0.0))).unwrap();
         let mut dim_a = DimensionAligned::new(Vector3::new(50.0, 220.0, 0.0), Vector3::new(350.0, 220.0, 0.0));
-        dim_a.base.text = "30000".to_string(); // 100x
+        dim_a.base.text = left.to_string();
         dim_a.base.text_middle_point = Vector3::new(200.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_a)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("A-A".to_string(), Vector3::new(190.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
-        // Right sub-view 键槽大样图 [600..900, 220..560] with 1:10 dim
+        // Right sub-view 键槽大样图 [600..900, 220..560]
         let mut rect_b = LwPolyline::new();
         rect_b.is_closed = true;
         rect_b.vertices = vec![
@@ -7573,14 +7660,313 @@ mod tests {
         doc.add_entity(EntityType::Line(Line::from_coords(600.0, 390.0, 0.0, 900.0, 390.0, 0.0))).unwrap();
         doc.add_entity(EntityType::Line(Line::from_coords(750.0, 220.0, 0.0, 750.0, 560.0, 0.0))).unwrap();
         let mut dim_b = DimensionAligned::new(Vector3::new(600.0, 220.0, 0.0), Vector3::new(900.0, 220.0, 0.0));
-        dim_b.base.text = "3000".to_string(); // 10x
+        dim_b.base.text = right.to_string();
         dim_b.base.text_middle_point = Vector3::new(750.0, 250.0, 0.0);
         doc.add_entity(EntityType::Dimension(Box::new(Dimension::Aligned(dim_b)))).unwrap();
         doc.add_entity(EntityType::Text(Text::with_value("键槽大样图".to_string(), Vector3::new(720.0, 580.0, 0.0)).with_height(14.0))).unwrap();
 
+        doc
+    }
+
+    fn dimensioned_subviews(left: &str, right: &str) -> FramesOutput {
+        let doc = dimensioned_sheet(left, right);
         let probe = crate::ProbeInfo::default();
         let ins = inspect_doc_rs("subview_test.dxf", &doc, probe, "Model", false).unwrap();
-        let fr = detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap();
+        detect_frames_from_loaded("subview_test.dxf", &doc, &ins, "Model", false).unwrap()
+    }
+
+    #[test]
+    fn test_sub_views_use_only_tables_in_the_frame_space() {
+        use acadrust::entities::Text;
+
+        // Three text items qualify the border independently of any title block.
+        let mut doc = dimensioned_sheet("300", "300");
+        let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
+        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        let mut ins = inspect_doc_rs(
+            "tables.dxf",
+            &doc,
+            crate::ProbeInfo::default(),
+            "auto",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ins.raw_layout, "Model");
+        let outside = [400.0, 30.0, 460.0, 90.0];
+        let native = NativeTableItem {
+            source: "native",
+            layer: "0".into(),
+            table_title: Some("model native".into()),
+            bbox: outside,
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec![],
+            grid: vec![],
+            cells: vec![],
+            handle: None,
+            space: None,
+        };
+        let grid = GridTableItem {
+            source: "grid",
+            table_title: Some("model grid".into()),
+            bbox: outside,
+            row_count: 2,
+            col_count: 2,
+            cell_count: 4,
+            rows: vec![],
+            grid: vec![],
+            cells: vec![],
+            handle: None,
+            space: Some("Model".into()),
+            angle_deg: None,
+            table_style: None,
+        };
+        // Paper tables overlap both Model details by coordinates alone.
+        ins.native_tables = vec![
+            native.clone(),
+            NativeTableItem {
+                bbox: [50.0, 220.0, 350.0, 560.0],
+                table_title: Some("paper native".into()),
+                space: Some("PaperA".into()),
+                ..native
+            },
+        ];
+        ins.grid_tables = vec![
+            grid.clone(),
+            GridTableItem {
+                bbox: [600.0, 220.0, 900.0, 560.0],
+                table_title: Some("paper grid".into()),
+                space: Some("PaperA".into()),
+                ..grid
+            },
+        ];
+        let detect = |ins: &InspectOutput| {
+            detect_frames_from_loaded("tables.dxf", &doc, ins, "auto", false).unwrap()
+        };
+        let out = detect(&ins);
+        assert_eq!(out.frames.len(), 1);
+        assert_ne!(out.frames[0].source, "smart_bbox_fallback");
+        assert_eq!(out.sub_views.len(), 2);
+        for frame in [
+            &out.frames[0],
+            &build_smart_bbox_fallback_frame(&ins).unwrap().0,
+        ] {
+            assert_eq!(frame.table_indices, [0, 2]);
+            assert_eq!(frame.table_count, 2);
+            assert_eq!(frame.table_titles, ["model grid", "model native"]);
+            assert_eq!(frame.sub_views.len(), 2);
+        }
+        // Moving the same tables into Model must still suppress those details.
+        ins.native_tables[1].space = None;
+        ins.grid_tables[1].space = None;
+        let out = detect(&ins);
+        assert_eq!(out.frames[0].table_indices, [0, 1, 2, 3]);
+        assert!(out.sub_views.is_empty());
+        let fallback = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert!(fallback.sub_views.is_empty());
+
+        // Viewport projections already have paper coordinates.
+        ins.raw_layout = "PaperA".into();
+        ins.active_layout = "PaperA".into();
+        ins.native_tables[1].space = Some("PaperA:VP2".into());
+        ins.grid_tables[0].space = None;
+        ins.grid_tables[1].space = Some("PaperA:VP2".into());
+        let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(paper.table_indices, [0, 1, 2, 3]);
+        assert!(paper.sub_views.is_empty());
+    }
+
+    #[test]
+    fn test_design_notes_use_only_the_frame_space() {
+        use acadrust::entities::Text;
+
+        let mut doc = dimensioned_sheet("300", "300");
+        let label = Text::with_value("Sheet".to_string(), Vector3::new(475.0, 650.0, 0.0));
+        doc.add_entity(EntityType::Text(label.with_height(14.0))).unwrap();
+        let mut ins = inspect_doc_rs(
+            "notes.dxf",
+            &doc,
+            crate::ProbeInfo::default(),
+            "auto",
+            false,
+        )
+        .unwrap();
+        assert_eq!(ins.raw_layout, "Model");
+        let note = |header: &str, bbox: [f64; 4], space: Option<&str>| DesignNoteBlock {
+            header: header.into(),
+            bbox,
+            line_count: 1,
+            lines: vec![format!("{header} 1")],
+            text: format!("{header} 1"),
+            space: space.map(Into::into),
+        };
+        // The paper note overlaps the Model sheet by coordinates alone; the explicit
+        // "Model" and upper-case "PAPERA" spellings pin the case-insensitive match.
+        ins.design_notes = vec![
+            note("model", [400.0, 30.0, 460.0, 90.0], None),
+            note("paper", [420.0, 40.0, 480.0, 100.0], Some("PAPERA")),
+            note("model named", [500.0, 30.0, 560.0, 90.0], Some("model")),
+        ];
+        let detect = |ins: &InspectOutput| {
+            detect_frames_from_loaded("notes.dxf", &doc, ins, "auto", false).unwrap()
+        };
+        let out = detect(&ins);
+        assert_eq!(out.frames.len(), 1);
+        assert_ne!(out.frames[0].source, "smart_bbox_fallback");
+        let frame = &out.frames[0];
+        assert_eq!(frame.design_note_indices, [0, 2]);
+        assert_eq!(frame.design_note_counts.design_note_indices_total, 2);
+        assert_eq!(
+            frame.design_note_counts.design_notes_total,
+            frame.design_notes.len()
+        );
+
+        let fallback = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(fallback.design_note_indices, [0, 2]);
+        let headers: Vec<&str> = fallback.design_notes.iter().map(|n| n.header.as_str()).collect();
+        assert_eq!(headers, ["model", "model named"]);
+        assert_eq!(fallback.design_note_counts.design_notes_total, 2);
+        assert_eq!(fallback.design_note_counts.design_note_indices_total, 2);
+
+        // The same note drawn in Model belongs to the sheet again.
+        ins.design_notes[1].space = None;
+        assert_eq!(detect(&ins).frames[0].design_note_indices, [0, 1, 2]);
+        assert_eq!(build_smart_bbox_fallback_frame(&ins).unwrap().0.design_notes.len(), 3);
+
+        // A paper layout keeps its own and viewport notes, already in paper coordinates.
+        ins.raw_layout = "PaperA".into();
+        ins.active_layout = "PaperA".into();
+        ins.design_notes[1].space = Some("PaperA:VP2".into());
+        let paper = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert_eq!(paper.design_note_indices, [0, 1, 2]);
+        assert_eq!(paper.design_notes.len(), 3);
+
+        // No notes at all: empty lists and zero totals, in both paths.
+        ins.raw_layout = "Model".into();
+        ins.active_layout = "Model".into();
+        ins.design_notes.clear();
+        assert!(detect(&ins).frames[0].design_note_indices.is_empty());
+        let empty = build_smart_bbox_fallback_frame(&ins).unwrap().0;
+        assert!(empty.design_note_indices.is_empty() && empty.design_notes.is_empty());
+        assert_eq!(empty.design_note_counts.design_notes_total, 0);
+    }
+
+    #[test]
+    fn test_sub_views_parse_physical_dimensions_before_voting() {
+        // Both spans are 300 units. The label digit and the foot count
+        // must not outvote 25 feet, or 300 inches, at full scale.
+        let fr = dimensioned_subviews(r#"Room3=25'-0""#, r#"25'-0""#);
+        assert_eq!(fr.frames.len(), 1);
+        assert_eq!(fr.frames[0].inferred_scale, Some(1.0));
+        assert_eq!(fr.sub_views.len(), 2);
+        for view in &fr.sub_views {
+            assert_eq!(view.inferred_scale, Some(1.0));
+        }
+
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        assert_eq!(scale(r#"12'-0""#, 3.0, 1.0), Some(48.0));
+        assert_eq!(scale(r#"12'-6 1/2""#, 75.25, 2.0), Some(1.0));
+        assert_eq!(scale(r#"12'-0""#, 2.999, 1.0), Some(48.0));
+        assert_eq!(scale("4910", 100.0, 1.0), Some(50.0));
+        assert_eq!(scale("10", 20.0, 1.0), Some(0.5));
+        assert_eq!(scale("4x500=2000", 20.0, 1.0), Some(100.0));
+        assert_eq!(scale("100", 0.0, 1.0), None);
+        assert_eq!(scale("-100", 10.0, 1.0), None);
+        assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_infer_subview_scale_preserves_enlargement_precision() {
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        for (shown, expected) in [
+            ("0.5", 0.001),
+            ("1", 0.002),
+            ("1.5", 0.003),
+            ("2", 0.004),
+            ("2.5", 0.005),
+            ("5", 0.01),
+            ("0.05", 0.0001),
+        ] {
+            let got = scale(shown, 500.0, 1.0).expect("scale");
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "shown={shown}: expected {expected}, got {got}"
+            );
+        }
+        // Standard snap targets remain unchanged within the 2.5% tolerance.
+        assert_eq!(scale("0.505", 500.0, 1.0), Some(0.001));
+        assert_eq!(scale("4.95", 500.0, 1.0), Some(0.01));
+        // Non-terminating enlargement ratios keep scale-invariant precision.
+        let third = scale("1", 300.0, 1.0).expect("1/300");
+        assert!((third - cad_kernel::round_sig12(1.0 / 300.0)).abs() <= 1e-15);
+        // Clustering groups close non-snapped enlargement ratios.
+        let d1 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d2 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1.005".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d3 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "2.5".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(infer_subview_scale(&[&d1, &d2, &d3]), Some(0.002));
+    }
+
+    #[test]
+    fn test_sub_views_ignore_angular_dimensions_when_voting() {
+        let dim = |kind: Option<&str>, shown: &str, measured: f64| DimItem {
+            dim_type: kind.map(str::to_string),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..Default::default()
+        };
+        // Three angles in radians agree on 180/pi and would outvote two
+        // full-scale lengths.
+        let dims = [
+            dim(Some("linear"), "300", 300.0),
+            dim(Some("aligned"), "300", 300.0),
+            dim(Some("angular_3pt"), "90", std::f64::consts::FRAC_PI_2),
+            dim(Some("angular_2ln"), "45", std::f64::consts::FRAC_PI_4),
+            dim(None, "30°", std::f64::consts::FRAC_PI_6),
+        ];
+        let refs: Vec<&DimItem> = dims.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        assert_eq!(infer_subview_scale(&refs[2..]), None);
+
+        // Degree text marks an angle even without the subtype.
+        let marked = dim(None, "%%D45", 45.0);
+        assert_eq!(infer_subview_scale(&[&marked]), None);
+        let length = dim(Some("linear"), "4500", 90.0);
+        assert_eq!(infer_subview_scale(&[&length]), Some(50.0));
+    }
+
+    #[test]
+    fn test_sub_views_in_frame_and_scale_separation() {
+        let fr = dimensioned_subviews("30000", "3000");
         assert_eq!(fr.frame_count, 1);
         assert!(
             fr.sub_views.len() >= 2,
