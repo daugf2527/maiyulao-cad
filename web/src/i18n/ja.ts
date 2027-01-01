@@ -757,6 +757,7 @@ export const ja: Messages = {
       intro: 'Antigravity は開いている図面を測って回答し、場所も示します。作図もできます。採用するまで、図面には何も追加されません。',
       aboutFiles: 'Antigravity にこのファイルで何をしてほしいですか？',
       aiAsks: 'Antigravity からの質問',
+      mayDraw: 'Antigravity に続けて描かせますか？',
       autoEffort: 'Antigravity に任せる',
       fileKinds: '画像、テキスト',
       ai: { everywhere: 'ターミナルの Antigravity にも反映されます。' },

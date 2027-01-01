@@ -764,6 +764,7 @@ export const fr: Messages = {
       intro: 'Antigravity mesure le dessin ouvert, répond et vous montre où se trouvent les éléments. Il peut aussi dessiner. Rien n’est ajouté à votre dessin tant que vous ne le conservez pas.',
       aboutFiles: 'Que doit faire Antigravity avec ceci ?',
       aiAsks: 'Antigravity demande',
+      mayDraw: 'Laisser Antigravity dessiner davantage ?',
       autoEffort: 'Laisser Antigravity décider',
       fileKinds: 'Images, texte',
       ai: { everywhere: 'Cela change aussi Antigravity dans votre terminal.' },

@@ -21,7 +21,7 @@ const isRunning = (pid: number) => {
 test('runs look, show and draw through the tool call that the real program sends', async () => {
   const { doc, chat, ask } = await chatAbout()
   const line = { type: 'line', layer: 'Wall', from: [0, 0], to: [5, 0] }
-  const events = await ask(`USE look \`{}\` USE show \`{"handles":["A1"]}\` USE draw \`${JSON.stringify({ title: 'Wall', code: `d.raw(${JSON.stringify(line)})` })}\``)
+  const events = await ask(`USE look \`{}\` USE show \`{"handles":["A1"]}\` USE draw \`${JSON.stringify({ title: 'Wall', code: `d.raw(${JSON.stringify(line)})` })}\``, { draws: true })
   assert.equal(problemOf(events), undefined)
   assert.ok(events.some((e) => e.type === 'step' && e.step.tool === 'look'))
   assert.ok(events.some((e) => e.type === 'step-end' && e.shown?.handles.includes('A1')))

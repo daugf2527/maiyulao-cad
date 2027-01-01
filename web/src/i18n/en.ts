@@ -796,6 +796,7 @@ export const en = {
       intro: 'Antigravity measures the open drawing and answers, and shows you where things are. It can also draw. Nothing is in your drawing until you keep it.',
       aboutFiles: 'What should Antigravity do with this?',
       aiAsks: 'Antigravity asks',
+      mayDraw: 'Let Antigravity draw more?',
       autoEffort: 'Let Antigravity decide',
       fileKinds: 'Images, text',
       ai: { everywhere: 'This also changes Antigravity in your terminal.' },

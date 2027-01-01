@@ -757,6 +757,7 @@ export const zhCN: Messages = {
       intro: 'Antigravity 会测量打开的图纸并回答，也会指出位置，还可以绘图。您保留之前，图纸不会有任何改动。',
       aboutFiles: '要 Antigravity 用这些文件做什么？',
       aiAsks: 'Antigravity 想了解',
+      mayDraw: '允许 Antigravity 继续绘制吗？',
       autoEffort: '由 Antigravity 决定',
       fileKinds: '图片、文本',
       ai: { everywhere: '终端中的 Antigravity 也会一起更改。' },

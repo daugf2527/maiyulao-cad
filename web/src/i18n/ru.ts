@@ -772,6 +772,7 @@ export const ru: Messages = {
       intro: 'Antigravity измеряет открытый чертёж, отвечает и показывает, где что находится. Он может и чертить. На чертеже ничего не появится, пока вы это не примете.',
       aboutFiles: 'Что Antigravity должен сделать с этим?',
       aiAsks: 'Antigravity спрашивает',
+      mayDraw: 'Разрешить Antigravity чертить дальше?',
       autoEffort: 'Решает Antigravity',
       fileKinds: 'Изображения, текст',
       ai: { everywhere: 'Это изменит и Antigravity в вашем терминале.' },

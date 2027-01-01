@@ -757,6 +757,7 @@ export const ko: Messages = {
       intro: 'Antigravity가 열린 도면을 측정하고 답하며, 위치도 보여 줍니다. 그릴 수도 있습니다. 유지하기 전에는 도면에 아무것도 추가되지 않습니다.',
       aboutFiles: 'Antigravity가 이 파일로 무엇을 할까요?',
       aiAsks: 'Antigravity의 질문',
+      mayDraw: 'Antigravity가 더 그리게 할까요?',
       autoEffort: 'Antigravity가 결정',
       fileKinds: '이미지, 텍스트',
       ai: { everywhere: '터미널의 Antigravity에도 적용됩니다.' },
