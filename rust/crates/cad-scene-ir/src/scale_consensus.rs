@@ -2038,6 +2038,18 @@ mod tests {
             assert_eq!(resolve(text), (None, "multi_scale_pdf_uncalibrated"), "{text}");
         }
         assert_eq!(resolve("比例 1:50 12:30"), (Some(50.0), "printed_scale"));
+        // Only a whole ratio token continues a list: a label value before the comma (`REV:2`)
+        // keeps the time out, while a thousands-grouped denominator still carries the tag on.
+        for text in ["SCALE 1:50 REV:2 ，12:30", "SCALE 1:50 REV:2, 12:30", "SCALE 1:50 REV:2,12:30"]
+        {
+            assert_eq!(resolve(text), (Some(50.0), "printed_scale"), "{text}");
+        }
+        for sep in ["\u{202f}", "\u{a0}", "\u{2009}"] {
+            let mixed = format!("SCALE 1:1{sep}000 , 20:10");
+            assert_eq!(resolve(&mixed), (None, "multi_scale_pdf_uncalibrated"), "{mixed:?}");
+            let same = format!("SCALE 1:1{sep}000 , 1:1{sep}000");
+            assert_eq!(resolve(&same), (Some(1000.0), "printed_scale"), "{same:?}");
+        }
         // Drawing-text evidence never reads enlargements, so the listed time stays out there.
         let mut ratios = Vec::new();
         extract_printed_scale_ratios("比例 1:50，12:30", &mut ratios);
