@@ -1527,7 +1527,10 @@ fn symmetric_rel_diff(a: f64, b: f64) -> f64 {
 
 fn cluster_scale_votes(votes: &[(f64, f64)]) -> (Option<(f64, Vec<usize>)>, &'static str) {
     let mut order: Vec<usize> = (0..votes.len())
-        .filter(|&i| votes[i].0.is_finite() && (1e-3..=1e6).contains(&votes[i].0))
+        .filter(|&i| {
+            let (r, tol) = votes[i];
+            r.is_finite() && (1e-3..=1e6).contains(&r) && tol.is_finite() && (0.0..=0.25).contains(&tol)
+        })
         .collect();
     if order.is_empty() {
         return (None, "uncalibrated");
@@ -1561,7 +1564,7 @@ fn cluster_scale_votes(votes: &[(f64, f64)]) -> (Option<(f64, Vec<usize>)>, &'st
     if best_cluster.is_empty() {
         return (None, "uncalibrated");
     }
-    // Bimodal multi-scale check: look for >=2 self-consistent dimensions outside `best_cluster` (>5% away).
+    // Preserved bimodal multi-scale thresholds: >=2 self-consistent votes (>5% from primary, within 2.5%).
     let rest: Vec<usize> = order
         .iter()
         .copied()
@@ -1878,8 +1881,16 @@ mod scale_cluster_tests {
         assert_eq!(vb, va);
         assert_eq!(vc, va);
 
-        // Non-finite, zero, and out-of-range votes are rejected instead of forming false clusters.
-        let (bad_r, bad_s) = cluster_scale_votes(&[(f64::NAN, 0.03), (0.0, 0.03), (-10.0, 0.03)]);
+        // Non-finite, zero, out-of-range ratios and invalid `rel_tol` values are rejected.
+        let (bad_r, bad_s) = cluster_scale_votes(&[
+            (f64::NAN, 0.03),
+            (0.0, 0.03),
+            (-10.0, 0.03),
+            (100.0, f64::NAN),
+            (100.0, f64::INFINITY),
+            (100.0, -0.1),
+            (100.0, 10.0),
+        ]);
         assert!(bad_r.is_none());
         assert_eq!(bad_s, "uncalibrated");
     }
