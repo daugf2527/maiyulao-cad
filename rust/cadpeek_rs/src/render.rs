@@ -3795,9 +3795,22 @@ pub fn compute_robust_bbox_for_doc(
     layout_arg: &str,
     auto_rotate: bool,
 ) -> Result<(f64, f64, f64, f64), String> {
-    let prepared = PreparedLayout::prepare(doc, path, layout_arg, auto_rotate, true)?;
+    Ok(compute_robust_bbox_with_shx_dir(doc, path, layout_arg, auto_rotate, None)?)
+}
+
+/// The sheet a render with this SHX search directory frames, so a `--norm` window is a fraction
+/// of the same sheet that is painted.
+pub fn compute_robust_bbox_with_shx_dir(
+    doc: &CadDocument,
+    path: &Path,
+    layout_arg: &str,
+    auto_rotate: bool,
+    shx_dir: Option<&str>,
+) -> Result<(f64, f64, f64, f64), crate::CadError> {
+    let frame = crate::rich_ir::normalize::RenderFrame { auto_rotate, need_bbox: true, shx_dir };
+    let prepared = PreparedLayout::prepare_render(doc, path, layout_arg, frame)?;
     prepared.smart_bbox.ok_or_else(|| {
-        "EmptyFile: no drawable entities or non-empty bounding box in layout".to_string()
+        crate::CadError::from("EmptyFile: no drawable entities or non-empty bounding box in layout".to_string())
     })
 }
 
@@ -4067,7 +4080,9 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     ) -> Result<Self, String> {
         crate::error_classify::validate_theme(opts.theme)?;
         let theme_mode = ThemeMode::parse(opts.theme);
-        let prepared = PreparedLayout::prepare(doc, path, opts.layout, opts.auto_rotate, false)?;
+        let prepared = PreparedLayout::prepare_render(doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+            auto_rotate: opts.auto_rotate, need_bbox: false, shx_dir: opts.shx_dir,
+        })?;
         let ctb_map = match opts.ctb_path.map(str::trim).filter(|s| !s.is_empty()) {
             Some(cp) => crate::ctb::parse_ctb_file_checked(Path::new(cp)).ok(),
             None => None,
@@ -4488,13 +4503,11 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
     validate_bbox_override(opts.bbox_override)?;
     let path = Path::new(opts.path);
     let (doc, mut probe, doc_hit) = load_cached_doc(path)?;
-    let prepared = PreparedLayout::prepare_cached(
-        &doc,
-        path,
-        opts.layout,
-        opts.auto_rotate,
-        opts.bbox_override.is_none(),
-    )?;
+    let need_bbox = opts.bbox_override.is_none();
+    // The prepared artifact cache keys on the SHX directory too, so a zoom or crop reuses it.
+    let prepared = PreparedLayout::prepare_render_cached(&doc, path, opts.layout, crate::rich_ir::normalize::RenderFrame {
+        auto_rotate: opts.auto_rotate, need_bbox, shx_dir: opts.shx_dir,
+    })?;
     // Project onto the sheet actually rendered, so an all-pages cache entry reports its scale.
     probe.project_layout(&prepared.raw_layout);
     let (scene_bbox, target_bbox) =

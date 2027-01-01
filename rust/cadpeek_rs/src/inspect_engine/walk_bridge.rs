@@ -17,7 +17,7 @@ use super::entity_extract::{
 };
 use super::table_extract::{extract_table_entity, TableOutputSink, TablePlacement};
 use crate::dimensions_scale::{build_dim_item_rs, push_geom_anchors_for_entity, DimItem, NativeTableItem};
-use crate::geometry_core::{annotated_entity_bbox, dxftype_name, BboxViewCtx, TextItem};
+use crate::geometry_core::{annotated_entity_bbox_with_decode, dxftype_name, BboxViewCtx, TextItem};
 use crate::scene_ir::{ActiveClip, SceneMat2D};
 
 /// Distinguishes top-level active layout extraction from PaperSpace summary discovery.
@@ -166,7 +166,8 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             .or_insert(0) += 1;
 
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
-        if let Some(eb) = annotated_entity_bbox(&view, e, &anno_mat, (self.ctx.rotation.cos_a, self.ctx.rotation.sin_a, self.ctx.rotation.do_rot))? {
+        let rot = (self.ctx.rotation.cos_a, self.ctx.rotation.sin_a, self.ctx.rotation.do_rot);
+        if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, rot, Some(&*self.ctx.decode_ctx))? {
             self.accum.boxes.push(eb);
             self.accum
                 .box_is_text
@@ -246,7 +247,8 @@ impl<'ctx, 'doc> ActiveLayoutInspectSink<'ctx, 'doc> {
             &self.ctx.layer_states,
             Some(&self.ctx.xclip_index),
             (cos_a, sin_a, do_rot),
-        );
+        )
+        .with_decode(&self.ctx.decode_ctx);
         if let Some(frame) = frame.of_insert(visit.insert, visit.anno_mat) {
             self.accum.boxes.push(frame);
             self.accum.box_is_text.push(false);
@@ -531,7 +533,7 @@ struct PaperSummaryInspectSink<'ctx, 'doc> {
 impl<'ctx, 'doc> PaperSummaryInspectSink<'ctx, 'doc> {
     fn record_top_box(&mut self, e: &EntityType, anno_mat: SceneMat2D) -> Result<(), crate::CadError> {
         let view = BboxViewCtx { doc: self.ctx.doc, blk_bboxes: &self.ctx.blk_bboxes, layer_states: &self.ctx.layer_states, xclip_index: &self.ctx.xclip_index };
-        if let Some(eb) = annotated_entity_bbox(&view, e, &anno_mat, (1.0, 0.0, false))? {
+        if let Some(eb) = annotated_entity_bbox_with_decode(&view, e, &anno_mat, (1.0, 0.0, false), Some(&*self.ctx.decode_ctx))? {
             self.ps.boxes.push(eb);
         }
         Ok(())

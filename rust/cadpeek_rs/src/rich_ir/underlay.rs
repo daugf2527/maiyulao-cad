@@ -799,6 +799,7 @@ mod tests {
         let inspect = crate::rich_ir::normalize::compute_smart_bbox_details_for_inspect(
             &doc,
             &path,
+            &crate::decode_ctx::DocDecodeCtx::from_doc(&doc, Some(path.as_path())),
             "Model",
             &ents,
             &layer_states,

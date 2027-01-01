@@ -1759,6 +1759,7 @@ pub fn transform_insert_local_box_rotated_with_layers(
     sin_a: f64,
     do_rot: bool,
     parent_off: bool,
+    decode: Option<&crate::decode_ctx::DocDecodeCtx>,
 ) -> Option<(f64, f64, f64, f64)> {
     let apply_rot = |x: f64, y: f64| -> (f64, f64) {
         if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
@@ -1826,7 +1827,8 @@ pub fn transform_insert_local_box_rotated_with_layers(
     }
 
     if !ins.attributes.is_empty() {
-        let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+        let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
+        let decode_ctx = decode.unwrap_or_else(|| &**fallback);
         if let Some(ins_off) = block_child_shown(doc, &ins.common, true, layer_states, parent_off) {
             // A MINSERT shows its ATTRIBs in every cell moved by the cell offset (#1371); the
             // offset is affine in (row, col), so the corner cells bound every cell exactly.
@@ -1845,7 +1847,7 @@ pub fn transform_insert_local_box_rotated_with_layers(
                 }
                 if let Some(pts) = attrib_visual_corners_2d_with_font(
                     att,
-                    &decode_ctx,
+                    decode_ctx,
                     doc_style_primary_font(doc, &att.text_style),
                 ) {
                     let shown = pts
@@ -1987,6 +1989,7 @@ pub fn compute_block_bbox_rec(
                             0.0,
                             false,
                             parent_off,
+                            Some(leaf.decode),
                         )
                     } else {
                         None
@@ -2114,7 +2117,18 @@ pub fn compute_block_bboxes_with_shown(
     shown: Option<ShownBounds<'_>>,
 ) -> HashMap<String, (f64, f64, f64, f64)> {
     let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
-    let leaf = BlockLeafBounds { decode: &decode_ctx, shown };
+    compute_block_bboxes_with_decode(doc, layer_states, xclip_index, shown, &decode_ctx)
+}
+
+/// Use the same font metrics for block members as for top-level text.
+pub fn compute_block_bboxes_with_decode(
+    doc: &CadDocument,
+    layer_states: &HashMap<String, LayerState>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    shown: Option<ShownBounds<'_>>,
+    decode: &crate::decode_ctx::DocDecodeCtx,
+) -> HashMap<String, (f64, f64, f64, f64)> {
+    let leaf = BlockLeafBounds { decode, shown };
     let mut memo: HashMap<(String, bool), CachedBlockBbox> = HashMap::new();
     let mut stack: Vec<String> = Vec::with_capacity(MAX_BLOCK_DEPTH + 2);
     let mut step_budget = BLOCK_BBOX_STEPS;
@@ -2225,6 +2239,8 @@ pub struct OffInsertFrame<'a> {
     xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
     /// `(cos_a, sin_a, do_rot)` of the layout's UCS rotation.
     rotation: (f64, f64, bool),
+    /// The frame's text context; `None` measures text without the render's SHX search path.
+    decode: Option<&'a crate::decode_ctx::DocDecodeCtx>,
 }
 
 impl<'a> OffInsertFrame<'a> {
@@ -2234,7 +2250,13 @@ impl<'a> OffInsertFrame<'a> {
         xclip_index: Option<&'a crate::scene_ir::XClipIndex>,
         rotation: (f64, f64, bool),
     ) -> Self {
-        Self { doc, layer_states, xclip_index, rotation }
+        Self { doc, layer_states, xclip_index, rotation, decode: None }
+    }
+
+    /// Measure member text with the fonts the renderer strokes it with.
+    pub fn with_decode(mut self, decode: &'a crate::decode_ctx::DocDecodeCtx) -> Self {
+        self.decode = Some(decode);
+        self
     }
 
     /// The frame of `e` when it is an INSERT that is hidden as a leaf (OFF) but does not block
@@ -2258,8 +2280,8 @@ impl<'a> OffInsertFrame<'a> {
         anno_mat: cad_kernel::KernelMat2D,
     ) -> Option<(f64, f64, f64, f64)> {
         let (cos_a, sin_a, do_rot) = self.rotation;
-        let decode = crate::decode_ctx::DocDecodeCtx::from_doc(self.doc, None);
-        let leaf = BlockLeafBounds { decode: &decode, shown: None };
+        let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(self.doc, None));
+        let leaf = BlockLeafBounds { decode: self.decode.unwrap_or_else(|| &**fallback), shown: None };
         let mut members = Vec::new();
         expand_insert_boxes_rec(
             self.doc,
@@ -2507,29 +2529,40 @@ pub fn annotated_entity_bbox(
     anno: &crate::scene_ir::SceneMat2D,
     rot: (f64, f64, bool),
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
+    annotated_entity_bbox_with_decode(view, e, anno, rot, None)
+}
+
+/// Pass a render's text context when available. Callers without one keep the lazy default.
+pub fn annotated_entity_bbox_with_decode(
+    view: &BboxViewCtx<'_>,
+    e: &EntityType,
+    anno: &crate::scene_ir::SceneMat2D,
+    rot: (f64, f64, bool),
+    decode: Option<&crate::decode_ctx::DocDecodeCtx>,
+) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let (cos_a, sin_a, do_rot) = rot;
     let raw = |rotate| {
         let (c, s) = if rotate { (cos_a, sin_a) } else { (1.0, 0.0) };
         if let EntityType::Dimension(d) = e {
             return dimension_bounds_2d(view.doc, e, d, |x, y| rot_xy(x, y, c, s));
         }
-        Ok(entity_bbox_rotated_indexed_with_layers(
+        Ok(entity_bbox_rotated_indexed_with_decode(
             view.doc,
             e,
             view.blk_bboxes,
             Some(view.layer_states),
             Some(view.xclip_index),
-            c,
-            s,
-            rotate,
+            (c, s, rotate),
+            decode,
         ))
     };
     if anno.is_identity() && !matches!(e, EntityType::MText(_)) {
         return raw(do_rot);
     }
-    let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None);
+    let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(view.doc, None));
+    let ctx = decode.unwrap_or_else(|| fallback.as_ref());
     if let EntityType::Tolerance(tol) = e {
-        let source = TextSource { doc: view.doc, decode: &ctx };
+        let source = TextSource { doc: view.doc, decode: ctx };
         return Ok(tolerance::Layout::new(tol, source).bounds(|x, y| {
             let (wx, wy) = anno.apply(x, y);
             if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) }
@@ -2537,14 +2570,14 @@ pub fn annotated_entity_bbox(
     }
     let corners = match e {
         EntityType::Text(t) => {
-            text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(view.doc, &t.style))
+            text_visual_corners_2d_with_font(t, ctx, doc_style_primary_font(view.doc, &t.style))
         }
         EntityType::MText(m) => {
-            let source = TextSource { doc: view.doc, decode: &ctx };
+            let source = TextSource { doc: view.doc, decode: ctx };
             let font = if anno.is_identity() { "" } else { doc_style_primary_font(view.doc, &m.style) };
             mtext_visual_corners_2d_with_font(m, source, font)?
         }
-        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: &ctx }, false) {
+        _ => match attdef_entity_corners(e, TextSource { doc: view.doc, decode: ctx }, false) {
             Some(corners) => corners,
             None => raw(false)?.map(|(l, b, r, t)| [(l, b), (r, b), (r, t), (l, t)]),
         },
@@ -2585,6 +2618,29 @@ pub fn entity_bbox_rotated_indexed_with_layers(
     sin_a: f64,
     do_rot: bool,
 ) -> Option<(f64, f64, f64, f64)> {
+    entity_bbox_rotated_indexed_with_decode(
+        doc,
+        e,
+        blk_bboxes,
+        layer_states,
+        xclip_index,
+        (cos_a, sin_a, do_rot),
+        None,
+    )
+}
+
+/// [`entity_bbox_rotated_indexed_with_layers`] measuring text (top-level TEXT, ATTRIBs, text
+/// inside blocks on the exact INSERT walk) with `decode`, the render's SHX search path. `None`
+/// keeps the drawing-only default.
+pub fn entity_bbox_rotated_indexed_with_decode(
+    doc: &CadDocument,
+    e: &EntityType,
+    blk_bboxes: &HashMap<String, (f64, f64, f64, f64)>,
+    layer_states: Option<&HashMap<String, LayerState>>,
+    xclip_index: Option<&crate::scene_ir::XClipIndex>,
+    (cos_a, sin_a, do_rot): (f64, f64, bool),
+    decode: Option<&crate::decode_ctx::DocDecodeCtx>,
+) -> Option<(f64, f64, f64, f64)> {
     let apply_r = |x: f64, y: f64| -> (f64, f64) {
         if do_rot {
             rot_xy(x, y, cos_a, sin_a)
@@ -2592,7 +2648,8 @@ pub fn entity_bbox_rotated_indexed_with_layers(
             (x, y)
         }
     };
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
+    let decode_ctx = || decode.unwrap_or_else(|| &**fallback);
     let rot_mat = if do_rot {
         crate::transform::Mat4::from_affine2d([cos_a, -sin_a, sin_a, cos_a, 0.0, 0.0])
     } else {
@@ -2600,7 +2657,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
     };
     match e {
         EntityType::MultiLeader(ml) => {
-            let source = TextSource { doc, decode: &decode_ctx };
+            let source = TextSource { doc, decode: decode_ctx() };
             let block_box = |name: &str| blk_bboxes.get(name).copied();
             crate::entity_geom::leader::multileader_bounds(source, ml, block_box, layer_states, &rot_mat, apply_r)
                 .map(Into::into)
@@ -2624,6 +2681,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 &mut visited_leaf_budget,
                 0,
                 false,
+                decode,
             ) {
                 ExactInsertBbox::Computed(opt) => return opt,
                 ExactInsertBbox::Fallback => {}
@@ -2634,7 +2692,7 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 return None;
             };
             let blk_box_opt = if ins_off {
-                off_placed_block_bbox(doc, &decode_ctx, &ins.block_name, layer_states, xclip_index)
+                off_placed_block_bbox(doc, decode_ctx(), &ins.block_name, layer_states, xclip_index)
             } else {
                 blk_bboxes
                     .get(&ins.block_name)
@@ -2655,10 +2713,11 @@ pub fn entity_bbox_rotated_indexed_with_layers(
                 sin_a,
                 do_rot,
                 false,
+                decode,
             )
         }
         _ => {
-            let source = TextSource { doc, decode: &decode_ctx };
+            let source = TextSource { doc, decode: decode_ctx() };
             estimated_bounds(leaf_entity_bbox_mat4_scaled(e, &rot_mat, !do_rot, source, doc.header.dim_scale))
         }
     }
@@ -3273,6 +3332,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     leaf_budget: &mut usize,
     depth: usize,
     parent_off: bool,
+    decode: Option<&crate::decode_ctx::DocDecodeCtx>,
 ) -> ExactInsertBbox {
     if *leaf_budget == 0 {
         return ExactInsertBbox::Fallback;
@@ -3360,11 +3420,9 @@ pub fn exact_insert_bbox_mat4_with_clips(
     let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
-    let decode = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
-    let text_source = || TextSource {
-        doc,
-        decode: &decode,
-    };
+    // Nested INSERTs get `decode` as given, so each level builds the fallback only for text.
+    let fallback = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
+    let text_source = || TextSource { doc, decode: decode.unwrap_or_else(|| &**fallback) };
     let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
@@ -3413,6 +3471,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                         leaf_budget,
                         depth + 1,
                         ins_off,
+                        decode,
                     ) {
                         ExactInsertBbox::Computed(Some(sub_bb)) => push_raw_box!(sub_bb),
                         ExactInsertBbox::Computed(None) => {}
@@ -3443,7 +3502,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                     push_clipped_xy!(wx, wy, &cell_clips);
                 }
                 _ => {
-                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m, || TextSource { doc, decode: &decode }) {
+                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m, text_source) {
                         *leaf_budget = leaf_budget.saturating_sub(1);
                         if let Some(b) = bb_opt {
                             push_clipped_box!(b, &cell_clips);
@@ -3737,7 +3796,7 @@ mod leaf_bbox_tests {
             let mut budget = 8;
             let exact = exact_insert_bbox_mat4_with_clips(
                 &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
-                &[], &mut Vec::new(), &mut budget, 0, false,
+                &[], &mut Vec::new(), &mut budget, 0, false, None,
             );
             assert_eq!(exact, ExactInsertBbox::Computed(placed));
             if visible {
@@ -3774,7 +3833,7 @@ mod leaf_bbox_tests {
             let mut budget = 8;
             let exact = exact_insert_bbox_mat4_with_clips(
                 &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
-                &[], &mut Vec::new(), &mut budget, 0, false,
+                &[], &mut Vec::new(), &mut budget, 0, false, None,
             );
             let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
                 panic!("mode={mode} hidden={hidden}: {exact:?}");
@@ -3824,7 +3883,7 @@ mod leaf_bbox_tests {
             let mut budget = 8;
             let exact = exact_insert_bbox_mat4_with_clips(
                 &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
-                &[], &mut Vec::new(), &mut budget, 0, parent_off,
+                &[], &mut Vec::new(), &mut budget, 0, parent_off, None,
             );
             let tag = format!("layer={att_layer:?} parent_off={parent_off}");
             let ExactInsertBbox::Computed(Some((x0, y0, x1, y1))) = exact else {
@@ -3863,7 +3922,7 @@ mod leaf_bbox_tests {
             let mut budget = 16;
             exact_insert_bbox_mat4_with_clips(
                 &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
-                &[], &mut Vec::new(), &mut budget, 0, false,
+                &[], &mut Vec::new(), &mut budget, 0, false, None,
             )
         };
         let ExactInsertBbox::Computed(Some(single)) = exact_of(1, 1) else {
@@ -4121,6 +4180,7 @@ mod leaf_bbox_tests {
                 &mut 2048,
                 0,
                 false,
+                None,
             );
             assert_eq!(exact, ExactInsertBbox::Computed(expected), "{label}");
 
@@ -4283,6 +4343,7 @@ mod leaf_bbox_tests {
                 &mut 16,
                 0,
                 false,
+                None,
             )
         };
         let conics = |n: Vector3| {
@@ -4364,6 +4425,7 @@ mod leaf_bbox_tests {
                 &mut 16,
                 0,
                 false,
+                None,
             )
         };
         let plan = Vector3::new(0.0, 0.0, 1.0);

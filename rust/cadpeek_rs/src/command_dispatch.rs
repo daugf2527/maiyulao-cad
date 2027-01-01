@@ -46,7 +46,7 @@ use crate::native_enablers_bridge::{
 };
 use crate::pdf_export::{validate_split_frame_pdf_crop, PdfExportOutcome};
 use crate::render::{
-    compute_robust_bbox_for_doc, overview_window, render_scene, RenderBackend, RenderOutcome,
+    compute_robust_bbox_with_shx_dir, overview_window, render_scene, RenderBackend, RenderOutcome,
     RenderSceneOpts,
 };
 use crate::scene_ir::{extract_closed_loops_rs_with_all_opts, ClosedLoopsResult};
@@ -254,6 +254,28 @@ pub fn resolve_bbox_or_norm_coords(
     norm: Option<(f64, f64, f64, f64)>,
     full_norm_unbounded: bool,
 ) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
+    resolve_render_bbox_or_norm_coords(
+        file,
+        layout,
+        auto_rotate,
+        bbox,
+        norm,
+        full_norm_unbounded,
+        None,
+    )
+}
+
+/// [`resolve_bbox_or_norm_coords`] for a render: `norm` is a fraction of the sheet framed with the
+/// render's own `shx_dir`, the one its text is painted with.
+pub fn resolve_render_bbox_or_norm_coords(
+    file: &str,
+    layout: &str,
+    auto_rotate: bool,
+    bbox: Option<(f64, f64, f64, f64)>,
+    norm: Option<(f64, f64, f64, f64)>,
+    full_norm_unbounded: bool,
+    shx_dir: Option<&str>,
+) -> Result<Option<(f64, f64, f64, f64)>, CadError> {
     if let Some((x0, y0, x1, y1)) = bbox {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(CadError::invalid_bbox("coordinates must be finite"));
@@ -266,8 +288,13 @@ pub fn resolve_bbox_or_norm_coords(
             return Ok(None);
         }
         let cached = load_cad_doc_cached(file)?;
-        let (xmin, ymin, xmax, ymax) =
-            compute_robust_bbox_for_doc(&cached.doc, Path::new(file), layout, auto_rotate)?;
+        let (xmin, ymin, xmax, ymax) = compute_robust_bbox_with_shx_dir(
+            &cached.doc,
+            Path::new(file),
+            layout,
+            auto_rotate,
+            shx_dir,
+        )?;
         return Ok(Some(overview_window(
             (xmin, ymin, xmax, ymax),
             [u0, v0, u1, v1],
@@ -2461,13 +2488,14 @@ pub fn execute_raster_render(req: &RasterRenderRequest<'_>) -> Result<RasterRend
         check_split_render(&res)?;
         return Ok(RasterRenderOutput::SplitFrames(res));
     }
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     let (outcome, labels) = render_scene(&RenderSceneOpts {
         path: req.file,
@@ -2564,13 +2592,14 @@ pub fn execute_pdf_render(req: &PdfRenderRequest<'_>) -> Result<PdfRenderOutput,
         check_split_render(&res)?;
         return Ok(PdfRenderOutput::SplitFrames(res));
     }
-    let bb = resolve_bbox_or_norm_coords(
+    let bb = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         req.full_norm_unbounded,
+        req.shx_dir,
     )?;
     let res = crate::pdf_export::export_pdf(&crate::pdf_export::PdfExportOpts {
         path: req.file,
@@ -2630,13 +2659,14 @@ impl<'a> SvgRenderRequest<'a> {
 
 pub fn execute_svg_render(req: &SvgRenderRequest<'_>) -> Result<SvgExportOutcome, CadError> {
     req.validate()?;
-    let resolved_bbox = resolve_bbox_or_norm_coords(
+    let resolved_bbox = resolve_render_bbox_or_norm_coords(
         req.file,
         req.layout,
         req.auto_rotate,
         req.bbox,
         req.norm,
         false,
+        req.shx_dir,
     )?;
     crate::svg_labels::export_svg(&crate::svg_labels::SvgExportOpts {
         path: req.file,
