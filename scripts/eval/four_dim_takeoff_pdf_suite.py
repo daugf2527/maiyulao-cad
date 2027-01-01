@@ -45,7 +45,7 @@ from four_dim_metrics import (
     CorpusItem,
     Tally,
     line_art_similarity,
-    load_mupdf,
+    mupdf_session,
     oda_batch_convert_to_dxf,
     run_eval,
 )
@@ -645,14 +645,12 @@ def _eval_52check_pdf_pages_rulers_and_template(
     """52-check PDF<->DWG matrix: 3-page selection & invalid rejection, 1000mm/in/m rulers, auto-scale & dwgread Template check."""
     p_dir = work / "pdf_52"
     p_dir.mkdir(parents=True, exist_ok=True)
-    _mupdf = load_mupdf()
-
     # 1. Three-page mixed PDF (page 1, page 2, hybrid page 3, and invalid page=0/4/scale=0 rejection)
     apt_png = p_dir / "bg.png"
     apt_dwg = p_dir / "apt.dwg"
     runner(["annotate", "--create", str(repo_root / "examples" / "apartment.json"), "-o", str(apt_dwg), "--json"])
     runner(["render", str(apt_dwg), "-o", str(apt_png), "--max-px", "600", "--json"])
-    with _mupdf.open() as doc:
+    with mupdf_session() as mupdf, mupdf.open() as doc:
         for j in (1, 2):
             pg = doc.new_page(width=400, height=200)
             pg.draw_line((20, 100), (20 + 100 * j, 100))

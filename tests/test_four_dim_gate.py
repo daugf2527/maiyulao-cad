@@ -441,6 +441,194 @@ class TestReforgedFourDimGate(unittest.TestCase):
         self.assertEqual(partial_res["status"], "partial")
         self.assertFalse(partial_res["changed"])
 
+    def test_concurrent_dims_fail_fast_and_report_the_real_failure(self) -> None:
+        import threading
+        import time
+
+        import four_dim_gate as gate
+
+        abort = threading.Event()
+        sibling_stopped = threading.Event()
+
+        def boom() -> None:
+            raise RuntimeError("render exploded")
+
+        def long_suite() -> None:
+            # Stands in for pdf-dwg: many CLI calls, each guarded like the real runner.
+            deadline = time.monotonic() + 10.0
+            try:
+                while time.monotonic() < deadline:
+                    gate._check_abort(abort)
+                    time.sleep(0.01)
+            finally:
+                sibling_stopped.set()
+
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            gate.run_concurrently([boom, long_suite], abort)
+        self.assertNotIsInstance(ctx.exception, gate.GateAborted)
+        self.assertIn("render exploded", str(ctx.exception))
+        self.assertTrue(abort.is_set())
+        # The sibling unwound before the call returned (it shares the gate's temp dir) ...
+        self.assertTrue(sibling_stopped.is_set())
+        # ... and well before its 10s suite would have finished on its own.
+        self.assertLess(time.monotonic() - t0, 3.0)
+
+        # Negative: when nothing fails, both run to completion and abort is never set.
+        clean_abort = threading.Event()
+        ran: list[str] = []
+        gate.run_concurrently([lambda: ran.append("a"), lambda: ran.append("b")], clean_abort)
+        self.assertEqual(sorted(ran), ["a", "b"])
+        self.assertFalse(clean_abort.is_set())
+
+        # A late failure of the second function is still the one reported.
+        late_abort = threading.Event()
+
+        def late_boom() -> None:
+            time.sleep(0.05)
+            raise ValueError("pdf-dwg exploded late")
+
+        with self.assertRaisesRegex(ValueError, "late"):
+            gate.run_concurrently([lambda: None, late_boom], late_abort)
+
+    def test_aborted_runners_refuse_the_next_subprocess(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        import four_dim_gate as gate
+
+        abort = threading.Event()
+        cfg = gate.GateConfig("/nonexistent/maiyulao-cad", "pr", 1, None, None, "/nonexistent/dwgread", None)
+        runner = gate._make_cli_runner(cfg, abort)
+        dwgread = gate._make_dwgread_fn(cfg.dwgread_bin, abort)
+        fake_cp = Mock(returncode=0, stdout='{"ok": true}', stderr="")
+        with patch.object(gate.subprocess, "run", return_value=fake_cp) as run_mock:
+            self.assertEqual(runner(["inspect", "x.dwg", "--json"])[0], 0)  # not aborted: runs
+            self.assertEqual(run_mock.call_count, 1)
+            abort.set()
+            with self.assertRaises(gate.GateAborted):
+                runner(["inspect", "x.dwg", "--json"])
+            with self.assertRaises(gate.GateAborted):
+                dwgread(Path("x.dwg"))
+            self.assertIsNone(dwgread(Path("x.dxf")))  # non-DWG never shells out, aborted or not
+            self.assertEqual(run_mock.call_count, 1)
+        # Runners built without an event (older callers) never abort.
+        plain = gate._make_cli_runner(cfg)
+        with patch.object(gate.subprocess, "run", return_value=fake_cp) as run_mock:
+            plain(["inspect", "x.dwg", "--json"])
+            self.assertEqual(run_mock.call_count, 1)
+
+    def test_gate_main_stops_pdf_dwg_when_render_fails(self) -> None:
+        import threading
+        import time
+        from unittest.mock import patch
+
+        import four_dim_gate as gate
+
+        pdf_calls: list[int] = []
+        pdf_started = threading.Event()
+
+        def fake_render(**_kw):
+            pdf_started.wait(5.0)
+            raise RuntimeError("render suite crashed")
+
+        def fake_pdf(**kw):
+            pdf_started.set()
+            deadline = time.monotonic() + 10.0
+            with patch.object(gate.subprocess, "run", return_value=Mock(returncode=0, stdout="{}", stderr="")):
+                while time.monotonic() < deadline:
+                    kw["runner"](["inspect", "x.dwg", "--json"])
+                    pdf_calls.append(1)
+                    time.sleep(0.01)
+            raise AssertionError("pdf-dwg was never told to stop")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "maiyulao-cad"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            corpus = root / "corpus"
+            corpus.mkdir()
+            (corpus / "a.dwg").write_bytes(b"AC1032" + b"\x00" * 64)
+            takeoff = Mock()
+            with (
+                patch.object(gate, "run_render_suite", side_effect=fake_render),
+                patch.object(gate, "run_pdf_dwg_suite", side_effect=fake_pdf),
+                patch.object(gate, "run_takeoff_suite", takeoff),
+            ):
+                t0 = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "render suite crashed"):
+                    gate.main([
+                        "--bin", str(fake_bin), "--mode", "full", "--dims", "render,pdf-dwg,takeoff",
+                        "--jobs", "2", "--corpus-dir", str(corpus),
+                    ])
+                self.assertLess(time.monotonic() - t0, 5.0)
+            self.assertGreater(len(pdf_calls), 0)
+            takeoff.assert_not_called()
+
+    def test_ledger_table_rejects_partial_reports(self) -> None:
+        import four_dim_gate as gate
+
+        partial = {"ok": False, "partial": True, "mode": "pr", "corpus_selected": 0,
+                   "active_referees": [], "elapsed_s": 0.0, "dimensions": {}}
+        with self.assertRaisesRegex(ValueError, "final report"):
+            gate._print_ledger_table(partial)
+        # A final report prints without error.
+        t = Tally()
+        t.record("strict_pass", "draw::ok")
+        final = dict(partial, partial=False, ratchet_verdicts={}, dimensions={"draw": {"tally": t.to_dict()}})
+        _, verdicts = evaluate_ratchet(final["dimensions"], {"draw": 1})
+        final["ratchet_verdicts"] = verdicts
+        gate._print_ledger_table(final)
+
+    def test_every_mupdf_call_in_the_gate_suites_holds_the_shared_lock(self) -> None:
+        import ast
+        import threading
+
+        import four_dim_metrics
+
+        # Source guard: the suites that can run concurrently never reach MuPDF except through
+        # mupdf_session(), and nothing else touches the lock directly.
+        eval_dir = REPO_ROOT / "scripts" / "eval"
+        for name in (
+            "four_dim_draw_suite.py",
+            "four_dim_render_suite.py",
+            "four_dim_takeoff_pdf_suite.py",
+            "four_dim_pdf_exams.py",
+            "four_dim_perf_suite.py",
+            "pdf_structure_recovery.py",
+        ):
+            tree = ast.parse((eval_dir / name).read_text(encoding="utf-8"))
+            names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+            names |= {a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+            mods = {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+            self.assertFalse({"load_mupdf", "_MUPDF_LOCK"} & names, name)
+            self.assertFalse({"pymupdf", "fitz"} & mods, name)
+
+        try:
+            four_dim_metrics.load_mupdf()
+        except ImportError:
+            self.skipTest("MuPDF not installed")
+        other_got_lock: list[bool] = []
+
+        def probe() -> None:
+            got = four_dim_metrics._MUPDF_LOCK.acquire(blocking=False)
+            other_got_lock.append(got)
+            if got:
+                four_dim_metrics._MUPDF_LOCK.release()
+
+        with four_dim_metrics.mupdf_session() as mupdf, mupdf.open() as doc:
+            doc.new_page(width=100, height=100)
+            th = threading.Thread(target=probe)
+            th.start()
+            th.join()
+            # Re-entrant in the same thread (RLock), so a nested session cannot deadlock.
+            with four_dim_metrics.mupdf_session():
+                pass
+        self.assertEqual(other_got_lock, [False])
+        probe()
+        self.assertEqual(other_got_lock, [False, True])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ from four_dim_metrics import (
     CorpusItem,
     Tally,
     line_art_similarity,
-    load_mupdf,
+    mupdf_session,
     rasterize_pdf_multi_engine,
     run_eval,
 )
@@ -218,9 +218,7 @@ def _pitfall3_multipage_empty_sheet_and_five_channels(runner: Any, work: Path, t
     plot_pdf = c_dir / "plot_a3.pdf"
     rc_all, _, _ = runner(["render", str(empty_sheet_dxf), "--layout", "all", "-o", str(all_pdf), "--json"])
     rc_plt, _, _ = runner(["render", str(dwg), "--layout", "Layout_Used", "--plot", "-o", str(plot_pdf), "--json"])
-    _mupdf = load_mupdf()
-
-    with _mupdf.open(all_pdf) as doc_all, _mupdf.open(plot_pdf) as doc_plt:
+    with mupdf_session() as mupdf, mupdf.open(all_pdf) as doc_all, mupdf.open(plot_pdf) as doc_plt:
         # Only Model has geometry; both empty PaperSpace layouts MUST be omitted (#611) -> 1 page!
         pages_all = len(doc_all)
         rect_plt = doc_plt[0].rect

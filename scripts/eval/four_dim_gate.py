@@ -25,7 +25,8 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,8 +64,38 @@ class GateConfig:
     shx_dir: str | None
 
 
-def _make_cli_runner(cfg: GateConfig):
+class GateAborted(Exception):
+    """A sibling dimension already failed, so this one stops at its next CLI call."""
+
+
+def _check_abort(abort: threading.Event | None) -> None:
+    if abort is not None and abort.is_set():
+        raise GateAborted("four_dim gate aborted: a concurrently scheduled dimension failed")
+
+
+def run_concurrently(fns: list[Callable[[], None]], abort: threading.Event) -> None:
+    """Run `fns` side by side and fail as soon as the first one raises.
+
+    On the first exception `abort` is set, so every runner built with it refuses the next
+    subprocess and the still-running siblings unwind at their next CLI call instead of finishing
+    their whole suite; the first failure is then re-raised once they have stopped (they share the
+    gate's temp directory, so they must not outlive it). A sibling's own `GateAborted` is never
+    what gets reported.
+    """
+    with ThreadPoolExecutor(max_workers=max(1, len(fns))) as pool:
+        futures = [pool.submit(fn) for fn in fns]
+        done, _ = wait(futures, return_when=FIRST_EXCEPTION)
+        first = next((f for f in futures if f in done and f.exception() is not None), None)
+        if first is not None:
+            abort.set()
+            raise first.exception()  # type: ignore[misc]
+    for f in futures:
+        f.result()
+
+
+def _make_cli_runner(cfg: GateConfig, abort: threading.Event | None = None):
     def _runner(args: list[str], *, timeout: int = 90) -> tuple[int, dict[str, Any], str]:
+        _check_abort(abort)
         env = os.environ.copy()
         if cfg.shx_dir:
             env["MAIYULAO_SHX_DIR"] = cfg.shx_dir
@@ -89,10 +120,11 @@ def _make_cli_runner(cfg: GateConfig):
     return _runner
 
 
-def _make_dwgread_fn(dwgread_bin: str | None):
+def _make_dwgread_fn(dwgread_bin: str | None, abort: threading.Event | None = None):
     def _check(dwg_path: Path) -> int | None:
         if not dwgread_bin or dwg_path.suffix.lower() != ".dwg":
             return None
+        _check_abort(abort)
         cp = subprocess.run(
             [dwgread_bin, "-v1", str(dwg_path)],
             check=False,
@@ -210,6 +242,14 @@ def evaluate_ratchet(
 
 
 def _print_ledger_table(report: dict[str, Any]) -> None:
+    """Print the ledger of a *final* report.
+
+    Only the final report carries `env` and `ratchet_verdicts`; the incremental reports written
+    after each dimension (`"partial": true`) do not, so they are rejected here up front instead of
+    failing with a KeyError halfway through the table.
+    """
+    if report.get("partial") or "ratchet_verdicts" not in report:
+        raise ValueError("_print_ledger_table needs a final report; partial reports have no ratchet_verdicts")
     print("\n=== 四大维度真实记分账本与防退化棘轮总表 (4-State Honest Referee Ledger) ===")
     print(
         f"模式: {report['mode']} | 抽样真图: {report['corpus_selected']} 张 | "
@@ -324,8 +364,10 @@ def main(argv: list[str] | None = None) -> int:
         dwgread_bin=shutil.which("dwgread"),
         shx_dir=ns.shx_dir,
     )
-    runner = _make_cli_runner(cfg)
-    dwgread_fn = _make_dwgread_fn(cfg.dwgread_bin)
+    # Set when a concurrently scheduled dimension fails, so its sibling stops early.
+    abort = threading.Event()
+    runner = _make_cli_runner(cfg, abort)
+    dwgread_fn = _make_dwgread_fn(cfg.dwgread_bin, abort)
     bc_runner = _make_bricscad_runner(cfg.bricscad_bin)
 
     referees = ["ezdxf"]
@@ -431,11 +473,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"[four_dim] scheduling {'+'.join(batch_dr)} concurrently with pdf-dwg (pdf_jobs={pdf_jobs}, total_jobs={jobs})",
                 flush=True,
             )
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                f_dr = pool.submit(_exec_draw_render)
-                f_pdf = pool.submit(_exec_pdf_dwg)
-                f_dr.result()
-                f_pdf.result()
+            run_concurrently([_exec_draw_render, _exec_pdf_dwg], abort)
         else:
             _exec_draw_render()
             if "pdf-dwg" in dims:

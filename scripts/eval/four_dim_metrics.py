@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 import threading
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,10 @@ try:
 except ImportError:
     _scipy_edt = None
 
-_MUPDF_LOCK = threading.Lock()
+# MuPDF's global context is not safe to drive from two threads at once, and four_dim_gate can run
+# render and pdf-dwg side by side. Every MuPDF call in the gate's suites goes through
+# `mupdf_session()`; an RLock keeps a nested session in the same thread from deadlocking.
+_MUPDF_LOCK = threading.RLock()
 TIER1_VERSIONS = frozenset({"AC1021", "AC1032"})
 TIER2_VERSIONS = frozenset({"AC1024", "AC1027"})
 TIER3_VERSIONS = frozenset({"AC1015", "AC1018"})
@@ -88,6 +93,18 @@ def load_mupdf():
     except ImportError:
         import fitz as pymupdf  # type: ignore[no-redef]
     return pymupdf
+
+
+@contextmanager
+def mupdf_session() -> Iterator[Any]:
+    """Yield the MuPDF module while holding the process-wide MuPDF lock.
+
+    Open, draw, rasterize and save inside the `with` block, so no MuPDF object is touched by two
+    threads at once. Raises ImportError (before taking the lock) when MuPDF is not installed.
+    """
+    mupdf = load_mupdf()
+    with _MUPDF_LOCK:
+        yield mupdf
 
 
 def sha256_file(path: Path) -> str:
@@ -401,7 +418,7 @@ def rasterize_pdf_multi_engine(pdf_path: Path, work_dir: Path, *, dpi: int = 120
             errors["ghostscript"] = (cp.stderr or cp.stdout or f"rc={cp.returncode}")[:240]
 
     try:
-        with _MUPDF_LOCK, load_mupdf().open(pdf_path) as doc:
+        with mupdf_session() as mupdf, mupdf.open(pdf_path) as doc:
             mupdf_out = work_dir / "mupdf.png"
             doc[0].get_pixmap(dpi=dpi, alpha=False).save(mupdf_out)
             engines["mupdf"] = mupdf_out
