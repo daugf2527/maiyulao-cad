@@ -1798,6 +1798,38 @@ mod tests {
         assert_eq!(shown(&over, true).unwrap(), [0., 0., 10., 0.]);
     }
 
+    // $ATTMODE (#1482) decides at this boundary which labels count; the measured
+    // label is the same either way, so $ATTMODE=2 shows a hidden one in full.
+    #[test]
+    fn multiline_attrib_extents_follow_attmode() {
+        use acadrust::entities::MText;
+        use cad_scene_ir::mtext_layout::MAX_RUNS;
+
+        let extents = |mode: i16, value: &str, hidden: bool| {
+            attribute_extents(|doc, h| {
+                doc.header.attribute_visibility = mode;
+                let Some(EntityType::Insert(ins)) = doc.get_entity_mut(h) else {
+                    panic!("missing nested insert");
+                };
+                let att = &mut ins.attributes[0];
+                att.flags.invisible = hidden;
+                let m = MText::with_value(value, acadrust::Vector3::new(-60., 80., 0.)).with_height(4.);
+                att.embedded_mtext = Some(Box::new(m));
+            })
+        };
+        let line = [0., 0., 10., 0.];
+        let label = extents(1, r"A\PB", false).unwrap();
+        assert_ne!(label, line);
+        assert_eq!(extents(2, r"A\PB", true).unwrap(), label);
+        assert_eq!(extents(2, r"A\PB", false).unwrap(), label);
+        assert_eq!(extents(1, r"A\PB", true).unwrap(), line);
+        assert_eq!(extents(0, r"A\PB", false).unwrap(), line);
+
+        let over = r"{\C1;A}{\C2;A}".repeat(MAX_RUNS / 2 + 1);
+        assert!(extents(2, &over, true).unwrap_err().contains("MTEXT"));
+        assert_eq!(extents(0, &over, false).unwrap(), line);
+    }
+
     #[test]
     fn only_the_boundary_of_an_outer_insert_cuts_attributes_779() {
         let clipped = |outer: bool, [x, y]: [f64; 2]| {

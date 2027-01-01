@@ -413,7 +413,10 @@ impl DocDecodeCtx {
             .filter(|raw| !matches!(self.strip_mtext(raw, font_name).trim(), "" | "####"));
         if let Some(raw) = field {
             m.value = raw;
-        } else if m.value.trim().is_empty() {
+        } else if self.strip_mtext(&m.value, embedded_mtext_font(doc, &m, font_name)).trim().is_empty() {
+            // Same emptiness test as `extract_attrib_text`: an embedded value of bare
+            // control codes (`{}`, `\P`) draws nothing, so labels and layout both
+            // fall back to the host value instead of disagreeing.
             m.value.clone_from(&att.value);
         }
         // MTEXT has no entity width factor: the ATTRIB's own one (which wins over
@@ -492,13 +495,7 @@ impl DocDecodeCtx {
         }
         if let Some(mt) = att.embedded_mtext.as_deref() {
             if !mt.value.trim().is_empty() {
-                let mt_font = doc
-                    .text_styles
-                    .get(&mt.style)
-                    .map(|s| s.font_file.as_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(font_name);
-                let s = self.strip_mtext(&mt.value, mt_font);
+                let s = self.strip_mtext(&mt.value, embedded_mtext_font(doc, mt, font_name));
                 if !s.trim().is_empty() {
                     return s.trim().to_string();
                 }
@@ -631,6 +628,15 @@ pub fn preprocess_mtext_for_acadrust(raw: &str, legacy_encoding: LegacyEncoding)
     cad_kernel::mtext::preprocess_mtext_for_acadrust(raw, legacy_encoding)
 }
 
+/// The font an embedded MTEXT is decoded with: its own style's, else the host's.
+fn embedded_mtext_font<'a>(doc: &'a CadDocument, mt: &acadrust::entities::MText, host: &'a str) -> &'a str {
+    doc.text_styles
+        .get(&mt.style)
+        .map(|s| s.font_file.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host)
+}
+
 #[cfg(test)]
 mod host_text_syntax_tests {
     use super::*;
@@ -757,6 +763,27 @@ mod host_text_syntax_tests {
             assert_eq!(note.value, expected);
             assert_eq!(c.strip_mtext(&note.value, ""), c.extract_attrib_text(&doc, &att, ""));
         }
+    }
+
+    #[test]
+    fn control_code_only_embedded_value_falls_back_like_the_labels() {
+        let doc = CadDocument::new();
+        let c = ctx(&doc);
+        for empty in ["{}", r"\P", r"{\C1;}\P"] {
+            let mut att = AttributeEntity::simple("NOTE", "HOST");
+            let mut m = acadrust::entities::MText::new();
+            m.value = empty.into();
+            att.embedded_mtext = Some(Box::new(m));
+            let note = c.attrib_mtext(&doc, &att, "").unwrap();
+            assert_eq!(note.value, "HOST", "{empty:?}");
+            assert_eq!(c.strip_mtext(&note.value, "").trim(), c.extract_attrib_text(&doc, &att, ""));
+        }
+        // A real embedded value still wins over the host value.
+        let mut att = AttributeEntity::simple("NOTE", "HOST");
+        let mut m = acadrust::entities::MText::new();
+        m.value = r"{\C1;X}".into();
+        att.embedded_mtext = Some(Box::new(m));
+        assert_eq!(c.attrib_mtext(&doc, &att, "").unwrap().value, r"{\C1;X}");
     }
 
     #[test]
