@@ -313,18 +313,18 @@ pub(super) fn extract_inserts(
             continue;
         }
         if let Some(ref pat) = blk_pat {
-            if !ins.block_name.to_ascii_lowercase().contains(pat) {
+            let (effective, _) = crate::resolve_effective_block_name_rs(doc, ins);
+            if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
                 continue;
             }
         }
-        let mut attrs: BTreeMap<String, String> = BTreeMap::new();
-        for att in &ins.attributes {
-            let tag = decode_ctx.decode_text(&att.tag, "").trim().to_string();
-            let val = decode_ctx.decode_text(&att.value, "").trim().to_string();
-            if !tag.is_empty() {
-                attrs.insert(tag, val);
-            }
-        }
+        let folded = cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
+            cad_kernel::AttribEntry::new(
+                decode_ctx.decode_text(&att.tag, ""),
+                decode_ctx.decode_text(&att.value, "").trim(),
+                att.common.handle.value(),
+            )
+        }));
         let x = ins.insert_point.x;
         let y = ins.insert_point.y;
         let bbox = placement.bbox.unwrap_or([x, y, x, y]);
@@ -338,8 +338,11 @@ pub(super) fn extract_inserts(
             "scale": [ins.x_scale(), ins.y_scale()],
             "rotation": ins.rotation.to_degrees(),
             "bbox": bbox,
-            "attrs": attrs,
+            "attrs": folded.map,
         });
+        if !folded.entries.is_empty() {
+            row["attrib_entries"] = json!(folded.entries);
+        }
         stamp_placement(&mut row, scene, placement.viewport_space.as_deref());
         out.push(row);
     }

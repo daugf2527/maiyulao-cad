@@ -3,7 +3,7 @@ use super::{
 };
 use crate::expander::{insert_entity, resolve_block_record};
 use acadrust::{
-    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType},
+    entities::multileader::{MultiLeader, TextAlignmentType, TextAttachmentPointType, TextAttachmentType},
     tables::BlockRecord, CadDocument, EntityType, Handle, LwPolyline, Vector2, Vector3,
 };
 
@@ -40,10 +40,19 @@ fn text_beside_lines(ml: &mut MultiLeader, on_left: bool) {
     };
     // AutoCAD draws the text from this corner. The builder leaves it at the center.
     (ml.text_attachment_point, ml.text_alignment) = (corner, align);
+    // The builder attaches the lines to the middle of the whole text. With more than one line,
+    // AutoCAD would put that middle at the lines and move the text down. The middle of the first
+    // line is where they end below, for one line as well, where both are the same place, as in
+    // AutoCAD's Standard style. So the place never depends on the first words, and `set` with
+    // `value` can give any new leader more lines or fewer.
+    let at = TextAttachmentType::MiddleOfTopLine;
+    (ml.text_left_attachment, ml.text_right_attachment) = (at, at);
+    (ml.context.text_left_attachment, ml.context.text_right_attachment) = (at, at);
     let c = &mut ml.context;
     (c.text_attachment_point, c.text_alignment) = (corner, align);
     c.landing_gap = c.text_height * TEXT_GAP;
-    // Attached at its middle, so the top of the text is half its height above the lines.
+    // Attached at the middle of its first line, so the top of the text is half the height of a
+    // line above the lines.
     let by = Vector3::new(side * c.landing_gap, c.text_height * 0.5, 0.);
     c.text_location = c.content_base_point + by;
     for root in &mut c.leader_roots {
@@ -144,15 +153,30 @@ impl TableBuildSpec {
     }
 }
 
+/// Whether [`build_table_entity`] takes a `rows` × `cols` grid: no empty side and at most
+/// [`MAX_TABLE_CELLS`](super::MAX_TABLE_CELLS) cells. `decompile()` asks the same question of
+/// each ACAD_TABLE before replaying it, so both sides count cells one way (#1448).
+pub(crate) fn accepts_table_grid(rows: usize, cols: usize) -> bool {
+    rows > 0 && cols > 0 && rows.checked_mul(cols).is_some_and(|n| n <= super::MAX_TABLE_CELLS)
+}
+
+#[test]
+fn table_grid_rule_counts_rows_times_columns_without_overflow() {
+    for (rows, cols) in [(1, 1), (64, 64), (1, 4096), (4096, 1), (2, 2048)] {
+        assert!(accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+    // Empty sides, one cell past the limit, and products that would wrap a usize are refused.
+    for (rows, cols) in [(0, 1), (1, 0), (65, 64), (1, 4097), (4097, 1), (usize::MAX, 2), (2, usize::MAX / 2 + 1)] {
+        assert!(!accepts_table_grid(rows, cols), "{rows}x{cols}");
+    }
+}
+
 fn build_table_entity(doc: &CadDocument, spec: TableBuildSpec) -> Result<EntityType, String> {
     use acadrust::entities::table::{CellStyle, CellStylePropertyFlags as P, CellStyleType};
 
     let cols = spec.cells.first().map_or(0, Vec::len);
-    if cols == 0
-        || spec.cells.len().saturating_mul(cols) > 4096
-        || spec.cells.iter().any(|r| r.len() != cols)
-    {
-        return Err("expected rectangular table up to 4096 cells".into());
+    if !accepts_table_grid(spec.cells.len(), cols) || spec.cells.iter().any(|r| r.len() != cols) {
+        return Err(format!("expected rectangular table up to {} cells", super::MAX_TABLE_CELLS));
     }
     let rows = spec.cells.len();
     let heights = match (spec.row_height, spec.row_heights) {
@@ -270,11 +294,15 @@ pub(super) fn encode_mtext_content(value: &str) -> Result<String, String> {
     {
         return Err("invalid multiline text".into());
     }
-    Ok(value
+    Ok(escape_mtext_literal(value))
+}
+
+pub(crate) fn escape_mtext_literal(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('{', "\\{")
         .replace('}', "\\}")
-        .replace('\n', "\\P"))
+        .replace('\n', "\\P")
 }
 
 pub(crate) fn valid_name(name: &str) -> bool {
@@ -655,17 +683,16 @@ pub(super) fn add_item(
             height,
             arrow_size,
         } => {
-            super::properties::check_text(&value)?;
-            if !(1..=32).contains(&points.len())
-                || points.contains(&at)
-                || value.contains(['\\', '{', '}'])
-            {
-                return Err("expected 1..32 tips and plain multileader text".into());
+            // The text is MTEXT content, so it takes the same plain text as `mtext`: a line break
+            // is written as `\P`, and `\`, `{`, `}` are escaped, as `set` with `value` does.
+            let content = encode_mtext_content(&value)?;
+            if !(1..=32).contains(&points.len()) || points.contains(&at) {
+                return Err("expected 1..32 tips apart from the text point".into());
             }
             // A line that ends inside the gap on the right does not reach a text on the right.
             let on_left = points.iter().all(|tip| tip[0] - at[0] > height * TEXT_GAP);
             let mut builder = acadrust::entities::MultiLeaderBuilder::new()
-                .text(&value, point(at))
+                .text(&content, point(at))
                 .text_height(positive(height, "height")?)
                 .arrowhead_size(positive(arrow_size.unwrap_or(height), "arrow_size")?)
                 .landing(false)
@@ -783,7 +810,7 @@ impl MtextLayout {
             m.attachment_point = acadrust::entities::AttachmentPoint::from(code as i16 + 1);
         }
         if let Some(f) = self.line_spacing {
-            if !f.is_finite() || !(0.25..=4.0).contains(&f) {
+            if !cad_kernel::is_valid_mtext_line_spacing_factor(f) {
                 return Err(CadError::invalid_args("mtext line_spacing must be a finite number in [0.25, 4]"));
             }
             m.line_spacing_factor = f;

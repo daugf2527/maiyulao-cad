@@ -5,7 +5,7 @@ mod support;
 
 use acadrust::{
     entities::{Insert, Line},
-    tables::BlockRecord,
+    tables::{BlockRecord, Layer},
     types::Vector3,
     CadDocument, DwgWriter, DxfVersion, DxfWriter, EntityType,
 };
@@ -519,6 +519,64 @@ fn recovered_dash_keeps_each_parent_and_an_independent_line_after_reopen() {
         .unwrap()
         .iter()
         .all(|r| r["lineage"].get("pdf_origins").is_none()));
+}
+
+#[test]
+fn source_identity_inserts_keep_the_layer_their_members_were_painted_on() {
+    let temp = hermetic_tempdir();
+    let dir = temp.path();
+    let mut doc = CadDocument::with_version(DxfVersion::AC1032);
+    doc.header.insertion_units = 4;
+    for name in ["A-WALL", "A-DOOR"] {
+        let mut layer = Layer::new(name);
+        layer.handle = doc.allocate_handle();
+        doc.layers.add(layer).unwrap();
+    }
+    // The usual convention: block members on layer "0", the INSERT on A-DOOR.
+    let mut door = BlockRecord::new("DOOR-900");
+    door.handle = doc.allocate_handle();
+    let owner = door.handle;
+    doc.block_records.add(door).unwrap();
+    for (x, y) in [(900., 0.), (0., 900.)] {
+        let mut line = Line::from_coords(0., 0., 0., x, y, 0.);
+        line.common.owner_handle = owner;
+        doc.add_entity(EntityType::Line(line)).unwrap();
+    }
+    let mut wall = Line::from_coords(0., -500., 0., 12000., -500., 0.);
+    wall.common.layer = "A-WALL".to_owned();
+    doc.add_entity(EntityType::Line(wall)).unwrap();
+    for x in [1000., 4000., 7000., 10000.] {
+        let mut insert = Insert::new("DOOR-900", Vector3::new(x, 0., 0.));
+        insert.common.layer = "A-DOOR".to_owned();
+        doc.add_entity(EntityType::Insert(insert)).unwrap();
+    }
+    DxfWriter::new(&doc)
+        .write_to_file(dir.join("a.dxf"))
+        .unwrap();
+    call(
+        dir,
+        &["render", "a.dxf", "--layout", "Model", "-o", "a.pdf"],
+        true,
+    );
+    let report = eval(
+        dir,
+        "return cad.importPdf('a.pdf','back.dwg',{mode:'recover',useSourceIdentity:true})",
+    );
+    assert_eq!(report["recover_report"]["source_inserts_recovered"], 4, "{report}");
+    let all = call(dir, &["query", "back.dwg", "--type", "INSERT"], true);
+    assert_eq!(all["total"], 4, "{all}");
+    let doors = call(
+        dir,
+        &["query", "back.dwg", "--type", "INSERT", "--layer", "A-DOOR"],
+        true,
+    );
+    assert_eq!(doors["total"], 4, "{doors}");
+    let walls = call(
+        dir,
+        &["query", "back.dwg", "--type", "INSERT", "--layer", "A-WALL"],
+        true,
+    );
+    assert_eq!(walls["total"], 0, "{walls}");
 }
 
 #[test]

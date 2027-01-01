@@ -342,7 +342,9 @@ impl EmitCtx {
         }
         match finite_parameter(m.line_spacing_factor) {
             Some(f) if f == 1.0 => {}
-            Some(f) if (0.25..=4.0).contains(&f) => opt += &format!(", line_spacing: {}", fmt_num(f)),
+            Some(f) if cad_kernel::is_valid_mtext_line_spacing_factor(f) => {
+                opt += &format!(", line_spacing: {}", fmt_num(f))
+            }
             _ => self.skip("MTEXT_LAYOUT"),
         }
         opt
@@ -351,6 +353,18 @@ impl EmitCtx {
     fn skip(&mut self, reason: &str) {
         *self.skipped_by_type.entry(reason.to_owned()).or_insert(0) += 1;
         self.skipped_count += 1;
+    }
+
+    fn record_extended_losses(&mut self, losses: super::decompiler_ext::ExtLosses) {
+        for (reason, count) in [
+            ("Table(formula_as_value)", losses.formula_cells),
+            ("Table(numeric_as_text)", losses.numeric_cells),
+        ] {
+            if count > 0 {
+                *self.skipped_by_type.entry(reason.to_owned()).or_default() += count;
+                self.skipped_count += count;
+            }
+        }
     }
 
     fn safe_layer(&self, raw: &str) -> String {
@@ -765,23 +779,10 @@ fn polyline2d_pts_bulges(
     p2: &acadrust::entities::Polyline2D,
     sign: f64,
 ) -> (Vec<[f64; 2]>, Vec<f64>) {
-    let ctrl_bit = acadrust::entities::VertexFlags::SPLINE_CONTROL.bits();
-    let mut pts = Vec::with_capacity(p2.vertices.len());
-    let mut bulges = Vec::with_capacity(p2.vertices.len());
-    for v in &p2.vertices {
-        if v.flags.bits() & ctrl_bit != 0 {
-            continue;
-        }
-        pts.push([sign * v.location.x, v.location.y]);
-        bulges.push(sign * v.bulge);
-    }
-    if pts.is_empty() {
-        for v in &p2.vertices {
-            pts.push([sign * v.location.x, v.location.y]);
-            bulges.push(sign * v.bulge);
-        }
-    }
-    (pts, bulges)
+    cad_kernel::entity_geom::polyline::polyline2d_curve(p2)
+        .iter()
+        .map(|v| ([sign * v.location.x, v.location.y], sign * v.bulge))
+        .unzip()
 }
 
 fn bulge_polyline_json(
@@ -1752,14 +1753,18 @@ fn emit_block_member(
         let handle = format!("{:X}", ec.handle.value());
         emitted = match super::decompiler_ext::try_emit_extended(
             ent,
-            &handle,
-            &ec.layer,
-            &layer,
+            super::decompiler_ext::ExtSource {
+                doc, handle: &handle, raw_layer: &ec.layer, safe_layer: &layer,
+            },
             &style,
             &mut None,
             body,
         ) {
-            Ok(done) => done,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                true
+            }
+            Ok(None) => false,
             Err(reason) => {
                 refused = Some(reason);
                 false
@@ -1968,16 +1973,17 @@ fn emit_single_entity(
             let stroke = ctx.extended_stroke_opt(doc, other);
             match super::decompiler_ext::try_emit_extended(
             other,
-            &handle,
-            raw_layer,
-            &safe_layer,
+            super::decompiler_ext::ExtSource { doc, handle: &handle, raw_layer, safe_layer: &safe_layer },
             &super::decompiler_ext::ExtStyle { target: "d", color, stroke: &stroke },
             entities_json,
             code,
         ) {
-            Ok(true) => ctx.emitted_count += 1,
+            Ok(Some(losses)) => {
+                ctx.record_extended_losses(losses);
+                ctx.emitted_count += 1;
+            }
             Err(reason) => ctx.skip(reason),
-            Ok(false) => {
+            Ok(None) => {
                 ctx.emitted_count += emit_insert_or_skip(
                     other,
                     &EntityMeta {
@@ -2188,7 +2194,9 @@ fn emit_insert_or_skip(
         {
             attrs_valid = false;
         }
-        attrs.insert(a.tag.clone(), a.value.clone());
+        // Same first-wins rule as `cad_kernel::fold_insert_attribs`; a repeated tag already
+        // cleared `attrs_valid`, so replay refuses it and reports the loss.
+        attrs.entry(a.tag.clone()).or_insert_with(|| a.value.clone());
     }
     if *is_top_level {
         if let Some(list) = target.entities_json.as_mut() {
