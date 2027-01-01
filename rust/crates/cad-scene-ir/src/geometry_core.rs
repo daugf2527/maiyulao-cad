@@ -1398,7 +1398,7 @@ pub fn dimension_bounds_2d(
     dim: &acadrust::entities::Dimension,
     project: impl Fn(f64, f64) -> (f64, f64),
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
-    let points = dimension_bbox_points_2d(doc, entity, dim)?;
+    let points = dimension_bbox_points_2d(doc, entity, dim)?.points;
     Ok(point_bounds(points.into_iter().map(|(x, y)| project(x, y))))
 }
 
@@ -1412,29 +1412,43 @@ fn checked_dimension_children(handles: &[Handle]) -> Result<&[Handle], crate::Ca
     Ok(handles)
 }
 
+/// What a DIMENSION draws, piece by piece, in the order of `points`: a lone point (the text
+/// middle, a definition point), a segment (a LINE of the graphics) or the corners of a box
+/// (a text frame, the extent of an arrowhead, an arc or any other child). `ends[i]` is where
+/// piece `i` ends in `points`, so a consumer that needs the real strokes, such as a viewport
+/// deciding whether any of them is visible (#1337), never has to treat the points as one cloud.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct DimensionOutline {
+    pub points: Vec<(f64, f64)>,
+    pub ends: Vec<usize>,
+}
+
+impl DimensionOutline {
+    /// Append one piece without its invalid coordinates; a piece left empty is not recorded.
+    fn piece(&mut self, pts: impl IntoIterator<Item = (f64, f64)>) {
+        let start = self.points.len();
+        let valid = |&(x, y): &(f64, f64)| coord_is_valid(x) && coord_is_valid(y);
+        self.points.extend(pts.into_iter().filter(valid));
+        if self.points.len() > start {
+            self.ends.push(self.points.len());
+        }
+    }
+}
+
 pub fn dimension_bbox_points_2d(
     doc: &CadDocument,
     dim_ent: &EntityType,
     d: &acadrust::entities::Dimension,
-) -> Result<Vec<(f64, f64)>, crate::CadError> {
+) -> Result<DimensionOutline, crate::CadError> {
     use acadrust::entities::Dimension;
     let base = d.base();
-    let mut pts = Vec::with_capacity(24);
-    let mut push_valid = |x: f64, y: f64| {
-        if coord_is_valid(x) && coord_is_valid(y) {
-            pts.push((x, y));
-        }
-    };
+    let mut out = DimensionOutline::default();
 
     // 1. Text middle point, where the label is drawn
-    if let Some((tx, ty)) = dimension_text_middle_wcs(d) {
-        push_valid(tx, ty);
-    }
+    out.piece(dimension_text_middle_wcs(d));
 
     // 2. All subtype geometric definition points (DXF groups 10/13/14/15/16)
-    let mut push_vec3 = |v: acadrust::types::Vector3| {
-        push_valid(v.x, v.y);
-    };
+    let mut push_vec3 = |v: acadrust::types::Vector3| out.piece([(v.x, v.y)]);
     match d {
         Dimension::Linear(dl) => {
             push_vec3(dl.first_point);
@@ -1512,10 +1526,7 @@ pub fn dimension_bbox_points_2d(
                 }
                 EntityType::AttributeDefinition(def) => attdef_corners(def, source, true),
                 EntityType::Line(line) => {
-                    if let Some([(x0, y0), (x1, y1)]) = projected_line_endpoints(line, &placement) {
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
-                    }
+                    out.piece(projected_line_endpoints(line, &placement).into_iter().flatten());
                     continue;
                 }
                 // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
@@ -1525,70 +1536,51 @@ pub fn dimension_bbox_points_2d(
                         be, &placement, placement == Mat4::IDENTITY, source, doc.header.dim_scale,
                     )? {
                         // When only a box is available, keep all four corners for rotation.
-                        push_valid(x0, y1);
-                        push_valid(x1, y0);
-                        push_valid(x0, y0);
-                        push_valid(x1, y1);
+                        out.piece([(x0, y1), (x1, y0), (x0, y0), (x1, y1)]);
                     }
                     continue;
                 }
             };
-            if let Some(corners) = corners {
-                for (cx, cy) in corners {
-                    let (x, y) = placement.apply_xy(cx, cy);
-                    push_valid(x, y);
-                }
-            }
+            out.piece(corners.into_iter().flatten().map(|(cx, cy)| placement.apply_xy(cx, cy)));
         }
     } else {
         for sub in crate::explode::explode_blockless_dimension(doc, dim_ent) {
             match sub {
                 EntityType::Line(ln) => {
-                    push_valid(ln.start.x, ln.start.y);
-                    push_valid(ln.end.x, ln.end.y);
+                    out.piece([(ln.start.x, ln.start.y), (ln.end.x, ln.end.y)]);
                 }
                 EntityType::Solid(so) => {
-                    for v in [
-                        so.first_corner,
-                        so.second_corner,
-                        so.third_corner,
-                        so.fourth_corner,
-                    ] {
-                        let (wx, wy) =
-                            cad_kernel::transform::ocs_to_wcs_2d(so.normal, v.x, v.y, v.z);
-                        push_valid(wx, wy);
-                    }
+                    let corners =
+                        [so.first_corner, so.second_corner, so.third_corner, so.fourth_corner];
+                    let wcs = |v: acadrust::types::Vector3| {
+                        cad_kernel::transform::ocs_to_wcs_2d(so.normal, v.x, v.y, v.z)
+                    };
+                    out.piece(corners.map(wcs));
                 }
                 EntityType::Text(t) => {
                     let font = doc_style_primary_font(doc, &t.style);
-                    if let Some(corners) = text_visual_corners_2d_with_font(&t, &decode_ctx, font) {
-                        for (cx, cy) in corners {
-                            push_valid(cx, cy);
-                        }
-                    }
+                    let corners = text_visual_corners_2d_with_font(&t, &decode_ctx, font);
+                    out.piece(corners.into_iter().flatten());
                 }
                 EntityType::MText(m) => {
                     let font = doc_style_primary_font(doc, &m.style);
-                    if let Some(corners) =
-                        mtext_visual_corners_2d_with_font(&m, TextSource { doc, decode: &decode_ctx }, font)?
-                    {
-                        for (cx, cy) in corners {
-                            push_valid(cx, cy);
-                        }
-                    }
+                    let source = TextSource { doc, decode: &decode_ctx };
+                    let corners = mtext_visual_corners_2d_with_font(&m, source, font)?;
+                    out.piece(corners.into_iter().flatten());
                 }
                 _ => {
+                    // All four corners, as for a `*D` child: two would read as a diagonal
+                    // stroke, and a rotated INSERT would lose the other two corners.
                     if let Some((bx0, by0, bx1, by1)) =
                         entity_raw_bbox_2d_in_doc(&sub, TextSource { doc, decode: &decode_ctx })?
                     {
-                        push_valid(bx0, by0);
-                        push_valid(bx1, by1);
+                        out.piece([(bx0, by0), (bx1, by0), (bx1, by1), (bx0, by1)]);
                     }
                 }
             }
         }
     }
-    Ok(pts)
+    Ok(out)
 }
 
 /// Propagate `"{child_block_lower}|..."` host/parent layer overrides into `child.layer_states`,

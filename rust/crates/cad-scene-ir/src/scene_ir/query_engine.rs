@@ -297,6 +297,7 @@ pub fn owned_query_row(include_points: bool) -> impl Fn(usize, &SceneEntity) -> 
                 hatch: None,
                 multileader: None,
                 dimension: None,
+                dimension_piece_ends: None,
                 length: src.length,
                 area: src.area,
                 closed: src.closed,

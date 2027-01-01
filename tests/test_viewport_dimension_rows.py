@@ -41,6 +41,9 @@ def drawing(tmp_path_factory):
         "SPAN": dict(center=(60, 60), size=(20, 20), view_center_point=(1200, 600), view_height=1000),
         # Nothing of the dimension is inside.
         "FAR": dict(center=(60, 60), size=(80, 40), view_center_point=(20000, 300), view_height=2000),
+        # A detail view inside the U of the dimension (extension lines at x=0 and x=5000,
+        # dimension line at y=600): inside the hull of its points, but no stroke is drawn.
+        "INNER": dict(center=(60, 60), size=(20, 20), view_center_point=(2500, 300), view_height=200),
     }
     for name, view in views.items():
         doc.layouts.new(name).add_viewport(**view)
@@ -78,3 +81,7 @@ def test_dimension_line_crossing_the_viewport_is_kept_without_a_point_inside(dra
 
 def test_dimension_outside_the_viewport_is_dropped(drawing):
     assert _dimensions(drawing, "FAR") == []
+
+
+def test_viewport_inside_the_dimension_touching_no_stroke_drops_it(drawing):
+    assert _dimensions(drawing, "INNER") == []

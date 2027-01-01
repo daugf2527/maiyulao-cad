@@ -644,8 +644,9 @@ impl<'a> BuildCtx<'a> {
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
         let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
-        let raw_pts = self.require_layout(points)?;
-        let pts: Vec<[f64; 2]> = raw_pts
+        let outline = self.require_layout(points)?;
+        let pts: Vec<[f64; 2]> = outline
+            .points
             .into_iter()
             .map(|(px, py)| {
                 let (wx, wy) = mat.apply(px, py);
@@ -702,6 +703,7 @@ impl<'a> BuildCtx<'a> {
                 bbox,
                 text: if txt.is_empty() { None } else { Some(txt) },
                 points: pts,
+                dimension_piece_ends: Some(outline.ends.into_boxed_slice()),
                 dimension: Some(Box::new(dim_geom)),
                 length: if meas.is_finite() { meas } else { 0.0 },
                 area: 0.0,
@@ -1082,6 +1084,7 @@ fn append_viewport_fragments(
     fragments: impl Iterator<Item = (Vec<[f64; 2]>, f64, f64)>,
 ) {
     entity.points = Vec::new();
+    entity.dimension_piece_ends = None;
     entity.hatch_paths = None;
     entity.spline_map = None;
     entity.seg_curvatures = Vec::new();

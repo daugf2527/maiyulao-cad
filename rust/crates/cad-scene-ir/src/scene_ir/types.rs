@@ -265,6 +265,10 @@ pub struct SceneEntity {
     pub hatch: Option<Box<crate::entity_geom::hatch::HatchGeometry>>,
     pub multileader: Option<Box<MultiLeaderGeometry>>,
     pub dimension: Option<Box<crate::entity_geom::dimension::DimensionGeometry>>,
+    /// Where each piece a DIMENSION draws ends in `points` (see `DimensionOutline`), so a
+    /// viewport tests its strokes instead of the hull of all its points (#1337). `None` for
+    /// any other row. Not serialized.
+    pub dimension_piece_ends: Option<Box<[usize]>>,
     pub length: f64,
     pub area: f64,
     pub closed: bool,
