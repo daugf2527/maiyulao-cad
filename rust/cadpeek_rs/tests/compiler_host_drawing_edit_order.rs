@@ -205,7 +205,7 @@ let spec = "";
 try { d.toSpec(); } catch (e) { spec = e.code; }
 const r = d.save("many.dxf");
 const doc = cad.open("many.dxf", { layout: "Model" });
-const first = doc.query({ include_hidden: true }).entities
+const first = doc.query({ include_hidden: true, limit: 0 }).entities
   .filter((e) => e.etype === "LINE" && e.bbox[3] === 1).map((e) => e.bbox[0]);
 doc.close();
 return { ok: r.ok, created: r.entities_created, spec: spec, first: first };
@@ -292,3 +292,4 @@ return { refused: refused, c: blocks.filter((b) => b.name === "C").map((b) => b.
     assert!(refused.starts_with("COACH_EDIT_IN_BLOCK"), "{refused}");
     assert_eq!(got["c"], json!([["line", "dimension"]]));
 }
+
