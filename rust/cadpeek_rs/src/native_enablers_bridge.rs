@@ -13,6 +13,7 @@ use cad_enablers::{
     decode_document_custom_entities_with_registry, document_anno_all_visible,
     document_annotation_scale, evaluate_document_fields, extract_all_dynamic_blocks,
     extract_document_upstream_metadata, extract_underlays_and_gis, group_dynamic_bom_variants,
+    group_dynamic_bom_variants_from_instances,
     inspect_vertical_classes, list_document_scales, run_db_integrity_audit, run_smart_block_count,
     run_smart_block_count_in_area, AnnotativeScaleInfo, DbAuditFinding, DocumentEnablersReport,
     DocumentUpstreamMetadata, DuplicateBlockAnomaly, DynamicBomVariant, EvaluatedFieldEntry,
@@ -119,7 +120,8 @@ pub fn build_inspect_native_enrichments(
     if wants("dynamic_blocks") {
         let instances = extract_all_dynamic_blocks(doc);
         if !instances.is_empty() {
-            let variants = group_dynamic_bom_variants(doc);
+            // Group the instances just extracted rather than extracting the drawing again.
+            let variants = group_dynamic_bom_variants_from_instances(&instances);
             out.dynamic_blocks = Some(DynamicBlocksSummary {
                 count: instances.len(),
                 variants,

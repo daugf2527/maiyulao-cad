@@ -6,6 +6,7 @@
 //! `cad-kernel` has ZERO dependencies on domain packs, plugins, enablers, or sidecars.
 
 pub mod ablation;
+pub mod attribs;
 pub mod canonical_scene;
 pub mod curves;
 pub mod degradation;
@@ -35,6 +36,7 @@ pub use canonical_scene::{
     CanonicalClipRegion, CanonicalDiagnostics, CanonicalEntity, CanonicalGeometry, CanonicalPolygon,
     CanonicalScene, CanonicalVisualStyle,
 };
+pub use attribs::{fold_insert_attribs, AttribEntry, FoldedAttribs, DUPLICATE_ATTRIB_TAGS_REASON};
 pub use curves::ArcStepPolicy;
 pub use degradation::DegradationMeta;
 pub use geom2d::{
@@ -52,7 +54,8 @@ pub use mat2d::{
     KernelMat2D, ReadableTextBaseline,
 };
 pub use mtext::{
-    cad_char_em_advance, clamp_cad_width_factor, decode_mif_and_unicode_escapes,
+    cad_char_em_advance, clamp_cad_width_factor, clamp_mtext_line_spacing_factor,
+    decode_mif_and_unicode_escapes, is_valid_mtext_line_spacing_factor,
     estimate_cad_text_width, estimate_cad_text_width_with_metrics, format_stacking_text,
     is_cjk_break_char, map_unicode_subscript, map_unicode_superscript, mtext_rotation,
     mtext_rotation_deg, parse_mtext_keeping_carets,

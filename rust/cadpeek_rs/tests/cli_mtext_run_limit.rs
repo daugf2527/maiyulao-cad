@@ -244,6 +244,7 @@ fn split_cad_rejects_an_unmeasurable_insert_but_not_an_unused_definition() {
             table_indices: vec![],
             design_notes: vec![],
             design_note_indices: vec![],
+            design_note_counts: Default::default(),
             inferred_scale: None,
             sub_views: vec![],
             sub_views_truncated: false,

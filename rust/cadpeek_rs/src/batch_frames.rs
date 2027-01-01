@@ -82,6 +82,8 @@ pub struct FrameInfo {
     pub design_notes: Vec<DesignNoteBlock>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub design_note_indices: Vec<usize>,
+    #[serde(flatten)]
+    pub design_note_counts: DesignNoteCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferred_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -92,6 +94,35 @@ pub struct FrameInfo {
     pub total_sub_views_detected: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_block: Option<TitleBlockInfo>,
+}
+
+/// A frame's own note and index counts before any output cap, so a `--fields frames`
+/// reader can tell a short list from a cut one. Detection records the totals, so every
+/// consumer of [`FramesOutput`] (CLI, MCP, PyO3, in-process) reports the same counts;
+/// the inspect output cap only sets the `*_truncated` flags.
+#[derive(Serialize, Clone, Default)]
+pub struct DesignNoteCounts {
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_notes_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_notes_truncated: bool,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub design_note_indices_total: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub design_note_indices_truncated: bool,
+}
+
+impl DesignNoteCounts {
+    /// Totals of a frame's lists as detected, with nothing cut yet. Every `FrameInfo`
+    /// constructor records them, so no consumer (detection, the smart-bbox fallback,
+    /// split-frame export) can publish a list without its total.
+    fn uncapped(notes: &[DesignNoteBlock], indices: &[usize]) -> Self {
+        Self {
+            design_notes_total: notes.len(),
+            design_note_indices_total: indices.len(),
+            ..Self::default()
+        }
+    }
 }
 
 fn is_zero_usize(v: &usize) -> bool {
@@ -1489,7 +1520,11 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         };
         let eff_m = m.abs() * d.dimlfac.unwrap_or(1.0);
-        let Some(cap) = crate::topology::parse_first_number(&d.shown) else {
+        // Same reader as the model-space calibration: imperial feet-inches and
+        // DIMALT dual-unit text resolve to the primary value, not its first digit.
+        let Some(cap) = crate::cad_protocol::parse_dim_physical_value(&d.shown)
+            .or_else(|| crate::topology::parse_first_number(&d.shown))
+        else {
             continue;
         };
         if !cap.is_finite() || cap <= 0.0 {
@@ -2601,6 +2636,7 @@ pub fn detect_frames_from_loaded(
         let _ = (&frame_dims, &excl);
         let cand_bbox = cand.bbox;
         let (bbox, width, height) = published_frame_geometry(cand.bbox);
+        let design_note_counts = DesignNoteCounts::uncapped(&frame_notes, &design_note_indices);
         let frame_info = FrameInfo {
             index: 0,
             bbox,
@@ -2624,6 +2660,7 @@ pub fn detect_frames_from_loaded(
             table_indices,
             design_notes: frame_notes,
             design_note_indices,
+            design_note_counts,
             inferred_scale: frame_inferred_scale,
             sub_views: Vec::new(),
             sub_views_truncated: false,
@@ -2879,6 +2916,8 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
     let fallback_table_indices: Vec<usize> =
         (0..(inspect.native_tables.len() + inspect.grid_tables.len())).collect();
     let fallback_note_indices: Vec<usize> = (0..inspect.design_notes.len()).collect();
+    let fallback_note_counts =
+        DesignNoteCounts::uncapped(&inspect.design_notes, &fallback_note_indices);
     let dim_refs: Vec<&DimItem> = inspect.dims.iter().collect();
     let fallback_scale = infer_subview_scale(&dim_refs);
     let mut table_titles: Vec<String> = inspect
@@ -2931,6 +2970,7 @@ fn build_smart_bbox_fallback_frame(inspect: &InspectOutput) -> Option<(FrameInfo
             table_indices: fallback_table_indices,
             design_notes: inspect.design_notes.clone(),
             design_note_indices: fallback_note_indices,
+            design_note_counts: fallback_note_counts,
             inferred_scale: fallback_scale,
             sub_views: sv_res.sub_views,
             sub_views_truncated: sv_res.truncated,
@@ -3437,6 +3477,7 @@ fn finalize_split_frames_manifest(
             font_path: opts.font_path,
             ctb_path: opts.ctb_path,
             shx_dir: opts.shx_dir,
+            coord_grid: opts.grid,
         }) {
             Ok(outcome) => {
                 pdf_missing_glyphs = outcome.missing_glyphs.clone();
@@ -3633,6 +3674,8 @@ struct UnifiedPdfCtx<'a> {
     /// custom combined PDF resolves the same compiled fonts and reports the
     /// same `missing_shx_fonts(N)` diagnostics as `frames_all.pdf`.
     shx_dir: Option<&'a str>,
+    /// `--grid`, drawn on the combined PDF exactly as on the per-frame JPG/PDF of the same run.
+    grid: bool,
 }
 
 impl UnifiedPdfCtx<'_> {
@@ -3654,6 +3697,7 @@ impl UnifiedPdfCtx<'_> {
             font_path: self.font_path,
             ctb_path: self.ctb_path,
             shx_dir: self.shx_dir,
+            coord_grid: self.grid,
         })?;
         Ok(Some((
             custom_pdf.to_string(),
@@ -3698,6 +3742,7 @@ pub fn export_frames_unified_rs(
         ctb_path,
         font_path,
         shx_dir,
+        grid,
     };
     if let Some(dir) = export_dir.filter(|s| !s.trim().is_empty()) {
         // A caller asking for a custom combined PDF does not require the
@@ -6371,6 +6416,39 @@ mod tests {
         let symbol = [0.0, 0.0, 1e-7, 1e-7];
         let area = 1e-7 * 1e-7;
         assert_eq!(crate::symbol_match::bbox_iou(symbol, symbol), area / (2e-9 - area));
+    }
+
+    #[test]
+    fn subview_scale_reads_imperial_and_dual_unit_dimension_text() {
+        let dim = |shown: &str, measured: f64| DimItem {
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            ..DimItem::default()
+        };
+        // 1:1 imperial details: the primary value, not the first digit or the
+        // DIMALT conversion, decides the scale.
+        let imperial = [
+            dim(r#"9'-0" [2743]"#, 108.0),
+            dim(r#"8'-8"\P[2642]"#, 104.0),
+            dim(r#"0'-4""#, 4.0),
+        ];
+        let refs: Vec<&DimItem> = imperial.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(1.0));
+        // A 1:50 metric detail keeps reading the plain number.
+        let metric = [dim("2000", 40.0), dim("1500", 30.0), dim("%%c20", 0.4)];
+        let refs: Vec<&DimItem> = metric.iter().collect();
+        assert_eq!(infer_subview_scale(&refs), Some(50.0));
+        // A note or DIMPOST suffix around the conversion does not drop the
+        // label to its first digit (9 / 108 would snap to 0.08, not 1:1).
+        for shown in [
+            r#"9'-0" [2 PLACES]"#,
+            r#"9'-0" TYP [2743]"#,
+            r#"9'-0" [2743]\PTYP"#,
+        ] {
+            let note = [dim(shown, 108.0)];
+            let refs: Vec<&DimItem> = note.iter().collect();
+            assert_eq!(infer_subview_scale(&refs), Some(1.0), "{shown}");
+        }
     }
 
     fn text_at(x: f64, y: f64, height: f64) -> TextItem {

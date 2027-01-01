@@ -2661,6 +2661,9 @@ pub(crate) struct PdfFrameCropsOpts<'a> {
     pub font_path: Option<&'a str>,
     pub ctb_path: Option<&'a str>,
     pub shx_dir: Option<&'a str>,
+    /// Draw the world-coordinate ruler grid on every page, like the single-frame PDF route does
+    /// for `--grid`; combined frame PDFs used to hard-code it off and drop the flag (#1341).
+    pub coord_grid: bool,
 }
 
 /// Export multiple frame bounding boxes from one layout into a multi-page vector PDF.
@@ -2693,6 +2696,7 @@ pub fn export_pdf_frames(
         font_path,
         ctb_path,
         shx_dir: None,
+        coord_grid: false,
     })
     .map_err(String::from)
 }
@@ -2763,7 +2767,7 @@ pub(crate) fn export_pdf_frame_crops(
                 font: font.clone(),
                 font_scan,
                 fallback_fonts: &fallback_fonts,
-                coord_grid: false,
+                coord_grid: opts.coord_grid,
                 revcloud_boxes: &[],
                 layer_filter: None,
                 plot: None,
