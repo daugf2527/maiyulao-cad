@@ -746,26 +746,40 @@ fn is_collinear_backing(pt: [f64; 2], out_dir: [f64; 2], os: &RawSeg, tol: f64) 
     })
 }
 
+/// Degree-1 free end record used internally by `single_line_door_bridges`.
+/// `anchored` is `true` only when the segment touches a non-collinear wall segment at either end
+/// (or any member collapsed into the same group does), distinguishing real wall jambs from floating
+/// symbol strokes drawn on a wall layer.
+#[derive(Clone, Copy)]
+struct FreeEnd {
+    seg: usize,
+    pt: [f64; 2],
+    dir: [f64; 2],
+    anchored: bool,
+}
+
+fn direct_backing_pair(cand_segs: &[RawSeg], a: &FreeEnd, b: &FreeEnd, tol: f64) -> bool {
+    if a.seg == b.seg {
+        return false;
+    }
+    let dx = b.pt[0] - a.pt[0];
+    let dy = b.pt[1] - a.pt[1];
+    if dx.hypot(dy) > tol {
+        return false;
+    }
+    is_collinear_backing(a.pt, a.dir, &cand_segs[b.seg], tol)
+        || is_collinear_backing(b.pt, b.dir, &cand_segs[a.seg], tol)
+}
+
 /// Collapse the free ends that the copies of one doubled wall all report at that wall's end, so a
 /// jamb yields one free end and an extra copy cannot pair or ray-cast a second bridge (#1374).
 ///
-/// Two ends are grouped when either one's stroke is a collinear backing of the other end
-/// (`is_collinear_backing`). Each group keeps the end that reaches furthest along the wall's
-/// outward direction, i.e. where the drawn wall really stops. The copies' ends may differ by up
-/// to `tol`, so picking the outermost (ties: the earliest in `free_ends`, which the caller sorts
-/// canonically by coordinates) keeps doorway widths independent of entity order.
-fn dedup_backed_free_ends(
-    cand_segs: &[RawSeg],
-    free_ends: &mut Vec<(usize, [f64; 2], [f64; 2])>,
-    tol: f64,
-) {
-    fn root(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
+/// Grouping is strictly non-transitive: every dropped end must directly satisfy
+/// `direct_backing_pair` with a surviving keeper (never chained through a dropped intermediate).
+/// Ends that are not strictly beaten along their outward direction by a direct neighbor are
+/// processed first so the outermost drawn end wins; keepers inherit `anchored` from any member
+/// they absorb.
+fn dedup_backed_free_ends(cand_segs: &[RawSeg], free_ends: &mut Vec<FreeEnd>, tol: f64) {
     let n = free_ends.len();
     if n < 2 {
         return;
@@ -774,43 +788,48 @@ fn dedup_backed_free_ends(
         free_ends
             .iter()
             .enumerate()
-            .map(|(k, &(_, pt, _))| GeomWithData::new(pt, k))
+            .map(|(k, fe)| GeomWithData::new(fe.pt, k))
             .collect::<Vec<_>>(),
     );
-    // Union-find whose root is always the smallest index of its group.
-    let mut parent: Vec<usize> = (0..n).collect();
-    for (k, &(sk, pk, dk)) in free_ends.iter().enumerate() {
+    let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for k in 0..n {
+        let pk = free_ends[k].pt;
         let env = AABB::from_corners([pk[0] - tol, pk[1] - tol], [pk[0] + tol, pk[1] + tol]);
         for nb in fe_tree.locate_in_envelope_intersecting(env) {
             let j = nb.data;
-            let (sj, pj, dj) = free_ends[j];
-            if j <= k || sj == sk {
-                continue;
-            }
-            if is_collinear_backing(pk, dk, &cand_segs[sj], tol)
-                || is_collinear_backing(pj, dj, &cand_segs[sk], tol)
-            {
-                let (rk, rj) = (root(&mut parent, k), root(&mut parent, j));
-                parent[rk.max(rj)] = rk.min(rj);
+            if j > k && direct_backing_pair(cand_segs, &free_ends[k], &free_ends[j], tol) {
+                neighbors[k].push(j);
+                neighbors[j].push(k);
             }
         }
     }
-    let roots: Vec<usize> = (0..n).map(|k| root(&mut parent, k)).collect();
-    // keeper[r]: the member of group `r` reaching furthest along its first member's direction.
-    let mut keeper: Vec<usize> = (0..n).collect();
-    for (k, &r) in roots.iter().enumerate() {
-        let (_, pr, dr) = free_ends[r];
-        let reach = |i: usize| {
-            let p = free_ends[i].1;
-            (p[0] - pr[0]) * dr[0] + (p[1] - pr[1]) * dr[1]
-        };
-        if reach(k) > reach(keeper[r]) {
-            keeper[r] = k;
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&k| {
+        let fe = free_ends[k];
+        let beaten = neighbors[k].iter().any(|&j| {
+            let pj = free_ends[j].pt;
+            (pj[0] - fe.pt[0]) * fe.dir[0] + (pj[1] - fe.pt[1]) * fe.dir[1] > 0.0
+        });
+        (beaten, k)
+    });
+    let mut keep_flag = vec![false; n];
+    for k in order {
+        let mut matched_keeper = None;
+        for &r in &neighbors[k] {
+            if keep_flag[r] {
+                matched_keeper = Some(r);
+                break;
+            }
+        }
+        if let Some(r) = matched_keeper {
+            free_ends[r].anchored |= free_ends[k].anchored;
+        } else {
+            keep_flag[k] = true;
         }
     }
     let mut k = 0;
     free_ends.retain(|_| {
-        let keep = keeper[roots[k]] == k;
+        let keep = keep_flag[k];
         k += 1;
         keep
     });
@@ -845,14 +864,13 @@ fn single_line_seg_tree(
 ///
 /// Overlapping collinear copies of the same wall (`is_collinear_backing`) are one stroke, not a
 /// junction, so a doorway jamb drawn twice keeps its free end (#1374).
-fn single_line_free_ends(
+fn single_line_free_ends_with_anchor(
     cand_segs: &[RawSeg],
     sl_indices: &[usize],
     sl_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
     sl_snap: f64,
-    sl_g_min: f64,
-) -> Vec<(usize, [f64; 2], [f64; 2])> {
-    let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
+) -> Vec<FreeEnd> {
+    let mut free_ends: Vec<FreeEnd> = Vec::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
         let dx = s.b[0] - s.a[0];
@@ -864,7 +882,7 @@ fn single_line_free_ends(
         let ux = dx / len;
         let uy = dy / len;
         let first_end = free_ends.len();
-        let mut backed = false;
+        let mut anchored = false;
         for (pt, out_dir) in [(s.a, [-ux, -uy]), (s.b, [ux, uy])] {
             let env = AABB::from_corners(
                 [pt[0] - sl_snap, pt[1] - sl_snap],
@@ -881,41 +899,49 @@ fn single_line_free_ends(
                     continue;
                 }
                 if is_collinear_backing(pt, out_dir, os, sl_snap) {
-                    backed = true;
-                } else {
-                    touches_other = true;
-                    break;
+                    continue;
                 }
+                // Only non-collinear wall contacts anchor a segment for corner ray-casting; a
+                // partial collinear overlap on the same carrier still blocks this interior end
+                // without turning a floating stroke into an anchored jamb.
+                if !is_collinear_overlap(s, os, sl_snap) && !is_collinear_overlap(os, s, sl_snap) {
+                    anchored = true;
+                }
+                touches_other = true;
+                break;
             }
             if !touches_other {
-                free_ends.push((si, pt, out_dir));
+                free_ends.push(FreeEnd { seg: si, pt, dir: out_dir, anchored: false });
             }
         }
-        // The exemption above frees ends that a copy used to block. A stroke that has a collinear
-        // copy, dangles at both ends and is shorter than the narrowest bridgeable gap (`sl_g_min`,
-        // the same bound the pairing in `single_line_door_bridges` uses) is a floating mark (a
-        // symbol cross drawn twice), not a wall, so it contributes no free end and its tips cannot
-        // ray-cast corner bridges. A single such stroke keeps both ends: without a copy there is no
-        // duplication evidence, and its ends were free before #1374 as well. This is not an exact
-        // replay of the old behaviour for a short stroke backed by only a partial copy at one end:
-        // the stroke's own ends are dropped here, while the copy (free at its outer tip only, so
-        // not truncated) keeps that outer tip (pinned by
-        // `short_stroke_with_a_partial_copy_keeps_only_the_copy_outer_tip`). Before #1374 the one
-        // surviving free end was the stroke's far tip instead. Still one free end for the pair; the
-        // difference is accepted.
-        if backed && len < sl_g_min && free_ends.len() == first_end + 2 {
-            free_ends.truncate(first_end);
+        if anchored {
+            for fe in &mut free_ends[first_end..] {
+                fe.anchored = true;
+            }
         }
     }
     free_ends.sort_by(|a, b| {
-        a.1[0]
-            .total_cmp(&b.1[0])
-            .then_with(|| a.1[1].total_cmp(&b.1[1]))
-            .then_with(|| a.2[0].total_cmp(&b.2[0]))
-            .then_with(|| a.2[1].total_cmp(&b.2[1]))
+        a.pt[0]
+            .total_cmp(&b.pt[0])
+            .then_with(|| a.pt[1].total_cmp(&b.pt[1]))
+            .then_with(|| a.dir[0].total_cmp(&b.dir[0]))
+            .then_with(|| a.dir[1].total_cmp(&b.dir[1]))
     });
     dedup_backed_free_ends(cand_segs, &mut free_ends, sl_snap);
     free_ends
+}
+
+#[cfg(test)]
+fn single_line_free_ends(
+    cand_segs: &[RawSeg],
+    sl_indices: &[usize],
+    sl_tree: &RTree<GeomWithData<Rectangle<[f64; 2]>, usize>>,
+    sl_snap: f64,
+) -> Vec<(usize, [f64; 2], [f64; 2])> {
+    single_line_free_ends_with_anchor(cand_segs, sl_indices, sl_tree, sl_snap)
+        .into_iter()
+        .map(|fe| (fe.seg, fe.pt, fe.dir))
+        .collect()
 }
 
 /// Insert doorway bridges across free endpoints of single-line architectural walls
@@ -929,14 +955,14 @@ pub(crate) fn single_line_door_bridges(
     cos_face: f64,
     out_bridges: &mut Vec<([f64; 2], [f64; 2])>,
 ) {
-    if sl_indices.len() < 2 {
+    if sl_indices.len() < 2 || !snap_tol.is_finite() || snap_tol <= 0.0 {
         return;
     }
-    let sl_snap = snap_tol.max(1e-9);
+    let sl_snap = snap_tol;
     // Narrowest gap ever bridged: facing pairs and corner rays both accept `[sl_g_min, g_max]`.
     let sl_g_min = g_min * 0.85;
     let sl_tree = single_line_seg_tree(cand_segs, sl_indices);
-    let free_ends = single_line_free_ends(cand_segs, sl_indices, &sl_tree, sl_snap, sl_g_min);
+    let free_ends = single_line_free_ends_with_anchor(cand_segs, sl_indices, &sl_tree, sl_snap);
     if free_ends.is_empty() {
         return;
     }
@@ -972,8 +998,8 @@ pub(crate) fn single_line_door_bridges(
     const FREE_END_RTREE_THRESHOLD: usize = 64;
     let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
     let mut try_pair = |i: usize, j: usize| {
-        let (sa, pa, da) = free_ends[i];
-        let (sb, pb, db) = free_ends[j];
+        let FreeEnd { seg: sa, pt: pa, dir: da, .. } = free_ends[i];
+        let FreeEnd { seg: sb, pt: pb, dir: db, .. } = free_ends[j];
         if sa == sb {
             return;
         }
@@ -1004,10 +1030,11 @@ pub(crate) fn single_line_door_bridges(
             free_ends
                 .iter()
                 .enumerate()
-                .map(|(idx, &(_, pt, _))| GeomWithData::new(pt, idx))
+                .map(|(idx, fe)| GeomWithData::new(fe.pt, idx))
                 .collect(),
         );
-        for (i, &(_, pa, _)) in free_ends.iter().enumerate() {
+        for (i, fe) in free_ends.iter().enumerate() {
+            let pa = fe.pt;
             let env = AABB::from_corners(
                 [pa[0] - g_max, pa[1] - g_max],
                 [pa[0] + g_max, pa[1] + g_max],
@@ -1033,12 +1060,14 @@ pub(crate) fn single_line_door_bridges(
         }
         used[i] = true;
         used[j] = true;
-        out_bridges.push((free_ends[i].1, free_ends[j].1));
+        out_bridges.push((free_ends[i].pt, free_ends[j].pt));
     }
 
-    // Pass 2: Corner doorway ray-cast from remaining unused free wall ends into another wall
-    for (idx, &(sa, pa, da)) in free_ends.iter().enumerate() {
-        if used[idx] {
+    // Pass 2: Corner doorway ray-cast from remaining unused anchored free wall ends into another
+    // wall. Floating strokes (both ends free of non-collinear contacts) never cast corner bridges,
+    // independent of length or copy count.
+    for (idx, &FreeEnd { seg: sa, pt: pa, dir: da, anchored }) in free_ends.iter().enumerate() {
+        if used[idx] || !anchored {
             continue;
         }
         let r1 = [pa[0] + da[0] * g_max, pa[1] + da[1] * g_max];
@@ -1160,11 +1189,10 @@ mod tests {
 
     #[test]
     fn repeated_floating_cross_shorter_than_a_doorway_casts_no_bridge() {
-        // A 300 mm symbol cross drawn 2 or 3 times in place: each stroke dangles at both ends and
-        // is shorter than `g_min`, so its copies are no wall evidence and must not ray-cast the
-        // corner bridges that would carve a 2 m x 2 m phantom room out of the hall.
+        // A 300 mm symbol cross drawn 1, 2 or 3 times in place: neither end of any arm touches a
+        // non-collinear wall, so Pass 2 casts no corner bridge regardless of copy count or length.
         for (deg, off) in MOTIONS {
-            for copies in [2, 3] {
+            for copies in [1, 2, 3] {
                 let out = bridges(&hall_with_cross(150.0, copies), deg, off);
                 assert!(out.is_empty(), "deg={deg} copies={copies} bridges={out:?}");
             }
@@ -1256,40 +1284,38 @@ mod tests {
     }
 
     #[test]
-    fn short_stroke_with_a_partial_copy_keeps_only_the_copy_outer_tip() {
-        // The accepted difference noted at the `sl_g_min` truncation in `single_line_free_ends`:
-        // a dangling 400 mm stroke (< sl_g_min = 425 mm) backed by a 100 mm copy at one end drops
-        // both of its own ends; the copy is blocked at its inner tip by the stroke and keeps its
-        // outer tip. Exactly one free end survives, at the copy's outer tip, pointing away from
-        // the stroke (before #1374 it was the stroke's far tip). Pin both the count and which end.
+    fn short_stroke_with_a_partial_copy_matches_single_stroke_ends() {
+        // Adding a partial collinear copy on top of a dangling stroke is idempotent: the copy's
+        // interior end is blocked, its outer tip collapses into the stroke's tip, and the same
+        // two ends survive as for the single stroke alone.
         let stroke = ([0.0, 2900.0], [0.0, 3300.0]);
         for (deg, off) in MOTIONS {
             let t = rigid(deg, off);
-            let turn = rigid(deg, [0.0, 0.0]);
             let tol = coord_tol(off);
             let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < tol;
-            for (copy, tip, out) in [
-                (([0.0, 2900.0], [0.0, 3000.0]), [0.0, 2900.0], [0.0, -1.0]),
-                (([0.0, 3300.0], [0.0, 3200.0]), [0.0, 3300.0], [0.0, 1.0]),
-            ] {
+            let single_segs = vec![seg(t(stroke.0), t(stroke.1))];
+            let single_tree = single_line_seg_tree(&single_segs, &[0]);
+            let single_ends = single_line_free_ends(&single_segs, &[0], &single_tree, SNAP);
+            assert_eq!(single_ends.len(), 2);
+            for copy in [([0.0, 2900.0], [0.0, 3000.0]), ([0.0, 3300.0], [0.0, 3200.0])] {
                 for order in [[stroke, copy], [copy, stroke]] {
                     let segs: Vec<RawSeg> = order.iter().map(|&(a, b)| seg(t(a), t(b))).collect();
                     let idx: Vec<usize> = (0..segs.len()).collect();
                     let tree = single_line_seg_tree(&segs, &idx);
-                    let ends = single_line_free_ends(&segs, &idx, &tree, SNAP, G_MIN * 0.85);
-                    let copy_idx = if order[0] == copy { 0 } else { 1 };
-                    assert_eq!(ends.len(), 1, "deg={deg} order={order:?} ends={ends:?}");
-                    let (si, pt, dir) = ends[0];
-                    assert_eq!(si, copy_idx, "deg={deg} order={order:?} ends={ends:?}");
-                    assert!(near(pt, t(tip)), "deg={deg} order={order:?} ends={ends:?}");
-                    let want = turn(out);
-                    let dir_err = (dir[0] - want[0]).hypot(dir[1] - want[1]);
-                    assert!(dir_err < 1e-9, "deg={deg} order={order:?} ends={ends:?}");
+                    let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
+                    assert_eq!(ends.len(), 2, "deg={deg} order={order:?} ends={ends:?}");
+                    for want in &single_ends {
+                        assert!(
+                            ends.iter().any(|got| {
+                                near(got.1, want.1)
+                                    && (got.2[0] - want.2[0]).hypot(got.2[1] - want.2[1]) < 1e-9
+                            }),
+                            "deg={deg} order={order:?} want={want:?} ends={ends:?}"
+                        );
+                    }
                 }
             }
         }
-        // End to end: that surviving tip is what faces a wall 900 mm below, so the pair bridges
-        // exactly that doorway, once.
         let copy = ([0.0, 2900.0], [0.0, 3000.0]);
         for (deg, off) in MOTIONS {
             let t = rigid(deg, off);
@@ -1303,6 +1329,41 @@ mod tests {
                 (near(p, lo) && near(q, hi)) || (near(p, hi) && near(q, lo)),
                 "deg={deg} bridges={out:?}"
             );
+        }
+    }
+
+    #[test]
+    fn non_transitive_backing_chain_keeps_distant_ends_apart() {
+        // Three parallel wall ends shifted laterally by 0.8 * SNAP each: A-B and B-C satisfy
+        // direct backing, but A-C are 1.6 * SNAP (> SNAP) apart. Non-transitive dedup keeps two
+        // distinct ends rather than collapsing all three into one.
+        let lines = [
+            ([0.0, 0.0], [1000.0, 0.0]),
+            ([0.0, 8.0], [1000.0, 8.0]),
+            ([0.0, 16.0], [1000.0, 16.0]),
+        ];
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(a, b)).collect();
+        let idx = [0, 1, 2];
+        let tree = single_line_seg_tree(&segs, &idx);
+        let ends = single_line_free_ends(&segs, &idx, &tree, SNAP);
+        let right_ends: Vec<[f64; 2]> =
+            ends.iter().filter(|e| e.2[0] > 0.5).map(|e| e.1).collect();
+        assert_eq!(right_ends.len(), 2, "ends={ends:?}");
+        assert!(
+            (right_ends[0][1] - right_ends[1][1]).abs() > SNAP,
+            "right_ends={right_ends:?}"
+        );
+    }
+
+    #[test]
+    fn zero_or_non_finite_snap_tol_returns_no_bridges() {
+        let lines = two_rooms(&[]);
+        let segs: Vec<RawSeg> = lines.iter().map(|&(a, b)| seg(a, b)).collect();
+        let idx: Vec<usize> = (0..segs.len()).collect();
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, bad, G_MIN, G_MAX, COS_FACE, &mut out);
+            assert!(out.is_empty(), "snap_tol={bad} out={out:?}");
         }
     }
 
