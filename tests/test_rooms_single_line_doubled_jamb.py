@@ -28,6 +28,7 @@ def _cad_bin() -> str:
     for rel in (
         "rust/cadpeek_rs/target/debug/maiyulao-cad",
         "rust/cadpeek_rs/target/release/maiyulao-cad",
+        "rust/cadpeek_rs/target/ci/maiyulao-cad",
     ):
         cand = ROOT / rel
         if cand.exists():
