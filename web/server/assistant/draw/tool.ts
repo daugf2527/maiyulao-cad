@@ -52,10 +52,12 @@ const UNITS: Record<number, string> = { 0.001: 'mm', 0.01: 'cm', 1: 'm', 0.0254:
 /**
  * The script that runs for `draw`. Its first line starts with our own words, so the lines of the AI keep their numbers.
  * The code is in a function of its own: a `return` in it ends the drawing and not the answer. A CLI without `toSpec` says so.
- * Many scripts end with `d.save`, and after a real one `toSpec` has nothing left to give.
+ * Many scripts end with `d.save`, and after a real one `toSpec` has nothing left to give. Ours saves nothing and says so,
+ * so a script that checks it does not think that the drawing is written: only the person's Keep writes it.
  */
+export const NOT_SAVED = { ok: false, saved: false, code: 'DRAFT_NOT_SAVED', message: 'Nothing is saved. What is drawn on d goes to the person as a draft, and only their Keep puts it in the drawing. Do not call d.save.' }
 export const scriptFor = (code: string, units: string | undefined) =>
-  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const d = new cad.Drawing(${JSON.stringify({ units })}); d.save = () => ({ ok: true }); ;(() => { ${code}\n})(); return d.toSpec()`
+  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const d = new cad.Drawing(${JSON.stringify({ units })}); d.save = () => (${JSON.stringify(NOT_SAVED)}); ;(() => { ${code}\n})(); return d.toSpec()`
 
 async function knownIn(doc: StoredDoc, signal: AbortSignal): Promise<Known> {
   const sheet = ['--layout=Model', '--no-rotate']
@@ -132,7 +134,7 @@ export function drawingFor(doc: StoredDoc, layout: string, begin: Begin, send: (
         ...(newStyles.length > 0 && { newDimensionStyles: newStyles, whyNew: 'The text of the style in this drawing is too small to read in Model. The old style is as it was.' }),
         ...(refused.length > 0 && { notDrawn: refused.length, why: reasonsOf(refused) }),
         ...(leftOut.length > 0 && { leftOut: `Not in the draft, because objects take the look of their layer and nothing else can be added: ${leftOut.join(', ')}.` }),
-        ...(isFull && { limit: `The limit of ${MAX_STEPS} objects for one request is reached, so the rest was not drawn. Use ask_person to ask if you should go on, and only then draw the rest.` }),
+        ...(isFull && { limit: `The limit of ${MAX_STEPS} objects for one request is reached, so the rest was not drawn. Use ask_person to ask if you should go on, with one choice marked goOn for going on. Draw the rest only when the person picks that choice.` }),
         note: 'The person sees it as a draft and decides with Keep or Undo. Do not say that it is in the drawing already. The view goes there by itself, and "show" cannot find a draft.',
       })
     } catch (error) {
@@ -164,8 +166,8 @@ export function drawingFor(doc: StoredDoc, layout: string, begin: Begin, send: (
       const title = !use.end && layout === 'Model' ? titleIn(use.text) : ''
       if (title) beginFor(use, title)
     },
-    /** The person was asked, so the AI may draw some more. */
-    onAsked: () => draft?.makeRoom(),
+    /** The person picked going on, so the AI may draw some more. Any other answer leaves the limit where it is. */
+    onGoOn: () => draft?.makeRoom(),
     /** The answer is over. Gives the draft when there is something in it. */
     end: () => {
       isOver = true

@@ -19,6 +19,8 @@ export type Live = {
   steps: LiveStep[]
   /** The version with the draft in it. */
   keptAs?: string
+  /** The newest step on the screen at the first Keep. Another Keep asks for the same, because the helper may have kept it already. */
+  last?: number
 }
 
 export const drawnOf = ({ steps }: Live) => steps.filter(({ isRefused }) => !isRefused)

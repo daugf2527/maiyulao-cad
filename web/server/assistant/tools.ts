@@ -165,7 +165,7 @@ const SHOW_INPUT = {
 }
 
 const ASK_PERSON = `Asks the person and waits for their answer. Use it when the answer depends on something that only they can decide and the drawing does not tell, such as which of two ways to measure, or what a schedule must hold. Also when they ask you to interview them.
-Do not use it for what you can find out yourself, or to ask if you may go on. Ask everything you need at once. Give two to four choices that are really different, and mark the one you would take as recommended. The person can also write an answer of their own, so do not add "Other". For a question that is only yes or no, leave the choices empty. Never ask for a password or another secret.`
+Do not use it for what you can find out yourself, or to ask if you may go on, unless "draw" says that its limit is reached. Ask everything you need at once. Give two to four choices that are really different, and mark the one you would take as recommended. The person can also write an answer of their own, so do not add "Other". For a question that is only yes or no, leave the choices empty. Never ask for a password or another secret.`
 
 const MAX_QUESTIONS = 4
 const MAX_CHOICES = 6
@@ -191,6 +191,7 @@ const ASK_PERSON_INPUT = {
                 name: { type: 'string', description: 'One to five words.' },
                 detail: { type: 'string', description: 'What it means, in at most ten words.' },
                 recommended: { type: 'boolean' },
+                goOn: { type: 'boolean', description: 'Only after "draw" says that its limit is reached: the one choice that lets you draw the rest. Nothing else lets you go on.' },
               },
               required: ['name'],
               additionalProperties: false,
@@ -209,35 +210,47 @@ const ASK_PERSON_INPUT = {
 const line = (value: unknown, max: number) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '')
 const objects = (value: unknown) => list(value).filter((one) => one !== null && typeof one === 'object')
 
-function readQuestions(input: Json): PersonQuestion[] {
-  const questions = objects(input.questions).slice(0, MAX_QUESTIONS).map((one) => {
-    const choices = objects(one.choices)
-      .map(({ name, detail, recommended }) => ({ name: line(name, 80), ...(line(detail, 160) && { detail: line(detail, 160) }), ...(recommended === true && { recommended: true }) }))
+/** The questions for the page, and for each the name of the choice that lets the AI draw on, if it has one. */
+function readQuestions(input: Json): { questions: PersonQuestion[]; goOn: (string | undefined)[] } {
+  const read = objects(input.questions).slice(0, MAX_QUESTIONS).map((one) => {
+    const all = objects(one.choices)
+      .map(({ name, detail, recommended, goOn }) => ({ choice: { name: line(name, 80), ...(line(detail, 160) && { detail: line(detail, 160) }), ...(recommended === true && { recommended: true }) }, goOn: goOn === true }))
       // Two with the same name could not be told apart in the answer.
-      .filter(({ name }, i, all) => name && all.findIndex((other) => other.name === name) === i)
+      .filter(({ choice: { name } }, i, all) => name && all.findIndex((other) => other.choice.name === name) === i)
       .slice(0, MAX_CHOICES)
-    return { question: line(one.question, 300), several: one.several === true, choices }
+    const several = one.several === true
+    // The page never sees the mark. It only counts where the person can pick one thing and nothing else.
+    const goOn = several ? undefined : all.find((one) => one.goOn)?.choice.name
+    return { question: { question: line(one.question, 300), several, choices: all.map(({ choice }) => choice) }, goOn }
   })
+  const questions = read.map(({ question }) => question)
   if (questions.length === 0 || questions.some(({ question }) => !question)) throw new CliError('BAD_REQUEST', 'Give at least one question, each with its words as `question`.')
-  return questions
+  return { questions, goOn: read.map(({ goOn }) => goOn) }
 }
+
+/** The person picked the choice that lets the AI draw on, and nothing else. Words of their own, a skip or No never do. */
+export const agreesToGoOn = (goOn: (string | undefined)[], reply: Reply) =>
+  'answers' in reply && goOn.some((name, i) => name !== undefined && reply.answers[i]?.length === 1 && reply.answers[i]![0] === name)
 
 /** What the person can be asked. Ends when they replied, or when `gone` says that the AI does not wait any more. */
 export type Person = {
   ask: (questions: PersonQuestion[], gone: AbortSignal) => Promise<Reply>
   /** True when these words may go to the internet. Not there while the search is off. */
   allowSearch?: (words: string, gone: AbortSignal) => Promise<boolean>
+  /** The person agreed that the AI may draw more than the limit. */
+  onGoOn?: () => void
 }
 
-const personTools = ({ ask: askPerson, allowSearch }: Person): Tool[] => [
+const personTools = ({ ask: askPerson, allowSearch, onGoOn }: Person): Tool[] => [
   {
     name: 'ask_person',
     description: ASK_PERSON,
     inputSchema: ASK_PERSON_INPUT,
     waits: true,
     run: async (input, gone) => {
-      const questions = readQuestions(input)
+      const { questions, goOn } = readQuestions(input)
       const reply = await askPerson(questions, gone)
+      if (agreesToGoOn(goOn, reply)) onGoOn?.()
       const answers = 'answers' in reply ? reply.answers : []
       return JSON.stringify(questions.map(({ question }, i) => ({ question, answer: answers[i] ?? 'Skipped. Decide this yourself, and say what you took.' })))
     },

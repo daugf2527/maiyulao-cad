@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AddAction, Doc } from '../../../shared/types.ts'
 import { useI18n } from '../../i18n/useI18n.ts'
 import { api, ApiError, errorText } from '../../lib/api.ts'
@@ -31,6 +31,11 @@ export function useLive({ docId, changing, settling, adopt, onStop, onKept, noti
     now.current = next
     setLive(next)
   }
+  /** The newest step that the page has drawn on the screen so far. Steps come before the pen has drawn them. */
+  const seen = useRef<{ id: string; n: number } | null>(null)
+  const onShown = useCallback((id: string, n: number) => {
+    seen.current = { id, n }
+  }, [])
   /** The next Escape throws the draft away. */
   const [armed, setArmed] = useState(false)
   useEffect(() => {
@@ -62,14 +67,18 @@ export function useLive({ docId, changing, settling, adopt, onStop, onKept, noti
     setArmed(false)
     if (draft?.phase !== 'ready' || draft.id === undefined) return
     if (draft.docId !== docId || changing) return notify(t.live.old, { bad: true })
-    write({ ...draft, phase: 'keeping' })
+    // The person keeps what they saw, and not what came but is not drawn yet. A Keep again asks for the same, because the
+    // helper may have kept it already and its answer got lost.
+    const last = draft.last ?? (seen.current?.id === draft.id ? seen.current.n : undefined)
+    if (last === undefined || !drawnOf(draft).some(({ n }) => n <= last)) return
+    write({ ...draft, phase: 'keeping', last })
     /** A new question or a new chat took its place. */
     const isGone = () => now.current?.id !== draft.id
     try {
-      const { doc, steps = [] } = await api.keepDraft(draft.chat, draft.id, { doc: draft.docId, last: draft.steps.at(-1)!.n })
+      const { doc, steps = [] } = await api.keepDraft(draft.chat, draft.id, { doc: draft.docId, last })
       if (!doc) return
       if (isGone()) return api.forget(doc.id)
-      const wanted = drawnOf(draft)
+      const wanted = drawnOf(draft).filter(({ n }) => n <= last)
       const kept = wanted.filter(({ n }) => steps.includes(n))
       const actions = actionsOf(kept)
       if (!adopt(doc, draft.docId, actions)) {
@@ -82,7 +91,7 @@ export function useLive({ docId, changing, settling, adopt, onStop, onKept, noti
     } catch (error) {
       if (isGone()) return
       const isLost = error instanceof ApiError && ['DRAFT_GONE', 'DRAFT_EMPTY', 'EDIT_FILE'].includes(error.code)
-      write(isLost ? null : { ...draft, phase: 'ready' })
+      write(isLost ? null : { ...draft, phase: 'ready', last })
       notify(errorText(error, t), { bad: true })
     }
   }
@@ -105,6 +114,8 @@ export function useLive({ docId, changing, settling, adopt, onStop, onKept, noti
     isUndecided: isWaiting || isKeeping,
     keep: () => void keep(),
     undo,
+    /** The page drew the steps of this draft up to `n`. Keep takes no step after it. */
+    onShown,
     /** Something happened to the draft. */
     onNews: (news: DraftNews) => {
       if (news.type === 'gone' || news.type === 'begin') setArmed(false)

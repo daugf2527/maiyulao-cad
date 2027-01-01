@@ -9,7 +9,14 @@ import { edgePath } from '../points/edgePath'
 import { NewShape } from '../points/NewShapes'
 import { boxOfSteps, forward, penAt, stepTime, traceOf, type Progress, type Trace } from './pen'
 
-export type DraftOnSheet = { id: string; steps: LiveStep[]; isDrawing: boolean; isStopped?: boolean }
+export type DraftOnSheet = {
+  id: string
+  steps: LiveStep[]
+  isDrawing: boolean
+  isStopped?: boolean
+  /** The steps up to `n` are on the screen now. Keep takes only those. */
+  onShown?: (id: string, n: number) => void
+}
 type Props = DraftOnSheet & { sheet: Sheet; view: View; dimStyles: DimStyle[]; /** Host before `.drawing` so draft hatches sit behind existing lines. */ under?: HTMLElement | null }
 
 /** Between the frame and what is in it, in pixels. */
@@ -30,7 +37,7 @@ type Pen = Progress & {
  * The finished shapes are made once, on the sheet, so a move of the view only changes one transform. The pen and the frame
  * change in every frame of the screen, so they skip React and are written straight to the page.
  */
-export function LiveDraft({ steps, isDrawing, isStopped = false, sheet, view, dimStyles, under }: Props) {
+export function LiveDraft({ id, steps, isDrawing, isStopped = false, onShown, sheet, view, dimStyles, under }: Props) {
   const isStill = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   const [count, setCount] = useState(isStill || !isDrawing ? steps.length : 0)
   const pen = useRef<Pen>({ count, share: 0, time: 1, trace: null, tip: null, box: null })
@@ -38,6 +45,11 @@ export function LiveDraft({ steps, isDrawing, isStopped = false, sheet, view, di
   const frameRef = useRef<SVGRectElement>(null)
   const penRef = useRef<HTMLDivElement>(null)
   const shown = useMemo(() => (isStill ? steps : steps.slice(0, count)), [isStill, steps, count])
+  const tellShown = useEffectEvent(() => {
+    const n = shown.at(-1)?.n
+    if (n !== undefined) onShown?.(id, n)
+  })
+  useEffect(() => tellShown(), [shown])
 
   /** Puts the pen and the frame where they belong in this view. */
   const place = useEffectEvent(() => {

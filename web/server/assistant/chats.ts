@@ -14,7 +14,7 @@ import { personFor, type Waiting } from './person.ts'
 import { INSTRUCTIONS, wordsFor } from './prompt.ts'
 import { scriptsOf } from './scripts.ts'
 import { openDoor } from './toolDoor.ts'
-import { shortTitle, toolsFor, type Begin, type Person } from './tools.ts'
+import { shortTitle, toolsFor, type Begin } from './tools.ts'
 import { withoutPaths } from './withoutPaths.ts'
 
 /** Each chat has a copy of its drawing and two programs. Nobody needs this many at the same time. */
@@ -35,8 +35,8 @@ type Chat = Waiting & {
   draft?: Draft
   /** What the person did with the last draft, for the next question. */
   decided?: 'kept' | 'undone'
-  /** The last Keep. Its answer may not reach the page, which then asks again. */
-  kept?: { draft: string; done: Promise<{ doc: StoredDoc; steps: number[] }> }
+  /** The last Keep, with what it was asked for. Its answer may not reach the page, which then asks again with the same. */
+  kept?: { draft: string; doc: string; last: number; done: Promise<{ doc: StoredDoc; steps: number[] }> }
   answer?: { stop: AbortController; ended: Promise<unknown> }
 }
 
@@ -141,6 +141,7 @@ async function keepDraft(chat: Chat, draft: Draft, last: number) {
   throw gone()
 }
 const gone = () => new CliError('DRAFT_GONE', 'This draft is not there any more.')
+const oldDraft = () => new CliError('DRAFT_OLD', 'The drawing was changed after this draft began.')
 
 /** The person decided about a draft. Keeping it gives the new version of the drawing, which must still be the one it was made for. */
 export async function decide(id: string, draftId: string, keep?: { doc: string; last: number }): Promise<DraftResult> {
@@ -155,21 +156,21 @@ export async function decide(id: string, draftId: string, keep?: { doc: string; 
       await dropDraft(chat)
       return {}
     }
-    if (draft.base.id !== keep.doc) throw new CliError('DRAFT_OLD', 'The drawing was changed after this draft began.')
+    if (draft.base.id !== keep.doc) throw oldDraft()
     // The next question must not find it.
     chat.draft = undefined
-    chat.kept = { draft: draftId, done: keepDraft(chat, draft, keep.last) }
+    chat.kept = { draft: draftId, doc: keep.doc, last: keep.last, done: keepDraft(chat, draft, keep.last) }
   }
   const { kept } = chat
   // Without a draft, the answer to Keep did not reach the page, and the person decides again.
   if (kept?.draft !== draftId) throw gone()
+  // An Undo after Keep may be one that was on its way before it, and the page may have the new version open by now.
+  // Only the person can throw it away, as any other version. The next question hears from its line what they did.
+  if (!keep) return {}
+  // The same answer only for the same Keep. The version on the page or the steps that the person saw may have changed since.
+  if (kept.doc !== keep.doc) throw oldDraft()
+  if (kept.last !== keep.last) throw new CliError('DRAFT_OLD', 'This draft was kept with other steps than these.')
   const { doc, steps } = await kept.done
-  if (!keep) {
-    chat.kept = undefined
-    chat.decided = 'undone'
-    await removeDoc(doc.id)
-    return {}
-  }
   if (!hasDoc(doc.id)) throw gone()
   chat.decided = 'kept'
   return { doc: summary(doc), steps }
@@ -286,13 +287,8 @@ async function makeAnswer(chat: Chat, doc: StoredDoc, { turn: id, after, questio
   const person = personFor(chat, search, AbortSignal.any([signal, over.signal]), send)
   const scripts = scriptsOf(chat.program, chat.drawing, name, layout)
   const drawing = drawingFor(doc, layout, begin, send, scripts.run, signal)
-  const askPerson: Person['ask'] = async (...asked) => {
-    const reply = await person.ask(...asked)
-    if ('answers' in reply && reply.answers.some((answer) => answer?.length)) drawing.onAsked()
-    return reply
-  }
   const tools = await openDoor(
-    [...toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, { ...person, ask: askPerson }), drawing.tool].map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
+    [...toolsFor({ doc, layout, selected, signal, run: scripts.run }, begin, { ...person, onGoOn: drawing.onGoOn }), drawing.tool].map((tool) => withoutPaths(tool, chat.drawing.path, path.dirname(chat.drawing.path))),
   )
   const seen = `${doc.id} ${layout}`
   const before = after.findLast((earlier) => chat.memories.has(earlier))

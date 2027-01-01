@@ -68,3 +68,23 @@ test('LiveDraft portals hatches before .drawing while keeping non-hatch shapes a
     act(() => root.unmount())
   }
 })
+
+test('LiveDraft tells which steps are on the screen, and none before its pen drew them', () => {
+  const told: [string, number][] = []
+  const onShown = (id: string, n: number) => told.push([id, n])
+  const container = window.document.getElementById('root')!
+  const root = createRoot(container)
+  const still = window.matchMedia
+  try {
+    // With motion the pen draws step by step, and no frame of it has run here.
+    window.matchMedia = (() => ({ matches: false, addEventListener() {}, removeEventListener() {} })) as never
+    act(() => root.render(createElement(LiveDraft, { key: 'moving', id: 'd1', steps, isDrawing: true, onShown, sheet, view, dimStyles: [] })))
+    assert.deepEqual(told, [])
+    window.matchMedia = still
+    act(() => root.render(createElement(LiveDraft, { key: 'still', id: 'd2', steps, isDrawing: true, onShown, sheet, view, dimStyles: [] })))
+    assert.deepEqual(told, [['d2', 2]])
+  } finally {
+    window.matchMedia = still
+    act(() => root.unmount())
+  }
+})

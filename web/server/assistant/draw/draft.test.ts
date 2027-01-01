@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { after, afterEach, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { ChatEvent, DraftResult } from '../../../shared/chat.ts'
+import type { ChatEvent, DraftResult, PersonQuestion, Reply } from '../../../shared/chat.ts'
 import type { Json } from '../../cli/run.ts'
 
 const temp = mkdtempSync(path.join(tmpdir(), 'draft-test-'))
@@ -17,7 +17,8 @@ Object.assign(process.env, {
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../../app.ts')
 const { stopChats } = await import('../chats.ts')
-const { drawingFor } = await import('./tool.ts')
+const { drawingFor, NOT_SAVED } = await import('./tool.ts')
+const { toolsFor } = await import('../tools.ts')
 const { addUpload, cleanUp, getDoc } = await import('../../documents/store.ts')
 after(() => {
   stopChats()
@@ -385,14 +386,15 @@ test('no more than 2000 objects, until the person says that it may go on', async
 })
 
 test('at the limit, a step that the CLI refused does not count as an answer of the person', async () => {
-  const { tool, onAsked, end } = await toolAlone([])
+  const { tool, onGoOn, end } = await toolAlone([])
   const run = async (steps: unknown[]) => {
     next = steps
     return JSON.parse(await tool.run(inputOf('Lines'), new AbortController().signal)) as Json
   }
   const first = await run([refused, ...lines(2002)])
   assert.deepEqual([first.drawn, 'limit' in first], [1999, true])
-  onAsked()
+  assert.match(String(first.limit), /goOn/)
+  onGoOn()
   const second = await run([line(1), line(2), line(3), line(4)])
   assert.deepEqual([second.drawn, 'limit' in second], [4, false])
   await end()?.discard()
@@ -489,4 +491,54 @@ test('draft hatches get draw_order to back, and fall back cleanly if draw_order 
     assert.deepEqual(retryKept.steps, [1, 2], `fallback mode=${mode}`)
     assert.deepEqual(retryKept.added.map(({ op, type }) => [op, type]), [['add', 'line'], ['add', 'hatch']], `fallback mode=${mode}`)
   }
+})
+
+test('a Keep again gives the same version only for the same Keep, and an Undo after it leaves that version', async () => {
+  const { ask, keep, undo, others } = await open()
+  const draft = draftIn(await ask(draw(line(1), line(2))))
+  const kept = await keptIn(await keep(draft, undefined, 2))
+  // Another version on the page, or other steps, are not what was kept.
+  assert.equal(await codeOf(await keep(draft, undefined, 1)), 'DRAFT_OLD')
+  assert.equal(await codeOf(await keep(draft, randomUUID(), 2)), 'DRAFT_OLD')
+  // An Undo that was on its way before Keep: the page may have the new version open already.
+  assert.deepEqual(await (await undo(draft)).json(), {})
+  assert.deepEqual(others(), [kept.id])
+  assert.equal((await keptIn(await keep(draft, undefined, 2))).id, kept.id)
+})
+
+test('only the choice marked goOn lets the AI draw on, and the page never sees the mark', async () => {
+  const asked: PersonQuestion[][] = []
+  let reply: Reply = { answers: [] }
+  let goOns = 0
+  const person = { ask: async (questions: PersonQuestion[]) => (asked.push(questions), reply), onGoOn: () => void (goOns += 1) }
+  const tool = toolsFor({} as never, () => () => {}, person).find(({ name }) => name === 'ask_person')!
+  const input = {
+    questions: [
+      { question: 'Draw the rest?', choices: [{ name: 'Go on', goOn: true }, { name: 'Stop here' }] },
+      { question: 'Which rooms?', several: true, choices: [{ name: 'All', goOn: true }, { name: 'Kitchen' }] },
+    ],
+  }
+  const answer = async (answers: (string[] | null)[]) => {
+    reply = { answers }
+    await tool.run(input, new AbortController().signal)
+    return goOns
+  }
+  assert.equal(await answer([['Stop here'], null]), 0)
+  // Words of their own, even polite ones, are no yes.
+  assert.equal(await answer([['Do not continue'], null]), 0)
+  assert.equal(await answer([null, null]), 0)
+  // Where several can be picked, the mark does not count.
+  assert.equal(await answer([null, ['All']]), 0)
+  assert.equal(await answer([['Go on'], null]), 1)
+  assert.deepEqual(asked[0]!.map(({ choices }) => choices), [[{ name: 'Go on' }, { name: 'Stop here' }], [{ name: 'All' }, { name: 'Kitchen' }]])
+})
+
+test('d.save in a script saves nothing, and says so', async () => {
+  const { ask, keep } = await open()
+  const honest = await ask(script(`d.raw(${JSON.stringify(line(1))}); if (d.save('plan.dxf').ok) throw new Error('It says that it saved.')`))
+  assert.equal(drawnIn(honest).length, 1)
+  assert.equal((await keptIn(await keep(draftIn(honest)))).added.length, 1)
+  await ask(script(`d.raw(${JSON.stringify(line(2))}); const saved = d.save(); if (!saved.ok) throw new Error(saved.message)`))
+  assert.equal(lastResult().isError, true)
+  assert.ok(lastResult().content[0]!.text.includes(NOT_SAVED.message))
 })

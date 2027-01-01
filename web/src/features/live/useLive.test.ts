@@ -62,7 +62,9 @@ function open(first: Partial<Options> = {}) {
   const draw = (more: Partial<Options> = {}) => act(async () => show(more))
   close = () => act(() => root.unmount())
   const news = (...all: DraftNews[]) => act(async () => all.forEach((one) => now.live.onNews(one)))
-  return { now, draw, news, said, adopted, layers, stops: () => stops, run: (work: () => void) => act(async () => work()) }
+  /** As the page does when its pen has drawn the steps up to `n`. */
+  const see = (n: number, draft = 'd') => act(async () => now.live.onShown(draft, n))
+  return { now, draw, news, see, said, adopted, layers, stops: () => stops, run: (work: () => void) => act(async () => work()) }
 }
 const from = { chat: 'c', docId: 'one' }
 const line = (n: number, layer = 'Wall') => ({ n, layer, shape: { type: 'line' as const, from: [0, n] as [number, number], to: [5, n] as [number, number] } })
@@ -72,7 +74,7 @@ const gone = (n: number, problem?: { code: string; message: string }): DraftNews
 const over: DraftNews = { type: 'over' }
 
 test('the person decides when the answer is over, and Keep is one version with everything in it', async () => {
-  const { now, draw, news, run, adopted, layers, said } = open()
+  const { now, draw, news, see, run, adopted, layers, said } = open()
   await draw()
   assert.equal(now.live.whyNot, null)
   await news(begin)
@@ -84,6 +86,7 @@ test('the person decides when the answer is over, and Keep is one version with e
   await news(over)
   assert.deepEqual([now.live.isWaiting, now.live.whyNot], [true, en.live.decideFirst])
   answer = kept(1, 2, 3)
+  await see(3)
   await run(now.live.keep)
   assert.deepEqual(calls, ['POST /api/chats/c/drafts/d {"doc":"one","last":3}'])
   assert.deepEqual(adopted.map(({ doc, from: at, added }) => [doc.id, at, added.map(({ layer, shapes }) => [layer, shapes.length])]), [['two', 'one', [['Wall', 2], ['Door', 1]]]])
@@ -97,9 +100,10 @@ test('the person decides when the answer is over, and Keep is one version with e
 })
 
 test('a refused step is marked, one that was never meant goes, and nothing left is no draft', async () => {
-  const { now, draw, news, run, said } = open()
+  const { now, draw, news, see, run, said } = open()
   await draw()
   await news(begin, steps(line(1), line(2), line(3)), gone(2, { code: 'X', message: 'x' }), gone(3), over)
+  await see(2)
   assert.deepEqual(now.live.live?.steps.map(({ n, isRefused }) => [n, isRefused]), [[1, undefined], [2, true]])
   // The CLI refused one more while it was kept.
   answer = () => new Response(JSON.stringify({ doc: { id: 'two', name: 'plan.dwg', bytes: 1 }, steps: [] }))
@@ -141,9 +145,10 @@ test('Keep waits until the drawing is the one that the draft is for', async () =
 })
 
 test('after a problem the person can try again, unless the draft is gone', async () => {
-  const { now, draw, news, run, said } = open()
+  const { now, draw, news, see, run, said } = open()
   await draw()
   await news(begin, steps(line(1)), over)
+  await see(1)
   answer = failed('TIMEOUT')
   await run(now.live.keep)
   assert.equal(now.live.isWaiting, true)
@@ -166,9 +171,10 @@ test('leaving the page warns as long as nobody decided about the draft', async (
 })
 
 test('a draft that this file can never take does not stay', async () => {
-  const { now, draw, news, run, said } = open()
+  const { now, draw, news, see, run, said } = open()
   await draw()
   await news(begin, steps(line(1)), over)
+  await see(1)
   answer = failed('EDIT_FILE')
   await run(now.live.keep)
   assert.deepEqual([now.live.live, said], [null, [en.errors.EDIT_FILE]])
@@ -177,9 +183,10 @@ test('a draft that this file can never take does not stay', async () => {
 test('while Keep is on its way, a question still has to wait', async () => {
   let arrive!: (answer: Response) => void
   answer = () => new Promise((resolve) => (arrive = resolve))
-  const { now, draw, news, run } = open()
+  const { now, draw, news, see, run } = open()
   await draw()
   await news(begin, steps(line(1)), over)
+  await see(1)
   assert.ok(now.live.isUndecided && now.live.isWaiting)
   await run(() => now.live.keep())
   assert.deepEqual([now.live.isUndecided, now.live.isWaiting, now.live.whyNot], [true, false, en.live.keeping])
@@ -188,9 +195,10 @@ test('while Keep is on its way, a question still has to wait', async () => {
 })
 
 test('a chat that ends while the draft is kept adds nothing to the drawing', async () => {
-  const { now, draw, news, run, adopted } = open()
+  const { now, draw, news, see, run, adopted } = open()
   await draw()
   await news(begin, steps(line(1)), over)
+  await see(1)
   let send!: (answer: Response) => void
   answer = () => new Promise((resolve) => (send = resolve))
   await run(now.live.keep)
@@ -201,3 +209,28 @@ test('a chat that ends while the draft is kept adds nothing to the drawing', asy
   await run(() => send(kept(1)()))
   assert.deepEqual([adopted, now.live.live, calls.at(-1)], [[], null, 'DELETE /api/docs/two'])
 })
+
+test('Keep takes the steps that the page has drawn, not those that only came, and asks again for the same', async () => {
+  const { now, draw, news, see, run, said, adopted } = open()
+  await draw()
+  await news(begin, steps(line(1), line(2), line(3)), over)
+  // Nothing is on the screen yet, so there is nothing to keep.
+  await run(now.live.keep)
+  assert.deepEqual([calls, now.live.isWaiting], [[], true])
+  // A step of another draft says nothing about this one.
+  await see(3, 'other')
+  await run(now.live.keep)
+  assert.deepEqual(calls, [])
+  await see(2)
+  answer = failed('TIMEOUT')
+  await run(now.live.keep)
+  assert.deepEqual([calls, said], [['POST /api/chats/c/drafts/d {"doc":"one","last":2}'], [en.errors.TIMEOUT]])
+  // The pen went on meanwhile, but the helper may have kept the first two already.
+  await see(3)
+  answer = kept(1, 2)
+  await run(now.live.keep)
+  assert.equal(calls.at(-1), 'POST /api/chats/c/drafts/d {"doc":"one","last":2}')
+  assert.deepEqual(adopted.map(({ added }) => added.map(({ shapes }) => shapes.length)), [[2]])
+  assert.deepEqual([now.live.live?.steps.map(({ n }) => n), said.length], [[1, 2], 1])
+})
+
