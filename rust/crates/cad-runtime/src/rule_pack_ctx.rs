@@ -424,6 +424,13 @@ impl MeasureUnits {
         }
         Ok(units)
     }
+
+    /// What a caller that gives no unit or scale of its own uses (`audit --domain aec`,
+    /// the RulePack room API): the scale saved in `pack`'s context, marked as part of its
+    /// saved unit, exactly as `measure --rooms` / `--symbols` resolve it without flags.
+    pub fn from_saved(pack: Option<&RulePack>) -> Result<Self, CadError> {
+        pack.map_or(Ok(Self::default()), |p| Self::with_context(None, None, &p.context))
+    }
 }
 
 /// Mark `measure` output with `"units_source": "context_verified"` (and confidence tag)
@@ -538,5 +545,21 @@ mod tests {
         let none = MeasureUnits::with_context(None, None, &ProjectContext::default()).unwrap();
         assert_eq!(none, MeasureUnits::default());
         assert!(MeasureUnits::with_context(None, Some(0.0), &pack.context).is_err());
+    }
+
+    #[test]
+    fn saved_units_without_caller_flags_match_measure() {
+        let pack = RulePack::from_json_str(r#"{"base_unit":"mm","scale":10.0}"#).expect("parse pack");
+        let saved = MeasureUnits::from_saved(Some(&pack)).unwrap();
+        assert_eq!(saved, MeasureUnits::with_context(None, None, &pack.context).unwrap());
+        assert_eq!((saved.to_m, saved.scale, saved.scale_from_context), (None, Some(10.0), true));
+        assert_eq!(MeasureUnits::from_saved(None).unwrap(), MeasureUnits::default());
+        let unit_only = RulePack::from_json_str(r#"{"base_unit":"mm"}"#).expect("parse pack");
+        assert_eq!(MeasureUnits::from_saved(Some(&unit_only)).unwrap(), MeasureUnits::default());
+        for bad in [0.0, -0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let mut p = pack.clone();
+            p.context.scale = Some(bad);
+            assert!(MeasureUnits::from_saved(Some(&p)).is_err(), "scale={bad}");
+        }
     }
 }

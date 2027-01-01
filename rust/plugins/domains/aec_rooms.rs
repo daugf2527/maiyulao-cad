@@ -1246,7 +1246,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
-            units: MeasureUnits::default(),
+            units: MeasureUnits::from_saved(pack)?,
         },
     )
 }

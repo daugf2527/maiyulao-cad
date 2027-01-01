@@ -28,6 +28,11 @@ fn cli(path: &Path, args: &[&str]) -> std::process::Output {
 
 /// Run `measure` without requiring success.
 fn run(path: &Path, args: &[&str]) -> std::process::Output {
+    run_verb("measure", path, args)
+}
+
+/// Run one CLI verb from the project directory, so it reads the same saved context.
+fn run_verb(verb: &str, path: &Path, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"));
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CADPEEK_")
@@ -37,7 +42,7 @@ fn run(path: &Path, args: &[&str]) -> std::process::Output {
         }
     }
     cmd.current_dir(path.parent().unwrap())
-        .arg("measure")
+        .arg(verb)
         .arg(path)
         .args(args)
         .output()
@@ -345,6 +350,79 @@ fn invalid_saved_scale_is_rejected_not_dropped_as_a_conflict() {
     let tmp = project_with("base_unit = \"inch\"\nscale = 1e-300");
     let path = calibrated(tmp.path());
     assert!(has_conflict(&measure(&path, &[])));
+}
+
+/// `audit --domain aec --json` output, requiring success.
+fn audit_aec(path: &Path) -> Value {
+    let out = run_verb("audit", path, &["--domain", "aec", "--json"]);
+    assert!(out.status.success(), "audit {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// `audit --domain aec` rooms and `measure --rooms` resolve the saved unit and scale
+/// as one prior: the same conversion, the same conflict verdict, the same area.
+fn assert_audit_rooms_match_measure(path: &Path, conflict: bool) {
+    let rooms = measure(path, &["--rooms"]);
+    let audit = audit_aec(path);
+    let meta = &audit["aec"]["virtual_rooms_meta"];
+    assert!(meta.is_object(), "{audit}");
+    assert_eq!(has_conflict(meta), conflict, "{meta}");
+    assert_eq!(has_conflict(&rooms), conflict, "{rooms}");
+    let (audit_mm, rooms_mm) = (&meta["unit_to_mm"], &rooms["rooms_meta"]["unit_to_mm"]);
+    assert!(approx(audit_mm, rooms_mm.as_f64().unwrap()), "audit {audit_mm} vs measure {rooms_mm}");
+    assert!(approx(audit_mm, 10.0), "{meta}");
+    if let Some(area) = rooms["rooms_total_area_m2"].as_f64() {
+        assert!(approx(&audit["aec"]["virtual_rooms_total_area_m2"], area), "{audit}");
+    }
+}
+
+#[test]
+fn audit_rooms_keep_an_agreeing_saved_pair() {
+    let tmp = project_with("base_unit = \"mm\"\nscale = 10.0");
+    let path = calibrated(tmp.path());
+    assert_audit_rooms_match_measure(&path, false);
+    assert!(approx(&audit_aec(&path)["aec"]["virtual_rooms_total_area_m2"], 24.0));
+}
+
+#[test]
+fn audit_rooms_drop_a_saved_scale_with_its_conflicting_unit() {
+    let tmp = project_with("base_unit = \"inch\"\nscale = 2.0");
+    let path = calibrated(tmp.path());
+    assert_audit_rooms_match_measure(&path, true);
+}
+
+/// Without a calibration of its own the drawing takes the saved unit times the saved
+/// scale (10 mm per CAD unit), not the bare unit that is 10x off.
+#[test]
+fn audit_rooms_apply_the_saved_scale_without_a_calibration() {
+    let tmp = project_with("base_unit = \"mm\"\nscale = 10.0");
+    let path = tmp.path().join("no_dims.dxf");
+    let mut doc = CadDocument::new();
+    doc.header.insertion_units = 0;
+    let mut pl = LwPolyline::new();
+    for (x, y) in [(0., 0.), (100., 0.), (100., 100.), (0., 100.)] {
+        pl.add_point(Vector2::new(x, y));
+    }
+    pl.close();
+    doc.add_entity(EntityType::LwPolyline(pl)).unwrap();
+    DxfWriter::new(&doc).write_to_file(&path).unwrap();
+    assert_audit_rooms_match_measure(&path, false);
+}
+
+/// An invalid saved scale fails audit's room extraction visibly instead of being
+/// ignored or reported as a unit conflict.
+#[test]
+fn audit_rooms_reject_an_invalid_saved_scale() {
+    for scale in ["0.0", "-2.0", "nan"] {
+        let tmp = project_with(&format!("base_unit = \"mm\"\nscale = {scale}"));
+        let path = calibrated(tmp.path());
+        let out = run_verb("audit", &path, &["--domain", "aec", "--json"]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "scale={scale}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("virtual_rooms_extraction_failed"), "scale={scale}: {text}");
+        assert!(text.contains("InvalidScale"), "scale={scale}: {text}");
+        assert!(!text.contains(CONFLICT), "scale={scale}: {text}");
+    }
 }
 
 #[test]
