@@ -121,15 +121,17 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
-/// Infer the CAD project root for the default (implicit) XREF sandbox.
+/// Infer the CAD project root for the opt-in `project_root` XREF sandbox.
 ///
 /// Real project folders often keep sub-drawings in child directories (e.g.
 /// `project/安全设施/S-56.dwg`) whose XREFs climb back to the project root with `..\TK.dwg`.
-/// Anchoring the default sandbox at the drawing's own directory blocks those legitimate
-/// references. Walk up from `parent_dir` while each directory in the chain directly contains
-/// at least one `.dwg` file (bounded to 4 levels) and root the sandbox at the highest such
-/// directory. A directory without any DWG (including the isolated `../secret` test layouts)
-/// keeps the original `parent_dir` root, so traversal out of a non-project folder stays blocked.
+/// Walk up from `parent_dir` while each directory in the chain directly contains at least one
+/// `.dwg` file (bounded to 4 levels) and root the sandbox at the highest such directory.
+///
+/// This widens what XREFs, images and underlays may read to every DWG-bearing ancestor, so it
+/// is only used when the user asks for it with `CADPEEK_XREF_SANDBOX=project_root`; the
+/// default and the explicit `strict` / `same_dir` / `same_dir_or_subdir` policies keep the
+/// parent drawing's own directory as the root.
 fn infer_cad_project_root(parent_dir: &Path) -> PathBuf {
     fn dir_has_dwg(dir: &Path) -> bool {
         fs::read_dir(dir).ok().is_some_and(|entries| {
@@ -165,8 +167,10 @@ fn infer_cad_project_root(parent_dir: &Path) -> PathBuf {
 /// Configured globally via `CADPEEK_XREF_SANDBOX`:
 /// - `"disabled"` / `"off"` / `"0"` / `"none"`: zero disk probing (default for untrusted HTTP uploads)
 /// - `"strict:<dir>"`: canonicalized path must remain strictly inside `<dir>` and have a CAD extension
-/// - `"strict"`: canonicalized path must remain strictly inside the parent drawing's directory
-/// - unset or `"allow"`: local CLI resolution (still restricted to CAD drawing extensions `.dwg`/`.dxf`/`.dwt`)
+/// - unset / `"strict"` / `"same_dir"` / `"same_dir_or_subdir"`: canonicalized path must remain
+///   strictly inside the parent drawing's directory
+/// - `"project_root"`: like `"strict"`, rooted at the inferred CAD project root (opt-in widening)
+/// - `"allow"`: local CLI resolution (still restricted to CAD drawing extensions `.dwg`/`.dxf`/`.dwt`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XrefSandboxPolicy {
     Disabled,
@@ -226,7 +230,8 @@ fn is_allowed_image_extension(path: &Path) -> bool {
 /// 3. `CADPEEK_XREF_SANDBOX`:
 ///    - `"allow"` / `"allow_local"` -> `AllowLocal`
 ///    - `"disabled"` / `"off"` / `"0"` / `"none"` -> `Disabled`
-///    - `"strict"` / `"same_dir"` / unset / empty -> `StrictDir(parent_dir)`
+///    - `"strict"` / `"same_dir"` / `"same_dir_or_subdir"` / unset / empty -> `StrictDir(parent_dir)`
+///    - `"project_root"` -> `StrictDir(inferred project root)` (opt-in, see `infer_cad_project_root`)
 ///    - `"strict:<dir>"` -> `StrictDir(dir)`
 pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
     if allow_external_xrefs_enabled() {
@@ -239,23 +244,22 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
             return XrefSandboxPolicy::StrictDir(PathBuf::from(rt));
         }
     }
-    let raw = match cfg.xref_sandbox {
-        Some(v) => v,
-        None => {
-            return XrefSandboxPolicy::StrictDir(infer_cad_project_root(
-                &parent_search_dir(parent_path),
-            ))
-        }
-    };
-    let trimmed = raw.trim();
+    parse_xref_sandbox_value(cfg.xref_sandbox.as_deref(), parent_path)
+}
+
+/// Map a `CADPEEK_XREF_SANDBOX` value to its policy. The default and every explicit strict
+/// spelling stay rooted at the parent drawing's directory; only `project_root` widens it.
+fn parse_xref_sandbox_value(raw: Option<&str>, parent_path: &Path) -> XrefSandboxPolicy {
+    let trimmed = raw.map_or("", str::trim);
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("strict")
         || trimmed.eq_ignore_ascii_case("same_dir")
         || trimmed.eq_ignore_ascii_case("same_dir_or_subdir")
     {
-        return XrefSandboxPolicy::StrictDir(infer_cad_project_root(
-            &parent_search_dir(parent_path),
-        ));
+        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
+    }
+    if trimmed.eq_ignore_ascii_case("project_root") {
+        return XrefSandboxPolicy::StrictDir(infer_cad_project_root(&parent_search_dir(parent_path)));
     }
     if trimmed.eq_ignore_ascii_case("allow") || trimmed.eq_ignore_ascii_case("allow_local") {
         return XrefSandboxPolicy::AllowLocal;
@@ -2057,6 +2061,68 @@ mod tests {
         br.xref_path = xref_path.to_string();
         doc.block_records.add(br).unwrap();
         DxfWriter::new(&doc).write_to_file(path).unwrap();
+    }
+
+    /// `root/{decoy,outside_secret,TK}.dwg` plus `root/sub/host.dwg`: every directory in the
+    /// chain holds a DWG, the layout that used to lift the sandbox root onto `root`.
+    fn dwg_project(tag: &str) -> (PathBuf, PathBuf) {
+        // Nest under a DWG-free directory so stray files in the temp dir never join the chain.
+        let root = fs::canonicalize(make_temp_dir(tag)).unwrap().join("project");
+        let sub = root.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        for name in ["decoy.dwg", "outside_secret.dwg", "TK.dwg"] {
+            fs::write(root.join(name), b"AC1032").unwrap();
+        }
+        let host = sub.join("host.dwg");
+        fs::write(&host, b"AC1032").unwrap();
+        (root, host)
+    }
+
+    #[test]
+    fn default_and_explicit_strict_keep_parent_dir_root_inside_dwg_project() {
+        let (root, host) = dwg_project("strict_dwg_project");
+        let sub = host.parent().unwrap().to_path_buf();
+        for raw in [None, Some(""), Some(" strict "), Some("same_dir"), Some("SAME_DIR_OR_SUBDIR")] {
+            let policy = parse_xref_sandbox_value(raw, &host);
+            assert_eq!(policy, XrefSandboxPolicy::StrictDir(sub.clone()), "{raw:?}");
+            for escape in ["../outside_secret.dwg", "..\\outside_secret.dwg", "../TK.dwg"] {
+                assert_eq!(resolve_xref_path_with_policy(escape, &host, &policy), None, "{raw:?} {escape}");
+                assert_eq!(
+                    resolve_external_path_inner(escape, &host, &policy, is_allowed_xref_extension),
+                    Err("sandbox_traversal"),
+                    "{raw:?} {escape}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn project_root_policy_is_opt_in_and_stops_at_the_project() {
+        let (root, host) = dwg_project("project_root_opt_in");
+        let policy = parse_xref_sandbox_value(Some("Project_Root"), &host);
+        assert_eq!(policy, XrefSandboxPolicy::StrictDir(root.clone()));
+        // A sub-drawing climbs back to the project's title block (Windows or POSIX separators).
+        let tk = root.join("TK.dwg");
+        for raw in ["..\\TK.dwg", "../TK.dwg", " ../TK.dwg "] {
+            assert_eq!(resolve_xref_path_with_policy(raw, &host, &policy), Some(tk.clone()), "{raw}");
+        }
+        // The walk stops at the first ancestor without a DWG, so the project's parent stays out.
+        let outer = root.parent().unwrap().to_path_buf();
+        fs::write(outer.join("x.dxf"), b"0\nEOF\n").unwrap();
+        let beyond = resolve_external_path_inner("../../x.dxf", &host, &policy, is_allowed_xref_extension);
+        assert_eq!(beyond, Err("sandbox_traversal"));
+        // A drawing whose own directory holds no DWG never widens, even when opted in.
+        let plain = root.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        let dxf_host = plain.join("host.dxf");
+        write_dxf_with_xref(&dxf_host, "Out", "../outside_secret.dwg");
+        let plain_policy = parse_xref_sandbox_value(Some("project_root"), &dxf_host);
+        assert_eq!(plain_policy, XrefSandboxPolicy::StrictDir(plain.clone()));
+        assert_eq!(resolve_xref_path_with_policy("../outside_secret.dwg", &dxf_host, &plain_policy), None);
+        // Unknown spellings still fail closed rather than widening.
+        assert_eq!(parse_xref_sandbox_value(Some("project"), &host), XrefSandboxPolicy::Disabled);
+        let _ = fs::remove_dir_all(&outer);
     }
 
     #[test]

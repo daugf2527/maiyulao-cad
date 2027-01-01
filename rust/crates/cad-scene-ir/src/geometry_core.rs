@@ -2279,13 +2279,7 @@ fn mark_outlier_clusters(
         );
         let area_ratio = safe_box_area(union_bb) / main_area;
         let is_remote_inflator = dist > 3.0 * main_diag && area_ratio > 10.0;
-        // A small remote island (stray hatch dot, leftover XREF placeholder text) sitting well
-        // outside the sheet still stretches the extents (e.g. a 420x297 sheet with one 4-unit
-        // hatch 1400 units above). Reject islands under 10% of the main diagonal once they are
-        // more than half a main diagonal away; real sub-sheets are much larger than that.
-        let comp_diag = (c.bb.2 - c.bb.0).hypot(c.bb.3 - c.bb.1);
-        let small_remote_island = comp_diag < 0.1 * main_diag && dist > 0.5 * main_diag;
-        if is_remote_inflator || is_extreme_island || small_remote_island {
+        if is_remote_inflator || is_extreme_island {
             ejected.insert(root);
         }
     }
@@ -3705,6 +3699,47 @@ mod leaf_bbox_tests {
             resolve_active_layout_with_reason(&dwg_doc, "Page 1", &HashMap::new()).is_err(),
             "ordinary drawing without Page 2 must not silently alias Page 1"
         );
+    }
+}
+
+#[cfg(test)]
+mod outlier_cluster_tests {
+    //! The cluster ejector only drops remote inflators (> 3x the main diagonal away and > 10x
+    //! area growth) and extreme 1-2 entity islands; nearby small annotations stay in the extents.
+    use super::{mark_outlier_clusters, CompBox};
+    use std::collections::BTreeMap;
+
+    fn comp(seed_count: usize, raw_count: usize, bb: (f64, f64, f64, f64)) -> CompBox {
+        CompBox { seed_count, raw_count, bb, all_text: false }
+    }
+
+    #[test]
+    fn small_annotations_outside_the_frame_stay_while_remote_inflators_go() {
+        // 420 x 297 sheet (diagonal ~514): a north arrow 300 above the frame, a scale bar
+        // beside it, a lone note 1400 above (still < 3x diagonal), and a stray 5000 away.
+        let comps: BTreeMap<usize, CompBox> = [
+            (0, comp(1000, 1000, (0.0, 0.0, 420.0, 297.0))),
+            (1, comp(1, 3, (200.0, 597.0, 220.0, 617.0))),
+            (2, comp(1, 4, (440.0, 0.0, 500.0, 5.0))),
+            (3, comp(1, 1, (100.0, 1697.0, 104.0, 1701.0))),
+            (4, comp(1, 1, (0.0, 5297.0, 10.0, 5307.0))),
+        ]
+        .into_iter()
+        .collect();
+        let ejected = mark_outlier_clusters(&comps, 0, 1004);
+        assert_eq!(ejected.into_iter().collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[test]
+    fn remote_cluster_without_area_inflation_is_kept() {
+        // 3.2x the diagonal away but in line with a long strip sheet: the union grows < 10x.
+        let comps: BTreeMap<usize, CompBox> = [
+            (0, comp(500, 500, (0.0, 0.0, 1000.0, 10.0))),
+            (1, comp(1, 2, (4200.0, 0.0, 4210.0, 10.0))),
+        ]
+        .into_iter()
+        .collect();
+        assert!(mark_outlier_clusters(&comps, 0, 501).is_empty());
     }
 }
 

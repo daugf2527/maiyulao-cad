@@ -243,6 +243,23 @@ fn mm_to_doc_scale(doc: &CadDocument) -> f64 {
         .unwrap_or(1.0)
 }
 
+/// The host drawing's `$DIMSCALE` and its millimetre-to-drawing-unit factor
+/// ([`mm_to_doc_scale`]), carried together into the binary decoders so length windows
+/// written in millimetres follow `$INSUNITS`.
+#[derive(Clone, Copy, Debug)]
+struct DocScales {
+    dim_scale: f64,
+    unit_scale: f64,
+}
+
+impl DocScales {
+    /// `$DIMSCALE` alone, in millimetre drawing units: the assumption every entry point that
+    /// has no `$INSUNITS` (raw plugin views, the standalone field decoders) already makes.
+    fn mm(dim_scale: f64) -> Self {
+        Self { dim_scale, unit_scale: 1.0 }
+    }
+}
+
 /// Scan a binary proxy payload for plausible finite IEEE-754 f64 coordinate pairs `(x, y)`
 /// and readable UTF-8/ASCII engineering tags (e.g. `M1021`, `C1518`, `±0.000`, `1/A`).
 #[cfg(test)]
@@ -643,7 +660,7 @@ fn decode_dwg_tarch_single_scan(
     dwg_handle_bits: i64,
     version: Option<acadrust::types::DxfVersion>,
     entity_mode: Option<u8>,
-    dim_scale: f64,
+    scales: DocScales,
 ) -> Option<TarchDecodedEntity> {
     let payload_start = version
         .and_then(|ver| crate::domains::tarch_tch::common_payload_start(raw, dwg_handle_bits, ver));
@@ -736,12 +753,19 @@ fn decode_dwg_tarch_single_scan(
             return Some(dec);
         }
     }
-    decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, dim_scale, Some(stream))
+    decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, scales, Some(stream))
 }
 
 pub fn decode_binary_tarch_entity_scaled(
     ent: &EntityType,
     dim_scale: f64,
+) -> Option<TarchDecodedEntity> {
+    decode_binary_tarch_entity_with_scales(ent, DocScales::mm(dim_scale))
+}
+
+fn decode_binary_tarch_entity_with_scales(
+    ent: &EntityType,
+    scales: DocScales,
 ) -> Option<TarchDecodedEntity> {
     let EntityType::Unknown(u) = ent else {
         return None;
@@ -753,7 +777,7 @@ pub fn decode_binary_tarch_entity_scaled(
         u.dwg_handle_bits,
         u.dwg_source_version,
         u.common.entity_mode,
-        dim_scale,
+        scales,
     )?;
     decoded.handle = format!("{:X}", u.common.handle.value());
     decoded.layer = u.common.layer.clone();
@@ -826,7 +850,7 @@ pub fn decode_binary_tarch_fields(
     entity_mode: Option<u8>,
     dim_scale: f64,
 ) -> Option<TarchDecodedEntity> {
-    decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, dim_scale, None)
+    decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, DocScales::mm(dim_scale), None)
 }
 
 struct BinaryDecodeCtx<'a> {
@@ -1192,36 +1216,52 @@ fn has_t7_datamap_guid(payload: &crate::domains::tarch_binary::TchBinaryPayload)
         .is_some_and(|st| st.entries.iter().any(|e| e.text == GUID))
 }
 
-/// Box half-width (drawing units) used to find the densest vertex cluster of a T7.0
-/// compressed run when no anchor was decoded.
-const T7_CLUSTER_HALF_WIDTH: f64 = 1.0e4;
+/// Link length, in millimetres, between consecutive vertices of a T7.0 compressed run when no
+/// text height is known (also the box half-width of the densest-cluster search).
+const T7_LINK_MM: f64 = 1.0e4;
+/// Shortest link, in millimetres, when the link follows the text height.
+const T7_MIN_LINK_MM: f64 = 1.0e3;
+/// Vertices sampled by the densest-cluster search, bounding it to `O(k²)` on huge runs.
+const T7_DENSEST_SAMPLE: usize = 256;
+
+#[inline]
+fn t7_near(a: [f64; 2], b: [f64; 2], lim: f64) -> bool {
+    (a[0] - b[0]).abs() <= lim && (a[1] - b[1]).abs() <= lim
+}
+
+/// Vertex with the most neighbours within `half_width`, over an even sample of at most
+/// [`T7_DENSEST_SAMPLE`] vertices.
+fn t7_densest_vertex(verts: &[[f64; 2]], half_width: f64) -> Option<[f64; 2]> {
+    let step = verts.len().div_ceil(T7_DENSEST_SAMPLE).max(1);
+    let sample: Vec<[f64; 2]> = verts.iter().step_by(step).copied().collect();
+    (0..sample.len())
+        .max_by_key(|&i| (0..sample.len()).filter(|&j| i != j && t7_near(sample[i], sample[j], half_width)).count())
+        .map(|i| sample[i])
+}
 
 /// T7.0 geometry-only classes carry their polyline in compressed point triples rather than
 /// lexical properties. A raw bit-aligned scan can also lock onto isolated format/header
-/// doubles at million-scale coordinates, so keep only the coherent cluster near the decoded
-/// anchor (or the densest point cluster when no anchor was resolved). Never synthesize a
-/// center from a stray vertex.
+/// doubles at million-scale coordinates, so keep only the run chained to the decoded anchor
+/// (or the densest point cluster when no anchor was resolved): starting from the vertex
+/// nearest that reference, walk both ways and keep each vertex within one link of the last
+/// kept one. A long path array or leader therefore stays whole however far it reaches, while
+/// a stray far from its neighbours drops out. Links are millimetre constants converted with
+/// `unit_scale` (or 100 glyphs of the decoded text height). Never synthesize a center from a
+/// stray vertex.
 fn t7_compressed_run(
     points: &[crate::domains::tarch_binary::TchPoint],
     anchor: &BinaryAnchorFields,
+    unit_scale: f64,
 ) -> (Vec<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>) {
+    let unit = if unit_scale.is_finite() && unit_scale > 0.0 { unit_scale } else { 1.0 };
     let verts: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
-    let near = |a: &[f64; 2], b: &[f64; 2], lim: f64| (a[0] - b[0]).abs() <= lim && (a[1] - b[1]).abs() <= lim;
-    let reference = anchor.first.or_else(|| {
-        (0..verts.len())
-            .max_by_key(|&i| {
-                (0..verts.len())
-                    .filter(|&j| i != j && near(&verts[i], &verts[j], T7_CLUSTER_HALF_WIDTH))
-                    .count()
-            })
-            .map(|i| verts[i])
-    });
-    // Window scales with the text height (100 glyphs, at least 1000 units) when known.
-    let limit = anchor
+    let link = anchor
         .height
-        .map_or(T7_CLUSTER_HALF_WIDTH, |h| (h * 100.0).max(1000.0));
-    let cleaned: Vec<[f64; 2]> = match reference {
-        Some(r) => verts.into_iter().filter(|p| near(p, &r, limit)).collect(),
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .map_or(T7_LINK_MM * unit, |h| (h * 100.0).max(T7_MIN_LINK_MM * unit));
+    let reference = anchor.first.or_else(|| t7_densest_vertex(&verts, T7_LINK_MM * unit));
+    let cleaned = match reference {
+        Some(r) => t7_chain_from(&verts, r, link),
         None => verts,
     };
     if cleaned.is_empty() {
@@ -1230,6 +1270,34 @@ fn t7_compressed_run(
     let s = cleaned.first().copied();
     let e = cleaned.last().copied();
     (cleaned, s, e, anchor.first.or(s))
+}
+
+/// Vertices chained to `reference`, in their original order (see [`t7_compressed_run`]).
+fn t7_chain_from(verts: &[[f64; 2]], reference: [f64; 2], link: f64) -> Vec<[f64; 2]> {
+    let dist = |p: [f64; 2]| (p[0] - reference[0]).abs().max((p[1] - reference[1]).abs());
+    let Some(seed) = (0..verts.len())
+        .filter(|&i| t7_near(verts[i], reference, link))
+        .min_by(|&a, &b| dist(verts[a]).total_cmp(&dist(verts[b])))
+    else {
+        return Vec::new();
+    };
+    let mut keep = vec![false; verts.len()];
+    keep[seed] = true;
+    let mut last = verts[seed];
+    for (i, &p) in verts.iter().enumerate().skip(seed + 1) {
+        if t7_near(p, last, link) {
+            keep[i] = true;
+            last = p;
+        }
+    }
+    last = verts[seed];
+    for (i, &p) in verts.iter().enumerate().take(seed).rev() {
+        if t7_near(p, last, link) {
+            keep[i] = true;
+            last = p;
+        }
+    }
+    verts.iter().zip(keep).filter_map(|(p, k)| k.then_some(*p)).collect()
 }
 
 /// Display label of a T7.0 geometry-only object: its longest non-blank text item, single-line.
@@ -1246,7 +1314,7 @@ fn decode_binary_tarch_fields_with_stream(
     dxf_name: &str,
     raw: &[u8],
     entity_mode: Option<u8>,
-    dim_scale: f64,
+    scales: DocScales,
     precomputed_stream: Option<Option<(i64, i64)>>,
 ) -> Option<TarchDecodedEntity> {
     let kind = classify_tarch_class(dxf_name)?;
@@ -1289,17 +1357,17 @@ fn decode_binary_tarch_fields_with_stream(
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
-    let anchor = decode_binary_anchor_and_height(&ctx, &points, entity_mode, dim_scale);
+    let anchor = decode_binary_anchor_and_height(&ctx, &points, entity_mode, scales.dim_scale);
     let (polyline, start, end, center) = match kind {
         TarchEntityKind::Pipe => decode_binary_pipe_polyline(&ctx, anchor.first),
         _ if geometry_only_class && (upper == "TCH_COMPOSING" || upper == "TCH_PATH_ARRAY") => {
-            t7_compressed_run(&points, &anchor)
+            t7_compressed_run(&points, &anchor, scales.unit_scale)
         }
         _ if upper == "TCH_MULTILEADER" => {
             let (verts, s, e, c) =
                 decode_binary_multileader_polyline(&ctx, anchor.first, anchor.height);
             if verts.is_empty() && geometry_only_class {
-                t7_compressed_run(&points, &anchor)
+                t7_compressed_run(&points, &anchor, scales.unit_scale)
             } else {
                 (verts, s, e, c)
             }
@@ -1463,7 +1531,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                match decode_binary_tarch_entity_scaled(ent, dim_scale) {
+                match decode_binary_tarch_entity_with_scales(ent, DocScales { dim_scale, unit_scale }) {
                     Some(dec) => entities.push(dec),
                     None => undecoded.push(undecoded_unknown_entity(ent, u)),
                 }
@@ -2510,7 +2578,7 @@ fn decode_raw_view_binary(
         raw.dwg_handle_bits,
         version,
         raw.entity_mode,
-        dim_scale,
+        DocScales::mm(dim_scale),
     )
 }
 
@@ -4143,7 +4211,7 @@ mod t7_and_trace_tests {
     #[test]
     fn t7_run_keeps_cluster_near_anchor_and_drops_million_scale_strays() {
         let points = [pt(100.0, 100.0), pt(3_328_965.0, 1.0e6), pt(400.0, 300.0)];
-        let (verts, s, e, c) = t7_compressed_run(&points, &anchor(Some([90.0, 90.0]), None));
+        let (verts, s, e, c) = t7_compressed_run(&points, &anchor(Some([90.0, 90.0]), None), 1.0);
         assert_eq!(verts, vec![[100.0, 100.0], [400.0, 300.0]]);
         assert_eq!((s, e, c), (Some([100.0, 100.0]), Some([400.0, 300.0]), Some([90.0, 90.0])));
     }
@@ -4151,22 +4219,72 @@ mod t7_and_trace_tests {
     #[test]
     fn t7_run_without_anchor_uses_densest_cluster_and_never_invents_center_from_strays() {
         let points = [pt(9.0e6, 9.0e6), pt(10.0, 10.0), pt(20.0, 10.0), pt(30.0, 15.0)];
-        let (verts, s, _, c) = t7_compressed_run(&points, &anchor(None, None));
+        let (verts, s, _, c) = t7_compressed_run(&points, &anchor(None, None), 1.0);
         assert_eq!(verts, vec![[10.0, 10.0], [20.0, 10.0], [30.0, 15.0]]);
         assert_eq!((s, c), (Some([10.0, 10.0]), Some([10.0, 10.0])));
-        let (empty, s, e, c) = t7_compressed_run(&[], &anchor(None, None));
+        let (empty, s, e, c) = t7_compressed_run(&[], &anchor(None, None), 1.0);
         assert!(empty.is_empty() && s.is_none() && e.is_none() && c.is_none());
     }
 
     #[test]
-    fn t7_run_window_scales_with_text_height() {
-        // height 50 -> window 5000: a vertex 4000 away stays, one 6000 away goes.
-        let points = [pt(4000.0, 0.0), pt(6000.0, 0.0)];
-        let (verts, ..) = t7_compressed_run(&points, &anchor(Some([0.0, 0.0]), Some(50.0)));
-        assert_eq!(verts, vec![[4000.0, 0.0]]);
-        // A tiny height still keeps the 1000-unit floor.
-        let (verts, ..) = t7_compressed_run(&[pt(900.0, 0.0), pt(1100.0, 0.0)], &anchor(Some([0.0, 0.0]), Some(0.1)));
+    fn t7_run_link_scales_with_text_height() {
+        // height 50 -> link 5000: 4000 then 6000 chain on, a jump of 6000 to 12000 breaks it.
+        let points = [pt(4000.0, 0.0), pt(6000.0, 0.0), pt(12_000.0, 0.0)];
+        let (verts, ..) = t7_compressed_run(&points, &anchor(Some([0.0, 0.0]), Some(50.0)), 1.0);
+        assert_eq!(verts, vec![[4000.0, 0.0], [6000.0, 0.0]]);
+        // A tiny height still keeps the 1000 mm floor; a first vertex past it leaves nothing.
+        let (verts, ..) =
+            t7_compressed_run(&[pt(900.0, 0.0), pt(2100.0, 0.0)], &anchor(Some([0.0, 0.0]), Some(0.1)), 1.0);
         assert_eq!(verts, vec![[900.0, 0.0]]);
+        let (verts, s, e, c) = t7_compressed_run(&[pt(1100.0, 0.0)], &anchor(Some([0.0, 0.0]), Some(0.1)), 1.0);
+        assert!(verts.is_empty() && s.is_none() && e.is_none());
+        assert_eq!(c, Some([0.0, 0.0]));
+        // Non-positive or non-finite heights fall back to the height-free link.
+        for h in [0.0, -5.0, f64::NAN] {
+            let (verts, ..) = t7_compressed_run(&[pt(9000.0, 0.0)], &anchor(Some([0.0, 0.0]), Some(h)), 1.0);
+            assert_eq!(verts, vec![[9000.0, 0.0]], "{h}");
+        }
+    }
+
+    #[test]
+    fn t7_long_path_array_is_not_truncated_and_strays_still_drop() {
+        // A 60 m TCH_PATH_ARRAY along a road in a mm drawing, one vertex per metre, with a
+        // million-scale stray double in the middle of the scan.
+        let mut points: Vec<_> = (0..=60).map(|i| pt(f64::from(i) * 1000.0, 0.0)).collect();
+        points.insert(30, pt(3_328_965.0, 1.0e6));
+        let (verts, s, e, _) = t7_compressed_run(&points, &anchor(Some([0.0, 0.0]), Some(3.5)), 1.0);
+        assert_eq!(verts.len(), 61);
+        assert_eq!((s, e), (Some([0.0, 0.0]), Some([60_000.0, 0.0])));
+        // A leader anchored at its far end keeps the vertices on both sides of the seed.
+        let (verts, ..) = t7_compressed_run(&points, &anchor(Some([30_000.0, 0.0]), None), 1.0);
+        assert_eq!(verts.len(), 61);
+    }
+
+    #[test]
+    fn t7_links_follow_drawing_units() {
+        // Metre drawing (unit_scale 0.001): the 10 m link is 10 units, so a stray 5 km away no
+        // longer hides inside a 10 km window, while 1 m steps still chain.
+        let points = [pt(0.0, 0.0), pt(1.0, 0.0), pt(2.0, 0.0), pt(5000.0, 0.0)];
+        let (verts, ..) = t7_compressed_run(&points, &anchor(Some([0.0, 0.0]), None), 0.001);
+        assert_eq!(verts, vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]);
+        // The text-height floor converts too: 1000 mm is 1 unit in a metre drawing.
+        let (verts, ..) = t7_compressed_run(&[pt(0.9, 0.0), pt(2.5, 0.0)], &anchor(Some([0.0, 0.0]), Some(0.0025)), 0.001);
+        assert_eq!(verts, vec![[0.9, 0.0]]);
+        // Invalid unit scales fall back to millimetres instead of collapsing the link.
+        for unit in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let (verts, ..) = t7_compressed_run(&[pt(9000.0, 0.0)], &anchor(Some([0.0, 0.0]), None), unit);
+            assert_eq!(verts, vec![[9000.0, 0.0]], "{unit}");
+        }
+    }
+
+    #[test]
+    fn t7_densest_search_is_sampled_on_huge_runs() {
+        // 100k clustered vertices plus far strays: the sampled search still lands in the cluster.
+        let mut verts: Vec<[f64; 2]> = (0..100_000).map(|i| [f64::from(i % 1000), f64::from(i / 1000)]).collect();
+        verts.extend([[9.0e6, 9.0e6], [-9.0e6, 0.0]]);
+        let r = t7_densest_vertex(&verts, 1.0e4).expect("non-empty");
+        assert!(r[0].abs() < 1000.0 && r[1].abs() < 100.0, "{r:?}");
+        assert_eq!(t7_densest_vertex(&[], 1.0e4), None);
     }
 
     #[test]

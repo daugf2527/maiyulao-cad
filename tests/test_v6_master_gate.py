@@ -361,6 +361,46 @@ def test_v6_15_default_xref_sandbox_blocks_traversal(tmp_path: Path):
     assert not leaked
 
 
+def _dwg_project_with_xref(tmp_path: Path, xref: str) -> Path:
+    """`proj/sub/host.dxf` attaching `xref`, with a DWG in both `proj` and `proj/sub`."""
+    proj = tmp_path / "proj"
+    sub = proj / "sub"
+    sub.mkdir(parents=True)
+    (proj / "decoy.dwg").write_bytes(b"AC1032")
+    (sub / "sibling.dwg").write_bytes(b"AC1032")
+    for name, text in (("outside_secret.dxf", "LEAKED_OUTSIDE_SECRET"), ("TK.dxf", "PROJECT_TITLE_BLOCK")):
+        doc = ezdxf.new("R2018")
+        doc.modelspace().add_text(text, dxfattribs={"height": 5})
+        doc.saveas(proj / name)
+    host = ezdxf.new("R2018")
+    host.add_xref_def(filename=xref, name="XREF0")
+    host.modelspace().add_blockref("XREF0", (0, 0))
+    f = sub / "host.dxf"
+    host.saveas(f)
+    return f
+
+
+def _texts(path: Path, sandbox: str | None) -> list[str]:
+    env = {"CADPEEK_XREF_ROOT": "", "MAIYULAO_XREF_ROOT": ""}
+    if sandbox is not None:
+        env.update({"CADPEEK_XREF_SANDBOX": sandbox, "MAIYULAO_XREF_SANDBOX": sandbox})
+    _, _, _, jq = _run_cli("query", path, "--type", "ANY_TEXT", "--json", env_extra=env)
+    return [e.get("text") or "" for e in (jq or {}).get("entities") or []]
+
+
+@pytest.mark.parametrize("sandbox", [None, "strict", "same_dir", "same_dir_or_subdir"])
+def test_v6_15_dwg_project_does_not_widen_default_or_strict_sandbox(tmp_path: Path, sandbox):
+    # DWGs in the host's directory and its parent must not lift the sandbox root onto the parent.
+    host = _dwg_project_with_xref(tmp_path, "../outside_secret.dxf")
+    assert not [t for t in _texts(host, sandbox) if "LEAKED_OUTSIDE_SECRET" in t]
+
+
+def test_v6_15_project_root_sandbox_is_opt_in(tmp_path: Path):
+    host = _dwg_project_with_xref(tmp_path, "..\\TK.dxf")
+    assert not [t for t in _texts(host, None) if "PROJECT_TITLE_BLOCK" in t]
+    assert [t for t in _texts(host, "project_root") if "PROJECT_TITLE_BLOCK" in t]
+
+
 def test_v6_16_wipeout_occlusion_and_opt_in_flag(tmp_path: Path):
     d = ezdxf.new("R2018", setup=True)
     d.header["$INSUNITS"] = 4

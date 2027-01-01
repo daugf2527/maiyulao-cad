@@ -37,6 +37,11 @@ const MAX_RASTER_DIM: u32 = 65_535;
 const MAX_RASTER_JPEG_SCALED_INPUT_BYTES: u64 = 256 * 1024 * 1024;
 /// Pixel budget for a reduced-IDCT JPEG decode (3k x 2k is ample for any plotted sheet).
 const MAX_RASTER_SCALED_DECODE_PIXELS: u64 = 16_000_000;
+/// Largest full-resolution DCT coefficient store a progressive JPEG may need on the scaled
+/// path. Progressive decoding keeps every component's coefficients for the whole frame before
+/// any IDCT (scaling only shrinks the output), so it is capped like the full decoder's
+/// allocation limit (`MAX_RASTER_PIXELS * 8`).
+const MAX_RASTER_PROGRESSIVE_COEFF_BYTES: u64 = MAX_RASTER_PIXELS * 8;
 
 #[derive(Debug, Clone)]
 pub struct DecodedRasterImage {
@@ -423,10 +428,11 @@ fn decode_jpeg_scaled_rgba(
     use zune_core::options::DecoderOptions;
     use zune_jpeg::{JpegDecoder, JpegScale};
 
+    // A JPEG frame header stores each dimension in 16 bits, so this is the format's own ceiling.
     let options = DecoderOptions::default()
         .set_strict_mode(false)
-        .set_max_width(usize::MAX)
-        .set_max_height(usize::MAX)
+        .set_max_width(usize::from(u16::MAX))
+        .set_max_height(usize::from(u16::MAX))
         .jpeg_set_out_colorspace(ColorSpace::RGB);
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     decoder
@@ -434,6 +440,13 @@ fn decode_jpeg_scaled_rgba(
         .map_err(|e| {
             crate::CadError::parse_error(format!("failed to read JPEG headers for {}: {e}", source_label.display()))
         })?;
+    let coeff_bytes = decoder.info().map_or(0, |info| {
+        let progressive = info.sof.is_progressive();
+        progressive_coefficient_bytes(progressive, u32::from(info.width), u32::from(info.height), info.components)
+    });
+    if coeff_bytes > MAX_RASTER_PROGRESSIVE_COEFF_BYTES {
+        return Ok(None);
+    }
 
     // Prefer the largest reduced scale that fits the pixel budget (ratios strictly descending:
     // 1/2 > 3/8 > 1/4 > 1/8), so the first fit is the sharpest decode.
@@ -467,7 +480,8 @@ fn decode_jpeg_scaled_rgba(
     if out_len < w.saturating_mul(h).saturating_mul(3) {
         return Ok(None);
     }
-    let _pixels = crate::memory_budget::reserve_typed("raster decode", (px as usize).saturating_mul(20))?;
+    let working = (px as usize).saturating_mul(20).saturating_add(coeff_bytes as usize);
+    let _pixels = crate::memory_budget::reserve_typed("raster decode", working)?;
     let mut rgb = vec![0u8; out_len];
     decoder.decode_scaled_into(scale, &mut rgb).map_err(|e| {
         crate::CadError::parse_error(format!("failed to decode scaled JPEG {}: {e}", source_label.display()))
@@ -477,6 +491,22 @@ fn decode_jpeg_scaled_rgba(
         rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
     }
     Ok(Some((w as u32, h as u32, rgba)))
+}
+
+/// Upper bound of the full-frame DCT coefficient store (`i16` values plus zune-jpeg's 8-byte
+/// per-block mask) a progressive JPEG needs before any scaled IDCT; `0` for sequential JPEGs,
+/// which decode row by row. Every component is counted at full resolution and padded to the
+/// largest (32-pixel) MCU, so chroma subsampling only makes the real need smaller.
+fn progressive_coefficient_bytes(progressive: bool, width: u32, height: u32, components: u8) -> u64 {
+    if !progressive {
+        return 0;
+    }
+    const BLOCK_BYTES: u64 = 64 * 2 + 8;
+    let blocks = |px: u32| u64::from(px).div_ceil(32) * 4;
+    blocks(width)
+        .saturating_mul(blocks(height))
+        .saturating_mul(u64::from(components.max(1)))
+        .saturating_mul(BLOCK_BYTES)
 }
 
 /// Prefix a headerless Windows DIB (BITMAPINFOHEADER / V4 / V5 / BITMAPCOREHEADER-sized
@@ -937,6 +967,26 @@ mod tests {
         assert_eq!((w, h), (32, 24));
         assert_eq!(rgba.len(), 32 * 24 * 4);
         assert!(rgba.chunks_exact(4).all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn progressive_coefficient_store_is_counted_and_capped() {
+        // Sequential JPEGs decode row by row: no full-frame coefficient store.
+        assert_eq!(progressive_coefficient_bytes(false, 20_000, 17_000, 3), 0);
+        // One 32-px MCU of 16 blocks per component, 136 bytes per block.
+        assert_eq!(progressive_coefficient_bytes(true, 1, 1, 1), 16 * 136);
+        assert_eq!(progressive_coefficient_bytes(true, 32, 32, 3), 3 * 16 * 136);
+        assert_eq!(progressive_coefficient_bytes(true, 33, 32, 3), 3 * 32 * 136);
+        // A header claiming no components still counts one; zero size needs no store.
+        assert_eq!(progressive_coefficient_bytes(true, 32, 32, 0), 16 * 136);
+        assert_eq!(progressive_coefficient_bytes(true, 0, 0, 3), 0);
+        // The 20k x 17k site map (~2.2 GB of coefficients) is refused; a 4k x 3k photo fits.
+        let site_map = progressive_coefficient_bytes(true, 20_000, 17_000, 3);
+        assert!(site_map > 2_000_000_000 && site_map > MAX_RASTER_PROGRESSIVE_COEFF_BYTES, "{site_map}");
+        assert!(progressive_coefficient_bytes(true, 4000, 3000, 3) <= MAX_RASTER_PROGRESSIVE_COEFF_BYTES);
+        // The largest frame a JPEG header can describe cannot overflow the estimate.
+        let max = progressive_coefficient_bytes(true, u32::from(u16::MAX), u32::from(u16::MAX), u8::MAX);
+        assert!(max > MAX_RASTER_PROGRESSIVE_COEFF_BYTES && max < u64::MAX);
     }
 
     #[test]
