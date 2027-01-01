@@ -237,3 +237,11 @@ pub(super) fn scope(
         "model_entities"
     }
 }
+
+/// Ordered layout names directly modified by this edit batch (e.g. `["Model"]`).
+pub(super) fn touched_names(
+    doc: &CadDocument,
+    touched: &BTreeMap<Handle, Vec<Handle>>,
+) -> Vec<String> {
+    touched.keys().map(|&space| name(doc, space)).collect()
+}
