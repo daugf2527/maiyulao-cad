@@ -1,10 +1,8 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import type { LayerInfo } from '../../../shared/types'
 import { queries } from '../../lib/queries'
+import { colorIn, FIRST } from './firstLayer'
 
-/** Every drawing has this layer, and AutoCAD starts new drawings on it. */
-const FIRST: LayerInfo = { name: '0', color: 7, hidden: false }
 const ONLY_FIRST = [FIRST]
 
 /** The layer that new objects go on. */
@@ -18,7 +16,7 @@ export function useCurrentLayer(docId: string) {
     setName,
     choices,
     /** AutoCAD's colour number of a layer. */
-    colorOf: (layer: string) => layers.find((known) => known.name === layer)?.color ?? FIRST.color,
+    colorOf: (layer: string) => colorIn(layers, layer),
   }
 }
 export type CurrentLayer = ReturnType<typeof useCurrentLayer>

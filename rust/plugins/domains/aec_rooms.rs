@@ -2389,7 +2389,13 @@ fn extract_rooms_on_layers_with_budget(
                 };
                 if !is_segment_in_excluded_box(xy, xy, excluded_table_bboxes) {
                     let rules = pack.and_then(|p| p.takeoff.room_labels.as_ref());
-                    room_texts.push(RoomText::from_label(txt, e.etype == "MTEXT", rules, xy));
+                    room_texts.push(RoomText::from_label_with_raw(
+                        txt,
+                        e.raw_text.as_deref(),
+                        e.etype == "MTEXT",
+                        rules,
+                        xy,
+                    ));
                 }
             }
             continue;
@@ -4749,9 +4755,10 @@ fn extract_rooms_on_layers_with_budget(
         }
         inside_texts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.total_cmp(&b.2)));
 
-        // Distance to a single component cannot resolve competing names for a compound face.
+        // Distance to a single centroid cannot resolve competing room names on either
+        // single-component or multi-component faces (e.g. merged open-plan rooms).
         let name = inside_texts.first().filter(|t| t.1 > 0).and_then(|best| {
-            if canonical_polygons.len() > 1 && has_competing_annotation(&inside_texts) {
+            if has_competing_annotation(&inside_texts) {
                 ambiguous_groups += 1;
                 crate::cad_trace!("rooms.ambiguous_name", "face" => kr.face_index,
                     "components" => kr.net.polygons.len(), "area" => kr.net_area);
