@@ -643,7 +643,8 @@ impl<'a> BuildCtx<'a> {
         let eff = crate::effective_dim(self.doc, d, scale);
         let txt = eff.shown_text;
         let meas = eff.measured_cad;
-        let points = crate::dimension_bbox_points_2d(self.doc, dim_ent, d);
+        let layers = Some(self.layer_states);
+        let points = crate::dimension_bbox_points_2d_with_layers(self.doc, layers, dim_ent, d);
         let raw_pts = self.require_layout(points)?;
         let pts: Vec<[f64; 2]> = raw_pts
             .into_iter()

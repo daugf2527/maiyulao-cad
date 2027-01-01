@@ -1420,6 +1420,18 @@ pub fn dimension_bbox_points_2d(
     dim_ent: &EntityType,
     d: &acadrust::entities::Dimension,
 ) -> Result<Vec<(f64, f64)>, crate::CadError> {
+    dimension_bbox_points_2d_with_layers(doc, None, dim_ent, d)
+}
+
+/// [`dimension_bbox_points_2d`] with the caller's layer states for `doc`, so a caller that
+/// measures many dimensions (or sits inside an xref with effective states) walks INSERT-bearing
+/// graphics with the same layers it renders with instead of rebuilding them per dimension.
+pub fn dimension_bbox_points_2d_with_layers(
+    doc: &CadDocument,
+    layers: Option<&HashMap<String, LayerState>>,
+    dim_ent: &EntityType,
+    d: &acadrust::entities::Dimension,
+) -> Result<Vec<(f64, f64)>, crate::CadError> {
     use acadrust::entities::Dimension;
     let base = d.base();
     let mut pts = Vec::with_capacity(24);
@@ -1496,6 +1508,7 @@ pub fn dimension_bbox_points_2d(
     if let Some(dbr) = crate::explode::dimension_graphics_block(doc, bname) {
         dimension_graphics::collect(
             TextSource { doc, decode: &decode_ctx },
+            layers,
             dim_ent,
             d,
             checked_dimension_children(&dbr.entity_handles)?,

@@ -3530,7 +3530,11 @@ impl<'a> RichBuildCtx<'a> {
                 .layer_states
                 .get(&eff_layer_lower)
                 .map(|ls| {
-                    if self.in_dimension_graphics && !self.in_xref && cad_kernel::is_insert(e) {
+                    // The kernel `SceneWalker` rule for every INSERT, wherever it is reached from:
+                    // only FROZEN blocks the container. An OFF INSERT still expands; its Layer-"0"
+                    // children inherit OFF and are hidden below as leaves, while members on their
+                    // own ON layers stay visible (`expander::evaluate_entity_layer_visibility`).
+                    if cad_kernel::is_insert(e) {
                         !cad_kernel::expander::layer_blocks_container(ls)
                     } else {
                         ls.visible
@@ -4848,6 +4852,14 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    /// The bounds refuse dimension graphics that exceed their walk budget, so the renderer never
+    /// draws a prefix in place of the whole dimension: `check_publish_limits` fails the render.
+    /// Inside an xref `self.doc` and `self.layer_states` are already the xref's document and its
+    /// effective layer states, so the same check holds there.
+    fn dimension_over_budget(&self, e: &EntityType, d: &acadrust::entities::Dimension) -> bool {
+        cad_scene_ir::dimension_graphics_budget(self.doc, &self.layer_states, e, d).is_err()
+    }
+
     fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -4869,11 +4881,7 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
-                    // The bounds refuse graphics that exceed their walk budget. Never draw a
-                    // prefix in place of the whole dimension: `check_text_layout` fails the render.
-                    if !self.in_xref
-                        && cad_scene_ir::dimension_graphics_budget(self.doc, e, d).is_err()
-                    {
+                    if self.dimension_over_budget(e, d) {
                         self.note_unsupported("DIMENSION_EXPANSION_LIMIT");
                         return self.skip_entity(e, "dimension_expansion_limit");
                     }

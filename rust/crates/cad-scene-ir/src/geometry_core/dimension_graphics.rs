@@ -5,7 +5,7 @@
 use super::{
     attdef_corners, attribute_corners_2d, build_layer_states, doc_style_primary_font,
     leaf_entity_bbox_mat4_scaled, mtext_visual_corners_2d_with_font, projected_line_endpoints,
-    text_visual_corners_2d_with_font, EntityType, Handle, TextSource,
+    text_visual_corners_2d_with_font, EntityType, Handle, LayerState, TextSource,
 };
 use crate::CadError;
 use acadrust::entities::Dimension;
@@ -14,12 +14,17 @@ use cad_kernel::expander::{
     AttribVisit, DefaultWalkHooks, EntityVisit, SceneSink, SceneWalker, WalkControl, WalkOptions,
 };
 use cad_kernel::transform::Mat4;
+use std::collections::HashMap;
 
 /// Why a dimension whose graphics cannot be expanded within the walk budget is refused.
 pub const DIMENSION_EXPANSION_LIMIT: &str = "DIMENSION block expansion budget exceeded";
 
+/// `layers` are the caller's layer states for `source.doc` when it already holds them (the
+/// effective states inside an xref); without them they are built once, and only for a block
+/// that actually has INSERTs to walk.
 pub(super) fn collect(
     source: TextSource<'_>,
+    layers: Option<&HashMap<String, LayerState>>,
     dim_entity: &EntityType,
     dim: &Dimension,
     children: &[Handle],
@@ -34,20 +39,31 @@ pub(super) fn collect(
         }
         return Ok(());
     }
+    let built;
+    let layers = match layers {
+        Some(layers) => layers,
+        None => {
+            built = build_layer_states(doc);
+            &built
+        }
+    };
     let mut sink = Bounds {
         source,
         push,
         status: Ok(()),
     };
-    let expanded = walk(doc, dim_entity, dim, placement, &mut sink);
+    let expanded = walk(doc, layers, dim_entity, dim, placement, &mut sink);
     sink.status?;
     expanded
 }
 
 /// Whether the graphics of `dim` expand completely within the walk budget the bounds use.
-/// Only blocks with INSERTs are walked; a flat block has no expansion to exhaust.
+/// Only blocks with INSERTs are walked; a flat block has no expansion to exhaust. `layers` are
+/// the caller's layer states for `doc` (a renderer already holds them), so checking many
+/// dimensions never rebuilds the layer table per dimension.
 pub fn dimension_graphics_budget(
     doc: &CadDocument,
+    layers: &HashMap<String, LayerState>,
     dim_entity: &EntityType,
     dim: &Dimension,
 ) -> Result<(), CadError> {
@@ -59,7 +75,7 @@ pub fn dimension_graphics_budget(
         return Ok(());
     }
     let placement = cad_kernel::entity_geom::dimension::dimension_block_transform(doc, dim);
-    walk(doc, dim_entity, dim, placement, &mut Expansion)
+    walk(doc, layers, dim_entity, dim, placement, &mut Expansion)
 }
 
 fn has_insert(doc: &CadDocument, children: &[Handle]) -> bool {
@@ -72,12 +88,12 @@ fn has_insert(doc: &CadDocument, children: &[Handle]) -> bool {
 /// The one budget for dimension graphics: a prefix cannot stand for the whole dimension.
 fn walk<'a>(
     doc: &'a CadDocument,
+    layers: &HashMap<String, LayerState>,
     dim_entity: &EntityType,
     dim: &Dimension,
     placement: Mat4,
     sink: &mut dyn SceneSink<'a>,
 ) -> Result<(), CadError> {
-    let layers = build_layer_states(doc);
     let cap = crate::doc_loader::walk_entity_cap();
     let mut walker = SceneWalker::new(WalkOptions {
         max_entities: cap,
@@ -88,7 +104,7 @@ fn walk<'a>(
     let outcome = walker.walk_block(
         doc,
         dim.base().block_name.trim(),
-        &layers,
+        layers,
         None,
         placement,
         &dim_entity.common().layer,
@@ -166,10 +182,8 @@ fn collect_leaf(
             }
             return Ok(());
         }
-        EntityType::Point(_) => {
-            // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
-            return Ok(());
-        }
+        // Skip auxiliary DEFPOINTS markers (often placed at origin by CAD tools).
+        EntityType::Point(_) => return Ok(()),
         _ => {
             if let Some((x0, y0, x1, y1)) = leaf_entity_bbox_mat4_scaled(
                 be,

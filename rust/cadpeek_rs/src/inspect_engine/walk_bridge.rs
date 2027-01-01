@@ -316,7 +316,11 @@ impl<'doc> SceneSink<'doc> for ActiveLayoutInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            // Measured in the document the walker found it in, with the view's layer states
+            // when that is the view's own document (they are keyed by its layer names).
+            let layers = std::ptr::eq(visit.doc, self.ctx.doc).then_some(&self.ctx.layer_states);
+            self.layout_status =
+                crate::dimension_bbox_points_2d_with_layers(visit.doc, layers, e, d).map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;
@@ -584,7 +588,11 @@ impl<'doc> SceneSink<'doc> for PaperSummaryInspectSink<'_, 'doc> {
         } else if let EntityType::Dimension(d) = e {
             // The block cache is only an estimate. Validate the displayed
             // dimension even when it lives below an INSERT.
-            self.layout_status = crate::dimension_bbox_points_2d(self.ctx.doc, e, d).map(|_| ());
+            // Measured in the document the walker found it in, with the view's layer states
+            // when that is the view's own document (they are keyed by its layer names).
+            let layers = std::ptr::eq(visit.doc, self.ctx.doc).then_some(&self.ctx.layer_states);
+            self.layout_status =
+                crate::dimension_bbox_points_2d_with_layers(visit.doc, layers, e, d).map(|_| ());
         }
         if self.layout_status.is_err() {
             return WalkControl::Stop;

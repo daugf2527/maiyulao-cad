@@ -798,7 +798,7 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
     };
     let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
 
     export_labels_from_scene_opts(LabelSceneExportOpts {
         out_json_path,
@@ -2218,7 +2218,7 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_pair.map(|(f, _)| f);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let visible_entities = prepared.visible_entities;
     Ok(PreparedWebRichIr {
         doc,

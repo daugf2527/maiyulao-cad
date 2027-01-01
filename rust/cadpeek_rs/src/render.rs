@@ -4047,7 +4047,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             &ir_opts,
             self.font.as_deref(),
         );
-        ir.check_text_layout()?;
+        ir.check_publish_limits()?;
         let mut glyph_cache = HashMap::with_capacity(256);
         let mut emitter = RasterEmitter::new(
             RenderResources {
@@ -4444,7 +4444,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
         &ir_opts,
         font_pair.as_ref().map(|(f, _)| f.as_ref()),
     );
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let font = font_pair.map(|(f, _)| f);
     let shx_reg = shx_registry_for_render(opts.shx_dir, path);
     let missing_glyphs = scan_ir_missing_glyphs(
