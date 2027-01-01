@@ -1539,6 +1539,47 @@ pub(super) fn call_measure_in_process(
         .and_then(|o| o.get("include_occluded"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    if !loops_mode && opts.and_then(|o| o.get("instances")).and_then(Value::as_bool) == Some(true) {
+        // Resolve auto as a measurement before loading the page. A query on "auto"
+        // may select a paper layout even when measure defaults to Model.
+        let read_page = || -> Result<_, crate::CadError> {
+            let (active, reason) = crate::command_dispatch::resolve_measure_norm_layout(path, layout)?;
+            let filter = crate::scene_ir::SceneQueryFilter {
+                bbox,
+                layers: &layers,
+                block_name: opts
+                    .and_then(|o| o.get("block").or_else(|| o.get("block_filter")))
+                    .and_then(Value::as_str),
+                ..Default::default()
+            };
+            let page = crate::scene_ir::QueryPage::load_with_opts(
+                path, &active, auto_rotate, &filter, cursor, true,
+            )?;
+            let result = page.instances()?;
+            let cached = crate::load_cad_doc_cached(path)?;
+            let native = crate::native_enablers_bridge::build_measure_native_enrichments(
+                &cached.doc, bbox, false,
+            );
+            let body = crate::response_envelope::BlockInstancesPageBody::from_instances_result(
+                &result, None, None,
+            ).with_measure_meta(reason.as_deref(), unit_from_context, Some(&native));
+            let response = crate::response_envelope::ResponseEnvelope::with_snapshot(
+                crate::request_doc_id_or_derive(path),
+                result.snapshot_version.clone(),
+                body,
+                Default::default(),
+            );
+            serde_json::to_value(response)
+                .map_err(|e| crate::CadError::runtime(format!("Failed serializing measure instances: {e}")))
+        };
+        // A caller that already projected a region may have pinned this file version.
+        return if crate::doc_loader::request_host_version(path).is_some() {
+            read_page()
+        } else {
+            crate::with_request_layout_snapshot(path, layout, read_page)
+        }
+        .map_err(String::from);
+    }
     if loops_mode {
         let min_area = opts
             .and_then(|o| o.get("min_area"))
@@ -4156,11 +4197,18 @@ return dec.code;
             let mut list = Some(Vec::new());
             let mut code = String::new();
             let e = acadrust::EntityType::Ellipse(el.clone());
-            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
+            let doc = acadrust::CadDocument::new();
+            let done = decompiler_ext::try_emit_extended(
+                &e,
+                decompiler_ext::ExtSource { doc: &doc, handle: "1", raw_layer: "0", safe_layer: "0" },
+                &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" },
+                &mut list,
+                &mut code,
+            );
             (done, list.unwrap_or_default(), code)
         };
         let (done, list, code) = emit(&el);
-        assert_eq!(done, Ok(true), "{code}");
+        assert_eq!(done, Ok(Some(decompiler_ext::ExtLosses::default())), "{code}");
         let rec = &list[0];
         let (sp, ep) = (rec["start_parameter"].as_f64().unwrap(), rec["end_parameter"].as_f64().unwrap());
         assert!((sp + std::f64::consts::FRAC_PI_2).abs() < 1e-12 && ep.abs() < 1e-12, "{rec}");
@@ -4227,8 +4275,15 @@ return dec.code;
             let mut list = Some(Vec::new());
             let mut code = String::new();
             let e = acadrust::EntityType::Ellipse(el.clone());
-            let done = decompiler_ext::try_emit_extended(&e, "1", "0", "0", &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" }, &mut list, &mut code);
-            assert_eq!(done, Ok(true), "{code}");
+            let doc = acadrust::CadDocument::new();
+            let done = decompiler_ext::try_emit_extended(
+                &e,
+                decompiler_ext::ExtSource { doc: &doc, handle: "1", raw_layer: "0", safe_layer: "0" },
+                &decompiler_ext::ExtStyle { target: "d", color: None, stroke: "" },
+                &mut list,
+                &mut code,
+            );
+            assert_eq!(done, Ok(Some(decompiler_ext::ExtLosses::default())), "{code}");
             code
         };
         for nz in [1.0, -1.0] {
