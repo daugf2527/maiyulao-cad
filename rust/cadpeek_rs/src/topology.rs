@@ -4893,7 +4893,13 @@ mod tests {
             let scale = out.inferred_scale.unwrap_or_else(|| panic!("{layer:?} feeds the scale"));
             assert!((scale - 3.7).abs() < 1e-9, "{layer:?}: {scale}");
         }
-        for layer in ["0", "ADSK_CONSTRAINTS", "*ADSK_CONSTRAINT", "_LayerNameForDynamicConstraint"] {
+        for layer in [
+            "0",
+            "ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINT",
+            "*ADSK_CONSTRAINTSX",
+            "_LayerNameForDynamicConstraint",
+        ] {
             let out = audit_on(layer);
             assert_eq!(out.dim_anomalies.len(), 1, "{layer:?}");
             assert_eq!(out.dim_anomalies[0].kind, "manual_override_mismatch", "{layer:?}");

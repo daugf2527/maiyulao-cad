@@ -48,13 +48,27 @@ pub fn dimension_graphics_block<'a>(
 }
 
 /// One of AutoCAD's system layers for parametric (dynamic) constraint dimensions:
-/// `*LayerNameForDynamicConstraint` or `*ADSK_CONSTRAINTS`, in any case, including
-/// numbered variants. Callers that only hold a layer name (scene entities, PMI and
-/// audit records) use this so they agree with [`is_constraint_dimension`].
+/// `*LayerNameForDynamicConstraint` or `*ADSK_CONSTRAINTS`, in any case, optionally
+/// followed by a numbered-variant suffix (`2`, `_1`). Any other suffix
+/// (`*ADSK_CONSTRAINTSX`, `*ADSK_CONSTRAINTS_`, `*ADSK_CONSTRAINTS_A`) is an ordinary
+/// layer. Callers that only hold a layer name (scene entities, PMI and audit records)
+/// use this so they agree with [`is_constraint_dimension`].
 pub fn is_constraint_dimension_layer(layer: &str) -> bool {
+    const SYSTEM_CONSTRAINT_LAYERS: [&str; 2] =
+        ["*layernamefordynamicconstraint", "*adsk_constraints"];
     let layer_low = layer.trim().to_ascii_lowercase();
-    layer_low.starts_with("*layernamefordynamicconstraint")
-        || layer_low.starts_with("*adsk_constraints")
+    SYSTEM_CONSTRAINT_LAYERS.iter().any(|base| {
+        layer_low
+            .strip_prefix(base)
+            .is_some_and(is_constraint_layer_variant_suffix)
+    })
+}
+
+/// The part after a system constraint layer's base name: empty, or ASCII digits
+/// with an optional single leading `_`.
+fn is_constraint_layer_variant_suffix(suffix: &str) -> bool {
+    let digits = suffix.strip_prefix('_').unwrap_or(suffix);
+    suffix.is_empty() || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// A parametric (dynamic) constraint stored as a `DIMENSION` on one of AutoCAD's
@@ -820,6 +834,9 @@ mod tests {
             "*ADSK_CONSTRAINTS",
             " *aDsK_Constraints_1 ",
             "*layernamefordynamicconstraint2",
+            "*ADSK_CONSTRAINTS2",
+            "*LayerNameForDynamicConstraint_12",
+            "*ADSK_CONSTRAINTS_0",
         ] {
             for block in ["", "*D_MISSING", "*D_GRAPHICS"] {
                 assert!(is_constraint_dimension_layer(layer), "{layer:?}");
@@ -838,6 +855,18 @@ mod tests {
             "*ADSK_CONSTRAINT",
             "_LayerNameForDynamicConstraint",
             "LayerNameForDynamicConstraint",
+            // Reserved-name look-alikes: only an empty, digit or `_digit` suffix is a
+            // numbered variant of a system constraint layer.
+            "*ADSK_CONSTRAINTSX",
+            "*ADSK_CONSTRAINTS_",
+            "*ADSK_CONSTRAINTS_A",
+            "*ADSK_CONSTRAINTS_1X",
+            "*adsk_constraints__1",
+            "*ADSK_CONSTRAINTS_-1",
+            "*ADSK_CONSTRAINTS 1",
+            "*ADSK_CONSTRAINTS_\u{0661}",
+            "*LayerNameForDynamicConstraints",
+            "*LayerNameForDynamicConstraint_",
         ] {
             assert!(!is_constraint_dimension_layer(layer), "{layer:?}");
             let blockless = dim_on(layer, "*D_MISSING");

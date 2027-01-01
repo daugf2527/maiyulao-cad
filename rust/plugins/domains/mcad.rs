@@ -2958,7 +2958,13 @@ mod tests {
         ] {
             assert_eq!(fits_on(layer), 0, "{layer:?} is a constraint, not a toleranced size");
         }
-        for layer in ["0", "ADSK_CONSTRAINTS", "*ADSK_CONSTRAINT", "_LayerNameForDynamicConstraint"] {
+        for layer in [
+            "0",
+            "ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINT",
+            "*ADSK_CONSTRAINTSX",
+            "_LayerNameForDynamicConstraint",
+        ] {
             assert_eq!(fits_on(layer), 1, "{layer:?} is an ordinary dimension layer");
         }
     }

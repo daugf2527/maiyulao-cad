@@ -725,7 +725,13 @@ mod tests {
         assert!(report.is_clean(), "{report:?}");
 
         // Look-alikes of the system layers keep their reserved `*` flagged.
-        for name in ["*ADSK_CONSTRAINT", "*ADSK", " *ADSK_CONSTRAINTS"] {
+        for name in [
+            "*ADSK_CONSTRAINT",
+            "*ADSK",
+            " *ADSK_CONSTRAINTS",
+            "*ADSK_CONSTRAINTSX",
+            "*ADSK_CONSTRAINTS_",
+        ] {
             let mut doc = CadDocument::with_version(DxfVersion::AC1032);
             let mut layer = Layer::new(name);
             layer.handle = doc.allocate_handle();
