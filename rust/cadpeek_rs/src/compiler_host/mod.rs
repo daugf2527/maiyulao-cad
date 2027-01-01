@@ -126,7 +126,8 @@ const NATIVE_METHODS: &[&str] = &[
     "dts",
     "help",
     "sourceLine",
-    "traceEnabled",
+    "checkHatch",
+    "checkLineweight",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -308,8 +309,8 @@ struct CadCompilerHost {
     sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
     next_session_id: u64,
     checkpoints: CheckpointTracker,
-    /// The script line of the current native call, only in a traced run.
-    traced_line: Option<usize>,
+    /// Needed for diagnostics even when trace recording is disabled.
+    user_line: Option<usize>,
 }
 
 impl CadCompilerHost {
@@ -333,7 +334,7 @@ impl CadCompilerHost {
             sessions: HashMap::new(),
             next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
-            traced_line: None,
+            user_line: None,
         }
     }
 
@@ -623,8 +624,6 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            // Run-level, so the stdlib can decide line tracing on its first draw.
-            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "help" => {
@@ -634,7 +633,10 @@ impl CadCompilerHost {
                     COMPILER_DTS,
                 ))))
             }
-            "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
+            "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
+            "checkHatch" | "checkLineweight" => {
+                Self::check_drawing_argument(method, args).map_err(String::from)
+            }
             _ => match dispatch_geometry_kernel(method, args) {
                 Some(result) => result.map(HostReturn::Json).map_err(String::from),
                 None => Err(format!(
@@ -642,6 +644,16 @@ impl CadCompilerHost {
                 )),
             },
         }
+    }
+
+    fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw = args.first().ok_or_else(|| crate::CadError::invalid_args("missing drawing argument"))?;
+        if method == "checkHatch" {
+            crate::drawing::check_hatch_boundary(raw)?;
+        } else {
+            crate::drawing::check_lineweight(raw, args.get(1) == Some(&Value::Bool(true)))?;
+        }
+        Ok(HostReturn::Json(Value::Null))
     }
 
     fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
@@ -947,7 +959,7 @@ impl CadVmHost for CadCompilerHost {
     }
 
     fn at_user_line(&mut self, line: Option<usize>) {
-        self.traced_line = line.filter(|_| crate::cad_trace::is_enabled());
+        self.user_line = line;
     }
 
     fn call_module(
@@ -976,7 +988,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -1632,8 +1644,19 @@ pub(super) fn call_audit_in_process(
     opts: Option<&Map<String, Value>>,
 ) -> Result<Value, String> {
     let max_files = count_option(opts, "max_files")?;
+    let spec = match opts.and_then(|o| o.get("spec")) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => {
+            return Err(crate::CadError::invalid_args("audit: spec must be a boolean").into())
+        }
+    };
     let p = Path::new(path);
     if p.is_dir() || crate::project_audit::is_dst_path(p) {
+        if spec {
+            let err = crate::CadError::invalid_args("audit: spec requires a single drawing");
+            return Err(err.into());
+        }
         let has_bbox = opts.and_then(|o| o.get("bbox")).is_some_and(|v| !v.is_null());
         let has_norm = opts.and_then(|o| o.get("norm")).is_some_and(|v| !v.is_null());
         crate::project_audit::validate_project_audit_region(has_bbox, has_norm)
@@ -1667,11 +1690,18 @@ pub(super) fn call_audit_in_process(
         &layers,
         gap_tol,
     )?;
-    Ok(json!({
+    let body = json!({
         "ok": true,
         "audit": audit,
         "health": health,
-    }))
+    });
+    if !spec {
+        return Ok(body);
+    }
+    // Keep the typed error's own prefix so the host bridge classifies it the same way the CLI does.
+    let checked = crate::command_dispatch::with_drawing_spec(body, p, spec)?;
+    serde_json::to_value(checked)
+        .map_err(|e| crate::CadError::runtime(format!("serializing audit: {e}")).into())
 }
 
 pub(super) fn call_diff_in_process(
@@ -2926,6 +2956,64 @@ return { code: dec.code, lossy: dec.loss_report.lossy };
         assert_eq!(out["result"]["loss"]["lossy"], json!(true));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn mtext_line_spacing_range_ends_round_trip_and_one_step_beyond_is_counted() {
+        let dir = std::env::temp_dir().join(format!("cadpeek_mtext_spacing_ends_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..CompilerEvalOpts::default() };
+        let lo = cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MIN;
+        let hi = cad_kernel::mtext::MTEXT_LINE_SPACING_FACTOR_MAX;
+        // Decompile in memory, so one ulp beyond either end is held exactly (no DXF text rounding).
+        let mut doc = acadrust::CadDocument::new();
+        for (value, factor) in [("LO", lo), ("HI", hi), ("UNDER", lo.next_down()), ("OVER", hi.next_up())] {
+            let mut m = acadrust::entities::MText::new();
+            m.value = value.into();
+            m.height = 2.5;
+            m.rectangle_width = 30.0;
+            m.line_spacing_factor = factor;
+            doc.add_entity(acadrust::EntityType::MText(Box::new(m))).expect("add mtext");
+        }
+        let scene = crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+            .expect("scene");
+        let out = super::decompiler::decompile_document_with_opts(
+            &doc,
+            &scene,
+            "test",
+            super::decompiler::DecompileOpts::default(),
+        );
+        let code = out["code"].as_str().expect("decompiled code").to_owned();
+        let line = |v: &str| {
+            let needle = format!("\"{v}\"");
+            code.lines().find(|l| l.contains(&needle)).unwrap_or_else(|| panic!("no {v}: {code}")).to_owned()
+        };
+        // Both ends of the range are factors `d.mtext` takes, so they are written, not counted.
+        assert!(line("LO").contains("line_spacing: 0.25"), "{code}");
+        assert!(line("HI").contains("line_spacing: 4"), "{code}");
+        // One ulp beyond either end is a factor `d.mtext` refuses: left off and counted.
+        assert!(!line("UNDER").contains("line_spacing") && !line("OVER").contains("line_spacing"), "{code}");
+        assert_eq!(out["loss_report"]["skipped_by_type"]["MTEXT_LAYOUT"], json!(2), "{}", out["loss_report"]);
+
+        // The decompiled code replays: the writer takes both ends as given.
+        let replay = format!("{code}\nd.save(\"replay.dxf\");\nreturn true;\n");
+        eval_cad_script(&replay, &opts).unwrap_or_else(|e| panic!("replay failed: {e}\n{replay}"));
+        let path = dir.join("replay.dxf");
+        let again = acadrust::DxfReader::from_file(&path).expect("open dxf").read().expect("read dxf");
+        let factor = |value: &str| {
+            again
+                .entities()
+                .find_map(|e| match e {
+                    acadrust::EntityType::MText(m) if m.value.starts_with(value) => Some(m.line_spacing_factor),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no MTEXT {value}"))
+        };
+        assert_eq!((factor("LO"), factor("HI")), (lo, hi));
+        assert_eq!((factor("UNDER"), factor("OVER")), (1.0, 1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn decompiler_counts_layer_linetypes_it_cannot_rebuild() {
         let mut doc = acadrust::CadDocument::new();
@@ -3839,6 +3927,7 @@ return dec;
         let script = r#"
 const d = new cad.Drawing({ units: "mm" });
 d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", { height: 3, width: 40 });
+d.multileader([[0, 0]], [60, 30], "Line 1\nLine 2 {x} C:\\tmp", { height: 3 });
 d.save("mtext.dxf");
 const doc = cad.open("mtext.dxf", { layout: "Model", auto_rotate: false });
 const dec = doc.decompile();
@@ -3848,6 +3937,10 @@ return dec.code;
         let out = eval_cad_script(script, &opts).unwrap_or_else(|e| panic!("eval failed: {e}"));
         let code = out["result"].as_str().expect("decompiled code").to_owned();
         assert!(code.contains(r#"d.mtext(10, 30, "Line 1\nLine 2 {x} C:\\tmp", "#), "MTEXT must come back as written: {code}");
+        assert!(
+            code.contains(r#"d.multileader([[0, 0]], [60, 30], "Line 1\nLine 2 {x} C:\\tmp", "#),
+            "MULTILEADER must come back as written, like MTEXT (#1338): {code}"
+        );
         let replay = format!(
             "{code}\nd.save(\"replay.dxf\");\nconst doc = cad.open(\"replay.dxf\", {{ layout: \"Model\", auto_rotate: false }});\nconst dec = doc.decompile();\ndoc.close();\nreturn dec.code;\n"
         );
@@ -4794,14 +4887,75 @@ d.save("nested_replay.dwg");
 const rd = cad.open("nested_replay.dwg", {{ layout: "Model", auto_rotate: false }});
 const ins = rd.inserts();
 const parentIns = ins.find(i => i.block === "PARENT");
+const childKept = rd.decompile().code.includes('b.insert("CHILD"');
 rd.close();
-return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
+return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null, childKept }};"#
             ),
             &opts,
         )
         .unwrap_or_else(|e| panic!("nested replay failed: {e}\nCODE:\n{ncode}"));
-        assert_eq!(nested_rep["result"]["count"], json!(2), "{nested_rep}");
+        // `inserts()` lists the top-level PARENT only; the CHILD nested in its definition
+        // survives the round trip inside the block, not as a reference of the layout (#1334).
+        assert_eq!(nested_rep["result"]["count"], json!(1), "{nested_rep}");
+        assert_eq!(nested_rep["result"]["childKept"], json!(true), "{nested_rep}");
         assert_eq!(nested_rep["result"]["attrs"]["TAG1"], json!("HELLO"), "{nested_rep}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn js_inserts_keep_every_value_of_a_repeated_attrib_tag() {
+        // #1360: `attrs` keeps the first ATTRIB of a repeated tag, `attrib_entries` keeps them all.
+        let dir = std::env::temp_dir().join(format!("cadpeek_dup_attrib_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut doc = acadrust::CadDocument::new();
+        let mut blk = acadrust::tables::BlockRecord::new("REVTB".to_owned());
+        blk.handle = doc.allocate_handle();
+        let blk_h = blk.handle;
+        doc.block_records.add(blk).expect("add block");
+        let mut ln = acadrust::entities::Line::from_coords(0.0, 0.0, 0.0, 10.0, 0.0, 0.0);
+        ln.common.owner_handle = blk_h;
+        doc.add_entity(acadrust::EntityType::Line(ln)).expect("add block line");
+        let rows = [("NAME", "ALICE"), ("NAME", "BOB"), ("REV", "A"), ("DATE", "2026-12-31")];
+        for (block, attribs) in [("REVTB", &rows[..]), ("REVTB", &rows[2..])] {
+            let mut ins = acadrust::entities::Insert::new(block, acadrust::Vector3::new(0.0, 0.0, 0.0));
+            for (i, &(tag, value)) in attribs.iter().enumerate() {
+                let mut att = acadrust::entities::AttributeEntity::default();
+                att.common.handle = doc.allocate_handle();
+                att.tag = tag.to_owned();
+                att.value = value.to_owned();
+                att.insertion_point = acadrust::Vector3::new(0.0, i as f64, 0.0);
+                att.height = 1.0;
+                ins.attributes.push(att);
+            }
+            doc.add_entity(acadrust::EntityType::Insert(ins)).expect("add insert");
+        }
+        acadrust::DwgWriter::write_to_file(&dir.join("dup_attrib.dwg"), &doc).expect("write dwg");
+        let opts = CompilerEvalOpts { workspace: Some(dir.clone()), ..Default::default() };
+        let out = eval_cad_script(
+            r#"
+const od = cad.open("dup_attrib.dwg", { layout: "Model", auto_rotate: false });
+const ins = od.inserts();
+od.close();
+return ins.map(i => ({ attrs: i.attrs, entries: i.attrib_entries || null }));
+"#,
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("inserts failed: {e}"));
+        let rows_out = out["result"].as_array().expect("rows");
+        assert_eq!(rows_out.len(), 2, "{out}");
+        let dup = rows_out.iter().find(|r| r["attrs"].get("NAME").is_some()).expect("dup row");
+        assert_eq!(dup["attrs"], json!({"NAME": "ALICE", "REV": "A", "DATE": "2026-12-31"}), "{out}");
+        let values: Vec<_> = dup["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing attrib_entries: {out}"))
+            .iter()
+            .map(|e| (e["tag"].as_str().unwrap(), e["value"].as_str().unwrap()))
+            .collect();
+        assert_eq!(values, rows);
+        let plain = rows_out.iter().find(|r| r["attrs"].get("NAME").is_none()).expect("plain row");
+        assert_eq!(plain["entries"], Value::Null, "{out}");
+        assert_eq!(plain["attrs"], json!({"REV": "A", "DATE": "2026-12-31"}));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4824,6 +4978,10 @@ return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
                 ])
                 .build();
             ml.context.leader_roots[0].connection_point = acadrust::Vector3::new(100.0, 50.0, 0.0);
+            // As AutoCAD stores a leader with more than one line: at the middle of the first.
+            let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+            (ml.text_left_attachment, ml.text_right_attachment) = (top, top);
+            (ml.context.text_left_attachment, ml.context.text_right_attachment) = (top, top);
             doc.add_entity(acadrust::EntityType::MultiLeader(Box::new(ml)))
                 .expect("add multileader");
 
@@ -4863,17 +5021,37 @@ return d;
         )
         .unwrap_or_else(|e| panic!("decompile failed: {e}"));
         let code = dec["result"]["code"].as_str().expect("code");
-        assert!(code.contains("MULTILEADER TEST 123"), "{code}");
+        // The `\P` line breaks come back as lines, not as spaces (#1338).
+        assert!(code.contains(r#""MULTILEADER\nTEST\n123""#), "{code}");
+        assert!(!code.contains("MULTILEADER TEST 123"), "{code}");
         assert_eq!(dec["result"]["loss_report"]["lossy"], json!(false), "{}", dec["result"]);
         let rep = eval_cad_script(
             &format!(
                 r#"{code}
-return d.save("mleader_spline_replay.dwg");"#
+return d.save("mleader_spline_replay.dxf");"#
             ),
             &opts,
         )
         .unwrap_or_else(|e| panic!("replay failed: {e}\nCODE:\n{code}"));
         assert_eq!(rep["result"]["ok"], json!(true), "{rep}");
+        let replayed = acadrust::DxfReader::from_file(dir.join("mleader_spline_replay.dxf"))
+            .expect("open replay")
+            .read()
+            .expect("read replay");
+        let texts: Vec<_> = replayed
+            .entities()
+            .filter_map(|e| match e {
+                acadrust::EntityType::MultiLeader(ml) => Some((
+                    ml.context.text_string.clone(),
+                    [ml.text_left_attachment, ml.text_right_attachment],
+                    [ml.context.text_left_attachment, ml.context.text_right_attachment],
+                )),
+                _ => None,
+            })
+            .collect();
+        // The replay keeps the lines and where the leader lines meet them, so "not lossy" holds.
+        let top = acadrust::entities::multileader::TextAttachmentType::MiddleOfTopLine;
+        assert_eq!(texts, vec![(r"MULTILEADER\PTEST\P123".to_owned(), [top, top], [top, top])]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
