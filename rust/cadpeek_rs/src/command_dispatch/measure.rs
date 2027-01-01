@@ -259,7 +259,10 @@ impl<'a> MeasureRequest<'a> {
             )?;
             // Preserve the compatibility wrapper's JSON map order on the CLI.
             let value = serde_json::to_value(&result).map_err(|e| CadError::runtime(e.to_string()))?;
-            let (a, b) = finish(&result.active_layout, Some(&result.units.name), mode == "lengths", false)?;
+            // Block enrichments ride only on the projection that counts blocks; `lengths` and
+            // `layer-areas` count none, so they carry no variants or duplicate count either.
+            let skip = !crate::measure_search::only_counts_blocks(mode);
+            let (a, b) = finish(&result.active_layout, Some(&result.units.name), skip, false)?;
             let doc_id = id();
             return output.write(
                 "measure_only result",

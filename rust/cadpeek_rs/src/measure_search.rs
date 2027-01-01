@@ -216,8 +216,8 @@ pub struct MeasureInsertScope<'a> {
 }
 
 /// Host-document INSERT handles, one per placement the response counts (`by_block` for
-/// stats/loops/`--only`, the instance rows for `--instances`). External-reference placements
-/// live in another drawing and are left out.
+/// stats/loops/`--only blocks`, the instance rows for `--instances`). External-reference
+/// placements live in another drawing and are left out.
 pub fn measure_insert_handles(
     path: &str,
     scope: &MeasureInsertScope<'_>,
@@ -371,7 +371,7 @@ fn collect_quantities<'a>(
         }
     }
 
-    let count_blocks = !matches!(only, Some("lengths" | "layer-areas"));
+    let count_blocks = only.is_none_or(only_counts_blocks);
     let instances = counted_block_instances(scene, effective_layout, layer_set, norm_region);
     for bi in instances.filter(|_| count_blocks) {
         total_inserts += 1;
@@ -481,6 +481,13 @@ fn resolve_length_units(
         None => baseline,
     };
     (to_m, source, reason, conflict)
+}
+
+/// Whether a narrow `measure --only` projection counts block placements (`total_inserts` /
+/// `by_block`). Only those responses carry the block enrichments (`dynamic_bom_variants`,
+/// `overlapping_block_duplicates_count`) that describe the placements they count.
+pub(crate) fn only_counts_blocks(only: &str) -> bool {
+    only == "blocks"
 }
 
 /// Strongly-typed narrow measurement projection.

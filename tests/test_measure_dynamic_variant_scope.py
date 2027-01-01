@@ -69,6 +69,18 @@ def test_bbox_scopes_variants_to_the_framed_window(window_bbox, only):
     assert variant_totals(res) == dynamic_by_block(res) == {"Window - Imperial": 1}
 
 
+@pytest.mark.parametrize("only", ["lengths", "layer-areas"])
+def test_projections_without_block_counts_carry_no_block_enrichments(window_bbox, only):
+    """Variants and the duplicate count describe counted placements; a projection that counts
+    none (no `by_block` / `total_inserts`) must not carry them, framed or not."""
+    for extra in ((), ("--bbox", window_bbox)):
+        res = run("measure", ARCH, "--layout", "Model", "--only", only, *extra)
+        assert res["only"] == only
+        for key in ("by_block", "total_inserts", "dynamic_bom_variants",
+                    "overlapping_block_duplicates_count"):
+            assert key not in res, (only, extra, key)
+
+
 def test_instances_page_and_variants_share_one_region(window_bbox):
     res = run("measure", ARCH, "--bbox", window_bbox, "--instances")
     assert res["total"] == 1

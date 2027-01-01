@@ -307,7 +307,7 @@ pub struct MeasureNativeEnrichments {
 
 /// Build strongly-typed native enrichments for `measure` (automatically scoping smart block
 /// duplicate detection to `region_bbox` when supplied, and skipping block-specific fields for
-/// `measure --only lengths`).
+/// `measure --only lengths` / `--only layer-areas`, which count no blocks).
 ///
 /// `counted_inserts` are the host INSERT placements the response itself counted (its
 /// `by_block`/`instances` scope: layout, layers, region, nesting). Variants are grouped over
