@@ -844,6 +844,16 @@ fn make_room_for_text_recovery(
     true
 }
 
+/// Layout name a `layouts_inspected` entry was inspected under, read the same way
+/// `recovery_args_for` reads it (`raw_layout`, then `active_layout`).
+fn inspected_entry_layout(entry: &Map<String, Value>) -> Option<String> {
+    ["raw_layout", "active_layout"]
+        .iter()
+        .filter_map(|k| entry.get(*k).and_then(Value::as_str))
+        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+        .map(str::to_owned)
+}
+
 /// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
 /// (`layouts_inspected` + top-level document enrichments such as `custom_object_enablers`,
 /// `underlays_and_gis`, `layer_states`, `evaluated_fields`, `dynamic_blocks`, `upstream_metadata`)
@@ -896,8 +906,21 @@ pub fn apply_multi_layout_token_budget_with_contexts(
         let per = (budget_tokens / n).max(64);
         for (i, item) in arr.iter_mut().enumerate() {
             if let Some(m) = item.as_object_mut() {
-                let item_ctx = per_layout.get(i).copied().unwrap_or(root_ctx);
-                apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                if let Some(&item_ctx) = per_layout.get(i) {
+                    apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                } else {
+                    // Callers without per-layout metadata (`apply_multi_layout_token_budget_map`,
+                    // `apply_token_budget(.., true)`): each entry is still one layout inspected
+                    // by name, so scope its hints to that layout rather than letting replay land
+                    // on whichever layout auto selection picks.
+                    let own = inspected_entry_layout(m);
+                    let item_ctx = InspectRecoveryContext {
+                        raw_layout: own.as_deref(),
+                        layout_selection_reason: own.as_ref().map(|_| "explicit_arg"),
+                        ..root_ctx
+                    };
+                    apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                }
             }
         }
     }
@@ -1171,6 +1194,54 @@ mod tests {
         );
         assert!(val.get("custom_object_enablers").is_none());
         assert_eq!(val["layout_count"], 2);
+    }
+
+    #[test]
+    fn multi_layout_budget_without_per_layout_context_scopes_table_hints_to_each_layout() {
+        // Legacy callers (`apply_multi_layout_token_budget_map`, `apply_token_budget(.., true)`)
+        // pass no per-layout contexts, and `--fields` may have stripped
+        // `layout_selection_reason`. Each entry was still inspected by name, so its table hint
+        // must carry that layout instead of replaying on the auto-selected one.
+        let make_layout = |name: &str, raw_key: &str, spaces: [Value; 2]| {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    json!({
+                        "source": "acad_table",
+                        "space": spaces[i % 2].clone(),
+                        "rows": [format!("{name}_ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut entry = json!({ "native_tables": tables });
+            entry[raw_key] = json!(name);
+            entry
+        };
+        let mut val = json!({
+            "multi_layout": true,
+            "active_layout": "all",
+            "layout_count": 2,
+            "layouts_inspected": [
+                make_layout("PaperA", "active_layout", [Value::Null, json!("PaperA:VP2")]),
+                make_layout("Model", "raw_layout", [Value::Null, json!("PaperB")]),
+            ],
+        });
+        apply_multi_layout_token_budget_map(val.as_object_mut().unwrap(), 300, "a.dxf");
+        for (i, name) in ["PaperA", "Model"].into_iter().enumerate() {
+            let hint = val["layouts_inspected"][i]["retrieval_hints"]["native_tables"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing {name} hint: {val}"));
+            assert!(hint.contains(&format!("--layout \"{name}\"")), "{hint}");
+            assert!(hint.contains("--type ACAD_TABLE_CELL "), "{hint}");
+            assert!(!hint.contains("--layout all"), "{hint}");
+        }
+        // Unnamed entries keep the old auto behaviour rather than inventing a layout.
+        let mut entry = Map::new();
+        entry.insert("active_layout".into(), json!("all"));
+        assert_eq!(inspected_entry_layout(&entry), None);
+        entry.insert("raw_layout".into(), json!(""));
+        assert_eq!(inspected_entry_layout(&entry), None);
+        entry.insert("raw_layout".into(), json!("Sheet 1"));
+        assert_eq!(inspected_entry_layout(&entry).as_deref(), Some("Sheet 1"));
     }
 
     #[test]

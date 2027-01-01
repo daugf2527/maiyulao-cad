@@ -258,6 +258,9 @@ return d.save("seed.dxf").ok;
         "PaperA",
     ]);
     assert_eq!(paper["total"], 4);
+    // Padded type names select direct cells too (the type filter trims).
+    let padded = run(&["query", "--type", " acad_table_cell_direct ", "--layout", "PaperA"]);
+    assert_eq!(padded["total"], 4);
 }
 
 #[test]

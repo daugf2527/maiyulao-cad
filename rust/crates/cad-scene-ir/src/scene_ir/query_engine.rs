@@ -373,7 +373,7 @@ pub fn entity_page<'a, Row>(
     } = *filter;
     let PageCursor { offset, limit } = cursor;
     let layer_set: HashSet<String> = layers.iter().map(|s| s.to_ascii_lowercase()).collect();
-    let etype_set: HashSet<String> = etypes.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let etype_set: HashSet<String> = etypes.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
     let direct_cells = etype_set.contains("acad_table_cell_direct");
     let blk_filter = block_name.map(|s| s.to_ascii_lowercase());
     let compiled_re = match text_filter {
