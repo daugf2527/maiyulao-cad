@@ -89,21 +89,6 @@ pub fn model_unit_mm(pack: Option<&RulePack>, insunits: i16) -> Option<f64> {
         .or_else(|| cad_plugin_api::rule_pack::insertion_unit(insunits).map(|(_, _, m)| m * 1000.0))
 }
 
-/// Resolve an explicit unit override from a [`ProjectContext`] into millimeters per CAD unit.
-pub fn context_unit_to_mm(ctx: &ProjectContext) -> Option<f64> {
-    ctx.base_unit
-        .as_deref()
-        .and_then(|u| match u.trim().to_ascii_lowercase().as_str() {
-            "mm" | "millimeter" | "millimeters" => Some(1.0),
-            "cm" | "centimeter" | "centimeters" => Some(10.0),
-            "dm" | "decimeter" | "decimeters" => Some(100.0),
-            "m" | "meter" | "meters" => Some(1000.0),
-            "in" | "inch" | "inches" => Some(25.4),
-            "ft" | "foot" | "feet" => Some(304.8),
-            _ => None,
-        })
-}
-
 /// Evaluate `[semantic_layers]` rules against an entity's raw layer + visual style
 /// without TLS access or heap allocation on the hot path.
 #[inline]
@@ -396,6 +381,14 @@ pub struct MeasureUnits {
     /// Metres per given unit; `None` for no unit or `auto`.
     pub to_m: Option<f64>,
     pub scale: Option<f64>,
+    /// `scale` was saved in the drawing context together with its unit, so it is
+    /// part of that prior rather than a scale the caller gave.
+    pub scale_from_context: bool,
+    /// Metres per unit saved in the drawing context (`base_unit`), read only when the
+    /// caller gave no unit of its own. It is parsed like `--unit`, exactly as `measure`
+    /// and `--only` read the same saved unit, so every takeoff accepts and rejects the
+    /// same spellings.
+    pub context_to_m: Option<f64>,
 }
 
 impl MeasureUnits {
@@ -403,7 +396,37 @@ impl MeasureUnits {
         Ok(Self {
             to_m: cad_kernel::format_units::parse_explicit_unit_to_meters(unit)?,
             scale: validate_scale_typed(scale)?,
+            scale_from_context: false,
+            context_to_m: None,
         })
+    }
+
+    /// The caller's own unit and scale; without a unit, the unit saved in `ctx` is the
+    /// prior, and without a scale, the saved scale applies and is marked as coming from
+    /// the context (both as [`resolve_measure_priors`] does). A saved unit `--unit` would
+    /// reject fails here, like an invalid saved scale, instead of being ignored.
+    pub fn with_context(
+        unit: Option<&str>,
+        scale: Option<f64>,
+        ctx: &ProjectContext,
+    ) -> Result<Self, CadError> {
+        let mut units = Self::new(unit, scale)?;
+        if units.to_m.is_none() {
+            units.context_to_m =
+                cad_kernel::format_units::parse_explicit_unit_to_meters(ctx.base_unit.as_deref())?;
+        }
+        if units.scale.is_none() {
+            units.scale = validate_scale_typed(ctx.scale)?;
+            units.scale_from_context = units.scale.is_some();
+        }
+        Ok(units)
+    }
+
+    /// What a caller that gives no unit or scale of its own uses (`audit --domain aec`,
+    /// the RulePack room API): the scale saved in `pack`'s context, marked as part of its
+    /// saved unit, exactly as `measure --rooms` / `--symbols` resolve it without flags.
+    pub fn from_saved(pack: Option<&RulePack>) -> Result<Self, CadError> {
+        pack.map_or(Ok(Self::default()), |p| Self::with_context(None, None, &p.context))
     }
 }
 
@@ -506,5 +529,80 @@ mod tests {
         assert_eq!(model_unit_mm(Some(&pack), 0), Some(1000.0));
         assert_eq!(model_unit_mm(None, 0), None);
         assert_eq!(model_unit_mm(None, 4), Some(1.0));
+    }
+
+    #[test]
+    fn measure_units_mark_only_a_saved_scale_as_context() {
+        let pack = RulePack::from_json_str(r#"{"base_unit":"mm","scale":100.0}"#).expect("parse pack");
+        let saved = MeasureUnits::with_context(None, None, &pack.context).unwrap();
+        assert_eq!((saved.to_m, saved.scale, saved.scale_from_context), (None, Some(100.0), true));
+        assert_eq!(saved.context_to_m, Some(0.001));
+        // A caller's scale wins and is never treated as part of the saved prior.
+        let given = MeasureUnits::with_context(Some("m"), Some(100.0), &pack.context).unwrap();
+        assert_eq!((given.to_m, given.scale, given.scale_from_context), (Some(1.0), Some(100.0), false));
+        assert_eq!(given.context_to_m, None);
+        let none = MeasureUnits::with_context(None, None, &ProjectContext::default()).unwrap();
+        assert_eq!(none, MeasureUnits::default());
+        assert!(MeasureUnits::with_context(None, Some(0.0), &pack.context).is_err());
+    }
+
+    #[test]
+    fn saved_units_without_caller_flags_match_measure() {
+        let pack = RulePack::from_json_str(r#"{"base_unit":"mm","scale":10.0}"#).expect("parse pack");
+        let saved = MeasureUnits::from_saved(Some(&pack)).unwrap();
+        assert_eq!(saved, MeasureUnits::with_context(None, None, &pack.context).unwrap());
+        assert_eq!((saved.to_m, saved.scale, saved.scale_from_context), (None, Some(10.0), true));
+        assert_eq!(MeasureUnits::from_saved(None).unwrap(), MeasureUnits::default());
+        let unit_only = RulePack::from_json_str(r#"{"base_unit":"mm"}"#).expect("parse pack");
+        assert_eq!(
+            MeasureUnits::from_saved(Some(&unit_only)).unwrap(),
+            MeasureUnits { context_to_m: Some(0.001), ..MeasureUnits::default() }
+        );
+        for bad in [0.0, -0.0, -2.0, f64::NAN, f64::INFINITY] {
+            let mut p = pack.clone();
+            p.context.scale = Some(bad);
+            assert!(MeasureUnits::from_saved(Some(&p)).is_err(), "scale={bad}");
+        }
+    }
+
+    /// Rooms and symbols read a saved unit with the same parser as `measure`, `--only`
+    /// and the saved-unit check, so a spelling one takeoff accepts no other ignores.
+    #[test]
+    fn saved_unit_is_parsed_like_an_explicit_unit() {
+        let with_unit = |u: &str| ProjectContext { base_unit: Some(u.into()), ..Default::default() };
+        for (raw, want) in [
+            ("mm", 0.001),
+            ("millimetre", 0.001),
+            ("\u{6beb}\u{7c73}", 0.001),
+            ("CM", 0.01),
+            ("\u{5398}\u{7c73}", 0.01),
+            ("metres", 1.0),
+            ("\u{7c73}", 1.0),
+            (" inch ", 0.0254),
+            ("\u{82f1}\u{5bf8}", 0.0254),
+            ("feet", 0.3048),
+            ("\u{82f1}\u{5c3a}", 0.3048),
+        ] {
+            let got = MeasureUnits::with_context(None, None, &with_unit(raw)).unwrap();
+            assert_eq!(got.context_to_m, Some(want), "{raw:?}");
+            assert_eq!(
+                got.context_to_m,
+                cad_kernel::format_units::parse_explicit_unit_to_meters(Some(raw)).unwrap(),
+                "{raw:?}"
+            );
+        }
+        // `auto` and an empty unit leave the decision to the drawing.
+        for raw in ["auto", "", "  "] {
+            assert_eq!(MeasureUnits::with_context(None, None, &with_unit(raw)).unwrap().context_to_m, None);
+        }
+        // `--unit` rejects these, so `measure` fails on them; rooms and symbols no longer
+        // quietly drop (or, for `dm`, apply) a saved unit the other takeoffs refuse.
+        for raw in ["dm", "km", "furlong"] {
+            assert!(MeasureUnits::with_context(None, None, &with_unit(raw)).is_err(), "{raw:?}");
+            assert!(MeasureUnits::with_context(Some("auto"), None, &with_unit(raw)).is_err(), "{raw:?}");
+            // The caller's own unit goes first; the saved one is then never read.
+            let given = MeasureUnits::with_context(Some("mm"), None, &with_unit(raw)).unwrap();
+            assert_eq!((given.to_m, given.context_to_m), (Some(0.001), None), "{raw:?}");
+        }
     }
 }

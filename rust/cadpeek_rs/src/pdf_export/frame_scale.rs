@@ -1,7 +1,7 @@
 //! A printed 1:N describes the original sheet, before fitting a crop to PDF.
 use super::{ModelUnits, PdfViewport, PreparedLayout, RichPrimitive, RichSceneIR};
 use crate::frame_viewports::FrameView;
-use crate::scale_consensus::{resolve_pdf_paper_scale, PdfScaleText};
+use crate::scale_consensus::{resolve_pdf_paper_scale_on_sheet, PdfScaleText};
 use acadrust::CadDocument;
 
 #[cfg(test)]
@@ -22,12 +22,28 @@ pub(super) enum FrameScale {
     Ambiguous,
 }
 
+/// Frame bounds for viewport clipping alongside optional original sheet bounds (absent for
+/// user `--bbox` crops, even when a crop happens to match an ISO A paper size).
+pub(super) struct FrameRegion {
+    pub bounds: [f64; 4],
+    pub sheet_frame: Option<[f64; 4]>,
+}
+
+struct UnitlessWitnessCtx<'a> {
+    doc: &'a CadDocument,
+    layout: &'a PreparedLayout<'a>,
+    page: PdfViewport,
+    sheet_frame: Option<[f64; 4]>,
+    ir: &'a RichSceneIR,
+    ratio: f64,
+}
+
 pub(super) fn resolve(
     doc: &CadDocument,
     model_units: &ModelUnits<'_>,
     layout: &PreparedLayout<'_>,
     page: PdfViewport,
-    frame: [f64; 4],
+    region: FrameRegion,
     ir: &RichSceneIR,
 ) -> FrameScale {
     let rotation = if page.do_rot {
@@ -38,7 +54,7 @@ pub(super) fn resolve(
     let mut views = Vec::new();
     for &vp in &layout.ps_viewports {
         let view = FrameView::new(doc, vp, rotation);
-        let Some(bounds) = view.clipped_bounds(frame) else {
+        let Some(bounds) = view.clipped_bounds(region.bounds) else {
             continue;
         };
         if !view.planar() {
@@ -55,9 +71,17 @@ pub(super) fn resolve(
     {
         return mixed_measures(model_units.mm(), page, views);
     }
+    let witness_ctx = UnitlessWitnessCtx {
+        doc,
+        layout,
+        page,
+        sheet_frame: region.sheet_frame,
+        ir,
+        ratio,
+    };
     let mm_per_unit = model_units
         .mm()
-        .or_else(|| unitless_witness(doc, layout, page, ir, ratio));
+        .or_else(|| unitless_witness(&witness_ctx));
     let Some(mm) = mm_per_unit else {
         return FrameScale::Ambiguous;
     };
@@ -97,18 +121,19 @@ fn mixed_measures(model_mm: Option<f64>, page: PdfViewport, views: Vec<([f64; 4]
 
 /// For unitless files require independent, agreeing paper text and viewport scale.
 /// Neither a viewport ratio nor a metric drawing convention establishes millimetres.
-fn unitless_witness(
-    doc: &CadDocument,
-    layout: &PreparedLayout<'_>,
-    page: PdfViewport,
-    ir: &RichSceneIR,
-    ratio: f64,
-) -> Option<f64> {
-    if doc.header.insertion_units != 0 {
+///
+/// Sheet-bound alternatives (`SCALE 1:100 @ A1 / 1:200 @ A3`) pick their ratio by the original
+/// unrotated sheet frame in paper millimetres: the PDF page is fitted (A3 whatever the sheet)
+/// and the layout's paper is the plot media, which an A1 sheet plotted half-size onto A3 does not
+/// share with its paper space. User `--bbox` crops pass `sheet_frame: None`, and rotated frames
+/// omit `sheet_mm`, so neither can accidentally masquerade as an ISO sheet.
+fn unitless_witness(ctx: &UnitlessWitnessCtx<'_>) -> Option<f64> {
+    if ctx.doc.header.insertion_units != 0 {
         return None;
     }
-    let mm = crate::scene_ir::resolve_space_units(doc, &layout.raw_layout).to_mm?;
-    let texts: Vec<_> = ir
+    let mm = crate::scene_ir::resolve_space_units(ctx.doc, &ctx.layout.raw_layout).to_mm?;
+    let texts: Vec<_> = ctx
+        .ir
         .primitives
         .iter()
         .filter_map(|p| {
@@ -119,9 +144,9 @@ fn unitless_witness(
                 return None;
             }
             let [x, y] = t.anchor_world;
-            let (px, py) = page.world_to_pt_f64(x, y);
-            if !(0.0..=f64::from(page.width_pt)).contains(&px)
-                || !(0.0..=f64::from(page.height_pt)).contains(&py)
+            let (px, py) = ctx.page.world_to_pt_f64(x, y);
+            if !(0.0..=f64::from(ctx.page.width_pt)).contains(&px)
+                || !(0.0..=f64::from(ctx.page.height_pt)).contains(&py)
             {
                 return None;
             }
@@ -133,10 +158,17 @@ fn unitless_witness(
             })
         })
         .collect();
-    let witness = resolve_pdf_paper_scale(&texts);
-    crate::cad_trace!("pdf.frame_scale", "paper_mm" => mm, "viewport_ratio" => ratio,
+    let sheet_mm = if ctx.page.do_rot {
+        None
+    } else {
+        ctx.sheet_frame
+            .map(|f| ((f[2] - f[0]).abs() * mm, (f[3] - f[1]).abs() * mm))
+    };
+    let witness = resolve_pdf_paper_scale_on_sheet(&texts, sheet_mm);
+    crate::cad_trace!("pdf.frame_scale", "paper_mm" => mm, "viewport_ratio" => ctx.ratio,
+        "sheet_w_mm" => sheet_mm.map(|s| s.0), "sheet_h_mm" => sheet_mm.map(|s| s.1),
         "witness" => witness.source, "printed_ratio" => witness.ratio);
     (witness.source == "printed_scale"
-        && crate::pdf_ingest::viewport_scales_agree(witness.ratio?, ratio))
+        && crate::pdf_ingest::viewport_scales_agree(witness.ratio?, ctx.ratio))
     .then_some(mm)
 }

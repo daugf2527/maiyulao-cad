@@ -173,6 +173,10 @@ fn is_zero_usize(v: &usize) -> bool {
 pub struct VirtualRoomsReport {
     pub unit_to_mm: f64,
     pub unit_inferred: bool,
+    /// Scale source from `scale_consensus` (or `"insunits"` / `"inferred"`), kept off the wire
+    /// so `measure --rooms` can exclude `explicit_override` from `base_unit` elicitation.
+    #[serde(skip)]
+    pub scale_source: String,
     pub area_m2_unavailable_reason: Option<&'static str>,
     pub wall_pairs_detected: usize,
     pub virtual_bridges_inserted: usize,
@@ -679,6 +683,35 @@ fn island_outside_net_room(
     })
 }
 
+/// Only a child that already removes the *whole* island can own it. A column may
+/// cross the child's wall even when its interior point is well inside that child.
+fn covered_by_child(
+    children: &[&[[f64; 2]]],
+    ring: &[[f64; 2]],
+    sample: [f64; 2],
+    bounds: [f64; 4],
+) -> bool {
+    use geo::Contains;
+    children.iter().any(|&child| {
+        if !point_in_poly(sample, child) {
+            return false;
+        }
+        if !crate::scene_ir::polygon_edges_intersect_bbox(child, bounds) {
+            return true;
+        }
+        // Most crossings protrude past the child's box. For a concave child, or a
+        // column flush with the wall, check the ring including the intervening edges.
+        let [x0, y0, x1, y1] = poly_bbox(child);
+        if bounds[0] < x0 || bounds[1] < y0 || bounds[2] > x1 || bounds[3] > y1 {
+            return false;
+        }
+        let polygon = |pts: &[[f64; 2]]| geo::Polygon::new(
+            geo::LineString::from_iter(pts.iter().copied()), vec![],
+        );
+        polygon(child).contains(&polygon(ring))
+    })
+}
+
 /// Decide whether a column/shaft island that crosses room ring `face` (embedded in, straddling,
 /// or at the corner of a wall) is an interior obstacle of this room.
 ///
@@ -712,7 +745,7 @@ fn island_obstructs_room(
     let obstructs = child_polys.is_empty()
         || !inside.shapes.iter().all(|sh| {
             let pc = poly_interior_point(&sh[0]);
-            child_polys.iter().any(|cp| point_in_poly(pc, cp))
+            covered_by_child(child_polys, &sh[0], pc, poly_bbox(&sh[0]))
         });
     obstructs.then_some(inside.net_area)
 }
@@ -950,16 +983,19 @@ fn estimate_geometric_unit_to_mm(scene: &NormalizedScene, note_to_m: Option<f64>
 }
 
 /// Resolve authoritative room-takeoff scale via the single L2 scale consensus resolver
-/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred)`.
-/// A unit in `units` goes before the one in the drawing context; its scale is part of `unit_to_mm`.
+/// (`crate::scale_consensus::resolve_m_per_cad_with_scene_evidence`), returning `(unit_to_mm, unit_inferred, scale_source, context_conflict)`.
+/// A unit in `units` goes before the one saved in the drawing context (`units.context_to_m`,
+/// parsed like `--unit` when `units` was built); its scale is part of `unit_to_mm`.
+///
+/// The saved-unit check compares against the same whole-scene resolution this function
+/// applies: room extraction calibrates on the whole scene and windows rooms afterwards, so a
+/// region never changes which calibration the saved unit is measured against here.
 fn resolve_scene_unit_to_mm(
     scene: &NormalizedScene,
     pack: Option<&cad_plugin_api::RulePack>,
     units: MeasureUnits,
-) -> (f64, bool) {
-    let context_to_m = pack
-        .and_then(|p| crate::rule_pack_ctx::context_unit_to_mm(&p.context))
-        .map(|mm| mm / 1000.0);
+) -> (f64, bool, String, bool) {
+    let context_to_m = units.context_to_m;
     let raw_unit_mismatch = crate::detect_unit_mismatch_from_texts(
         scene.units.insunits_code,
         scene.unit_note_texts(false),
@@ -972,10 +1008,15 @@ fn resolve_scene_unit_to_mm(
     let scene_evidence =
         scene.host_scale_evidence(None, false)
             .with_rule_pack(pack);
-    let (resolved_to_m, _cal, _source, reason, emit_conflict) =
-        crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
-            units.to_m.or(context_to_m),
-            units.scale,
+    let (resolved, applied_scale, context_conflict) = crate::scene_ir::resolve_with_unit_context(
+        units.to_m,
+        context_to_m,
+        units.scale,
+        units.scale_from_context,
+        scene.is_model_space,
+        |unit, scale| crate::scale_consensus::resolve_m_per_cad_with_scene_evidence(
+            unit,
+            scale,
             scene.units.insunits_code,
             scene.units.to_meters,
             raw_unit_mismatch.as_ref(),
@@ -983,9 +1024,11 @@ fn resolve_scene_unit_to_mm(
             &local_dim_samples,
             scene.pdf_scale_provenance.as_ref(),
             &scene_evidence,
-        );
+        ),
+    );
+    let (resolved_to_m, _, source, reason, emit_conflict) = resolved;
     if let Some(m) = resolved_to_m.filter(|v| v.is_finite() && *v > 0.0) {
-        return (m * 1000.0 * units.scale.unwrap_or(1.0), false);
+        return (m * 1000.0 * applied_scale.unwrap_or(1.0), false, source, context_conflict);
     }
     // Synthetic / dimension-free drawings with an explicit non-zero `$INSUNITS` header and
     // zero unit-note conflicts remain calibrated via `$INSUNITS` (while drawings with conflicting
@@ -1000,11 +1043,11 @@ fn resolve_scene_unit_to_mm(
         if let Some(hm) = scene.units.to_meters.filter(|v| v.is_finite() && *v > 0.0) {
             let note_conflicts = note_to_m.is_some_and(|nm| (nm - hm).abs() / hm > 0.02);
             if !note_conflicts {
-                return (hm * 1000.0, false);
+                return (hm * 1000.0, false, "insunits".to_string(), context_conflict);
             }
         }
     }
-    (estimate_geometric_unit_to_mm(scene, note_to_m), true)
+    (estimate_geometric_unit_to_mm(scene, note_to_m), true, "inferred".to_string(), context_conflict)
 }
 
 type RoomSegment<'a> = ([f64; 2], [f64; 2], bool, Option<usize>, Option<&'a RawSeg>);
@@ -1239,7 +1282,7 @@ pub fn extract_virtual_rooms_from_doc_with_pack(
             selected: &empty,
             predecoded_tarch: None,
             pack,
-            units: MeasureUnits::default(),
+            units: MeasureUnits::from_saved(pack)?,
         },
     )
 }
@@ -2752,6 +2795,7 @@ fn extract_rooms_on_layers_with_budget(
         return Ok(VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason,
             wall_pairs_detected: 0,
             virtual_bridges_inserted: 0,
@@ -3316,6 +3360,7 @@ fn extract_rooms_on_layers_with_budget(
             return Ok(VirtualRoomsReport {
                 unit_to_mm,
                 unit_inferred,
+                scale_source: String::new(),
                 area_m2_unavailable_reason,
                 wall_pairs_detected: 0,
                 virtual_bridges_inserted: 0,
@@ -4170,6 +4215,7 @@ fn extract_rooms_on_layers_with_budget(
         VirtualRoomsReport {
             unit_to_mm,
             unit_inferred,
+            scale_source: String::new(),
             area_m2_unavailable_reason: Some("incomplete_obstacle_graph"),
             wall_pairs_detected,
             virtual_bridges_inserted: virtual_bridges.len(),
@@ -4577,7 +4623,7 @@ fn extract_rooms_on_layers_with_budget(
                     q[0] > ibb[0] && q[0] < ibb[2] && q[1] > ibb[1] && q[1] < ibb[3]
                 });
             let in_room_area = if wholly_inside {
-                if child_polys.iter().any(|cp| point_in_poly(ic, cp)) {
+                if covered_by_child(&child_polys, ipoly, ic, ibb) {
                     continue;
                 }
                 isl.area
@@ -4878,6 +4924,7 @@ fn extract_rooms_on_layers_with_budget(
     Ok(VirtualRoomsReport {
         unit_to_mm,
         unit_inferred,
+        scale_source: String::new(),
         area_m2_unavailable_reason,
         wall_pairs_detected,
         virtual_bridges_inserted: virtual_bridges.len(),
@@ -5343,6 +5390,133 @@ mod tests {
         assert_eq!(r.name.as_deref(), Some("斜角办公室"));
         assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
         assert_eq!(r.virtual_bridges_used, 1);
+    }
+
+    fn add_wall_lines(doc: &mut CadDocument, lines: &[((f64, f64), (f64, f64))]) {
+        for &((x0, y0), (x1, y1)) in lines {
+            let mut ln = Line::from_coords(x0, y0, 0.0, x1, y1, 0.0);
+            ln.common.layer = "A-WALL".to_string();
+            doc.add_entity(EntityType::Line(ln)).unwrap();
+        }
+    }
+
+    /// #1374: a doorway jamb drawn twice (collinear overlap left by copy-paste without OVERKILL,
+    /// or a PDF double stroke) is still one wall end, so the doorway keeps its bridge and the
+    /// two rooms neither merge nor vanish.
+    #[test]
+    fn test_single_line_doubled_jamb_keeps_doorway_bridge() {
+        let cases: [&[((f64, f64), (f64, f64))]; 7] = [
+            &[],
+            &[((5000.0, 1000.0), (5000.0, 2000.0))],
+            &[((5000.0, 2000.0), (5000.0, 1000.0))],
+            &[((5000.0, 0.0), (5000.0, 2000.0))],
+            &[((5000.0, 2900.0), (5000.0, 4000.0))],
+            &[((5000.0, 1000.0), (5000.0, 2000.0)), ((5000.0, 2900.0), (5000.0, 5000.0))],
+            // Control: a short copy nested inside the jamb, away from both of its ends. Its own
+            // ends lie on the jamb's interior, so it adds no free end.
+            &[((5000.0, 500.0), (5000.0, 1500.0))],
+        ];
+        for extra in cases {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            // 10m x 5m split by a single-line partition with a 900mm open doorway [2000..2900].
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (10000.0, 0.0)),
+                    ((10000.0, 0.0), (10000.0, 5000.0)),
+                    ((10000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                    ((5000.0, 0.0), (5000.0, 2000.0)),
+                    ((5000.0, 2900.0), (5000.0, 5000.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, extra);
+            for (name, x) in [("A室", 1000.0), ("B室", 7000.0)] {
+                doc.add_entity(EntityType::Text(
+                    Text::with_value(name.to_string(), Vector3::new(x, 1000.0, 0.0)).with_height(300.0),
+                ))
+                .unwrap();
+            }
+            let rep = extract_virtual_rooms_from_doc(&doc, "jamb.dxf", "Model", false, None).unwrap();
+            let mut got: Vec<(Option<String>, f64)> =
+                rep.virtual_rooms.iter().map(|r| (r.name.clone(), r.area_m2.unwrap_or(0.0))).collect();
+            got.sort_by(|a, b| a.0.cmp(&b.0));
+            assert_eq!(got.len(), 2, "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[0].0.as_deref(), Some("A室"), "extra={extra:?} rooms={got:?}");
+            assert_eq!(got[1].0.as_deref(), Some("B室"), "extra={extra:?} rooms={got:?}");
+            assert!(got.iter().all(|r| (r.1 - 25.0).abs() < 0.05), "extra={extra:?} rooms={got:?}");
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    /// #1374 on the 04 takeoff bench room: doubling the wall that ends at the doorway jamb must
+    /// not drop the room.
+    #[test]
+    fn test_single_line_chamfer_room_with_doubled_doorway_wall() {
+        for extra in [
+            [((0.0, 0.0), (2000.0, 0.0))],
+            [((6000.0, 0.0), (2900.0, 0.0))],
+        ] {
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4; // mm
+            add_wall_lines(
+                &mut doc,
+                &[
+                    ((0.0, 0.0), (2000.0, 0.0)),
+                    ((2900.0, 0.0), (6000.0, 0.0)),
+                    ((6000.0, 0.0), (6000.0, 3000.0)),
+                    ((6000.0, 3000.0), (4000.0, 5000.0)),
+                    ((4000.0, 5000.0), (0.0, 5000.0)),
+                    ((0.0, 5000.0), (0.0, 0.0)),
+                ],
+            );
+            add_wall_lines(&mut doc, &extra);
+            doc.add_entity(EntityType::Text(
+                Text::with_value("斜角办公室".to_string(), Vector3::new(2200.0, 2600.0, 0.0))
+                    .with_height(250.0),
+            ))
+            .unwrap();
+            let rep = extract_virtual_rooms_from_doc(&doc, "chamfer.dxf", "Model", false, None).unwrap();
+            assert_eq!(rep.virtual_rooms.len(), 1, "extra={extra:?} rooms={:?}", rep.virtual_rooms);
+            let r = &rep.virtual_rooms[0];
+            assert_eq!(r.name.as_deref(), Some("斜角办公室"));
+            assert!((r.area_m2.unwrap() - 28.0).abs() < 0.05, "room={:?}", r);
+            assert_eq!(rep.virtual_bridges_inserted, 1, "extra={extra:?}");
+        }
+    }
+
+    #[test]
+    fn single_line_free_ends_ignore_collinear_backing_only() {
+        let rules = cad_plugin_api::RoomClosureRules::default();
+        let g_min = rules.door_min_mm;
+        let g_max = rules.door_max_mm;
+        let cos_face = rules.door_facing_angle_deg.to_radians().cos();
+        let run = |segs: Vec<RawSeg>| {
+            let idx: Vec<usize> = (0..segs.len()).collect();
+            let mut out = Vec::new();
+            single_line_door_bridges(&segs, &idx, 2.0, g_min, g_max, cos_face, &mut out);
+            out
+        };
+        let jambs = || vec![wall_line([0.0, 0.0], [0.0, 2000.0]), wall_line([0.0, 2900.0], [0.0, 5000.0])];
+
+        // Doubled jamb (behind the doorway end): exactly one bridge across the 900 mm doorway.
+        for dup in [wall_line([0.0, 1000.0], [0.0, 2000.0]), wall_line([0.0, 2000.0], [0.0, 0.0])] {
+            let mut segs = jambs();
+            segs.push(dup);
+            let out = run(segs);
+            assert_eq!(out.len(), 1, "bridges={out:?}");
+            let (p, q) = out[0];
+            let ys = (p[1].min(q[1]), p[1].max(q[1]));
+            assert!(p[0].abs() < 1e-9 && q[0].abs() < 1e-9 && ys == (2000.0, 2900.0), "bridges={out:?}");
+        }
+
+        // A collinear stroke that runs past the jamb end is a real continuation: the wall now ends
+        // at y=2500, 400 mm from the other jamb, so no doorway bridge may start at y=2000.
+        let mut segs = jambs();
+        segs.push(wall_line([0.0, 1000.0], [0.0, 2500.0]));
+        let out = run(segs);
+        assert!(out.is_empty(), "bridges={out:?}");
     }
 
     #[test]
@@ -7026,6 +7200,31 @@ mod tests {
             "{mr:?}"
         );
         assert_holes_conserve_area(mr);
+    }
+
+    #[test]
+    fn island_dedup_keeps_the_provenance_of_the_surviving_ring() {
+        // Tolerance dedupe drops a near-duplicate copy whole; the surviving ring must keep its
+        // own exact sources so area evidence can replay it, never borrow the dropped copy's.
+        let snap_tol = 9.0;
+        let ring = vec![[0.0, 0.0], [500.0, 0.0], [500.0, 500.0], [0.0, 500.0]];
+        let near: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 1e-6, y - 1e-6]).collect();
+        let far: Vec<[f64; 2]> = ring.iter().map(|&[x, y]| [x + 2000.0, y]).collect();
+        let polys = [
+            (ring.clone(), RingSources::entity(7)),
+            (near, RingSources::entity(8)),
+            (far, RingSources::entity(9)),
+        ];
+        let kept = dedup_island_entries(
+            polys.iter().filter_map(|(p, s)| Some((p.first()?, p.as_slice(), Some(s)))),
+            20_000.0,
+            snap_tol,
+        );
+        let rows = |i: usize| kept[i].sources.unwrap().scene_rows.iter().copied().collect::<Vec<_>>();
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].poly, ring.as_slice());
+        assert_eq!(rows(0), [7]);
+        assert_eq!(rows(1), [9]);
     }
 
     #[test]

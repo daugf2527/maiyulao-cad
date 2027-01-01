@@ -746,9 +746,28 @@ pub fn resolve_fill_rule_rings(
         // callers only pass finite page-space rings, so this keeps the input verbatim.
         return rings;
     }
-    let Some((origin, _)) = bbox_center_of_points(rings.iter().flatten()) else {
+    let Some((polygons, _)) = overlay_fill_rule_polygons(&rings, rule) else {
         return rings;
     };
+    let mut out = Vec::with_capacity(polygons.iter().map(|p| 1 + p.holes.len()).sum());
+    for poly in polygons {
+        out.push(poly.exterior);
+        out.extend(poly.holes);
+    }
+    out
+}
+
+/// Resolve finite closed `rings` painted under `rule` with `i_overlay` (`OverlayRule::Subject`)
+/// into non-overlapping polygons and their net area, in the rings' own origin-shifted frame.
+/// `None` when a coordinate cannot be snapped onto the overlay grid.
+fn overlay_fill_rule_polygons(
+    rings: &[Vec<[f64; 2]>],
+    rule: PathFillRule,
+) -> Option<(Vec<OverlayPolygon>, f64)> {
+    if rings.iter().any(|r| validate_ring_coords(r, "ring").is_err()) {
+        return None;
+    }
+    let (origin, _) = bbox_center_of_points(rings.iter().flatten())?;
     let [ox, oy] = origin;
     let local: Vec<Vec<[f64; 2]>> = rings
         .iter()
@@ -763,13 +782,54 @@ pub fn resolve_fill_rule_rings(
     );
     overlay.reinit_with_subj(&local);
     let shapes = overlay.overlay(OverlayRule::Subject, overlay_fill_rule(rule));
-    let (polygons, _) = shapes_to_overlay_polygons(shapes, origin);
-    let mut out = Vec::with_capacity(polygons.iter().map(|p| 1 + p.holes.len()).sum());
-    for poly in polygons {
-        out.push(poly.exterior);
-        out.extend(poly.holes);
+    Some(shapes_to_overlay_polygons(shapes, origin))
+}
+
+/// Shared 2D length and net area of the canonical geometry of a **fill** painted under `rule`,
+/// measured as the region both painters fill from [`cad_kernel::canonical_fill_rings`].
+///
+/// Only call this for geometry that is painted as a fill (a `FilledContours` primitive, with its
+/// own rule). A closed stroke polyline or a wipeout also projects to `Polygons`, but it is not a
+/// fill: it keeps [`cad_kernel::canonical_geometry_metrics`], the `|signed area|` SceneIR
+/// measures, and must not be routed here (#1156 review).
+///
+/// [`cad_kernel::canonical_geometry_metrics`] measures polygons as shell minus holes, which is
+/// exact while every ring is simple, the rings are nested or disjoint, and (under `NonZero`)
+/// nested rings alternate orientation. Once a ring crosses or touches itself (a bow tie or a
+/// figure eight, #1156) or another ring of the same fill (#1030), or same-direction nested rings
+/// raise the winding number under `NonZero`, that formula no longer describes the painted
+/// region, so the area is resolved by `i_overlay` under the painter's own `rule` over every
+/// drawable ring instead. Fills whose rings cannot be snapped onto the overlay grid keep the
+/// kernel metrics unchanged, and so does geometry that is not `Polygons`.
+pub fn canonical_fill_metrics_checked(
+    geometry: &cad_kernel::CanonicalGeometry,
+    rule: PathFillRule,
+) -> (f64, f64, bool) {
+    let (length, area) = cad_kernel::canonical_geometry_metrics(geometry);
+    if !matches!(geometry, cad_kernel::CanonicalGeometry::Polygons { .. }) {
+        return (length, area, false);
     }
-    out
+    let rings: Vec<Vec<[f64; 2]>> = cad_kernel::canonical_fill_rings(geometry)
+        .into_iter()
+        .filter(|ring| ring.len() >= 3 && ring.iter().all(|p| p[0].is_finite() && p[1].is_finite()))
+        .collect();
+    // `fill_rule_resolution_required` skips a lone ring under even-odd, where the painted region
+    // equals the parity reading of the ring itself, but shell minus holes still nets the lobes of
+    // a self-crossing ring; under `NonZero` it also flags same-direction nesting.
+    let kernel_differs = rings.iter().any(|ring| ring_self_touches(ring))
+        || fill_rule_resolution_required(&rings, rule);
+    if !kernel_differs {
+        return (length, area, false);
+    }
+    match overlay_fill_rule_polygons(&rings, rule) {
+        Some((_, net)) => (length, net, false),
+        None => (length, area, true),
+    }
+}
+
+pub fn canonical_fill_metrics(geometry: &cad_kernel::CanonicalGeometry, rule: PathFillRule) -> (f64, f64) {
+    let (length, area, _) = canonical_fill_metrics_checked(geometry, rule);
+    (length, area)
 }
 
 /// True when the even-odd parity reading of `rings` may differ from `rule`.
@@ -901,6 +961,9 @@ fn nested_orientation_alternates(rings: &[Vec<[f64; 2]>], boxes: &[[f64; 4]]) ->
 
 #[cfg(test)]
 mod hole_tests;
+
+#[cfg(test)]
+mod canonical_fill_tests;
 
 #[cfg(test)]
 mod tests {

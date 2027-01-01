@@ -1932,6 +1932,7 @@ pub(crate) struct RasterCanvas<'a, 'b, P: PixelProjector> {
     pub(crate) drawn: usize,
     pub(crate) text_drawn: usize,
     pub(crate) text_greeked: usize,
+    pub(crate) fill_fallbacks: usize,
 }
 
 const MAX_RASTER_CLIP_MASK_SLOTS: usize = 8;
@@ -3010,13 +3011,10 @@ impl<'a, 'b, P: PixelProjector> RasterCanvas<'a, 'b, P> {
         style: &StyleEntry,
         clip_mask: Option<&Mask>,
     ) {
-        let canonical = prim
-            .canonical_geometry()
-            .map(|geometry| cad_kernel::canonical_fill_rings(&geometry));
-        let contours = canonical
-            .as_deref()
-            .filter(|rings| !rings.is_empty())
-            .unwrap_or(contours);
+        let rings = crate::rich_ir::paint_fill_rings(
+            contours, prim.canonical_geometry(), &mut self.fill_fallbacks,
+        );
+        let contours = rings.as_ref();
         let rgb = if use_fill_palette {
             self.lut.resolve_fill_resolved(style.color)
         } else {
@@ -3323,6 +3321,7 @@ impl<'a, 'b> RasterEmitter<'a, 'b> {
                 drawn: 0,
                 text_drawn: 0,
                 text_greeked: 0,
+                fill_fallbacks: 0,
             },
             clip_lru: Vec::with_capacity(MAX_RASTER_CLIP_MASK_SLOTS),
             slots: MAX_RASTER_CLIP_MASK_SLOTS,
@@ -4126,11 +4125,12 @@ impl<'a> PreparedFrameRenderBatch<'a> {
     }
 
     /// Rasterize a single frame crop using the shared read-only [`PreparedLayout`] and resources.
+    /// Returns how many fills fell back to their source contours, for the caller's diagnostics.
     pub(crate) fn render_frame_jpg(
         &self,
         out_path_str: &str,
         bbox: (f64, f64, f64, f64),
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if !(bbox.0.is_finite() && bbox.1.is_finite() && bbox.2.is_finite() && bbox.3.is_finite()) {
             return Err("InvalidBBox: bbox coordinates must be finite numbers".to_string());
         }
@@ -4193,7 +4193,7 @@ impl<'a> PreparedFrameRenderBatch<'a> {
             emitter.draw_coord_grid_ruler(target_bbox, 4);
         }
         encode_pixmap(&emitter.canvas.pixmap, Path::new(out_path_str), self.max_kb)?;
-        Ok(())
+        Ok(emitter.canvas.fill_fallbacks)
     }
 }
 
@@ -4477,6 +4477,7 @@ struct RasterEmitInput<'a> {
 struct RasterEmitOutput {
     pixmap: Pixmap,
     drawn_no_3d: usize,
+    fill_fallbacks: usize,
     text_drawn: usize,
     text_greeked: usize,
     active_backend: &'static str,
@@ -4505,6 +4506,7 @@ fn execute_raster_emit(pixmap: Pixmap, input: &RasterEmitInput<'_>) -> RasterEmi
     RasterEmitOutput {
         pixmap: emitter.canvas.pixmap,
         drawn_no_3d: emitter.canvas.drawn,
+        fill_fallbacks: emitter.canvas.fill_fallbacks,
         text_drawn: emitter.canvas.text_drawn,
         text_greeked: emitter.canvas.text_greeked,
         active_backend,
@@ -4599,6 +4601,7 @@ fn render_scene_pixmap(opts: &RenderMemOpts<'_>) -> Result<RenderedSceneResult, 
             coord_grid: opts.coord_grid,
         },
     );
+    crate::rich_ir::report_fill_fallbacks(emit_out.fill_fallbacks, &mut degraded_reasons);
     let fallback_reason = resolve_post_render_fallback_reason(
         initial_fallback,
         &ir,

@@ -388,41 +388,70 @@ fn sync_frame_table_indices(
     }
 }
 
-fn native_tables_need_all_layouts(obj: &Map<String, Value>, st: &BudgetState<'_>) -> bool {
-    // Only widen to `--layout all` on auto/hybrid responses; explicit single-layout
-    // requests already carry `st.layout_arg` and must stay scoped to that layout (#1594).
-    if !st.layout_arg.is_empty() {
-        return false;
+/// Layout whose own query scope yields a native table row.
+///
+/// The active-layout walk leaves `space` empty for tables it owns directly (Model or the
+/// active PaperSpace layout) and tags Model tables seen through one of its viewports as
+/// `"<layout>:VP<id>"`; hybrid auto Model tags merged paper tables with the layout name.
+/// Only a table owned by another layout requires widening recovery to `--layout all`.
+///
+/// Known ambiguity: a layout whose own name ends in `:VP<digits>` (e.g. `Foo:VP3`) is
+/// indistinguishable from a viewport tag, so its merged tables in hybrid auto Model are
+/// attributed to `Foo`. Such names are vanishingly rare, and the only effect is which
+/// owner set is compared; Model still sees a foreign owner and widens recovery either way.
+fn native_table_owner<'a>(space: &'a str, active: &'a str) -> &'a str {
+    if space.is_empty() {
+        return if active.is_empty() { "Model" } else { active };
     }
+    match space.rsplit_once(":VP") {
+        Some((layout, id))
+            if !layout.is_empty()
+                && !id.is_empty()
+                && id.strip_prefix('-').unwrap_or(id).bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            layout
+        }
+        _ => space,
+    }
+}
+
+fn native_tables_need_all_layouts(obj: &Map<String, Value>, active: &str) -> bool {
+    obj.get("native_tables")
+        .and_then(Value::as_array)
+        .is_some_and(|tables| {
+            let mut owners = HashSet::new();
+            for t in tables {
+                let sp = t.get("space").and_then(Value::as_str).unwrap_or("");
+                let owner = native_table_owner(sp, active);
+                if !active.is_empty() && !owner.eq_ignore_ascii_case(active) {
+                    return true;
+                }
+                owners.insert(owner.to_ascii_lowercase());
+            }
+            owners.len() > 1
+        })
+}
+
+fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
     let active = st
         .ctx
         .raw_layout
         .or_else(|| obj.get("active_layout").and_then(Value::as_str))
         .unwrap_or("");
-    obj.get("native_tables")
-        .and_then(Value::as_array)
-        .is_some_and(|tables| {
-            let mut spaces = HashSet::new();
-            let mut has_foreign = false;
-            for t in tables {
-                let sp = t.get("space").and_then(Value::as_str).unwrap_or("");
-                if !sp.is_empty() {
-                    spaces.insert(sp);
-                    if !active.is_empty() && !sp.eq_ignore_ascii_case(active) {
-                        has_foreign = true;
-                    }
-                } else if !active.is_empty() && !active.eq_ignore_ascii_case("Model") {
-                    has_foreign = true;
-                } else {
-                    spaces.insert("Model");
-                }
-            }
-            has_foreign || spaces.len() > 1
-        })
-}
-
-fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
-    let native_tables_all = native_tables_need_all_layouts(obj, st);
+    // Explicit layouts retain their own scope, including visible projections. So does an
+    // auto-selected PaperSpace layout: its inventory is its own tables plus its viewport
+    // copies, and `--layout all` would add Model originals and other sheets' copies.
+    let native_tables_all = st.layout_arg.is_empty() && native_tables_need_all_layouts(obj, active);
+    // Whenever recovery widens to `--layout all`, replay direct cells only: every table is
+    // then counted once in its owning layout. Auto Model collects paper tables directly,
+    // and the defensive PaperSpace/unknown-layout widen (a foreign owner in the inventory)
+    // would otherwise also replay the Model originals' projections on every sheet, far
+    // exceeding the inventory it recovers.
+    let table_hint = if native_tables_all {
+        r#"query "{file}" --type ACAD_TABLE_CELL_DIRECT --offset 0 --limit 200 --json"#
+    } else {
+        r#"query "{file}" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"#
+    };
     // Progressively prune bulky arrays (including top-level sub_views and ole_tables) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
         (
@@ -449,11 +478,7 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
             "",
             Some("inspect \"{file}\" --fields frames --full --json"),
         ),
-        (
-            "native_tables",
-            "",
-            Some("query \"{file}\" --type ACAD_TABLE_CELL --offset 0 --limit 200 --json"),
-        ),
+        ("native_tables", "", Some(table_hint)),
         (
             "grid_tables",
             "grid_tables_truncated",
@@ -525,13 +550,20 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
                 } else {
                     st.layout_arg.as_str()
                 };
+                // Native tables retain their cells under WIPEOUT even when
+                // ordinary text and query rows are hidden (#1646).
+                let occluded_arg = if field == "native_tables" {
+                    " --include-occluded"
+                } else {
+                    st.occluded_arg
+                };
                 st.hints.insert(
                     field.to_string(),
                     format!(
                         "maiyulao-cad {}{}{}",
                         tpl.replace("{file}", st.ctx.file_hint),
                         scope_arg,
-                        st.occluded_arg
+                        occluded_arg
                     ),
                 );
             }
@@ -819,6 +851,16 @@ fn make_room_for_text_recovery(
     true
 }
 
+/// Layout name a `layouts_inspected` entry was inspected under, read the same way
+/// `recovery_args_for` reads it (`raw_layout`, then `active_layout`).
+fn inspected_entry_layout(entry: &Map<String, Value>) -> Option<String> {
+    ["raw_layout", "active_layout"]
+        .iter()
+        .filter_map(|k| entry.get(*k).and_then(Value::as_str))
+        .find(|l| !l.is_empty() && !l.eq_ignore_ascii_case("all"))
+        .map(str::to_owned)
+}
+
 /// Apply a single total `--budget-tokens` budget across a `--layout all` inspect envelope
 /// (`layouts_inspected` + top-level document enrichments such as `custom_object_enablers`,
 /// `underlays_and_gis`, `layer_states`, `evaluated_fields`, `dynamic_blocks`, `upstream_metadata`)
@@ -871,8 +913,21 @@ pub fn apply_multi_layout_token_budget_with_contexts(
         let per = (budget_tokens / n).max(64);
         for (i, item) in arr.iter_mut().enumerate() {
             if let Some(m) = item.as_object_mut() {
-                let item_ctx = per_layout.get(i).copied().unwrap_or(root_ctx);
-                apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                if let Some(&item_ctx) = per_layout.get(i) {
+                    apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                } else {
+                    // Callers without per-layout metadata (`apply_multi_layout_token_budget_map`,
+                    // `apply_token_budget(.., true)`): each entry is still one layout inspected
+                    // by name, so scope its hints to that layout rather than letting replay land
+                    // on whichever layout auto selection picks.
+                    let own = inspected_entry_layout(m);
+                    let item_ctx = InspectRecoveryContext {
+                        raw_layout: own.as_deref(),
+                        layout_selection_reason: own.as_ref().map(|_| "explicit_arg"),
+                        ..root_ctx
+                    };
+                    apply_inspect_token_budget_map_with_context(m, per, item_ctx);
+                }
             }
         }
     }
@@ -1149,6 +1204,54 @@ mod tests {
     }
 
     #[test]
+    fn multi_layout_budget_without_per_layout_context_scopes_table_hints_to_each_layout() {
+        // Legacy callers (`apply_multi_layout_token_budget_map`, `apply_token_budget(.., true)`)
+        // pass no per-layout contexts, and `--fields` may have stripped
+        // `layout_selection_reason`. Each entry was still inspected by name, so its table hint
+        // must carry that layout instead of replaying on the auto-selected one.
+        let make_layout = |name: &str, raw_key: &str, spaces: [Value; 2]| {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    json!({
+                        "source": "acad_table",
+                        "space": spaces[i % 2].clone(),
+                        "rows": [format!("{name}_ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut entry = json!({ "native_tables": tables });
+            entry[raw_key] = json!(name);
+            entry
+        };
+        let mut val = json!({
+            "multi_layout": true,
+            "active_layout": "all",
+            "layout_count": 2,
+            "layouts_inspected": [
+                make_layout("PaperA", "active_layout", [Value::Null, json!("PaperA:VP2")]),
+                make_layout("Model", "raw_layout", [Value::Null, json!("PaperB")]),
+            ],
+        });
+        apply_multi_layout_token_budget_map(val.as_object_mut().unwrap(), 300, "a.dxf");
+        for (i, name) in ["PaperA", "Model"].into_iter().enumerate() {
+            let hint = val["layouts_inspected"][i]["retrieval_hints"]["native_tables"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing {name} hint: {val}"));
+            assert!(hint.contains(&format!("--layout \"{name}\"")), "{hint}");
+            assert!(hint.contains("--type ACAD_TABLE_CELL "), "{hint}");
+            assert!(!hint.contains("--layout all"), "{hint}");
+        }
+        // Unnamed entries keep the old auto behaviour rather than inventing a layout.
+        let mut entry = Map::new();
+        entry.insert("active_layout".into(), json!("all"));
+        assert_eq!(inspected_entry_layout(&entry), None);
+        entry.insert("raw_layout".into(), json!(""));
+        assert_eq!(inspected_entry_layout(&entry), None);
+        entry.insert("raw_layout".into(), json!("Sheet 1"));
+        assert_eq!(inspected_entry_layout(&entry).as_deref(), Some("Sheet 1"));
+    }
+
+    #[test]
     fn recovery_context_preserves_layout_path_occluded_and_dash_prefix() {
         let texts: Vec<Value> = (0..60).map(|i| json!({"text": format!("T_{i:03} {}", "p".repeat(60))})).collect();
         let mut projected = json!({
@@ -1233,7 +1336,7 @@ mod tests {
         let auto_hint = auto_val["retrieval_hints"]["native_tables"]
             .as_str()
             .expect("auto native_tables hint");
-        assert!(auto_hint.contains("--type ACAD_TABLE_CELL"), "{auto_hint}");
+        assert!(auto_hint.contains("--type ACAD_TABLE_CELL_DIRECT "), "{auto_hint}");
         assert!(auto_hint.contains("--layout all"), "{auto_hint}");
 
         let mut explicit_val = json!({
@@ -1256,7 +1359,132 @@ mod tests {
             .as_str()
             .expect("explicit native_tables hint");
         assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
+        assert!(explicit_hint.contains("--type ACAD_TABLE_CELL "), "{explicit_hint}");
         assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
+    }
+
+    #[test]
+    fn auto_paperspace_native_tables_hint_stays_on_active_layout() {
+        // TILEMODE=0 auto selection: paper-local tables carry no `space`, Model tables
+        // seen through viewports are tagged `<layout>:VP<id>`. Both belong to the active
+        // sheet, so replay must not widen to `--layout all` (which would add the Model
+        // originals and other sheets' projections).
+        for reason in ["tilemode_0_active_paperspace", "tilemode_0_fallback_paperspace"] {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    let space = match i % 3 {
+                        0 => Value::Null,
+                        1 => json!("PaperA:VP2"),
+                        _ => json!("papera:VP3"),
+                    };
+                    json!({
+                        "source": "acad_table",
+                        "space": space,
+                        "rows": [format!("ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut val = json!({
+                "active_layout": "PaperA",
+                "layout_selection_reason": reason,
+                "native_tables": tables,
+            });
+            apply_token_budget_with_context(
+                &mut val,
+                300,
+                InspectRecoveryContext {
+                    file_hint: "a.dxf",
+                    raw_layout: Some("PaperA"),
+                    layout_selection_reason: Some(reason),
+                    include_occluded: false,
+                },
+                false,
+            );
+            let hint = val["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("paper native_tables hint");
+            assert!(hint.contains("--type ACAD_TABLE_CELL "), "{hint}");
+            assert!(!hint.contains("ACAD_TABLE_CELL_DIRECT"), "{hint}");
+            assert!(!hint.contains("--layout all"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn widened_native_tables_hint_replays_direct_cells_only() {
+        // Defensive widen from an auto PaperSpace sheet (foreign owner) and from an unknown
+        // active layout must not replay every viewport projection under `--layout all`.
+        for (active, raw, reason, foreign) in [
+            ("PaperA", Some("PaperA"), "tilemode_0_active_paperspace", json!("PaperB:VP2")),
+            ("PaperA", Some("PaperA"), "tilemode_0_fallback_paperspace", json!("PaperB")),
+            ("", None, "tilemode_0_fallback_paperspace", json!("PaperA:VP2")),
+        ] {
+            let tables: Vec<Value> = (0..6)
+                .map(|i| {
+                    let space = if i % 2 == 0 { Value::Null } else { foreign.clone() };
+                    json!({
+                        "source": "acad_table",
+                        "space": space,
+                        "rows": [format!("ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect();
+            let mut val = json!({
+                "active_layout": active,
+                "layout_selection_reason": reason,
+                "native_tables": tables,
+            });
+            apply_token_budget_with_context(
+                &mut val,
+                300,
+                InspectRecoveryContext {
+                    file_hint: "a.dxf",
+                    raw_layout: raw,
+                    layout_selection_reason: Some(reason),
+                    include_occluded: false,
+                },
+                false,
+            );
+            let hint = val["retrieval_hints"]["native_tables"]
+                .as_str()
+                .expect("widened native_tables hint");
+            assert!(hint.contains("--type ACAD_TABLE_CELL_DIRECT "), "{hint}");
+            assert!(hint.contains("--layout all"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn native_table_owner_maps_viewport_tags_to_their_layout() {
+        assert_eq!(native_table_owner("", "PaperA"), "PaperA");
+        assert_eq!(native_table_owner("", ""), "Model");
+        assert_eq!(native_table_owner("PaperA:VP2", "PaperA"), "PaperA");
+        assert_eq!(native_table_owner("Sheet 1:VP-3", "Model"), "Sheet 1");
+        // Not a viewport tag: keep the raw space so unknown owners stay foreign.
+        assert_eq!(native_table_owner("PaperA:VP", "PaperA"), "PaperA:VP");
+        assert_eq!(native_table_owner("PaperA:VPx", "PaperA"), "PaperA:VPx");
+        assert_eq!(native_table_owner(":VP2", "Model"), ":VP2");
+        assert_eq!(native_table_owner("PaperB", "Model"), "PaperB");
+
+        let mixed = |spaces: &[Value], active: &str| {
+            let obj = json!({ "native_tables": spaces
+                .iter()
+                .map(|s| json!({ "space": s }))
+                .collect::<Vec<_>>() });
+            native_tables_need_all_layouts(obj.as_object().unwrap(), active)
+        };
+        // Paper sheet: own + its viewport copies stay scoped.
+        assert!(!mixed(&[Value::Null, json!("PaperA:VP2")], "PaperA"));
+        // Paper sheet with another sheet's projection (defensive) widens.
+        assert!(mixed(&[Value::Null, json!("PaperB:VP2")], "PaperA"));
+        // Hybrid Model with merged paper tables widens; Model alone does not.
+        assert!(mixed(&[Value::Null, json!("PaperA")], "Model"));
+        assert!(!mixed(&[Value::Null, Value::Null], "Model"));
+        // A layout literally named `Foo:VP3` is read as Foo's viewport tag (documented).
+        assert_eq!(native_table_owner("Foo:VP3", "Model"), "Foo");
+        assert!(mixed(&[Value::Null, json!("Foo:VP3")], "Model"));
+        // Unknown active layout: widen only when owners differ.
+        assert!(!mixed(&[Value::Null], ""));
+        assert!(mixed(&[Value::Null, json!("PaperA:VP2")], ""));
+        assert!(!mixed(&[], "PaperA"));
     }
 
     #[test]
