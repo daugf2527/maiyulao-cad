@@ -190,12 +190,13 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             .strip_suffix(COLONS)
             .is_some_and(|prefix| prefix.trim_end().ends_with(is_digit))
             || after.trim_start().starts_with(COLONS);
+        let comma_listed = after_comma_ratio(before);
         let fragment = wide
             || spaced
             || numerator.len() > 5
             || denominator.len() > 5
             || chained
-            || decimal_or_grouped_numerator(before)
+            || (!comma_listed && decimal_or_grouped_numerator(before))
             || signed(before)
             || fraction_numerator(before)
             || after.starts_with(SLASHES)
@@ -208,7 +209,7 @@ pub(super) fn printed_ratios(s: &str) -> impl Iterator<Item = PrintedRatio<'_>> 
             right: denominator,
             fragment,
             sheet: iso_sheet(after),
-            comma_listed: after_comma_ratio(before),
+            comma_listed,
         })
     })
 }
@@ -269,19 +270,16 @@ fn decimal_or_grouped_numerator(before: &str) -> bool {
     let Some(head) = before.strip_suffix(',') else {
         return false;
     };
-    let prev_digits = head.trim_end_matches(is_digit);
-    if prev_digits.len() < head.len() {
-        return !prev_digits.trim_end().ends_with(COLONS);
-    }
     !head.chars().next_back().is_some_and(char::is_alphabetic)
 }
 
-/// True when `before` ends with a comma after a prior ratio (`1:50,20:10` or `1:50, 20:10`),
-/// so a tagged line's comma-separated ratio inherits the line's scale tag.
+/// A comma between ratios carries the scale tag across both compact and spaced
+/// lists. Require a preceding ratio so an unrelated comma does not tag a time.
 fn after_comma_ratio(before: &str) -> bool {
-    let Some(head) = before.trim_end().strip_suffix(',') else {
+    let Some(head) = before.trim_end().strip_suffix([',', '，']) else {
         return false;
     };
+    let head = head.trim_end();
     let prev_digits = head.trim_end_matches(is_digit);
     prev_digits.len() < head.len() && prev_digits.trim_end().ends_with(COLONS)
 }
