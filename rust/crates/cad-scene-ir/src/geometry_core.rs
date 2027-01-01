@@ -2050,10 +2050,16 @@ pub fn expand_insert_boxes_rec(
             }
             let be_ly =
                 cad_kernel::effective_child_layer(&be.common().layer, eff_ins_layer, depth + 1);
-            if !crate::doc_loader::get_ascii_ci(layer_states, be_ly)
-                .map(|ls| ls.visible)
-                .unwrap_or(true)
-            {
+            // Kernel `SceneWalker` rule: only FROZEN blocks a nested INSERT (an OFF one still
+            // expands, its Layer-"0" members inheriting OFF below); OFF or FROZEN hides a leaf.
+            let hidden = crate::doc_loader::get_ascii_ci(layer_states, be_ly).is_some_and(|ls| {
+                if cad_kernel::is_insert(be) {
+                    cad_kernel::expander::layer_blocks_container(ls)
+                } else {
+                    !ls.visible
+                }
+            });
+            if hidden {
                 continue;
             }
             match be {
@@ -3505,6 +3511,61 @@ mod leaf_bbox_tests {
                 vec![shown_box]
             };
             assert_eq!(boxes, want, "constant = {constant}");
+        }
+    }
+
+    /// The per-leaf insert boxes follow the kernel walker: a nested INSERT on an OFF layer still
+    /// expands for its members on visible layers, its Layer-"0" members inherit OFF and drop out,
+    /// and only a FROZEN layer blocks the nested container.
+    #[test]
+    fn nested_off_insert_keeps_members_on_visible_layers_in_per_leaf_boxes() {
+        use acadrust::entities::Insert;
+        use acadrust::tables::Layer;
+        let own_box = (10.0, 0.0, 15.0, 5.0);
+        let inherited_box = (10.0, 0.0, 60.0, 50.0);
+        for (nested_layer, want) in [
+            ("OFF", vec![own_box]),
+            ("FROZEN", vec![]),
+            ("ON", vec![own_box, inherited_box]),
+        ] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "OFF", "FROZEN"] {
+                let mut entry = Layer::new(name);
+                entry.flags.off = name == "OFF";
+                entry.flags.frozen = name == "FROZEN";
+                doc.layers.add(entry).unwrap();
+            }
+            let block = |doc: &mut CadDocument, name: &str, members: Vec<EntityType>| {
+                let mut br = BlockRecord::new(name);
+                br.handle = doc.allocate_handle();
+                br.block_entity_handle = doc.allocate_handle();
+                br.block_end_handle = doc.allocate_handle();
+                for member in members {
+                    br.entity_handles.push(doc.add_entity(member).unwrap());
+                }
+                doc.block_records.add(br).unwrap();
+            };
+            let mut own = Line::from_coords(0.0, 0.0, 0.0, 5.0, 5.0, 0.0);
+            own.common.layer = "ON".into();
+            let mut inherited = Line::from_coords(0.0, 0.0, 0.0, 50.0, 50.0, 0.0);
+            inherited.common.layer = "0".into();
+            block(&mut doc, "INNER", vec![EntityType::Line(own), EntityType::Line(inherited)]);
+            let mut nested = Insert::new("INNER", Vector3::new(10.0, 0.0, 0.0));
+            nested.common.layer = nested_layer.into();
+            block(&mut doc, "OUTER", vec![EntityType::Insert(nested)]);
+            let layers = build_layer_states(&doc);
+            let mut boxes = Vec::new();
+            expand_insert_boxes_for_smart_bbox(
+                &doc,
+                &Insert::new("OUTER", Vector3::ZERO),
+                &layers,
+                1.0,
+                0.0,
+                false,
+                0,
+                &mut boxes,
+            );
+            assert_eq!(boxes, want, "nested INSERT on {nested_layer}");
         }
     }
 
