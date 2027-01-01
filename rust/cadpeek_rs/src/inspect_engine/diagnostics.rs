@@ -105,11 +105,15 @@ pub(crate) fn compute_3d_solid_dominance(
 /// PowerShell and cmd.exe. Anything else gets the same placeholder as budget
 /// recovery (`cad_json_projection::inspect_recovery_layout_arg`).
 ///
-/// The policies differ on purpose: budget recovery echoes a name the user typed,
-/// so it can afford a conservative allowlist, while this hint exists to reach a
-/// tab whose raw name differs from its decoded alias. Those raw names carry DXF
-/// `%%nnn` / `%%d` control codes, so `%%` pairs and other quote-inert characters
-/// (`#`, `&`, `+`, CJK, ...) must stay literal.
+/// The policies differ on purpose. Budget recovery only repeats an explicit
+/// `--layout` (it emits nothing for auto selection), so the user's own command
+/// already holds a name that reaches the sheet and a conservative allowlist costs
+/// little. This hint
+/// names tabs the user has not typed, and exists to reach a raw tab whose name
+/// differs from its decoded alias. Those raw names carry DXF `%%nnn` / `%%d`
+/// control codes, so `%%` pairs and other quote-inert characters (`#`, `&`, `+`,
+/// CJK, ...) must stay literal: the same raw `Tab%%065` is a placeholder there and
+/// literal here. Sharing one helper means choosing one of the two policies.
 fn other_layout_hint(raw: &str) -> String {
     if raw.is_empty() || raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("all") {
         // These are selectors. Only enumeration can reach the literal tab.
