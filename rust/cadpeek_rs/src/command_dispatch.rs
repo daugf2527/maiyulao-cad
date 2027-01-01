@@ -446,6 +446,7 @@ pub fn inspect_single_layout_enriched(
             fields: req.fields,
             include_entities: req.include_entities,
             single_layout,
+            exact_raw_layout: false,
             tb_aliases,
         },
     )?;
@@ -518,6 +519,7 @@ fn inspect_single_layout_raw(
             fields: req.fields,
             include_entities: req.include_entities,
             single_layout: false,
+            exact_raw_layout: true,
             tb_aliases,
         },
     )?;
