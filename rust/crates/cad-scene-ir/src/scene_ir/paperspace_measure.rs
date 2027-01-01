@@ -1905,6 +1905,14 @@ fn counted_reason_name(reason: &str) -> Option<&str> {
 /// reached it) is published once with the largest viewport count at the position it first
 /// appeared; summing would multiply the one ModelSpace walk by the viewport count. Every other
 /// reason is added once.
+///
+/// Invariant behind the max: every counted kind a viewport can carry without the layout is a
+/// share of that one shared ModelSpace walk, never a count of the viewport's own. The counted
+/// kinds `collect_view_input_degradations` emits are pinned by the test
+/// `viewport_input_counted_kinds_all_come_from_the_shared_model_scene`; a new one must keep this
+/// invariant (or be published by the paper walk) before it joins that list. A genuinely
+/// per-viewport counted reason, whose viewports count disjoint things, would be under-reported
+/// by the max and needs its own merge rule here.
 fn merge_viewport_reasons<'a>(
     layout: &mut Vec<String>,
     viewports: impl IntoIterator<Item = &'a [String]>,
@@ -2237,6 +2245,8 @@ mod tests {
     fn viewport_only_missing_xrefs_keep_the_single_model_walk_count() {
         // The paper walk never reaches the XREF, so only the viewports report it. They repeat
         // the one ModelSpace walk, so the layout publishes that count once, never twice.
+        // This pins main's behaviour: `missing_xrefs` is not yet freeze-aware, so a viewport
+        // that freezes the XREF's layer still counts it. Tracked in #1620, which updates this.
         let (doc, paper, bd) = ghost_reference_case([true, true], GhostRef::Xref);
         assert_eq!(paper.missing_xrefs_count, 0);
         let model = resolve_model_scene_for_ps(&doc, &paper).unwrap();
@@ -2247,6 +2257,52 @@ mod tests {
             assert_eq!(xrefs, expected, "vp {}", vp.id);
         }
         assert_eq!(reasons_of_kind(&bd.paper_degraded_reasons, "missing_xrefs"), expected);
+    }
+
+    #[test]
+    fn viewport_input_counted_kinds_all_come_from_the_shared_model_scene() {
+        // `merge_viewport_reasons` publishes a counted kind the layout lacks with the largest
+        // viewport count. That holds only while each viewport repeats (a share of) the one
+        // ModelSpace walk, so every counted kind a viewport's input reasons can carry is pinned
+        // here. A new counted kind in `collect_view_input_degradations` fails this test until it
+        // is checked against that invariant and added.
+        const SHARED: [&str; 5] = [
+            "skipped_scene_inputs",
+            "unresolved_block_refs",
+            "missing_xrefs",
+            "xref_cycle_truncated",
+            "block_depth_truncated",
+        ];
+        let counted = |reasons: &[String]| -> Vec<String> {
+            reasons.iter().filter_map(|r| counted_reason_name(r).map(str::to_owned)).collect()
+        };
+        let mut doc = CadDocument::new();
+        add_rect(&mut doc, "0", 0., 0., 10., 10.);
+        let mut scene = build_normalized_scene_with_opts(&doc, None, "Model", false, &[]).unwrap();
+        let none = HashSet::new();
+        assert!(collect_view_input_degradations(&scene, &none).is_empty());
+
+        // Raise every input defect the function reads, counted or not.
+        scene.invalid_entities_skipped = 1;
+        scene.unresolved_blocks.record("MISSING", ["Ghost"]);
+        scene.missing_xrefs_count = 1;
+        scene.xref_issues.push(XrefIssue {
+            source_document_id: 0,
+            block_name: "XR".into(),
+            reason: "cycle",
+            count: 1,
+            first_insert_handle_path: Vec::new(),
+        });
+        scene.depth_truncated_count = 1;
+        scene.truncated = true;
+        scene.spline_errors.push("spline_metric_world_fallback".into());
+        let reasons = collect_view_input_degradations(&scene, &none);
+        assert_eq!(counted(&reasons), SHARED, "{reasons:?}");
+
+        // A viewport freezing the gate layer drops only the dangling reference.
+        let frozen = HashSet::from(["ghost".to_string()]);
+        let reasons = collect_view_input_degradations(&scene, &frozen);
+        assert_eq!(counted(&reasons), [SHARED[0], SHARED[2], SHARED[3], SHARED[4]], "{reasons:?}");
     }
 
     #[test]
