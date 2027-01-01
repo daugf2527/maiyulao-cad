@@ -48,7 +48,7 @@ use crate::{
 };
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
-    is_text_like_entity,
+    is_text_like_entity, OffInsertFrame,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -333,8 +333,14 @@ impl<'a> PreparedLayout<'a> {
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot));
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
+                // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
+                if let Some(frame) = need_bbox.then(|| off.of_entity(e, &anno_scale)).flatten() {
+                    boxes.push(frame);
+                    box_is_text.push(false);
+                }
                 continue;
             }
             let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
@@ -3534,7 +3540,17 @@ impl<'a> RichBuildCtx<'a> {
             if !self
                 .layer_states
                 .get(&eff_layer_lower)
-                .map(|ls| ls.visible)
+                .map(|ls| {
+                    // The kernel `SceneWalker` rule for every INSERT, wherever it is reached from:
+                    // only FROZEN blocks the container. An OFF INSERT still expands; its Layer-"0"
+                    // children inherit OFF and are hidden below as leaves, while members on their
+                    // own ON layers stay visible (`expander::evaluate_entity_layer_visibility`).
+                    if cad_kernel::is_insert(e) {
+                        !cad_kernel::expander::layer_blocks_container(ls)
+                    } else {
+                        ls.visible
+                    }
+                })
                 .unwrap_or(true)
             {
                 self.record_hidden_layer_skip(eff_layer);
@@ -4847,6 +4863,14 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    /// The bounds refuse dimension graphics that exceed their walk budget, so the renderer never
+    /// draws a prefix in place of the whole dimension: `check_publish_limits` fails the render.
+    /// Inside an xref `self.doc` and `self.layer_states` are already the xref's document and its
+    /// effective layer states, so the same check holds there.
+    fn dimension_over_budget(&self, e: &EntityType, d: &acadrust::entities::Dimension) -> bool {
+        cad_scene_ir::dimension_graphics_budget(self.doc, &self.layer_states, e, d).is_err()
+    }
+
     fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -4868,6 +4892,10 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    if self.dimension_over_budget(e, d) {
+                        self.note_unsupported("DIMENSION_EXPANSION_LIMIT");
+                        return self.skip_entity(e, "dimension_expansion_limit");
+                    }
                     let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
