@@ -463,10 +463,36 @@ fn table_is_upright(tb: &acadrust::entities::Table) -> bool {
 fn sanitize_table_cell(raw: &str) -> Result<String, &'static str> {
     let normalized = raw.replace('\r', "").replace('\n', " ").replace('\t', " ");
     let cleaned: String = normalized.chars().filter(|c| !c.is_control()).collect();
-    if cleaned.encode_utf16().count() > 255 {
+    check_table_cell_length(&cleaned)?;
+    Ok(cleaned)
+}
+
+fn check_table_cell_length(text: &str) -> Result<(), &'static str> {
+    if text.encode_utf16().count() > 255 {
         return Err("Table(cell_too_long)");
     }
-    Ok(cleaned)
+    Ok(())
+}
+
+// d.table stores raw MTEXT. Quote literal markup only in the replay script,
+// after the JSON record has captured the visible values.
+fn escape_table_cells(cells: &mut [Vec<String>]) -> Result<(), &'static str> {
+    for text in cells.iter_mut().flatten() {
+        if text.contains(['\\', '{', '}']) {
+            *text = crate::drawing::escape_mtext_literal(text);
+            check_table_cell_length(text)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn table_replay_checks_the_encoded_utf16_length() {
+    let mut cells = [vec![format!("{}X", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut cells), Ok(()));
+    assert_eq!(cells[0][0].encode_utf16().count(), 255);
+    let mut long = [vec![format!("{}😀", "{".repeat(127))]];
+    assert_eq!(escape_table_cells(&mut long), Err("Table(cell_too_long)"));
 }
 
 /// A JSON options object written as a JS literal, followed by `stroke`.
@@ -690,17 +716,104 @@ fn emit_multileader(
     ))
 }
 
-/// Try to decompile extended drafting entities into JS + JSON.
-/// Returns `Ok(true)` if emitted, `Ok(false)` if not handled here, or `Err(reason)` to skip.
+pub(super) struct ExtSource<'a> {
+    pub doc: &'a acadrust::CadDocument,
+    pub handle: &'a str,
+    pub raw_layer: &'a str,
+    pub safe_layer: &'a str,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ExtLosses {
+    pub formula_cells: usize,
+    pub numeric_cells: usize,
+}
+
+fn table_cells(
+    doc: &acadrust::CadDocument,
+    tb: &acadrust::entities::Table,
+    losses: &mut ExtLosses,
+) -> Result<Vec<Vec<String>>, &'static str> {
+    use acadrust::entities::{CellType, CellValueType, TableCellContentType};
+    let decode = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    let mut cells = Vec::with_capacity(tb.rows.len());
+    for row in &tb.rows {
+        let mut values = Vec::with_capacity(tb.columns.len());
+        for col in 0..tb.columns.len() {
+            let Some(cell) = row.cells.get(col) else {
+                values.push(String::new());
+                continue;
+            };
+            let text = crate::text_decode::resolve_table_cell_text_with_ctx(doc, &decode, cell);
+            values.push(sanitize_table_cell(&text)?);
+            // A block cell's legacy handle names its block record. A text cell's
+            // handle and per-content FIELD links cannot survive literal replay.
+            let legacy_field = cell.cell_type == CellType::Text
+                && cell.value_handle.is_some_and(|h| h.value() != 0);
+            let content_field = cell.contents.iter().any(|c| {
+                c.content_type == TableCellContentType::Field
+                    || c.field_handle.is_some_and(|h| h.value() != 0)
+            });
+            if legacy_field || content_field {
+                losses.formula_cells += 1;
+            } else if cell.contents.iter().any(|c| {
+                matches!(c.value.value_type, CellValueType::Long | CellValueType::Double)
+                    && c.value.display().is_empty()
+                    && c.value.numeric_value.is_finite()
+            }) {
+                losses.numeric_cells += 1;
+            }
+        }
+        cells.push(values);
+    }
+    Ok(cells)
+}
+
+#[test]
+fn decompiler_table_cells_resolve_links_and_numeric_fallbacks_once() {
+    use acadrust::entities::{CellContent, CellType, CellValueType, TableBuilder};
+    use acadrust::objects::{Field, ObjectType};
+    let mut doc = acadrust::CadDocument::new();
+    let handle = doc.allocate_handle();
+    let mut field = Field::default();
+    field.handle = handle;
+    field.value_string = "42".into();
+    doc.objects.insert(handle, ObjectType::Field(Box::new(field)));
+
+    let mut table = TableBuilder::new(1, 5).build();
+    let mut link = CellContent::text("");
+    link.field_handle = Some(handle);
+    let linked = table.cell_mut(0, 0).unwrap();
+    linked.contents = vec![CellContent::text("Total"), link];
+    linked.value_handle = Some(handle);
+    table.cell_mut(0, 1).unwrap().value_handle = Some(handle);
+    let mut number = CellContent::text("");
+    number.value.value_type = CellValueType::Double;
+    number.value.numeric_value = 12.5;
+    table.cell_mut(0, 2).unwrap().contents = vec![number];
+    let block = table.cell_mut(0, 3).unwrap();
+    block.cell_type = CellType::Block;
+    block.value_handle = Some(doc.allocate_handle());
+    table.rows[0].cells.truncate(4);
+
+    let mut losses = ExtLosses::default();
+    let cells = table_cells(&doc, &table, &mut losses).unwrap();
+    assert_eq!(cells[0], ["Total 42", "42", "12.5", "", ""]);
+    assert_eq!(losses.formula_cells, 2);
+    assert_eq!(losses.numeric_cells, 1);
+}
+
+/// Return losses only for an emitted entity. A refused table is counted once
+/// by its caller even if we had already inspected some of its cells.
 pub(super) fn try_emit_extended(
     e: &EntityType,
-    handle: &str,
-    raw_layer: &str,
-    safe_layer: &str,
+    source: ExtSource<'_>,
     style: &ExtStyle<'_>,
     entities_json: &mut Option<Vec<Value>>,
     code: &mut String,
-) -> Result<bool, &'static str> {
+) -> Result<Option<ExtLosses>, &'static str> {
+    let ExtSource { doc, handle, raw_layer, safe_layer } = source;
+    let mut losses = ExtLosses::default();
     let appearance = Appearance::new(e.common(), style.color);
     let color_opt = appearance.js();
     let receiver = style.target;
@@ -756,14 +869,7 @@ pub(super) fn try_emit_extended(
             if nrows == 0 || ncols == 0 {
                 return Err("Table(empty)");
             }
-            let mut cells = Vec::with_capacity(nrows);
-            for r in 0..nrows {
-                let mut row = Vec::with_capacity(ncols);
-                for c in 0..ncols {
-                    row.push(sanitize_table_cell(tb.cell_text(r, c).unwrap_or(""))?);
-                }
-                cells.push(row);
-            }
+            let mut cells = table_cells(doc, tb, &mut losses)?;
             // `d.table` replays exact per-column widths and per-row heights; any size it cannot
             // take (zero, negative, non-finite) is reported instead of being clamped (#1183).
             let widths: Vec<f64> = tb.columns.iter().map(|c| c.width).collect();
@@ -782,7 +888,6 @@ pub(super) fn try_emit_extended(
             };
             let at = [tb.insertion_point.x, tb.insertion_point.y];
             let at_js = fmt_pt(at[0], at[1]).ok_or("Table(invalid)")?;
-            let cells_json = json!(cells);
             let mut opts = json!({
                 "layer": safe_layer,
                 "column_widths": widths,
@@ -794,10 +899,12 @@ pub(super) fn try_emit_extended(
                 "type": "table",
                 "layer": raw_layer,
                 "at": at,
-                "cells": cells_json,
+                "cells": cells,
                 "column_widths": widths,
             });
             rec[height_key] = height_value;
+            escape_table_cells(&mut cells)?;
+            let cells_json = json!(cells);
             Some((
                 rec,
                 format!("{receiver}.table({at_js}, {cells_json}, {});", js_opts(&opts, style.stroke)),
@@ -806,14 +913,14 @@ pub(super) fn try_emit_extended(
         _ => None,
     };
     let Some((mut rec, line)) = emitted else {
-        return Ok(false);
+        return Ok(None);
     };
     appearance.record(&mut rec);
     if let Some(list) = entities_json.as_mut() {
         list.push(rec);
     }
     let _ = writeln!(code, "{line}");
-    Ok(true)
+    Ok(Some(losses))
 }
 
 pub(super) fn decompile_angular_3pt_dim(
