@@ -173,3 +173,27 @@ fn a_manual_unit_on_full_measure_is_not_drawing_evidence() {
     assert_eq!(out["scale_source"], "explicit_override", "{out}");
     assert!(question_ids(&out).iter().any(|id| id == "base_unit"), "{out}");
 }
+
+#[test]
+fn rooms_and_symbols_feed_drawing_calibration_and_reject_manual_override() {
+    for mode in ["--rooms", "--symbols"] {
+        let cal = measure(CALIBRATED, &[mode]);
+        assert!(
+            !question_ids(&cal).iter().any(|id| id == "base_unit"),
+            "{mode} on calibrated unitless drawing must not ask base_unit: {cal}"
+        );
+        assert!(cal.get("calibrated_m_per_unit").is_none(), "{mode}: {cal}");
+
+        let uncal = measure(UNCALIBRATED, &[mode]);
+        assert!(
+            question_ids(&uncal).iter().any(|id| id == "base_unit"),
+            "{mode} on uncalibrated unitless drawing must still ask base_unit: {uncal}"
+        );
+
+        let manual = measure(CALIBRATED, &[mode, "--unit", "mm"]);
+        assert!(
+            question_ids(&manual).iter().any(|id| id == "base_unit"),
+            "{mode} --unit mm is an explicit override, not drawing evidence: {manual}"
+        );
+    }
+}

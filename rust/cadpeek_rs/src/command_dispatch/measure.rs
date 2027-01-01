@@ -236,13 +236,15 @@ impl<'a> MeasureRequest<'a> {
         let id = || request_doc_id_or_derive(o.file);
         if self.flags.symbols {
             let body = self.symbols(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, None, true, false)?;
+            let (_, context) =
+                finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure symbols result", &ResponseEnvelope::with_context(id(), body, context));
         }
         if self.flags.rooms {
             let body = self.rooms(bbox)?;
-            let (_, context) = finish(&body.active_layout, None, None, true, false)?;
+            let (_, context) =
+                finish(&body.active_layout, None, body.calibrated_m_per_unit, true, false)?;
             return output
                 .write("measure rooms result", &ResponseEnvelope::with_context(id(), body, context));
         }

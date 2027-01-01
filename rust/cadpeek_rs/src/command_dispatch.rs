@@ -3033,6 +3033,10 @@ fn execute_measure_symbols_at(
         total_field_instances: rep.total_field_instances,
         total_legend_excluded: rep.total_legend_excluded,
         symbols: rep.symbols,
+        calibrated_m_per_unit: crate::measure_search::drawing_calibrated_m_per_unit(
+            (!rep.unit_inferred).then_some(rep.unit_to_mm / 1000.0),
+            &rep.scale_source,
+        ),
         degraded,
         degraded_reasons,
         degraded_hints,
