@@ -32,14 +32,17 @@ pub(crate) struct TableOutputSink<'a> {
     pub non_finite_table_count: &'a mut usize,
 }
 
+/// Shared XCLIP gate for ACAD_TABLE_CELL rows and `native_tables[].grid/rows/cells`, so
+/// `inspect --full` and its `query` replay count the same cells. Without a layout the cell
+/// has no bounds to test and stays in the grid (it never becomes a query row either).
 fn table_cell_in_clip(
-    layout: &hatch_table::MergedTableLayout,
+    layout: Option<&hatch_table::MergedTableLayout>,
     cell_pos: (usize, usize),
     placement: &TablePlacement<'_>,
 ) -> bool {
-    if placement.clips.is_empty() {
+    let Some(layout) = layout.filter(|_| !placement.clips.is_empty()) else {
         return true;
-    }
+    };
     let wbounds = layout.cell_bounds(cell_pos.0, cell_pos.1, |x, y| placement.mat.apply(x, y));
     placement.in_clip((wbounds[0] + wbounds[2]) * 0.5, (wbounds[1] + wbounds[3]) * 0.5)
 }
@@ -159,17 +162,17 @@ pub(crate) fn extract_table_entity(
         for (c_idx, cell) in row.cells.iter().enumerate() {
             let ctxt = resolve_table_cell_text(doc, cell);
             if !ctxt.is_empty() {
+                seen_cell_texts.insert(ctxt.clone()); // still dedupes clipped block copies
+                if !table_cell_in_clip(merged_layout.as_ref(), (r_idx, c_idx), placement) {
+                    continue;
+                }
                 cell_count += 1;
-                seen_cell_texts.insert(ctxt.clone());
                 if r_idx < n_rows_usize && c_idx < n_cols_usize {
                     grid_2d[r_idx][c_idx] = ctxt.clone();
                 }
                 let Some(layout) = &merged_layout else {
                     continue;
                 };
-                if !table_cell_in_clip(layout, (r_idx, c_idx), placement) {
-                    continue;
-                }
                 let bounds = layout.cell_bounds(r_idx, c_idx, |x, y| {
                     let (wx, wy) = mat.apply(x, y);
                     rot.rotate_xy(wx, wy)
