@@ -1452,7 +1452,7 @@ impl NormalizedScene {
     }
 
     /// [`Self::degraded_reasons`] of a request that reads no areas.
-    pub fn placement_reasons(&self) -> Vec<String> {
+    pub(super) fn placement_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
         let mut push_unique = |reason: String| {
             if !reasons.contains(&reason) {
@@ -1471,9 +1471,8 @@ impl NormalizedScene {
         if let Some(r) = leaf_visit::unknown_extents_reason(self.unknown_underlay_extents) {
             push_unique(r);
         }
-        if self.unresolved_blocks.count > 0 {
-            push_unique(crate::DegradedReasonKind::UnresolvedBlockRefs
-                .format_with_count(self.unresolved_blocks.count));
+        if let Some(r) = self.unresolved_block_refs_reason() {
+            push_unique(r);
         }
         if self.missing_xrefs_count > 0 {
             push_unique(
@@ -1486,17 +1485,8 @@ impl NormalizedScene {
                 crate::DegradedReasonKind::XrefCycleTruncated.format_with_count(xref_cycle_count),
             );
         }
-        if self.depth_truncated_count > 0 {
-            push_unique(
-                crate::DegradedReasonKind::SceneTruncated
-                    .format_with_count(self.depth_truncated_count),
-            );
-        }
-        if self.cycle_refs_count > 0 {
-            push_unique(format!("block_cycle_refs({})", self.cycle_refs_count));
-        }
-        if self.truncated && self.cycle_refs_count == 0 && self.depth_truncated_count == 0 {
-            push_unique("scene_entity_limit_truncated".to_string());
+        for r in self.traversal_limit_reasons() {
+            push_unique(r);
         }
         if let Some(ref r) = self.units.units_unavailable_reason {
             if r.starts_with("invalid_plot_paper_units") {
@@ -1512,14 +1502,29 @@ impl NormalizedScene {
     /// Why some host INSERT placements of this scene were never expanded, so any count of
     /// `block_instances` is a lower bound: unresolved block references, block depth and cycle
     /// limits, and the MINSERT cap or entity budget (`scene_entity_limit_truncated`). Unlike
-    /// [`Self::placement_reasons`] it leaves out geometry, XREF, plot-unit and document probe
+    /// the crate-private `placement_reasons` it leaves out geometry, XREF, plot-unit and document probe
     /// reasons, which never drop a host placement.
     pub fn placement_expansion_reasons(&self) -> Vec<String> {
+        self.unresolved_block_refs_reason()
+            .into_iter()
+            .chain(self.traversal_limit_reasons())
+            .collect()
+    }
+
+    /// `unresolved_block_refs(n)` when some INSERT names a block the document does not define.
+    /// Shared by [`Self::placement_reasons`] and [`Self::placement_expansion_reasons`].
+    fn unresolved_block_refs_reason(&self) -> Option<String> {
+        (self.unresolved_blocks.count > 0).then(|| {
+            crate::DegradedReasonKind::UnresolvedBlockRefs
+                .format_with_count(self.unresolved_blocks.count)
+        })
+    }
+
+    /// Block traversal limits, in report order: depth truncation, block cycles, and the MINSERT
+    /// cap or entity budget when neither of those caused the truncation. Shared by
+    /// [`Self::placement_reasons`] and [`Self::placement_expansion_reasons`].
+    fn traversal_limit_reasons(&self) -> Vec<String> {
         let mut reasons = Vec::new();
-        if self.unresolved_blocks.count > 0 {
-            reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs
-                .format_with_count(self.unresolved_blocks.count));
-        }
         if self.depth_truncated_count > 0 {
             reasons.push(
                 crate::DegradedReasonKind::SceneTruncated
