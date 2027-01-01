@@ -5,7 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "eval"))
 
 from edit_fidelity_spike import ATTR_VALUE
-from four_dim_draw_suite import _check_apartment_move, _check_block_attributes
+from four_dim_draw_suite import _check_apartment_move, _check_block_attributes, _eval_corpus_strict_edits
 from four_dim_gate import evaluate_ratchet, observed_limits, read_limits, structure_summary_lines
 from four_dim_takeoff_pdf_suite import _check_canteen_dimensions, _eval_corpus_pdf_roundtrip_fidelity
 from four_dim_metrics import (
@@ -453,6 +453,48 @@ class TestReforgedFourDimGate(unittest.TestCase):
             nod_stray = export(root / "nod_stray.dxf", 0x103, added=True, nod=True, stray=True, lineage="102", journal="j1")
             missed_nod = oda_strict_compare_pair(nod_stray_before, nod_stray, {"100", "101"})
             self.assertEqual((missed_nod["strict_clean"], missed_nod["export_objects_left_in_place"]), (False, 1), missed_nod)
+
+    def test_strict_edit_hands_the_receipts_added_handles_to_the_oda_audit_1306(self) -> None:
+        """The corpus strict edit asks for its changes and audits with the two handles they list (#1306)."""
+        receipts = {
+            "both": {"changes": [{"op": "add", "handle_hex": "a8071", "id": "c"}, {"op": "add", "handle_hex": "a8072", "id": "l"}]},
+            # Without `include_changes` the receipt lists no change, which once left the audit blind.
+            "none": {"entities_created": 2},
+            "one": {"changes": [{"op": "add", "handle_hex": "a8071"}]},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            items = []
+            for name in receipts:
+                src = root / f"{name}.dwg"
+                src.write_bytes(b"AC1032" + b"\0" * 32)
+                items.append(CorpusItem(src, f"{name}.dwg", ".dwg", "AC1032", "tier1_core", 1))
+            codes: list[str] = []
+
+            def runner(args: list[str]) -> tuple[int, dict, str]:
+                code, sub = args[args.index("--code") + 1], Path(args[args.index("--workspace") + 1])
+                codes.append(code)
+                (sub / "edited.dwg").write_bytes(b"AC1032" + b"\1" * 32)
+                name = list(receipts)[int(sub.name.removeprefix("c_"))]
+                return 0, {"result": receipts[name]}, ""
+
+            audit = Mock(return_value={"strict_clean": True})
+            convert = Mock(side_effect=lambda _bin, dwgs, timeout: {k: v.with_suffix(".dxf") for k, v in dwgs.items()})
+            tally = Tally()
+            with patch("four_dim_draw_suite.oda_batch_convert_to_dxf", convert), patch("four_dim_draw_suite.oda_strict_compare_pair", audit):
+                _eval_corpus_strict_edits(runner, items, "ODAFileConverter", lambda _p: None, root / "work", tally)
+
+        self.assertTrue(codes and all("include_changes: true" in c for c in codes))
+        self.assertEqual(audit.call_count, 1)
+        self.assertEqual(audit.call_args.args[2], {"A8071", "A8072"})
+        by_id = {r["id"]: r for r in tally.records}
+        self.assertEqual(by_id["strict_edit::both.dwg"]["status"], "strict_pass")
+        self.assertEqual(
+            (by_id["strict_edit::none.dwg"]["status"], by_id["strict_edit::none.dwg"]["reason"]), ("fail", "receipt lists 0 of 2 added handles")
+        )
+        self.assertEqual(
+            (by_id["strict_edit::one.dwg"]["status"], by_id["strict_edit::one.dwg"]["reason"]), ("fail", "receipt lists 1 of 2 added handles")
+        )
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
