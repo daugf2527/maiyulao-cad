@@ -211,9 +211,11 @@ fn working_set_refusal_opens_the_deferred_summary_instead_of_failing() {
         .expect("a working-set refusal must still open the sheet");
     let summary = &tight["inspect"];
     assert_eq!(summary["expansion_deferred"], true);
-    assert_eq!(summary["expansion_deferred_reason"], "resource_limit");
+    // A working-set (memory budget) refusal is told apart from the fixed hard caps.
+    assert_eq!(summary["expansion_deferred_reason"], "memory_budget");
     let detail = summary["expansion_deferred_detail"].as_str().expect("refusal detail");
     assert!(detail.contains("ResourceLimitExceeded"), "{detail}");
+    assert!(detail.contains("available budget"), "{detail}");
     assert_eq!(summary["visible_entities"], 1);
     assert!(summary.get("bbox").is_none());
     assert_eq!(summary["texts"], serde_json::json!([]));

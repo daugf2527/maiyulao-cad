@@ -15,6 +15,7 @@ export type Inspect = {
     visible_entities: number
     mega_sheet_entities?: number
     expansion_deferred?: boolean
+    expansion_deferred_reason?: 'clamped_array' | 'entity_budget' | 'memory_budget' | 'resource_limit' | null
     probe: { version_code: string; file_size_bytes: number }
     texts?: { height: number }[]
     title_block?: Record<string, unknown> | null

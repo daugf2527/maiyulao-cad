@@ -309,6 +309,19 @@ fn opening_limits(
     }
 }
 
+/// `expansion_deferred_reason` for a walker error the opening may degrade on, or `None` when
+/// the error must still fail the opening. Only `ResourceLimit` refusals qualify; the working-set
+/// (memory budget) admission is reported apart from the other hard caps (expansion budget,
+/// entity/step limits) so the client can tell "this process is short on memory right now" from
+/// "this drawing exceeds a fixed limit".
+fn budget_refusal_reason(err: &CadError) -> Option<&'static str> {
+    match err {
+        CadError::ResourceLimit { memory_budget: true, .. } => Some("memory_budget"),
+        CadError::ResourceLimit { memory_budget: false, .. } => Some("resource_limit"),
+        _ => None,
+    }
+}
+
 /// Preflight array expansion before requesting the normal inspect walker. The initial
 /// view of a large drawing must still open without building its expanded scene (#991).
 fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
@@ -366,10 +379,10 @@ fn inspect_web_fast(backend: &NativeWebBackend, doc_path: &Path, layout: &str) -
                 // inspection reservation) against the budget left in this process. A budget
                 // refusal degrades to the deferred summary; every other error still fails.
                 let err = CadError::from(raw);
-                if err.code() != crate::CadErrorCode::ResourceLimit {
+                let Some(reason) = budget_refusal_reason(&err) else {
                     return Err(err);
-                }
-                deferred_reason = Some("resource_limit");
+                };
+                deferred_reason = Some(reason);
                 deferred_detail = Some(err.to_string());
             }
         }
@@ -658,7 +671,7 @@ fn measure_in_request(
     request.write_single(&region, |_| Ok(None), ValueJson)
 }
 
-fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+fn audit_in_request(doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
@@ -705,7 +718,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         multi_body.native = Some(&native);
         return serde_json::to_value(ResponseEnvelope::with_context(
             doc_id,
-            multi_body,
+            command_dispatch::with_drawing_spec(multi_body, doc_path, spec)?,
             envelope.unwrap_or_default(),
         ))
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
@@ -749,7 +762,8 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         line_faces: None,
         spec_audit: None,
     });
-    serde_json::to_value(ResponseEnvelope::new(doc_id, body))
+    let checked = command_dispatch::with_drawing_spec(body, doc_path, spec)?;
+    serde_json::to_value(ResponseEnvelope::new(doc_id, checked))
         .map_err(|e| CadError::runtime(format!("Failed serializing audit response: {e}")))
 }
 
@@ -1044,8 +1058,12 @@ impl WebCadBackend for NativeWebBackend {
     }
 
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.audit_with_spec(doc_path, layout, false)
+    }
+
+    fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout))
+        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
@@ -1670,4 +1688,36 @@ pub fn run_web_cli(opts: WebCliOptions) -> Result<(), CadError> {
         done.store(true, Ordering::Release);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod budget_refusal_tests {
+    use super::budget_refusal_reason;
+    use crate::CadError;
+
+    #[test]
+    fn working_set_refusal_is_reported_as_memory_budget() {
+        let err = CadError::resource_memory_limit("inspect working set 22119168 bytes");
+        assert_eq!(budget_refusal_reason(&err), Some("memory_budget"));
+        // The parsed form the walker actually returns keeps the same classification.
+        let parsed = CadError::from_message("ResourceLimitExceeded: working set exceeds available budget");
+        assert_eq!(budget_refusal_reason(&parsed), Some("memory_budget"));
+    }
+
+    #[test]
+    fn other_hard_caps_keep_the_generic_reason() {
+        for err in [
+            CadError::expansion_budget_exceeded("too many expanded entities"),
+            CadError::resource_limit("nested blocks"),
+        ] {
+            assert_eq!(budget_refusal_reason(&err), Some("resource_limit"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn non_budget_errors_are_not_degradable() {
+        for err in [CadError::runtime("boom"), CadError::parse_error("bad header")] {
+            assert_eq!(budget_refusal_reason(&err), None, "{err:?}");
+        }
+    }
 }
