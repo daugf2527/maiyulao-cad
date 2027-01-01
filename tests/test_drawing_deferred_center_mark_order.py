@@ -165,5 +165,5 @@ def test_center_mark_of_circle_is_counted_by_save(tmp_path, max_entities, ok):
         assert data["result"] == max_entities
         assert len(ezdxf.readfile(tmp_path / "out.dxf").modelspace()) == max_entities
     else:
-        assert data.get("message") == f"entities[1]: maximum {max_entities} generated Model entities", data
+        assert data.get("message") == f"entities[1]: maximum {max_entities} generated Model entities (script line 3)", data
         assert not (tmp_path / "out.dxf").exists()

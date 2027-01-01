@@ -126,7 +126,8 @@ const NATIVE_METHODS: &[&str] = &[
     "dts",
     "help",
     "sourceLine",
-    "traceEnabled",
+    "checkHatch",
+    "checkLineweight",
 ];
 
 /// Execution options for `maiyulao-cad eval` and MCP `cad_eval`.
@@ -308,8 +309,8 @@ struct CadCompilerHost {
     sessions: HashMap<String, drawing_session::DrawingSessionHandle>,
     next_session_id: u64,
     checkpoints: CheckpointTracker,
-    /// The script line of the current native call, only in a traced run.
-    traced_line: Option<usize>,
+    /// Needed for diagnostics even when trace recording is disabled.
+    user_line: Option<usize>,
 }
 
 impl CadCompilerHost {
@@ -333,7 +334,7 @@ impl CadCompilerHost {
             sessions: HashMap::new(),
             next_session_id: 1,
             checkpoints: CheckpointTracker::new(),
-            traced_line: None,
+            user_line: None,
         }
     }
 
@@ -623,8 +624,6 @@ impl CadCompilerHost {
             }
             "irCreate" => self.handle_ir_create(args),
             "irLoad" => self.handle_ir_load(args),
-            // Run-level, so the stdlib can decide line tracing on its first draw.
-            "traceEnabled" => Ok(HostReturn::Json(json!(crate::cad_trace::is_enabled()))),
             "exportXlsx" => self.handle_export_xlsx(args).map_err(String::from),
             "dts" => Ok(HostReturn::Json(Value::String(COMPILER_DTS.to_owned()))),
             "help" => {
@@ -634,7 +633,10 @@ impl CadCompilerHost {
                     COMPILER_DTS,
                 ))))
             }
-            "sourceLine" => Ok(HostReturn::Json(json!(self.traced_line))),
+            "sourceLine" => Ok(HostReturn::Json(json!(self.user_line))),
+            "checkHatch" | "checkLineweight" => {
+                Self::check_drawing_argument(method, args).map_err(String::from)
+            }
             _ => match dispatch_geometry_kernel(method, args) {
                 Some(result) => result.map(HostReturn::Json).map_err(String::from),
                 None => Err(format!(
@@ -642,6 +644,16 @@ impl CadCompilerHost {
                 )),
             },
         }
+    }
+
+    fn check_drawing_argument(method: &str, args: &[Value]) -> Result<HostReturn, crate::CadError> {
+        let raw = args.first().ok_or_else(|| crate::CadError::invalid_args("missing drawing argument"))?;
+        if method == "checkHatch" {
+            crate::drawing::check_hatch_boundary(raw)?;
+        } else {
+            crate::drawing::check_lineweight(raw, args.get(1) == Some(&Value::Bool(true)))?;
+        }
+        Ok(HostReturn::Json(Value::Null))
     }
 
     fn handle_compile_drawing(&self, args: &[Value]) -> Result<HostReturn, crate::CadError> {
@@ -947,7 +959,7 @@ impl CadVmHost for CadCompilerHost {
     }
 
     fn at_user_line(&mut self, line: Option<usize>) {
-        self.traced_line = line.filter(|_| crate::cad_trace::is_enabled());
+        self.user_line = line;
     }
 
     fn call_module(
@@ -976,7 +988,7 @@ impl CadVmHost for CadCompilerHost {
             ),
             Err(e) => (None, None, Some(e.as_str())),
         };
-        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "traceEnabled") {
+        if !matches!(method, "drawingCreate" | "drawingUsage" | "sourceLine" | "checkHatch" | "checkLineweight") {
             let step = build_module_trace(method, &args, json_out, open_summary, err_str);
             self.checkpoints.record_step(step);
         }
@@ -5020,13 +5032,17 @@ d.save("nested_replay.dwg");
 const rd = cad.open("nested_replay.dwg", {{ layout: "Model", auto_rotate: false }});
 const ins = rd.inserts();
 const parentIns = ins.find(i => i.block === "PARENT");
+const childKept = rd.decompile().code.includes('b.insert("CHILD"');
 rd.close();
-return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null }};"#
+return {{ count: ins.length, attrs: parentIns ? parentIns.attrs : null, childKept }};"#
             ),
             &opts,
         )
         .unwrap_or_else(|e| panic!("nested replay failed: {e}\nCODE:\n{ncode}"));
-        assert_eq!(nested_rep["result"]["count"], json!(2), "{nested_rep}");
+        // `inserts()` lists the top-level PARENT only; the CHILD nested in its definition
+        // survives the round trip inside the block, not as a reference of the layout (#1334).
+        assert_eq!(nested_rep["result"]["count"], json!(1), "{nested_rep}");
+        assert_eq!(nested_rep["result"]["childKept"], json!(true), "{nested_rep}");
         assert_eq!(nested_rep["result"]["attrs"]["TAG1"], json!("HELLO"), "{nested_rep}");
         let _ = std::fs::remove_dir_all(&dir);
     }
