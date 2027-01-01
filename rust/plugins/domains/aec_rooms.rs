@@ -442,16 +442,18 @@ fn room_label_candidate<'a>(s: &'a str, usage: LabelUse<'_>) -> (&'a str, i32) {
                 }
                 if first.is_none() {
                     let (mut start, mut end) = (line, line);
-                    if use_lexicon && is_room_head_line(line) {
-                        if let Some(before) = previous.filter(|l| l.chars().any(char::is_alphabetic)) {
-                            start = before;
-                        }
-                    } else if use_lexicon {
-                        if let Some(&after) = lines.get(index + 1).filter(|l| is_room_head_line(l)) {
-                            end = after;
+                    if use_lexicon {
+                        // CONFERENCE / ROOM: a name takes the bare ROOM wrapped below it.
+                        if !is_room_head_line(line) {
+                            if let Some(&after) = lines.get(index + 1).filter(|l| is_room_head_line(l)) {
+                                end = after;
+                            }
                         }
                         // MASTER / BEDROOM and GUEST / BEDROOM are two rooms, not two
-                        // called BEDROOM: keep the qualifier wrapped onto the line above.
+                        // called BEDROOM, and STAFF / ROOM is not a room called ROOM: keep
+                        // the qualifier wrapped onto the line above. A bare ROOM takes the
+                        // same qualifier, never a note, a number, an area or an attribute,
+                        // and never past the label length.
                         if let Some(before) = previous.filter(|l| is_name_qualifier(l, usage)) {
                             if fits_room_name(span_lines(text, before, end)) {
                                 start = before;

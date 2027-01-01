@@ -161,6 +161,16 @@ mod tests {
                 ("面积\n卧室", "卧室"),
                 // The joined name keeps the 24-character limit of a label.
                 ("EXECUTIVE LEADERSHIP\nOFFICE", "OFFICE"),
+                // A bare ROOM takes only the same qualifiers as any room word.
+                ("STAFF\nROOM", "STAFF\nROOM"),
+                ("WALK-IN\nROOM", "WALK-IN\nROOM"),
+                ("TYP.\nROOM", "ROOM"),
+                ("NOTE\nROOM", "ROOM"),
+                ("PROVIDE GRAB BARS AT\nROOM", "ROOM"),
+                ("12.5M2\nROOM", "ROOM"),
+                ("A-501\nROOM", "ROOM"),
+                ("面积\nROOM", "ROOM"),
+                ("EXECUTIVE LEADERSHIP\nROOM", "ROOM"),
             ] {
                 assert_eq!(room_label_candidate(label, usage), (name, 100), "{label}");
             }
