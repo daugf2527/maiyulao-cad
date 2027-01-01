@@ -6,7 +6,10 @@ import { isList, isOneOf, isRaw, isVec } from '../../editing/checks.ts'
 import { parseShape } from '../../editing/shape.ts'
 import { readable } from './readable.ts'
 
-/** The most steps for one request. After that the page asks the person if the AI may go on. A script gives at most 2,048. */
+/**
+ * The most steps for one request. After that the page asks the person if the AI may go on. It is also below the 2,047 objects
+ * that one script can give (`__DRAWING_CHUNK_SIZE` in cad_stdlib.js is 2,048, and from there on `toSpec` refuses).
+ */
 export const MAX_STEPS = 2000
 
 /** One new object of the AI. */

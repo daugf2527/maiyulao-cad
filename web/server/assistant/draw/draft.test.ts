@@ -18,7 +18,7 @@ Object.assign(process.env, {
 // Read only now, because they look at the names above when they start.
 const { app } = await import('../../app.ts')
 const { stopChats } = await import('../chats.ts')
-const { drawingFor } = await import('./tool.ts')
+const { drawingFor, failure, scriptFor } = await import('./tool.ts')
 const { addUpload, cleanUp, getDoc } = await import('../../documents/store.ts')
 after(() => {
   stopChats()
@@ -567,4 +567,35 @@ test('draft hatches get draw_order to back, and fall back cleanly if draw_order 
     assert.deepEqual(retryKept.steps, [1, 2], `fallback mode=${mode}`)
     assert.deepEqual(retryKept.added.map(({ op, type }) => [op, type]), [['add', 'line'], ['add', 'hatch']], `fallback mode=${mode}`)
   }
+})
+
+/** An answer of `cad_eval` that failed, as the CLI writes it. */
+const failed = (error: Json) => ({ ok: false, error: JSON.stringify(error) })
+
+test('too many objects in one script names the limit that the CLI gives, one below its chunk', () => {
+  const said = failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'toSpec() is unavailable', detail: { chunk_size: 2048 } })).message
+  assert.match(said, /2048 objects or more/)
+  assert.match(said, /at most 2047/)
+  assert.match(said, /at most 2000 for one request/)
+  // Another chunk in a newer CLI, and the words follow it.
+  assert.match(failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'x', detail: { chunk_size: 10 } })).message, /10 objects or more[^]*at most 9\b/)
+})
+
+test('a streamed spec without a usable chunk size gives the words of the CLI, and never a wrong number', () => {
+  for (const detail of [undefined, {}, { chunk_size: '2048' }, { chunk_size: 1 }, { chunk_size: 0 }]) {
+    const said = failure(failed({ error_code: 'COACH_SPEC_STREAMED', message: 'toSpec() is unavailable here', ...(detail && { detail }) })).message
+    assert.match(said, /toSpec\(\) is unavailable here\nNothing of this script was drawn\./)
+    assert.doesNotMatch(said, /objects or more/)
+  }
+})
+
+test('the script of draw refuses autoLayoutLabels before it moves anything, with its own words', () => {
+  const script = scriptFor('d.autoLayoutLabels([])', 'mm')
+  // The override comes after `save` and before the code of the AI, so the AI cannot call the real one.
+  assert.ok(script.indexOf('d.autoLayoutLabels = ') > script.indexOf('d.save = '))
+  assert.ok(script.indexOf('d.autoLayoutLabels = ') < script.indexOf('d.autoLayoutLabels([])'))
+  const drawing = { save: () => {}, autoLayoutLabels: () => assert.fail('the real one ran'), toSpec: () => ({ entities: [] }) }
+  class Drawing { constructor() { return drawing } toSpec() {} }
+  const run = new Function('cad', script) as (cad: unknown) => unknown
+  assert.throws(() => run({ Drawing }), /d\.autoLayoutLabels\(\) cannot be used here\. Place each name yourself with d\.text or d\.mtext\./)
 })

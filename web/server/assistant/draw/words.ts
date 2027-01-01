@@ -33,7 +33,7 @@ The answer says how many objects were drawn, and why others were not.`
 export const DRAWING = `Drawing with draw
 You can only add. You cannot move, change or delete what is there, also not your own objects, so be right the first time: use "look" and "ask" for the unit, the layers and free space before you call this.
 "d" is a new, empty drawing in the unit of the open one, and "doc" is the open drawing, only to read, as in "ask". Each script starts again with an empty "d" and none of the variables of the one before, so give it all it needs. Call "return" or nothing at the end: the drawing comes out by itself. Do not save: functions that write files change nothing in the drawing. Layers cannot be made or changed.
-Draw in several scripts, so the person sees the first lines early: first walls and openings, then furniture, then names and dimensions. At most ${MAX_STEPS} objects for one request, and fewer than 2048 in one script. For more, the page asks the person by itself.
+Draw in several scripts, so the person sees the first lines early: first walls and openings, then furniture, then names and dimensions. At most ${MAX_STEPS} objects for one request, and so also in one script. For more, the page asks the person by itself.
 
 The calls, with points as [x, y] in the unit of the drawing and angles in degrees, against the clock, with 0 to the right. opts always takes layer:
 d.line(x1, y1, x2, y2, opts)  or  d.line([x1, y1], [x2, y2], opts)
@@ -47,7 +47,7 @@ d.hatch(points, { layer, pattern, pattern_scale, pattern_angle, holes, bulges })
 d.linearDim(p1, p2, { layer, axis, offset, style })    axis "x" is the horizontal size and "y" the vertical one. The line is at p1.y + offset for "x" and p1.x + offset for "y"
 d.alignedDim(p1, p2, { layer, offset, style })    the real distance. A positive offset is to the left, going from p1 to p2
 A dimension can take dim_line_point, a point on its line, instead of offset. Its number comes by itself.
-Nothing else is drawn: no blocks, inserts, tables, splines, fillet, trim, offset, mirror or array. Own colours and line types are left out, so choose the layer.
+Nothing else is drawn: no blocks, inserts, tables, splines, fillet, trim, offset, mirror, array or autoLayoutLabels. Own colours and line types are left out, so choose the layer.
 
 Draw as a professional in that field would, with the detail that makes each thing easy to recognise, and in the style that the drawing has already.
 - Use layers that the drawing has. Walls go on its wall layer, doors on its door layer, sizes on its dimension layer. Without a fitting one, use "0".

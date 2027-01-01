@@ -53,12 +53,19 @@ const UNITS: Record<number, string> = { 0.001: 'mm', 0.01: 'cm', 1: 'm', 0.0254:
 const NOT_SAVED = 'Nothing was saved. The objects are in the draft, and only the Keep of the person puts them into the drawing.'
 
 /**
+ * `autoLayoutLabels()` moves what is drawn to the native session, and `toSpec` then has nothing to give. It also draws on layers
+ * that the draft cannot make. So it says at once why, and does not look like a script with too many objects.
+ */
+const NO_LABELS = 'd.autoLayoutLabels() cannot be used here. Place each name yourself with d.text or d.mtext.'
+
+/**
  * The script that runs for `draw`. Its first line starts with our own words, so the lines of the AI keep their numbers.
  * The code is in a function of its own: a `return` in it ends the drawing and not the answer. A CLI without `toSpec` says so.
  * Many scripts end with `d.save`, and after a real one `toSpec` has nothing left to give. So it writes nothing, and says so.
+ * Without `save` and `autoLayoutLabels`, only too many objects can stop `toSpec` (`COACH_SPEC_STREAMED` in cad_stdlib.js).
  */
 export const scriptFor = (code: string, units: string | undefined) =>
-  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const d = new cad.Drawing(${JSON.stringify({ units })}); let wasSaved = false; d.save = () => { wasSaved = true; return { ok: false, saved: false, message: ${JSON.stringify(NOT_SAVED)} } }; ;(() => { ${code}\n})(); return Object.assign(d.toSpec(), { wasSaved })`
+  `if (typeof cad.Drawing?.prototype?.toSpec !== 'function') return null; const d = new cad.Drawing(${JSON.stringify({ units })}); let wasSaved = false; d.save = () => { wasSaved = true; return { ok: false, saved: false, message: ${JSON.stringify(NOT_SAVED)} } }; d.autoLayoutLabels = () => { throw new Error(${JSON.stringify(NO_LABELS)}) }; ;(() => { ${code}\n})(); return Object.assign(d.toSpec(), { wasSaved })`
 
 async function knownIn(doc: StoredDoc, signal: AbortSignal): Promise<Known> {
   const sheet = ['--layout=Model', '--no-rotate']
@@ -77,9 +84,13 @@ async function knownIn(doc: StoredDoc, signal: AbortSignal): Promise<Known> {
 }
 
 /** Why a script did not work, in words for the AI. */
-function failure(answer: Json): CliError {
-  const { code, text } = problemIn(answer)
-  if (code === 'COACH_SPEC_STREAMED') return new CliError('SCRIPT', 'The script made more than 2048 objects, so nothing of it was drawn. Draw less in one script.')
+export function failure(answer: Json): CliError {
+  const { code, text, detail } = problemIn(answer)
+  // From this many objects on, the CLI keeps them itself (`__DRAWING_CHUNK_SIZE` in cad_stdlib.js), so the number comes from its error.
+  const most = (detail as Json | undefined)?.chunk_size
+  if (code === 'COACH_SPEC_STREAMED' && typeof most === 'number' && most > 1) {
+    return new CliError('SCRIPT', `The script made ${most} objects or more, and one script can give at most ${most - 1}, so nothing of it was drawn. Draw fewer in one script: at most ${MAX_STEPS} for one request.`)
+  }
   return new CliError('SCRIPT', `${text || 'The script did not work.'}\nNothing of this script was drawn.`)
 }
 

@@ -297,7 +297,8 @@ test('a script that does not end, makes too much or fails draws nothing, and the
     return said
   }
   assert.match(await why('while (true) {}'), /Instruction budget exceeded[^]*Nothing of this script was drawn/)
-  assert.match(await why('for (let i = 0; i < 2100; i++) d.line(0, i, 1, i)'), /more than 2048 objects/)
+  assert.match(await why('for (let i = 0; i < 2100; i++) d.line(0, i, 1, i)'), /2048 objects or more, and one script can give at most 2047/)
+  assert.match(await why("d.line(0, 0, 100, 0)\nd.autoLayoutLabels([{ id: 'a', anchor: [0, 0], width: 4, height: 2 }])"), /autoLayoutLabels\(\) cannot be used here[^]*Nothing of this script was drawn/)
   assert.match(await why('d.line(0, 0, 100, 0)\nd.line(0, 0, nope, 0)'), /unknown variable nope[^]*Line 2:/)
   assert.match((await draw("d.line(0, 0, 100, 0, { layer: 'No such layer' })")).said, /There is no layer/)
   assert.equal(await dxfOf(doc.id), original)
