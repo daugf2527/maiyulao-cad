@@ -171,6 +171,9 @@ impl PriorExport {
     /// Read the previous manifest; a missing, non-regular or unparsable one lists nothing, so
     /// nothing is purged. One over the byte cap also purges nothing but is reported as degraded.
     pub(super) fn read(out_root: &Path) -> Self {
+        if !is_real_dir(out_root) {
+            return Self::default();
+        }
         let path = out_root.join(MANIFEST_FILE);
         let manifest = match read_prior_manifest(&path, MAX_PRIOR_MANIFEST_BYTES) {
             ManifestRead::Parsed(manifest) => manifest,
@@ -205,6 +208,10 @@ impl PriorExport {
             tiles_over_cap: self.tiles_over_cap,
             ..PurgeReport::default()
         };
+        if !is_real_dir(out_root) {
+            report.failed_files += usize::from(!self.tiles.is_empty() || self.geojson || self.index_html);
+            return report;
+        }
         let mut touched_dirs: HashSet<(u32, u32)> = HashSet::new();
         if let Some(ext) = self.tile_ext {
             let same_ext = next.tile_ext == Some(ext);
@@ -212,9 +219,19 @@ impl PriorExport {
                 if same_ext && next.tiles.contains(&(z, x, y)) {
                     continue;
                 }
-                let tile = out_root.join(z.to_string()).join(x.to_string()).join(format!("{y}.{ext}"));
-                remove_owned_file(&tile, &mut report);
-                touched_dirs.insert((z, x));
+                let z_dir = out_root.join(z.to_string());
+                let x_dir = z_dir.join(x.to_string());
+                match (check_real_dir(&z_dir), check_real_dir(&x_dir)) {
+                    (DirState::Missing, _) | (DirState::Real, DirState::Missing) => continue,
+                    (DirState::Real, DirState::Real) => {
+                        let tile = x_dir.join(format!("{y}.{ext}"));
+                        remove_owned_file(&tile, &mut report);
+                        touched_dirs.insert((z, x));
+                    }
+                    _ => {
+                        report.failed_files += 1;
+                    }
+                }
             }
         }
         if self.geojson && !next.writes_geojson {
@@ -228,10 +245,29 @@ impl PriorExport {
     }
 }
 
-fn remove_owned_file(path: &Path, report: &mut PurgeReport) {
-    // `symlink_metadata` so a directory squatting on a tile name is never descended into.
+enum DirState {
+    Real,
+    Missing,
+    Unsafe,
+}
+
+fn check_real_dir(path: &Path) -> DirState {
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => report.failed_files += 1,
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => DirState::Real,
+        Ok(_) => DirState::Unsafe,
+        Err(e) if e.kind() == ErrorKind::NotFound => DirState::Missing,
+        Err(_) => DirState::Unsafe,
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    matches!(check_real_dir(path), DirState::Real)
+}
+
+fn remove_owned_file(path: &Path, report: &mut PurgeReport) {
+    // `symlink_metadata` so neither a directory nor a symlink squatting on an output name is touched.
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => report.failed_files += 1,
         Ok(_) => match fs::remove_file(path) {
             Ok(()) => report.removed_files += 1,
             Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -244,19 +280,27 @@ fn remove_owned_file(path: &Path, report: &mut PurgeReport) {
 
 /// Drop `z/x` and then `z` directories the purge emptied; non-empty directories stay.
 fn prune_empty_tile_dirs(out_root: &Path, touched: &HashSet<(u32, u32)>) {
+    if !is_real_dir(out_root) {
+        return;
+    }
     let mut zooms: HashSet<u32> = HashSet::new();
     for &(z, x) in touched {
-        remove_dir_if_empty(&out_root.join(z.to_string()).join(x.to_string()));
-        zooms.insert(z);
+        let z_dir = out_root.join(z.to_string());
+        if is_real_dir(&z_dir) {
+            remove_dir_if_empty(&z_dir.join(x.to_string()));
+            zooms.insert(z);
+        }
     }
     for z in zooms {
         remove_dir_if_empty(&out_root.join(z.to_string()));
     }
 }
 
-/// `true` when `dir` was empty and is gone; a writer racing to repopulate it keeps it in place.
+/// `true` when `dir` was a real empty directory and is gone; symlinks are never descended into.
 fn remove_dir_if_empty(dir: &Path) -> bool {
-    fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none()) && fs::remove_dir(dir).is_ok()
+    is_real_dir(dir)
+        && fs::read_dir(dir).is_ok_and(|mut it| it.next().is_none())
+        && fs::remove_dir(dir).is_ok()
 }
 
 #[cfg(test)]
@@ -503,5 +547,36 @@ mod tests {
         }
         assert!(root.join("0/0/0.png").exists());
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlinked_parent_dirs_and_symlinked_outputs() {
+        let root = scratch("symlink_parents");
+        let outside = scratch("symlink_outside");
+        put(&outside, "0/0.png", "keep");
+        let out_root = root.join("out");
+        fs::create_dir_all(&out_root).expect("mkdir out");
+        std::os::unix::fs::symlink(&outside, out_root.join("1")).expect("symlink z dir");
+        put(&out_root, "2/0/0.png", "old");
+        let link_tile = out_root.join("3/0/0.png");
+        fs::create_dir_all(link_tile.parent().unwrap()).expect("mkdir 3/0");
+        std::os::unix::fs::symlink(outside.join("0/0.png"), &link_tile).expect("symlink leaf");
+
+        let prior = PriorExport {
+            tiles: vec![(1, 0, 0), (2, 0, 0), (3, 0, 0)],
+            tile_ext: Some("png"),
+            ..PriorExport::default()
+        };
+        let kept = HashSet::new();
+        let next = NewExport { tiles: &kept, tile_ext: Some("png"), writes_geojson: false, writes_index_html: false };
+        let report = prior.purge_superseded(&out_root, &next);
+        assert_eq!((report.removed_files, report.failed_files), (1, 2), "{report:?}");
+        assert!(outside.join("0/0.png").exists(), "target outside out_root must survive");
+        assert!(!out_root.join("2/0/0.png").exists());
+        assert!(out_root.join("1").symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(link_tile.symlink_metadata().unwrap().file_type().is_symlink());
+        fs::remove_dir_all(&root).expect("cleanup");
+        fs::remove_dir_all(&outside).expect("cleanup");
     }
 }
