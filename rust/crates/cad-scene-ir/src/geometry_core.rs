@@ -3952,7 +3952,37 @@ mod leaf_bbox_tests {
         assert!((bb.0 - 10.0).abs() < 1e-6 && (bb.1 - 20.0).abs() < 1e-6 && (bb.2 - 40.0).abs() < 1e-6 && (bb.3 - 60.0).abs() < 1e-6, "{bb:?}");
         let mut ins_frz = Insert::new("B", Vector3::ZERO);
         ins_frz.common.layer = "INS_FRZ".into();
-        assert_eq!(annotated_entity_bbox(&view, &EntityType::Insert(ins_frz), &anno, (1.0, 0.0, false)).expect("ok"), None);
+        let ins_frz_ent = EntityType::Insert(ins_frz);
+        assert_eq!(annotated_entity_bbox(&view, &ins_frz_ent, &anno, (1.0, 0.0, false)).expect("ok"), None);
+
+        // With `layer_states = None`, `block_child_shown` still reads `doc.layers` directly
+        // (`None` strictly means invisible/FROZEN, never "unknown"): FROZEN stays None, OFF keeps VIS.
+        let mut ins_off_none = Insert::new("B", Vector3::ZERO);
+        ins_off_none.common.layer = "INS_OFF".into();
+        let bb_none = entity_bbox_rotated_indexed_with_layers(
+            &doc, &EntityType::Insert(ins_off_none), &blk_bboxes, None, None, 1.0, 0.0, false,
+        )
+        .expect("VIS child with layer_states=None");
+        assert!((bb_none.0 - 10.0).abs() < 1e-6 && (bb_none.2 - 40.0).abs() < 1e-6, "{bb_none:?}");
+        assert_eq!(
+            entity_bbox_rotated_indexed_with_layers(&doc, &ins_frz_ent, &blk_bboxes, None, None, 1.0, 0.0, false),
+            None
+        );
+
+        // Nested INSERT on layer "0" inside an OFF INSERT still shows inner explicit VIS child.
+        let mut outer_br = BlockRecord::new("OUTER_B");
+        let mut inner = Insert::new("B", Vector3::ZERO);
+        inner.common.layer = "0".into();
+        outer_br.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("inner"));
+        doc.block_records.add(outer_br).expect("OUTER_B");
+        let blk_bboxes = compute_block_bboxes(&doc, &ls);
+        let view_outer = BboxViewCtx { doc: &doc, blk_bboxes: &blk_bboxes, layer_states: &ls, xclip_index: &xclip };
+        let mut outer_ins = Insert::new("OUTER_B", Vector3::ZERO);
+        outer_ins.common.layer = "INS_OFF".into();
+        let bb_nested = annotated_entity_bbox(&view_outer, &EntityType::Insert(outer_ins), &anno, (1.0, 0.0, false))
+            .expect("ok")
+            .expect("nested VIS child");
+        assert!((bb_nested.0 - 10.0).abs() < 1e-6 && (bb_nested.2 - 40.0).abs() < 1e-6, "{bb_nested:?}");
     }
 
     /// UCS votes come from the text an insert on an off layer still draws (#1452): its text on a
