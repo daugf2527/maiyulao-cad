@@ -71,7 +71,18 @@ pub use transaction::{create_blank_web_drawing, edit, edit_and_warm_cache_typed}
 /// `CadDocument::is_dynamic_block` misses, while inspect lists its parameters) is
 /// refused too.
 pub(crate) fn is_dynamic_block_record(doc: &acadrust::CadDocument, block: acadrust::Handle) -> bool {
-    cad_kernel::block_record_dynamic_definition(doc, block, None).is_some()
+    is_dynamic_block_record_in(doc, block, None)
+}
+
+/// [`is_dynamic_block_record`] for a gate asking about many records of `doc`, which
+/// passes one [`cad_kernel::DynamicBlockIndex`] of `doc` for all of them: unindexed,
+/// each record without an extension dictionary of its own walks every object.
+pub(crate) fn is_dynamic_block_record_in(
+    doc: &acadrust::CadDocument,
+    block: acadrust::Handle,
+    index: Option<&cad_kernel::DynamicBlockIndex>,
+) -> bool {
+    cad_kernel::block_record_dynamic_definition(doc, block, index).is_some()
 }
 
 /// Shared cap on model + operation + block-definition entities when creating or exporting a drawing.

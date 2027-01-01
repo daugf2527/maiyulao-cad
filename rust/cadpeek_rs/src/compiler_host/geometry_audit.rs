@@ -293,12 +293,23 @@ pub(super) fn extract_inserts(
     scene: &NormalizedScene,
     filter: &InsertFilter<'_>,
 ) -> Vec<Value> {
-    let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
-    let blk_pat = filter.block.map(str::to_ascii_lowercase);
-    // One index for every placement: each unindexed lookup of an INSERT without an
-    // extension dictionary walked every object of the drawing.
-    let dynamic_blocks = cad_kernel::DynamicBlockIndex::default();
+    // One filter, so one index, for every placement: each unindexed lookup of an
+    // INSERT without an extension dictionary walked every object of the drawing.
+    let block = filter.block.map(crate::BlockNameFilter::new);
+    collect_inserts(doc, parent_path, placements, scene, filter, block.as_ref())
+}
 
+/// [`extract_inserts`] with its block filter, and that filter's one index, built by
+/// the caller.
+fn collect_inserts(
+    doc: &CadDocument,
+    parent_path: &Path,
+    placements: &[LayoutPlacement<'_>],
+    scene: &NormalizedScene,
+    filter: &InsertFilter<'_>,
+    block: Option<&crate::BlockNameFilter>,
+) -> Vec<Value> {
+    let decode_ctx = DocDecodeCtx::from_doc(doc, Some(parent_path));
     let mut out = Vec::new();
     for placement in placements {
         let Some(ins) = cad_kernel::as_insert(placement.entity) else {
@@ -315,12 +326,8 @@ pub(super) fn extract_inserts(
         if !filter.layers.is_empty() && !filter.layers.contains(&c.layer.to_ascii_lowercase()) {
             continue;
         }
-        if let Some(ref pat) = blk_pat {
-            let (effective, _) =
-                crate::resolve_effective_block_name_in(doc, ins, Some(&dynamic_blocks));
-            if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
-                continue;
-            }
+        if block.is_some_and(|block| !block.matches(doc, ins)) {
+            continue;
         }
         let folded = cad_kernel::fold_insert_attribs(ins.attributes.iter().map(|att| {
             cad_kernel::AttribEntry::new(
@@ -1027,5 +1034,105 @@ mod tests {
         let top_json = entity_to_rich_json(&top_line, &doc, &sc, false);
         assert_eq!(top_json["start"], json!([10.0, 20.0]));
         assert_eq!(top_json["end"], json!([30.0, 40.0]));
+    }
+
+    /// A DWG drawing with `Parent` (a dynamic definition whose graph is found only by
+    /// its owner), its evaluated copy `*U1` (linked by the record's own
+    /// `AcDbBlockRepBTag`) and the static `Bench`, one model-space INSERT of `*U1`
+    /// and one of `Bench`.
+    fn owner_only_dynamic_copy() -> acadrust::CadDocument {
+        use acadrust::objects::{
+            BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject, ObjectType,
+        };
+        use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+        let mut doc = acadrust::CadDocument::new();
+        doc.dwg_source_version = Some(acadrust::types::DxfVersion::AC1032);
+        let mut handles = Vec::new();
+        for (name, anonymous) in [("Parent", false), ("*U1", true), ("Bench", false)] {
+            let mut record = acadrust::tables::BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            record.flags.anonymous = anonymous;
+            handles.push(record.handle);
+            doc.block_records.add(record).expect("add block");
+        }
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = handles[0];
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+        tag.add_value(XDataValue::Integer16(1));
+        tag.add_value(XDataValue::Handle(handles[0]));
+        doc.set_object_xdata_record(handles[1], tag);
+        for (name, x) in [("*U1", 0.0), ("Bench", 10.0)] {
+            let insert = acadrust::entities::Insert::new(name, acadrust::Vector3::new(x, 0.0, 0.0));
+            doc.add_entity(EntityType::Insert(insert)).expect("insert");
+        }
+        doc
+    }
+
+    #[test]
+    fn insert_block_filter_decides_every_placement_by_one_index() {
+        let doc = owner_only_dynamic_copy();
+        let scene =
+            crate::scene_ir::build_normalized_scene_with_opts(&doc, None, "Model", false, &[])
+                .unwrap();
+        let placements: Vec<LayoutPlacement<'_>> = doc
+            .entities()
+            .filter(|e| cad_kernel::as_insert(e).is_some())
+            .map(|entity| LayoutPlacement { entity, viewport_space: None, bbox: None })
+            .collect();
+        assert_eq!(placements.len(), 2);
+        let layers = HashSet::new();
+        let filter = |block| InsertFilter { block, layers: &layers, include_hidden: true };
+        let path = Path::new("fixture.dwg");
+        let blocks = |rows: Vec<Value>| -> Vec<String> {
+            let mut names: Vec<String> =
+                rows.iter().map(|r| r["block"].as_str().unwrap().to_owned()).collect();
+            names.sort();
+            names
+        };
+
+        // Positive: the copy is listed by its parent's name, through the public entry
+        // (one fresh index) and through an index built from this drawing.
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(Some("PARENT")))),
+            ["*U1"]
+        );
+        let full = crate::BlockNameFilter::with_index(
+            "parent",
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries()),
+        );
+        let rows = collect_inserts(&doc, path, &placements, &scene, &filter(Some("parent")), Some(&full));
+        assert_eq!(blocks(rows), ["*U1"]);
+        // No block filter lists every placement; the static block by its own name.
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(None))),
+            ["*U1", "Bench"]
+        );
+        assert_eq!(
+            blocks(extract_inserts(&doc, path, &placements, &scene, &filter(Some("bench")))),
+            ["Bench"]
+        );
+
+        // Negative: an index whose owner table lacks Parent proves every placement is
+        // decided by the filter's one index; a per-INSERT walk over every object would
+        // still find the graph and list the copy.
+        let blind = crate::BlockNameFilter::with_index(
+            "parent",
+            cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default()),
+        );
+        let rows = collect_inserts(&doc, path, &placements, &scene, &filter(Some("parent")), Some(&blind));
+        assert!(rows.is_empty(), "{rows:?}");
     }
 }

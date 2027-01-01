@@ -135,7 +135,7 @@ pub fn extract_referenced_block_definitions(
     doc: &CadDocument,
     referenced_names: &[String],
 ) -> Vec<BlockDefinitionOut> {
-    extract_with_index(doc, referenced_names, &cad_kernel::DynamicBlockIndex::default())
+    extract_with_index(doc, referenced_names, cad_kernel::DynamicBlockIndex::default())
 }
 
 /// [`extract_referenced_block_definitions`] deciding every record's
@@ -144,17 +144,19 @@ pub fn extract_referenced_block_definitions(
 fn extract_with_index(
     doc: &CadDocument,
     referenced_names: &[String],
-    index: &cad_kernel::DynamicBlockIndex,
+    index: cad_kernel::DynamicBlockIndex,
 ) -> Vec<BlockDefinitionOut> {
-    let mut export = BlockExport::default();
+    let mut export = BlockExport { index, ..BlockExport::default() };
     for raw_name in referenced_names {
-        collect_block_def_postorder(doc, index, raw_name, &mut export);
+        collect_block_def_postorder(doc, raw_name, &mut export);
     }
     export.definitions
 }
 
 #[derive(Default)]
 struct BlockExport {
+    /// The one index of the exported document every record's dynamic test asks.
+    index: cad_kernel::DynamicBlockIndex,
     visited: HashSet<String>,
     stack: Vec<String>,
     definitions: Vec<BlockDefinitionOut>,
@@ -235,12 +237,7 @@ fn append_placements(
     Some(())
 }
 
-fn collect_block_def_postorder(
-    doc: &CadDocument,
-    index: &cad_kernel::DynamicBlockIndex,
-    raw_name: &str,
-    export: &mut BlockExport,
-) {
+fn collect_block_def_postorder(doc: &CadDocument, raw_name: &str, export: &mut BlockExport) {
     if cad_kernel::check_block_expand(export.stack.len(), raw_name, &export.stack)
         != cad_kernel::BlockExpandGuard::Allow
     {
@@ -262,7 +259,7 @@ fn collect_block_def_postorder(
     for &h in &br.entity_handles {
         if let Some(ent) = doc.get_entity(h) {
             if let Some(ins) = cad_kernel::expander::as_insert(ent) {
-                collect_block_def_postorder(doc, index, &ins.block_name, export);
+                collect_block_def_postorder(doc, &ins.block_name, export);
             }
         }
     }
@@ -470,7 +467,7 @@ fn collect_block_def_postorder(
         is_anonymous: br.is_anonymous(),
         // The graph test (as scene, stats and inspect), not `is_dynamic_block`, which
         // misses a DWG dictionary found only by its owner; `index` keeps it O(1).
-        is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, Some(index))
+        is_dynamic_block: cad_kernel::dynamic_evaluation_graph(doc, br.handle, Some(&export.index))
             .is_some(),
         entity_count: br.entity_handles.len(),
         attdefs,
@@ -987,14 +984,14 @@ mod tests {
         assert!(!doc.is_dynamic_block(handles[0]));
         assert_eq!(flags(extract_referenced_block_definitions(&doc, &names)), expected);
         let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
-        assert_eq!(flags(extract_with_index(&doc, &names, &full)), expected);
+        assert_eq!(flags(extract_with_index(&doc, &names, full)), expected);
 
         // Negative: an index whose owner table lacks Parent proves every record is
         // decided by that index alone; a per-record walk over all objects (the
         // quadratic path) would still find the graph.
         let blind = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
         assert_eq!(
-            flags(extract_with_index(&doc, &names, &blind)),
+            flags(extract_with_index(&doc, &names, blind)),
             vec![("Parent".to_owned(), false), ("Bench".to_owned(), false)]
         );
     }

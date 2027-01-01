@@ -381,13 +381,23 @@ pub fn extract_dynamic_blocks_from_entities<'a>(
     entities
         .into_iter()
         .filter_map(cad_kernel::as_insert)
-        .filter_map(|insert| {
-            let definition = InsertDefinition::of(doc, insert, Some(&index));
-            definition
-                .is_dynamic()
-                .then(|| extract_defined_instance(doc, insert, &definition, Some(&index)))
-        })
+        .filter_map(|insert| extract_dynamic_block_instance_in(doc, insert, &index))
         .collect()
+}
+
+/// [`extract_dynamic_block_instance`] for a caller asking about many `INSERT`s of
+/// `doc`, through its one `index`; None for a static `INSERT`, which stops at the
+/// facts that make it static. Without a shared index, each `INSERT` that has no
+/// extension dictionary of its own walks every object of the drawing.
+pub fn extract_dynamic_block_instance_in(
+    doc: &CadDocument,
+    insert: &Insert,
+    index: &DynamicBlockIndex,
+) -> Option<DynamicBlockInstanceInfo> {
+    let definition = InsertDefinition::of(doc, insert, Some(index));
+    definition
+        .is_dynamic()
+        .then(|| extract_defined_instance(doc, insert, &definition, Some(index)))
 }
 
 /// Extract dynamic block info for every `INSERT` entity in model space.

@@ -379,6 +379,41 @@ pub fn resolve_effective_block_name_in(
     }
 }
 
+/// The `block` filter of one raw INSERT listing (`inserts`, `rawEntities`), tested
+/// as [`block_name_filter_matches`] against [`resolve_effective_block_name_in`].
+///
+/// It carries one [`cad_kernel::DynamicBlockIndex`] for every INSERT it is asked
+/// about: without it, each INSERT that has no extension dictionary of its own walks
+/// every object of the drawing, so a listing grows with INSERTs times objects.
+/// Build one filter per listing of one unchanged drawing, outside the loop.
+pub struct BlockNameFilter {
+    pat_lower: String,
+    index: cad_kernel::DynamicBlockIndex,
+}
+
+impl BlockNameFilter {
+    /// A filter for `pat` (any case) whose index fills from the drawing it is first asked about.
+    pub fn new(pat: &str) -> Self {
+        Self::with_index(pat, cad_kernel::DynamicBlockIndex::default())
+    }
+
+    /// A filter for `pat` (any case) answered through `index`, an index of the one
+    /// drawing every later [`Self::matches`] call passes.
+    pub fn with_index(pat: &str, index: cad_kernel::DynamicBlockIndex) -> Self {
+        Self {
+            pat_lower: pat.to_ascii_lowercase(),
+            index,
+        }
+    }
+
+    /// Whether `ins` of `doc` passes: its effective (dynamic parent) or raw block name
+    /// holds the pattern, case-insensitively.
+    pub fn matches(&self, doc: &CadDocument, ins: &acadrust::entities::Insert) -> bool {
+        let (effective, _) = resolve_effective_block_name_in(doc, ins, Some(&self.index));
+        block_name_filter_matches(&effective, &ins.block_name, &self.pat_lower)
+    }
+}
+
 pub fn iter_object_entries_deterministic<'a>(
     doc: &'a CadDocument,
 ) -> Vec<(acadrust::Handle, &'a ObjectType)> {
@@ -918,6 +953,100 @@ pub fn entity_has_invalid_coords(e: &EntityType) -> bool {
             !vec3_is_valid(&o.upper_left_corner) || !vec3_is_valid(&o.lower_right_corner)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod block_name_filter_tests {
+    use super::*;
+    use acadrust::entities::Insert;
+    use acadrust::objects::{BlockEvaluationGraph, Dictionary, DynamicBlockData, DynamicBlockObject};
+    use acadrust::tables::BlockRecord;
+    use acadrust::types::{DxfVersion, Vector3};
+    use acadrust::xdata::{ExtendedDataRecord, XDataValue};
+
+    /// A DWG drawing with `Parent` (a dynamic definition whose graph is found only by
+    /// its owner), its evaluated copy `*U1` (linked by the record's own
+    /// `AcDbBlockRepBTag`, which the native lookup misses on a DWG record) and the
+    /// static `Bench`, with one INSERT of `*U1` and one of `Bench`.
+    fn fixture() -> CadDocument {
+        let mut doc = CadDocument::new();
+        doc.dwg_source_version = Some(DxfVersion::AC1032);
+        let mut handles = Vec::new();
+        for (name, anonymous) in [("Parent", false), ("*U1", true), ("Bench", false)] {
+            let mut record = BlockRecord::new(name);
+            record.handle = doc.allocate_handle();
+            record.flags.anonymous = anonymous;
+            handles.push(record.handle);
+            doc.block_records.add(record).expect("add block");
+        }
+        let (parent, copy) = (handles[0], handles[1]);
+        let (root, node) = (doc.allocate_handle(), doc.allocate_handle());
+        let mut dict = Dictionary::new();
+        dict.handle = root;
+        dict.owner = parent;
+        dict.add_entry("ACAD_ENHANCEDBLOCK", node);
+        doc.objects.insert(root, ObjectType::Dictionary(dict));
+        doc.objects.insert(
+            node,
+            ObjectType::DynamicBlock(DynamicBlockObject {
+                handle: node,
+                owner: root,
+                data: DynamicBlockData::EvaluationGraph(BlockEvaluationGraph::default()),
+                ..Default::default()
+            }),
+        );
+        let mut tag = ExtendedDataRecord::new("AcDbBlockRepBTag");
+        tag.add_value(XDataValue::Integer16(1));
+        tag.add_value(XDataValue::Handle(parent));
+        doc.set_object_xdata_record(copy, tag);
+        for (name, x) in [("*U1", 0.0), ("Bench", 10.0)] {
+            doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(x, 0.0, 0.0))))
+                .expect("insert");
+        }
+        doc
+    }
+
+    /// The raw block names of the INSERTs `filter` passes, sorted.
+    fn passing(doc: &CadDocument, filter: &BlockNameFilter) -> Vec<String> {
+        let mut names: Vec<String> = doc
+            .entities()
+            .filter_map(cad_kernel::as_insert)
+            .filter(|ins| filter.matches(doc, ins))
+            .map(|ins| ins.block_name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn block_filter_finds_the_dynamic_parent_through_its_own_index() {
+        let doc = fixture();
+        // Positive: the copy passes by its parent's name, in any case, through a fresh
+        // index and through one built from this drawing; raw names pass too.
+        for pat in ["parent", "PARENT", "Par"] {
+            assert_eq!(passing(&doc, &BlockNameFilter::new(pat)), ["*U1"], "{pat}");
+        }
+        let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
+        assert_eq!(passing(&doc, &BlockNameFilter::with_index("parent", full)), ["*U1"]);
+        assert_eq!(passing(&doc, &BlockNameFilter::new("*u1")), ["*U1"]);
+        assert_eq!(passing(&doc, &BlockNameFilter::new("bench")), ["Bench"]);
+        // Extremes: an empty pattern passes every INSERT, an unknown one none.
+        assert_eq!(passing(&doc, &BlockNameFilter::new("")), ["*U1", "Bench"]);
+        assert!(passing(&doc, &BlockNameFilter::new("window")).is_empty());
+    }
+
+    #[test]
+    fn block_filter_asks_only_its_index() {
+        let doc = fixture();
+        // Negative: an index whose owner table lacks Parent proves every INSERT is
+        // decided by the filter's one index; a per-INSERT walk over every object (the
+        // INSERTs x objects path) would still find the graph and pass the copy.
+        let blind = || cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
+        assert!(passing(&doc, &BlockNameFilter::with_index("parent", blind())).is_empty());
+        // Raw names still pass, whatever the index holds.
+        assert_eq!(passing(&doc, &BlockNameFilter::with_index("*U1", blind())), ["*U1"]);
+        assert_eq!(passing(&doc, &BlockNameFilter::with_index("bench", blind())), ["Bench"]);
     }
 }
 

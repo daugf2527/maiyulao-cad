@@ -965,14 +965,12 @@ impl OpenDocHandle {
         .into_iter()
         .map(|s| s.to_ascii_uppercase())
         .collect();
-        let block_pat = opts
+        // One filter, so one index, for the whole listing: each unindexed lookup of an
+        // INSERT without an extension dictionary walked every object of the drawing.
+        let block_filter = opts
             .and_then(|o| o.get("block").or_else(|| o.get("block_name")))
             .and_then(Value::as_str)
-            .map(str::to_ascii_lowercase);
-
-        // One index for the whole listing: each unindexed lookup of an INSERT without an
-        // extension dictionary walked every object of the drawing.
-        let dynamic_blocks = cad_kernel::DynamicBlockIndex::default();
+            .map(crate::BlockNameFilter::new);
         let mut rows = Vec::new();
         for e in self.top_level_space_entities()? {
             let c = e.common();
@@ -999,16 +997,11 @@ impl OpenDocHandle {
                 }
             }
             let ins_opt = cad_kernel::as_insert(e);
-            if let Some(ref pat) = block_pat {
+            if let Some(filter) = &block_filter {
                 let Some(ins) = ins_opt else {
                     continue;
                 };
-                let (effective, _) = crate::resolve_effective_block_name_in(
-                    &self.cached.doc,
-                    ins,
-                    Some(&dynamic_blocks),
-                );
-                if !crate::block_name_filter_matches(&effective, &ins.block_name, pat) {
+                if !filter.matches(&self.cached.doc, ins) {
                     continue;
                 }
             }

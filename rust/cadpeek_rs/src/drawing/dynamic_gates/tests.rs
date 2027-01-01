@@ -76,6 +76,35 @@ fn dynamic_record_test_follows_the_owner_aware_graph() {
 }
 
 #[test]
+fn blockify_gate_decides_every_target_by_one_shared_index() {
+    let (doc, [parent, bench], [parent_ins, bench_ins]) = fixture();
+    let gate = |h: Handle, index: &cad_kernel::DynamicBlockIndex| {
+        let ent = doc.get_entity(h).expect("target");
+        super::block_ops::ensure_blockifiable_entity(&doc, ent, h, index)
+    };
+    // Positive: one index built from this drawing answers both targets, the nested
+    // owner-only dynamic INSERT refused and the static one accepted, as the
+    // unindexed record test does.
+    let full = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(doc.owned_dictionaries());
+    assert!(super::is_dynamic_block_record_in(&doc, parent, Some(&full)));
+    let err = gate(parent_ins, &full).unwrap_err().to_string();
+    assert!(err.contains("blockify refuses dynamic"), "{err}");
+    gate(bench_ins, &full).expect("static target");
+    let fresh = cad_kernel::DynamicBlockIndex::default();
+    assert!(gate(parent_ins, &fresh).is_err());
+    gate(bench_ins, &fresh).expect("static target");
+
+    // Negative: an index whose owner table lacks Parent proves each target asks only
+    // the shared index; a per-target walk over every object would still refuse it.
+    let blind = cad_kernel::DynamicBlockIndex::with_owned_dictionaries(Default::default());
+    assert!(!super::is_dynamic_block_record_in(&doc, parent, Some(&blind)));
+    assert!(super::is_dynamic_block_record_in(&doc, parent, None));
+    gate(parent_ins, &blind).expect("blind index sees a static record");
+    gate(bench_ins, &blind).expect("static target");
+    assert!(!super::is_dynamic_block_record_in(&doc, bench, Some(&full)));
+}
+
+#[test]
 fn rename_block_refuses_an_owner_only_dynamic_definition() {
     let (mut doc, _, _) = fixture();
     let err = run(
