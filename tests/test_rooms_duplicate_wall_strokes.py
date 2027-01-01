@@ -187,6 +187,44 @@ def test_repeating_a_free_standing_wall_stroke_changes_nothing(
         assert run(copies) == single, copies
 
 
+# 10 m x 5 m split at x = 5000 by a 400 mm pier between two 1500 mm doorways.  The pier is
+# shorter than the 500 mm minimum doorway, so it takes the short-repeated-stroke branch.
+PIER_ROOMS: list[Seg] = [
+    (0, 0, 10000, 0),
+    (10000, 0, 10000, 5000),
+    (10000, 5000, 0, 5000),
+    (0, 5000, 0, 0),
+    (5000, 0, 5000, 1000),
+    (5000, 4400, 5000, 5000),
+]
+PIER = [(5000, 2500, 5000, 2900), (5000, 2900, 5000, 2500), (5000, 2500, 5000, 2900)]
+
+
+@pytest.mark.parametrize(("rot_deg", "off"), TRANSFORMS)
+@pytest.mark.parametrize("copies", [2, 3])
+def test_a_repeated_short_pier_keeps_both_facing_doorways(
+    tmp_path: Path, copies: int, rot_deg: float, off: tuple[float, float]
+) -> None:
+    # A pier shorter than a doorway drawn two or three times (one copy reversed) still faces a
+    # wall end across each doorway.  Its copies may not cast corner rays, but they must keep
+    # both facing bridges, so the plan gives exactly what one copy gives: two 25 m2 rooms.
+    labels = [("A室", 2500, 2500), ("B室", 7500, 2500)]
+
+    def run(n: int) -> dict:
+        walls = PIER_ROOMS + PIER[:n]
+        return _measure(_plan(tmp_path / f"pier_{n}.dxf", walls, labels, rot_deg=rot_deg, off=off))
+
+    def doors(out: dict) -> list:
+        return sorted((d["source"], round(d["clear_width_mm"], 3)) for d in out["door_openings"])
+
+    single, repeated = run(1), run(copies)
+    assert _rooms(single) == [(("A室",), 25.0), (("B室",), 25.0)], single["rooms"]
+    assert doors(single) == [("virtual_bridge", 1500.0)] * 2, single["door_openings"]
+    assert _rooms(repeated) == _rooms(single), repeated["rooms"]
+    assert doors(repeated) == doors(single), repeated["door_openings"]
+    assert repeated["rooms_meta"]["virtual_bridges_inserted"] == 2, repeated["rooms_meta"]
+
+
 FIXTURE_04 = ROOT / "tests" / "fixtures" / "takeoff_bench" / "04_open_doorway_diagonal_room.dxf"
 
 

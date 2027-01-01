@@ -730,6 +730,7 @@ pub(crate) fn single_line_door_bridges(
 
     // Count distinct wall directions at each end, even when a stroke is repeated.
     let mut free_ends: Vec<(usize, [f64; 2], [f64; 2])> = Vec::new();
+    let mut facing_only = std::collections::HashSet::new();
     for &si in sl_indices {
         let s = &cand_segs[si];
         let dx = s.b[0] - s.a[0];
@@ -765,10 +766,10 @@ pub(crate) fn single_line_door_bridges(
                 free_ends.push((si, pt, out_dir));
             }
         }
-        // A repeated stroke shorter than a doorway with two unsupported ends
-        // is still a floating mark. Its copies cannot supply wall evidence.
+        // A short repeated stroke can be a pier between facing doorways.
+        // Its copies alone cannot justify casting corner rays from a floating mark.
         if repeated && len < g_min && free_ends.len() == first_end + 2 {
-            free_ends.truncate(first_end);
+            facing_only.insert(si);
         }
     }
     if free_ends.is_empty() {
@@ -882,7 +883,7 @@ pub(crate) fn single_line_door_bridges(
 
     // Pass 2: Corner doorway ray-cast from remaining unused free wall ends into another wall
     for (idx, &(sa, pa, da)) in free_ends.iter().enumerate() {
-        if used[idx] {
+        if used[idx] || facing_only.contains(&sa) {
             continue;
         }
         let r1 = [pa[0] + da[0] * g_max, pa[1] + da[1] * g_max];

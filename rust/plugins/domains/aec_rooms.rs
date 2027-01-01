@@ -5146,6 +5146,28 @@ mod tests {
     }
 
     #[test]
+    fn single_line_duplicate_pier_keeps_both_facing_doorways() {
+        for y in [0., 1000.] {
+            let walls = [
+                wall_line([0., 0.], [3000., 0.]),
+                wall_line([4500., y], [4900., y]),
+                wall_line([4900., y], [4500., y]),
+                wall_line([6400., 0.], [10000., 0.]),
+            ];
+            let mut bridges = Vec::new();
+            single_line_door_bridges(&walls, &[0, 1, 2, 3], 10., 500., 2600., 0.98, &mut bridges);
+            if y == 0. {
+                assert_eq!(bridges, vec![
+                    ([3000., 0.], [4500., 0.]),
+                    ([4900., 0.], [6400., 0.]),
+                ]);
+            } else {
+                assert!(bridges.is_empty(), "{bridges:?}");
+            }
+        }
+    }
+
+    #[test]
     fn single_line_duplicate_strokes_do_not_bridge_an_isolated_mark_to_walls() {
         let mut walls = vec![
             wall_line([0., 0.], [10000., 0.]),
