@@ -8,6 +8,7 @@ Enforces project scoring discipline (`TEST_PLAN.md` & `paired-edit-v2/METHOD.md`
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import math
 import os
@@ -539,8 +540,14 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
     the exports themselves rather than on the allocator: an object the export made moves up with the
     handles the edit took, while one from the source DWG keeps its handle. Every object the before
     export holds from `first_new` up must therefore come back in the after export, in the same order,
-    holding the same, at a higher handle. Objects owned by an added entity are the export's data
-    for it, not one of the before export's.
+    holding the same, at a higher handle.
+
+    The after export may hold objects past `first_new` that match none of them: the export's data for
+    an added entity (owned by it), and objects the edit allocates besides the entities its receipt
+    lists, such as the `MAIYULAO_LINEAGE_V1` XRECORD the first edit of an AC1021+ DWG adds to the named
+    objects dictionary. They are new, so they are skipped rather than paired by position, which would
+    shift every later pair. Matching is greedy, which finds every object whenever they all come back
+    in order; the count past zero is only a lower bound.
     """
 
     def past(snapshot: dict[str, Any]) -> list[tuple[int, str]]:
@@ -554,12 +561,19 @@ def _export_objects_left_in_place(s0: dict[str, Any], s1: dict[str, Any], first_
             at = s1["owners"][at]
         return at in added
 
-    before = past(s0)
     after = [(v, h) for v, h in past(s1) if not owned_by_added(h)]
-    misplaced = abs(len(before) - len(after))
-    for (v0, h0), (v1, h1) in zip(before, after):
-        if v1 <= v0 or s0["contents"][h0] != s1["contents"][h1]:
+    values = [v for v, _ in after]
+    by_content: dict[str, list[int]] = {}
+    for i, (_, h) in enumerate(after):
+        by_content.setdefault(s1["contents"][h], []).append(i)
+    misplaced, at = 0, 0
+    for v0, h0 in past(s0):
+        slots = by_content.get(s0["contents"][h0], [])
+        k = bisect.bisect_left(slots, max(at, bisect.bisect_right(values, v0)))
+        if k == len(slots):
             misplaced += 1
+        else:
+            at = slots[k] + 1
     return misplaced
 
 

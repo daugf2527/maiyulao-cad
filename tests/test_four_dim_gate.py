@@ -304,6 +304,8 @@ class TestReforgedFourDimGate(unittest.TestCase):
             points_at: int | str = 0,
             circle_data: bool = False,
             stray: bool = False,
+            lineage: str = "",
+            journal: str = "",
         ) -> Path:
             made = [f"{first + i:X}" for i in range(5)]
             notes, record, spare, other, circle_notes = made
@@ -323,6 +325,8 @@ class TestReforgedFourDimGate(unittest.TestCase):
                 + pairs(0, "ENDSEC", 0, "SECTION", 2, "OBJECTS")
                 + pairs(0, "DICTIONARY", 5, "60", 330, "C", 100, "AcDbDictionary", 3, "OWN", 360, "61")
                 + pairs(0, "XRECORD", 5, "61", 330, "60", 100, "AcDbXrecord", 1, "own")
+                # The edit's lineage journal, owned by the named objects dictionary like the real one.
+                + (pairs(0, "XRECORD", 5, lineage, 330, "C", 100, "AcDbXrecord", 1, journal) if lineage else "")
                 + pairs(0, "DICTIONARY", 5, notes, 330, "50", 100, "AcDbDictionary", 3, "NOTES", 360, record)
                 + pairs(0, "XRECORD", 5, record, 330, notes, 100, "AcDbXrecord", 1, "notes")
                 + pairs(0, "XRECORD", 5, spare, 330, "C", 100, "AcDbXrecord", 1, "spare")
@@ -389,6 +393,27 @@ class TestReforgedFourDimGate(unittest.TestCase):
             changed.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
             edited = oda_strict_compare_pair(before, changed, {"100", "101"})
             self.assertEqual((edited["strict_clean"], edited["export_objects_left_in_place"]), (False, 1), edited)
+
+            # The first edit of an AC1021+ DWG with no journal allocates its lineage XRECORD after the added
+            # entities and outside the receipt's changes, so the export's objects start one handle later.
+            first_journal = export(root / "first_journal.dxf", 0x103, added=True, lineage="102", journal="j1")
+            journaled = oda_strict_compare_pair(before, first_journal, {"100", "101"})
+            self.assertTrue(journaled["strict_clean"], journaled)
+            self.assertEqual((journaled["shared_handles_checked"], journaled["export_objects_left_in_place"]), (4, 0))
+            # A later edit rewrites the journal in place, below the handles it allocates.
+            kept_journal = export(root / "kept_journal.dxf", 0x100, lineage="62", journal="j1")
+            next_journal = export(root / "next_journal.dxf", 0x102, added=True, lineage="62", journal="j2")
+            self.assertTrue(oda_strict_compare_pair(kept_journal, next_journal, {"100", "101"})["strict_clean"])
+            # Skipping the journal does not hide an object of the source DWG that kept its handle, nor one of
+            # the export that no longer holds the same.
+            stray_journal = export(root / "stray_journal.dxf", 0x103, added=True, stray=True, lineage="102", journal="j1")
+            missed = oda_strict_compare_pair(stray_before, stray_journal, {"100", "101"})
+            self.assertEqual((missed["strict_clean"], missed["export_objects_left_in_place"]), (False, 1), missed)
+            changed_journal = export(root / "changed_journal.dxf", 0x103, added=True, lineage="102", journal="j1")
+            text = changed_journal.read_text(encoding="utf-8")
+            changed_journal.write_text(text.replace("1\nspare\n", "1\nedited\n"), encoding="utf-8")
+            drifted = oda_strict_compare_pair(before, changed_journal, {"100", "101"})
+            self.assertEqual((drifted["strict_clean"], drifted["export_objects_left_in_place"]), (False, 1), drifted)
 
     def test_sampler_excludes_libredwg_tokens_and_assigns_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
