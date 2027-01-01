@@ -12,8 +12,19 @@ impl RoomText {
     /// - a block without quantities takes its name by line selection, which keeps
     ///   wrapped names (MASTER / BEDROOM, CONFERENCE / ROOM) and skips finishes,
     ///   references and notes.
+    #[cfg(test)]
     pub(super) fn from_label(
         text: &str,
+        is_mtext: bool,
+        rules: Option<&RoomLabelRules>,
+        xy: [f64; 2],
+    ) -> Self {
+        Self::from_label_with_raw(text, None, is_mtext, rules, xy)
+    }
+
+    pub(super) fn from_label_with_raw(
+        text: &str,
+        raw_text: Option<&str>,
         is_mtext: bool,
         rules: Option<&RoomLabelRules>,
         xy: [f64; 2],
@@ -23,7 +34,13 @@ impl RoomText {
         let (name, name_score) = match is_mtext.then(|| measured_title(text, rules)).flatten() {
             Some((end, score)) => (&text[..end], score),
             None if has_quantity_row(text) => (text, room_label_score(text, usage)),
-            None => room_label_candidate(text, usage),
+            None => match is_mtext
+                .then(|| raw_text.and_then(|raw| raw_mtext_primary_title(text, raw, rules)))
+                .flatten()
+            {
+                Some((end, score)) => (&text[..end], score),
+                None => room_label_candidate(text, usage),
+            },
         };
         // A name spanning lines of a CRLF source keeps plain line feeds, like MTEXT.
         let name = name.replace("\r\n", "\n");
@@ -84,6 +101,119 @@ fn measured_title(text: &str, rules: Option<&RoomLabelRules>) -> Option<(usize, 
     let score = room_label_score(title, LabelUse::Name(rules));
     // Do not turn the weak generic text fallback into a name for a list of notes.
     (score == EXPLICIT_NAME_SCORE).then_some((title.len(), score))
+}
+
+/// If an `MTEXT` drops font height via `\H<r>x;` (`0 < r < 1`) after a paragraph break `\P`,
+/// treat the preceding paragraphs as the primary room title and the smaller trailing lines as
+/// a subtitle (finish/note) without relying on a hardcoded finish-word dictionary.
+fn raw_mtext_primary_title(
+    text: &str,
+    raw: &str,
+    rules: Option<&RoomLabelRules>,
+) -> Option<(usize, i32)> {
+    if rules.and_then(|r| r.name_preference(text)).is_some() {
+        return None;
+    }
+    let title_lines = count_lines_before_smaller_mtext_para(raw)?;
+    let mut end = 0usize;
+    let mut seen = 0usize;
+    for line in text.split(['\n', '\r']) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        seen += 1;
+        end = (trimmed.as_ptr() as usize - text.as_ptr() as usize) + trimmed.len();
+        if seen == title_lines {
+            break;
+        }
+    }
+    if seen < title_lines || end == 0 || end >= text.len() {
+        return None;
+    }
+    let title = &text[..end];
+    if title.chars().filter(|&c| c != '\r').count() > 24 {
+        return None;
+    }
+    let mut score = room_label_score(title, LabelUse::Name(rules));
+    if score == 0
+        && title.chars().any(char::is_alphabetic)
+        && !title.chars().any(|c| c.is_ascii_digit())
+    {
+        // Short abbreviated tags like `B/R` carry explicit title-level MTEXT styling above a
+        // reduced-height subtitle; assign the minimum positive score so explicit words still win.
+        score = 1;
+    }
+    (score > 0).then_some((end, score))
+}
+
+fn count_lines_before_smaller_mtext_para(raw: &str) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut paras_before = 0usize;
+    let mut has_content = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'\\' {
+                has_content = true;
+                i += 2;
+                continue;
+            }
+            if next == b'P' {
+                if has_content {
+                    paras_before += 1;
+                    has_content = false;
+                }
+                i += 2;
+                if paras_before > 0 && starts_with_relative_height_drop(&raw[i..]) {
+                    return Some(paras_before);
+                }
+                continue;
+            }
+            if matches!(next, b'L' | b'l' | b'O' | b'o' | b'K' | b'k') {
+                i += 2;
+                continue;
+            }
+            if let Some(semi) = raw[i + 1..].find(';') {
+                i += 2 + semi;
+                continue;
+            }
+        }
+        if !matches!(bytes[i], b'{' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+            has_content = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn starts_with_relative_height_drop(rest: &str) -> bool {
+    let mut s = rest;
+    loop {
+        s = s.trim_start_matches(|c: char| c.is_whitespace() || c == '{' || c == '}');
+        let Some(after_slash) = s.strip_prefix('\\') else {
+            return false;
+        };
+        if let Some(tail) = after_slash.strip_prefix('H') {
+            let Some(semi) = tail.find(';') else {
+                return false;
+            };
+            let val = &tail[..semi];
+            let Some(num) = val.strip_suffix('x').or_else(|| val.strip_suffix('X')) else {
+                return false;
+            };
+            return num.parse::<f64>().is_ok_and(|r| r.is_finite() && r > 0.0 && r < 1.0);
+        }
+        if matches!(
+            after_slash.as_bytes().first().copied(),
+            Some(b'l' | b'L' | b'o' | b'O' | b'k' | b'K')
+        ) {
+            s = &after_slash[1..];
+            continue;
+        }
+        return false;
+    }
 }
 
 /// CJK spellings of square metres; the kernel's claimed-area grammar reads them as `㎡`.
@@ -233,5 +363,46 @@ mod tests {
         }
         assert!(!has_quantity_row("OFFICE 3M"));
         assert!(has_quantity_row("OFFICE\r3M"));
+    }
+
+    #[test]
+    fn formatted_mtext_relative_height_drop_splits_subtitle_without_lexicon() {
+        for (decoded, raw, want_name, want_min_score) in [
+            ("LAUNDRY\nTILE FLOOR", r"{\LLAUNDRY\P\H0.6667x;\lTILE FLOOR}", "LAUNDRY", 15),
+            ("B/R\nTILE FLOOR", r"{\LB/R\P\H0.6667x;\lTILE FLOOR}", "B/R", 1),
+            ("FORUM\nHRWD FLOOR", r"{\LFORUM\P\H0.6667x;\lHRWD FLOOR}", "FORUM", 15),
+            (
+                "MASTER\nBEDROOM\nHRWD FLOOR",
+                r"{\LMASTER\PBEDROOM\P\H0.6667x;\lHRWD FLOOR}",
+                "MASTER\nBEDROOM",
+                100,
+            ),
+            // Enlarged (>= 1.0x) following paragraphs must not be discarded as subtitles.
+            ("LAUNDRY\nTILE FLOOR", r"{\LLAUNDRY\P\H1.2x;\lTILE FLOOR}", "LAUNDRY\nTILE FLOOR", 15),
+            // Plain unformatted text keeps existing fallback semantics.
+            ("UNRELATED SPECIFICATION\nHRWD FLOOR", "", "UNRELATED SPECIFICATION\nHRWD FLOOR", -5),
+        ] {
+            let raw_opt = (!raw.is_empty()).then_some(raw);
+            let rt = RoomText::from_label_with_raw(decoded, raw_opt, true, None, [0.; 2]);
+            assert_eq!(rt.name(), want_name, "{decoded:?} / {raw:?}");
+            if want_min_score < 0 {
+                assert!(rt.name_score < 0, "{decoded:?} got {}", rt.name_score);
+            } else {
+                assert!(rt.name_score >= want_min_score, "{decoded:?} got {}", rt.name_score);
+            }
+        }
+        // Whole-block RulePack preference wins over MTEXT height splitting.
+        let rules = RoomLabelRules {
+            exclude_regex: Some(r"^LAUNDRY\nTILE FLOOR$".into()),
+            prefer_regex: None,
+        };
+        let excluded = RoomText::from_label_with_raw(
+            "LAUNDRY\nTILE FLOOR",
+            Some(r"{\LLAUNDRY\P\H0.6667x;\lTILE FLOOR}"),
+            true,
+            Some(&rules),
+            [0.; 2],
+        );
+        assert!(excluded.name_score < 0);
     }
 }
