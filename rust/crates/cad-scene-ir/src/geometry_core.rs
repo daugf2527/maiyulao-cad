@@ -17,6 +17,8 @@ use crate::{
     build_layer_states, check_block_expand, BlockExpandGuard, LayerState, MAX_BLOCK_DEPTH,
 };
 
+pub mod tolerance;
+
 /// Preserve the caller's short-segment policy and the original endpoint bits.
 #[inline]
 pub fn nearest_segment_point(
@@ -666,12 +668,9 @@ pub fn text_visual_corners_2d_with_font(
         Some(&decode_ctx.shx_registry),
     )
     .0;
-    let trimmed = txt.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
+    let visible = crate::decode_ctx::single_line_visible_text(&txt)?;
     let h = t.height.abs().max(1e-12);
-    let est_w = estimate_cad_text_width(trimmed, h, t.width_factor).max(h * 0.25);
+    let est_w = estimate_cad_text_width(visible, h, t.width_factor).max(h * 0.25);
     let v_align_default = match t.vertical_alignment {
         TextVerticalAlignment::Top => 1.0,
         TextVerticalAlignment::Middle => 0.5,
@@ -814,18 +813,39 @@ pub fn attrib_fit_span(
     Some(if unset || !span.is_finite() { 0.0 } else { span })
 }
 
-pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
-    let fit = attrib_fit_span(att.horizontal_alignment, att.insertion_point, att.alignment_point);
-    let use_align = fit.is_none()
-        && (att.horizontal_alignment != acadrust::entities::HorizontalAlignment::Left
-            || att.vertical_alignment != acadrust::entities::VerticalAlignment::Baseline)
-        && att.alignment_point.x.is_finite()
-        && att.alignment_point.y.is_finite();
-    let pt = if use_align {
-        att.alignment_point
+/// OCS point an ATTRIB or ATTDEF is anchored at, shared by query, extents, render and the
+/// viewport clip so they can never disagree (#1233).
+///
+/// Any justification other than left/baseline anchors at the alignment point (DXF group 11 is
+/// meaningful whenever group 72 or 74 is nonzero), and an explicit origin is a valid anchor,
+/// as for TEXT (#1206). Aligned/Fit start at the insertion point and span to the alignment
+/// point (#1165). A non-finite alignment point has no defined anchor and keeps the insertion.
+pub fn attribute_anchor_ocs_point(
+    h_align: acadrust::entities::HorizontalAlignment,
+    v_align: acadrust::entities::VerticalAlignment,
+    insertion: acadrust::types::Vector3,
+    alignment: acadrust::types::Vector3,
+) -> acadrust::types::Vector3 {
+    let use_align = attrib_fit_span(h_align, insertion, alignment).is_none()
+        && (h_align != acadrust::entities::HorizontalAlignment::Left
+            || v_align != acadrust::entities::VerticalAlignment::Baseline)
+        && alignment.x.is_finite()
+        && alignment.y.is_finite()
+        && alignment.z.is_finite();
+    if use_align {
+        alignment
     } else {
-        att.insertion_point
-    };
+        insertion
+    }
+}
+
+pub fn attrib_anchor_xy(att: &acadrust::entities::AttributeEntity) -> (f64, f64) {
+    let pt = attribute_anchor_ocs_point(
+        att.horizontal_alignment,
+        att.vertical_alignment,
+        att.insertion_point,
+        att.alignment_point,
+    );
     cad_kernel::transform::ocs_to_wcs_2d(att.normal, pt.x, pt.y, pt.z)
 }
 
@@ -899,9 +919,10 @@ pub fn attrib_visual_corners_2d_with_font(
 ///
 /// Returns `Some(bbox_opt)` when `e` is handled analytically, or `None` when `e` is outside
 /// the exact-insert geometric subset.
-fn exact_insert_leaf_bbox_mat4(
+fn exact_insert_leaf_bbox_mat4<'a>(
     e: &EntityType,
     world: &crate::transform::Mat4,
+    source: impl FnOnce() -> TextSource<'a>,
 ) -> Option<Option<(f64, f64, f64, f64)>> {
     use cad_kernel::entity_geom::conic as conic_rule;
     // Conics read the same defined-geometry rule as the loader probe and the scene/render
@@ -909,6 +930,9 @@ fn exact_insert_leaf_bbox_mat4(
     // conic (e.g. a NaN/Inf OCS normal that `normalize_ocs_normal` would quietly turn into +Z)
     // contributes no bounds instead of an INSERT extent nothing else draws or measures.
     match e {
+        EntityType::Tolerance(tol) => Some(
+            tolerance::Layout::new(tol, source()).bounds(|x, y| world.apply_xy(x, y)),
+        ),
         EntityType::Shape(shp) => Some(shape_leaf_bbox_mat4(shp, world)),
         EntityType::Circle(c) => Some(
             conic_rule::circle_is_valid(c)
@@ -1116,7 +1140,7 @@ pub fn leaf_entity_bbox_mat4_scaled(
     dim_scale: f64,
 ) -> Result<Option<(f64, f64, f64, f64)>, crate::CadError> {
     let decode_ctx = source.decode;
-    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world) {
+    if let Some(bb) = exact_insert_leaf_bbox_mat4(e, world, || source) {
         return Ok(bb);
     }
     let box_of_4 = |pts: [(f64, f64); 4]| -> Option<(f64, f64, f64, f64)> {
@@ -1193,12 +1217,6 @@ pub fn leaf_entity_bbox_mat4_scaled(
                 None
             }
         }
-        EntityType::Tolerance(tol) => transform_raw_box((
-            tol.insertion_point.x,
-            tol.insertion_point.y,
-            tol.insertion_point.x,
-            tol.insertion_point.y,
-        )),
         EntityType::Hatch(h) => {
             // MPolygon hatch variant (standard Hatch is already handled by `exact_insert_leaf_bbox_mat4`).
             let plane = hatch_plane(h, world);
@@ -2126,6 +2144,13 @@ pub fn annotated_entity_bbox(
         return raw(do_rot);
     }
     let ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
+    if let EntityType::Tolerance(tol) = e {
+        let source = TextSource { doc, decode: &ctx };
+        return Ok(tolerance::Layout::new(tol, source).bounds(|x, y| {
+            let (wx, wy) = anno.apply(x, y);
+            if do_rot { rot_xy(wx, wy, cos_a, sin_a) } else { (wx, wy) }
+        }));
+    }
     let corners = match e {
         EntityType::Text(t) => {
             text_visual_corners_2d_with_font(t, &ctx, doc_style_primary_font(doc, &t.style))
@@ -2896,6 +2921,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     let base_pt = cad_kernel::block_base_point(doc, &ins.block_name);
     let (cells, _) =
         cad_kernel::expand_insert_cells_se3(ins, base_pt, None, cad_kernel::MAX_MINSERT_DIM);
+    let decode = std::cell::LazyCell::new(|| crate::decode_ctx::DocDecodeCtx::from_doc(doc, None));
     let mut cell_clips = clips.to_vec();
     for cell in cells {
         let cell_m = parent_mat.mul(&cell.mat4);
@@ -2957,7 +2983,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
                     push_clipped_xy!(wx, wy, &cell_clips);
                 }
                 _ => {
-                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m) {
+                    if let Some(bb_opt) = exact_insert_leaf_bbox_mat4(e, &cell_m, || TextSource { doc, decode: &decode }) {
                         *leaf_budget = leaf_budget.saturating_sub(1);
                         if let Some(b) = bb_opt {
                             push_clipped_box!(b, &cell_clips);
@@ -4041,6 +4067,40 @@ mod attrib_fit_tests {
         // Both points at the origin is a real (zero) span, not an unset point.
         let o = Vector3::new(0.0, 0.0, 0.0);
         assert_eq!(attrib_fit_span(H::Aligned, o, o), Some(0.0));
+    }
+
+    #[test]
+    fn an_explicit_origin_alignment_point_is_the_anchor_1233() {
+        use acadrust::entities::VerticalAlignment as V;
+        let decode = crate::decode_ctx::DocDecodeCtx::default_western();
+        let (ins, o) = (Vector3::new(-1000.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
+        for nz in [1.0, -1.0] {
+            for (h, v) in [(H::Center, V::Baseline), (H::Right, V::Baseline), (H::Middle, V::Middle), (H::Left, V::Top)] {
+                let mut att = attrib(h, ins, o, nz);
+                att.vertical_alignment = v;
+                assert_eq!(attribute_anchor_ocs_point(h, v, ins, o), o, "{h:?}/{v:?}");
+                assert!(close(attrib_anchor_xy(&att), (0.0, 0.0)), "nz={nz} {h:?}/{v:?}");
+                let (x0, x1) = x_range(attrib_visual_corners_2d(&att, &decode).expect("box"));
+                assert!(x0 <= 1e-9 && x1 >= -1e-9 && x1 - x0 < 100.0, "nz={nz} {h:?}: {x0} {x1}");
+            }
+        }
+        // Left/baseline has no alignment point, and a non-finite one (in x, y, or z) has no defined anchor.
+        assert_eq!(attribute_anchor_ocs_point(H::Left, V::Baseline, ins, o), ins);
+        for bad in [
+            Vector3::new(f64::NAN, 0.0, 0.0),
+            Vector3::new(0.0, 0.0, f64::NAN),
+        ] {
+            assert_eq!(attribute_anchor_ocs_point(H::Center, V::Baseline, ins, bad), ins, "{bad:?}");
+        }
+        let mut tilted = attrib(H::Center, ins, Vector3::new(0.0, 0.0, f64::NAN), 1.0);
+        tilted.normal = Vector3::new(0.0, 1.0, 0.0);
+        assert_eq!(
+            attrib_anchor_xy(&tilted),
+            cad_kernel::transform::ocs_to_wcs_2d(tilted.normal, ins.x, ins.y, ins.z)
+        );
+        // Aligned/Fit keep starting at the insertion point (#1165).
+        assert_eq!(attribute_anchor_ocs_point(H::Fit, V::Baseline, ins, o), ins);
+        assert_eq!(attribute_anchor_ocs_point(H::Aligned, V::Baseline, ins, o), ins);
     }
 
     #[test]
