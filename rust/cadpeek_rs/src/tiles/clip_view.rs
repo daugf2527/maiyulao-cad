@@ -408,17 +408,29 @@ fn cut_paths(area: &Area, inverted: bool, paths: &[Vec<[f64; 2]>]) -> Vec<Vec<[f
             let d = b - a;
             let len2 = d.x * d.x + d.y * d.y;
             let at = |p: Coord<f64>| ((p - a).x * d.x + (p - a).y * d.y) / len2;
+            let t_of = |p: Coord<f64>| {
+                if p == a {
+                    0.0
+                } else if p == b {
+                    1.0
+                } else {
+                    at(p).clamp(0.0, 1.0)
+                }
+            };
             let mut stops: Vec<(f64, Coord<f64>)> = Vec::new();
+            let mut collinear_spans: Vec<(f64, f64)> = Vec::new();
             if len2 > 0.0 {
                 let seg_bbox = seg.bounding_rect();
                 for edge in area.edges.iter().filter(|e| e.bounding_rect().intersects(&seg_bbox)) {
                     match line_intersection(seg, *edge) {
                         Some(LineIntersection::SinglePoint { intersection, .. }) => {
-                            stops.push((at(intersection), intersection));
+                            stops.push((t_of(intersection), intersection));
                         }
                         Some(LineIntersection::Collinear { intersection }) => {
-                            stops.push((at(intersection.start), intersection.start));
-                            stops.push((at(intersection.end), intersection.end));
+                            let (t0, t1) = (t_of(intersection.start), t_of(intersection.end));
+                            stops.push((t0, intersection.start));
+                            stops.push((t1, intersection.end));
+                            collinear_spans.push((t0.min(t1), t0.max(t1)));
                         }
                         None => {}
                     }
@@ -431,8 +443,13 @@ fn cut_paths(area: &Area, inverted: bool, paths: &[Vec<[f64; 2]>]) -> Vec<Vec<[f
             stops.insert(0, (0.0, a));
             stops.push((1.0, b));
             for pair in stops.windows(2) {
-                let (p, q) = (pair[0].1, pair[1].1);
-                if !area.shows(inverted, Coord { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 }) {
+                let ((t0, p), (t1, q)) = (pair[0], pair[1]);
+                // Keep collinear boundary overlaps explicitly rather than testing a rounded
+                // midpoint that can drift off a slanted edge by ~1 ULP.
+                let on_boundary = collinear_spans.iter().any(|&(s0, s1)| s0 <= t0 && t1 <= s1);
+                if !on_boundary
+                    && !area.shows(inverted, Coord { x: (p.x + q.x) / 2.0, y: (p.y + q.y) / 2.0 })
+                {
                     open = false;
                     continue;
                 }
@@ -576,8 +593,9 @@ impl<'a> Exact<'a> {
             .collect();
         let bbox = bounds(vertices.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>().iter())?;
         let (lo, hi) = (bbox.min(), bbox.max());
-        let magnitude = [lo.x, lo.y, hi.x, hi.y].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let tol = (hi.x - lo.x).max(hi.y - lo.y) * 1e-8 + magnitude * 4.0 * f64::EPSILON;
+        // Bound restoration strictly by `i_overlay`'s local-extent grid (~2^-29 of extent),
+        // never by absolute coordinate magnitude (which explodes beyond ULP spacing at 1e15).
+        let tol = (hi.x - lo.x).max(hi.y - lo.y) * 1e-8;
         if !(tol > 0.0 && tol.is_finite()) {
             return None;
         }
@@ -600,13 +618,19 @@ impl<'a> Exact<'a> {
         (at(c.x, self.origin.x), at(c.y, self.origin.y))
     }
 
-    /// The exact point `v` was rounded from, or `v` when none lies within reach.
+    /// The exact point `v` was rounded from, or `v` when none is uniquely within reach.
     fn restore(&self, v: Coord<f64>) -> Coord<f64> {
         let mut best: Option<(f64, Coord<f64>)> = None;
+        let mut ambiguous = false;
         let mut offer = |p: Coord<f64>| {
             let d = (p.x - v.x).hypot(p.y - v.y);
-            if d <= self.tol && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, p));
+            if d > self.tol {
+                return;
+            }
+            match best {
+                Some((_, bp)) if p == bp => {}
+                Some(_) => ambiguous = true,
+                None => best = Some((d, p)),
             }
         };
         let (i, j) = self.cell(v);
@@ -633,7 +657,7 @@ impl<'a> Exact<'a> {
                 }
             }
         }
-        best.map_or(v, |(_, p)| p)
+        best.filter(|_| !ambiguous).map_or(v, |(_, p)| p)
     }
 }
 
@@ -1098,6 +1122,48 @@ mod tests {
         assert!(!view.shows_point(Some(1), [0.5, 0.5]));
         assert_eq!(view.lines(Some(1), &line), Visible::Pieces(Vec::new()));
         assert_eq!(view.lines(Some(2), &line), Visible::Whole);
+    }
+
+    #[test]
+    fn slanted_collinear_boundary_segment_survives_crossing_cut() {
+        // Exact Codex counterexample: the midpoint of [p, q] rounds off the slanted edge by
+        // ~-1.28e-12 determinant. Keeping Collinear overlaps preserves the boundary segment.
+        let p = [9.497_305_032_518_906, 9.972_115_559_863_543];
+        let q = [794.363_993_129_677_5, -822.926_530_778_769_1];
+        let r = [900.0, 200.0];
+        // Build `Area` directly from exact vertices (no `i_overlay` snap) so `area.edges`
+        // literally carries `[p, q]`, reproducing Codex's exact -1.28e-12 midpoint failure.
+        let tri = MultiPolygon::new(vec![Polygon::new(
+            LineString::from(vec![p, q, r, p]),
+            Vec::new(),
+        )]);
+        let area = Area::new(tri, vec![p, q, r].into_iter().map(|c| Coord { x: c[0], y: c[1] }).collect());
+        // Plain clip: second leg leaves outside so `relate` returns `Crosses` and runs `cut_paths`.
+        let path_plain = [vec![p, q, [q[0], q[1] - 100.0]]];
+        let kept_plain = cut_paths(&area, false, &path_plain);
+        assert!(
+            kept_plain.iter().any(|seg| seg.windows(2).any(|w| w == [p, q] || w == [q, p])),
+            "plain clip dropped slanted collinear boundary segment: {kept_plain:?}"
+        );
+        // Inverted clip: second leg enters the triangle interior so `relate` returns `Crosses`.
+        let path_inv = [vec![p, q, [568.0, -204.0]]];
+        let kept_inv = cut_paths(&area, true, &path_inv);
+        assert!(
+            kept_inv.iter().any(|seg| seg.windows(2).any(|w| w == [p, q] || w == [q, p])),
+            "inverted clip dropped slanted collinear boundary segment: {kept_inv:?}"
+        );
+    }
+
+    #[test]
+    fn exact_restore_never_widens_tolerance_by_coordinate_magnitude() {
+        let base = 1e15_f64;
+        let mut outer = square(base, base, base + 1.0, base + 1.0);
+        outer.push(outer[0]);
+        let drawn = MultiPolygon::new(vec![Polygon::new(LineString::from(outer), Vec::new())]);
+        let exact = Exact::new(&drawn, &[]).expect("exact");
+        assert!(exact.tol <= 1e-7, "tol must stay local to extent, got {}", exact.tol);
+        let distinct = Coord { x: base + 0.5, y: base + 0.5 };
+        assert_eq!(exact.restore(distinct), distinct);
     }
 }
 
