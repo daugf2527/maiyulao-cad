@@ -336,9 +336,14 @@ A removed vertex leaves a straight segment with the outer widths of the two it
 joins. An inserted vertex divides a straight segment and its taper; on an arc
 segment, give the `bulge` of both parts (the insert entry and the vertex before
 it). An end vertex of an open polyline that is removed and replaced by an
-inserted one keeps the widths of the end segment. Closing a polyline whose last
-point repeats the first drops the repeat (`removed_closing_vertex`); a `bulge`
-or `width` for that vertex is refused.
+inserted one keeps the widths of the end segment. On a closed polyline, inserts
+at `0` and at the vertex count both divide the closing segment, the appended
+vertices coming first along it.
+
+Closing a polyline whose last point repeats the first drops the repeat
+(`removed_closing_vertex`); a `bulge` or `width` for that vertex is refused. An
+edit that would make a new segment of zero length is refused. Both judge places
+by exactly equal coordinates: points any distance apart stay two points.
 
 A 2D POLYLINE whose vertices have no width of their own is drawn with its default
 widths; after an edit each vertex states its width and the defaults are cleared.

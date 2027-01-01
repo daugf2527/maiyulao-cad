@@ -12,7 +12,6 @@ use crate::drawing::{
 };
 use crate::CadError;
 use acadrust::{CadDocument, EntityType};
-use cad_kernel::ScaleContext;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,70 +38,6 @@ const SPLINE_FIELDS: [&str; 5] = [
 
 /// Arrays longer than this are cut short in the before and after facts of the impact report.
 const FACT_LIMIT: usize = 32;
-
-/// The share of the extent of a curve within which two places of it count as one.
-///
-/// This is not the read-back bound of `writeback::conservation`. `close` there asks whether one
-/// stored number came back (64 ULP of the value, at least of 1), and `SPLINE_SOLVE_REL` (the same
-/// 1e-9, but of the absolute coordinate) whether two solves of one fit gave one curve. This asks
-/// whether two places of one drawing are meant as one, so it follows the size of the object:
-/// 1e-9 of the coordinate would be 0.1 unit at 1e8, more than a small curve there.
-const SAME: f64 = 1e-9;
-/// The floor for that: 64 ULP of the coordinate, the round-off `writeback::close` allows too,
-/// but without its least magnitude of 1, so a tiny polyline near the origin is not judged at the
-/// size of one unit. At 1e8 it is 1.4e-6, and places closer than that count as one there.
-const ROUND_OFF: f64 = 64.0 * f64::EPSILON;
-
-/// Sameness of the coordinates of one polyline. The tolerance follows the extent of what is
-/// compared rather than its distance from 0, so a polyline far from the origin keeps its fine
-/// detail and a tiny one is not judged at the size of one unit.
-#[derive(Clone, Copy)]
-struct Coincide(f64);
-
-impl Coincide {
-    /// For values that run over `span`.
-    fn over(span: f64) -> Self {
-        Self(ScaleContext::relative_span_eps(span, SAME))
-    }
-
-    /// For points given by their coordinates: the longest side of their bounding box.
-    fn spanning<const N: usize>(points: impl IntoIterator<Item = [f64; N]>) -> Self {
-        let mut low = [f64::INFINITY; N];
-        let mut high = [f64::NEG_INFINITY; N];
-        for p in points {
-            for (axis, v) in p.into_iter().enumerate() {
-                if v.is_finite() {
-                    low[axis] = low[axis].min(v);
-                    high[axis] = high[axis].max(v);
-                }
-            }
-        }
-        let span = (0..N)
-            .map(|axis| high[axis] - low[axis])
-            .filter(|side| side.is_finite())
-            .fold(0.0, f64::max);
-        Self::over(span)
-    }
-
-    /// The stricter of two judgements, for an edit judged before and after it changes the
-    /// extent. A point moved far away widens the extent, and the other points, which the edit
-    /// never touched, keep the detail they had: judged at the new extent alone they would become
-    /// one place. Before and after are judged alike, so a count or a match between them holds.
-    fn finer(self, other: Self) -> Self {
-        Self(self.0.min(other.0))
-    }
-
-    fn value(self, a: f64, b: f64) -> bool {
-        a.is_finite()
-            && b.is_finite()
-            && (a - b).abs() <= self.0.max(ROUND_OFF * a.abs().max(b.abs()))
-    }
-
-    /// Whether two points in the plane of a polyline are at the same place.
-    fn at(self, a: [f64; 2], b: [f64; 2]) -> bool {
-        self.value(a[0], b[0]) && self.value(a[1], b[1])
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

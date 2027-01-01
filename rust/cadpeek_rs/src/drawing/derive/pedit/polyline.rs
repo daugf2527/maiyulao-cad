@@ -1,8 +1,9 @@
 //! PEDIT on an LWPOLYLINE or a 2D POLYLINE. A vertex carries the bulge and the widths of the
 //! segment that starts at it, so they stay with their segment.
-use super::{
-    check_actions, finite, invalid, Action, Coincide, Outcome, Request, Splice, VertexEdit,
-};
+//!
+//! Two places are one only when their coordinates are equal. A share of the size or of the
+//! distance from the origin would judge one shape differently after it is moved.
+use super::{check_actions, finite, invalid, Action, Outcome, Request, Splice, VertexEdit};
 use crate::CadError;
 use acadrust::{
     entities::{LwPolyline, LwVertex, Polyline2D, Vertex2D},
@@ -63,19 +64,30 @@ fn taper(points: &[[f64; 2]], [start, stop]: [f64; 2]) -> Vec<f64> {
 struct Arcs<'a> {
     edits: &'a [VertexEdit],
     bulged: BTreeSet<usize>,
+    /// The request opens a closed polyline, so one part of its closing segment is dropped.
+    opens: bool,
 }
 
 /// Widths for the merged segment of a removed start and a removed end of an open polyline.
 type Tails = [Option<[f64; 2]>; 2];
 
 /// Divide the segment that starts at `from` and ends at `end` among the new vertices. The
-/// parts are straight and keep the taper of the segment along its length.
-fn split(from: &mut Vert, new: &mut [Vert], end: [f64; 2], arcs: &Arcs) -> Result<(), CadError> {
+/// parts are straight and keep the taper of the segment along its length. Part 0 starts at
+/// `from` and part k at new vertex k-1; `dropped` is a part that the result does not keep.
+fn split(
+    from: &mut Vert,
+    new: &mut [Vert],
+    end: [f64; 2],
+    arcs: &Arcs,
+    dropped: Option<usize>,
+) -> Result<(), CadError> {
     if from.bulge != 0.0 {
-        let all_new = new
+        let before = from.origin.is_some_and(|i| arcs.bulged.contains(&i));
+        let own = new
             .iter()
-            .all(|v| v.entry.and_then(|i| arcs.edits.get(i)?.bulge).is_some());
-        if !from.origin.is_some_and(|i| arcs.bulged.contains(&i)) || !all_new {
+            .map(|v| v.entry.and_then(|i| arcs.edits.get(i)?.bulge).is_some());
+        let mut parts = std::iter::once(before).chain(own).enumerate();
+        if parts.any(|(part, given)| !given && dropped != Some(part)) {
             return Err(invalid("inserting a vertex into an arc segment needs the bulge of both parts: a bulge in the insert entry and one for the vertex before it"));
         }
     }
@@ -89,6 +101,26 @@ fn split(from: &mut Vert, new: &mut [Vert], end: [f64; 2], arcs: &Arcs) -> Resul
     for (v, w) in new.iter_mut().zip(widths.windows(2).skip(1)) {
         v.width = [w[0], w[1]];
     }
+    Ok(())
+}
+
+/// Divide the closing segment, from the last vertex in `verts` to `end`, among all the new
+/// vertices in it at once: those appended after that vertex, then those put before vertex 0.
+fn split_closing(
+    verts: &mut [Vert],
+    [appended, leading]: [&mut Vec<Vert>; 2],
+    end: [f64; 2],
+    arcs: &Arcs,
+) -> Result<(), CadError> {
+    let mut new = [appended.as_slice(), leading.as_slice()].concat();
+    let Some(from) = verts.last_mut().filter(|_| !new.is_empty()) else {
+        return Ok(());
+    };
+    // Opening drops the segment that starts at what becomes the last vertex.
+    let dropped = arcs.opens.then_some(appended.len());
+    split(from, &mut new, end, arcs, dropped)?;
+    *leading = new.split_off(appended.len());
+    *appended = new;
     Ok(())
 }
 
@@ -130,39 +162,34 @@ impl Outline {
         }
     }
 
-    /// The sameness of places along this outline, judged at its size rather than its place.
-    fn coincide(&self) -> Coincide {
-        Coincide::spanning(self.verts.iter().map(|v| v.at))
-    }
-
     /// Whether the last vertex is at the place of the first one.
-    fn ends_meet(&self, same: Coincide) -> bool {
+    fn ends_meet(&self) -> bool {
         match (self.verts.first(), self.verts.last()) {
-            (Some(first), Some(last)) => same.at(first.at, last.at),
+            (Some(first), Some(last)) => first.at == last.at,
             _ => false,
         }
     }
 
     /// The ends of each segment of no length.
-    fn zero_segments(&self, same: Coincide) -> Vec<(Vert, Vert)> {
+    fn zero_segments(&self) -> Vec<(Vert, Vert)> {
         let n = self.verts.len();
         (0..self.segments())
             .map(|i| (self.verts[i], self.verts[(i + 1) % n]))
-            .filter(|(a, b)| same.at(a.at, b.at))
+            .filter(|(a, b)| a.at == b.at)
             .collect()
     }
 
     /// The run each vertex is in: vertices joined by segments of no length share one, numbered
     /// by its first vertex.
-    fn runs(&self, same: Coincide) -> Vec<usize> {
+    fn runs(&self) -> Vec<usize> {
         let n = self.verts.len();
         let mut run: Vec<usize> = (0..n).collect();
         for i in 1..n {
-            if same.at(self.verts[i - 1].at, self.verts[i].at) {
+            if self.verts[i - 1].at == self.verts[i].at {
                 run[i] = run[i - 1];
             }
         }
-        if self.closed && n > 1 && same.at(self.verts[n - 1].at, self.verts[0].at) {
+        if self.closed && n > 1 && self.verts[n - 1].at == self.verts[0].at {
             let (last, first) = (run[n - 1], run[0]);
             run.iter_mut()
                 .filter(|r| **r == last)
@@ -217,7 +244,7 @@ impl Outline {
         if groups.is_empty() {
             return Ok(());
         }
-        let mut old = std::mem::take(&mut self.verts);
+        let old = std::mem::take(&mut self.verts);
         let len = old.len();
         if len == 0 {
             return Err(invalid("cannot replace every vertex of a polyline"));
@@ -229,34 +256,28 @@ impl Outline {
             places.entry(at).or_default().extend(new);
         }
         let points: Vec<[f64; 2]> = old.iter().map(|v| v.at).collect();
+        let mut head = places.remove(&0).unwrap_or_default();
+        let mut tail = places.remove(&len).unwrap_or_default();
         let mut out = Vec::new();
-        if let Some(mut new) = places.remove(&0) {
-            if self.closed {
-                split(&mut old[len - 1], &mut new, points[0], arcs)?;
-            } else {
-                lead(&mut new, &old[0], tails[0]);
-            }
-            out.append(&mut new);
-        }
-        let end = places.remove(&len);
         for (i, mut v) in old.into_iter().enumerate() {
             let mut new = places.remove(&(i + 1)).unwrap_or_default();
             if !new.is_empty() {
-                split(&mut v, &mut new, points[i + 1], arcs)?;
+                split(&mut v, &mut new, points[i + 1], arcs, None)?;
             }
             out.push(v);
             out.append(&mut new);
         }
-        if let Some(mut new) = end {
-            if self.closed {
-                let first = out[0].at;
-                let last = out.len() - 1;
-                split(&mut out[last], &mut new, first, arcs)?;
-            } else {
-                trail(&mut out, &mut new, tails[1]);
-            }
-            out.append(&mut new);
+        if self.closed {
+            split_closing(&mut out, [&mut tail, &mut head], points[0], arcs)?;
+        } else if !head.is_empty() {
+            lead(&mut head, &out[0], tails[0]);
         }
+        head.append(&mut out);
+        out = head;
+        if !self.closed && !tail.is_empty() {
+            trail(&mut out, &mut tail, tails[1]);
+        }
+        out.append(&mut tail);
         self.verts = out;
         Ok(())
     }
@@ -381,10 +402,8 @@ fn shapes_last(outline: &Outline, edits: &[VertexEdit], places: &[Option<usize>]
 }
 
 /// Move, remove, insert, then the bulges and widths.
-fn edit_vertices(
-    outline: &mut Outline,
-    edits: &[VertexEdit],
-) -> Result<Vec<Option<usize>>, CadError> {
+fn edit_vertices(outline: &mut Outline, req: &Request) -> Result<Vec<Option<usize>>, CadError> {
+    let edits = &req.vertex_edits[..];
     let count = outline.verts.len();
     let splice = plan(edits, count)?;
     let added: usize = splice.inserts.values().map(Vec::len).sum();
@@ -403,6 +422,7 @@ fn edit_vertices(
             .filter(|e| e.insert.is_none() && e.bulge.is_some())
             .map(|e| e.index)
             .collect(),
+        opens: outline.closed && req.closed == Some(false),
     };
     let tails = outline.remove(&splice.removed);
     outline.insert(splice.inserts, tails, &arcs)?;
@@ -430,12 +450,10 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
         outline.constant = width;
         outline.verts.iter_mut().for_each(|v| v.width = [width; 2]);
     }
-    let places = edit_vertices(outline, &req.vertex_edits)?;
+    let places = edit_vertices(outline, req)?;
     outline.closed = req.closed.unwrap_or(outline.closed);
-    // One judgement of places for the outline before and after the request.
-    let same = original.coincide().finer(outline.coincide());
     let n = outline.verts.len();
-    if outline.closed && !was_closed && n > 2 && outline.ends_meet(same) {
+    if outline.closed && !was_closed && n > 2 && outline.ends_meet() {
         if shapes_last(outline, &req.vertex_edits, &places) {
             return Err(invalid(
                 "the last vertex repeats the first one and goes away on close, so it takes no bulge or width",
@@ -463,9 +481,9 @@ fn transform(outline: &mut Outline, req: &Request) -> Result<Outcome, CadError> 
     // Vertices that were one place before, joined by segments of no length, may stay so, even
     // moved together or with one of their copies taken out; the request makes no new segment of no length. A
     // count would let one taken out hide one made.
-    let runs = original.runs(same);
+    let runs = original.runs();
     let made = outline
-        .zero_segments(same)
+        .zero_segments()
         .iter()
         .any(|(a, b)| match (a.origin, b.origin) {
             (Some(i), Some(j)) => runs[i] != runs[j],
@@ -712,70 +730,6 @@ mod tests {
         match transform(outline, req) {
             Ok(_) => panic!("expected '{why}', the edit went through"),
             Err(e) => assert!(e.to_string().contains(why), "expected '{why}', got {e}"),
-        }
-    }
-
-    #[test]
-    fn a_vertex_moved_far_away_leaves_the_detail_of_the_rest_at_any_size_and_place() {
-        for extreme in EXTREMES {
-            let (scale, offset) = extreme;
-            // A millionth of the size of the polyline: a real segment, far more than round-off.
-            let gap = 1e-6 * 100.0;
-            let far = [1e6 * scale + offset, 10.0 * scale + offset];
-            // A short last segment stays a segment.
-            let mut route = outline(
-                &[
-                    [10.0, 10.0],
-                    [110.0, 10.0],
-                    [110.0, 110.0],
-                    [110.0 + gap, 110.0],
-                ],
-                false,
-                extreme,
-            );
-            transform(
-                &mut route,
-                &set(serde_json::json!(
-                    {"vertex_edits": [{"index": 0, "move": far}]}
-                )),
-            )
-            .unwrap();
-            assert_eq!(route.verts.len(), 4, "{extreme:?}");
-            // A last vertex near the first but not on it stays on close.
-            let mut square = outline(
-                &[
-                    [10.0, 10.0],
-                    [110.0, 10.0],
-                    [110.0, 110.0],
-                    [10.0 + gap, 10.0],
-                ],
-                false,
-                extreme,
-            );
-            let outcome = transform(
-                &mut square,
-                &set(serde_json::json!(
-                    {"closed": true, "vertex_edits": [{"index": 1, "move": far}]}
-                )),
-            )
-            .unwrap();
-            assert!(!outcome.removed_closing_vertex, "{extreme:?}");
-            assert_eq!(square.verts.len(), 4, "{extreme:?}");
-            assert!(square.closed, "{extreme:?}");
-            // Moved onto its neighbour up to round-off, it is still refused.
-            let mut route = outline(
-                &[[10.0, 10.0], [110.0, 10.0], [110.0, 110.0], [210.0, 110.0]],
-                false,
-                extreme,
-            );
-            let [x, y] = route.verts[1].at;
-            let onto = [f64::from_bits(x.to_bits() + 3), y];
-            refused(
-                &mut route,
-                &set(serde_json::json!({"vertex_edits": [
-                    {"index": 2, "move": onto}, {"index": 3, "move": far}]})),
-                "zero length",
-            );
         }
     }
 

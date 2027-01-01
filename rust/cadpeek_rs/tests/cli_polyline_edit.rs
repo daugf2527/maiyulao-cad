@@ -940,126 +940,8 @@ fn not_a_number_from_the_script_engine_is_refused() {
     }
 }
 
-/// An open square whose last vertex is at the place of the first one, up to `last`.
-fn back_to_start(extreme: (f64, f64), last: impl Fn(f64) -> f64) -> LwPolyline {
-    let square = [[10., 10.], [110., 10.], [110., 110.], [10., 10.]];
-    let mut points = square.map(|p| at(p, extreme));
-    points[3][0] = last(points[3][0]);
-    LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec())
-}
-
 #[test]
-fn a_last_vertex_that_repeats_the_first_up_to_round_off_goes_away_on_close_at_any_size_and_place() {
-    for extreme in EXTREMES {
-        for format in FORMATS {
-            let case = format!("{format:?} {extreme:?}");
-            let dir = tempfile::tempdir().unwrap();
-            let p = back_to_start(extreme, |x| ulps(x, 3));
-            let (doc, h) = one(EntityType::LwPolyline(p));
-            let src = save(dir.path(), doc, format);
-            let before = light(&read(&src), h);
-            assert_ne!(
-                before.vertices[3].location, before.vertices[0].location,
-                "{case}"
-            );
-            let (closed, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
-            assert_eq!(
-                report["changes"][0]["removed_closing_vertex"], true,
-                "{case} {report}"
-            );
-            // Closed through the first vertex: no segment is left between the two copies.
-            let p = light(&read(&closed), h);
-            assert!(p.is_closed, "{case}");
-            assert_eq!(rows(&p), rows(&before)[..3].to_vec(), "{case}");
-            refused(
-                &src,
-                json!([set(
-                    h,
-                    json!({"closed": true, "vertex_edits": [{"index": 3, "bulge": 1}]})
-                )]),
-                "repeats the first",
-            );
-        }
-    }
-}
-
-#[test]
-fn a_last_vertex_apart_from_the_first_by_more_than_round_off_stays_on_close_at_any_size_and_place()
-{
-    for extreme in EXTREMES {
-        // A millionth of the size of the polyline: far more than round-off, so a real segment.
-        let gap = 1e-6 * 100. * extreme.0;
-        let dir = tempfile::tempdir().unwrap();
-        let (doc, h) = one(EntityType::LwPolyline(back_to_start(extreme, |x| x + gap)));
-        let src = save(dir.path(), doc, DXF);
-        let before = light(&read(&src), h);
-        let (closed, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
-        assert_ne!(
-            report["changes"][0]["removed_closing_vertex"], true,
-            "{extreme:?} {report}"
-        );
-        let p = light(&read(&closed), h);
-        assert!(p.is_closed, "{extreme:?}");
-        assert_eq!(rows(&p), rows(&before), "{extreme:?}");
-    }
-}
-
-#[test]
-fn a_point_moved_far_away_leaves_the_rest_judged_at_its_own_size_at_any_size_and_place() {
-    let route = [[10., 10.], [110., 10.], [110., 110.], [10., 10.]];
-    for extreme in EXTREMES {
-        let (scale, offset) = extreme;
-        // A millionth of the size of the object: a real gap, far more than round-off, though
-        // far less than a billionth of the size the far move gives it.
-        let gap = 1e-6 * 100. * scale;
-        let far = [1e6 * scale + offset, 10. * scale + offset];
-        // A polyline back near its start: the last vertex stays a vertex on close.
-        let mut points = route.map(|p| at(p, extreme));
-        points[3][0] += gap;
-        let p = LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec());
-        let (doc, h) = one(EntityType::LwPolyline(p));
-        let dir = tempfile::tempdir().unwrap();
-        let src = save(dir.path(), doc, DXF);
-        let (out, report) = edit(
-            &src,
-            "closed",
-            json!([set(
-                h,
-                json!({"closed": true, "vertex_edits": [{"index": 1, "move": far}]})
-            )]),
-        );
-        assert_ne!(
-            report["changes"][0]["removed_closing_vertex"], true,
-            "{extreme:?} {report}"
-        );
-        let p = light(&read(&out), h);
-        assert!(p.is_closed, "{extreme:?}");
-        assert_eq!(p.vertices.len(), 4, "{extreme:?}");
-        assert_eq!(
-            p.vertices[3].location,
-            Vector2::new(points[3][0], points[3][1])
-        );
-    }
-}
-
-/// More than round-off and less than a billionth of the size: only the share of the size decides.
-#[test]
-fn a_last_vertex_within_a_billionth_of_the_size_repeats_the_first() {
-    for (share, repeats) in [(1e-10, true), (1e-8, false)] {
-        for format in FORMATS {
-            let p = back_to_start((1., 0.), |x| x + share * 100.);
-            let (doc, h) = one(EntityType::LwPolyline(p));
-            let dir = tempfile::tempdir().unwrap();
-            let src = save(dir.path(), doc, format);
-            let (out, _) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
-            let left = light(&read(&out), h).vertices.len();
-            assert_eq!(left, if repeats { 3 } else { 4 }, "{format:?} {share:e}");
-        }
-    }
-}
-
-#[test]
-fn two_copies_of_a_vertex_may_move_together_or_by_round_off() {
+fn two_copies_of_a_vertex_may_move_together_or_apart() {
     let doubled = [[0., 0.], [10., 0.], [10., 0.], [10., 10.]];
     for format in FORMATS {
         let p = LwPolyline::from_points(doubled.map(|[x, y]| Vector2::new(x, y)).to_vec());
@@ -1067,7 +949,7 @@ fn two_copies_of_a_vertex_may_move_together_or_by_round_off() {
         let dir = tempfile::tempdir().unwrap();
         let src = save(dir.path(), doc, format);
         for (name, edits) in [
-            ("round_off", json!([{"index": 2, "move": [ulps(10., 1), 0]}])),
+            ("apart", json!([{"index": 2, "move": [ulps(10., 1), 0]}])),
             (
                 "together",
                 json!([{"index": 1, "move": [11, 1]}, {"index": 2, "move": [11, 1]}]),
@@ -1121,32 +1003,6 @@ fn a_segment_of_no_length_taken_out_does_not_hide_one_made_in_dwg_and_dxf() {
             )]),
         );
         assert_eq!(light(&read(&out), h).vertices.len(), 4, "{format:?}");
-    }
-}
-
-#[test]
-fn a_vertex_moved_onto_its_neighbour_up_to_round_off_is_refused_at_any_size_and_place() {
-    let route = [[10., 10.], [110., 10.], [110., 110.], [210., 110.]];
-    for extreme in EXTREMES {
-        let points = route.map(|p| at(p, extreme));
-        let p = LwPolyline::from_points(points.map(|[x, y]| Vector2::new(x, y)).to_vec());
-        let (doc, h) = one(EntityType::LwPolyline(p));
-        let dir = tempfile::tempdir().unwrap();
-        let src = save(dir.path(), doc, DXF);
-        let [x, y] = points[1];
-        let move_to =
-            |to: [f64; 2]| json!([set(h, json!({"vertex_edits": [{"index": 2, "move": to}]}))]);
-        refused(&src, move_to([ulps(x, 3), y]), "zero length");
-        // A millionth of the size of the polyline away, it is a segment of its own.
-        let gap = 1e-6 * 100. * extreme.0;
-        let (out, _) = edit(&src, "near", move_to([x + gap, y]));
-        let p = light(&read(&out), h);
-        assert_eq!(p.vertices.len(), 4, "{extreme:?}");
-        assert_eq!(
-            p.vertices[2].location,
-            Vector2::new(x + gap, y),
-            "{extreme:?}"
-        );
     }
 }
 
@@ -1393,45 +1249,224 @@ fn a_small_polyline_far_from_the_origin_reads_back_as_edited() {
     }
 }
 
+/// A closed square. Only its closing segment, from vertex 3 back to vertex 0, tapers (2 to 8).
+fn closing(bulge: f64) -> Vec<[f64; 5]> {
+    vec![
+        [0., 0., 0., 1., 6.],
+        [100., 0., 0., 0., 0.],
+        [100., 100., 0., 4., 4.],
+        [0., 100., bulge, 2., 8.],
+    ]
+}
+
+/// Both inserts into the closing segment, in either order of the two entries. Before vertex 0
+/// is (0,20) and appended is (-30,60), so the segment runs 3, (-30,60), (0,20), 0 in parts of
+/// 50, 50 and 20.
+fn around_the_seam(before: Option<f64>, after: Option<f64>) -> [Vec<Value>; 2] {
+    let entry = |index: usize, point: [f64; 2], bulge: Option<f64>| {
+        let mut entry = json!({"index": index, "insert": point});
+        if let Some(bulge) = bulge {
+            entry["bulge"] = json!(bulge);
+        }
+        entry
+    };
+    let first = entry(0, [0., 20.], before);
+    let last = entry(4, [-30., 60.], after);
+    [vec![first.clone(), last.clone()], vec![last, first]]
+}
+
+/// A drawing with `rows` as a closed polyline of the kind asked for.
+fn closed_source(
+    rows: &[[f64; 5]],
+    two_d: bool,
+    format: (&str, DxfVersion),
+) -> (tempfile::TempDir, PathBuf, Handle) {
+    let mut doc = CadDocument::new();
+    let h = shaped_entity(&mut doc, rows, true, two_d);
+    let dir = tempfile::tempdir().unwrap();
+    let src = save(dir.path(), doc, format);
+    (dir, src, h)
+}
+
 #[test]
-fn places_within_round_off_are_one_on_a_small_polyline_far_from_the_origin() {
-    for extreme in FAR {
-        for format in FORMATS {
-            let case = format!("{format:?} {extreme:?}");
-            // 3 gaps between coordinates are round-off; 256 are more than the 128 it can be.
-            for (gaps, one_place) in [(3, true), (256, false)] {
-                let dir = tempfile::tempdir().unwrap();
-                let p = back_to_start(extreme, |x| ulps(x, gaps));
-                let (doc, h) = one(EntityType::LwPolyline(p));
-                let src = save(dir.path(), doc, format);
-                let before = light(&read(&src), h);
-                let (out, report) = edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
-                assert_eq!(
-                    report["changes"][0]["removed_closing_vertex"] == true,
-                    one_place,
-                    "{case} {gaps} {report}"
-                );
-                let kept = if one_place { 3 } else { 4 };
-                assert_eq!(
-                    rows(&light(&read(&out), h)),
-                    rows(&before)[..kept],
-                    "{case}"
-                );
-                // Vertex 2 moved next to vertex 1.
-                let [x, y] = at([110., 10.], extreme);
-                let onto = json!([set(
-                    h,
-                    json!({"vertex_edits": [{"index": 2, "move": [ulps(x, gaps), y]}]})
-                )]);
-                if one_place {
-                    refused(&src, onto, "zero length");
-                } else {
-                    let (out, _) = edit(&src, "near", onto);
-                    assert_eq!(
-                        light(&read(&out), h).vertices[2].location,
-                        Vector2::new(ulps(x, gaps), y),
-                        "{case}"
+fn two_inserts_into_a_closing_arc_both_need_their_bulge() {
+    for format in [DXF, ("dwg", DxfVersion::AC1032)] {
+        for two_d in [false, true] {
+            let (_dir, src, h) = closed_source(&closing(0.5), two_d, format);
+            let given = [None, Some(0.25)];
+            let mut run = 0;
+            for (before, after) in given.iter().flat_map(|&b| given.map(|a| (b, a))) {
+                for mut edits in around_the_seam(before, after) {
+                    run += 1;
+                    // Without the bulge of the vertex before, even two bulges are not enough.
+                    refused(
+                        &src,
+                        json!([set(h, json!({"vertex_edits": edits}))]),
+                        "bulge of both parts",
                     );
+                    edits.push(json!({"index": 3, "bulge": 0.125}));
+                    let ops = json!([set(h, json!({"vertex_edits": edits}))]);
+                    if before.is_none() || after.is_none() {
+                        refused(&src, ops, "bulge of both parts");
+                        continue;
+                    }
+                    let (out, _) = edit(&src, &format!("seam-{run}"), ops);
+                    let got = read_rows(&read(&out), h, two_d);
+                    near(
+                        &got,
+                        &[
+                            [0., 20., 0.25, 7., 8.],
+                            closing(0.)[0],
+                            closing(0.)[1],
+                            closing(0.)[2],
+                            [0., 100., 0.125, 2., 4.5],
+                            [-30., 60., 0.25, 4.5, 7.],
+                        ],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The closing segment has one taper, shared by length among all the parts it is divided in.
+#[test]
+fn two_inserts_into_a_closing_straight_segment_share_its_taper() {
+    for format in [DXF, ("dwg", DxfVersion::AC1032)] {
+        for two_d in [false, true] {
+            let (_dir, src, h) = closed_source(&closing(0.), two_d, format);
+            let given = [None, Some(0.25)];
+            let mut run = 0;
+            for (before, after) in given.iter().flat_map(|&b| given.map(|a| (b, a))) {
+                for edits in around_the_seam(before, after) {
+                    run += 1;
+                    let ops = json!([set(h, json!({"vertex_edits": edits}))]);
+                    let (out, _) = edit(&src, &format!("seam-{run}"), ops);
+                    near(
+                        &read_rows(&read(&out), h, two_d),
+                        &[
+                            [0., 20., before.unwrap_or(0.), 7., 8.],
+                            closing(0.)[0],
+                            closing(0.)[1],
+                            closing(0.)[2],
+                            [0., 100., 0., 2., 4.5],
+                            [-30., 60., after.unwrap_or(0.), 4.5, 7.],
+                        ],
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// With an end vertex gone too, the closing segment is the straight one that joins the ends
+/// left, and both inserts divide that one.
+#[test]
+fn two_inserts_and_a_removed_end_vertex_divide_the_joined_closing_segment() {
+    for two_d in [false, true] {
+        let (_dir, src, h) = closed_source(&closing(0.5), two_d, DXF);
+        let run = |name: &str, edits: Value| {
+            let (out, _) = edit(&src, name, json!([set(h, json!({"vertex_edits": edits}))]));
+            read_rows(&read(&out), h, two_d)
+        };
+        // From vertex 3 to vertex 1, 2 to 6: parts of 60, 80 and 100.
+        let first = run(
+            "first",
+            json!([{"index": 0, "remove": true}, {"index": 0, "insert": [0, 0]},
+                {"index": 4, "insert": [48, 64]}]),
+        );
+        near(
+            &first,
+            &[
+                [0., 0., 0., 4. + 1. / 3., 6.],
+                closing(0.)[1],
+                closing(0.)[2],
+                [0., 100., 0., 2., 3.],
+                [48., 64., 0., 3., 4. + 1. / 3.],
+            ],
+        );
+        // From vertex 2 to vertex 0, 4 to 8: parts of 60, 80 and 100.
+        let last = run(
+            "last",
+            json!([{"index": 3, "remove": true}, {"index": 0, "insert": [0, 100]},
+                {"index": 4, "insert": [64, 148]}]),
+        );
+        near(
+            &last,
+            &[
+                [0., 100., 0., 6. + 1. / 3., 8.],
+                closing(0.)[0],
+                closing(0.)[1],
+                [100., 100., 0., 4., 5.],
+                [64., 148., 0., 5., 6. + 1. / 3.],
+            ],
+        );
+    }
+}
+
+/// Opening drops the last segment of the result, so that one part of the closing arc needs no
+/// bulge; it could not take one.
+#[test]
+fn opening_asks_no_bulge_for_the_part_of_the_closing_arc_that_it_drops() {
+    let (_dir, src, h) = closed_source(&closing(0.5), false, DXF);
+    let run = |name: &str, edits: Value| {
+        let ops = json!([set(h, json!({"closed": false, "vertex_edits": edits}))]);
+        let (out, _) = edit(&src, name, ops);
+        light(&read(&out), h)
+    };
+    let before = json!({"index": 0, "insert": [0, 20], "bulge": 0.25});
+    let after = json!({"index": 4, "insert": [0, 70]});
+    let prior = json!({"index": 3, "bulge": 0.125});
+    assert_eq!(run("both", json!([before, after, prior])).vertices.len(), 6);
+    assert_eq!(run("before", json!([before])).vertices.len(), 5);
+    assert_eq!(run("after", json!([after, prior])).vertices.len(), 5);
+}
+
+/// A unit square with its last vertex `gap` beside the first one, `offset` from the origin.
+fn nearly_back(offset: f64, gap: f64) -> Vec<[f64; 5]> {
+    [[0., 0.], [1., 0.], [1., 1.], [gap, 0.]]
+        .map(|[x, y]| [x + offset, y + offset, 0., 0., 0.])
+        .to_vec()
+}
+
+/// Only an exact repeat is one place, so the same shape has the same outcome at the origin and
+/// 1e8 units from it. 2^-26 is the gap between two coordinates at 1e8, 2^-21 is about 5e-7.
+#[test]
+fn places_are_one_only_when_their_coordinates_are_equal_wherever_the_drawing_is() {
+    for offset in [0., 1e6, 1e8] {
+        for gap in [0., 2.0_f64.powi(-26), 2.0_f64.powi(-21)] {
+            assert_eq!((offset + gap) - offset, gap);
+            assert_eq!((offset + 1. + gap) - (offset + 1.), gap);
+            for format in FORMATS {
+                for two_d in [false, true] {
+                    let case = format!("{format:?} {offset:e} {gap:e} 2d={two_d}");
+                    let source = nearly_back(offset, gap);
+                    let mut doc = CadDocument::new();
+                    let h = shaped_entity(&mut doc, &source, false, two_d);
+                    let dir = tempfile::tempdir().unwrap();
+                    let src = save(dir.path(), doc, format);
+                    assert_eq!(read_rows(&read(&src), h, two_d), source, "{case}");
+
+                    let (out, report) =
+                        edit(&src, "closed", json!([set(h, json!({"closed": true}))]));
+                    let repeats = gap == 0.;
+                    assert_eq!(
+                        report["changes"][0]["removed_closing_vertex"] == true,
+                        repeats,
+                        "{case} {report}"
+                    );
+                    let kept = if repeats { 3 } else { 4 };
+                    assert_eq!(read_rows(&read(&out), h, two_d), source[..kept], "{case}");
+
+                    // Vertex 2 moved next to vertex 1.
+                    let to = [offset + 1. + gap, offset];
+                    let onto = json!([set(h, json!({"vertex_edits": [{"index": 2, "move": to}]}))]);
+                    if repeats {
+                        refused(&src, onto, "zero length");
+                    } else {
+                        let (out, _) = edit(&src, "near", onto);
+                        assert_eq!(read_rows(&read(&out), h, two_d)[2][..2], to, "{case}");
+                    }
                 }
             }
         }

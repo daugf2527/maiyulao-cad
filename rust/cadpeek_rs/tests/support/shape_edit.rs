@@ -120,10 +120,6 @@ pub fn one(e: EntityType) -> (CadDocument, Handle) {
     (doc, h)
 }
 
-/// Scales and offsets at the ends of what drawings hold: a curve at the size of units, the same
-/// curve 1e8 units from the origin (map coordinates) and a curve a million times smaller.
-pub const EXTREMES: [(f64, f64); 3] = [(1., 0.), (1., 1e8), (1e-6, 0.)];
-
 pub fn at([x, y]: [f64; 2], (scale, offset): (f64, f64)) -> [f64; 2] {
     [x * scale + offset, y * scale + offset]
 }
@@ -137,8 +133,7 @@ pub fn ulps(x: f64, n: u64) -> f64 {
 
 /// Small curves a long way from the origin: map coordinates hold details of this size. The
 /// gap between two coordinates there (the unit in the last place) is 1.2e-10 at 1e6, 1.9e-9 at
-/// 1e7 and 1.5e-8 at 1e8, and two places within 64 * `f64::EPSILON` of the coordinate, which is
-/// 64 to 128 of those gaps, count as one.
+/// 1e7 and 1.5e-8 at 1e8.
 pub const FAR: [(f64, f64); 3] = [(0.01, 1e6), (0.01, 1e8), (1e-3, 1e7)];
 
 /// The gap between `x` and the next coordinate away from 0.
