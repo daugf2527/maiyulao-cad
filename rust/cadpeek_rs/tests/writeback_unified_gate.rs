@@ -3,6 +3,7 @@
 
 use _rust_core::batch_frames::export_frames_unified_with_cad_rs;
 use _rust_core::drawing;
+use _rust_core::error_classify::CadErrorCode;
 use _rust_core::health_annotate::{
     annotate_review_dxf_rs, annotate_review_dxf_with_strict_opts, sanitize_doc_for_dwg_write,
     ReviewAnnotation,
@@ -880,7 +881,8 @@ fn annotate_exposes_lossy_entities_count_and_enforces_strict_gate() {
         true,
     )
     .expect_err("strict_lossless must refuse lossy DXF write");
-    assert!(err.starts_with("LOSSY_WRITE_REFUSED:"), "got: {err}");
+    assert_eq!(err.code(), CadErrorCode::LossyWriteRefused);
+    assert!(err.to_string().starts_with("LOSSY_WRITE_REFUSED:"), "got: {err}");
     assert_eq!(fs::read(&out_dxf_strict).expect("read"), b"KEEP_TARGET");
 }
 

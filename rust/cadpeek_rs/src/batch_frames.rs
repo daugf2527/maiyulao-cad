@@ -4416,6 +4416,20 @@ struct ProjectWalk {
     depth_limited: bool,
 }
 
+/// Format a root-relative path losslessly: on Unix, literal backslashes are valid
+/// filename characters and must stay distinct from nested `/` directories (#1606).
+fn format_rel_path(root: &Path, path: &Path) -> String {
+    let raw = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    #[cfg(windows)]
+    {
+        raw.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        raw.into_owned()
+    }
+}
+
 fn collect_cad_files_walk(
     root: &Path,
     cur: &Path,
@@ -4431,11 +4445,7 @@ fn collect_cad_files_walk(
             if cur == root {
                 return Err(format!("Failed reading directory {}: {e}", cur.display()));
             }
-            let rel = cur
-                .strip_prefix(root)
-                .unwrap_or(cur)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, cur);
             skipped_dirs.push(SkippedDirEntry {
                 path: rel,
                 error: e.to_string(),
@@ -4448,11 +4458,7 @@ fn collect_cad_files_walk(
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
-                let rel = cur
-                    .strip_prefix(root)
-                    .unwrap_or(cur)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, cur);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading directory entry: {e}"),
@@ -4466,11 +4472,7 @@ fn collect_cad_files_walk(
         let ft = match entry.file_type() {
             Ok(ft) => ft,
             Err(e) => {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = format_rel_path(root, &path);
                 skipped_dirs.push(SkippedDirEntry {
                     path: rel,
                     error: format!("Failed reading file type: {e}"),
@@ -4501,11 +4503,7 @@ fn collect_cad_files_walk(
             .unwrap_or(false);
         let is_dst = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("dst"));
         if is_cad || (is_dst && walk.dst_files.is_some()) {
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = format_rel_path(root, &path);
             match walk.dst_files.as_mut() {
                 Some(dst_files) if is_dst => dst_files.push((rel, path)),
                 _ => out.push((rel, path)),
