@@ -598,6 +598,7 @@ fn measure_in_request(
             unit_name: None,
             region_bbox: None,
             skip_block_enrichments: true,
+            insert_handles: None,
             unit_from_context,
             source_file: source_file.as_deref(),
             pack: &pack,
@@ -674,8 +675,7 @@ fn audit_in_request(doc_path: &Path, layout: &str, spec: bool) -> Result<Value, 
         ))
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
     }
-    let (res, health) = audit_with_health(file, layout, PAGE_AUTO_ROTATE, None, &[], None)
-        .map_err(CadError::from)?;
+    let (res, health) = audit_with_health(file, layout, PAGE_AUTO_ROTATE, None, &[], None)?;
     let eff_layout = res.active_layout.clone();
     let prepared = command_dispatch::prepare_audit_layout(
         &res,

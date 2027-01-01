@@ -1101,6 +1101,7 @@ fn xref_insert_attrib_only_bbox(
             cos_a,
             sin_a,
             do_rot,
+            false,
         );
     }
     let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
@@ -1111,6 +1112,7 @@ fn xref_insert_attrib_only_bbox(
         Some(xclip_index),
         1.0,
         0.0,
+        false,
         false,
     )?;
     crate::geometry_core::visual_corners_aabb_xf(
@@ -1407,6 +1409,7 @@ fn collect_prepared_xref_insert_boxes(
                             &mut stack,
                             &mut budget,
                             depth + 1,
+                            false,
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);
