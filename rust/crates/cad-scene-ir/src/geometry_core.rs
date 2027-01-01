@@ -3070,18 +3070,21 @@ pub enum ExactInsertBbox {
 
 /// Boxes of the visible attached `ATTRIB`s of `ins` placed by `parent_mat`, one per displayed
 /// grid cell at its MINSERT offset (#1371), so clipping each box matches what each cell shows.
-fn attached_attrib_cell_boxes(
-    doc: &CadDocument,
+/// Each copy keeps the shared attached/constant attribute rules: the style font of
+/// [`attribute_corners_2d`] and the finite-pair rule of [`placed_attribute_bbox`]; `ins_off`
+/// (`ins` hands an OFF layer to its layer-`"0"` children) hides layer-`"0"` copies
+/// ([`block_child_shown`]).
+fn attached_attrib_cell_boxes<'a>(
     ins: &acadrust::entities::Insert,
     parent_mat: &crate::transform::Mat4,
     layer_states: Option<&HashMap<String, LayerState>>,
     ins_off: bool,
+    source: impl Fn() -> TextSource<'a>,
 ) -> Vec<(f64, f64, f64, f64)> {
     let mut out = Vec::new();
     if ins.attributes.is_empty() {
         return out;
     }
-    let decode_ctx = crate::decode_ctx::DocDecodeCtx::from_doc(doc, None);
     let (cells, _) = cad_kernel::expand_insert_cells_se3(
         ins,
         acadrust::types::Vector3::ZERO,
@@ -3090,24 +3093,20 @@ fn attached_attrib_cell_boxes(
     );
     let offsets = cad_kernel::minsert_attrib_offsets_xy(ins, &cells);
     for att in &ins.attributes {
-        if !attrib_display_visible(att, doc.header.attribute_visibility)
-            || block_child_shown(doc, &att.common, false, layer_states, ins_off).is_none()
+        let src = source();
+        if !attrib_display_visible(att, src.doc.header.attribute_visibility)
+            || block_child_shown(src.doc, &att.common, false, layer_states, ins_off).is_none()
         {
             continue;
         }
-        let font = doc_style_primary_font(doc, &att.text_style);
-        let Some(pts) = attrib_visual_corners_2d_with_font(att, &decode_ctx, font) else {
+        let Some(pts) = attribute_corners_2d(att, src) else {
             continue;
         };
         for &(dx, dy) in &offsets {
-            let mut b = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-            for (ax, ay) in pts {
-                let (wx, wy) = parent_mat.apply_xy(ax + dx, ay + dy);
-                if wx.is_finite() && wy.is_finite() {
-                    b = (b.0.min(wx), b.1.min(wy), b.2.max(wx), b.3.max(wy));
-                }
+            let shifted = pts.map(|(x, y)| (x + dx, y + dy));
+            if let Some(b) = placed_attribute_bbox(shifted, parent_mat) {
+                out.push(b);
             }
-            out.push(b);
         }
     }
     out
@@ -3322,7 +3321,7 @@ pub fn exact_insert_bbox_mat4_with_clips(
     }
     // Include attached attributes in every cell (in parent space OCS; NOT clipped by local_clip,
     // only ancestor `clips`), inheriting an off insert layer via `ins_off` (#1371, #1452).
-    for b in attached_attrib_cell_boxes(doc, ins, parent_mat, layer_states, ins_off) {
+    for b in attached_attrib_cell_boxes(ins, parent_mat, layer_states, ins_off, text_source) {
         push_clipped_box!(b, clips);
     }
 
@@ -3689,6 +3688,47 @@ mod leaf_bbox_tests {
                 assert_eq!((x1, y1), (20.0, 20.0), "{tag}");
             }
         }
+    }
+
+    #[test]
+    fn exact_minsert_bounds_every_cell_attrib_copy_through_attmode() {
+        use acadrust::entities::{AttributeEntity, Insert};
+        // #1371 + the shared attribute rules from main: each MINSERT cell shows its own ATTRIB
+        // copy at the cell offset, and $ATTMODE still decides whether any copy is bounded.
+        let exact_of = |mode: i16, cols: u16| {
+            let mut doc = CadDocument::new();
+            doc.header.attribute_visibility = mode;
+            let line = Line::from_coords(0.0, 0.0, 0.0, 1.0, 1.0, 0.0);
+            let line = doc.add_entity(EntityType::Line(line)).unwrap();
+            let mut br = BlockRecord::new("CELL");
+            br.entity_handles.push(line);
+            doc.block_records.add(br).unwrap();
+            let mut ins = Insert::new("CELL", Vector3::ZERO);
+            ins.column_count = cols;
+            ins.column_spacing = 10.0;
+            let mut att = AttributeEntity::new("REF".into(), "C34".into());
+            att.insertion_point = Vector3::new(50.0, 50.0, 0.0);
+            att.height = 2.5;
+            ins.attributes.push(att);
+            let layers = build_layer_states(&doc);
+            let mut budget = 16;
+            exact_insert_bbox_mat4_with_clips(
+                &doc, &ins, &crate::transform::Mat4::IDENTITY, Some(&layers), None,
+                &[], &mut Vec::new(), &mut budget, 0, false,
+            )
+        };
+        let ExactInsertBbox::Computed(Some(single)) = exact_of(1, 1) else {
+            panic!("single cell must be computed");
+        };
+        assert!(single.2 > 50.0, "{single:?}");
+        // Three cells: the last ATTRIB copy sits 20 units right of the stored one.
+        let ExactInsertBbox::Computed(Some(grid)) = exact_of(1, 3) else {
+            panic!("three cells must be computed");
+        };
+        assert_eq!((grid.0, grid.1, grid.3), (0.0, 0.0, single.3), "{grid:?}");
+        assert!((grid.2 - (single.2 + 20.0)).abs() < 1e-9, "{grid:?} vs {single:?}");
+        // $ATTMODE=0 hides every copy, leaving only the three block cells.
+        assert_eq!(exact_of(0, 3), ExactInsertBbox::Computed(Some((0.0, 0.0, 21.0, 1.0))));
     }
 
     #[test]
