@@ -45,6 +45,11 @@ fn inspect_and_split_frames_preserve_enlarged_inferred_scale() {
         ("s2", "2", 0.004_f64),
         ("s25", "2.5", 0.005_f64),
         ("s5", "5", 0.01_f64),
+        // With span 500, these labels bracket the inclusive 2.5% snap band around 0.01.
+        ("below", "4.874999", 0.009749998),
+        ("lower_edge", "4.875", 0.01),
+        ("upper_edge", "5.125", 0.01),
+        ("above", "5.125001", 0.010250002),
     ] {
         let dxf = ws.path().join(format!("{name}.dxf"));
         write_enlarged_dxf(&dxf, shown);

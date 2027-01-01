@@ -64,7 +64,8 @@ pub fn snap_dimension_scale_ratio(ratio: f64) -> Option<f64> {
         .iter()
         .chain(PREFERRED_SCALE_DENOMS)
         .copied()
-        .filter(|&s| rel_err(s) <= 0.025)
+        // Decimal endpoints such as 4.875 / 500 can round just outside the inclusive band.
+        .filter(|&s| rel_err(s) <= 0.025 + f64::EPSILON)
         .min_by(|&a, &b| rel_err(a).total_cmp(&rel_err(b)))
         .unwrap_or_else(|| round_sig12(ratio));
     Some(snapped)
