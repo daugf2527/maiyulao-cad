@@ -189,8 +189,12 @@ impl PriorExport {
     /// non-regular, unreadable, unparsable or over the byte cap also purges nothing, but is
     /// reported as degraded because outputs it may list could still be served.
     pub(super) fn read(out_root: &Path) -> Self {
-        if !is_real_dir(out_root) {
-            return Self::default();
+        match check_real_dir(out_root) {
+            DirState::Missing => return Self::default(),
+            DirState::Real => {}
+            DirState::Unsafe => {
+                return Self { manifest_unreadable: true, ..Self::default() };
+            }
         }
         let path = out_root.join(MANIFEST_FILE);
         let manifest = match read_prior_manifest(&path, MAX_PRIOR_MANIFEST_BYTES) {
@@ -624,6 +628,9 @@ mod tests {
         assert!(!out_root.join("2/0/0.png").exists());
         assert!(out_root.join("1").symlink_metadata().unwrap().file_type().is_symlink());
         assert!(link_tile.symlink_metadata().unwrap().file_type().is_symlink());
+        let linked_root = root.join("linked_out");
+        std::os::unix::fs::symlink(&out_root, &linked_root).expect("symlink out_root");
+        assert!(PriorExport::read(&linked_root).manifest_unreadable, "symlinked out_root must report unreadable");
         fs::remove_dir_all(&root).expect("cleanup");
         fs::remove_dir_all(&outside).expect("cleanup");
     }
