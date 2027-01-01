@@ -794,12 +794,17 @@ fn ring_seed(
     radii.dedup();
     // The outermost drawing ring can be unrelated. Check all template radii
     // before giving a candidate priority, allowing only scaling roundoff.
+    // Neighboring scales can match the same long prefix of a dense stack.
+    // Check the last missing ring first, then wrap around to verify every ring.
+    let mut first_check = 0;
     'outer: for &radius in radii.iter().rev() {
         let scale = radius / anchor.r;
         if !(scale_band.0..=scale_band.1).contains(&scale) {
             continue;
         }
-        for ring in &template[1..] {
+        let rings = template[1..].iter().enumerate();
+        let checks = rings.clone().skip(first_check).chain(rings.take(first_check));
+        for (ring_idx, ring) in checks {
             if !budget.try_consume(1) {
                 return None;
             }
@@ -807,6 +812,7 @@ fn ring_seed(
             let roundoff = 8.0 * f64::EPSILON * expected;
             let i = radii.partition_point(|&r| r < expected - roundoff);
             if i == radii.len() || radii[i] > expected + roundoff {
+                first_check = ring_idx;
                 continue 'outer;
             }
         }
@@ -1554,6 +1560,29 @@ mod tests {
             .unwrap();
         let result = match_symbol_in_ir(
             &ir, [-11., -11., 11., 11.], 0.99, false, false, &[], 0,
+        ).unwrap();
+        assert_eq!(result.total_matches, 2);
+        assert_eq!(result.matches[0].center, [0., 0.]);
+        assert_eq!(result.matches[1].center, [300., 0.]);
+        assert!(!result.truncated);
+    }
+
+    #[test]
+    fn incomplete_ring_stacks_leave_budget_for_scoring_complete_copies() {
+        let mut doc = CadDocument::new();
+        // Each run of 127 outer radii in the dense stack is a scaled copy.
+        // Only the sample and its true copy include the matching inner radius.
+        for (x, count, inner) in [(0., 127, 5.), (100., 2300, 2.5), (300., 127, 5.)] {
+            let radii = (0..count).map(|i| 10. * (-f64::from(i) / 100_000.).exp());
+            for r in radii.chain([inner]) {
+                let circle = Circle::from_coords(x, 0., 0., r);
+                doc.add_entity(EntityType::Circle(circle)).unwrap();
+            }
+        }
+        let ir = crate::rich_ir::build_rich_scene_ir(&doc, Path::new(""), "Model", false, None)
+            .unwrap();
+        let result = match_symbol_in_ir(
+            &ir, [-11., -11., 11., 11.], 1., false, false, &[], 0,
         ).unwrap();
         assert_eq!(result.total_matches, 2);
         assert_eq!(result.matches[0].center, [0., 0.]);
