@@ -2151,9 +2151,9 @@ fn run_cli() -> Result<(), CadError> {
     ) {
         configure_global_rayon_pool()?;
     }
-    if cli.allow_external_xrefs {
-        _rust_core::fidelity_ext::set_allow_external_xrefs(true);
-    }
+    // Scoped RAII guard for CLI/eval; `web` and `mcp` carry `allow_external_xrefs` explicitly
+    // into their per-request guards instead of mutating process-global state.
+    let _xrefs = _rust_core::fidelity_ext::enter_allow_external_xrefs(cli.allow_external_xrefs);
     // Replay never opens a writer, even when the same log is configured for tracing.
     if let Commands::Doctor(DoctorArgs { replay: Some(path), trace_id, source, offset, limit, .. }) = &cli.command {
         let result = _rust_core::trace_journal::replay(
@@ -2979,7 +2979,7 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
                 rule_pack_ctx::resolve_measure_priors(unit.as_deref(), scale, &pack);
             let finalize = MeasureFinalizeOpts {
                 file: &file, active_layout: Some("all"), unit_name: None, region_bbox: None,
-                skip_block_enrichments: false, unit_from_context,
+                skip_block_enrichments: false, insert_handles: None, unit_from_context,
                 source_file: source_file.as_deref(), pack: &pack, save_context,
             };
             let layers = parse_csv_list(&layer);
@@ -3831,7 +3831,9 @@ fn run(cli: Cli, raw_args: &[String], eval_failed: &mut bool) -> Result<(), CadE
             }
         }
         Commands::ImportPdf(args) => execute_pdf_import_cmd(&args)?,
-        Commands::Web(args) => run_web_cmd(*args)?,
+        Commands::Web(args) => {
+            run_web_cmd(*args, _rust_core::fidelity_ext::allow_external_xrefs_enabled())?
+        }
     }
     _rust_core::cad_trace::record_step("cli.exit", "ok", "ok");
     Ok(())
@@ -3858,7 +3860,7 @@ fn print_annotate_human_summary(res: &_rust_core::health_annotate::AnnotateRevie
     }
 }
 
-fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
+fn run_web_cmd(args: WebArgs, allow_external_xrefs: bool) -> Result<(), CadError> {
     #[cfg(feature = "web")]
     {
         _rust_core::web_host::run_web_cli(_rust_core::web_host::WebCliOptions {
@@ -3871,11 +3873,12 @@ fn run_web_cmd(args: WebArgs) -> Result<(), CadError> {
             samples_dir: args.samples_dir,
             dev_proxy: args.dev_proxy,
             json: args.json,
+            allow_external_xrefs,
         })
     }
     #[cfg(not(feature = "web"))]
     {
-        let _ = args;
+        let _ = (args, allow_external_xrefs);
         Err(CadError::invalid_args(
             "This build was compiled without the `web` feature; rebuild with `--features cli` or `--features web`.",
         ))

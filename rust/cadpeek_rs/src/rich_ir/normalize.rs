@@ -48,7 +48,7 @@ use crate::{
 };
 use crate::geometry_core::{
     compute_smart_bbox_unrounded_with_kinds, compute_smart_bbox_with_stats_and_kinds,
-    is_text_like_entity,
+    is_text_like_entity, OffInsertFrame,
 };
 use acadrust::entities::attribute_definition::{
     HorizontalAlignment as AttHAlign, VerticalAlignment as AttVAlign,
@@ -333,8 +333,14 @@ impl<'a> PreparedLayout<'a> {
         let mut has_image = false;
 
         let anno_scale = cad_enablers::document_annotation_scale(doc).name;
+        let off = OffInsertFrame::new(doc, &layer_states, Some(&xclip_index), (cos_a, sin_a, do_rot));
         for &e in &ordered_ents {
             if !entity_is_visible(e, &layer_states) {
+                // Kernel rule: an OFF (unfrozen) INSERT still draws its visible-layer members.
+                if let Some(frame) = need_bbox.then(|| off.of_entity(e, &anno_scale)).flatten() {
+                    boxes.push(frame);
+                    box_is_text.push(false);
+                }
                 continue;
             }
             let Some(anno) = crate::scene_ir::evaluate_entity_annotative_mat2d(doc, e, &anno_scale) else {
@@ -386,9 +392,8 @@ impl<'a> PreparedLayout<'a> {
                     let (x, y) = anno.apply(x, y);
                     if do_rot { rot_xy(x, y, cos_a, sin_a) } else { (x, y) }
                 });
-                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(
-                    doc, e, &blk_bboxes, &xclip_index, &anno, cos_a, sin_a, do_rot,
-                ), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
+                let view = crate::geometry_core::BboxViewCtx { doc, blk_bboxes: &blk_bboxes, layer_states: &layer_states, xclip_index: &xclip_index };
+                let eb_opt = page_box.map_or_else(|| crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (cos_a, sin_a, do_rot)), |b| Ok(Some(b))).map_err(|error| error.to_string())?;
                 if let Some(eb) = eb_opt {
                     boxes.push(eb);
                     box_is_text.push(is_text_like_entity(e));
@@ -910,9 +915,8 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
             continue;
         };
         if ctx.prepared_xref_boxes.contains_key(&ins.block_name.to_ascii_lowercase()) {
-            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(
-                ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-            ) {
+            let view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            if let Ok(Some(eb)) = crate::geometry_core::annotated_entity_bbox(&view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)) {
                 if let Some(pos) = boxes.iter().position(|&b| {
                     (b.0 - eb.0).abs() < 1e-9
                         && (b.1 - eb.1).abs() < 1e-9
@@ -950,13 +954,11 @@ fn adjust_inspect_xref_and_underlay_boxes<'a>(
                 boxes.extend(xboxes);
             }
         } else if !ctx.underlay_pages.is_empty() {
+            let old_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
+            let new_view = crate::geometry_core::BboxViewCtx { doc: ctx.doc, blk_bboxes: ctx.eff_blk_bboxes, layer_states: ctx.layer_states, xclip_index: ctx.xclip_index };
             if let (Ok(Some(old_eb)), Ok(Some(new_eb))) = (
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
-                crate::geometry_core::annotated_entity_bbox(
-                    ctx.doc, e, ctx.eff_blk_bboxes, ctx.xclip_index, &anno, ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot,
-                ),
+                crate::geometry_core::annotated_entity_bbox(&old_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
+                crate::geometry_core::annotated_entity_bbox(&new_view, e, &anno, (ctx.rot.cos_a, ctx.rot.sin_a, ctx.rot.do_rot)),
             ) {
                 if old_eb != new_eb {
                     boxes.push(new_eb);
@@ -1100,6 +1102,7 @@ fn xref_insert_attrib_only_bbox(
             cos_a,
             sin_a,
             do_rot,
+            false,
         );
     }
     let (l, b, r, t) = crate::geometry_core::transform_insert_local_box_rotated_with_layers(
@@ -1110,6 +1113,7 @@ fn xref_insert_attrib_only_bbox(
         Some(xclip_index),
         1.0,
         0.0,
+        false,
         false,
     )?;
     crate::geometry_core::visual_corners_aabb_xf(
@@ -1238,16 +1242,8 @@ impl<'a> PreparedXrefBboxNode<'a> {
                             false,
                         )
                     } else {
-                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(
-                            &xr.doc,
-                            xe,
-                            &blk_bboxes,
-                            &xclip_index,
-                            &anno,
-                            1.0,
-                            0.0,
-                            false,
-                        ))
+                        let view = crate::geometry_core::BboxViewCtx { doc: &xr.doc, blk_bboxes: &blk_bboxes, layer_states: &eff_layer_states, xclip_index: &xclip_index };
+                        crate::geometry_core::estimated_bounds(crate::geometry_core::annotated_entity_bbox(&view, xe, &anno, (1.0, 0.0, false)))
                     };
                     if let Some(bb) = bb_opt {
                         local_entries.push(XrefModelBboxEntry::Box(bb));
@@ -1406,6 +1402,7 @@ fn collect_prepared_xref_insert_boxes(
                             &mut stack,
                             &mut budget,
                             depth + 1,
+                            false,
                         ) {
                             crate::geometry_core::ExactInsertBbox::Computed(Some(wb)) => {
                                 out.push(wb);
@@ -1753,6 +1750,7 @@ struct RichBuildCtx<'a> {
     hatch_limits: super::HatchLimits,
     depth_truncated_count: usize,
     cycle_refs_count: usize,
+    unresolved_block_refs: usize,
     hidden_layer_entity_count: usize,
     hidden_by_layer: std::collections::BTreeMap<String, usize>,
     /// Cumulative non-solid HATCH pattern segments emitted across the entire sheet (OOM cap).
@@ -3376,6 +3374,7 @@ impl<'a> RichBuildCtx<'a> {
         }
 
         let Some(br) = br_opt else {
+            self.unresolved_block_refs += 1;
             return skip_block("unresolved_block");
         };
         if br.entity_handles.is_empty() {
@@ -3529,7 +3528,17 @@ impl<'a> RichBuildCtx<'a> {
             if !self
                 .layer_states
                 .get(&eff_layer_lower)
-                .map(|ls| ls.visible)
+                .map(|ls| {
+                    // The kernel `SceneWalker` rule for every INSERT, wherever it is reached from:
+                    // only FROZEN blocks the container. An OFF INSERT still expands; its Layer-"0"
+                    // children inherit OFF and are hidden below as leaves, while members on their
+                    // own ON layers stay visible (`expander::evaluate_entity_layer_visibility`).
+                    if cad_kernel::is_insert(e) {
+                        !cad_kernel::expander::layer_blocks_container(ls)
+                    } else {
+                        ls.visible
+                    }
+                })
                 .unwrap_or(true)
             {
                 self.record_hidden_layer_skip(eff_layer);
@@ -4842,6 +4851,14 @@ impl<'a> RichBuildCtx<'a> {
         }
     }
 
+    /// The bounds refuse dimension graphics that exceed their walk budget, so the renderer never
+    /// draws a prefix in place of the whole dimension: `check_publish_limits` fails the render.
+    /// Inside an xref `self.doc` and `self.layer_states` are already the xref's document and its
+    /// effective layer states, so the same check holds there.
+    fn dimension_over_budget(&self, e: &EntityType, d: &acadrust::entities::Dimension) -> bool {
+        cad_scene_ir::dimension_graphics_budget(self.doc, &self.layer_states, e, d).is_err()
+    }
+
     fn emit_dimension_or_table(&mut self, ctx: &EmitCtx<'_>, stack: &mut Vec<String>) {
         let &EmitCtx {
             e,
@@ -4863,6 +4880,10 @@ impl<'a> RichBuildCtx<'a> {
                 let base = d.base();
                 let bname = base.block_name.trim();
                 if cad_scene_ir::explode::dimension_graphics_block(self.doc, bname).is_some() {
+                    if self.dimension_over_budget(e, d) {
+                        self.note_unsupported("DIMENSION_EXPANSION_LIMIT");
+                        return self.skip_entity(e, "dimension_expansion_limit");
+                    }
                     let placement = cad_kernel::entity_geom::dimension::dimension_block_placement(d);
                     let prev_alpha = self.parent_alpha;
                     self.parent_alpha = alpha_u8;
@@ -6465,6 +6486,7 @@ fn normalize_layout<'a>(
         hatch_limits: Default::default(),
         depth_truncated_count: 0,
         cycle_refs_count: 0,
+        unresolved_block_refs: 0,
         hidden_layer_entity_count: 0,
         hidden_by_layer: std::collections::BTreeMap::new(),
         hatch_segments_total: 0,
@@ -6561,6 +6583,7 @@ fn normalize_layout<'a>(
         hatch_limits: ctx.hatch_limits,
         depth_truncated_count: ctx.depth_truncated_count,
         cycle_refs_count: ctx.cycle_refs_count,
+        unresolved_block_refs: ctx.unresolved_block_refs,
         hidden_layer_entity_count: ctx.hidden_layer_entity_count,
         hidden_by_layer: ctx.hidden_by_layer,
         cached_canonical: Default::default(),
@@ -7966,7 +7989,10 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for RichWalkSink<'a, '_> {
                 "block_cycle"
             }
             WalkSkipReason::EmptyBlockName => "empty_block_name",
-            WalkSkipReason::UnresolvedBlock => "unresolved_block",
+            WalkSkipReason::UnresolvedBlock => {
+                self.ctx.unresolved_block_refs += 1;
+                "unresolved_block"
+            }
             WalkSkipReason::BlockEntityCapExceeded
             | WalkSkipReason::VisitBudgetExhausted
             | WalkSkipReason::EntityBudgetExhausted => {
@@ -8179,6 +8205,7 @@ mod tests {
             hatch_limits: Default::default(),
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_block_refs: 0,
             hidden_layer_entity_count: 0,
             hidden_by_layer: std::collections::BTreeMap::new(),
             hatch_segments_total: 0,

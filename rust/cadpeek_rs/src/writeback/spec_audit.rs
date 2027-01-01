@@ -18,9 +18,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 const MAX_SPEC_FINDINGS: usize = 256;
-/// Characters the DXF Reference forbids in extended (R2000+) symbol-table names.
+/// Characters Autodesk forbids in extended (EXTNAMES=1, R2000+) symbol-table names:
+/// exactly the characters of the AutoLISP `snvalid` table, plus the control
+/// characters that `is_illegal_symbol_char` adds. The apostrophe is legal (the ObjectARX
+/// `DBDictionary` naming rules list it as allowed), so `Owner's` is a valid name.
 /// Every writer that names a symbol record must sanitize against this set.
-pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`'"#;
+pub(crate) const ILLEGAL_SYMBOL_CHARS: &str = r#"<>/\":;?*|,=`"#;
 /// Extended symbol-name length limit, counted in UTF-16 code units.
 pub(crate) const SYMBOL_LEN_EXTNAMES: usize = 255;
 const SYMBOL_LEN_LEGACY: usize = 31;

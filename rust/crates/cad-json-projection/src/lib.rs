@@ -388,7 +388,41 @@ fn sync_frame_table_indices(
     }
 }
 
+fn native_tables_need_all_layouts(obj: &Map<String, Value>, st: &BudgetState<'_>) -> bool {
+    // Only widen to `--layout all` on auto/hybrid responses; explicit single-layout
+    // requests already carry `st.layout_arg` and must stay scoped to that layout (#1594).
+    if !st.layout_arg.is_empty() {
+        return false;
+    }
+    let active = st
+        .ctx
+        .raw_layout
+        .or_else(|| obj.get("active_layout").and_then(Value::as_str))
+        .unwrap_or("");
+    obj.get("native_tables")
+        .and_then(Value::as_array)
+        .is_some_and(|tables| {
+            let mut spaces = HashSet::new();
+            let mut has_foreign = false;
+            for t in tables {
+                let sp = t.get("space").and_then(Value::as_str).unwrap_or("");
+                if !sp.is_empty() {
+                    spaces.insert(sp);
+                    if !active.is_empty() && !sp.eq_ignore_ascii_case(active) {
+                        has_foreign = true;
+                    }
+                } else if !active.is_empty() && !active.eq_ignore_ascii_case("Model") {
+                    has_foreign = true;
+                } else {
+                    spaces.insert("Model");
+                }
+            }
+            has_foreign || spaces.len() > 1
+        })
+}
+
 fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
+    let native_tables_all = native_tables_need_all_layouts(obj, st);
     // Progressively prune bulky arrays (including top-level sub_views and ole_tables) -> design_notes
     let steps: &[(&str, &str, Option<&str>)] = &[
         (
@@ -486,12 +520,17 @@ fn prune_bulky_arrays(obj: &mut Map<String, Value>, st: &mut BudgetState<'_>) {
                 st.pruned.push(field.to_string());
             }
             if let Some(tpl) = hint_tpl {
+                let scope_arg = if field == "native_tables" && native_tables_all {
+                    " --layout all"
+                } else {
+                    st.layout_arg.as_str()
+                };
                 st.hints.insert(
                     field.to_string(),
                     format!(
                         "maiyulao-cad {}{}{}",
                         tpl.replace("{file}", st.ctx.file_hint),
-                        st.layout_arg,
+                        scope_arg,
                         st.occluded_arg
                     ),
                 );
@@ -1159,6 +1198,65 @@ mod tests {
             "{dash_hint}"
         );
         assert!(!dash_hint.contains("--include-occluded"), "{dash_hint}");
+    }
+
+    #[test]
+    fn auto_hybrid_native_tables_hint_uses_all_layouts_only_when_not_explicit() {
+        let make_tables = || {
+            (0..6)
+                .map(|i| {
+                    let space = if i < 3 { Value::Null } else { json!("PaperA") };
+                    json!({
+                        "source": "acad_table",
+                        "space": space,
+                        "rows": [format!("ROW_{i}_{}", "x".repeat(240))],
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut auto_val = json!({
+            "active_layout": "Model",
+            "layout_selection_reason": "tilemode_1_model",
+            "native_tables": make_tables(),
+        });
+        apply_token_budget_with_context(
+            &mut auto_val,
+            300,
+            InspectRecoveryContext {
+                file_hint: "a.dxf",
+                raw_layout: Some("Model"),
+                layout_selection_reason: Some("tilemode_1_model"),
+                include_occluded: false,
+            },
+            false,
+        );
+        let auto_hint = auto_val["retrieval_hints"]["native_tables"]
+            .as_str()
+            .expect("auto native_tables hint");
+        assert!(auto_hint.contains("--type ACAD_TABLE_CELL"), "{auto_hint}");
+        assert!(auto_hint.contains("--layout all"), "{auto_hint}");
+
+        let mut explicit_val = json!({
+            "active_layout": "Model",
+            "layout_selection_reason": "explicit_arg",
+            "native_tables": make_tables(),
+        });
+        apply_token_budget_with_context(
+            &mut explicit_val,
+            300,
+            InspectRecoveryContext {
+                file_hint: "a.dxf",
+                raw_layout: Some("Model"),
+                layout_selection_reason: Some("explicit_arg"),
+                include_occluded: false,
+            },
+            false,
+        );
+        let explicit_hint = explicit_val["retrieval_hints"]["native_tables"]
+            .as_str()
+            .expect("explicit native_tables hint");
+        assert!(explicit_hint.contains("--layout \"Model\""), "{explicit_hint}");
+        assert!(!explicit_hint.contains("--layout all"), "{explicit_hint}");
     }
 
     #[test]

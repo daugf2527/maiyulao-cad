@@ -522,10 +522,11 @@ fn compute_block_bounds_rec(
             continue;
         }
         // Globally hidden non-"0" layers are invisible in EVERY viewport regardless of VPFROZEN.
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
         if !cc.layer.is_empty() && cc.layer != "0" {
-            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer)
-                .is_some_and(|ls| !ls.visible)
-            {
+            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer).is_some_and(|ls| {
+                !ls.visible && (as_insert(child).is_none() || cad_kernel::expander::layer_blocks_container(ls))
+            }) {
                 continue;
             }
         }
@@ -1333,6 +1334,111 @@ pub struct CachedViewportModelSnapshot {
     /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
     /// (`!has_spline_map && !has_dimension && !has_exploded`).
     pub can_uniform_scale_exact: bool,
+    /// Reference diagnostics of the group walk, replayed once per materializing viewport.
+    pub(super) walk_diagnostics: WalkDiagnostics,
+}
+
+/// Reference diagnostics one `*Model_Space` walk adds to [`BuildCtx`]: traversal limits
+/// (depth, cycles, budgets), missing block definitions and unresolved XREFs.
+///
+/// A shared-signature snapshot is expanded once per group but stands for every member viewport,
+/// and a member whose materialization fails walks again on its own. Counting at walk time would
+/// count the group once when every member reuses the snapshot and twice for a member that falls
+/// back. The group walk therefore detaches these counters, and every viewport that materializes
+/// the snapshot replays them, so each viewport contributes exactly one walk, as in the unshared
+/// path and in Rich IR.
+///
+/// Replay is exact for missing definitions, block cycles and unresolved XREFs: each makes the
+/// conservative bounds of every enclosing INSERT `Unbounded` (`compute_block_bounds_rec`), so the
+/// union-box cull of the group walk and the single-box cull of a member walk reach the same
+/// references. Depth and budget limits replay from the union walk, which is conservative.
+#[derive(Default)]
+pub(super) struct WalkDiagnostics {
+    truncated: bool,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+    missing_xrefs_count: usize,
+    xref_issues: Vec<XrefIssue>,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+}
+
+impl WalkDiagnostics {
+    /// Take the counters out of `ctx` so the next walk starts from zero; pass the returned
+    /// prior state to [`Self::detach`] right after that walk.
+    pub(super) fn begin(ctx: &mut BuildCtx<'_>) -> Self {
+        Self {
+            truncated: std::mem::take(&mut ctx.truncated),
+            depth_truncated_count: std::mem::take(&mut ctx.depth_truncated_count),
+            cycle_refs_count: std::mem::take(&mut ctx.cycle_refs_count),
+            missing_xrefs_count: std::mem::take(&mut ctx.missing_xrefs_count),
+            xref_issues: std::mem::take(&mut *ctx.xref_issues),
+            unresolved_blocks: std::mem::take(&mut ctx.unresolved_blocks),
+        }
+    }
+
+    /// Restore `saved` into `ctx` and return what the walk since [`Self::begin`] added.
+    pub(super) fn detach(
+        saved: Self,
+        ctx: &mut BuildCtx<'_>,
+        outcome: cad_kernel::expander::WalkOutcome,
+    ) -> Result<Self, crate::CadError> {
+        let mut walked = Self {
+            truncated: std::mem::replace(&mut ctx.truncated, saved.truncated),
+            depth_truncated_count: std::mem::replace(
+                &mut ctx.depth_truncated_count,
+                saved.depth_truncated_count,
+            ),
+            cycle_refs_count: std::mem::replace(&mut ctx.cycle_refs_count, saved.cycle_refs_count),
+            missing_xrefs_count: std::mem::replace(
+                &mut ctx.missing_xrefs_count,
+                saved.missing_xrefs_count,
+            ),
+            xref_issues: std::mem::replace(&mut *ctx.xref_issues, saved.xref_issues),
+            unresolved_blocks: std::mem::replace(
+                &mut ctx.unresolved_blocks,
+                saved.unresolved_blocks,
+            ),
+        };
+        walked.unresolved_blocks.extend(outcome.unresolved_blocks);
+        if outcome.cancelled {
+            crate::cache_version::check_cancelled_typed()?;
+        }
+        Ok(walked)
+    }
+
+    /// Add one viewport's share of the group walk to `ctx`.
+    fn replay(&self, ctx: &mut BuildCtx<'_>) {
+        ctx.truncated |= self.truncated;
+        ctx.depth_truncated_count = ctx
+            .depth_truncated_count
+            .saturating_add(self.depth_truncated_count);
+        ctx.cycle_refs_count = ctx.cycle_refs_count.saturating_add(self.cycle_refs_count);
+        ctx.missing_xrefs_count = ctx.missing_xrefs_count.saturating_add(self.missing_xrefs_count);
+        for issue in &self.xref_issues {
+            if let Some(dst) = ctx.xref_issues.iter_mut().find(|i| {
+                i.source_document_id == issue.source_document_id
+                    && i.block_name == issue.block_name
+                    && i.reason == issue.reason
+            }) {
+                dst.count = dst.count.saturating_add(issue.count);
+            } else {
+                ctx.xref_issues.push(issue.clone());
+            }
+        }
+        ctx.unresolved_blocks.extend(self.unresolved_blocks.clone());
+    }
+}
+
+/// Fold the walker's own counters into `ctx` after a walk whose output is used as-is.
+pub(super) fn finish_walk(
+    ctx: &mut BuildCtx<'_>,
+    outcome: cad_kernel::expander::WalkOutcome,
+) -> Result<(), crate::CadError> {
+    ctx.unresolved_blocks.extend(outcome.unresolved_blocks);
+    if outcome.cancelled {
+        crate::cache_version::check_cancelled_typed()?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1681,6 +1787,7 @@ pub(super) fn try_materialize_from_snapshot(
             source_application: ole.source_application.clone(),
         });
     }
+    snap.walk_diagnostics.replay(ctx);
     true
 }
 
@@ -2727,6 +2834,58 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+
+    /// Paper-space viewport culling keeps a nested insert on an off layer whose children sit on
+    /// visible layers (#1452), while a frozen layer still hides the whole reference.
+    #[test]
+    fn viewport_cull_keeps_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Line;
+        use acadrust::tables::Layer;
+        for frozen in [false, true] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && !frozen;
+                layer.flags.frozen = name == "INNER" && frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 300.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let mut mark = BlockRecord::new("MARK");
+            mark.entity_handles.push(doc.add_entity(EntityType::Line(line)).expect("add line"));
+            doc.block_records.add(mark).expect("add MARK");
+            let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+            inner.common.layer = "INNER".to_owned();
+            let mut parent = BlockRecord::new("PARENT");
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            doc.block_records.add(parent).expect("add PARENT");
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let top = EntityType::Insert(top);
+
+            let layer_states = cad_kernel::expander::build_layer_states(&doc);
+            let idx = ModelBBoxIndex::build(&doc, &layer_states, "");
+            let label = format!("frozen={frozen}");
+            let parent_bounds = idx.block_info("PARENT").map(|info| info.0);
+            if frozen {
+                assert!(matches!(parent_bounds, Some(ConservativeBounds::Empty)), "{label}");
+            } else {
+                assert!(
+                    matches!(parent_bounds, Some(ConservativeBounds::Finite([x0, y0, x1, y1]))
+                        if x0 <= 2000.0 && y0 <= 0.0 && x1 >= 2900.0 && y1 >= 300.0),
+                    "{label}: {parent_bounds:?}"
+                );
+            }
+            let visit = |cull: &PaperSpaceCullBoxes| {
+                idx.should_visit_under(&doc, &top, &Mat4::IDENTITY, "", cull)
+            };
+            // A viewport over the grandchild line only, and one away from the whole reference.
+            let over_line = PaperSpaceCullBoxes::single([2500.0, 100.0, 2600.0, 200.0]);
+            let elsewhere = PaperSpaceCullBoxes::single([-500.0, -500.0, -100.0, -100.0]);
+            assert_eq!(visit(&over_line), !frozen, "{label}");
+            assert!(!visit(&elsewhere), "{label}");
+        }
     }
 
     #[test]
