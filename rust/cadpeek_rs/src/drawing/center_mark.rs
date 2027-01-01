@@ -11,6 +11,40 @@ use serde_json::{json, Value};
 
 /// Two mark lines and four center lines.
 pub(super) const MAX_LINES: usize = 6;
+/// The two mark lines, which every center mark draws.
+const MIN_LINES: usize = 2;
+
+/// The Model objects one request adds, as far as its own fields tell before it is
+/// resolved: exact for a center mark that gives `size` and `radius`, else the fewest
+/// it can add. A request never adds fewer, so this never rejects what `save` accepts.
+pub(super) fn planned_objects(raw: &Value) -> usize {
+    if raw.get("type").and_then(Value::as_str) != Some("center_mark") {
+        return 1;
+    }
+    let size = raw.get("size").and_then(Value::as_f64);
+    let radius = raw.get("radius").and_then(Value::as_f64);
+    match (size, radius) {
+        (Some(size), Some(radius))
+            if size < 0. && radius.is_finite() && has_center_lines(radius, -size) =>
+        {
+            MAX_LINES
+        }
+        _ => MIN_LINES,
+    }
+}
+
+/// The Model objects `add_items` adds for a resolved request.
+pub(super) fn object_count(doc: &CadDocument, item: &Item) -> Result<usize, CadError> {
+    let Shape::CenterMark { center, radius, size, style } = &item.shape else {
+        return Ok(1);
+    };
+    Ok(segments(doc, *center, *radius, *size, style.as_deref().unwrap_or("Standard"))?.len())
+}
+
+/// A circle no larger than the mark has no room for center lines.
+fn has_center_lines(radius: f64, mark: f64) -> bool {
+    radius > mark
+}
 
 /// Take `center` and `radius` from the circle or arc that `of` names.
 pub(super) fn resolve(doc: &CadDocument, batch: &Batch, raw: &mut Value) -> Result<(), CadError> {
@@ -91,8 +125,7 @@ pub(super) fn segments(
     let mut lines = vec![[[x - mark, y], [x + mark, y]], [[x, y - mark], [x, y + mark]]];
     if size < 0. {
         let radius = radius.ok_or_else(|| CadError::invalid_args("center lines need the radius"))?;
-        // A circle no larger than the mark has no room for center lines.
-        if radius > mark {
+        if has_center_lines(radius, mark) {
             let (near, far) = (2. * mark, radius + mark);
             for [dx, dy] in [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]] {
                 lines.push([[x + dx * near, y + dy * near], [x + dx * far, y + dy * far]]);

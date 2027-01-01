@@ -622,7 +622,7 @@ fn measure_in_request(
     request.write_single(&region, |_| Ok(None), ValueJson)
 }
 
-fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+fn audit_in_request(doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
     ensure_not_cancelled()?;
     let file = path_str(doc_path)?;
     let (source_file, pack) = rule_pack_ctx::resolve_rule_pack_readonly(doc_path, None)?;
@@ -669,7 +669,7 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         multi_body.native = Some(&native);
         return serde_json::to_value(ResponseEnvelope::with_context(
             doc_id,
-            multi_body,
+            command_dispatch::with_drawing_spec(multi_body, doc_path, spec)?,
             envelope.unwrap_or_default(),
         ))
         .map_err(|e| CadError::runtime(format!("Failed serializing multi-layout audit: {e}")));
@@ -712,7 +712,8 @@ fn audit_in_request(doc_path: &Path, layout: &str) -> Result<Value, CadError> {
         line_faces: None,
         spec_audit: None,
     });
-    serde_json::to_value(ResponseEnvelope::new(doc_id, body))
+    let checked = command_dispatch::with_drawing_spec(body, doc_path, spec)?;
+    serde_json::to_value(ResponseEnvelope::new(doc_id, checked))
         .map_err(|e| CadError::runtime(format!("Failed serializing audit response: {e}")))
 }
 
@@ -1007,8 +1008,12 @@ impl WebCadBackend for NativeWebBackend {
     }
 
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError> {
+        self.audit_with_spec(doc_path, layout, false)
+    }
+
+    fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
         let file = path_str(doc_path)?;
-        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout))
+        with_request_layout_snapshot(file, layout, || audit_in_request(doc_path, layout, spec))
     }
 
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError> {
