@@ -1,4 +1,4 @@
-import { ANTHROPIC, ANTIGRAVITY, PROGRAMS, type ProgramId } from '../../shared/chat.ts'
+import { ANTHROPIC, ANTIGRAVITY, type ProgramId } from '../../shared/chat.ts'
 import type { Adapter } from './adapter.ts'
 import { agyProgramsGone, agyProgramsLeft, killAgyPrograms } from './agy/program.ts'
 import { agy } from './agy/run.ts'
@@ -22,9 +22,6 @@ export const HARNESSES: readonly Harness[] = [
   { id: 'claude', name: 'Claude Code', service: ANTHROPIC, adapter: claude, kill: killClaudePrograms, gone: programsGone, left: programsLeft },
   { id: 'agy', name: 'Antigravity', service: ANTIGRAVITY, adapter: agy, kill: killAgyPrograms, gone: agyProgramsGone, left: agyProgramsLeft },
 ]
-
-export const isProgram = (value: unknown): value is ProgramId =>
-  typeof value === 'string' && (PROGRAMS as readonly string[]).includes(value)
 
 export const harnessOf = (id: ProgramId = 'claude'): Harness =>
   HARNESSES.find((one) => one.id === id) ?? HARNESSES[0]!

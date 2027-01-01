@@ -1,11 +1,10 @@
 import { Hono, type Context } from 'hono'
 import {
-  IMAGE_TYPES, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
+  IMAGE_TYPES, isProgram, MAX_FILE_BYTES, MAX_FILE_TEXT, MAX_FILES, MAX_KEPT, MAX_QUESTION, MAX_SELECTED, PERMISSIONS, SIGN_INS, type ChatFile, type Question, type Reply, type SettingsChange,
 } from '../../shared/chat.ts'
 import { aiStatus, askChat, decide, endChat, replyTo, restChat, signIn } from '../assistant/chats.ts'
 import { eventStream } from '../assistant/eventStream.ts'
 import { gather } from '../assistant/gather.ts'
-import { isProgram } from '../assistant/registry.ts'
 import { changeSettings, readSettings } from '../assistant/settings.ts'
 import type { Json } from '../cli/run.ts'
 import { badRequest, bodyOf, docOf, nameOf, tooBig } from './request.ts'

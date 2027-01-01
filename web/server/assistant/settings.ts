@@ -2,9 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { PROGRAMS, type AiSettings, type ProgramChoice, type ProgramId, type SettingsChange } from '../../shared/chat.ts'
+import { isProgram, PROGRAMS, type AiSettings, type ProgramChoice, type ProgramId, type SettingsChange } from '../../shared/chat.ts'
 import { CliError, parseJson, type Json } from '../cli/run.ts'
-import { isProgram } from './registry.ts'
 
 /** In the home folder, so it is the same for every browser. `MAIYULAO_WEB_SETTINGS` names another file. */
 const fileName = () => process.env.MAIYULAO_WEB_SETTINGS || path.join(os.homedir(), '.maiyulao-cad', 'web.json')

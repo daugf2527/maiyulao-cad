@@ -19,6 +19,11 @@ const after = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : un
 if (args.includes('--login')) {
   log({ agyLogin: true, args })
   if (env.STAND_IN_AGY_LOGIN_FAIL === '1') process.exit(1)
+  if (env.STAND_IN_AGY_LOGIN_BROWSER === '1') {
+    // Like the person's browser that the sign-in opens: in the same group, and it should outlive the sign-in.
+    const browser = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60_000)'], { stdio: 'ignore' })
+    log({ agyBrowser: browser.pid })
+  }
   if (env.STAND_IN_AGY_LOGIN_HANG === '1') {
     setInterval(() => {}, 60_000)
   } else {

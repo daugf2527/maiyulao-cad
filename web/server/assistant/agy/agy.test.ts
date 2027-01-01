@@ -111,6 +111,26 @@ test('closing the chats also stops a sign-in to Antigravity', async () => {
   assert.ok(end?.type === 'end' && end.problem?.code === 'CANCELLED')
 })
 
+test('stopping a sign-in to Antigravity leaves the browser that it opened', { skip: process.platform === 'win32' }, async () => {
+  Object.assign(process.env, { STAND_IN_AGY_LOGIN_HANG: '1', STAND_IN_AGY_LOGIN_BROWSER: '1' })
+  const browsers = () => readFileSync(LOG, 'utf8').split('\n').filter((line) => line.includes('"agyBrowser"')).map((line) => JSON.parse(line).agyBrowser as number)
+  const count = browsers().length
+  const waiting = Promise.resolve(post('/assistant/sign-in', { way: 'google', program: 'agy' })).then((answer) => answer.text())
+  while (browsers().length === count) await new Promise((resolve) => setTimeout(resolve, 20))
+  const browser = browsers().at(-1)!
+  try {
+    // The helper ends while the person is still signing in: `agy` stops, the browser in its group does not.
+    await closeChats()
+    const end = eventsOf(await waiting).at(-1)
+    assert.ok(end?.type === 'end' && end.problem?.code === 'CANCELLED')
+    assert.doesNotThrow(() => process.kill(browser, 0), 'the browser is still there')
+  } finally {
+    try {
+      process.kill(browser, 'SIGKILL')
+    } catch {}
+  }
+})
+
 test('switching between claude and agy preserves per-program model/effort settings and isolates sessions', async () => {
   await post('/assistant/settings', { program: 'claude', model: 'opus', effort: 'high' })
   await post('/assistant/settings', { program: 'agy', model: 'gemini-4-neon', effort: 'low' })

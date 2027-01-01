@@ -73,6 +73,8 @@ export type AiModel = {
 
 export const PROGRAMS = ['claude', 'agy'] as const
 export type ProgramId = (typeof PROGRAMS)[number]
+export const isProgram = (value: unknown): value is ProgramId =>
+  typeof value === 'string' && (PROGRAMS as readonly string[]).includes(value)
 
 export const ANTHROPIC = 'Anthropic'
 export const ANTIGRAVITY = 'Google Antigravity'

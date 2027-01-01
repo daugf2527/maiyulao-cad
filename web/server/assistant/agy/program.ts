@@ -41,11 +41,17 @@ export async function findAgy(env: NodeJS.ProcessEnv = process.env, home = os.ho
 
 /** Every `agy` until it is gone. Until then it may still write into its folders. */
 const running = new Map<ChildProcess, Promise<void>>()
+/**
+ * Those started without `reap`, such as the sign-in. What they started can be the person's browser, so only the program
+ * itself is ever stopped, also when the helper ends: never its whole group.
+ */
+const keeping = new Set<ChildProcess>()
 
 function remember(child: ChildProcess) {
   running.set(child, new Promise((resolve) => {
     const leave = () => {
       running.delete(child)
+      keeping.delete(child)
       resolve()
     }
     child.once('exit', leave)
@@ -59,23 +65,30 @@ export function startAgyProgram(program: string, args: string[], options: { cwd:
   const child = spawn(program, args, { ...options, stdio: 'pipe', ...OWN_GROUP })
   remember(child)
   if (reap) child.once('exit', () => killGroup(child, 'SIGKILL'))
+  else keeping.add(child)
   child.stdin.on('error', () => {})
   return child
+}
+
+/** To the program and what it started, or only to the program when it was started without `reap`. */
+function send(child: ChildProcess, signal: NodeJS.Signals) {
+  if (keeping.has(child)) child.kill(signal)
+  else killGroup(child, signal)
 }
 
 /** Stops an `agy` process group and waits for exit so scratch dirs can be removed cleanly. */
 export async function stopAgyProgram(child: ChildProcess) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
   const gone = once(child, 'exit')
-  killGroup(child, 'SIGTERM')
-  const timer = setTimeout(() => killGroup(child, 'SIGKILL'), GRACE_MS)
+  send(child, 'SIGTERM')
+  const timer = setTimeout(() => send(child, 'SIGKILL'), GRACE_MS)
   await gone
   clearTimeout(timer)
 }
 
-/** Stops all running `agy` processes immediately on helper shutdown. */
+/** Stops all running `agy` processes immediately on helper shutdown. A sign-in leaves the browser that it opened. */
 export function killAgyPrograms() {
-  for (const child of running.keys()) killGroup(child, 'SIGKILL')
+  for (const child of running.keys()) send(child, 'SIGKILL')
 }
 
 /** Ends when no `agy` that was started until then, or while it waits, is there any more. */
