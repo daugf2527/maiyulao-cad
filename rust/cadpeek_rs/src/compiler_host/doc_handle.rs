@@ -696,14 +696,21 @@ impl OpenDocHandle {
     }
 
     pub(super) fn open_trace_summary(&self) -> String {
-        let raw_cnt = self
+        let layer_states = self.cached.layer_states();
+        let (vis_cnt, raw_cnt) = self
             .top_level_space_entities()
-            .map(|v| v.len())
-            .unwrap_or(0);
+            .map(|v| {
+                let vis = v
+                    .iter()
+                    .filter(|e| cad_scene_ir::doc_loader::entity_is_visible(e, layer_states))
+                    .count();
+                (vis, v.len())
+            })
+            .unwrap_or((0, 0));
         format!(
             "{} vis={} layers={} raw={}",
             self.layout,
-            raw_cnt,
+            vis_cnt,
             self.cached.doc.layers.len(),
             raw_cnt
         )
@@ -1128,10 +1135,9 @@ impl OpenDocHandle {
             }
             let text_opt = match e {
                 acadrust::EntityType::Text(t) => Some(decode_ctx.decode_text(&t.value, "")),
-                acadrust::EntityType::MText(m) => Some(crate::strip_mtext_formatting_with_font(
-                    &decode_ctx.decode_text(&m.value, ""),
-                    "",
-                )),
+                // Tokenize the MTEXT first: decoding `\U+` over the raw string would turn the
+                // `U+0041` after an escaped backslash into a format code (#1032).
+                acadrust::EntityType::MText(m) => Some(decode_ctx.strip_mtext(&m.value, "")),
                 acadrust::EntityType::AttributeDefinition(a) => {
                     Some(decode_ctx.decode_text(&a.default_value, ""))
                 }
@@ -1274,21 +1280,30 @@ impl OpenDocHandle {
             gap_tol,
             false,
         );
+        let confidence = res.area_m2_confidence;
+        let scale_source = res.scale_source;
+        let unavailable_reason = res.area_m2_unavailable_reason;
         let rows: Vec<Value> = res
             .loops
             .into_iter()
             .enumerate()
             .map(|(index, lp)| {
-                json!({
+                let mut row = json!({
                     "index": index,
                     "layer": lp.layer,
                     "area": lp.area,
                     "area_m2": lp.area_m2,
+                    "area_m2_confidence": confidence,
+                    "scale_source": scale_source,
                     "perimeter": lp.perimeter,
                     "bbox": lp.bbox,
                     "centroid": lp.centroid,
                     "vertices": lp.vertices,
-                })
+                });
+                if let (Some(reason), Some(obj)) = (&unavailable_reason, row.as_object_mut()) {
+                    obj.insert("area_m2_unavailable_reason".into(), json!(reason));
+                }
+                row
             })
             .collect();
         Ok(view.stamp_rows(rows))

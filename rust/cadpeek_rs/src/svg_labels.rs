@@ -10,13 +10,12 @@ use crate::render::{
     LinetypeScaleCtx, PaletteLut, StrokeStyle, TextPlacement, ThemeMode,
 };
 use crate::rich_ir::{
-    build_rich_scene_ir_prepared_with_font, ClipRegion, PreparedLayout, RichBuildOptions, RichFillRule,
+    build_rich_scene_ir_prepared_with_font, PreparedLayout, RichBuildOptions, RichFillRule,
     RichPrimitive, RichSceneIR, StyleEntry,
 };
 pub(crate) use crate::render::{PixelProjector, Viewport as SvgViewport};
 use crate::lazy_font::{GlyphMetrics as Metrics, LazyFont as Font};
 use serde::Serialize;
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -100,51 +99,9 @@ impl SvgViewport {
     }
 }
 
-struct LabelClipper<'a> {
-    vp: &'a SvgViewport,
-    regions: &'a [ClipRegion],
-    projected: Vec<OnceCell<Vec<(f64, f64)>>>,
-}
-
-impl<'a> LabelClipper<'a> {
-    fn new(vp: &'a SvgViewport, regions: &'a [ClipRegion]) -> Self {
-        Self {
-            vp,
-            regions,
-            projected: (0..regions.len()).map(|_| OnceCell::new()).collect(),
-        }
-    }
-
-    /// Intersect the estimated text box with each positive clip polygon, not with
-    /// its outer bounds: concave viewport cutouts can otherwise report invisible labels.
-    /// This deliberately stays a conservative bbox estimate, not a glyph coverage test.
-    fn clipped_bounds(&self, mut bbox: [f64; 4], clip_id: Option<u32>) -> Option<[f64; 4]> {
-        for id in crate::rich_ir::clip_chain(self.regions, clip_id) {
-            let reg = &self.regions[id as usize];
-            if reg.inverted || reg.polygon_world.len() < 3 {
-                continue;
-            }
-            let polygon = self.projected[id as usize].get_or_init(|| {
-                reg.polygon_world
-                    .iter()
-                    .map(|p| self.vp.to_px_f64(p[0], p[1]))
-                    .collect()
-            });
-            let intersection = crate::render::intersect_polygon_rect_f64(polygon, bbox);
-            if intersection.len() < 3 {
-                return None;
-            }
-            bbox = intersection.iter().fold(
-                [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY],
-                |[x0, y0, x1, y1], &(x, y)| [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
-            );
-            if bbox[2] - bbox[0] < 0.5 || bbox[3] - bbox[1] < 0.5 {
-                return None;
-            }
-        }
-        Some(bbox)
-    }
-}
+/// Pixel-space [`crate::render::ClipChainCuller`]: `--labels-json` and SVG `<text>` keep or
+/// drop text by the same clip polygons and the same half-pixel sliver rule (#1426).
+type LabelClipper<'a> = crate::render::ClipChainCuller<'a, &'a SvgViewport>;
 
 // ---------------------------------------------------------------------------
 // XML / Formatting Helpers
@@ -580,7 +537,8 @@ impl<'a> LabelMeasurer<'a> {
             ],
             clip_id,
         )?;
-        if px1 - px0 < 0.5 || py1 - py0 < 0.5 {
+        let min_px = crate::render::ClipSpace::min_visible_extent(self.vp);
+        if px1 - px0 < min_px || py1 - py0 < min_px {
             return None;
         }
         let r2 = |v: f64| (v * 100.0).round() / 100.0;
@@ -798,7 +756,7 @@ pub fn export_labels_json(label_opts: &SvgLabelOpts<'_>) -> Result<LabelsExportO
     };
     let font = load_font(font_path);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
 
     export_labels_from_scene_opts(LabelSceneExportOpts {
         out_json_path,
@@ -1084,6 +1042,7 @@ struct SvgEmitter<'a> {
     open_stroke: Option<(String, String)>,
     elements_written: usize,
     text_elements: usize,
+    text_clip: LabelClipper<'a>,
 }
 
 impl<'a> SvgEmitter<'a> {
@@ -1158,6 +1117,7 @@ impl<'a> SvgEmitter<'a> {
             open_stroke: None,
             elements_written: 0,
             text_elements: 0,
+            text_clip: LabelClipper::new(vp, &ir.clips),
         }
     }
 
@@ -1659,10 +1619,11 @@ impl<'a> SvgEmitter<'a> {
         let Some(page) = tiny_skia::Rect::from_xywh(0., 0., wf as f32, hf as f32) else {
             return;
         };
-        if crate::rich_ir::text_layout::run_bounds(
+        // A clip-path only hides text; viewers would still search and extract it (#1426).
+        if !crate::rich_ir::text_layout::run_bounds(
             (bx as f32, by as f32), advance as f32, px_h as f32, (align_x, align_y),
             if eff_rot_deg.abs() > 0.5 { eff_rot_deg as f32 } else { 0. }, 2. * px_h as f32,
-        ).and_then(|r| r.intersect(&page)).is_none() {
+        ).and_then(|r| r.intersect(&page)).is_some_and(|r| self.text_clip.keeps_run(r, clip_id)) {
             return;
         }
         let length = if advance > 0.0 && advance.is_finite() {
@@ -2218,7 +2179,7 @@ pub(crate) fn prepare_rich_ir_for_svg_opts(
     let font_source = font_pair.as_ref().map(|(_, s)| s.clone());
     let font = font_pair.map(|(f, _)| f);
     let ir = build_rich_scene_ir_prepared_with_font(&doc, path, &prepared, &opts, font.as_deref());
-    ir.check_text_layout()?;
+    ir.check_publish_limits()?;
     let visible_entities = prepared.visible_entities;
     Ok(PreparedWebRichIr {
         doc,
@@ -2270,8 +2231,7 @@ where
         &prep.xref_status,
         None,
         Some(path),
-        prep.ir.cycle_refs_count,
-        prep.ir.depth_truncated_count,
+        prep.ir.block_skips(),
     );
     prep.ir.linetype_rep_limits.append_reason(&mut prep.degraded_reasons);
     let fallback_reason = resolve_svg_fallback_and_tags(&prep.ir, &prep.probe, &mut prep.degraded_reasons);

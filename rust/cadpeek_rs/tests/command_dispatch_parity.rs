@@ -903,7 +903,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
     std::fs::create_dir(&with_context).expect("context directory");
     std::fs::write(
         with_context.join(".maiyulao-context.toml"),
-        "[context]\nbase_unit = \"dm\"\nscale = 2.0\n",
+        "[context]\nbase_unit = \"cm\"\nscale = 20.0\n",
     )
     .expect("write context");
 
@@ -918,7 +918,7 @@ fn measure_rooms_uses_the_given_unit_and_scale() {
         // A 1:20 detail.
         (&plain, "detail.dxf", 4, 50.0, Some("mm"), Some(20.0), true),
         (&plain, "detail.dxf", 4, 50.0, None, Some(20.0), true),
-        // The drawing context says decimetres at 1:2; the options of a call go before it.
+        // The drawing context says centimetres at 1:20; the options of a call go before it.
         (&with_context, "context.dxf", 4, 5.0, None, None, true),
         (&with_context, "context.dxf", 4, 5.0, Some("cm"), Some(20.0), true),
     ] {

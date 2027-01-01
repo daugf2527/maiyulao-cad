@@ -198,6 +198,16 @@ pub fn eval_cad_script(source: &str, opts: &CompilerEvalOpts) -> Result<Value, V
     }
 }
 
+/// Stable error code of a failed [`eval_cad_script`] result. The CLI `eval`, PyO3 `cad_eval` and
+/// MCP `cad_eval` close their traces with this code, so a script failure is recorded as a failed
+/// span with the same code whether the transport returns it as data or as a tool error.
+pub fn eval_error_code(err: &Value) -> &str {
+    err.get("error_code")
+        .and_then(Value::as_str)
+        .filter(|code| !code.is_empty())
+        .unwrap_or("EVAL_ERROR")
+}
+
 fn compact_telemetry_json(t: &VmPhaseTelemetry) -> Value {
     let mut m = Map::new();
     m.insert("preflight_us".into(), json!(t.preflight_us));
@@ -1417,10 +1427,21 @@ fn resolve_measure_priors_opt(
     let (_source_file, pack) =
         crate::rule_pack_ctx::resolve_rule_pack_readonly(Path::new(path), context_arg.as_deref())?;
     let explicit_unit = opts.and_then(|o| o.get("unit")).and_then(Value::as_str);
-    let explicit_scale = opts.and_then(|o| o.get("scale")).and_then(Value::as_f64);
     let (eff_unit, eff_scale, unit_from_context) =
-        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale, &pack);
+        crate::rule_pack_ctx::resolve_measure_priors(explicit_unit, explicit_scale(opts), &pack);
     Ok((eff_unit.map(str::to_string), eff_scale, unit_from_context))
+}
+
+/// The scale the caller gave, before the saved context fills one in.
+fn explicit_scale(opts: Option<&Map<String, Value>>) -> Option<f64> {
+    opts.and_then(|o| o.get("scale")).and_then(Value::as_f64)
+}
+
+fn scale_prior(
+    opts: Option<&Map<String, Value>>,
+    effective: Option<f64>,
+) -> crate::command_dispatch::unit_prior::ScalePrior {
+    crate::command_dispatch::unit_prior::ScalePrior::new(explicit_scale(opts), effective)
 }
 
 fn measure_all_layouts_in_process(
@@ -1501,6 +1522,7 @@ fn measure_all_layouts_in_process(
         gap_tol,
         include_occluded,
         unit_from_context: priors.2,
+        scale_from_context: scale_prior(opts, priors.1).from_context,
         skip_closed_loops: false,
     };
     let mut layouts_data = Vec::with_capacity(layout_names.len());
@@ -1511,7 +1533,9 @@ fn measure_all_layouts_in_process(
             serde_json::to_value(res).map_err(|e| crate::CadError::runtime(e.to_string()))?,
         );
     }
-    serde_json::to_value(agg.into_body(layouts_data))
+    // Same summary provenance as the CLI: only claim the saved unit if every layout used it.
+    let from_context = priors.2 && agg.layouts_used_context;
+    serde_json::to_value(agg.into_body(layouts_data).with_measure_finalize(from_context, None))
         .map_err(|e| crate::CadError::runtime(e.to_string()))
 }
 
@@ -1550,18 +1574,14 @@ pub(super) fn call_measure_in_process(
         use crate::scene_ir::source::{from_options, Action};
         return from_options(path, args, Action::Measure).map_err(String::from);
     }
+    // A boolean option the caller set to `true`; absent, null or non-boolean reads as false.
+    let flag = |key: &str| opts.and_then(|o| o.get(key)).and_then(Value::as_bool) == Some(true);
     let layout = opts
         .and_then(|o| o.get("layout"))
         .and_then(Value::as_str)
         .unwrap_or("auto");
-    let auto_rotate = !opts
-        .and_then(|o| o.get("no_rotate"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let loops_mode = opts
-        .and_then(|o| o.get("loops"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let auto_rotate = !flag("no_rotate");
+    let loops_mode = flag("loops");
     let region = RegionOpts::parse(opts)?;
     let layers = parse_string_list(opts.and_then(|o| o.get("layer").or_else(|| o.get("layers"))));
     let (eff_unit, eff_scale, unit_from_context) =
@@ -1579,15 +1599,9 @@ pub(super) fn call_measure_in_process(
     }
     let bbox = region.resolve_for_measure(path, layout, auto_rotate)?;
     let gap_tol = opts.and_then(|o| o.get("gap_tol")).and_then(Value::as_f64);
-    let include_nonplot = opts
-        .and_then(|o| o.get("include_nonplot_layers"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_occluded = opts
-        .and_then(|o| o.get("include_occluded"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !loops_mode && opts.and_then(|o| o.get("instances")).and_then(Value::as_bool) == Some(true) {
+    let include_nonplot = flag("include_nonplot_layers");
+    let include_occluded = flag("include_occluded");
+    if !loops_mode && flag("instances") {
         // Resolve auto as a measurement before loading the page. A query on "auto"
         // may select a paper layout even when measure defaults to Model.
         let read_page = || -> Result<_, crate::CadError> {
@@ -1629,15 +1643,19 @@ pub(super) fn call_measure_in_process(
         // region above was projected in; a nested scope here would read another file version.
         return read_page().map_err(String::from);
     }
+    let decision = crate::command_dispatch::unit_prior::UnitScope {
+        file: path,
+        layout,
+        auto_rotate,
+        bounds: bbox,
+        include_occluded,
+    }.decide(eff_unit.as_deref(), unit_from_context, scale_prior(opts, eff_scale), false).map_err(String::from)?;
     if loops_mode {
         let min_area = opts
             .and_then(|o| o.get("min_area"))
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
-        let include_vertices = !opts
-            .and_then(|o| o.get("no_vertices"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let include_vertices = !flag("no_vertices");
         let mut out = crate::scene_ir::extract_closed_loops_rs_with_all_opts(
             path,
             layout,
@@ -1647,16 +1665,14 @@ pub(super) fn call_measure_in_process(
             min_area,
             include_vertices,
             cursor.limit,
-            eff_unit.as_deref(),
-            eff_scale,
+            decision.unit,
+            decision.scale,
             include_nonplot,
             gap_tol,
             include_occluded,
         )?;
-        crate::command_dispatch::apply_measure_context_verified_to_loops(
-            &mut out,
-            unit_from_context,
-        );
+        decision.report(&mut out.degraded, &mut out.degraded_reasons);
+        crate::command_dispatch::apply_measure_context_verified_to_loops(&mut out, unit_from_context);
         return serde_json::to_value(out).map_err(|e| e.to_string());
     }
     let layer_csv = (!layers.is_empty()).then(|| layers.join(","));
@@ -1666,12 +1682,13 @@ pub(super) fn call_measure_in_process(
         auto_rotate,
         layer_csv.as_deref(),
         bbox.map(|[a, b, c, d]| (a, b, c, d)),
-        eff_unit.as_deref(),
-        eff_scale,
+        decision.unit,
+        decision.scale,
         include_nonplot,
         gap_tol,
         include_occluded,
     )?;
+    decision.report(&mut out.degraded, &mut out.degraded_reasons);
     crate::command_dispatch::apply_measure_context_verified_to_stats(&mut out, unit_from_context);
     serde_json::to_value(out).map_err(|e| e.to_string())
 }
@@ -1821,6 +1838,20 @@ pub(super) fn call_note_in_process(
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn eval_error_code_names_script_failures_for_every_transport() {
+        let opts = CompilerEvalOpts::default();
+        let syntax = eval_cad_script("return (", &opts).expect_err("syntax error must fail");
+        assert_eq!(eval_error_code(&syntax), "SYNTAX_ERROR");
+        let thrown = eval_cad_script("throw new Error(\"boom\");", &opts).expect_err("throw must fail");
+        assert_eq!(eval_error_code(&thrown), "RUNTIME_ERROR");
+        assert!(eval_cad_script("return 1;", &opts).is_ok());
+        // A failure without a usable code still closes as failed, never as success.
+        assert_eq!(eval_error_code(&json!({"ok": false})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": ""})), "EVAL_ERROR");
+        assert_eq!(eval_error_code(&json!({"ok": false, "error_code": 7})), "EVAL_ERROR");
+    }
 
     #[test]
     fn exports_stay_in_sync_with_dts_and_stdlib_ast() {

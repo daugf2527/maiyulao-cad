@@ -432,3 +432,54 @@ fn oblique_fixed_cut_preserves_the_stored_intersection_residual() {
         }
     }
 }
+
+#[test]
+fn non_polyline_line_hatch_reconnects_over_shared_fixed_polyline_and_overhang() {
+    // Non-polyline straight-edge HATCH (4 BoundaryEdge::Line edges, 2 source handles:
+    // 1 overhanging moving LINE + 1 fixed open 3-segment LWPOLYLINE).
+    let (mut doc, ids, owner) = linked(&[(0., 0.), (100., 0.), (100., 50.), (0., 50.)], false);
+    let Some(EntityType::Line(wall)) = doc.get_entity_mut(ids[0]) else {
+        panic!()
+    };
+    wall.start.x = -10.;
+    wall.end.x = 120.;
+    let mut chain = acadrust::LwPolyline::from_points(
+        [(100., -10.), (100., 50.), (0., 50.), (0., -10.)]
+            .map(|(u, v)| Vector2::new(u, v))
+            .to_vec(),
+    );
+    chain.common.reactors.push(owner);
+    let side = doc.add_entity(EntityType::LwPolyline(chain)).unwrap();
+    let Some(EntityType::Hatch(fill)) = doc.get_entity_mut(owner) else {
+        panic!()
+    };
+    assert!(!fill.paths[0].is_polyline());
+    assert_eq!(fill.paths[0].edges.len(), 4);
+    fill.paths[0].boundary_handles = vec![ids[0], side];
+    for &id in &ids[1..] {
+        doc.remove_entity(id).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input.dwg");
+    let out = dir.path().join("moved.dwg");
+    let back = dir.path().join("restored.dwg");
+    DwgWriter::write_to_file(&src, &doc).unwrap();
+    let before = DwgReader::from_file(&src).unwrap().read().unwrap();
+    edit(&src, &out, request(ids[0], [0., 5.])).unwrap();
+    let saved = DwgReader::from_file(&out).unwrap().read().unwrap();
+    assert_eq!(saved.get_entity(side), before.get_entity(side));
+    let Some(EntityType::Hatch(fill)) = saved.get_entity(owner) else {
+        panic!()
+    };
+    assert_eq!(fill.paths[0].boundary_handles, vec![ids[0], side]);
+    let BoundaryEdge::Line(bottom) = &fill.paths[0].edges[0] else {
+        panic!()
+    };
+    assert_eq!(bottom.start, Vector2::new(0., 5.));
+    assert_eq!(bottom.end, Vector2::new(100., 5.));
+    edit(&out, &back, request(ids[0], [0., -5.])).unwrap();
+    let restored = DwgReader::from_file(&back).unwrap().read().unwrap();
+    for e in before.entities() {
+        assert_eq!(restored.get_entity(e.common().handle), Some(e));
+    }
+}

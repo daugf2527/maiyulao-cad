@@ -409,6 +409,28 @@ impl ModelBBoxIndex {
         }
     }
 
+    /// Return `false` ONLY when every visible attached `ATTRIB` one `INSERT` / `MINSERT` cell
+    /// shows under `cell_mat` (the parent matrix moved by the cell offset, #1371) is
+    /// guaranteed to fall outside every target box in `cull_boxes`.
+    pub fn should_visit_attribs_under(
+        &self,
+        ins: &Insert,
+        cell_mat: &Mat4,
+        cull_boxes: &PaperSpaceCullBoxes,
+    ) -> bool {
+        if !cell_mat.0.iter().all(|v| v.is_finite())
+            || cell_mat.0[2].abs() > 1e-12
+            || cell_mat.0[6].abs() > 1e-12
+        {
+            return true;
+        }
+        match conservative_attribs_bounds(ins, self.attribute_visibility, cell_mat) {
+            ConservativeBounds::Unbounded => true,
+            ConservativeBounds::Empty => false,
+            ConservativeBounds::Finite(bb) => cull_boxes.intersects(bb),
+        }
+    }
+
     /// Unified rich-IR visibility predicate combining conservative box clipping and optional
     /// sub-pixel pruning across arbitrary nesting depths.
     #[inline]
@@ -522,10 +544,11 @@ fn compute_block_bounds_rec(
             continue;
         }
         // Globally hidden non-"0" layers are invisible in EVERY viewport regardless of VPFROZEN.
+        // An insert on a layer that is off still shows its children on visible layers (#1452).
         if !cc.layer.is_empty() && cc.layer != "0" {
-            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer)
-                .is_some_and(|ls| !ls.visible)
-            {
+            if cad_kernel::layer_table::get_ascii_ci(layer_states, &cc.layer).is_some_and(|ls| {
+                !ls.visible && (as_insert(child).is_none() || cad_kernel::expander::layer_blocks_container(ls))
+            }) {
                 continue;
             }
         }
@@ -704,14 +727,11 @@ fn transform_insert_conservative(
         }
     }
     // Attached ATTRIB entities live in parent coordinates and may lie outside the block body.
-    for att in &ins.attributes {
-        if !cad_kernel::attrib_display_visible(att, doc.header.attribute_visibility) {
-            continue;
-        }
-        if att.common.xdictionary_handle.is_some() {
-            return ConservativeBounds::Unbounded;
-        }
-        match conservative_attrib_bounds(att, parent_mat) {
+    // A MINSERT shows them in every cell moved by the cell offset (#1371); the offset is affine
+    // in (row, col), so the copies of the corner cells bound every cell's copy.
+    for cell in &corners {
+        let cell_mat = parent_mat.minsert_cell_attrib_matrix(ins, cell.row, cell.col);
+        match conservative_attribs_bounds(ins, doc.header.attribute_visibility, &cell_mat) {
             ConservativeBounds::Unbounded => return ConservativeBounds::Unbounded,
             ConservativeBounds::Empty => {}
             ConservativeBounds::Finite(abb) => {
@@ -809,6 +829,31 @@ where
         }
         None => ConservativeBounds::Empty,
     }
+}
+
+/// Conservative union of the visible attached `ATTRIB`s one `INSERT` / `MINSERT` cell shows,
+/// placed by `cell_mat` (the parent matrix moved by the cell offset).
+/// `attribute_visibility` is the drawing's `$ATTMODE`: the copies bounded here are exactly the
+/// ATTRIBs the walker draws, so `ATTMODE=2` attributes flagged invisible still count.
+fn conservative_attribs_bounds(
+    ins: &Insert,
+    attribute_visibility: i16,
+    cell_mat: &Mat4,
+) -> ConservativeBounds {
+    let mut acc = ConservativeBounds::Empty;
+    for att in &ins.attributes {
+        if !cad_kernel::attrib_display_visible(att, attribute_visibility) {
+            continue;
+        }
+        if att.common.xdictionary_handle.is_some() {
+            return ConservativeBounds::Unbounded;
+        }
+        acc = acc.merge(conservative_attrib_bounds(att, cell_mat));
+        if matches!(acc, ConservativeBounds::Unbounded) {
+            break;
+        }
+    }
+    acc
 }
 
 struct AttributeTextBoundsInput {
@@ -1333,6 +1378,111 @@ pub struct CachedViewportModelSnapshot {
     /// True when uniform positive scaling `s != 1.0` + translation is also 100% exact
     /// (`!has_spline_map && !has_dimension && !has_exploded`).
     pub can_uniform_scale_exact: bool,
+    /// Reference diagnostics of the group walk, replayed once per materializing viewport.
+    pub(super) walk_diagnostics: WalkDiagnostics,
+}
+
+/// Reference diagnostics one `*Model_Space` walk adds to [`BuildCtx`]: traversal limits
+/// (depth, cycles, budgets), missing block definitions and unresolved XREFs.
+///
+/// A shared-signature snapshot is expanded once per group but stands for every member viewport,
+/// and a member whose materialization fails walks again on its own. Counting at walk time would
+/// count the group once when every member reuses the snapshot and twice for a member that falls
+/// back. The group walk therefore detaches these counters, and every viewport that materializes
+/// the snapshot replays them, so each viewport contributes exactly one walk, as in the unshared
+/// path and in Rich IR.
+///
+/// Replay is exact for missing definitions, block cycles and unresolved XREFs: each makes the
+/// conservative bounds of every enclosing INSERT `Unbounded` (`compute_block_bounds_rec`), so the
+/// union-box cull of the group walk and the single-box cull of a member walk reach the same
+/// references. Depth and budget limits replay from the union walk, which is conservative.
+#[derive(Default)]
+pub(super) struct WalkDiagnostics {
+    truncated: bool,
+    depth_truncated_count: usize,
+    cycle_refs_count: usize,
+    missing_xrefs_count: usize,
+    xref_issues: Vec<XrefIssue>,
+    unresolved_blocks: cad_kernel::expander::UnresolvedBlocks,
+}
+
+impl WalkDiagnostics {
+    /// Take the counters out of `ctx` so the next walk starts from zero; pass the returned
+    /// prior state to [`Self::detach`] right after that walk.
+    pub(super) fn begin(ctx: &mut BuildCtx<'_>) -> Self {
+        Self {
+            truncated: std::mem::take(&mut ctx.truncated),
+            depth_truncated_count: std::mem::take(&mut ctx.depth_truncated_count),
+            cycle_refs_count: std::mem::take(&mut ctx.cycle_refs_count),
+            missing_xrefs_count: std::mem::take(&mut ctx.missing_xrefs_count),
+            xref_issues: std::mem::take(&mut *ctx.xref_issues),
+            unresolved_blocks: std::mem::take(&mut ctx.unresolved_blocks),
+        }
+    }
+
+    /// Restore `saved` into `ctx` and return what the walk since [`Self::begin`] added.
+    pub(super) fn detach(
+        saved: Self,
+        ctx: &mut BuildCtx<'_>,
+        outcome: cad_kernel::expander::WalkOutcome,
+    ) -> Result<Self, crate::CadError> {
+        let mut walked = Self {
+            truncated: std::mem::replace(&mut ctx.truncated, saved.truncated),
+            depth_truncated_count: std::mem::replace(
+                &mut ctx.depth_truncated_count,
+                saved.depth_truncated_count,
+            ),
+            cycle_refs_count: std::mem::replace(&mut ctx.cycle_refs_count, saved.cycle_refs_count),
+            missing_xrefs_count: std::mem::replace(
+                &mut ctx.missing_xrefs_count,
+                saved.missing_xrefs_count,
+            ),
+            xref_issues: std::mem::replace(&mut *ctx.xref_issues, saved.xref_issues),
+            unresolved_blocks: std::mem::replace(
+                &mut ctx.unresolved_blocks,
+                saved.unresolved_blocks,
+            ),
+        };
+        walked.unresolved_blocks.extend(outcome.unresolved_blocks);
+        if outcome.cancelled {
+            crate::cache_version::check_cancelled_typed()?;
+        }
+        Ok(walked)
+    }
+
+    /// Add one viewport's share of the group walk to `ctx`.
+    fn replay(&self, ctx: &mut BuildCtx<'_>) {
+        ctx.truncated |= self.truncated;
+        ctx.depth_truncated_count = ctx
+            .depth_truncated_count
+            .saturating_add(self.depth_truncated_count);
+        ctx.cycle_refs_count = ctx.cycle_refs_count.saturating_add(self.cycle_refs_count);
+        ctx.missing_xrefs_count = ctx.missing_xrefs_count.saturating_add(self.missing_xrefs_count);
+        for issue in &self.xref_issues {
+            if let Some(dst) = ctx.xref_issues.iter_mut().find(|i| {
+                i.source_document_id == issue.source_document_id
+                    && i.block_name == issue.block_name
+                    && i.reason == issue.reason
+            }) {
+                dst.count = dst.count.saturating_add(issue.count);
+            } else {
+                ctx.xref_issues.push(issue.clone());
+            }
+        }
+        ctx.unresolved_blocks.extend(self.unresolved_blocks.clone());
+    }
+}
+
+/// Fold the walker's own counters into `ctx` after a walk whose output is used as-is.
+pub(super) fn finish_walk(
+    ctx: &mut BuildCtx<'_>,
+    outcome: cad_kernel::expander::WalkOutcome,
+) -> Result<(), crate::CadError> {
+    ctx.unresolved_blocks.extend(outcome.unresolved_blocks);
+    if outcome.cancelled {
+        crate::cache_version::check_cancelled_typed()?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -1681,6 +1831,7 @@ pub(super) fn try_materialize_from_snapshot(
             source_application: ole.source_application.clone(),
         });
     }
+    snap.walk_diagnostics.replay(ctx);
     true
 }
 
@@ -1707,6 +1858,16 @@ pub fn map_member_box_to_anchor(
 // ===========================================================================
 // Push-Based SceneWalker Sink & PaperSpace Viewport Finalizer for `scene_ir`
 // ===========================================================================
+
+/// Only the shared ModelSpace walk needs per-path counts. The paper walks have
+/// already applied their own VPLAYER masks (including cached viewport replays).
+#[derive(Default)]
+pub(super) struct ViewInputGates {
+    pub(super) missing: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) cycles: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) depth: cad_kernel::expander::UnresolvedBlocks,
+    pub(super) budget_truncated: bool,
+}
 
 struct ActiveInsertFrame {
     definition: Arc<InsertFields>,
@@ -1748,6 +1909,7 @@ pub(super) struct SceneIrWalkSink<'a, 'b> {
     clip_depth: &'b std::cell::Cell<usize>,
     clips: Vec<ActiveClip>,
     root_block_path: Arc<[String]>,
+    pub(super) view_inputs: Option<&'b mut ViewInputGates>,
     insert_frames: Vec<ActiveInsertFrame>,
     cell_frames: Vec<ActiveCellFrame>,
     xref_stack: Vec<SavedXrefCtx<'a>>,
@@ -1771,12 +1933,31 @@ impl<'a, 'b> SceneIrWalkSink<'a, 'b> {
             clip_depth,
             clips: Vec::new(),
             root_block_path: Arc::default(),
+            view_inputs: None,
             insert_frames: Vec::new(),
             cell_frames: Vec::new(),
             xref_stack: Vec::new(),
             active_space_is_native,
             suppress_viewport_entity,
         }
+    }
+
+    // Build keys only for failed INSERTs. Each resolved XREF adds its name to
+    // the host-visible layer prefix of its descendants, never to its own gate.
+    fn gate_path(frames: &[ActiveInsertFrame], child: Option<&str>) -> Vec<String> {
+        let mut prefix = String::new();
+        let mut layers = Vec::with_capacity(frames.len() + usize::from(child.is_some()));
+        for frame in frames {
+            layers.push(format!("{prefix}{}", frame.definition.layer));
+            if frame.referenced_document_id.is_some() {
+                prefix.push_str(&frame.definition.raw_block_name);
+                prefix.push('|');
+            }
+        }
+        if let Some(layer) = child {
+            layers.push(format!("{prefix}{layer}"));
+        }
+        layers
     }
 
     #[inline]
@@ -1923,6 +2104,14 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
                         .xref_failures
                         .and_then(|f| f.reason(&name))
                         .unwrap_or("unknown");
+                    if let Some(inputs) = &mut self.view_inputs {
+                        // Before aggregation: the same name may occur on different paths.
+                        let path = Self::gate_path(&self.insert_frames, Some(eff_layer));
+                        inputs.missing.record(&name, path.iter().map(String::as_str));
+                        if reason == "cycle" {
+                            inputs.cycles.record(&name, path.iter().map(String::as_str));
+                        }
+                    }
                     if let Some(issue) = self.ctx.xref_issues.iter_mut().find(|i| {
                         i.source_document_id == self.ctx.source_document_id
                             && i.block_name == name
@@ -2249,6 +2438,9 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
 
     fn on_minsert_truncated(&mut self, insert: &'a Insert, _depth: usize) {
         self.ctx.truncated = true;
+        if let Some(inputs) = &mut self.view_inputs {
+            inputs.budget_truncated = true;
+        }
         self.ctx
             .skipped(insert.common.handle.value(), "INSERT", "", "array_limit");
     }
@@ -2302,6 +2494,11 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             WalkSkipReason::BlockDepthExceeded => {
                 self.ctx.truncated = true;
                 self.ctx.depth_truncated_count += 1;
+                // on_skip precedes on_insert_leave, so the failed INSERT is still present.
+                if let (Some(inputs), Some(ins)) = (&mut self.view_inputs, as_insert(entity)) {
+                    let path = Self::gate_path(&self.insert_frames, None);
+                    inputs.depth.record(&ins.block_name, path.iter().map(String::as_str));
+                }
                 "block_depth"
             }
             WalkSkipReason::BlockCycleDetected => {
@@ -2315,6 +2512,9 @@ impl<'a> cad_kernel::expander::SceneSink<'a> for SceneIrWalkSink<'a, '_> {
             | WalkSkipReason::VisitBudgetExhausted
             | WalkSkipReason::EntityBudgetExhausted => {
                 self.ctx.truncated = true;
+                if let Some(inputs) = &mut self.view_inputs {
+                    inputs.budget_truncated = true;
+                }
                 "budget_exhausted"
             }
         };
@@ -2727,6 +2927,140 @@ mod bounds_3d_tests {
                 subpixel: None,
             },
         ));
+    }
+
+    /// #1371: a MINSERT shows its attached ATTRIBs in every cell, so its conservative bounds must
+    /// cover every cell's copy (a viewport seeing only a far cell's ATTRIB keeps the MINSERT), and
+    /// each cell's copy is culled on its own box.
+    #[test]
+    fn minsert_bounds_cover_every_cell_attrib_and_cull_each_copy_on_its_own() {
+        let mut doc = CadDocument::new();
+        let mut br = BlockRecord::new("FIX");
+        let bh = doc.allocate_handle();
+        br.handle = bh;
+        doc.block_records.add(br).unwrap();
+        let mut body = acadrust::entities::Line::from_coords(-1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        body.common.owner_handle = bh;
+        doc.add_entity(EntityType::Line(body)).unwrap();
+
+        let mut ins = Insert::new("FIX", Vector3::new(0.0, 0.0, 0.0));
+        ins.column_count = 10;
+        ins.column_spacing = 1000.0;
+        let mut att = acadrust::entities::AttributeEntity::new("NO".to_string(), "L-01".to_string());
+        att.insertion_point = Vector3::new(500.0, 0.0, 0.0);
+        att.height = 2.5;
+        ins.attributes.push(att);
+        let ins_ent = EntityType::Insert(ins.clone());
+        doc.add_entity(ins_ent.clone()).unwrap();
+        let field_xdict = doc.allocate_handle();
+        let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        let visits = |bx: [f64; 4]| {
+            let boxes = PaperSpaceCullBoxes::single(bx);
+            let cull = RichVisitCull { boxes: Some(&boxes), subpixel: None };
+            idx.should_visit_rich(&doc, &ins_ent, &Mat4::IDENTITY, "", &cull)
+                && idx.should_visit_under(&doc, &ins_ent, &Mat4::IDENTITY, "", &boxes)
+        };
+        // Cell 9 shows its ATTRIB at x = 9500, beyond every cell body (x <= 9001).
+        let at_cell9 = [9490.0, -5.0, 9560.0, 5.0];
+        assert!(visits(at_cell9), "the far cell's ATTRIB keeps the MINSERT in the viewport");
+        assert!(visits([4490.0, -5.0, 4560.0, 5.0]), "an inner cell's ATTRIB keeps it too");
+        assert!(!visits([20_000.0, -5.0, 20_100.0, 5.0]), "a box past every copy still culls");
+        assert!(!visits([9490.0, 500.0, 9560.0, 600.0]), "a box beside the row still culls");
+
+        let boxes = PaperSpaceCullBoxes::single(at_cell9);
+        let cell = |c: u16| Mat4::IDENTITY.minsert_cell_attrib_matrix(&ins, 0, c);
+        assert!(idx.should_visit_attribs_under(&ins, &cell(9), &boxes), "cell 9 copy is in the box");
+        assert!(!idx.should_visit_attribs_under(&ins, &cell(0), &boxes), "cell 0 copy is far away");
+        assert!(!idx.should_visit_attribs_under(&ins, &cell(8), &boxes), "cell 8 copy is far away");
+
+        let mut hidden = ins.clone();
+        hidden.attributes[0].flags.invisible = true;
+        assert!(
+            !idx.should_visit_attribs_under(&hidden, &cell(9), &boxes),
+            "a cell with only hidden ATTRIBs shows nothing to keep"
+        );
+        let mut field = ins.clone();
+        field.attributes[0].common.xdictionary_handle = Some(field_xdict);
+        assert!(
+            idx.should_visit_attribs_under(&field, &cell(0), &boxes),
+            "a FIELD ATTRIB of unknown length is never culled"
+        );
+
+        // $ATTMODE decides which copies exist (#1482): ON (2) draws the flagged-invisible ATTRIB
+        // in every cell and OFF (0) draws none, so the bounds follow it rather than the flag.
+        let hidden_ent = EntityType::Insert(hidden.clone());
+        for (mode, shown) in [(0_i16, false), (1, false), (2, true)] {
+            doc.header.attribute_visibility = mode;
+            let idx = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+            assert_eq!(
+                idx.should_visit_attribs_under(&hidden, &cell(9), &boxes),
+                shown,
+                "ATTMODE={mode}: cell 9 copy of a flagged-invisible ATTRIB"
+            );
+            assert_eq!(
+                idx.should_visit_under(&doc, &hidden_ent, &Mat4::IDENTITY, "", &boxes),
+                shown,
+                "ATTMODE={mode}: MINSERT bounds over every cell's flagged-invisible ATTRIB"
+            );
+        }
+        doc.header.attribute_visibility = 0;
+        let off = ModelBBoxIndex::build(&doc, &HashMap::new(), "");
+        assert!(
+            !off.should_visit_attribs_under(&ins, &cell(9), &boxes),
+            "ATTMODE=0 draws no copy even of a visible ATTRIB"
+        );
+    }
+
+    /// Paper-space viewport culling keeps a nested insert on an off layer whose children sit on
+    /// visible layers (#1452), while a frozen layer still hides the whole reference.
+    #[test]
+    fn viewport_cull_keeps_visible_children_of_inserts_on_off_layers_1452() {
+        use acadrust::entities::Line;
+        use acadrust::tables::Layer;
+        for frozen in [false, true] {
+            let mut doc = CadDocument::new();
+            for name in ["ON", "INNER"] {
+                let mut layer = Layer::new(name);
+                layer.flags.off = name == "INNER" && !frozen;
+                layer.flags.frozen = name == "INNER" && frozen;
+                doc.layers.add(layer).expect("add layer");
+            }
+            let mut line = Line::from_coords(0.0, 0.0, 0.0, 900.0, 300.0, 0.0);
+            line.common.layer = "ON".to_owned();
+            let mut mark = BlockRecord::new("MARK");
+            mark.entity_handles.push(doc.add_entity(EntityType::Line(line)).expect("add line"));
+            doc.block_records.add(mark).expect("add MARK");
+            let mut inner = Insert::new("MARK", Vector3::new(2000.0, 0.0, 0.0));
+            inner.common.layer = "INNER".to_owned();
+            let mut parent = BlockRecord::new("PARENT");
+            parent.entity_handles.push(doc.add_entity(EntityType::Insert(inner)).expect("add insert"));
+            doc.block_records.add(parent).expect("add PARENT");
+            let mut top = Insert::new("PARENT", Vector3::new(0.0, 0.0, 0.0));
+            top.common.layer = "ON".to_owned();
+            let top = EntityType::Insert(top);
+
+            let layer_states = cad_kernel::expander::build_layer_states(&doc);
+            let idx = ModelBBoxIndex::build(&doc, &layer_states, "");
+            let label = format!("frozen={frozen}");
+            let parent_bounds = idx.block_info("PARENT").map(|info| info.0);
+            if frozen {
+                assert!(matches!(parent_bounds, Some(ConservativeBounds::Empty)), "{label}");
+            } else {
+                assert!(
+                    matches!(parent_bounds, Some(ConservativeBounds::Finite([x0, y0, x1, y1]))
+                        if x0 <= 2000.0 && y0 <= 0.0 && x1 >= 2900.0 && y1 >= 300.0),
+                    "{label}: {parent_bounds:?}"
+                );
+            }
+            let visit = |cull: &PaperSpaceCullBoxes| {
+                idx.should_visit_under(&doc, &top, &Mat4::IDENTITY, "", cull)
+            };
+            // A viewport over the grandchild line only, and one away from the whole reference.
+            let over_line = PaperSpaceCullBoxes::single([2500.0, 100.0, 2600.0, 200.0]);
+            let elsewhere = PaperSpaceCullBoxes::single([-500.0, -500.0, -100.0, -100.0]);
+            assert_eq!(visit(&over_line), !frozen, "{label}");
+            assert!(!visit(&elsewhere), "{label}");
+        }
     }
 
     #[test]

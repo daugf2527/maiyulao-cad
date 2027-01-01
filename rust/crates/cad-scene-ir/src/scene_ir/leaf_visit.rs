@@ -1769,6 +1769,7 @@ mod tests {
             truncated: false,
             depth_truncated_count: 0,
             cycle_refs_count: 0,
+            unresolved_blocks: Default::default(),
             invalid_entities_skipped: 0,
             invalid_coords_skipped: 0,
             hidden_layer_entity_count: 0,

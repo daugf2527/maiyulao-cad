@@ -12,7 +12,7 @@ use crate::render::{render_file_ex, render_file_with_revclouds};
 use crate::scene_ir::{OwnLineweight, OwnProperties};
 use crate::{
     build_layer_states, compute_block_bboxes, detect_ucs_deg, dxftype_name,
-    entity_bbox_rotated, entity_is_visible, resolve_active_layout, rot_xy,
+    entity_bbox_rotated, entity_bbox_rotated_indexed_with_layers, entity_is_visible, resolve_active_layout, rot_xy,
 };
 use acadrust::{CadDocument, EntityType};
 use rstar::primitives::{GeomWithData, Rectangle};
@@ -270,6 +270,8 @@ pub struct AuditOutcome {
     pub total_gross_area_cad_lower_bound: Option<f64>,
     #[serde(default)]
     pub loops_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved_block_names: Vec<String>,
     #[serde(flatten)]
     pub degradation: cad_kernel::DegradationMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -392,6 +394,15 @@ fn is_symbolic_formula_dim(s: &str) -> bool {
         }
     }
     has_formula
+}
+
+/// Whether an explicit override's raw `shown / measured` ratio agrees with a valid drawing scale
+/// or with identity (`1:1`, i.e. the override restates the measurement). Uses the same inclusive
+/// band as scale snapping, so a ratio that snaps to a valid scale is never a mismatch against it.
+fn override_ratio_matches_valid_scale(ratio: f64, valid_scales: &[f64]) -> bool {
+    use crate::scale_consensus::within_standard_snap_band;
+    within_standard_snap_band(ratio, 1.0)
+        || valid_scales.iter().any(|&s| within_standard_snap_band(ratio, s))
 }
 
 fn is_descriptive_or_range_dim(s: &str) -> bool {
@@ -787,7 +798,9 @@ pub(crate) fn audit_doc_filtered_with_source(
                                 override_text: ov,
                                 measured_cad: r2(meas),
                                 parsed_shown: parsed,
-                                ratio: ratio.map(r2),
+                                // Raw: the valid-scale match needs full precision (enlargements),
+                                // and the emitted ratio keeps 12 significant digits, not 2 decimals.
+                                ratio,
                                 is_explicit_override: is_explicit,
                             });
                         }
@@ -825,29 +838,8 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
     }
 
-    // Multi-scale dimension clustering (detects dual-scale sheets like 9-8: 1:100 main + 1:20 detail)
-    let std_scales = [
-        0.001, 0.01, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0,
-        1000.0,
-    ];
-    let snap_scale = |v: f64| -> f64 {
-        for &s in &std_scales {
-            if (v - s).abs() / s.max(1e-6) <= 0.025 {
-                return s;
-            }
-        }
-        (v * 100.0).round() / 100.0
-    };
-    let mut clusters: Vec<(f64, usize)> = Vec::new();
-    for &r in &dim_ratios {
-        let sn = snap_scale(r);
-        if let Some(c) = clusters.iter_mut().find(|(s, _)| (sn - *s).abs() / s.max(1e-6) <= 0.03) {
-            c.1 += 1;
-        } else {
-            clusters.push((sn, 1));
-        }
-    }
-    clusters.sort_by(|a, b| b.1.cmp(&a.1));
+    // Multi-scale dimension clustering (shared deterministic consensus, fixes #1626 & precision).
+    let clusters = crate::scale_consensus::cluster_scale_ratios(&dim_ratios);
     let inferred_scale = clusters.first().map(|c| c.0);
     let inferred_scale_unavailable_reason = if inferred_scale.is_some() {
         None
@@ -871,6 +863,9 @@ pub(crate) fn audit_doc_filtered_with_source(
         .filter(|c| c.is_primary || c.count >= 2)
         .map(|c| c.scale)
         .collect();
+    let matches_valid_scale = |ratio: Option<f64>| {
+        ratio.is_some_and(|r| override_ratio_matches_valid_scale(r, &valid_scales))
+    };
 
     let non_constraint_explicit: Vec<&PendingDim> = pending_dims
         .iter()
@@ -882,15 +877,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         .collect();
     let descriptive_cnt = non_constraint_explicit
         .iter()
-        .filter(|pd| {
-            let matches_phys = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.025
-            });
-            !matches_phys && is_descriptive_or_range_dim(&pd.shown)
-        })
+        .filter(|pd| !matches_valid_scale(pd.ratio) && is_descriptive_or_range_dim(&pd.shown))
         .count();
     let explicit_cnt = non_constraint_explicit.len();
     let dominant_cluster_cnt = scale_clusters.first().map(|c| c.count).unwrap_or(0);
@@ -927,13 +914,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         }
         let is_desc = is_descriptive_or_range_dim(&pd.shown);
         if is_desc {
-            let matches_valid = pd.ratio.is_some_and(|r| {
-                valid_scales
-                    .iter()
-                    .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025)
-                    || (r - 1.0).abs() <= 0.02
-            });
-            if !matches_valid {
+            if !matches_valid_scale(pd.ratio) {
                 schematic_dim_notes.push(DimAnomaly {
                     handle: pd.handle,
                     layer: pd.layer,
@@ -943,7 +924,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                     override_text: pd.override_text,
                     measured_cad: pd.measured_cad,
                     parsed_shown: pd.parsed_shown,
-                    ratio: pd.ratio,
+                    ratio: pd.ratio.map(crate::round_sig12),
                     kind: "descriptive_or_range_note".to_string(),
                     severity: "info",
                     anomaly_class: "schematic_or_range_note",
@@ -951,11 +932,8 @@ pub(crate) fn audit_doc_filtered_with_source(
             }
             continue;
         }
-        let (kind, sev, aclass) = if let Some(r) = pd.ratio {
-            let matches_valid = valid_scales
-                .iter()
-                .any(|&s| (r - s).abs() / s.max(1e-6) <= 0.025);
-            if matches_valid || (r - 1.0).abs() <= 0.02 {
+        let (kind, sev, aclass) = if pd.ratio.is_some() {
+            if matches_valid_scale(pd.ratio) {
                 ("manual_override_same".to_string(), "low", "numeric_scale_match")
             } else {
                 ("manual_override_mismatch".to_string(), "high", "numeric_scale_mismatch")
@@ -973,7 +951,7 @@ pub(crate) fn audit_doc_filtered_with_source(
                 override_text: pd.override_text,
                 measured_cad: pd.measured_cad,
                 parsed_shown: pd.parsed_shown,
-                ratio: pd.ratio,
+                ratio: pd.ratio.map(crate::round_sig12),
                 kind,
                 severity: sev,
                 anomaly_class: aclass,
@@ -1403,6 +1381,7 @@ pub(crate) fn audit_doc_filtered_with_source(
         total_net_area_cad_lower_bound,
         total_gross_area_cad_lower_bound,
         loops_incomplete,
+        unresolved_block_names: scene.unresolved_blocks.names.clone(),
         degradation,
         partial_reasons: loop_summary.partial_reasons.clone(),
         loop_work_used: loop_summary.loop_work_used,
@@ -1443,8 +1422,10 @@ pub(crate) fn audit_doc_filtered_with_source(
     })
 }
 
+mod alignment;
 mod hidden_frame;
 use hidden_frame::{note_frame_change, HiddenFrame};
+mod outline;
 mod space_polyline;
 use space_polyline::{diff_space_polyline, space_digest, space_points, space_within_tol};
 
@@ -2270,6 +2251,290 @@ fn match_exact_diff_entities(
     (matched_a, matched_b, pairs, coincident)
 }
 
+/// L-inf Hausdorff distance between two axis-aligned bounding boxes.
+/// Returns `None` if any coordinate difference is non-finite (`NaN` / `±inf`), avoiding
+/// chained `f64::max` silently dropping `NaN` terms (#1239).
+fn bbox_bounds_dist(a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)) -> Option<f64> {
+    let deltas =
+        [(a.0 - b.0).abs(), (a.1 - b.1).abs(), (a.2 - b.2).abs(), (a.3 - b.3).abs()];
+    if !deltas.iter().all(|d| d.is_finite()) {
+        return None;
+    }
+    deltas.into_iter().reduce(f64::max)
+}
+
+/// Canonical order-independent key for deterministic tie-breaking across file permutations.
+/// Uses geometry, type, layer, text, and quantized signature before raw file indices.
+fn diff_ent_canonical_cmp(a: &DiffEnt, b: &DiffEnt) -> std::cmp::Ordering {
+    a.bbox
+        .0
+        .total_cmp(&b.bbox.0)
+        .then_with(|| a.bbox.1.total_cmp(&b.bbox.1))
+        .then_with(|| a.bbox.2.total_cmp(&b.bbox.2))
+        .then_with(|| a.bbox.3.total_cmp(&b.bbox.3))
+        .then_with(|| a.anchor_xy.0.total_cmp(&b.anchor_xy.0))
+        .then_with(|| a.anchor_xy.1.total_cmp(&b.anchor_xy.1))
+        .then_with(|| a.etype.cmp(b.etype))
+        .then_with(|| a.layer.cmp(&b.layer))
+        .then_with(|| a.text_val.cmp(&b.text_val))
+        .then_with(|| a.exact_sig.cmp(&b.exact_sig))
+}
+
+/// Maximum-cardinality matching of the bipartite graph `edges` (`(b, a)`, best first).
+///
+/// A greedy pass in the given edge order seeds the matching, then Kuhn's augmenting paths
+/// (Berge's theorem) visit `b` vertices in first-appearance order in `edges` (not raw file-B
+/// index order `0..n_b`) until none is left. When `edges` is sorted best-edge-first with
+/// canonical geometric tie-breaking, both cardinality and root priority are independent of
+/// file-B entity order for distinct-cost/distinct-shape inputs. This is still max-cardinality
+/// with cost-ordered roots, not an exact minimum-weight LSAP (e.g. Jonker-Volgenant) when
+/// edge costs cross globally. Returns the pairs as `(b, a)`.
+fn max_bipartite_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    // No edge, no pair. A self-diff pairs every entity in Tier 1 and brings none here: it must
+    // not pay for adjacency, mates and stamps sized to the whole drawing (#1239).
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    // Compressed adjacency: the A of `b` are `adj[start[b]..start[b + 1]]`, in edge order. One
+    // flat list sized exactly to `edges`, with no per-B `Vec` header or growth slack: stacked
+    // copies within tolerance can bring O(n²) edges.
+    let mut start = vec![0usize; n_b + 1];
+    for &(b, _) in edges {
+        start[b + 1] += 1;
+    }
+    for b in 0..n_b {
+        start[b + 1] += start[b];
+    }
+    let mut adj = vec![0usize; edges.len()];
+    let mut mate_a: Vec<Option<usize>> = vec![None; n_a];
+    let mut mate_b: Vec<Option<usize>> = vec![None; n_b];
+    let mut root_order: Vec<usize> = Vec::new();
+    {
+        let mut fill = start[..n_b].to_vec();
+        for &(b, a) in edges {
+            if fill[b] == start[b] {
+                root_order.push(b);
+            }
+            adj[fill[b]] = a;
+            fill[b] += 1;
+            if mate_b[b].is_none() && mate_a[a].is_none() {
+                mate_b[b] = Some(a);
+                mate_a[a] = Some(b);
+            }
+        }
+    }
+    // Explicit stack: a chain of concentric shapes can make the path as long as the drawing.
+    // `seen` stamps an A with the epoch of the current matching, not with the root. A search
+    // that fails has reached only matched A, and every A reachable through their mates, so no
+    // later root can augment through them until the matching changes (Hungarian-tree pruning).
+    // Only an augmentation opens a new epoch: a run of failing roots costs O(E) in total, not
+    // O(E) each, which matters when many copies within tolerance outnumber the other side.
+    let mut seen = vec![0usize; n_a];
+    let mut epoch = 1usize;
+    for root in root_order {
+        if mate_b[root].is_some() {
+            continue;
+        }
+        // Each frame is `(b, next position in adj)`.
+        let mut stack: Vec<(usize, usize)> = vec![(root, start[root])];
+        let mut path: Vec<usize> = Vec::new();
+        while let Some(top) = stack.len().checked_sub(1) {
+            let (b, pos) = stack[top];
+            if pos == start[b + 1] {
+                stack.pop();
+                path.pop();
+                continue;
+            }
+            stack[top].1 += 1;
+            let a = adj[pos];
+            if seen[a] == epoch {
+                continue;
+            }
+            seen[a] = epoch;
+            path.push(a);
+            match mate_a[a] {
+                Some(next) => stack.push((next, start[next])),
+                None => {
+                    for (&(b, _), &a) in stack.iter().zip(&path) {
+                        mate_b[b] = Some(a);
+                        mate_a[a] = Some(b);
+                    }
+                    epoch += 1;
+                    break;
+                }
+            }
+        }
+    }
+    mate_b.iter().enumerate().filter_map(|(b, a)| a.map(|a| (b, a))).collect()
+}
+
+/// A Tier 2 candidate, ranked by `bounds_d`, then `center_d`, same layer, same text. A cluster
+/// of stacked copies brings O(n²) of them, so the indices are `u32` and one candidate stays at
+/// the 32 bytes `main` spent on it, the bounds distance and the tolerance verdict included.
+#[derive(Clone, Copy, Debug)]
+struct DiffCandidate {
+    bounds_d: f64,
+    center_d: f64,
+    b: u32,
+    a: u32,
+    layer_differs: bool,
+    text_differs: bool,
+    /// Unchanged within tolerance, judged before any pair is locked (#1239).
+    within: bool,
+}
+
+const _: () = assert!(std::mem::size_of::<DiffCandidate>() == 32);
+
+impl DiffCandidate {
+    /// `(b, a)` as indices into the two entity lists.
+    fn pair(&self) -> (usize, usize) {
+        (self.b as usize, self.a as usize)
+    }
+}
+
+/// Bytes `lock_diff_pairs_within_tol` holds at its peak: the edge list and the adjacency built
+/// from it (one entry each per in-tolerance candidate), and the offsets, fill cursors, root
+/// order, mates, stamps, augmenting-path `stack`/`path`, and result pairs of
+/// `max_bipartite_matching`, per entity.
+fn diff_matching_bytes(n_edges: usize, n_a: usize, n_b: usize) -> usize {
+    use std::mem::size_of;
+    let per_edge = size_of::<(usize, usize)>() + size_of::<usize>();
+    // Include worst-case augmenting-path `stack` (`(b, pos)`, <= n_b) and `path` (`a`, <= n_a).
+    let per_b =
+        3 * size_of::<usize>() + size_of::<Option<usize>>() + 2 * size_of::<(usize, usize)>();
+    let per_a = 2 * size_of::<usize>() + size_of::<Option<usize>>();
+    n_edges
+        .saturating_mul(per_edge)
+        .saturating_add(n_b.saturating_add(1).saturating_mul(per_b))
+        .saturating_add(n_a.saturating_mul(per_a))
+}
+
+/// Lock as many candidate pairs unchanged within `tol` as possible (`max_bipartite_matching`).
+/// Among those, a pair that also hides the same spline frame goes first, as in
+/// `match_diff_signatures`, so the order of the objects never decides which pair is named under
+/// `representation_only_changes`; every pair locked here is accounted there (#987). Returns
+/// `[pairs locked, pairs whose hidden frame differs]`.
+///
+/// One exactly sized edge list, filled in two passes (a stable partition of `cand`, which is in
+/// rank order): a cluster of stacked copies can bring O(n²) candidates, so no second copy of the
+/// edges is kept. The edges and the matching state are charged to `memory_budget` first, so a
+/// cluster too large for the working set ends in a structured budget error instead of an OOM kill.
+fn lock_diff_pairs_within_tol(
+    [ents_a, ents_b]: [&[DiffEnt]; 2],
+    cand: &[DiffCandidate],
+    tol: f64,
+    [matched_a, matched_b]: [&mut [bool]; 2],
+    listed: &mut Vec<DiffItem>,
+) -> Result<[usize; 2], crate::CadError> {
+    let within = || cand.iter().filter(|c| c.within);
+    let n_edges = within().count();
+    if n_edges == 0 {
+        return Ok([0, 0]);
+    }
+    let _budget = crate::memory_budget::reserve_typed(
+        "diff Tier 2 matching",
+        diff_matching_bytes(n_edges, ents_a.len(), ents_b.len()),
+    )?;
+    let same_frame = |c: &&DiffCandidate| {
+        let (bi, ai) = c.pair();
+        ents_a[ai].hidden_frame.same(&ents_b[bi].hidden_frame, tol)
+    };
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(n_edges);
+    edges.extend(within().filter(same_frame).map(DiffCandidate::pair));
+    edges.extend(within().filter(|c| !same_frame(c)).map(DiffCandidate::pair));
+    let mut counts = [0, 0];
+    for (bi, ai) in max_bipartite_matching(ents_b.len(), ents_a.len(), &edges) {
+        matched_a[ai] = true;
+        matched_b[bi] = true;
+        counts[0] += 1;
+        counts[1] += note_frame_change(listed, &ents_a[ai], &ents_b[bi], tol);
+    }
+    Ok(counts)
+}
+
+/// Where a shape sits for the tolerance test, and how far apart, in units of `tol`, the probes
+/// of two shapes that `diff_geom_within_tol` accepts can lie. That test pairs every defining
+/// point of one shape (both ends of a line, every vertex, every control point, every leader
+/// point) one to one with a point of the other at most `tol` away, so the means of those points
+/// lie at most `tol` apart too; a circle or an arc is held to its center and text or a block to
+/// its anchor the same way. A shape judged by its box moves each side by at most `tol`, so the
+/// box centers lie within `√2 · tol`.
+///
+/// `slack` bounds how far rounding can have moved the computed `at` from the exact mean. It is
+/// scaled by the largest coordinate of the points that were summed, not by `at` itself: a shape
+/// centered on the origin (a symmetric outline, block-local coordinates) averages to about 0
+/// while each term of the sum, and so its rounding error, is as large as its farthest point.
+#[derive(Clone, Copy, Debug)]
+struct DiffProbe {
+    at: [f64; 2],
+    reach: f64,
+    slack: f64,
+}
+
+/// Rounding bound for the mean of `n` points whose coordinates are all at most `largest` in
+/// magnitude. Naive summation of `n` terms errs by at most `γ_{n-1} · Σ|x_i| ≤ (n - 1) · u · n ·
+/// largest` with `u = ε / 2`, and the division by `n` adds `u` relative, so each coordinate of
+/// the mean is off by at most about `n · u · largest`; across two coordinates that is within
+/// `(n + 1) · ε · largest`, which is doubled again for margin. Non-finite input yields a
+/// non-finite slack, which rules nothing out.
+fn diff_mean_slack(n: usize, largest: f64) -> f64 {
+    2.0 * (n as f64 + 1.0) * f64::EPSILON * largest
+}
+
+/// `None` when the shape has no point to average; such a pair is never ruled out by its probe.
+fn diff_within_probe(e: &DiffEnt) -> Option<DiffProbe> {
+    fn mean(pts: impl Iterator<Item = (f64, f64)>) -> Option<DiffProbe> {
+        let (mut n, mut sx, mut sy, mut largest) = (0usize, 0.0_f64, 0.0_f64, 0.0_f64);
+        for (x, y) in pts {
+            n += 1;
+            sx += x;
+            sy += y;
+            // `f64::max` skips NaN; the NaN in `sx`/`sy` already keeps the pair in.
+            largest = largest.max(x.abs()).max(y.abs());
+        }
+        (n > 0).then(|| DiffProbe {
+            at: [sx / n as f64, sy / n as f64],
+            reach: 1.0,
+            slack: diff_mean_slack(n, largest),
+        })
+    }
+    // A point taken as is: no sum, so only the comparison itself rounds.
+    let point = |at: [f64; 2]| {
+        Some(DiffProbe { at, reach: 1.0, slack: diff_mean_slack(1, at[0].abs().max(at[1].abs())) })
+    };
+    match &e.geom {
+        DiffGeom::Line(a, b) => mean([(a[0], a[1]), (b[0], b[1])].into_iter()),
+        DiffGeom::Conic(arc) => point([arc.center.0, arc.center.1]),
+        DiffGeom::Polyline { pts, .. } | DiffGeom::Polygon(pts) => mean(pts.iter().map(|p| (p[0], p[1]))),
+        DiffGeom::SpacePolyline { pts, .. } => mean(pts.iter().map(|p| (p[0], p[1]))),
+        DiffGeom::Spline { controls, .. } => mean(controls.iter().flatten().map(|u| (u[0], u[1]))),
+        DiffGeom::MultiLeader { content_at: Some(at), .. } => point(*at),
+        DiffGeom::MultiLeader { content_at: None, leaders, .. } => {
+            mean(leaders.iter().flatten().map(|p| (p[0], p[1])))
+        }
+        DiffGeom::Text { .. } | DiffGeom::Block { .. } => point([e.anchor_xy.0, e.anchor_xy.1]),
+        DiffGeom::TableOrOle(_) | DiffGeom::Other => {
+            let (x0, y0, x1, y1) = e.bbox;
+            mean([(x0, y0), (x1, y1)].into_iter())
+                .map(|p| DiffProbe { reach: std::f64::consts::SQRT_2, ..p })
+        }
+    }
+}
+
+/// Whether `diff_geom_within_tol` can accept the pair at all: a necessary condition, never a
+/// sufficient one, so a pair it rules out needs no vertex-by-vertex or `D_n` check. A probe that
+/// is not a finite number, or a shape without one, never rules a pair out.
+fn diff_probes_may_match(a: Option<DiffProbe>, b: Option<DiffProbe>, tol: f64) -> bool {
+    let (Some(a), Some(b)) = (a, b) else {
+        return true;
+    };
+    let apart = (a.at[0] - b.at[0]).hypot(a.at[1] - b.at[1]);
+    // Each mean carries its own rounding bound, scaled by the points it summed (see
+    // `DiffProbe::slack`); the relative term covers rounding in this distance and in the
+    // per-point distances `diff_geom_within_tol` compares against `tol`.
+    !(apart > a.reach.max(b.reach) * tol * (1.0 + 1e-9) + a.slack + b.slack)
+}
+
 fn unmatched_diff_index(
     ents_a: &[DiffEnt],
     matched_a: &[bool],
@@ -2284,6 +2549,154 @@ fn unmatched_diff_index(
         }
     }
     RTree::bulk_load(rem_a_items)
+}
+
+/// Tier 2 candidates: every still-unmatched `(b, a)` pair of one entity type whose boxes lie
+/// within `search_tol`, in rank order (bounds distance, center distance, same layer, same text,
+/// then a canonical shape order, so file order never breaks a tie). A text-bearing pair whose
+/// text differs must lie within `tight_text_dist` or share enough text. Each candidate records
+/// whether it is unchanged within `tol`, judged before any pair is locked (#1239).
+///
+/// The list is counted before it is filled, so it is charged to `memory_budget` up front and
+/// allocated exactly once at its final size: no growth slack, no reallocation copy, and a
+/// structured budget error instead of an OOM kill when a cluster of stacked copies brings too
+/// many. The full tolerance check runs only on pairs whose probes (`diff_within_probe`) allow it,
+/// so candidates that are merely near each other, such as hatch lines shifted past tolerance,
+/// cost O(1) each as on `main`. The returned reservation must live as long as the list.
+fn collect_diff_candidates(
+    [ents_a, ents_b]: [&[DiffEnt]; 2],
+    [matched_a, matched_b]: [&[bool]; 2],
+    search_tol: f64,
+    tight_text_dist: f64,
+    tol: f64,
+) -> Result<(Vec<DiffCandidate>, crate::memory_budget::Reservation<'static>), crate::CadError> {
+    let largest = ents_a.len().max(ents_b.len());
+    if u32::try_from(largest).is_err() {
+        return Err(crate::CadError::resource_memory_limit(format!(
+            "diff Tier 2 indexes entities as u32; a layout with {largest} entities exceeds it"
+        )));
+    }
+    let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
+        let acx = 0.5 * (a.0 + a.2);
+        let acy = 0.5 * (a.1 + a.3);
+        let bcx = 0.5 * (b.0 + b.2);
+        let bcy = 0.5 * (b.1 + b.3);
+        (acx - bcx).hypot(acy - bcy)
+    };
+    let tree_a = unmatched_diff_index(ents_a, matched_a);
+    // One walk serves both the count and the fill, so both see exactly the same pairs.
+    let visit = |emit: &mut dyn FnMut(usize, usize, f64, f64) -> Result<(), crate::CadError>| -> Result<(), crate::CadError> {
+        let mut inner_ticks = 0usize;
+        for (bi, eb) in ents_b.iter().enumerate() {
+            if bi & 63 == 0 {
+                crate::cache_version::check_cancelled_typed()?;
+            }
+            if matched_b[bi]
+                || !(eb.bbox.0.is_finite()
+                    && eb.bbox.1.is_finite()
+                    && eb.bbox.2.is_finite()
+                    && eb.bbox.3.is_finite())
+            {
+                continue;
+            }
+            let env = AABB::from_corners(
+                [eb.bbox.0 - search_tol, eb.bbox.1 - search_tol],
+                [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
+            );
+            for it in tree_a.locate_in_envelope_intersecting(env) {
+                inner_ticks = inner_ticks.wrapping_add(1);
+                if inner_ticks & 4095 == 0 {
+                    crate::cache_version::check_cancelled_typed()?;
+                }
+                let ai = it.data;
+                let ea = &ents_a[ai];
+                if matched_a[ai] || ea.etype != eb.etype {
+                    continue;
+                }
+                let Some(bounds_d) = bbox_bounds_dist(ea.bbox, eb.bbox) else {
+                    continue;
+                };
+                let d = bbox_center_dist(ea.bbox, eb.bbox);
+                if !d.is_finite() {
+                    continue;
+                }
+                let is_text_bearing = matches!(
+                    eb.etype,
+                    "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
+                );
+                if is_text_bearing && ea.text_val != eb.text_val {
+                    let compat = diff_text_compat_score(&ea.text_val, &eb.text_val);
+                    if d > tight_text_dist && compat < 0.25 {
+                        continue;
+                    }
+                }
+                emit(bi, ai, bounds_d, d)?;
+            }
+        }
+        Ok(())
+    };
+    let mut count = 0usize;
+    visit(&mut |_, _, _, _| {
+        count = count.checked_add(1).ok_or_else(|| {
+            crate::CadError::resource_memory_limit(
+                "diff Tier 2 candidate count overflowed usize",
+            )
+        })?;
+        Ok(())
+    })?;
+    if count == 0 {
+        return Ok((Vec::new(), crate::memory_budget::reserve_typed("diff Tier 2 candidates", 0)?));
+    }
+    let probe_size = std::mem::size_of::<Option<DiffProbe>>();
+    let budget = crate::memory_budget::reserve_typed(
+        "diff Tier 2 candidates",
+        count
+            .saturating_mul(std::mem::size_of::<DiffCandidate>())
+            .saturating_add(ents_a.len().saturating_add(ents_b.len()).saturating_mul(probe_size)),
+    )?;
+    let probes = |ents: &[DiffEnt], matched: &[bool]| -> Vec<Option<DiffProbe>> {
+        ents.iter()
+            .zip(matched)
+            .map(|(e, &m)| if m { None } else { diff_within_probe(e) })
+            .collect()
+    };
+    let (probe_a, probe_b) = (probes(ents_a, matched_a), probes(ents_b, matched_b));
+    let mut cand_pairs: Vec<DiffCandidate> = Vec::with_capacity(count);
+    visit(&mut |bi, ai, bounds_d, center_d| {
+        let (ea, eb) = (&ents_a[ai], &ents_b[bi]);
+        // Continuous translation-invariant R*-tree metric check (`V6-13`):
+        // entities within effective Euclidean / D_n vertex tolerance are identical
+        // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
+        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
+        let within = diff_probes_may_match(probe_a[ai], probe_b[bi], tol)
+            && diff_geom_within_tol(ea, eb, tol, true);
+        cand_pairs.push(DiffCandidate {
+            bounds_d,
+            center_d,
+            // Both fit: `largest` was checked against `u32::MAX` above.
+            b: bi as u32,
+            a: ai as u32,
+            layer_differs: ea.layer != eb.layer,
+            text_differs: ea.text_val != eb.text_val,
+            within,
+        });
+        Ok(())
+    })?;
+    debug_assert_eq!(cand_pairs.len(), count);
+    // The key ends on the `(b, a)` pair, unique per candidate, so the order is total and an
+    // unstable sort gives the same result as a stable one without its O(n) merge buffer.
+    cand_pairs.sort_unstable_by(|x, y| {
+        x.bounds_d
+            .total_cmp(&y.bounds_d)
+            .then_with(|| x.center_d.total_cmp(&y.center_d))
+            .then_with(|| x.layer_differs.cmp(&y.layer_differs))
+            .then_with(|| x.text_differs.cmp(&y.text_differs))
+            .then_with(|| diff_ent_canonical_cmp(&ents_b[x.b as usize], &ents_b[y.b as usize]))
+            .then_with(|| diff_ent_canonical_cmp(&ents_a[x.a as usize], &ents_a[y.a as usize]))
+            .then_with(|| x.b.cmp(&y.b))
+            .then_with(|| x.a.cmp(&y.a))
+    });
+    Ok((cand_pairs, budget))
 }
 
 /// Each complete straight polyline contributes at most one independent
@@ -2330,29 +2743,25 @@ fn exploded_support(
     }
     let tree = unmatched_diff_index(lines, used_line);
     let mut count = 0;
-    let mut reserved = Vec::new();
     for (layer, edges) in candidates {
-        reserved.clear();
-        for &(p, q) in &edges {
+        let occupied = &*used_line;
+        let reserved = outline::distinct_lines(edges.len(), |i| {
+            let (p, q) = edges[i];
             let bounds = AABB::from_corners(
                 [p[0].min(q[0]) - tol, p[1].min(q[1]) - tol],
                 [p[0].max(q[0]) + tol, p[1].max(q[1]) + tol],
             );
-            let found = tree.locate_in_envelope_intersecting(bounds).find_map(|item| {
+            tree.locate_in_envelope_intersecting(bounds).filter_map(move |item| {
                 let j = item.data;
                 let DiffGeom::Line(a, b) = lines[j].geom else { return None };
-                (!used_line[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
+                (!occupied[j] && &lines[j].layer == layer && same_segment(p, q, a, b, tol))
                     .then_some(j)
-            });
-            let Some(j) = found else { break };
-            used_line[j] = true;
-            reserved.push(j);
-        }
-        if reserved.len() == edges.len() {
+            })
+        });
+        if let Some(reserved) = reserved {
             count += 1;
-        } else {
-            for &j in &reserved {
-                used_line[j] = false;
+            for j in reserved {
+                used_line[j] = true;
             }
         }
     }
@@ -2367,37 +2776,21 @@ fn same_segment(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], tol: f64) ->
 /// Compare geometry across bins. A color or linetype change can be
 /// reported after alignment without invalidating its spatial evidence.
 /// Stream hits instead of allocating a second pair list.
-fn alignment_support(a: &[DiffEnt], b: &[DiffEnt], tol: f64) -> usize {
+fn alignment_support(
+    a: &[DiffEnt], b: &[DiffEnt], tol: f64,
+) -> Result<usize, crate::CadError> {
     let (mut used, mut matched_b, pairs, _) = match_exact_diff_entities(a, b, tol);
     let mut count = pairs.len();
     if count == a.len().min(b.len()) {
-        return count;
+        return Ok(count);
     }
-    let tree = unmatched_diff_index(a, &used);
-    for (bi, e) in b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let bounds = AABB::from_corners(
-            [e.bbox.0 - tol, e.bbox.1 - tol],
-            [e.bbox.2 + tol, e.bbox.3 + tol],
-        );
-        for item in tree.locate_in_envelope_intersecting(bounds) {
-            let ai = item.data;
-            if !used[ai] && diff_geom_within_tol(&a[ai], e, tol, false) {
-                used[ai] = true;
-                matched_b[bi] = true;
-                count += 1;
-                break;
-            }
-        }
-    }
-    drop(tree);
+    drop(pairs);
+    count += alignment::match_remaining(a, b, tol, &mut used, &mut matched_b)?;
     if count < a.len().min(b.len()) {
         count += exploded_support(a, &used, b, &mut matched_b, tol);
         count += exploded_support(b, &matched_b, a, &mut used, tol);
     }
-    count
+    Ok(count)
 }
 
 fn improves_alignment(
@@ -2406,13 +2799,13 @@ fn improves_alignment(
     target: &[DiffEnt],
     tol: f64,
     info: &mut DiffAlignmentInfo,
-) -> bool {
-    let baseline = alignment_support(original, target, tol);
-    let support = alignment_support(aligned, target, tol);
+) -> Result<bool, crate::CadError> {
+    let baseline = alignment_support(original, target, tol)?;
+    let support = alignment_support(aligned, target, tol)?;
     // A two-point similarity interpolates its defining pair exactly. Those
     // two correspondences alone cannot confirm a drawing-wide transformation.
     if support > baseline && (info.inliers != 2 || support > 2) {
-        return true;
+        return Ok(true);
     }
     *info = DiffAlignmentInfo {
         requested: true,
@@ -2425,7 +2818,7 @@ fn improves_alignment(
         total_landmarks: info.total_landmarks,
         rms_error: 0.0,
     };
-    false
+    Ok(false)
 }
 
 fn estimate_diff_alignment_ransac(
@@ -2911,12 +3304,62 @@ fn hash_polygon_canonical_dn(pts: &[[f64; 2]], q: &impl Fn(f64) -> i64) -> (usiz
     hash_polyline_canonical_dn(&qpts, true)
 }
 
+/// Each vertex owns the bulge and widths of its outgoing edge. Keep the last
+/// vertex of a run of duplicates, before projection or fingerprint rounding:
+/// even a real arc can have coincident projected endpoints on a tilted plane.
+///
+/// `widths` is read from the entity ([`diff_widths`]) apart from `spec`, so it is
+/// aligned to the vertices here, before both are compacted in lockstep: an absent
+/// entry is a zero width, the default [`hash_directed_polyline`] already reads.
+/// The result always holds exactly one width per kept vertex, the invariant the
+/// [`DiffGeom::Polyline`] comparisons index by.
+fn compact_diff_polyline(
+    spec: &mut cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    widths: &mut Vec<[f64; 2]>,
+) {
+    let vertices = &mut spec.raw_vertices;
+    let n = vertices.len();
+    debug_assert!(
+        widths.is_empty() || widths.len() == n,
+        "per-vertex widths ({}) out of step with polyline vertices ({n})",
+        widths.len(),
+    );
+    widths.resize(n, [0.; 2]);
+    if n == 0 {
+        return;
+    }
+    let first = vertices[0].0;
+    let mut kept = 0;
+    for i in 0..n {
+        if i + 1 < n || spec.closed {
+            let ((x, y), _) = vertices[i];
+            let (u, v) = if i + 1 < n { vertices[i + 1].0 } else { first };
+            if (x - u).hypot(y - v) <= cad_kernel::ScaleContext::segment_zero_eps([x, y], [u, v]) {
+                continue;
+            }
+        }
+        vertices[kept] = vertices[i];
+        widths[kept] = widths[i];
+        kept += 1;
+    }
+    // Preserve the position of a collapsed closed path. Neither that point
+    // nor the end of an open path has a drawn outgoing edge.
+    if kept == 0 || !spec.closed {
+        kept = kept.max(1);
+        vertices[kept - 1].1 = 0.;
+        widths[kept - 1] = [0.; 2];
+    }
+    vertices.truncate(kept);
+    widths.truncate(kept);
+}
+
 fn extract_diff_planar_polyline(
-    spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
-    widths: Vec<[f64; 2]>,
+    mut spec: cad_kernel::entity_geom::polyline::PlanarPolylineSpec,
+    mut widths: Vec<[f64; 2]>,
     q: &impl Fn(f64) -> i64,
     tag: &'static str,
 ) -> (DiffGeom, String) {
+    compact_diff_polyline(&mut spec, &mut widths);
     let [a, b, c, d, _, _] = spec.plane.to_affine2d();
     let mirrored = (a * d - b * c) < 0.0;
     let mut cpts = Vec::with_capacity(spec.raw_vertices.len());
@@ -3186,10 +3629,6 @@ fn hash_entity_local_content(
     if let Some(key) = crate::presentation::digest(doc, e, 1., q_step) {
         hash_bytes(&mut h, &key.to_le_bytes());
     }
-    let poly_hash = |pts: &[(i64, i64, i64)], closed| {
-        let widths: Vec<_> = diff_widths(e, 1.).into_iter().map(|w| w.map(q)).collect();
-        hash_directed_polyline(pts, closed, &widths).1
-    };
     match e {
         EntityType::Line(ln) => {
             if let Some(ex) =
@@ -3246,9 +3685,12 @@ fn hash_entity_local_content(
                 ),
                 _ => None,
             };
-            if let Some(spec) = spec {
+            if let Some(mut spec) = spec {
+                let mut widths = diff_widths(e, 1.);
+                compact_diff_polyline(&mut spec, &mut widths);
                 let qpts = hash_planar_polyline_spec(&spec, &q);
-                let ph = poly_hash(&qpts, spec.closed);
+                let widths: Vec<_> = widths.into_iter().map(|w| w.map(q)).collect();
+                let ph = hash_directed_polyline(&qpts, spec.closed, &widths).1;
                 hash_bytes(&mut h, &ph.to_le_bytes());
             }
         }
@@ -3678,7 +4120,7 @@ fn extract_diff_entities_aligned(
         if blk_hashes.hides_top_level(doc, e, &layer_states) {
             continue;
         }
-        let Some(raw_bb) = entity_bbox_rotated(doc, e, &blk_bboxes, cos_a, sin_a, do_rot) else {
+        let Some(raw_bb) = entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), None, cos_a, sin_a, do_rot) else {
             if matches!(e, EntityType::Spline(_) | EntityType::Arc(_) | EntityType::Circle(_) | EntityType::Ellipse(_)) {
                 unresolved += 1;
             }
@@ -4231,7 +4673,7 @@ pub fn diff_impl_opts_with_theme(
             let evidence_tol = explicit_tol.unwrap_or_else(|| {
                 base_unchanged_tol.max(residual_tol.min(candidate_tol))
             });
-            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info) {
+            if improves_alignment(&ents_a, &aligned_a, &ents_b, evidence_tol, &mut info)? {
                 eff_unchanged_tol = candidate_tol;
                 ents_a = aligned_a;
                 unresolved_a = unresolved;
@@ -4257,7 +4699,6 @@ pub fn diff_impl_opts_with_theme(
         let (ea, eb) = (&ents_a[ai], &ents_b[bi]);
         representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
     }
-    let tree_a = unmatched_diff_index(&ents_a, &matched_a);
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     let mut changes: Vec<DiffItem> = Vec::new();
@@ -4265,53 +4706,28 @@ pub fn diff_impl_opts_with_theme(
     let mut modified = 0usize;
     let mut added = 0usize;
     let mut removed = 0usize;
-    let search_tol = tol.max(scale_b.collinear_tol());
-    let tight_text_dist = (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol());
-
-    let bbox_center_dist = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| -> f64 {
-        let acx = 0.5 * (a.0 + a.2);
-        let acy = 0.5 * (a.1 + a.3);
-        let bcx = 0.5 * (b.0 + b.2);
-        let bcy = 0.5 * (b.1 + b.3);
-        (acx - bcx).hypot(acy - bcy)
-    };
-    let mut cand_pairs: Vec<(f64, bool, bool, usize, usize)> = Vec::new();
-    for (bi, eb) in ents_b.iter().enumerate() {
-        if matched_b[bi] {
-            continue;
-        }
-        let env = AABB::from_corners(
-            [eb.bbox.0 - search_tol, eb.bbox.1 - search_tol],
-            [eb.bbox.2 + search_tol, eb.bbox.3 + search_tol],
-        );
-        for it in tree_a.locate_in_envelope_intersecting(env) {
-            let ai = it.data;
-            let ea = &ents_a[ai];
-            if matched_a[ai] || ea.etype != eb.etype {
-                continue;
-            }
-            let d = bbox_center_dist(ea.bbox, eb.bbox);
-            let is_text_bearing = matches!(
-                eb.etype,
-                "TEXT" | "MTEXT" | "DIMENSION" | "MULTILEADER" | "INSERT"
-            );
-            if is_text_bearing && ea.text_val != eb.text_val {
-                let compat = diff_text_compat_score(&ea.text_val, &eb.text_val);
-                if d > tight_text_dist && compat < 0.25 {
-                    continue;
-                }
-            }
-            cand_pairs.push((d, ea.layer != eb.layer, ea.text_val != eb.text_val, bi, ai));
-        }
-    }
-    cand_pairs.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-            .then_with(|| a.4.cmp(&b.4))
-    });
-    for (_d, _ld, _td, bi, ai) in cand_pairs {
+    let (cand_pairs, _cand_budget) = collect_diff_candidates(
+        [&ents_a, &ents_b],
+        [&matched_a, &matched_b],
+        tol.max(scale_b.collinear_tol()),
+        (scale_b.median_text_h * 2.5).max(scale_b.collinear_tol()),
+        eff_unchanged_tol,
+    )?;
+    // Tolerance is judged before a pair is locked, never after: first as many pairs as possible
+    // that are unchanged within tolerance, then the nearest remaining shapes. A greedy lock on
+    // distance alone lets the entity order decide which of two in-tolerance partners wins (#1239).
+    let [locked, frames_changed] = lock_diff_pairs_within_tol(
+        [&ents_a, &ents_b],
+        &cand_pairs,
+        eff_unchanged_tol,
+        [&mut matched_a, &mut matched_b],
+        &mut representation_only_changes,
+    )?;
+    unchanged += locked;
+    representation_only_total += frames_changed;
+    // A maximum-cardinality matching over the in-tolerance pairs leaves no free one, so the
+    // second pass only considers pairs outside tolerance (`!c.within`).
+    for (bi, ai) in cand_pairs.iter().filter(|c| !c.within).map(DiffCandidate::pair) {
         if matched_a[ai] || matched_b[bi] {
             continue;
         }
@@ -4319,15 +4735,6 @@ pub fn diff_impl_opts_with_theme(
         matched_b[bi] = true;
         let ea = &ents_a[ai];
         let eb = &ents_b[bi];
-        // Continuous translation-invariant R*-tree metric check (`V6-13`):
-        // entities within effective Euclidean / D_n vertex tolerance are identical
-        // regardless of grid-quantization rounding boundaries. Under `--auto-align`, widen the
-        // true geometric tolerance to the fitted tolerance, NEVER override geometry mismatches via AABB corners alone!
-        if diff_geom_within_tol(ea, eb, eff_unchanged_tol, true) {
-            representation_only_total += note_frame_change(&mut representation_only_changes, ea, eb, eff_unchanged_tol);
-            unchanged += 1;
-            continue;
-        }
         modified += 1;
         let detail = if ea.text_val != eb.text_val {
             format!("text: '{}' -> '{}'", ea.text_val, eb.text_val)
@@ -4480,34 +4887,43 @@ pub fn diff_impl_opts_with_theme(
                 })
                 .collect();
             let b_tree = RTree::bulk_load(b_items);
-            let mut used_b_seg = vec![false; b_segs.len()];
-            let mut pairs: Vec<(usize, usize)> = Vec::new(); // (ai, bi)
             let tol_seg = eff_unchanged_tol.max(scale_b.geom_eps());
 
-            for &(ai, p0, p1) in &a_segs {
+            // Pair segments with the same distinct matching as `exploded_support`, one A entity
+            // at a time: an earlier segment gives up a line a later one needs when it has
+            // another, and an A entity that cannot be covered whole keeps no B segment. A
+            // first-fit scan depended on R-tree order and could reject the very outline the
+            // auto-align evidence accepted (#1665).
+            let (seg_a, seg_b, side_a, side_b) = (&a_segs[..], &b_segs[..], &ents_a[..], &ents_b[..]);
+            let candidates = |si: usize| {
+                let (ai, p0, p1) = seg_a[si];
                 let env = AABB::from_corners(
                     [p0[0].min(p1[0]) - tol_seg, p0[1].min(p1[1]) - tol_seg],
                     [p0[0].max(p1[0]) + tol_seg, p0[1].max(p1[1]) + tol_seg],
                 );
-                let mut chosen: Option<usize> = None;
-                for it in b_tree.locate_in_envelope_intersecting(env) {
+                b_tree.locate_in_envelope_intersecting(env).filter_map(move |it| {
                     let sbi = it.data;
-                    if used_b_seg[sbi] {
-                        continue;
-                    }
-                    let (bi, q0, q1) = b_segs[sbi];
-                    if ents_a[ai].attribute_change(&ents_b[bi], eff_unchanged_tol).is_none()
-                        && same_segment(p0, p1, q0, q1, tol_seg)
-                    {
-                        chosen = Some(sbi);
-                        break;
-                    }
-                }
-                if let Some(sbi) = chosen {
-                    used_b_seg[sbi] = true;
-                    pairs.push((ai, b_segs[sbi].0));
-                }
+                    let (bi, q0, q1) = seg_b[sbi];
+                    (side_a[ai].attribute_change(&side_b[bi], eff_unchanged_tol).is_none()
+                        && same_segment(p0, p1, q0, q1, tol_seg))
+                    .then_some(sbi)
+                })
+            };
+            let mut matching = outline::DistinctMatching::new(seg_a.len());
+            let mut start = 0;
+            while start < seg_a.len() {
+                let ai = seg_a[start].0;
+                let end = seg_a[start..]
+                    .iter()
+                    .position(|&(other, ..)| other != ai)
+                    .map_or(seg_a.len(), |len| start + len);
+                matching.cover_group(start..end, &candidates);
+                start = end;
             }
+            // (ai, bi), in A segment order as before.
+            let mut pairs: Vec<(usize, usize)> = (0..seg_a.len())
+                .filter_map(|si| matching.mate(si).map(|sbi| (seg_a[si].0, seg_b[sbi].0)))
+                .collect();
             if pairs.is_empty() {
                 continue;
             }
@@ -4700,6 +5116,8 @@ pub fn diff_impl_opts_with_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod redundant_vertices;
 
     #[test]
     fn att_offset_quantizer_maps_offsets_like_apply_r_without_translation() {
@@ -5312,6 +5730,543 @@ mod tests {
     }
 
     #[test]
+    fn max_bipartite_matching_reroutes_a_greedy_lock() {
+        // The greedy pass takes (0, 0) and strands b=1; one augmenting path moves b=0 to a=1.
+        assert_eq!(max_bipartite_matching(2, 2, &[(0, 0), (0, 1), (1, 0)]), vec![(0, 1), (1, 0)]);
+        // A greedy seed that is already maximum is returned as it is.
+        assert_eq!(max_bipartite_matching(2, 2, &[(1, 1), (0, 0), (0, 1)]), vec![(0, 0), (1, 1)]);
+        assert_eq!(max_bipartite_matching(2, 1, &[(0, 0), (1, 0)]), vec![(0, 0)]);
+        assert!(max_bipartite_matching(3, 0, &[]).is_empty());
+    }
+
+    #[test]
+    fn max_bipartite_matching_keeps_the_first_listed_pairs_at_equal_cardinality() {
+        // Same graph, two edge orders: the matching follows the order, which is how a pair that
+        // hides the same spline frame is preferred (#987).
+        let edges = [(0, 1), (1, 0), (0, 0), (1, 1)];
+        assert_eq!(max_bipartite_matching(2, 2, &edges), vec![(0, 1), (1, 0)]);
+        let edges = [(1, 1), (0, 0), (0, 1), (1, 0)];
+        assert_eq!(max_bipartite_matching(2, 2, &edges), vec![(0, 0), (1, 1)]);
+        // A repeated edge and a B with no edge at all are harmless.
+        assert_eq!(max_bipartite_matching(3, 3, &[(2, 0), (2, 0), (0, 0), (1, 0)]).len(), 1);
+    }
+
+    #[test]
+    fn max_bipartite_matching_is_invariant_to_file_b_order_for_distinct_costs() {
+        // A = [a0, a1], B = [b0, b1, b2] with canonical edges (b, a, cost):
+        //   (b0, a0, 0.1), (b1, a0, 0.2), (b0, a1, 0.9), (b2, a0, 0.9).
+        // Visiting roots in raw file-B order let [b0, b2, b1] augment b2 (0.9) into a0 before
+        // b1 (0.2). First-appearance root order from sorted edges keeps {(b0, a1), (b1, a0)}
+        // across every permutation of B.
+        let canonical_edges = [(0usize, 0usize, 0.1_f64), (1, 0, 0.2), (0, 1, 0.9), (2, 0, 0.9)];
+        let perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for perm in perms {
+            let mut file_pos = [0usize; 3];
+            for (idx, &canon_b) in perm.iter().enumerate() {
+                file_pos[canon_b] = idx;
+            }
+            let mut ranked: Vec<(f64, usize, usize, usize, usize)> = canonical_edges
+                .iter()
+                .map(|&(cb, a, cost)| (cost, cb, a, file_pos[cb], a))
+                .collect();
+            ranked.sort_by(|x, y| {
+                x.0.total_cmp(&y.0)
+                    .then_with(|| x.1.cmp(&y.1))
+                    .then_with(|| x.2.cmp(&y.2))
+            });
+            let edges: Vec<(usize, usize)> = ranked.iter().map(|r| (r.3, r.4)).collect();
+            let mut matched: Vec<(usize, usize)> = max_bipartite_matching(3, 2, &edges)
+                .into_iter()
+                .map(|(fb, a)| (perm[fb], a))
+                .collect();
+            matched.sort_unstable();
+            assert_eq!(matched, vec![(0, 1), (1, 0)], "perm={perm:?} edges={edges:?}");
+        }
+    }
+
+    #[test]
+    fn bbox_bounds_dist_rejects_non_finite_coordinates() {
+        assert_eq!(bbox_bounds_dist((0.0, 0.0, 100.0, 100.0), (0.0, 0.0, 100.5, 100.5)), Some(0.5));
+        assert_eq!(bbox_bounds_dist((-10.0, -5.0, 10.0, 5.0), (-10.0, -5.0, 10.0, 5.0)), Some(0.0));
+        let finite = (0.0, 0.0, 10.0, 10.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(bbox_bounds_dist((bad, 0.0, 10.0, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, bad, 10.0, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, 0.0, bad, 10.0), finite), None);
+            assert_eq!(bbox_bounds_dist((0.0, 0.0, 10.0, bad), finite), None);
+            assert_eq!(bbox_bounds_dist(finite, (bad, 0.0, 10.0, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, bad, 10.0, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, 0.0, bad, 10.0)), None);
+            assert_eq!(bbox_bounds_dist(finite, (0.0, 0.0, 10.0, bad)), None);
+        }
+        // Finite difference overflowing to infinity must also be rejected.
+        assert_eq!(
+            bbox_bounds_dist((f64::MAX, 0.0, f64::MAX, 0.0), (-f64::MAX, 0.0, 0.0, 0.0)),
+            None
+        );
+    }
+
+    /// Exhaustive maximum for small graphs, independent of the augmenting-path code.
+    fn brute_force_max_matching(n_b: usize, n_a: usize, edges: &[(usize, usize)]) -> usize {
+        fn best_from(b: usize, adj: &[Vec<usize>], used: &mut [bool]) -> usize {
+            if b == adj.len() {
+                return 0;
+            }
+            let mut best = best_from(b + 1, adj, used);
+            for &a in &adj[b] {
+                if !used[a] {
+                    used[a] = true;
+                    best = best.max(1 + best_from(b + 1, adj, used));
+                    used[a] = false;
+                }
+            }
+            best
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_b];
+        for &(b, a) in edges {
+            adj[b].push(a);
+        }
+        best_from(0, &adj, &mut vec![false; n_a])
+    }
+
+    #[test]
+    fn max_bipartite_matching_equals_brute_force_on_random_graphs() {
+        // Failed searches keep their stamps until the next augmentation; that pruning must never
+        // hide an augmenting path. Compare with an exhaustive search on many small graphs.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = |m: usize| -> usize {
+            // Knuth's MMIX linear congruential generator: deterministic, no extra crate.
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            ((state >> 33) as usize) % m
+        };
+        for _ in 0..2000 {
+            let n_b = next(7);
+            let n_a = next(7);
+            let mut edges: Vec<(usize, usize)> = Vec::new();
+            if n_b > 0 && n_a > 0 {
+                let tries = next(n_b * n_a + 1);
+                for _ in 0..tries {
+                    let edge = (next(n_b), next(n_a));
+                    if !edges.contains(&edge) {
+                        edges.push(edge);
+                    }
+                }
+            }
+            let pairs = max_bipartite_matching(n_b, n_a, &edges);
+            let mut used_b = vec![false; n_b];
+            let mut used_a = vec![false; n_a];
+            for &(b, a) in &pairs {
+                assert!(edges.contains(&(b, a)), "pair ({b}, {a}) is not an edge of {edges:?}");
+                assert!(!std::mem::replace(&mut used_b[b], true), "b={b} paired twice in {pairs:?}");
+                assert!(!std::mem::replace(&mut used_a[a], true), "a={a} paired twice in {pairs:?}");
+            }
+            assert_eq!(
+                pairs.len(),
+                brute_force_max_matching(n_b, n_a, &edges),
+                "{n_b}x{n_a} edges={edges:?} pairs={pairs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_bipartite_matching_follows_an_augmenting_path_as_long_as_the_drawing() {
+        // The greedy seed takes every (i, i + 1), leaving b = n - 1 and a = 0 free; the only
+        // augmenting path walks the whole chain back to a = 0. A recursive search would need
+        // n frames of the thread stack here.
+        let n = 200_000;
+        let mut edges: Vec<(usize, usize)> = (0..n - 1).map(|i| (i, i + 1)).collect();
+        edges.extend((0..n).map(|i| (i, i)));
+        let pairs = max_bipartite_matching(n, n, &edges);
+        assert_eq!(pairs.len(), n);
+        assert!(pairs.iter().all(|&(b, a)| a == b), "every b must end on its own a");
+    }
+
+    #[test]
+    fn max_bipartite_matching_with_more_copies_than_partners_stays_maximum() {
+        // Many copies within tolerance on one side and few on the other: most roots fail.
+        // Their stamps survive until an augmentation, and the count is still the maximum.
+        let (n_b, n_a) = (400, 40);
+        let edges: Vec<(usize, usize)> =
+            (0..n_b).flat_map(|b| (0..n_a).map(move |a| (b, a))).collect();
+        let pairs = max_bipartite_matching(n_b, n_a, &edges);
+        assert_eq!(pairs.len(), n_a);
+        let mut used_a = vec![false; n_a];
+        for &(_, a) in &pairs {
+            assert!(!std::mem::replace(&mut used_a[a], true));
+        }
+    }
+
+    #[test]
+    fn diff_self_of_stacked_copies_leaves_tier2_without_candidates() {
+        // Positive: a drawing against itself is paired whole by signature (Tier 1), stacked
+        // copies included, so Tier 2 collects no candidate and locks nothing. This is the path a
+        // golden-bench self-diff of a large drawing takes; Tier 2 must add no work to it (#1239).
+        let mut doc = CadDocument::new();
+        for _ in 0..40 {
+            doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.0))).unwrap();
+            doc.add_entity(EntityType::Line(Line::from_coords(-60.0, 0.0, 0.0, 60.0, 0.0, 0.0)))
+                .unwrap();
+        }
+        for i in 0..20 {
+            for j in 0..20 {
+                let (x, y) = (200.0 + 30.0 * i as f64, 30.0 * j as f64);
+                doc.add_entity(EntityType::Circle(Circle::from_coords(x, y, 0.0, 10.0))).unwrap();
+            }
+        }
+        let q_step = 1000.0;
+        let (_, ents, _, _) =
+            extract_diff_entities_aligned(&doc, None, "Model", false, None, q_step).unwrap();
+        assert!(ents.len() >= 440, "stacked copies must each stay an entity: {}", ents.len());
+        let tol = 1.0;
+        let (matched_a, matched_b, pairs, _) = match_exact_diff_entities(&ents, &ents, tol);
+        assert_eq!(pairs.len(), ents.len(), "self-diff must pair every entity in Tier 1");
+        let (cand, budget) = collect_diff_candidates(
+            [&ents, &ents], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        )
+        .unwrap();
+        assert!(cand.is_empty(), "self-diff reached Tier 2 with {} candidates", cand.len());
+        assert_eq!(budget.bytes(), 0, "a self-diff must charge nothing for Tier 2");
+        let (mut ma, mut mb) = (matched_a.clone(), matched_b.clone());
+        let mut listed = Vec::new();
+        let counts = lock_diff_pairs_within_tol(
+            [&ents, &ents], &cand, tol, [&mut ma, &mut mb], &mut listed,
+        )
+        .unwrap();
+        assert_eq!(counts, [0, 0]);
+        assert!(listed.is_empty());
+
+        // Negative: every stacked copy resized within tolerance changes its signature, so Tier 1
+        // leaves the copies to Tier 2, where each still finds an in-tolerance partner and the
+        // maximum matching locks all of them as unchanged.
+        let mut resized = CadDocument::new();
+        for _ in 0..40 {
+            resized
+                .add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.4)))
+                .unwrap();
+        }
+        let mut stacked = CadDocument::new();
+        for _ in 0..40 {
+            stacked.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.0))).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&stacked, None, "Model", false, None, q_step).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&resized, None, "Model", false, None, q_step).unwrap();
+        let (matched_a, matched_b, pairs, _) = match_exact_diff_entities(&ents_a, &ents_b, tol);
+        assert!(pairs.is_empty(), "a resize must not pass the signature tier: {pairs:?}");
+        let (cand, budget) = collect_diff_candidates(
+            [&ents_a, &ents_b], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        )
+        .unwrap();
+        assert_eq!(cand.len(), 40 * 40, "each resized copy sees every stacked copy");
+        assert!(budget.bytes() >= 40 * 40 * std::mem::size_of::<DiffCandidate>());
+        assert!(cand.iter().all(|c| c.within), "a 0.4 resize is within tol 1");
+        let (mut ma, mut mb) = (matched_a, matched_b);
+        let mut listed = Vec::new();
+        let [locked, _] = lock_diff_pairs_within_tol(
+            [&ents_a, &ents_b], &cand, tol, [&mut ma, &mut mb], &mut listed,
+        )
+        .unwrap();
+        assert_eq!(locked, 40);
+        assert!(ma.iter().chain(mb.iter()).all(|&m| m));
+    }
+
+    #[test]
+    fn diff_probe_never_rules_out_a_pair_within_tolerance() {
+        // Positive: shapes moved, resized, restarted and reversed within tolerance keep every
+        // pair `diff_geom_within_tol` accepts; the probe gate must let each of them through.
+        let tol = 1.0;
+        let closed = |pts: &[(f64, f64)]| {
+            let mut p = LwPolyline::new();
+            p.is_closed = true;
+            for &(x, y) in pts {
+                p.add_point(Vector2::new(x, y));
+            }
+            EntityType::LwPolyline(p)
+        };
+        let open = |pts: &[(f64, f64)]| {
+            let mut p = LwPolyline::new();
+            for &(x, y) in pts {
+                p.add_point(Vector2::new(x, y));
+            }
+            EntityType::LwPolyline(p)
+        };
+        let square = [(0.0, 0.0), (1000.0, 0.0), (1000.0, 1000.0), (0.0, 1000.0)];
+        let mut a = CadDocument::new();
+        let mut b = CadDocument::new();
+        a.add_entity(EntityType::Line(Line::from_coords(0.0, 0.0, 0.0, 500.0, 0.0, 0.0))).unwrap();
+        // Reversed and each end moved 0.7 in opposite directions.
+        b.add_entity(EntityType::Line(Line::from_coords(500.0, 0.7, 0.0, 0.0, -0.7, 0.0))).unwrap();
+        a.add_entity(EntityType::Circle(Circle::from_coords(3000.0, 0.0, 0.0, 80.0))).unwrap();
+        b.add_entity(EntityType::Circle(Circle::from_coords(3000.6, 0.6, 0.0, 80.3))).unwrap();
+        a.add_entity(closed(&square)).unwrap();
+        // Starts at another vertex, runs the other way, each vertex off by up to 0.9.
+        b.add_entity(closed(&[(0.9, 0.0), (0.0, 999.1), (1000.0, 1000.9), (999.1, 0.0)])).unwrap();
+        a.add_entity(open(&[(5000.0, 0.0), (5400.0, 300.0), (5800.0, 0.0)])).unwrap();
+        b.add_entity(open(&[(5800.5, 0.5), (5400.0, 299.2), (5000.0, -0.6)])).unwrap();
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&a, None, "Model", false, None, 1000.0).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&b, None, "Model", false, None, 1000.0).unwrap();
+        let mut within_pairs = 0;
+        for ea in &ents_a {
+            for eb in &ents_b {
+                if diff_geom_within_tol(ea, eb, tol, true) {
+                    within_pairs += 1;
+                    assert!(
+                        diff_probes_may_match(diff_within_probe(ea), diff_within_probe(eb), tol),
+                        "{} {:?} vs {:?}: gate ruled out a pair within tol",
+                        ea.etype, ea.bbox, eb.bbox
+                    );
+                }
+            }
+        }
+        assert_eq!(within_pairs, 4, "every moved shape must still be within tol of its original");
+
+        // Negative: a probe that is not a number, or a shape without one, rules nothing out.
+        let p = |x: f64| Some(DiffProbe { at: [x, 0.0], reach: 1.0, slack: 0.0 });
+        assert!(diff_probes_may_match(p(f64::NAN), p(1e9), tol));
+        assert!(diff_probes_may_match(None, p(1e9), tol));
+        assert!(diff_probes_may_match(p(0.0), p(1.0), tol), "exactly at tol stays in");
+        assert!(!diff_probes_may_match(p(0.0), p(1.01), tol));
+        // A box-judged shape allows √2 · tol between its centers, and no more.
+        let boxed = |x: f64, y: f64| {
+            Some(DiffProbe { at: [x, y], reach: std::f64::consts::SQRT_2, slack: 0.0 })
+        };
+        assert!(diff_probes_may_match(boxed(0.0, 0.0), boxed(1.0, 1.0), tol));
+        assert!(!diff_probes_may_match(boxed(0.0, 0.0), boxed(1.0, 1.01), tol));
+    }
+
+    #[test]
+    fn diff_probe_rounding_slack_follows_the_summed_points_not_the_mean() {
+        // Review of #1576: a shape centered on the origin averages to about 0, yet each term of
+        // the sum is as large as its farthest vertex, so the mean rounds by about `n · ε · R`. A
+        // margin scaled by the means alone (≈ 0 here) let the gate drop regular polygons of
+        // radius 1e5 to 1e6 moved by exactly `tol`, pairs main judges unchanged.
+        let tol = 1e-3;
+        let mut seed = 1239_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut a, mut b) = (CadDocument::new(), CadDocument::new());
+        for _ in 0..600 {
+            let n = 3 + (next() * 38.0) as usize;
+            let (radius, phase, heading) = (1e5 * (1.0 + 9.0 * next()), next() * TAU, next() * TAU);
+            let (dx, dy) = (tol * heading.cos(), tol * heading.sin());
+            let (mut pa, mut pb) = (LwPolyline::new(), LwPolyline::new());
+            pa.is_closed = true;
+            pb.is_closed = true;
+            for i in 0..n {
+                let t = phase + TAU * i as f64 / n as f64;
+                let (x, y) = (radius * t.cos(), radius * t.sin());
+                pa.add_point(Vector2::new(x, y));
+                pb.add_point(Vector2::new(x + dx, y + dy));
+            }
+            a.add_entity(EntityType::LwPolyline(pa)).unwrap();
+            b.add_entity(EntityType::LwPolyline(pb)).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&a, None, "Model", false, None, 1000.0).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&b, None, "Model", false, None, 1000.0).unwrap();
+        let mut within_pairs = 0;
+        for ea in &ents_a {
+            for eb in &ents_b {
+                if diff_geom_within_tol(ea, eb, tol, true) {
+                    within_pairs += 1;
+                    assert!(
+                        diff_probes_may_match(diff_within_probe(ea), diff_within_probe(eb), tol),
+                        "{:?} vs {:?}: gate ruled out an origin-centered pair within tol",
+                        diff_within_probe(ea), diff_within_probe(eb)
+                    );
+                }
+            }
+        }
+        assert!(within_pairs >= 50, "only {within_pairs} polygons stayed within tol after the move");
+
+        // The slack stays far below `tol`, so the gate still rules out a real move.
+        let slack = diff_mean_slack(40, 1e6);
+        assert!(slack < 1e-7 && slack > 0.0);
+        let centered = |x: f64| Some(DiffProbe { at: [x, 0.0], reach: 1.0, slack });
+        assert!(diff_probes_may_match(centered(0.0), centered(tol + 1e-10), tol));
+        assert!(!diff_probes_may_match(centered(0.0), centered(1.01 * tol), tol));
+        // Boundaries: an empty point list has no probe, a lone point at the origin has no slack,
+        // and a non-finite coordinate gives a slack that rules nothing out.
+        assert_eq!(diff_mean_slack(1, 0.0), 0.0);
+        assert_eq!(diff_mean_slack(1, -0.0_f64.abs()), 0.0);
+        assert!(diff_mean_slack(2, f64::INFINITY).is_infinite());
+        let far = Some(DiffProbe { at: [1e300, 0.0], reach: 1.0, slack: f64::INFINITY });
+        assert!(diff_probes_may_match(far, centered(0.0), tol));
+    }
+
+    #[test]
+    fn diff_tier2_skips_the_tolerance_check_for_lines_shifted_past_tolerance() {
+        // The #1239 shape: dense parallel hatch-like lines whose boxes overlap their neighbours',
+        // shifted 5 units along themselves. Every line sees many candidates, but no probe lets a
+        // pair through to the full check, and every candidate is outside tolerance.
+        let (mut a, mut b) = (CadDocument::new(), CadDocument::new());
+        for i in 0..60 {
+            let y = 0.5 * i as f64;
+            a.add_entity(EntityType::Line(Line::from_coords(0.0, y, 0.0, 1000.0, y, 0.0))).unwrap();
+            b.add_entity(EntityType::Line(Line::from_coords(5.0, y, 0.0, 1005.0, y, 0.0))).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&a, None, "Model", false, None, 1000.0).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&b, None, "Model", false, None, 1000.0).unwrap();
+        let tol = 1.0;
+        let (matched_a, matched_b, pairs, _) = match_exact_diff_entities(&ents_a, &ents_b, tol);
+        assert!(pairs.is_empty());
+        let (cand, _budget) = collect_diff_candidates(
+            [&ents_a, &ents_b], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        )
+        .unwrap();
+        assert!(cand.len() >= 60 * 20, "neighbours within search_tol must be candidates: {}", cand.len());
+        assert!(cand.iter().all(|c| !c.within));
+        let probed = cand
+            .iter()
+            .filter(|c| {
+                let (bi, ai) = c.pair();
+                diff_probes_may_match(diff_within_probe(&ents_a[ai]), diff_within_probe(&ents_b[bi]), tol)
+            })
+            .count();
+        assert_eq!(probed, 0, "a 5-unit shift must never reach the full tolerance check");
+    }
+
+    #[test]
+    fn diff_tier2_over_budget_is_a_structured_error_not_an_oom() {
+        let mut stacked = CadDocument::new();
+        let mut resized = CadDocument::new();
+        for _ in 0..30 {
+            stacked.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.0))).unwrap();
+            resized.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 50.4))).unwrap();
+        }
+        let (_, ents_a, _, _) =
+            extract_diff_entities_aligned(&stacked, None, "Model", false, None, 1000.0).unwrap();
+        let (_, ents_b, _, _) =
+            extract_diff_entities_aligned(&resized, None, "Model", false, None, 1000.0).unwrap();
+        let tol = 1.0;
+        let (matched_a, matched_b, _, _) = match_exact_diff_entities(&ents_a, &ents_b, tol);
+        let err = crate::memory_budget::with_test_limit(1, || {
+            collect_diff_candidates([&ents_a, &ents_b], [&matched_a, &matched_b], 10.0, 10.0, tol)
+        })
+        .unwrap_err();
+        let err = String::from(err);
+        assert!(err.contains("diff Tier 2 candidates"), "{err}");
+
+        let (cand, _budget) = collect_diff_candidates(
+            [&ents_a, &ents_b], [&matched_a, &matched_b], 10.0, 10.0, tol,
+        )
+        .unwrap();
+        assert_eq!(cand.iter().filter(|c| c.within).count(), 30 * 30);
+        let (mut ma, mut mb) = (matched_a.clone(), matched_b.clone());
+        let err = crate::memory_budget::with_test_limit(1, || {
+            lock_diff_pairs_within_tol(
+                [&ents_a, &ents_b], &cand, tol, [&mut ma, &mut mb], &mut Vec::new(),
+            )
+        })
+        .unwrap_err();
+        let err = String::from(err);
+        assert!(err.contains("diff Tier 2 matching"), "{err}");
+        assert!(ma.iter().chain(mb.iter()).all(|&m| !m), "a refused matching locks nothing");
+        assert!(
+            diff_matching_bytes(900, 30, 30) >= 900 * (std::mem::size_of::<(usize, usize)>() + 8),
+            "edges and adjacency are both charged"
+        );
+        // Peak budget also covers worst-case augmenting-path `stack` (`(b, pos)`) and `path` (`a`).
+        let no_edge_bytes = diff_matching_bytes(0, 100, 100);
+        let base_no_stack_path = 101
+            * (3 * std::mem::size_of::<usize>()
+                + std::mem::size_of::<Option<usize>>()
+                + std::mem::size_of::<(usize, usize)>())
+            + 100 * (std::mem::size_of::<usize>() + std::mem::size_of::<Option<usize>>());
+        assert!(
+            no_edge_bytes
+                >= base_no_stack_path
+                    + 101 * std::mem::size_of::<(usize, usize)>()
+                    + 100 * std::mem::size_of::<usize>(),
+            "stack and path peak bytes must be included: {no_edge_bytes} < expected"
+        );
+    }
+
+    #[test]
+    fn diff_tier2_pairs_concentric_shapes_by_shape_not_entity_order() {
+        let pa = temp_dxf_path("concentric_a");
+        let pb = temp_dxf_path("concentric_b");
+        let _guard = TempGuard(vec![pa.clone(), pb.clone()]);
+        let circles = |radii: [f64; 2]| {
+            let mut doc = CadDocument::new();
+            for r in radii {
+                doc.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, r))).unwrap();
+            }
+            doc
+        };
+        let rects = |sizes: [(f64, f64); 2]| {
+            let mut doc = CadDocument::new();
+            for (w, h) in sizes {
+                let mut outline = LwPolyline::new();
+                outline.is_closed = true;
+                for (x, y) in [(-w, -h), (w, -h), (w, h), (-w, h)] {
+                    outline.add_point(Vector2::new(0.5 * x, 0.5 * y));
+                }
+                doc.add_entity(EntityType::LwPolyline(outline)).unwrap();
+            }
+            doc
+        };
+        let run = |a: &CadDocument, b: &CadDocument, tol: Option<f64>| {
+            DxfWriter::new(a).write_to_file(&pa).unwrap();
+            DxfWriter::new(b).write_to_file(&pb).unwrap();
+            let o = diff_impl_opts(
+                pa.to_str().unwrap(), pb.to_str().unwrap(), "Model", false, tol, None, None, false,
+            )
+            .unwrap();
+            ((o.unchanged, o.modified, o.added, o.removed), o)
+        };
+        let orders = |[x, y]: [f64; 2]| [[x, y], [y, x]];
+        let size_orders = |[x, y]: [(f64, f64); 2]| [[x, y], [y, x]];
+        for a in orders([100.0, 300.0]) {
+            for b in orders([100.5, 300.5]) {
+                // Both concentric pairs are within --tol 1, whatever order the files list them in.
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (2, 0, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in orders([105.0, 300.5]) {
+                // A real 5-unit resize is still reported, and the in-tolerance pair is kept.
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (1, 1, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in orders([105.0, 305.0]) {
+                let (counts, _) = run(&circles(a), &circles(b), Some(1.0));
+                assert_eq!(counts, (0, 2, 0, 0), "A={a:?} B={b:?}");
+            }
+        }
+        for a in size_orders([(10000.0, 8000.0), (9600.0, 7600.0)]) {
+            for b in size_orders([(10001.2, 8001.2), (9601.2, 7601.2)]) {
+                let (counts, _) = run(&rects(a), &rects(b), Some(1.0));
+                assert_eq!(counts, (2, 0, 0, 0), "A={a:?} B={b:?}");
+            }
+            for b in size_orders([(10010.0, 8010.0), (9601.2, 7601.2)]) {
+                let (counts, _) = run(&rects(a), &rects(b), Some(1.0));
+                assert_eq!(counts, (1, 1, 0, 0), "A={a:?} B={b:?}");
+            }
+        }
+        // Outside every tolerance the nearer shape is the partner: r100.33 pairs with r100.4,
+        // so the circle reported removed is r100 in either order of A.
+        for a in orders([100.0, 100.4]) {
+            let mut b = CadDocument::new();
+            b.add_entity(EntityType::Circle(Circle::from_coords(0.0, 0.0, 0.0, 100.33))).unwrap();
+            let (counts, out) = run(&circles(a), &b, None);
+            assert_eq!((counts.0 + counts.1, counts.2, counts.3), (1, 0, 1), "A={a:?}");
+            let removed: Vec<_> = out.changes.iter().filter(|c| c.status == "removed").collect();
+            assert_eq!(removed.len(), 1);
+            assert!((removed[0].bbox[2] - 100.0).abs() < 1e-6, "A={a:?} removed={:?}", removed[0].bbox);
+        }
+    }
+
+    #[test]
     fn test_audit_bounded_leader_binding_and_filters() {
         let mut doc = CadDocument::new();
         // Sheet boundary 1000x800 (4 open border edges so centroid (500,400) is 400mm from borders)
@@ -5573,6 +6528,101 @@ mod tests {
         let schematic = audit.schematic_dim_notes.iter().find(|a| a.shown == "3.0~4.0m");
         assert_eq!(schematic.map(|a| a.anomaly_class), Some("schematic_or_range_note"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn override_ratio_uses_the_inclusive_snap_band_on_the_raw_ratio() {
+        // Both band endpoints around a valid scale agree with snapping (1.95 / 2 rounds past 2.5%).
+        for r in [1.95, 2.05, 195.0 / 100.0, 205.0 / 100.0] {
+            assert_eq!(crate::scale_consensus::snap_dimension_scale_ratio(r), Some(2.0));
+            assert!(override_ratio_matches_valid_scale(r, &[2.0]), "r={r}");
+        }
+        assert!(override_ratio_matches_valid_scale(3.9, &[4.0]));
+        assert!(!override_ratio_matches_valid_scale(1.9499, &[2.0]));
+        assert!(!override_ratio_matches_valid_scale(2.0501, &[2.0]));
+        // Identity uses the same inclusive band as every other scale.
+        assert!(override_ratio_matches_valid_scale(0.975, &[]));
+        assert!(override_ratio_matches_valid_scale(1.025, &[]));
+        assert!(!override_ratio_matches_valid_scale(1.0251, &[]));
+        // Enlargements: 0.0145 is 45% off 0.01, and 0.001 is exactly the valid scale.
+        assert!(!override_ratio_matches_valid_scale(0.0145, &[0.01]));
+        assert!(override_ratio_matches_valid_scale(0.001, &[0.001]));
+        assert!(!override_ratio_matches_valid_scale(0.0014, &[0.001]));
+        // Degenerate inputs never match.
+        assert!(!override_ratio_matches_valid_scale(f64::NAN, &[1.0]));
+        assert!(!override_ratio_matches_valid_scale(0.0, &[0.0]));
+        assert!(!override_ratio_matches_valid_scale(-2.0, &[2.0]));
+    }
+
+    #[test]
+    fn audit_override_match_agrees_with_the_snapped_scale_at_band_edges() {
+        const C: &str = "*LayerNameForDynamicConstraint";
+        // (layer, shown, span): constraint dimensions vote the scale; the rest are overrides.
+        fn audit(tag: &str, dims: &[(&str, &str, f64)]) -> AuditOutcome {
+            let p = temp_dxf_path(tag);
+            let _guard = TempGuard(vec![p.clone()]);
+            let mut doc = CadDocument::new();
+            doc.header.insertion_units = 4;
+            let mut constraint_layer = acadrust::tables::Layer::new(C);
+            constraint_layer.handle = doc.allocate_handle();
+            doc.layers.add(constraint_layer).unwrap();
+            for (i, &(layer, shown, span)) in dims.iter().enumerate() {
+                let y = 100.0 * i as f64;
+                let mut d = acadrust::entities::DimensionLinear::horizontal(
+                    Vector3::new(0.0, y, 0.0),
+                    Vector3::new(span, y, 0.0),
+                );
+                d.definition_point = Vector3::new(0.0, y + 20.0, 0.0);
+                d.base.actual_measurement = span;
+                d.base.text = shown.to_string();
+                d.base.common.layer = layer.into();
+                doc.add_entity(EntityType::Dimension(Box::new(Dimension::Linear(d)))).unwrap();
+            }
+            DxfWriter::new(&doc).write_to_file(&p).unwrap();
+            audit_impl_ex(p.to_str().unwrap(), "Model", false, 0.5).unwrap()
+        }
+        let shown_flagged = |out: &AuditOutcome| {
+            let mut v: Vec<String> = out.dim_anomalies.iter().map(|a| a.shown.clone()).collect();
+            v.sort();
+            v
+        };
+
+        // Scale 2: 195 / 100 and 205 / 100 are the band edges; 194 / 100 is 3% off.
+        let reduced = audit(
+            "snap_band_edges",
+            &[
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                (C, "200", 100.0),
+                ("0", "195", 100.0),
+                ("0", "205", 100.0),
+                ("0", "194", 100.0),
+            ],
+        );
+        assert_eq!(reduced.inferred_scale, Some(2.0));
+        assert_eq!(shown_flagged(&reduced), vec!["194".to_string()]);
+        assert_eq!(reduced.dim_anomalies[0].kind, "manual_override_mismatch");
+        assert_eq!(reduced.dim_anomalies[0].ratio, Some(1.94));
+
+        // Scale 0.01: 1.45 / 100 = 0.0145 was rounded to 0.01 before the match.
+        let enlarged = audit(
+            "snap_band_enlarged",
+            &[(C, "1", 100.0), (C, "1", 100.0), ("0", "1.45", 100.0), ("0", "1.02", 100.0)],
+        );
+        assert_eq!(enlarged.inferred_scale, Some(0.01));
+        assert_eq!(shown_flagged(&enlarged), vec!["1.45".to_string()]);
+        // The emitted ratio keeps its significant digits: 2 decimals printed the mismatch as 0.01,
+        // i.e. exactly the valid scale it was reported against.
+        assert_eq!(enlarged.dim_anomalies[0].ratio, Some(0.0145));
+
+        // Scale 0.001: every ratio near it used to round to 0.0 and always mismatch.
+        let tiny = audit(
+            "snap_band_tiny",
+            &[(C, "0.1", 100.0), (C, "0.1", 100.0), ("0", "0.1", 100.0), ("0", "0.2", 100.0)],
+        );
+        assert_eq!(tiny.inferred_scale, Some(0.001));
+        assert_eq!(shown_flagged(&tiny), vec!["0.2".to_string()]);
+        assert_eq!(tiny.dim_anomalies[0].ratio, Some(0.002));
     }
 
     #[test]

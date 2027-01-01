@@ -510,12 +510,39 @@ fn test_minsert_3x4_instances_and_attribs() {
     let mut att = AttributeEntity::default();
     att.tag = "CODE".to_string();
     att.value = "C-01".to_string();
+    att.height = 1.0;
+    att.insertion_point = Vector3::new(12.0, 21.0, 0.0);
     ins.attributes.push(att);
     doc.add_entity(EntityType::Insert(ins)).unwrap();
 
     let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
     assert_eq!(scene.block_instances.len(), 12);
     assert!(!scene.truncated);
+    // #1371: every cell that reports the ATTRIB also shows it, moved by (10 c, 5 r).
+    let attribs: Vec<_> = scene
+        .entities
+        .iter()
+        .filter(|e| e.etype == "ATTRIB" && e.text.as_deref() == Some("C-01"))
+        .collect();
+    assert_eq!(attribs.len(), 12, "one ATTRIB row per MINSERT cell");
+    let attrib_of = |path: &std::sync::Arc<[String]>| {
+        attribs.iter().find(|e| &e.insert_handle_path == path).copied()
+    };
+    let origin = scene
+        .block_instances
+        .iter()
+        .find(|b| (b.minsert_row, b.minsert_col) == (0, 0))
+        .and_then(|b| attrib_of(&b.insert_handle_path))
+        .expect("cell (0, 0) ATTRIB");
+    let mut seen = std::collections::HashSet::new();
+    for b in &scene.block_instances {
+        let row = attrib_of(&b.insert_handle_path)
+            .unwrap_or_else(|| panic!("cell ({}, {}) lost its ATTRIB", b.minsert_row, b.minsert_col));
+        let (dx, dy) = (10.0 * f64::from(b.minsert_col), 5.0 * f64::from(b.minsert_row));
+        assert!((row.bbox[0] - origin.bbox[0] - dx).abs() < 1e-9, "x offset of {:?}", row.insert_handle_path);
+        assert!((row.bbox[1] - origin.bbox[1] - dy).abs() < 1e-9, "y offset of {:?}", row.insert_handle_path);
+        assert!(seen.insert((b.minsert_row, b.minsert_col)));
+    }
 
     let r2c3 = scene
         .block_instances
@@ -662,6 +689,12 @@ fn repeated_attrib_tags_keep_every_value_and_mark_instances_degraded() {
     let page = list_block_instances_in_scene(&scene, None, None, None, 0);
     assert!(page.degraded);
     assert!(page.degraded_reasons.iter().any(|r| r == "duplicate_attrib_tags(1)"), "{:?}", page.degraded_reasons);
+    // Every raw reason must reach a registered code, or degraded_hints reports it as unclassified.
+    use cad_plugin_api::reason_codes::{classify, ReasonCode};
+    for reason in &page.degraded_reasons {
+        assert_ne!(classify(reason), ReasonCode::Unclassified, "{reason}");
+    }
+    assert_eq!(classify("duplicate_attrib_tags(1)"), ReasonCode::DuplicateAttribTags);
     let wire = serde_json::to_value(&page).unwrap();
     let inst = &wire["instances"][0];
     assert_eq!(inst["attribs"], serde_json::json!({"NAME": "ALICE", "REV": "A first"}));
@@ -1839,6 +1872,63 @@ fn dimension_samples_borrow_contiguous_rows_and_preserve_fallback() {
     let sparse = scene.dim_samples_view(Some([2., 1., 0., 0.]));
     assert!(matches!(sparse, Cow::Owned(_)));
     assert_eq!(sparse.iter().map(|s| s.dimlfac).collect::<Vec<_>>(), [1., 2., 3.]);
+}
+
+#[test]
+fn model_unit_reads_the_dimensions_measure_reads_under_a_wipeout() {
+    use crate::scene_ir::spatial::Representation;
+    // `$INSUNITS = 1` from an English template on a millimetre room with a 900 mm door.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../tests/fixtures/takeoff_bench/02_fake_inches_metric_mm.dxf");
+    let (doc, _) = crate::doc_loader::load_cad_doc(&path).unwrap();
+    assert_eq!(doc.header.insertion_units, 1);
+    let mut scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The fixture carries its own dimensions; verify Rule 1 fires with calibrating samples,
+    // then clear them to test empty/unscoped behavior against measure's exact contract.
+    assert!(!scene.dim_samples.is_empty());
+    assert_eq!(scene.model_unit_mm(), Some(1.));
+    scene.dim_samples.clear();
+    // Without calibrating dimensions, measure returns `no_calibrating_dimensions` (not
+    // `insunits`), so Rule 1 does not run and `model_unit_mm` leaves the declared header.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+    let (none, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(none.is_empty() && !unscoped);
+
+    // A host dimension whose DIMPOST names a unit, hidden under a WIPEOUT.
+    scene.dim_samples.push(crate::DimScaleSample {
+        bbox: [0., 0., 900., 50.],
+        dimlfac: 1.,
+        dimpost_unit_to_m: Some(0.001),
+        explicit_m_per_cad: None,
+    });
+    scene.entities.push(SceneEntity {
+        representation: Representation::Dimension,
+        occluded_by_wipeout: true,
+        bbox: [0., 0., 900., 50.],
+        ..Default::default()
+    });
+    let (hidden, unscoped) = scene.unit_dim_samples(None, false);
+    assert!(hidden.is_empty() && unscoped);
+    for bbox in [None, Some([0., 0., 900., 50.]), Some([-1e8, -1e8, 1e8, 1e8])] {
+        assert!(scene.unit_dim_samples(bbox, false).1);
+        assert_eq!(scene.unit_dim_samples(bbox, true).0.len(), 1);
+    }
+    // With the host dimension hidden under a WIPEOUT, `unit_dim_samples` abstains and returns
+    // `&[]`, so measure gets `no_calibrating_dimensions` rather than `insunits` or the hidden
+    // `DIMPOST`, and `model_unit_mm` leaves the declared header untouched.
+    assert_eq!(scene.model_unit_mm(), Some(25.4));
+
+    // An occluded dimension from an XREF says nothing about the host's samples.
+    let last = scene.entities.len() - 1;
+    scene.entities[last].source_document_id = 1;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    // A visible host dimension is evidence as before.
+    scene.entities[last].source_document_id = 0;
+    scene.entities[last].occluded_by_wipeout = false;
+    let (kept, unscoped) = scene.unit_dim_samples(None, false);
+    assert_eq!((kept.len(), unscoped), (1, false));
+    assert_eq!(kept.as_ptr(), scene.dim_samples.as_ptr());
 }
 
 #[test]
@@ -4181,6 +4271,86 @@ fn layer_budget_request_cancellation_is_not_exhaustion() {
     });
 }
 
+/// Two PaperSpace viewports over one model that holds a missing block definition, a block
+/// cycle and an unresolved XREF. Each viewport must report each reference once whether its
+/// ModelSpace comes from a shared snapshot, a failed snapshot fallback or its own walk.
+fn viewport_reference_diagnostics_case(spline: bool, share: bool) -> NormalizedScene {
+    use acadrust::entities::{Insert, Spline, Viewport};
+    let mut doc = CadDocument::new();
+    let mut cyc = BlockRecord::new("CYC");
+    cyc.handle = doc.allocate_handle();
+    let cyc_h = cyc.handle;
+    doc.block_records.add(cyc).unwrap();
+    let mut self_ref = Insert::new("CYC", Vector3::ZERO);
+    self_ref.common.owner_handle = cyc_h;
+    doc.add_entity(EntityType::Insert(self_ref)).unwrap();
+    let mut xr = BlockRecord::new("XR");
+    xr.handle = doc.allocate_handle();
+    xr.flags.is_xref = true;
+    doc.block_records.add(xr).unwrap();
+    for name in ["MISSING", "CYC", "XR"] {
+        doc.add_entity(EntityType::Insert(Insert::new(name, Vector3::new(2., 2., 0.))))
+            .unwrap();
+    }
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    if spline {
+        // A spline snapshot cannot be translated exactly, so both viewports walk again.
+        let mut s = Spline::new();
+        s.degree = 1;
+        s.control_points = vec![Vector3::new(0., 5., 0.), Vector3::new(10., 5., 0.)];
+        s.knots = vec![0., 0., 1., 1.];
+        doc.add_entity(EntityType::Spline(s)).unwrap();
+    }
+    let mut decoy = Layer::new("DECOY");
+    decoy.handle = doc.allocate_handle();
+    let decoy_h = decoy.handle;
+    doc.layers.add(decoy).unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        if !share && id == 3 {
+            // A different frozen set gives the second viewport its own expansion signature.
+            vp.frozen_layers.push(decoy_h);
+        }
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap()
+}
+
+#[test]
+fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
+    for (spline, share) in [(false, true), (true, true), (false, false), (true, false)] {
+        let scene = viewport_reference_diagnostics_case(spline, share);
+        let case = format!("spline={spline} share={share}");
+        assert_eq!(scene.unresolved_blocks.count, 2, "{case}");
+        assert_eq!(scene.unresolved_blocks.names, ["MISSING"], "{case}");
+        assert_eq!(scene.cycle_refs_count, 2, "{case}");
+        assert_eq!(scene.depth_truncated_count, 0, "{case}");
+        assert_eq!(scene.missing_xrefs_count, 2, "{case}");
+        assert_eq!(scene.missing_xref_blocks, ["xr"], "{case}");
+        let issues: Vec<_> = scene
+            .xref_issues
+            .iter()
+            .map(|i| (i.block_name.as_str(), i.count))
+            .collect();
+        assert_eq!(issues, [("xr", 2)], "{case}");
+        assert!(scene.truncated, "{case}: the block cycle is a traversal limit");
+        let reasons = scene.degraded_reasons();
+        for reason in ["unresolved_block_refs(2)", "block_cycle_refs(2)", "missing_xrefs(2)"] {
+            assert!(reasons.iter().any(|r| r == reason), "{case}: {reasons:?}");
+        }
+        // Both viewports still show the valid geometry.
+        assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2, "{case}");
+    }
+}
+
 #[test]
 fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
     use area_engine::{partitioned_area_indices, AreaContour};
@@ -4226,6 +4396,29 @@ fn default_work_ceiling_admits_the_same_component_prefix_in_every_pool() {
     for threads in [2, 4, 8] {
         assert_eq!(run(threads), baseline);
     }
+}
+
+#[test]
+fn clean_shared_viewports_report_no_reference_diagnostics() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    for (id, px) in [(2, 50.0), (3, 150.0)] {
+        let mut vp = acadrust::entities::Viewport::new();
+        vp.id = id;
+        vp.width = 40.0;
+        vp.height = 40.0;
+        vp.view_height = 40.0;
+        vp.center = Vector3::new(px, 50.0, 0.0);
+        vp.view_center = Vector3::new(5.0, 0.0, 0.0);
+        doc.add_entity_to_layout(EntityType::Viewport(Box::new(vp)), "Layout1")
+            .unwrap();
+    }
+    let scene = build_normalized_scene_with_opts(&doc, None, "Layout1", false, &[]).unwrap();
+    assert_eq!(scene.unresolved_blocks, cad_kernel::expander::UnresolvedBlocks::default());
+    assert_eq!((scene.cycle_refs_count, scene.missing_xrefs_count), (0, 0));
+    assert!(!scene.truncated && scene.xref_issues.is_empty());
+    assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2);
 }
 
 #[test]
