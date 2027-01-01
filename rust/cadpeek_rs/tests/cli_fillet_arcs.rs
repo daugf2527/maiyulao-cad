@@ -448,46 +448,49 @@ fn check_known(src: &Path, ids: &[String], wanted: &[Known], place: Place, swapp
         let what = format!("{what} pair {i}");
         let Known { center, r, first, sweep, pair: parts } = known;
         let biggest = center[0].abs().max(center[1].abs());
-        let tolerance = 1e-9 * (r * 5. + 0.1 * biggest);
+        // Local solver tolerance for radius/angle checks; world-space coordinates separately
+        // budget IEEE-754 storage ULPs (never inflating radius assertions by 0.1 * biggest).
+        let local_tol = 1e-9 * r * 5.;
+        let coord_tol = local_tol.max(64. * f64::EPSILON * biggest);
         let hex = change["new_handle_hex"].as_str().unwrap();
         let (e, fillet) = (entity(&doc, hex), arc_of(&doc, hex));
-        assert!((fillet.radius - r).abs() <= tolerance, "{what}");
+        assert!((fillet.radius - r).abs() <= local_tol, "{what}");
         let next_to_corner = next_to_corner(known);
         if next_to_corner {
-            assert!(distance([fillet.center.x, fillet.center.y], *center) <= tolerance, "{what}: {fillet:?}");
+            assert!(distance([fillet.center.x, fillet.center.y], *center) <= coord_tol, "{what}: {fillet:?}");
             let apart = |a: f64, b: f64| ((a - b + PI).rem_euclid(TAU) - PI).abs() * r;
-            assert!(apart(fillet.start_angle, *first) <= tolerance, "{what}: {fillet:?}");
-            assert!(apart(fillet.end_angle, first + sweep) <= tolerance, "{what}: {fillet:?}");
+            assert!(apart(fillet.start_angle, *first) <= local_tol, "{what}: {fillet:?}");
+            assert!(apart(fillet.end_angle, first + sweep) <= local_tol, "{what}: {fillet:?}");
         }
         let sweep_found = (fillet.end_angle - fillet.start_angle).rem_euclid(TAU);
-        assert!(sweep_found * r <= PI * r + tolerance, "{what}: {fillet:?}");
+        assert!(sweep_found * r <= PI * r + local_tol, "{what}: {fillet:?}");
         let (mut found, mut from_known) = (0., 0.);
         for ((h, part), pick) in pair.iter().zip(parts).zip(known.picks(place)) {
             let kept = entity(&doc, h);
-            assert_tangent(kept, fillet, tolerance, &what);
-            assert_smooth(kept, e, tolerance, &what);
-            let touch = ends(kept).into_iter().find(|(p, _)| ends(e).iter().any(|(q, _)| distance(*p, *q) <= tolerance));
+            assert_tangent(kept, fillet, coord_tol, &what);
+            assert_smooth(kept, e, coord_tol, &what);
+            let touch = ends(kept).into_iter().find(|(p, _)| ends(e).iter().any(|(q, _)| distance(*p, *q) <= coord_tol));
             let touch = touch.unwrap().0;
             found += distance(touch, pick);
             from_known += distance((part.at)(0.), pick);
             // Only a pick between the tangent point and a sharp corner is rounded away.
             let common = common_points(parts);
             let cut_off = common.iter().any(|m| distance(pick, touch) < distance(*m, touch));
-            assert!(on(kept, pick, tolerance) || cut_off, "{what}: pick {pick:?} not on {kept:?}");
-            let far_stays = ends(kept).iter().any(|(p, _)| distance(*p, (part.at)(part.far)) <= tolerance);
+            assert!(on(kept, pick, coord_tol) || cut_off, "{what}: pick {pick:?} not on {kept:?}");
+            let far_stays = ends(kept).iter().any(|(p, _)| distance(*p, (part.at)(part.far)) <= coord_tol);
             assert!(!next_to_corner || far_stays, "{what}: far end");
             if let (EntityType::Arc(old), EntityType::Arc(new)) = (entity(&before, h), kept) {
                 let length = |a: &Arc| (a.end_angle - a.start_angle).rem_euclid(TAU) * a.radius;
-                if length(new) <= length(old) + tolerance {
+                if length(new) <= length(old) + local_tol {
                     continue;
                 }
                 // The ARC only grows to the corner next to it, and not past it to another one.
-                let is_new = |p: &P| on(kept, *p, tolerance) && !on(entity(&before, h), *p, tolerance);
+                let is_new = |p: &P| on(kept, *p, coord_tol) && !on(entity(&before, h), *p, coord_tol);
                 assert!(!common.iter().any(is_new), "{what}: ARC {h} grew through a corner");
                 assert!(!known.as_drawn(), "{what}: ARC {h} grew without need");
             }
         }
-        assert!(found <= from_known + tolerance, "{what}: a nearer corner exists: {found} {from_known}");
+        assert!(found <= from_known + coord_tol, "{what}: a nearer corner exists: {found} {from_known}");
     }
 }
 
