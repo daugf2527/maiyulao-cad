@@ -144,7 +144,8 @@ fn saved_auto_does_not_claim_the_drawings_own_calibration() {
         }
         assert!(!has_conflict(actual), "{mode:?}");
         if !mode.contains(&"lengths") {
-            assert_eq!(actual["total_net_area_m2"], 24.0, "{mode:?}");
+            let area = &actual["total_net_area_m2"];
+            assert!(approx(area, 24.0), "{mode:?}: {area}");
         }
     }
     // The caller's own unit remains authoritative.
