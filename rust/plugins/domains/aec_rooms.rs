@@ -2220,6 +2220,32 @@ fn close_curve_ring(mut points: Vec<[f64; 2]>, closed: bool) -> Vec<[f64; 2]> {
     points
 }
 
+/// Route an ARC, CIRCLE, ELLIPSE or SPLINE on a column layer. A closed ring inside the
+/// island area range is deducted once as an island: stitching its chords can duplicate
+/// the obstacle. An open curve is one piece of a column outline: both endpoints stay
+/// open, and only the column graph can close the path, possibly with edges of other
+/// source entities.
+fn push_curved_column_piece(
+    e: &crate::scene_ir::SceneEntity,
+    scene_row: usize,
+    island_area: std::ops::RangeInclusive<f64>,
+    col_segs: &mut Vec<ObstacleSegment>,
+    island_polys: &mut Vec<(Vec<[f64; 2]>, RingSources)>,
+) {
+    if e.closed {
+        if e.points.len() >= 3 && island_area.contains(&poly_signed_area(&e.points).abs()) {
+            island_polys.push((e.points.clone(), RingSources::entity(scene_row)));
+        }
+        return;
+    }
+    col_segs.extend(
+        e.points
+            .windows(2)
+            .filter(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]) > 1e-6)
+            .map(|pair| (pair[0], pair[1], Some(scene_row))),
+    );
+}
+
 fn extract_rooms_on_layers_with_budget(
     doc: &CadDocument,
     scene_ref: &NormalizedScene,
@@ -2414,26 +2440,9 @@ fn extract_rooms_on_layers_with_budget(
             continue;
         }
 
-        if role == EntityRole::ColumnObstacle
-            && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE")
-        {
-            if e.closed {
-                // Use the scene ring once. Stitching its chords can duplicate the obstacle.
-                let area = poly_signed_area(&e.points).abs();
-                if e.points.len() >= 3 && (min_island_area_cad..=max_island_area_cad).contains(&area) {
-                    island_polys.push((e.points.clone(), RingSources::entity(ei)));
-                }
-            } else {
-                // An open ARC, elliptical arc or SPLINE is one piece of a column outline.
-                // Keep both endpoints open. Only the column graph can close the path,
-                // possibly with edges belonging to other source entities.
-                col_segs.extend(
-                    e.points
-                        .windows(2)
-                        .filter(|pair| (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]) > 1e-6)
-                        .map(|pair| (pair[0], pair[1], Some(ei))),
-                );
-            }
+        if role == EntityRole::ColumnObstacle && matches!(e.etype.as_str(), "ARC" | "CIRCLE" | "ELLIPSE" | "SPLINE") {
+            let island_area = min_island_area_cad..=max_island_area_cad;
+            push_curved_column_piece(e, ei, island_area, &mut col_segs, &mut island_polys);
             continue;
         }
 
