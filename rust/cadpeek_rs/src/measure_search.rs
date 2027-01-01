@@ -199,6 +199,15 @@ struct LyAcc {
     types: BTreeMap<String, usize>,
 }
 
+#[derive(Default)]
+struct BlkAcc<'a> {
+    canonical_block: Option<&'a str>,
+    count: usize,
+    layers: HashSet<String>,
+    dynamic_count: usize,
+    sample_attribs: Vec<BTreeMap<String, String>>,
+}
+
 struct Quantities<'a> {
     breakdown: scene_ir::length::Breakdown,
     by_block: Vec<BlockStatRow>,
@@ -226,12 +235,12 @@ fn bbox_touches(bb: [f64; 4], nb: [f64; 4]) -> bool {
 /// The INSERT placements `total_inserts`/`by_block` count: own-sheet placements on a paper
 /// layout, the selected layers, and the region. `dynamic_bom_variants` reuses it so both
 /// report one scope (nested and MINSERT placements included).
-fn counted_block_instances<'s>(
+fn counted_block_instances<'s: 'f, 'f>(
     scene: &'s scene_ir::NormalizedScene,
-    effective_layout: &'s str,
-    layer_set: &'s HashSet<String>,
+    effective_layout: &'f str,
+    layer_set: &'f HashSet<String>,
     region: Option<[f64; 4]>,
-) -> impl Iterator<Item = &'s scene_ir::BlockInstanceRow> + 's {
+) -> impl Iterator<Item = &'s scene_ir::BlockInstanceRow> + 'f {
     let is_paperspace = !scene.is_model_space;
     scene.block_instances.iter().filter(move |bi| {
         (!is_paperspace || bi.space.eq_ignore_ascii_case(effective_layout))
@@ -245,7 +254,6 @@ fn counted_block_instances<'s>(
 pub struct MeasureInsertScope<'a> {
     /// The response's resolved `active_layout`.
     pub layout: &'a str,
-    pub auto_rotate: bool,
     pub layers: &'a [String],
     pub bbox: Option<(f64, f64, f64, f64)>,
     /// `--instances` pages select placements with the page's own block/layer/region filter.
@@ -253,28 +261,27 @@ pub struct MeasureInsertScope<'a> {
     pub block: Option<&'a str>,
 }
 
-/// Host-document INSERT handles, one per placement the response counts (`by_block` for
-/// stats/loops/`--only blocks`, the instance rows for `--instances`). External-reference
-/// placements live in another drawing and are left out.
-pub fn measure_insert_handles(
-    path: &str,
+/// Visit every placement one `measure` layout response counts (`by_block` for
+/// stats/loops/`--only blocks`, the instance rows for `--instances`), external-reference rows
+/// included, on the scene the response was measured from.
+///
+/// Returns why the scene left some host placements unexpanded (unresolved blocks, block depth or
+/// cycle limits, MINSERT cap, entity budget), so the visited set is a lower bound; empty
+/// otherwise. Geometry, XREF and document reasons never drop a placement and are not returned.
+pub fn visit_measure_placements<'s>(
+    scene: &'s scene_ir::NormalizedScene,
     scope: &MeasureInsertScope<'_>,
-) -> Result<Vec<u64>, crate::CadError> {
-    let scene = scene_ir::load_or_build_scene_with_rotate(path, scope.layout, scope.auto_rotate)?;
-    let mut handles = Vec::new();
-    let mut keep = |bi: &scene_ir::BlockInstanceRow| {
-        if bi.source_document_id == 0 {
-            handles.push(bi.handle);
-        }
-    };
+    mut observe: impl FnMut(&'s scene_ir::BlockInstanceRow),
+) -> Result<Vec<String>, crate::CadError> {
     if scope.instances {
+        // The instance pager's own predicates; its observer sees every match, page or not.
         scene_ir::block_instance_page(
-            &scene,
+            scene,
             scope.block,
             scope.bbox.map(Into::into),
             scope.layers,
             scene_ir::PageCursor::new(usize::MAX, 0),
-            &mut keep,
+            &mut observe,
             |_| (),
         );
     } else {
@@ -290,9 +297,10 @@ pub fn measure_insert_handles(
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase)
             .collect();
-        counted_block_instances(&scene, scope.layout, &layer_set, region).for_each(&mut keep);
+        counted_block_instances(scene, scope.layout, &layer_set, region).for_each(observe);
     }
-    Ok(handles)
+    // An unresolved block reference drops its placements without setting `truncated`.
+    Ok(scene.placement_expansion_reasons())
 }
 
 fn trace_contribution(
@@ -323,13 +331,7 @@ fn collect_quantities<'a>(
         include_occluded,
     } = *scope;
     let is_paperspace = !scene.is_model_space;
-    struct BlkAcc {
-        count: usize,
-        layers: HashSet<String>,
-        dynamic_count: usize,
-        sample_attribs: Vec<BTreeMap<String, String>>,
-    }
-    let mut blk_map: HashMap<String, BlkAcc> = HashMap::new();
+    let mut blk_map: HashMap<&str, BlkAcc<'_>> = HashMap::new();
     let mut ly_map: HashMap<String, LyAcc> = HashMap::new();
     let mut vis_entities = 0usize;
     let mut total_inserts = 0usize;
@@ -413,20 +415,12 @@ fn collect_quantities<'a>(
     let instances = counted_block_instances(scene, effective_layout, layer_set, norm_region);
     for bi in instances.filter(|_| count_blocks) {
         total_inserts += 1;
-        let is_dyn = bi.is_dynamic_block
-            || bi.block_name.starts_with("*U")
-            || bi.raw_block_name.starts_with("*U");
-        let bacc = blk_map.entry(bi.block_name.clone()).or_insert_with(|| BlkAcc {
-            count: 0,
-            layers: HashSet::new(),
-            dynamic_count: 0,
-            sample_attribs: Vec::new(),
-        });
+        let canonical = bi.canonical_block.as_deref();
+        let bacc = blk_map.entry(canonical.unwrap_or(&bi.block_name)).or_default();
+        bacc.canonical_block = canonical.or(bacc.canonical_block);
         bacc.count += 1;
         bacc.layers.insert(bi.layer.clone());
-        if is_dyn {
-            bacc.dynamic_count += 1;
-        }
+        bacc.dynamic_count += usize::from(bi.is_dynamic_block);
         if !bi.attribs.is_empty() && bacc.sample_attribs.len() < 5 {
             bacc.sample_attribs.push(bi.attribs.as_ref().clone());
         }
@@ -437,14 +431,9 @@ fn collect_quantities<'a>(
         .map(|(block, acc)| {
             let mut layers: Vec<String> = acc.layers.into_iter().collect();
             layers.sort();
-            let canonical_block = if acc.dynamic_count > 0 && !block.starts_with("*U") {
-                Some(block.clone())
-            } else {
-                None
-            };
             BlockStatRow {
-                block,
-                canonical_block,
+                block: block.to_owned(),
+                canonical_block: acc.canonical_block.map(str::to_owned),
                 count: acc.count,
                 layers,
                 dynamic_count: acc.dynamic_count,
@@ -462,7 +451,7 @@ fn collect_quantities<'a>(
 }
 
 /// Resolve the physical unit separately from the reported Model-space lengths.
-fn resolve_length_units(
+pub(crate) fn resolve_length_units(
     scene: &scene_ir::NormalizedScene,
     bounds: Option<[f64; 4]>,
     explicit_to_m: Option<f64>,
@@ -858,6 +847,9 @@ pub fn stats_impl_with_opts(
         include_occluded,
     };
     let totals = collect_quantities(&scene, &scope, ps_breakdown.as_ref(), None)?;
+    let rebar_marks = crate::plugin_host::measure_rebar_marks(&scene, &crate::plugin_host::RebarMarkScope {
+        layer_set: &layer_set, bbox: norm_region, include_nonplot: include_nonplot_layers, include_occluded,
+    });
     let Quantities {
         breakdown,
         by_block, layers: ly_map, vis_entities, total_inserts, total_length,
@@ -1073,6 +1065,7 @@ pub fn stats_impl_with_opts(
         by_block,
         by_layer,
         unit_mismatch_warning,
+        rebar_marks,
         depth_truncated_count: scene.depth_truncated_count,
         cycle_refs_count: scene.cycle_refs_count,
         unresolved_block_names: scene.unresolved_blocks.names.clone(),
@@ -1620,6 +1613,9 @@ pub fn search_file_rs(
 ) -> Result<SearchOutput, String> {
     search_file_rs_paged(path, pattern, is_regex, layout, auto_rotate, 0, limit)
 }
+
+#[cfg(test)]
+mod dynamic_block_tests;
 
 #[cfg(test)]
 mod query_only_type_tests {

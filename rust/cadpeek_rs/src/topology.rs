@@ -3522,6 +3522,15 @@ struct BlockDigests {
     hashes: HashMap<(String, String), CachedBlockDigest>,
     unresolved_curves: usize,
     step_budget: usize,
+    /// Resolves the dynamic definition of every INSERT of the one drawing hashed.
+    dynamic_blocks: cad_kernel::DynamicBlockIndex,
+}
+
+impl BlockDigests {
+    /// The effective (dynamic-definition) block name of an INSERT of the drawing hashed.
+    fn effective_block(&self, doc: &CadDocument, ins: &acadrust::entities::Insert) -> String {
+        crate::resolve_effective_block_name_in(doc, ins, Some(&self.dynamic_blocks)).0
+    }
 }
 
 impl Default for BlockDigests {
@@ -3530,6 +3539,7 @@ impl Default for BlockDigests {
             hashes: HashMap::new(),
             unresolved_curves: 0,
             step_budget: 65_536,
+            dynamic_blocks: cad_kernel::DynamicBlockIndex::default(),
         }
     }
 }
@@ -3782,7 +3792,7 @@ fn hash_entity_local_content(
                 let q_att = att_offset_quantizer(None, None, q_step);
                 let (_att_sum, att_h) =
                     hash_insert_attributes(doc, decode_ctx, ins, eff_layer, layer_states, q_att);
-                let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                let eff_block = cache.effective_block(doc, ins);
                 let (ox, oy, mir, eff_rot) = insert_ocs_wcs_placement(ins);
                 hash_str(&mut h, &decode_ctx.decode_text(&eff_block, ""));
                 hash_bytes(&mut h, &sub_h.to_le_bytes());
@@ -4341,7 +4351,7 @@ fn extract_diff_entities_aligned(
                         .unwrap_or(0);
                     let (_att_s, att_h) =
                         hash_insert_attributes(doc, &decode_ctx, ins, &ly, &layer_states, q_att);
-                    let (eff_block, _) = crate::resolve_effective_block_name_rs(doc, ins);
+                    let eff_block = blk_hashes.effective_block(doc, ins);
                     let eff_name = decode_ctx.decode_text(&eff_block, "");
                     let rot_deg = (eff_rot + align_rot).to_degrees().rem_euclid(360.0);
                     cont_geom = DiffGeom::Block {

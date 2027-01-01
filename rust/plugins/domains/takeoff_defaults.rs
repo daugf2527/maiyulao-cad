@@ -276,53 +276,162 @@ pub fn is_segment_in_excluded_box(a: [f64; 2], b: [f64; 2], boxes: &[[f64; 4]]) 
     })
 }
 
+/// What an opening name says it is. `Generic` when it names an opening without saying which
+/// kind, or names both (`门窗`, `DOOR_WINDOW`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningNameKind {
+    Door,
+    Window,
+    Generic,
+}
+
 /// Tier-4 ablatable opening-name classifier (layer or block name).
 pub fn is_opening_name_lexicon(name: &str) -> bool {
+    opening_name_kind(name).is_some()
+}
+
+/// Tier-4 ablatable opening-name classifier that also keeps the door/window reading (#1342):
+/// `门`/DOOR/MEN/GATE/M·/FM·/LM· codes are doors, `窗`/WIN/WINDOW/CHUANG/C·/TC· codes are windows.
+/// Counts one `opening_name_*` telemetry hit per call that matches.
+pub fn opening_name_kind(name: &str) -> Option<OpeningNameKind> {
+    let (kind, rule) = read_opening_name(name)?;
+    crate::rule_telemetry::record_hit(rule);
+    Some(kind)
+}
+
+/// [`opening_name_kind`] without the telemetry hit: the kind and the rule that matched.
+/// For re-reading a name whose opening decision was already counted, so the Tier-4 ablation
+/// counts each decision once.
+pub fn read_opening_name(name: &str) -> Option<(OpeningNameKind, &'static str)> {
     if crate::domain_lexicons_disabled() {
-        return false;
+        return None;
     }
+    let (mut door, mut window) = (false, false);
+    let mut hit: Option<&'static str> = None;
     if name.contains('门') || name.contains('窗') {
-        crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_cjk");
-        return true;
-    }
-    let up = name.to_ascii_uppercase();
-    for tok in up
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| !t.is_empty())
-    {
-        if matches!(
-            tok,
-            "DOOR"
-                | "DOORS"
-                | "WIN"
-                | "WINDOW"
-                | "WINDOWS"
-                | "MEN"
-                | "CHUANG"
-                | "OPENING"
-                | "OPENINGS"
-                | "GATE"
-                | "SHUTTER"
-        ) || tok.starts_with("DOOR")
-            || tok.starts_with("WINDOW")
-            || tok.starts_with("OPENING")
+        door = name.contains('门');
+        window = name.contains('窗');
+        hit = Some("takeoff_defaults.opening_name_cjk");
+    } else {
+        let up = name.to_ascii_uppercase();
+        for tok in up
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty())
         {
-            crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_en");
-            return true;
-        }
-        let b = tok.as_bytes();
-        if b.len() >= 4 && b.len() <= 8 {
-            let starts_mc = (b[0] == b'M' || b[0] == b'C') && b[1].is_ascii_digit();
-            let starts_fm = b.len() >= 5
-                && (tok.starts_with("FM") || tok.starts_with("LM") || tok.starts_with("TC"))
-                && b[2].is_ascii_digit();
-            if starts_mc || starts_fm {
-                crate::rule_telemetry::record_hit("takeoff_defaults.opening_name_code");
-                return true;
+            let is_prefix_digits = |prefix: &str| {
+                tok.strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            };
+            let is_tarch_lib = |prefix: &str| {
+                tok.strip_prefix(prefix)
+                    .is_some_and(|rest| matches!(rest, "" | "2D" | "3D"))
+            };
+            let word = match tok {
+                "DOOR" | "DOORS" | "MEN" | "GATE" => Some(OpeningNameKind::Door),
+                "WIN" | "WINDOW" | "WINDOWS" | "CHUANG" => Some(OpeningNameKind::Window),
+                "OPENING" | "OPENINGS" | "SHUTTER" => Some(OpeningNameKind::Generic),
+                _ if is_prefix_digits("DOOR") => Some(OpeningNameKind::Door),
+                _ if is_prefix_digits("WINDOW") => Some(OpeningNameKind::Window),
+                // TArch door/window library blocks (`$DorLib2D$00000001`, `$WinLib2D$…`):
+                // exported TArch doors sit on the `WINDOW` layer, so the block name has to
+                // say door before the layer is read (#1359 review).
+                _ if is_tarch_lib("DORLIB") => Some(OpeningNameKind::Door),
+                _ if is_tarch_lib("WINLIB") => Some(OpeningNameKind::Window),
+                _ if is_prefix_digits("OPENING") => Some(OpeningNameKind::Generic),
+                _ => None,
+            };
+            let (kind, label) = match word {
+                Some(k) => (Some(k), "takeoff_defaults.opening_name_en"),
+                None => (opening_code_kind(tok), "takeoff_defaults.opening_name_code"),
+            };
+            match kind {
+                Some(OpeningNameKind::Door) => door = true,
+                Some(OpeningNameKind::Window) => window = true,
+                Some(OpeningNameKind::Generic) => {}
+                None => continue,
+            }
+            if hit.is_none() {
+                hit = Some(label);
             }
         }
     }
-    false
+    let kind = match (door, window) {
+        (true, false) => OpeningNameKind::Door,
+        (false, true) => OpeningNameKind::Window,
+        _ => OpeningNameKind::Generic,
+    };
+    Some((kind, hit?))
+}
+
+/// How the opening-name lexicon reads one block insert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InsertOpeningReading {
+    /// The insert is an opening block.
+    pub is_opening: bool,
+    /// Door or window when a name says which: the block name first, the insert layer only
+    /// when every block name is generic. `Generic` when no name says which.
+    pub kind: Option<OpeningNameKind>,
+    /// `kind` came from the insert layer, not a block name. A layer reading is weak: TArch
+    /// puts doors on its `WINDOW` layer too, so a layer-only window must not veto door
+    /// evidence (#1359 review).
+    pub kind_from_layer: bool,
+    /// The one telemetry hit this insert still owes: the block-name rule that made it an
+    /// opening, `None` when the entity role already decided (and counted) it.
+    pub rule: Option<&'static str>,
+}
+
+/// Reads an insert's block names and layer once each (#1342, #1359 review). `role_is_opening`
+/// is the role `classify_entity_role` gave the insert from its layer and effective block name;
+/// the raw and canonical block names make an opening only when that role did not.
+pub fn read_insert_opening(
+    role_is_opening: bool,
+    block_name: &str,
+    canonical_block: Option<&str>,
+    layer: &str,
+) -> InsertOpeningReading {
+    let raw = read_opening_name(block_name);
+    let canon = canonical_block.and_then(read_opening_name);
+    let rule = if role_is_opening {
+        None
+    } else {
+        raw.or(canon).map(|(_, r)| r)
+    };
+    let is_opening = role_is_opening || rule.is_some();
+    if !is_opening {
+        return InsertOpeningReading { is_opening, kind: None, kind_from_layer: false, rule };
+    }
+    // The effective (canonical) name speaks first, then the raw name, then the insert layer.
+    let eff = if canonical_block.is_some() { canon } else { raw };
+    let says = |r: Option<(OpeningNameKind, &'static str)>| {
+        r.map(|(k, _)| k).filter(|k| *k != OpeningNameKind::Generic)
+    };
+    let by_name = says(eff).or_else(|| says(raw));
+    let by_layer = if by_name.is_none() { says(read_opening_name(layer)) } else { None };
+    let kind = by_name.or(by_layer).unwrap_or(OpeningNameKind::Generic);
+    InsertOpeningReading { is_opening, kind: Some(kind), kind_from_layer: by_layer.is_some(), rule }
+}
+
+/// Door/window schedule codes (`M0921`, `C1515`, `FM1021`, `LM2430`, `TC1518`).
+fn opening_code_kind(tok: &str) -> Option<OpeningNameKind> {
+    let b = tok.as_bytes();
+    if b.len() < 4 || b.len() > 8 {
+        return None;
+    }
+    if b[1].is_ascii_digit() {
+        return match b[0] {
+            b'M' => Some(OpeningNameKind::Door),
+            b'C' => Some(OpeningNameKind::Window),
+            _ => None,
+        };
+    }
+    if b.len() >= 5 && b[2].is_ascii_digit() {
+        return match &tok[..2] {
+            "FM" | "LM" => Some(OpeningNameKind::Door),
+            "TC" => Some(OpeningNameKind::Window),
+            _ => None,
+        };
+    }
+    None
 }
 
 fn is_explicit_wall_layer_lexicon(layer: &str) -> bool {
@@ -534,5 +643,133 @@ block_regex = "^TUR_.*"
         assert!(!is_opening_name_lexicon("APARTMENT_PLAN"));
         assert!(!is_opening_name_lexicon("BASEMENT_DIMENSION"));
         assert!(!is_opening_name_lexicon("VIEWING_ELEMENT"));
+    }
+
+    #[test]
+    fn opening_name_kind_tells_doors_from_windows() {
+        use OpeningNameKind::{Door, Generic, Window};
+        for (name, want) in [
+            ("M0921", Some(Door)),
+            ("A-DOOR-M0921", Some(Door)),
+            ("FM1021", Some(Door)),
+            ("LM2430", Some(Door)),
+            ("木门", Some(Door)),
+            ("C0615", Some(Window)),
+            ("TC1518", Some(Window)),
+            ("WINDOW_A", Some(Window)),
+            ("推拉窗", Some(Window)),
+            ("门窗", Some(Generic)),
+            ("DOOR_WINDOW", Some(Generic)),
+            ("OPENING", Some(Generic)),
+            ("DOOR_OPENING", Some(Door)),
+            ("$DorLib2D$00000001", Some(Door)),
+            ("$WinLib2D$00000003", Some(Window)),
+            ("$DorLib2D$_WINDOW", Some(Generic)),
+            ("DOOR900", Some(Door)),
+            ("WINDOW12", Some(Window)),
+            ("OPENING2", Some(Generic)),
+            ("DOORWAY", None),
+            ("DOORBELL", None),
+            ("WINDOWLESS", None),
+            ("WINDOWSILL", None),
+            ("OPENINGLY", None),
+            ("$DorLibFOO$0001", None),
+            ("$WinLibBAR$0001", None),
+            ("APARTMENT_PLAN", None),
+            ("MC12", None),
+            ("C", None),
+        ] {
+            assert_eq!(opening_name_kind(name), want, "{name}");
+            assert_eq!(is_opening_name_lexicon(name), want.is_some(), "{name}");
+            assert_eq!(read_opening_name(name).map(|(k, _)| k), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn read_opening_name_reports_the_rule_it_matched() {
+        use OpeningNameKind::{Door, Generic, Window};
+        let cjk = "takeoff_defaults.opening_name_cjk";
+        let en = "takeoff_defaults.opening_name_en";
+        let code = "takeoff_defaults.opening_name_code";
+        assert_eq!(read_opening_name("M0921"), Some((Door, code)));
+        assert_eq!(read_opening_name("A-DOOR-M0921"), Some((Door, en)));
+        assert_eq!(read_opening_name("推拉窗"), Some((Window, cjk)));
+        assert_eq!(read_opening_name("OPENING"), Some((Generic, en)));
+        assert_eq!(read_opening_name("APARTMENT_PLAN"), None);
+        assert_eq!(read_opening_name(""), None);
+    }
+
+    #[test]
+    fn insert_opening_reading_owes_at_most_one_hit() {
+        use OpeningNameKind::{Door, Generic, Window};
+        let reading =
+            |is_opening, kind, rule| InsertOpeningReading { is_opening, kind, kind_from_layer: false, rule };
+        let by_layer = |kind| InsertOpeningReading {
+            is_opening: true,
+            kind: Some(kind),
+            kind_from_layer: true,
+            rule: None,
+        };
+        let code = Some("takeoff_defaults.opening_name_code");
+        let en = Some("takeoff_defaults.opening_name_en");
+
+        // The role already counted the insert: no further hit, the names still give the kind.
+        assert_eq!(
+            read_insert_opening(true, "C1515", None, "A-DOOR"),
+            reading(true, Some(Window), None)
+        );
+        assert_eq!(
+            read_insert_opening(true, "M0921", Some("M0921"), "A-DOOR"),
+            reading(true, Some(Door), None)
+        );
+        // The role did not decide it: exactly one hit, the raw block name's rule first.
+        assert_eq!(
+            read_insert_opening(false, "M0921", Some("DOOR_A"), "A-WALL"),
+            reading(true, Some(Door), code)
+        );
+        assert_eq!(
+            read_insert_opening(false, "BLK1", Some("C0615"), "0"),
+            reading(true, Some(Window), code)
+        );
+        assert_eq!(
+            read_insert_opening(false, "DOOR_OPENING", None, "A-WALL"),
+            reading(true, Some(Door), en)
+        );
+        // The canonical name speaks before the raw one; the layer only after generic names.
+        assert_eq!(
+            read_insert_opening(true, "M0921", Some("TC1518"), "0"),
+            reading(true, Some(Window), None)
+        );
+        assert_eq!(read_insert_opening(true, "OPENING", None, "A-WINDOW"), by_layer(Window));
+        assert_eq!(read_insert_opening(true, "OPENING", None, "A-DOOR"), by_layer(Door));
+        // A TArch door block on TArch's `WINDOW` layer is a door by its name, not a window by
+        // its layer (#1359 review); a TArch window block stays a window on any layer.
+        assert_eq!(
+            read_insert_opening(true, "$DorLib2D$00000001", None, "WINDOW"),
+            reading(true, Some(Door), None)
+        );
+        assert_eq!(
+            read_insert_opening(false, "$WinLib2D$00000002", None, "0"),
+            reading(true, Some(Window), en)
+        );
+        assert_eq!(
+            read_insert_opening(true, "门窗", None, "OPENING"),
+            reading(true, Some(Generic), None)
+        );
+        // An opening by role alone (RulePack) with no name to read stays generic.
+        assert_eq!(
+            read_insert_opening(true, "TUR_900", None, "0"),
+            reading(true, Some(Generic), None)
+        );
+        // Block names that name no opening: not an opening and nothing counted, whatever the
+        // layer says (the role already read the layer).
+        assert_eq!(
+            read_insert_opening(false, "CHAIR", Some("SOFA"), "A-DOOR"),
+            reading(false, None, None)
+        );
+        assert_eq!(
+            read_insert_opening(false, "APARTMENT_PLAN", None, "0"),
+            reading(false, None, None)
+        );
     }
 }

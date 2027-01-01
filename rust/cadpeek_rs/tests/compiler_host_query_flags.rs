@@ -451,3 +451,50 @@ return [
         ])
     );
 }
+
+#[test]
+fn script_measure_keeps_calibrated_totals_while_paging_instances_under_a_saved_unit() {
+    // #1321 x #1417: a conflicting saved unit must not override the calibrated
+    // totals, and must not block the unit-free instance page on the same entry point.
+    let ws = tempfile::TempDir::new().expect("tempdir");
+    std::fs::create_dir(ws.path().join(".git")).expect("create .git boundary");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/takeoff_bench/01_dimlfac10_unitless.dxf"),
+        ws.path().join("calibrated.dxf"),
+    )
+    .expect("copy calibrated fixture");
+    let opts = CompilerEvalOpts {
+        workspace: Some(ws.path().to_path_buf()),
+        filename: "test.js".to_owned(),
+        ..CompilerEvalOpts::default()
+    };
+    let script = r#"
+const ctx = {context: {base_unit: "inch"}};
+const conflict = (r) => (r.degraded_reasons || []).includes("unit_context_conflicts_with_calibration");
+const totals = cad.measure("calibrated.dxf", ctx);
+const loops = cad.measure("calibrated.dxf", {...ctx, loops: true});
+const pages = cad.measure("calibrated.dxf", {...ctx, instances: true});
+const matched = cad.measure("calibrated.dxf", {context: {base_unit: "cm"}});
+return [
+  [totals.total_net_area_m2, totals.area_m2_confidence, totals.units_source === "context_verified", totals.degraded, conflict(totals)],
+  [loops.total_net_area_m2, loops.area_m2_confidence, loops.units_source === "context_verified", conflict(loops)],
+  [pages.ok, Array.isArray(pages.instances), typeof pages.total, pages.units_source, conflict(pages)],
+  [matched.total_net_area_m2, matched.area_m2_confidence, conflict(matched)],
+];
+"#;
+    let got = eval_cad_script(script, &opts)
+        .map(|out| out["result"].clone())
+        .expect("measure with saved unit");
+    // Script results cross the JS boundary, which has a single number type: an
+    // integral area comes back as a JSON integer, so the exact value is `24`.
+    assert_eq!(
+        got,
+        json!([
+            [24, "conflicted", false, true, true],
+            [24, "conflicted", false, true],
+            [true, true, "number", "context_verified", false],
+            [24, "context_verified", false]
+        ])
+    );
+}

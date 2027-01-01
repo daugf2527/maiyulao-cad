@@ -401,7 +401,7 @@ fn validate_shape(
             || block != Some(ins.block_name.as_str())
             || br.is_anonymous()
             || crate::fidelity_ext::is_xref_block(br)
-            || doc.is_dynamic_block(br.handle)
+            || super::is_dynamic_block_record(doc, br.handle)
             || ins.is_minsert()
             || ins.normal != Vector3::UNIT_Z
         {

@@ -4346,9 +4346,34 @@ fn shared_viewport_snapshots_count_reference_diagnostics_once_per_viewport() {
         for reason in ["unresolved_block_refs(2)", "block_cycle_refs(2)", "missing_xrefs(2)"] {
             assert!(reasons.iter().any(|r| r == reason), "{case}: {reasons:?}");
         }
+        // Only what drops a host placement: XREFs and geometry errors never do.
+        assert_eq!(
+            scene.placement_expansion_reasons(),
+            ["unresolved_block_refs(2)", "block_cycle_refs(2)"],
+            "{case}"
+        );
         // Both viewports still show the valid geometry.
         assert_eq!(scene.entities.iter().filter(|e| e.etype == "LINE").count(), 2, "{case}");
     }
+}
+
+#[test]
+fn placement_expansion_reasons_report_unresolved_blocks_without_truncation() {
+    let mut doc = CadDocument::new();
+    doc.add_entity(EntityType::Insert(Insert::new("MISSING", Vector3::new(2., 2., 0.))))
+        .unwrap();
+    doc.add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&doc, "Model", &[]).unwrap();
+    // The dropped placement never sets `truncated`, yet any placement count is a lower bound.
+    assert!(!scene.truncated);
+    assert_eq!(scene.placement_expansion_reasons(), ["unresolved_block_refs(1)"]);
+    let mut clean = CadDocument::new();
+    clean
+        .add_entity(EntityType::Line(Line::from_coords(0., 0., 0., 10., 0., 0.)))
+        .unwrap();
+    let scene = build_normalized_scene(&clean, "Model", &[]).unwrap();
+    assert!(scene.placement_expansion_reasons().is_empty());
 }
 
 #[test]
