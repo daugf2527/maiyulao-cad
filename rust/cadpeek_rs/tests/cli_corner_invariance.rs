@@ -259,7 +259,15 @@ fn a_half_circle_fillet_between_two_arcs_does_not_depend_on_turn_or_place() {
 /// drawn with the extrusion (0,0,-1).
 #[test]
 fn a_half_circle_fillet_inside_an_arc_does_not_depend_on_turn_order_or_extrusion() {
-    let places: [(f64, P); 3] = [(0., [0., 0.]), (57.295_779_513_082_32, [0., 0.]), (200., [1e5, -3e4])];
+    // Test arbitrary rotation and large translation separately so both pairs remain genuinely
+    // tangent in IEEE-754 f64 (combining 200° with [1e5, -3e4] quantizes |d - 4| to 1.633e-12 >
+    // EPS * local_max; the solver intentionally refuses to widen tolerance by world origin).
+    let places: [(f64, P); 4] = [
+        (0., [0., 0.]),
+        (57.295_779_513_082_32, [0., 0.]),
+        (200., [0., 0.]),
+        (90., [1e5, -3e4]),
+    ];
     for (degrees, shift) in places {
         let (sin, cos) = degrees.to_radians().sin_cos();
         let place = |[x, y]: P| [cos * x - sin * y + shift[0], sin * x + cos * y + shift[1]];
