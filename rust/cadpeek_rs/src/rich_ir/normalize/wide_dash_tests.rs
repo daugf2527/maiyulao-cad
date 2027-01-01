@@ -1,5 +1,5 @@
 use super::*;
-use acadrust::entities::{polyline::Vertex2D, Polyline2D};
+use acadrust::entities::{polyline::Vertex2D, Polyline2D, PolylineFlags};
 use acadrust::tables::LineTypeElement;
 use acadrust::Vector2;
 
@@ -154,13 +154,14 @@ fn tapered_solid_definitions_are_distinct_from_an_unknown_linetype() {
 
 #[test]
 fn uniform_width_ignores_only_the_open_end_vertex() {
-    let polyline = |closed: bool| {
+    let polyline = |closed: bool, plinegen: bool| {
         let mut lp = LwPolyline::from_points(vec![
             Vector2::new(0., 0.),
             Vector2::new(40., 0.),
             Vector2::new(40., 40.),
         ]);
         lp.is_closed = closed;
+        lp.plinegen = plinegen;
         for v in &mut lp.vertices {
             v.start_width = 5.;
             v.end_width = 5.;
@@ -170,16 +171,22 @@ fn uniform_width_ignores_only_the_open_end_vertex() {
         lp.vertices[2].end_width = 9.;
         dashed_scene(EntityType::LwPolyline(lp))
     };
-    let open = polyline(false);
-    assert!(
-        matches!(
-            open.primitives.as_slice(),
-            [RichPrimitive::StrokePolyline { constant_width_world, .. }] if *constant_width_world == 5.
-        ),
-        "{:?}",
-        open.primitives
-    );
-    let closed = polyline(true);
+    // Open, every drawn segment is 5 wide: one stroke with PLINEGEN on, and one per
+    // segment with it off, the pattern restarting at (40, 0) (#1243).
+    for (plinegen, strokes) in [(true, 1), (false, 2)] {
+        let open = polyline(false, plinegen);
+        assert_eq!(open.primitives.len(), strokes, "{:?}", open.primitives);
+        assert!(
+            open.primitives.iter().all(|p| matches!(
+                p,
+                RichPrimitive::StrokePolyline { constant_width_world, force_solid: false, .. }
+                    if *constant_width_world == 5.
+            )),
+            "{:?}",
+            open.primitives
+        );
+    }
+    let closed = polyline(true, false);
     let [RichPrimitive::FilledContours { contours, .. }] = closed.primitives.as_slice() else {
         panic!("a closed taper must cut its dashes, got {:?}", closed.primitives);
     };
@@ -257,40 +264,64 @@ fn named_solid_linetypes_keep_the_continuous_outline() {
 #[test]
 fn classic_default_widths_follow_the_same_rules_as_vertex_widths() {
     // Groups 40/41 on the POLYLINE apply to every vertex that sets no width.
-    let classic = |start: f64, end: f64| {
+    let classic = |start: f64, end: f64, plinegen: bool| {
         let mut p = Polyline2D::new();
         for x in [0., 7., 40.] {
             p.vertices.push(Vertex2D::new(Vector3::new(x, 0., 0.)));
         }
         p.start_width = start;
         p.end_width = end;
+        if plinegen {
+            p.flags = PolylineFlags::LINETYPE_CONTINUOUS;
+        }
         dashed_scene(EntityType::Polyline2D(p))
     };
-    let uniform = classic(5., 5.);
-    assert!(uniform.canonical_scene().diagnostics.degraded_reasons.is_empty());
-    let [RichPrimitive::StrokePolyline {
-        style,
-        force_solid,
-        explicit_dash_px,
-        constant_width_world,
-        ..
-    }] = uniform.primitives.as_slice()
-    else {
-        panic!("expected a single dashed stroke, got {:?}", uniform.primitives);
-    };
-    assert_eq!(*constant_width_world, 5.);
-    let dash = crate::render::resolve_ir_dash_vec(
-        &uniform,
-        uniform.styles.get(*style).unwrap(),
-        *force_solid,
-        *explicit_dash_px,
-        1.,
-        5.,
-    );
-    assert_eq!(dash, Some(vec![12., 8.]));
+    // Evenly wide: every stroke keeps the default width and the 12/8 pattern. With
+    // PLINEGEN on one pattern runs along the whole polyline; off, the pattern restarts
+    // at the vertex x = 7 exactly as for vertex widths (#1243).
+    for (plinegen, runs) in [
+        (true, vec![vec![[0., 0.], [7., 0.], [40., 0.]]]),
+        (false, vec![vec![[0., 0.], [7., 0.]], vec![[7., 0.], [40., 0.]]]),
+    ] {
+        let uniform = classic(5., 5., plinegen);
+        assert!(uniform.canonical_scene().diagnostics.degraded_reasons.is_empty());
+        let mut got = Vec::new();
+        for primitive in &uniform.primitives {
+            let RichPrimitive::StrokePolyline {
+                pts,
+                closed,
+                style,
+                force_solid,
+                explicit_dash_px,
+                constant_width_world,
+                ..
+            } = primitive
+            else {
+                panic!("expected dashed strokes only, got {:?}", uniform.primitives);
+            };
+            assert!(!*closed, "{primitive:?}");
+            assert_eq!(*constant_width_world, 5., "{primitive:?}");
+            let dash = crate::render::resolve_ir_dash_vec(
+                &uniform,
+                uniform.styles.get(*style).unwrap(),
+                *force_solid,
+                *explicit_dash_px,
+                1.,
+                5.,
+            );
+            assert_eq!(dash, Some(vec![12., 8.]), "{primitive:?}");
+            got.push(pts.clone());
+        }
+        assert_eq!(got, runs, "plinegen = {plinegen}");
+    }
 
     // Each segment tapers from 2 to 6, so the cut dashes restart the width at x = 7.
-    let tapered = classic(2., 6.);
+    // PLINEGEN does not apply to tapered segments: the flag changes nothing.
+    let tapered = classic(2., 6., false);
+    assert_eq!(
+        format!("{:?}", tapered.primitives),
+        format!("{:?}", classic(2., 6., true).primitives)
+    );
     assert!(tapered.canonical_scene().diagnostics.degraded_reasons.is_empty());
     let [RichPrimitive::FilledContours { contours, .. }] = tapered.primitives.as_slice() else {
         panic!("expected dashed outlines, got {:?}", tapered.primitives);

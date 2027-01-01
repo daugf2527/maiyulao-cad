@@ -306,3 +306,39 @@ fn blockless_decimal_dimension_query_text_follows_dimstyle() {
     let expected: Vec<String> = cases.iter().map(|c| c.7.to_string()).collect();
     assert_eq!(got, expected, "query text must follow DIMRND/DIMDEC/DIMZIN/DIMDSEP: {q}");
 }
+
+#[test]
+fn audit_dual_unit_dimensions_agree_with_model_space_calibration() {
+    let src = fixture("annotations/architectural_-_annotation_scaling_and_multileaders.dwg");
+    let report = |command: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_maiyulao-cad"))
+            .arg(command)
+            .arg(&src)
+            .args(["--layout", "Model", "--json"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}: {}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let audit = report("audit");
+    let measure = report("measure");
+    let calibrated = &measure["calibrated_scale"];
+    assert_eq!(calibrated["value"], 1.0);
+    assert!(calibrated["n_dims"].as_u64().is_some_and(|n| n > 0), "{calibrated:?}");
+    // Every dimension, dual-unit ones included, lands in the calibrated cluster.
+    let clusters = audit["scale_clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 1, "{clusters:?}");
+    assert_eq!(clusters[0]["scale"], calibrated["value"]);
+    assert_eq!(clusters[0]["count"], calibrated["n_dims"]);
+    // No DIMALT text (`9'-0" [2743]`, `1-1/4"\P[33]`) is flagged for its
+    // conversion: a chain total, a chain part or a single dimension alike.
+    let dual_unit = |v: &serde_json::Value| v.as_str().is_some_and(|s| s.contains('['));
+    for a in audit["dim_chain_anomalies"].as_array().unwrap() {
+        assert!(!dual_unit(&a["total_shown"]), "{a:?}");
+        assert!(!a["sub_shown"].as_array().into_iter().flatten().any(dual_unit), "{a:?}");
+    }
+    for a in audit["dim_anomalies"].as_array().unwrap() {
+        assert!(!dual_unit(&a["shown"]), "{a:?}");
+    }
+    assert!(audit["health"]["findings"].as_array().unwrap().iter().all(|f| f["code"] != "OVERRIDDEN_DIMENSIONS"));
+}

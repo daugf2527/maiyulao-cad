@@ -147,6 +147,12 @@ pub trait WebCadBackend: Send + Sync + 'static {
         Ok(None)
     }
     fn audit(&self, doc_path: &Path, layout: &str) -> Result<Value, CadError>;
+    fn audit_with_spec(&self, doc_path: &Path, layout: &str, spec: bool) -> Result<Value, CadError> {
+        if spec {
+            return Err(CadError::invalid_args("This backend does not support spec audit"));
+        }
+        self.audit(doc_path, layout)
+    }
     fn instances(&self, doc_path: &Path, layout: &str, block: &str) -> Result<Value, CadError>;
     fn instances_binary(
         &self,
