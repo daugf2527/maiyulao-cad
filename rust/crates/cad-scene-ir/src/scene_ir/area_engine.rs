@@ -1845,12 +1845,31 @@ pub struct CollectedSceneAreaInputs<'a> {
 }
 
 pub(super) fn collect_scene_input_degradations(scene: &NormalizedScene) -> Vec<String> {
+    collect_view_input_degradations(scene, &HashSet::new())
+}
+
+/// [`collect_scene_input_degradations`] for a view of `scene` that freezes the lowercase layer
+/// names in `vp_frozen` (a PaperSpace viewport's `VPLAYER` set). A missing block definition
+/// whose INSERT, or any INSERT enclosing it, sits on a frozen layer is never reached by that
+/// viewport's walk, so it neither withdraws the viewport's area nor counts toward its
+/// `unresolved_block_refs`. Every other input defect keeps its whole-scene count.
+pub(super) fn collect_view_input_degradations(
+    scene: &NormalizedScene,
+    vp_frozen: &HashSet<String>,
+) -> Vec<String> {
     let mut reasons = scene.spline_errors.clone();
     reasons.extend(scene.skipped_inputs_reason());
     if let Some(ref r) = scene.units.units_unavailable_reason {
         if r.starts_with("invalid_plot_paper_units") {
             reasons.push(r.clone());
         }
+    }
+    let unresolved = scene
+        .unresolved_blocks
+        .count
+        .saturating_sub(scene.unresolved_blocks.hidden_by(vp_frozen));
+    if unresolved > 0 {
+        reasons.push(crate::DegradedReasonKind::UnresolvedBlockRefs.format_with_count(unresolved));
     }
     if scene.missing_xrefs_count > 0 {
         reasons.push(

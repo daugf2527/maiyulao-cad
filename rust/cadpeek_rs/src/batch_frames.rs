@@ -16,7 +16,7 @@ use crate::pdf_export::{
 };
 use crate::doc_loader::load_cached_doc;
 use crate::{
-    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_is_visible,
+    build_layer_states, compute_block_bboxes, detect_ucs_deg, entity_can_show, entity_is_visible,
     extract_design_notes_rs, extract_title_block_layered_rs, inspect_doc_rs, inspect_impl,
     load_cad_doc, maybe_trim_heap, resolve_active_layout, rot_xy, search_file_rs,
     BBoxDict, DesignNoteBlock, DimItem, GridTableItem, InspectOutput, LayerState, NativeTableItem,
@@ -1507,10 +1507,7 @@ fn is_subview_title_text(
 }
 
 fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
-    // Keep enlargement factors below one. For reductions, use the same
-    // preferred metric and architectural denominators as scale consensus.
-    let enlargements = [0.001, 0.01, 0.1, 0.5];
-    let mut counts: Vec<(f64, usize)> = Vec::new();
+    let mut ratios: Vec<f64> = Vec::with_capacity(sub_dims.len());
     for d in sub_dims {
         // An angle is not a length. Its degrees over its measurement would
         // still vote as a scale, so skip it as `calibrated_scale` does.
@@ -1539,26 +1536,13 @@ fn infer_subview_scale(sub_dims: &[&DimItem]) -> Option<f64> {
             continue;
         }
         let r = cap / eff_m;
-        if !(1e-4..=1e5).contains(&r) {
-            continue;
-        }
-        // Adjacent choices (e.g. 48 and 50) can both be in tolerance.
-        let relative_error = |s: f64| (r - s).abs() / s;
-        let snapped = enlargements
-            .iter()
-            .chain(crate::scale_consensus::PREFERRED_SCALE_DENOMS)
-            .copied()
-            .filter(|&s| relative_error(s) <= 0.025)
-            .min_by(|&a, &b| relative_error(a).total_cmp(&relative_error(b)))
-            .unwrap_or_else(|| (r * 100.0).round() / 100.0);
-        if let Some(entry) = counts.iter_mut().find(|(s, _)| (snapped - *s).abs() / s.max(1e-6) <= 0.02) {
-            entry.1 += 1;
-        } else {
-            counts.push((snapped, 1));
+        if (1e-4..=1e5).contains(&r) {
+            ratios.push(r);
         }
     }
-    counts.sort_by(|a, b| b.1.cmp(&a.1));
-    counts.first().map(|(s, _)| *s)
+    crate::scale_consensus::cluster_scale_ratios(&ratios)
+        .first()
+        .map(|(s, _)| *s)
 }
 
 struct SubViewExtractionResult {
@@ -2387,18 +2371,10 @@ pub fn detect_frames_from_loaded(
         }
         let mut canon_rows = Vec::with_capacity(inspect.entity_rows.len());
         for &e in &ents {
-            if !entity_is_visible(e, &layer_states) {
+            if !entity_can_show(e, &layer_states) {
                 continue;
             }
-            if let Some(eb) = crate::entity_bbox_rotated_indexed(
-                doc,
-                e,
-                &blk_bboxes,
-                Some(&xclip_index),
-                cos_a,
-                sin_a,
-                true,
-            ) {
+            if let Some(eb) = crate::geometry_core::entity_bbox_rotated_indexed_with_layers(doc, e, &blk_bboxes, Some(&layer_states), Some(&xclip_index), cos_a, sin_a, true) {
                 let h_hex = format!("{:X}", e.common().handle.value());
                 let dt = crate::dxftype_name(e).to_string();
                 let ly = e.common().layer.clone();
@@ -7697,6 +7673,61 @@ mod tests {
         assert_eq!(scale("100", 0.0, 1.0), None);
         assert_eq!(scale("-100", 10.0, 1.0), None);
         assert_eq!(scale("NTS", 10.0, 1.0), None);
+    }
+
+    #[test]
+    fn test_infer_subview_scale_preserves_enlargement_precision() {
+        let scale = |shown: &str, measured, factor| infer_subview_scale(&[&DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: shown.to_string(),
+            measured_cad: Some(measured),
+            dimlfac: Some(factor),
+            ..Default::default()
+        }]);
+        for (shown, expected) in [
+            ("0.5", 0.001),
+            ("1", 0.002),
+            ("1.5", 0.003),
+            ("2", 0.004),
+            ("2.5", 0.005),
+            ("5", 0.01),
+            ("0.05", 0.0001),
+        ] {
+            let got = scale(shown, 500.0, 1.0).expect("scale");
+            assert!(
+                (got - expected).abs() <= 1e-12,
+                "shown={shown}: expected {expected}, got {got}"
+            );
+        }
+        // Standard snap targets remain unchanged within the 2.5% tolerance.
+        assert_eq!(scale("0.505", 500.0, 1.0), Some(0.001));
+        assert_eq!(scale("4.95", 500.0, 1.0), Some(0.01));
+        // Non-terminating enlargement ratios keep scale-invariant precision.
+        let third = scale("1", 300.0, 1.0).expect("1/300");
+        assert!((third - cad_kernel::round_sig12(1.0 / 300.0)).abs() <= 1e-15);
+        // Clustering groups close non-snapped enlargement ratios.
+        let d1 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d2 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "1.005".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        let d3 = DimItem {
+            dim_type: Some("linear".to_string()),
+            shown: "2.5".to_string(),
+            measured_cad: Some(500.0),
+            dimlfac: Some(1.0),
+            ..Default::default()
+        };
+        assert_eq!(infer_subview_scale(&[&d1, &d2, &d3]), Some(0.002));
     }
 
     #[test]

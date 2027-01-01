@@ -1302,7 +1302,7 @@ impl NativeDrawingBuilder {
         }
         self.restore_model_order(&counts).map_err(String::from)?;
         let operation_lines = std::mem::take(&mut self.operation_lines);
-        let base_op = self.batch.created_count();
+        let base_op = self.batch.next_input_index();
         self.batch
             .source_lines
             .extend(operation_lines.into_iter().map(|(i, line)| (base_op + i, line)));
